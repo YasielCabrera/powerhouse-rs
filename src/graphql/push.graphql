@@ -1,0 +1,3 @@
+mutation Push($envelopes: [SyncEnvelopeInput!]!, $revision: String!) {
+  pushSyncEnvelopes(envelopes: $envelopes, peerManifestRevision: $revision)
+}

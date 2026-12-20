@@ -1,0 +1,7 @@
+mutation Register($input: TouchChannelInput!) {
+  touchChannel(input: $input) {
+    success
+    ackOrdinal
+    manifest
+  }
+}

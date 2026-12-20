@@ -1,0 +1,201 @@
+{
+  "ackOrdinal": 0,
+  "manifestRevision": "BPGTozlde0j1XmFvNCGKTPnrnxUYGV8MNuJ_4KWzX1I",
+  "peerManifestRevision": "WU-Zcui0alE3Qay8VhERMPiWVC3UkZkDlZY-uoMsFps",
+  "hasMore": false,
+  "deadLetters": [],
+  "envelopes": [
+    {
+      "key": "c7d3c898-9baf-4982-beac-5514ba29fdc1",
+      "dependsOn": null,
+      "type": "OPERATIONS",
+      "channelMeta": {
+        "id": "p1"
+      },
+      "operations": [
+        {
+          "context": {
+            "documentId": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+            "documentType": "lab/points-ledger",
+            "branch": "main",
+            "scope": "document",
+            "ordinal": 3
+          },
+          "operation": {
+            "index": 0,
+            "skip": 0,
+            "timestampUtcMs": "2026-12-20T16:53:01.688Z",
+            "hash": "",
+            "error": null,
+            "deniedReason": null,
+            "id": "404d42225eb8e7c91b70cadfb7f17f00",
+            "action": {
+              "id": "01a2945e-f878-7334-8495-e106282118ab",
+              "type": "CREATE_DOCUMENT",
+              "timestampUtcMs": "2026-12-20T16:53:01.688Z",
+              "input": {
+                "meta": {},
+                "name": "",
+                "slug": "",
+                "model": "lab/points-ledger",
+                "branch": "main",
+                "signing": {
+                  "nonce": "8ae31804-c2ae-466a-ae26-cc2745780dca",
+                  "publicKey": {},
+                  "signature": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+                  "documentType": "lab/points-ledger",
+                  "createdAtUtcIso": "2026-12-20T16:53:01.688Z"
+                },
+                "version": 0,
+                "documentId": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+                "protocolVersions": {
+                  "signature": 2,
+                  "base-reducer": 3
+                }
+              },
+              "scope": "document",
+              "context": {
+                "signer": {
+                  "app": {
+                    "key": "did:key:zDnaecvGBNVDhQCrs9r684dTAP2fHhpw4YWNCdsBWPS4jSZHp",
+                    "name": "TypeScript demo"
+                  },
+                  "user": {
+                    "address": "0xabc",
+                    "chainId": 1,
+                    "networkId": "eip155"
+                  },
+                  "signatures": [
+                    "1797785582, did:key:zDnaecvGBNVDhQCrs9r684dTAP2fHhpw4YWNCdsBWPS4jSZHp, v2:AzkThEI4BKcdQ3PffmWjaAQynzdxKEmsxKSGB4-FN6s, , 0xc53cec87d252f93b6f5b9931e2ff133e9c1ccbc4089bb6ab08a1853aaf0c3036f750dc98fce25409e85eca3260c6c72817f55b41dbdd6316bdba304bba9465ef"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "context": {
+            "documentId": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+            "documentType": "lab/points-ledger",
+            "branch": "main",
+            "scope": "document",
+            "ordinal": 4
+          },
+          "operation": {
+            "index": 1,
+            "skip": 0,
+            "timestampUtcMs": "2026-12-20T16:53:01.688Z",
+            "hash": "",
+            "error": null,
+            "deniedReason": null,
+            "id": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "action": {
+              "id": "01a2945e-f878-7335-9310-e89e3360f509",
+              "type": "UPGRADE_DOCUMENT",
+              "timestampUtcMs": "2026-12-20T16:53:01.688Z",
+              "input": {
+                "model": "lab/points-ledger",
+                "toVersion": 1,
+                "documentId": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+                "fromVersion": 0,
+                "initialState": {
+                  "auth": {
+                    "grants": [],
+                    "version": 0
+                  },
+                  "local": {},
+                  "global": {
+                    "title": "",
+                    "total": 0,
+                    "entries": []
+                  },
+                  "document": {
+                    "hash": {
+                      "encoding": "base64",
+                      "algorithm": "sha1"
+                    },
+                    "version": 1
+                  }
+                }
+              },
+              "scope": "document",
+              "context": {
+                "signer": {
+                  "app": {
+                    "key": "did:key:zDnaecvGBNVDhQCrs9r684dTAP2fHhpw4YWNCdsBWPS4jSZHp",
+                    "name": "TypeScript demo"
+                  },
+                  "user": {
+                    "address": "0xabc",
+                    "chainId": 1,
+                    "networkId": "eip155"
+                  },
+                  "signatures": [
+                    "1797785582, did:key:zDnaecvGBNVDhQCrs9r684dTAP2fHhpw4YWNCdsBWPS4jSZHp, v2:wlIPIjielRbjA73SoYTup7BCqNpm1UMyTTixaolGk5o, , 0x4b8bc0731eeeb3aeb304eb20e60aff0aa1b15b802ee5ca5dbfd15e07f180d26177eea8eb04d297184d578603c0ebe19a0173e8ce772e1c1ff2012ca02df9a8ca"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "key": "e4464f1e-bad8-4734-8b60-f3cd58c269f5",
+      "dependsOn": [
+        "c7d3c898-9baf-4982-beac-5514ba29fdc1"
+      ],
+      "type": "OPERATIONS",
+      "channelMeta": {
+        "id": "p1"
+      },
+      "operations": [
+        {
+          "context": {
+            "documentId": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+            "documentType": "lab/points-ledger",
+            "branch": "main",
+            "scope": "global",
+            "ordinal": 6
+          },
+          "operation": {
+            "index": 0,
+            "skip": 0,
+            "timestampUtcMs": "2026-12-20T16:53:01.710Z",
+            "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+            "error": null,
+            "deniedReason": null,
+            "id": "b395e4abbc11d08e3cf645d0c4225c71",
+            "action": {
+              "id": "01a2945e-f88e-761f-91c9-470c38061842",
+              "type": "ADD_ENTRY",
+              "timestampUtcMs": "2026-12-20T16:53:01.710Z",
+              "input": {
+                "id": "a",
+                "label": "x",
+                "points": 2
+              },
+              "scope": "global",
+              "context": {
+                "signer": {
+                  "app": {
+                    "key": "did:key:zDnaecvGBNVDhQCrs9r684dTAP2fHhpw4YWNCdsBWPS4jSZHp",
+                    "name": "TypeScript demo"
+                  },
+                  "user": {
+                    "address": "0xabc",
+                    "chainId": 1,
+                    "networkId": "eip155"
+                  },
+                  "signatures": [
+                    "1797785582, did:key:zDnaecvGBNVDhQCrs9r684dTAP2fHhpw4YWNCdsBWPS4jSZHp, v2:fv4EXTe29_Rb28k0I6k4VYG-XGexsnyzoNChTueJaCA, , 0x769e4477fddf4a4e6f1790771cf5f5cc5cc4bc7d7dd0a08e0957d6e69ad7ad8e23c6cadcc0118c5f7f1c4e9c8ea8974f51145ca37dfe2dcd79864d7794b0e8b9"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

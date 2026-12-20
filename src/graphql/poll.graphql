@@ -1,0 +1,34 @@
+query Pull($channel: String!, $received: Int!, $revision: String!) {
+  pollSyncEnvelopes(
+    channelId: $channel
+    outboxAck: $received
+    outboxLatest: $received
+    manifestRevision: $revision
+  ) {
+    ackOrdinal
+    hasMore
+    manifestRevision
+    peerManifestRevision
+    deadLetters { documentId jobId error errorType }
+    envelopes {
+      type
+      channelMeta { id }
+      operations {
+        context { documentId documentType branch scope ordinal }
+        operation {
+          id index skip timestampUtcMs hash error deniedReason
+          action {
+            id type input scope timestampUtcMs
+            context {
+              signer {
+                app { name key }
+                user { address networkId chainId }
+                signatures
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "powerhouse-rs-interop",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.2"
+  },
+  "dependencies": {
+    "@powerhousedao/reactor": "6.3.0-dev.30",
+    "@powerhousedao/reactor-api": "6.3.0-dev.30",
+    "@powerhousedao/shared": "6.3.0-dev.30",
+    "@renown/sdk": "6.3.0-dev.30",
+    "document-model": "6.3.0-dev.30",
+    "graphql": "^16.12.0",
+    "graphql-tag": "^2.12.6",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/ws": "^8",
+    "esbuild": "0.28.2",
+    "prettier": "3.10.3",
+    "typescript": "~5.9.3"
+  },
+  "scripts": {
+    "build:rust": "cargo build --locked --features embedded --target-dir target",
+    "build:wasm": "cargo build --locked -p ledger --release --target wasm32-unknown-unknown --target-dir target",
+    "bundle": "esbuild interop/embedded.ts --bundle --platform=browser --format=iife --global-name=PowerhouseModel --target=es2022 --minify --outfile=target/model.js",
+    "build": "npm run build:rust && npm run build:wasm && npm run bundle && node interop/definitions.ts",
+    "demo": "npm run build && node interop/demo.ts",
+    "demo:source": "npm run build && node interop/from-checkout.mjs",
+    "lab": "npm run build && node interop/lab.ts",
+    "check": "tsc --noEmit && prettier --check 'interop/*' && cargo fmt --all --check && cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+    "test": "npm run build && tsc --noEmit && cargo test --locked --workspace --all-features && cargo run --locked --example replica && node --test interop/*.test.ts && node interop/demo.ts"
+  }
+}
