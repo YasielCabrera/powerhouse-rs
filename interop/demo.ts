@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { cli, type External, type Snapshot } from "./peer.ts";
+import { bundleModel } from "./bundle.ts";
 import { verifyActionSignature } from "@powerhousedao/reactor";
 import { hashDocumentStateForScope, type PHDocument } from "document-model";
 import { Sprint } from "./sprint.ts";
@@ -243,7 +244,7 @@ async function existingModel(s: Server, dir: string) {
     filePath: "./interop/sprint.ts",
     exportName: "Sprint",
   });
-  const embedded = cli(file, "embedded");
+  const embedded = cli(file, { bundle: "target/model.js" });
   await (
     await s.write.execute(id, "main", [
       Sprint.actions.renameSprint({ name: "Sprint 📦" }),
@@ -309,26 +310,34 @@ async function existingModel(s: Server, dir: string) {
 // The source run mounts an unmodified code-first project from the checkout.
 async function projectModel(s: Server, dir: string, project: External) {
   const doc = await s.create("test/ledger");
-  const rust = cli(join(dir, "project.json"), project);
-  await rust("follow", s.driveId, doc.header.id);
-  const initial = await rust("sync", s.url);
+  const bundle = join(dir, "project.js");
+  await bundleModel(project.filePath, project.exportName, bundle);
+  const file = join(dir, "project.json");
+  const node = cli(file, project);
+  const embedded = cli(file, { bundle });
+  await node("follow", s.driveId, doc.header.id);
+  const initial = await node("sync", s.url);
   assert.equal(initial.global.total, 0);
-  await rust("edit", "ADD_AMOUNT", JSON.stringify({ amount: 21 }));
-  const before = await rust("show");
+  const before = await embedded(
+    "edit",
+    "ADD_AMOUNT",
+    JSON.stringify({ amount: 21 }),
+  );
   await assert.rejects(
-    rust("edit", "ADD_AMOUNT", JSON.stringify({ amount: -1 })),
+    embedded("edit", "ADD_AMOUNT", JSON.stringify({ amount: -1 })),
     /NegativeAmount/,
   );
   await assert.rejects(
-    rust("edit", "SET_NOTE", JSON.stringify({ note: "local" })),
+    node("edit", "SET_NOTE", JSON.stringify({ note: "local" })),
     /Undeclared global action/,
   );
-  assert.deepEqual(await rust("show"), before);
-  const sent = await rust("sync", s.url);
+  assert.deepEqual(await node("show"), before);
+  const sent = await node("sync", s.url);
   assert.equal(sent.global.total, 21);
   await matched(s, sent);
+  assert.equal((await embedded("show")).hash, sent.hash);
   console.log(
-    "PASS  Project module       mounted test/ledger from source, synced +21 and rejected -1",
+    "PASS  Project module       Node and QuickJS mounted test/ledger, synced +21 and rejected -1",
   );
 }
 

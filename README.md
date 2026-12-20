@@ -77,7 +77,16 @@ file="$(mktemp -d)/sprint.json"
 "$peer" --module ./interop/sprint.ts --export Sprint "$file" show
 ```
 
-For another project, pass a trusted package specifier or a Node-loadable file and its named, materialized export. Use compiled ESM if the project's TypeScript needs a build step. Repeat the host arguments on every invocation. The journal never chooses a path to execute. To prebundle another model, change the import and the `openModel` argument in [the bundle entry](interop/embedded.ts), then run `npm run bundle`.
+For another project, pass a trusted package specifier or a Node-loadable file and its named, materialized export. Use compiled ESM if the project's TypeScript needs a build step. Repeat the host arguments on every invocation. The journal never chooses a path to execute.
+
+To run another model inside QuickJS, pass the module, export name and an output name to [the bundler](interop/bundle.ts). This example writes `target/my-sprint.js` and replays the journal above.
+
+```sh
+npm run bundle -- ./interop/sprint.ts Sprint my-sprint
+"$peer" --bundle target/my-sprint.js "$file" show
+```
+
+Use a fresh checkpoint when switching to another model. The automatic build reserves `target/model.js` for the sprint demo.
 
 Use a single model version with object state and synchronous global operations. Every participating reactor must register the same model and version. The standard demo registers only its fixtures. [The source run](interop/from-checkout.mjs) shows how to add another project.
 
@@ -96,6 +105,6 @@ To run the live checks against Powerhouse source, point this optional command at
 npm run demo:source -- /path/to/powerhouse
 ```
 
-This adds a thirteenth check using an unmodified code-first project from the checkout. The default demo pins the released npm artifacts to `6.3.0-dev.30`.
+This adds a thirteenth check that runs an unmodified code-first project from the checkout in both Node and QuickJS. The default demo pins the npm artifacts to `6.3.0-dev.30`.
 
 See [the findings and compatibility limits](docs/interop.md) for the protocol, the tradeoffs and the remaining work for a full Rust reactor.

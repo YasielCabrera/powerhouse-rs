@@ -7,7 +7,7 @@ use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use uuid::Uuid;
 
 impl Model {
-    /// Evaluate a trusted IIFE with the interface exported by interop/embedded.ts.
+    /// Evaluate a trusted IIFE built with interop/bundle.ts.
     pub fn embedded(bundle: &str) -> Result<Self> {
         let runtime = Runtime::new()?;
         runtime.set_memory_limit(64 * 1024 * 1024);

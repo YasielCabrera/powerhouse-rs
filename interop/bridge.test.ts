@@ -18,7 +18,7 @@ test("a code-first checkpoint can switch hosts and catches a changed reducer has
     filePath: "./interop/sprint.ts",
     exportName: "Sprint",
   });
-  const embedded = cli(file, "embedded");
+  const embedded = cli(file, { bundle: "target/model.js" });
   const created = await node("create", "local");
   assert.equal(created.model, Sprint.definition.model.documentType);
   assert.deepEqual(
