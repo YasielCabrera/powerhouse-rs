@@ -10,9 +10,10 @@ mod validation;
 
 use async_trait::async_trait;
 pub use lease::Lease;
-pub use memory::{MemoryStore, Prepared};
+pub use memory::MemoryStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use thiserror::Error;
 
 pub const MAX_PAGE: u32 = 10_000;
@@ -361,7 +362,19 @@ pub trait Store: Send + Sync {
     }
     async fn head(&self) -> Result<u64>;
     async fn is_purged(&self, document_id: &str) -> Result<bool>;
+    /// The commit is durable when this returns.
     async fn commit(&self, batch: Commit) -> Result<Receipt>;
+    /// This store with its waiting commits: a commit returns before it is
+    /// durable, and reads see it. One write can then make many commits
+    /// durable. The caller must not tell anybody about such a commit before
+    /// `settle` returns. None if this store always writes at once.
+    fn ahead(&self) -> Option<Arc<dyn Store>> {
+        None
+    }
+    /// Wait until all commits before this call are durable.
+    async fn settle(&self) -> Result<()> {
+        Ok(())
+    }
     async fn export(&self) -> Result<Snapshot>;
     /// Restore a validated snapshot into an empty database.
     async fn restore(&self, snapshot: Snapshot) -> Result<()>;

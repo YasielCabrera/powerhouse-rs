@@ -166,6 +166,10 @@ export default function configure() {
 
 Everyone who can open the page can then use these controls on their own local store. The callback does not change permissions on a server. The database tab of the inspector shows no tables, because the Rust store does not have the schema of the TypeScript Reactor.
 
+### Many edits at the same time
+
+The worker writes edits that arrive together to the browser storage in groups. It reports an edit, and sends its event to the tabs, only after the group is in the storage. So an edit that the page saw as written is still there after the worker or the browser ends.
+
 ### When the workspace does not open
 
 | Message | Cause and action |

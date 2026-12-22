@@ -270,7 +270,7 @@ impl Reactor {
                 let Some(inner) = reactor.upgrade() else {
                     return;
                 };
-                let reactor = Reactor(inner, author.clone());
+                let reactor = Reactor(inner, author.clone(), crate::State::Durable);
                 match reactor.reload_parents(&index, &stale).await {
                     Ok(()) => {
                         let _ = index.release(&touched);

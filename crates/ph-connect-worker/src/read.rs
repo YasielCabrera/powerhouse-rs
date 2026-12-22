@@ -31,6 +31,18 @@ impl Service {
             .map(|event| event.as_ph_event())
             .unwrap_or(Value::Null))
     }
+    /// The documents that link to these.
+    pub(crate) async fn parents(&self, keys: &Value) -> Result<Value> {
+        let keys: Vec<DocumentKey> = serde_json::from_value(keys.clone())?;
+        let view = self.client.read();
+        let mut parents = std::collections::BTreeSet::new();
+        for key in keys {
+            for edge in view.sources(&key, None).await? {
+                parents.insert(DocumentKey::new(&edge.source_id, &key.branch));
+            }
+        }
+        Ok(json!(parents))
+    }
     pub(crate) fn view(&self, options: &Value) -> Result<View> {
         let local = self.client.reactor().subject();
         if let Some(subject) = options.get("subject").filter(|s| !s.is_null()) {
