@@ -149,3 +149,13 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/container.mjs
+      # The balancer needs only the source of the reference, not its build.
+      - name: Rust servers behind the TypeScript balancer
+        run: |
+          commit="$(jq -er '.reference.source | select(test("^[0-9a-f]{40}$"))' contracts/catalog.json)"
+          export PH_TS_SOURCE="$RUNNER_TEMP/powerhouse-reference"
+          git init --quiet "$PH_TS_SOURCE"
+          git -C "$PH_TS_SOURCE" fetch --quiet --depth 1 https://github.com/powerhouse-inc/powerhouse "$commit"
+          git -C "$PH_TS_SOURCE" checkout --quiet FETCH_HEAD
+          npm ci --ignore-scripts --no-audit --no-fund
+          node interop/balancer.mjs
