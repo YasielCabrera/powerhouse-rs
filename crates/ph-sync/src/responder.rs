@@ -64,7 +64,9 @@ impl SyncManager {
         &self,
         subject: &Subject,
         envelopes: &[Envelope],
-        peer_manifest_revision: Option<&str>,
+        // As in TypeScript, a client can send before it hears of a new manifest.
+        // Every operation is checked on its own.
+        _peer_manifest_revision: Option<&str>,
     ) -> Result<bool> {
         let id = &envelopes
             .first()
@@ -74,10 +76,6 @@ impl SyncManager {
         let _guard = self.lock(&Role::Serve.key(id)).await;
         let mut channel = self.load(Role::Serve, id).await?;
         self.authorize(&channel, subject)?;
-        ensure!(
-            peer_manifest_revision == Some(&self.manifest().revision),
-            "PEER_PROTOCOL_UNSUPPORTED: re-touch required"
-        );
         self.accept_page(&mut channel, envelopes).await?;
         Ok(true)
     }
@@ -97,8 +95,11 @@ impl SyncManager {
             peer_manifest_revision: channel.peer.as_ref().map(|m| m.revision.clone()),
             dead_letters: vec![],
         };
-        if input.manifest_revision != result.peer_manifest_revision {
-            // A stale request can learn both revisions, never advance mail.
+        if input.manifest_revision != result.peer_manifest_revision
+            && input.manifest_revision != channel.announced
+        {
+            // A stale request can learn both revisions, never advance mail. An
+            // announcement that was too old to replace the held one is current.
             return Ok(result);
         }
         channel.ack(input.outbox_ack)?;

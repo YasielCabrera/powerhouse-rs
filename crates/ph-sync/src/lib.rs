@@ -74,7 +74,10 @@ pub struct SyncManager {
 }
 impl SyncManager {
     pub fn new(reactor: Reactor) -> Self {
-        let manifest = Manifest::new(1, Some(reactor.identity().did().into()));
+        // A later start announces a later manifest, as in TypeScript. So peers
+        // hear when a feature is gone or another server took over the address.
+        let started = ph_wire::parse_millis(&ph_wire::timestamp()).unwrap_or(1);
+        let manifest = Manifest::new(started, Some(reactor.identity().did().into()));
         Self {
             reactor,
             manifest: Arc::new(manifest),
