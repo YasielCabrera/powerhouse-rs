@@ -259,6 +259,19 @@ impl Channel {
         self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         Ok(())
     }
+    /// The peer has received more than this channel ever sent, because this
+    /// store was replaced with an older or a new one. Send everything again,
+    /// after the positions that the peer knows. It skips the operations that it
+    /// has.
+    pub(crate) fn restart(&mut self, received: u64) {
+        // `visible` stays, because it tells which deletions to send.
+        self.outbox.clear();
+        self.catch_up.clear();
+        self.progress.scanned = 0;
+        self.progress.acknowledged = received;
+        self.progress.emitted = received;
+        self.progress.allocated = received;
+    }
     pub(crate) fn ack(&mut self, ordinal: u64) -> Result<()> {
         ensure!(
             ordinal <= self.progress.emitted,

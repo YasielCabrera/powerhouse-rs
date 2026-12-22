@@ -1,0 +1,255 @@
+// TypeScript clients keep their channel while the server behind the address is
+// replaced: with an older copy of its data, a new Rust server or a Rust server
+// after a TypeScript one.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { startConnect, startServer } from "./server.ts";
+import { Sprint } from "./sprint.ts";
+
+type Client = Awaited<ReturnType<typeof startConnect>>;
+type Rust = Awaited<ReturnType<typeof startRust>>;
+const dir = await mkdtemp(join(tmpdir(), "rs-replaced-"));
+const running = new Set<{ close: () => Promise<void> }>();
+const goal = (text: string) => Sprint.actions.setGoal({ goal: text });
+
+async function until(check: () => unknown, label: string, ms = 20_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    let cause: unknown;
+    try {
+      if (await check()) return;
+    } catch (error) {
+      cause = error;
+    }
+    if (Date.now() > end) throw new Error(`waiting for ${label}`, { cause });
+    await delay(50);
+  }
+}
+async function freePort() {
+  const socket = createServer().listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const address = socket.address();
+  assert(address && typeof address === "object");
+  socket.close();
+  await once(socket, "close");
+  return address.port;
+}
+function track<T extends { close: () => Promise<void> }>(peer: T): T {
+  const close = peer.close;
+  peer.close = async () => {
+    if (running.delete(peer)) await close();
+  };
+  running.add(peer);
+  return peer;
+}
+
+let configs = 0;
+async function startRust(data: string, port: number, peers: object[] = []) {
+  const path = join(dir, `server-${configs++}.json`);
+  const node = { dataDir: data, examples: true };
+  await writeFile(path, JSON.stringify({ node, server: { port }, peers }));
+  const proc = spawn(
+    process.env.PH_SWITCHBOARD ?? "target/debug/ph-switchboard",
+    ["--config", path],
+    {
+      stdio: ["ignore", "pipe", "inherit"],
+      env: { ...process.env, RUST_LOG: "error" },
+    },
+  );
+  const exit = once(proc, "exit");
+  const line = await Promise.race([
+    once(createInterface({ input: proc.stdout }), "line"),
+    exit.then(() => {
+      throw new Error("the Rust server did not start");
+    }),
+  ]);
+  const { url }: { url: string } = JSON.parse(line[0]);
+  const graphql = url + "/graphql/r";
+  async function query(query: string, variables: object = {}) {
+    const response = await fetch(graphql, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+    const { data, errors } = await response.json();
+    if (errors) throw new Error(JSON.stringify(errors));
+    return data;
+  }
+  return track({
+    url: graphql,
+    async create(type: string, parent?: string): Promise<string> {
+      const created = await query(
+        `mutation($type:String!,$parent:String){
+          createEmptyDocument(documentType:$type,parentIdOrSlug:$parent){id}}`,
+        { type, parent },
+      );
+      return created.createEmptyDocument.id;
+    },
+    async setGoal(id: string, text: string) {
+      await query(
+        `mutation($id:String!,$actions:[JSONObject!]!){
+          mutateDocument(documentIdentifier:$id,actions:$actions){id}}`,
+        { id, actions: [goal(text)] },
+      );
+    },
+    async goal(id: string): Promise<unknown> {
+      const found = await query(
+        `query($id:String!){document(idOrSlug:$id){document{state}}}`,
+        { id },
+      );
+      return found.document?.document.state.global.goal;
+    },
+    async close() {
+      proc.kill("SIGTERM");
+      const [code] = await exit;
+      assert.equal(code, 0, "exit code of the Rust server");
+    },
+  });
+}
+
+const goalAt = async (client: Client, id: string) =>
+  Reflect.get((await client.read.get(id)).state, "global").goal;
+/** Counts the operations of a document in the client that are in effect. */
+async function operations(client: Client, id: string) {
+  const ids: string[] = [];
+  const pages = await client.module.reactor.getOperations(id);
+  for (const { results } of Object.values(pages)) {
+    // A late operation appends the later ones again. Its skip names how many
+    // of the earlier copies it replaces.
+    let next = Infinity;
+    for (const op of results.toReversed()) {
+      if (op.index > next) continue;
+      ids.push(op.id);
+      next = op.index - op.skip - 1;
+    }
+  }
+  assert.equal(new Set(ids).size, ids.length, "an operation was applied twice");
+  return ids.length;
+}
+/** Both peers receive the next edit of the other one. */
+async function talk(client: Client, server: Rust, id: string, name: string) {
+  const before = await operations(client, id);
+  await server.setGoal(id, name + " by the server");
+  await until(
+    async () => (await goalAt(client, id)) === name + " by the server",
+    name + ": the edit of the server",
+  );
+  await (
+    await client.write.execute(id, "main", [goal(name)])
+  ).readable;
+  await until(
+    async () => (await server.goal(id)) === name,
+    name + ": the edit of the client",
+  );
+  assert.equal(await operations(client, id), before + 2);
+  const channel = client.channel();
+  await until(() => channel.outbox.items.length === 0, name + ": the outbox");
+  assert.deepEqual(channel.deadLetter.items, []);
+  assert.equal(channel.getConnectionState().state, "connected");
+}
+/** Fill the store of a new Rust server from another server. */
+async function replicate(data: string, url: string, drive: string, id: string) {
+  // An empty store needs its own channel. The operations of another one can
+  // be confirmed already.
+  const peers = [{ id: `copy-${configs}`, url, drive, intervalMs: 50 }];
+  const copy = await startRust(data, 0, peers);
+  await until(() => copy.goal(id).then((g) => g !== undefined), "the copy");
+  await copy.close();
+}
+
+async function restoredAndNew() {
+  const port = await freePort();
+  const data = join(dir, "data");
+  const [backup, fresh, replica] = ["backup", "fresh", "replica"].map((name) =>
+    join(dir, name),
+  );
+  let server = await startRust(data, port);
+  const drive = await server.create("lab/drive");
+  const id = await server.create("lab/sprint", drive);
+  await server.setGoal(id, "in the backup");
+  await server.close();
+  await cp(data, backup, { recursive: true });
+
+  server = await startRust(data, port);
+  const connect = () =>
+    startConnect(server.url, drive, [], undefined, [], false, replica);
+  let client = track(await connect());
+  for (let n = 0; n < 5; n++) await server.setGoal(id, "after the backup " + n);
+  await until(
+    async () => (await goalAt(client, id)) === "after the backup 4",
+    "the first download",
+  );
+  await talk(client, server, id, "before");
+
+  await server.close();
+  server = await startRust(backup, port);
+  await talk(client, server, id, "older copy");
+  console.log("PASS  A TypeScript client after its server got an older copy");
+
+  await replicate(fresh, server.url, drive, id);
+  await server.close();
+  server = await startRust(fresh, port);
+  await talk(client, server, id, "new server");
+  console.log("PASS  A TypeScript client after a new server took the address");
+
+  // The saved position of the client is ahead of the backup again.
+  await client.close();
+  await server.close();
+  await rm(data, { recursive: true });
+  const older = join(dir, "older");
+  await replicateFrom(backup, older, drive, id);
+  server = await startRust(older, port);
+  client = track(await connect());
+  await talk(client, server, id, "opened again");
+  console.log("PASS  The same after the client is closed and opened again");
+  await client.close();
+  await server.close();
+}
+async function replicateFrom(
+  from: string,
+  to: string,
+  drive: string,
+  id: string,
+) {
+  const source = await startRust(from, 0);
+  await replicate(to, source.url, drive, id);
+  await source.close();
+}
+
+async function afterTypeScript() {
+  const ts = track(await startServer());
+  const id = (await ts.create("lab/sprint")).header.id;
+  await (
+    await ts.write.execute(id, "main", [goal("TypeScript")])
+  ).readable;
+  const client = track(await startConnect(ts.url, ts.driveId));
+  await until(
+    async () => (await goalAt(client, id)) === "TypeScript",
+    "the TypeScript server",
+  );
+  const data = join(dir, "takeover");
+  await replicate(data, ts.url, ts.driveId, id);
+  await ts.close();
+  const server = await startRust(data, Number(new URL(ts.url).port));
+  await talk(client, server, id, "takeover");
+  console.log("PASS  A TypeScript client after Rust replaced its server");
+  await client.close();
+  await server.close();
+}
+
+const parts = { restoredAndNew, afterTypeScript };
+try {
+  const only = process.argv[2];
+  for (const [name, part] of Object.entries(parts))
+    if (!only || only === name) await part();
+} finally {
+  for (const peer of [...running]) await peer.close().catch(() => {});
+  await rm(dir, { recursive: true, force: true });
+}

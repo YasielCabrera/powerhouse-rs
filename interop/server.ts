@@ -73,6 +73,7 @@ async function build(
   session?: Session,
   manifests: Manifests = [],
   indexDrives = session?.indexDrives ?? false,
+  directory?: string,
 ) {
   const keys =
     session?.keys ??
@@ -137,29 +138,31 @@ async function build(
     .withReactorBuilder(source)
     .withSigner(signer);
   let driveNodes: DriveNodeView | undefined;
-  if (indexDrives) {
-    const db = new Kysely<unknown>({
-      dialect: new PGliteDialect(new PGlite()),
-    });
-    source
-      .withKysely(db as Parameters<ReactorBuilder["withKysely"]>[0])
-      .withReadModelFactory(
-        async ({
+  const db =
+    indexDrives || directory
+      ? new Kysely<unknown>({
+          dialect: new PGliteDialect(new PGlite(directory)),
+        })
+      : undefined;
+  if (db) source.withKysely(db as Parameters<ReactorBuilder["withKysely"]>[0]);
+  if (db && indexDrives) {
+    source.withReadModelFactory(
+      async ({
+        operationIndex,
+        writeCache,
+        processorManagerConsistencyTracker,
+      }) => {
+        const processor = new NodeProcessor(
+          db,
+          REACTOR_SCHEMA,
           operationIndex,
           writeCache,
           processorManagerConsistencyTracker,
-        }) => {
-          const processor = new NodeProcessor(
-            db,
-            REACTOR_SCHEMA,
-            operationIndex,
-            writeCache,
-            processorManagerConsistencyTracker,
-          );
-          await processor.init();
-          return processor;
-        },
-      );
+        );
+        await processor.init();
+        return processor;
+      },
+    );
     driveNodes = new DriveNodeView(
       db.withSchema(REACTOR_SCHEMA) as Kysely<ReactorDriveDatabase>,
     );
@@ -182,6 +185,8 @@ export async function startConnect(
   session?: Session,
   manifests: Manifests = [],
   indexDrives?: boolean,
+  // Where to keep the replica. A second start in it resumes the saved channel.
+  directory?: string,
 ) {
   const peer = await build(
     ChannelScheme.CONNECT,
@@ -189,23 +194,28 @@ export async function startConnect(
     session,
     manifests,
     indexDrives,
+    directory,
   );
+  const syncManager = peer.reactorModule!.syncModule!.syncManager;
   try {
-    await peer.reactorModule!.syncModule!.syncManager.add(
-      "switchboard",
-      DriveCollectionId.forDrive(drive),
-      {
-        type: "gql",
-        parameters: { url, pollIntervalMs: 50, retryBaseDelayMs: 100 },
-      },
-      // Connect needs the parent relationship to route its writes back to this drive.
-      { documentId: [], scope: [], branch: "main" },
-    );
+    const saved = syncManager.list().some((r) => r.meta.name === "switchboard");
+    if (!saved)
+      await syncManager.add(
+        "switchboard",
+        DriveCollectionId.forDrive(drive),
+        {
+          type: "gql",
+          parameters: { url, pollIntervalMs: 50, retryBaseDelayMs: 100 },
+        },
+        // Connect needs the parent relationship to route its writes back to this drive.
+        { documentId: [], scope: [], branch: "main" },
+      );
     return {
       read: peer.read,
       write: peer.write,
       module: peer.reactorModule!,
       driveNodes: peer.driveNodes,
+      channel: () => syncManager.getByName("switchboard").channel,
       close: () => shutdown(peer),
     };
   } catch (error) {

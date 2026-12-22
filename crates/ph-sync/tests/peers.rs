@@ -170,7 +170,7 @@ async fn lost_push_response_then_reopen_sqlite() -> Result<()> {
 }
 
 #[tokio::test]
-async fn held_documents_resume_with_fresh_positions_and_stale_ack_is_bounded() -> Result<()> {
+async fn held_documents_resume_with_fresh_positions_and_a_later_ack_restarts() -> Result<()> {
     let (host, a) = app()?;
     let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
     let file = host
@@ -214,7 +214,12 @@ async fn held_documents_resume_with_fresh_positions_and_stale_ack_is_bounded() -
     );
     poll.outbox_ack = 999;
     poll.outbox_latest = 999;
-    assert!(a.poll(&user(), poll.clone()).await.is_err());
+    // This server never sent that position, so another one did. Everything is
+    // sent again, after the positions that the client knows.
+    let page = a.poll(&user(), poll.clone()).await?;
+    let positions = page.envelopes.iter().flat_map(|e| e.rows());
+    let positions: Vec<_> = positions.map(|r| r.context.ordinal).collect();
+    assert_eq!(positions, [1000, 1001]);
     assert_eq!(a.load(Role::Serve, "m").await?.info().pending, 5);
     poll.outbox_ack = 0;
     poll.outbox_latest = 0;
