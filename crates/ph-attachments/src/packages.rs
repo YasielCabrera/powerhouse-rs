@@ -2,6 +2,7 @@
 //! store path crosses the extension boundary. Each read is authorized using
 //! the caller's current scopes and an applied, typed document reference.
 use super::*;
+use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ph_api::{PackageService, RequestContext, Value, async_trait};
 use ph_sdk::DocumentKey;

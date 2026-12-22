@@ -350,6 +350,8 @@ pub struct Attachments {
     pub signing_secret_env: String,
     pub download_ttl_seconds: u32,
     pub reservation_ttl_seconds: u32,
+    /// Reservations that one account can have open. 0 turns the limit off.
+    pub max_open_reservations: u32,
 }
 impl Default for Attachments {
     fn default() -> Self {
@@ -362,6 +364,7 @@ impl Default for Attachments {
             signing_secret_env: "PH_ATTACHMENT_URL_SIGNING_SECRET".into(),
             download_ttl_seconds: 3600,
             reservation_ttl_seconds: 3600,
+            max_open_reservations: 1000,
         }
     }
 }

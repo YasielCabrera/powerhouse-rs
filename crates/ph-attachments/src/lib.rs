@@ -2,6 +2,7 @@
 //! and content-addressed storage. A hash identifies bytes, never a read grant.
 mod archive;
 pub use archive::is_unusable;
+mod claims;
 mod folder;
 pub use folder::{create_private, is_open_to_others, open_folder_warning};
 mod http;
@@ -14,7 +15,7 @@ pub use replica::{Replica, TransferMode, TransferReport};
 pub use s3::S3Config;
 mod staging;
 mod transfer;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 pub use http::{Routes, router};
@@ -60,8 +61,12 @@ pub struct Service {
     direct: Option<s3::direct::Direct>,
     replication: Arc<std::sync::Mutex<std::collections::BTreeMap<String, TransferReport>>>,
     fetching: Arc<std::sync::atomic::AtomicUsize>,
+    claimed: Arc<tokio::sync::OnceCell<()>>,
+    admission: Arc<[tokio::sync::Mutex<()>; 32]>,
     pub max_bytes: u64,
     pub ttl_seconds: u32,
+    /// Reservations that one account can have open, or 0 for any number.
+    pub max_open_reservations: u32,
 }
 
 impl Service {
@@ -88,8 +93,11 @@ impl Service {
             direct: None,
             replication: Default::default(),
             fetching: Default::default(),
+            claimed: Default::default(),
+            admission: Default::default(),
             max_bytes: 256 * 1024 * 1024,
             ttl_seconds: 3600,
+            max_open_reservations: 1000,
         }
     }
     pub fn memory(reactor: Reactor) -> Self {
@@ -158,30 +166,24 @@ impl Service {
             expires_at_utc: millis_iso(now + i64::from(self.ttl_seconds) * 1000)?,
             options,
         };
+        let pending = Pending {
+            owner: user.clone(),
+            direct,
+            reservation,
+        };
+        let id = &pending.reservation.reservation_id;
         let mut commit = Commit::default();
-        commit
-            .guard(RESERVATION, &reservation.reservation_id, 0)
-            .put(
-                RESERVATION,
-                &reservation.reservation_id,
-                json!(Pending {
-                    owner: user.clone(),
-                    direct,
-                    reservation: reservation.clone()
-                }),
-            );
+        commit.guard(RESERVATION, id, 0);
+        pending.save(&mut commit);
         #[cfg(feature = "s3")]
         if direct {
-            commit.put(
-                s3::direct::CLEANUP,
-                &reservation.reservation_id,
-                json!(reservation.expires_at_utc),
-            );
+            let expires = &pending.reservation.expires_at_utc;
+            commit.put(s3::direct::CLEANUP, id, json!(expires));
         }
-        self.reactor.store().commit(commit).await?;
-        Ok(reservation)
+        self.admit(&pending, commit).await?;
+        Ok(pending.reservation)
     }
-    async fn pending(&self, user: &Subject, id: &str) -> Result<(u64, Reservation)> {
+    async fn pending(&self, user: &Subject, id: &str) -> Result<(u64, Pending)> {
         let record = self.reactor.store().get(RESERVATION, id).await?;
         let stored: Pending = serde_json::from_value(record.value.ok_or(Error::Missing)?)?;
         ensure!(
@@ -190,17 +192,16 @@ impl Service {
                     > self.reactor.store().now_ms().await? as i64,
             Error::Missing
         );
-        Ok((record.revision, stored.reservation))
+        Ok((record.revision, stored))
     }
     pub async fn reservation(&self, user: &Subject, id: &str) -> Result<Reservation> {
-        Ok(self.pending(user, id).await?.1)
+        Ok(self.pending(user, id).await?.1.reservation)
     }
     pub async fn cancel(&self, user: &Subject, id: &str) -> Result<()> {
-        let (revision, _) = self.pending(user, id).await?;
+        let (revision, pending) = self.pending(user, id).await?;
         let mut commit = Commit::default();
-        commit
-            .guard(RESERVATION, id, revision)
-            .delete(RESERVATION, id);
+        commit.guard(RESERVATION, id, revision);
+        pending.remove(&mut commit);
         self.reactor.store().commit(commit).await?;
         Ok(())
     }
@@ -215,6 +216,7 @@ impl Service {
                 .scan(RESERVATION, "", after.as_deref(), 512)
                 .await?;
             let done = page.len() < 512;
+            self.claim_page(&page).await?;
             for record in page {
                 after = Some(record.key.clone());
                 let pending: Pending = serde_json::from_value(record.value)?;
@@ -222,7 +224,7 @@ impl Service {
                 if pending.direct
                     && self.direct.is_some()
                     && self
-                        .finish_direct(&pending.reservation, record.revision)
+                        .finish_direct(&pending, record.revision)
                         .await?
                         .is_some()
                 {
@@ -231,9 +233,8 @@ impl Service {
                 }
                 if parse_millis(&pending.reservation.expires_at_utc)? <= now {
                     let mut commit = Commit::default();
-                    commit
-                        .guard(RESERVATION, &record.key, record.revision)
-                        .delete(RESERVATION, &record.key);
+                    commit.guard(RESERVATION, &record.key, record.revision);
+                    pending.remove(&mut commit);
                     match self.reactor.store().commit(commit).await {
                         Err(e) if e.is_conflict() => continue,
                         Err(e) => return Err(e.into()),
@@ -242,6 +243,7 @@ impl Service {
                 }
             }
             if done {
+                self.sweep_claims(now).await?;
                 #[cfg(feature = "s3")]
                 if self.direct.is_some() {
                     self.cleanup_incoming(now).await?;
@@ -270,7 +272,8 @@ impl Service {
         body: impl Stream<Item = Result<Bytes>> + Send,
         created: Option<String>,
     ) -> Result<Upload> {
-        let (rev, r) = self.pending(user, id).await?;
+        let (rev, pending) = self.pending(user, id).await?;
+        let r = &pending.reservation;
         let mut staged = self.stage();
         let staging = staged.path.clone();
         let mut writer = self.writer(&staged);
@@ -332,9 +335,9 @@ impl Service {
         let now = timestamp();
         let header = Header {
             hash: hash.clone(),
-            mime_type: r.options.mime_type,
-            file_name: r.options.file_name,
-            extension: r.options.extension,
+            mime_type: r.options.mime_type.clone(),
+            file_name: r.options.file_name.clone(),
+            extension: r.options.extension.clone(),
             size_bytes: total,
             status: Status::Available,
             source: source.into(),
@@ -342,9 +345,10 @@ impl Service {
             last_accessed_at_utc: now,
             expires_at_utc: None,
         };
-        self.publish(id, rev, header).await
+        self.publish(&pending, rev, header).await
     }
-    async fn publish(&self, id: &str, rev: u64, header: Header) -> Result<Upload> {
+    async fn publish(&self, pending: &Pending, rev: u64, header: Header) -> Result<Upload> {
+        let id = &pending.reservation.reservation_id;
         let hash = header.hash.clone();
         let reference = reference(&hash)?;
         for _ in 0..8 {
@@ -359,8 +363,8 @@ impl Service {
             commit
                 .guard(RESERVATION, id, rev)
                 .guard(HEADER, &hash, existing.revision)
-                .put(HEADER, &hash, json!(selected))
-                .delete(RESERVATION, id);
+                .put(HEADER, &hash, json!(selected));
+            pending.remove(&mut commit);
             match self.reactor.store().commit(commit).await {
                 Err(e) if e.is_conflict() => {
                     let pending = self.reactor.store().get(RESERVATION, id).await?;
@@ -397,50 +401,8 @@ impl Service {
         {
             return Ok(header.clone());
         }
-        let now = self.reactor.store().now_ms().await? as i64;
-        let mut after = None;
-        let mut pending = None;
-        loop {
-            let page = self
-                .reactor
-                .store()
-                .scan(RESERVATION, "", after.as_deref(), 512)
-                .await?;
-            let done = page.len() < 512;
-            for record in page {
-                after = Some(record.key);
-                let v: Pending = serde_json::from_value(record.value)?;
-                let r = v.reservation;
-                #[cfg(feature = "s3")]
-                if v.direct
-                    && self.direct.is_some()
-                    && r.options.client_hash.as_deref() == Some(hash)
-                    && let Some(header) = self.finish_direct(&r, record.revision).await?
-                {
-                    return Ok(header);
-                }
-                if r.options.client_hash.as_deref() == Some(hash)
-                    && parse_millis(&r.expires_at_utc)? > now
-                    && pending.is_none()
-                {
-                    pending = Some(Header {
-                        hash: hash.into(),
-                        file_name: r.options.file_name,
-                        mime_type: r.options.mime_type,
-                        extension: r.options.extension,
-                        size_bytes: r.options.size_bytes.context("invalid reservation")?,
-                        source: "local".into(),
-                        status: Status::Pending,
-                        created_at_utc: r.created_at_utc.clone(),
-                        last_accessed_at_utc: r.created_at_utc,
-                        expires_at_utc: Some(r.expires_at_utc),
-                    });
-                }
-            }
-            if done {
-                return pending.or(current).ok_or(Error::Missing.into());
-            }
-        }
+        let announced = self.announced(hash).await?;
+        announced.or(current).ok_or(Error::Missing.into())
     }
     /// Host-only bytes. The HTTP adapter separately requires an authorized,
     /// typed document reference on each request, including HEAD.
