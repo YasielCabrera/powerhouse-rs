@@ -128,6 +128,48 @@ switchboard.example.org {
 - Do not publish port 4001 on a public address, so that nobody goes around the proxy.
 - To try it without a public name, use `switchboard.localhost` and `connect.localhost`. Caddy then makes a certificate that your browser does not know.
 
+## Spread drives over several servers
+
+One server holds a drive with all its documents. For more capacity, run several servers with a store each, and put the [load balancer of TypeScript](https://github.com/powerhouse-inc/powerhouse/tree/9d50bea2271f1350df2ad9ae87afeef76e9be629/apps/switchboard-lb) in front of them. It works with Rust servers without a change to its code. It selects a server from the `Drive-Id` header, so requests for one drive always reach the same server.
+
+1. Give each server its own database and data directory. Two servers of one store do not share the work: [the second one only waits](operations.md#one-writer-for-each-store).
+2. List the servers in `conf/upstreams.conf` of the balancer, with `max_fails=0`. The balancer sends the name `switchboards` in the `Host` header. A Rust server accepts it, because it has no dot. Set `server.allowedHosts` if you use another name with a dot.
+3. Set `PH_SWITCHBOARD_PUBLIC_URL` of each server to the address of the balancer, or to an address of its own [if you use webhooks, attachments or drive links](#what-the-balancer-sends-where).
+4. Send `Drive-Id` with every GraphQL request about a drive. To create a drive, choose its ID first and send `createDocument` with that ID in the document and in the header. The balancer then selects the server that keeps the drive. `newDocument()` of the TypeScript client makes the document. For `powerhouse/reactor-drive` it writes `toVersion: 0` in the second operation, and a Rust server refuses that: set it to the version in the state, 1.
+
+### What the balancer sends where
+
+| Request | Result |
+| --- | --- |
+| `/graphql` with `Drive-Id` | The server of the drive answers. If that server does not have the drive, it answers 421 with `{"error":"wrong-shard"}` |
+| `/graphql` without `Drive-Id` | All these requests reach one server, which knows only its own drives |
+| `/graphql/stream` with `Drive-Id` | As `/graphql`. Browsers can use it for live changes |
+| `/graphql/subscriptions` | **All WebSockets reach one server.** The balancer does not read `Drive-Id` here |
+| `/d/{drive}` | One server answers for all drives, so a link to a drive of another server gets 404 |
+| `/webhooks/{token}` | The token selects the server, not the drive. A server knows only the tokens of its own store, so **a delivery can reach the wrong server and get 404** |
+| `/api`, the routes of packages | `Drive-Id` selects the server. Without it, each request reaches any server |
+| `/workflows`, `/attachments`, `/mcp`, `/explorer` | The balancer has no route for them and answers 404 |
+
+To send each WebSocket to the server of its drive, add this line to the location `/graphql/subscriptions` in `conf/routes.conf`:
+
+```nginx
+rewrite_by_lua_block { require("route").from_header() }
+```
+
+Rust clients send `Drive-Id` when they open a WebSocket. A browser cannot set this header, so use `/graphql/stream` there.
+
+For webhooks, give each server a public address that does not go through the balancer, and set it as `PH_SWITCHBOARD_PUBLIC_URL` of that server. Drive links and attachment links then use this address too.
+
+**Use `/ready` to find a server that stops.** The balancer asks each server for `/health`, which answers 200 until the process ends and also during a wait for the store. `/ready` answers 503 in both cases. The balancer shows the result on its status page only: it keeps sending requests to a server that is down, and never moves a drive to another server.
+
+- If the host refuses the connection, the client gets 503 at once.
+- If the host does not answer at all, each request first waits for the connect timeout of nginx, 60 seconds by default. Set `proxy_connect_timeout` in the balancer to shorten it.
+- `/health` of the balancer does not describe the servers.
+
+**Adding or removing a server changes the server of some drives.** The balancer moves no data. Move those drives [to their new server](operations.md#move-one-collection-between-servers) first.
+
+[A check](../interop/balancer.mjs) runs two Rust servers behind the balancer. It tests GraphQL, streams, WebSockets, drive links, missing routes and a stopped server. It does not test webhooks or package routes.
+
 ## Connect on another address
 
 The compose file sets both sides of the connection. If you change one address, change its pair:
