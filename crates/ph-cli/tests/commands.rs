@@ -123,6 +123,25 @@ fn restart_apply_restore_and_verify() {
     assert!(!invoke(&db, &["export", id, export]).status.success());
     let recovered = ph(&root.path().join("import"), &["import", export]);
     assert_eq!(recovered["state"]["global"], doc["state"]["global"]);
+    assert_eq!(recovered["rejectedOperations"], 0);
+}
+
+#[test]
+fn an_archive_with_a_rejected_operation_imports_and_counts_it() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("source");
+    let sprint = ph(&db, &["create", "lab/sprint", "Plan"]);
+    let id = sprint["header"]["id"].as_str().unwrap();
+    ph(&db, &["apply", id, "SET_GOAL", r#"{"goal":"Kept"}"#]);
+    // The operation stays in the history, although the command reports it.
+    invoke(&db, &["apply", id, "COMPLETE_TASK", r#"{"id":"missing"}"#]);
+    let archive = root.path().join("sprint.phd");
+    let archive = archive.to_str().unwrap();
+    ph(&db, &["export", id, archive]);
+    let imported = ph(&root.path().join("target"), &["import", archive]);
+    assert_eq!(imported["header"]["id"], id);
+    assert_eq!(imported["state"]["global"]["goal"], "Kept");
+    assert_eq!(imported["rejectedOperations"], 1);
 }
 
 #[test]

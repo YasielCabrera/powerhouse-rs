@@ -1,9 +1,9 @@
-use crate::{Admission, Client, Document, DocumentKey, OperationFilter, WriteHandle};
+use crate::{Admission, Client, Document, DocumentKey, OperationFilter, Outcome, WriteHandle};
 use anyhow::{Context, Result, ensure};
 use ph_wire::{Operation, expand_signatures, normalize_signatures};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::{Cursor, Read, Write},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -14,6 +14,15 @@ pub struct Archive {
     pub initial_state: Value,
     pub state: Option<Value>,
     pub operations: BTreeMap<String, Vec<Operation>>,
+}
+
+/// The result of an import.
+#[derive(Clone, Debug)]
+pub struct Imported {
+    pub document: Document,
+    /// How many operations of the history had no effect, because a reducer or
+    /// an access rule refused them. Each one keeps its reason.
+    pub rejected: usize,
 }
 
 impl Archive {
@@ -166,18 +175,21 @@ impl Client {
             )
             .await
     }
-    pub async fn import_bytes(&self, bytes: &[u8]) -> Result<Document> {
-        let archive = Archive::decode(bytes)?;
-        let rejected: HashSet<_> = archive
-            .operations
-            .values()
-            .flatten()
-            .filter(|row| row.error.is_some())
-            .map(|row| row.id.clone())
-            .collect();
-        let handle = self.import(archive).await?;
+    /// Store the document of an archive. An action that its reducer or an access
+    /// rule refused is a normal part of a history, so it is no failure here.
+    pub async fn import_bytes(&self, bytes: &[u8]) -> Result<Imported> {
+        let handle = self.import(Archive::decode(bytes)?).await?;
         let job = handle.readable().await?;
-        job.ensure_applied_except(|id| rejected.contains(id))?;
-        self.read().require(&handle.key).await
+        job.ensure_success()?;
+        let outcomes = job
+            .result
+            .iter()
+            .flat_map(|result| result.outcomes.values());
+        Ok(Imported {
+            rejected: outcomes
+                .filter(|outcome| !matches!(outcome, Outcome::Applied))
+                .count(),
+            document: self.read().require(&handle.key).await?,
+        })
     }
 }

@@ -175,18 +175,11 @@ impl Job {
         Ok(())
     }
     pub fn ensure_applied(&self) -> Result<()> {
-        self.ensure_applied_except(|_| false)
-    }
-    /// An imported history can hold actions that its own reducer rejected.
-    /// `rejected` tells whether an operation ID is one of them.
-    pub fn ensure_applied_except(&self, rejected: impl Fn(&str) -> bool) -> Result<()> {
         self.ensure_success()?;
-        for (id, outcome) in self.result.iter().flat_map(|r| &r.outcomes) {
+        for outcome in self.result.iter().flat_map(|r| r.outcomes.values()) {
             match outcome {
                 Outcome::Denied { reason } => bail!(Fault::ACTION_DENIED.because(reason)),
-                Outcome::ReducerError { message, .. } if !rejected(id) => {
-                    bail!(Fault::REDUCER.because(message))
-                }
+                Outcome::ReducerError { message, .. } => bail!(Fault::REDUCER.because(message)),
                 _ => (),
             }
         }

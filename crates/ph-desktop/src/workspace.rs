@@ -630,7 +630,10 @@ impl Workspace {
                     tokio::fs::metadata(&path).await?.len() <= ph_sdk::MAX_ARCHIVE_BYTES,
                     "archive too large"
                 );
-                let doc = c.import_bytes(&tokio::fs::read(path).await?).await?;
+                let doc = c
+                    .import_bytes(&tokio::fs::read(path).await?)
+                    .await?
+                    .document;
                 if prefs.drive.is_some() && !is_drive(&doc.header.document_type) {
                     self.drive()?.add(&doc, prefs.folder.as_deref()).await?;
                 }

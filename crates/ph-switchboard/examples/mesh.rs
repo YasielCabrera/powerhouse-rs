@@ -167,7 +167,7 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
         }
         "import" => {
             let bytes = std::fs::read(field("path")?)?;
-            Ok(json!(c.import_bytes(&bytes).await?.header.id))
+            Ok(json!(c.import_bytes(&bytes).await?.document.header.id))
         }
         "delete" => Ok(json!(c.delete(&key()?, Propagation::Orphan).await?)),
         "purge" => {
