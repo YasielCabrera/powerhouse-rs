@@ -172,10 +172,6 @@ impl Run {
         self.start_mode(options, None).await
     }
     async fn start_mode(&self, options: &crate::Options, dev: Option<&Dev>) -> Result<()> {
-        ensure!(
-            options.config.is_none() && options.switchboard_config.is_none(),
-            "ph-rs run uses the selected host configuration"
-        );
         let (export, deployment) = self.load()?;
         let root = self.control.base()?;
         let records = Records::new(&root, &export.project.name);
@@ -189,7 +185,7 @@ impl Run {
             .map(|dev| dev.prepare(&export, &deployment, &work))
             .transpose()?;
         let site = match &deployment.connect {
-            Some(cfg) => Some(self.site(cfg, &work, &options.package)?),
+            Some(cfg) => Some(self.site(cfg, &work, &options.shared.package)?),
             None => {
                 ensure!(
                     self.app.is_none() && self.connect.is_none(),

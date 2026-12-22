@@ -216,14 +216,6 @@ pub struct Build {
 impl Build {
     pub fn build(&self, options: &crate::Options) -> Result<Value> {
         ensure!(
-            options.config.is_none()
-                && options.switchboard_config.is_none()
-                && !options.memory
-                && options.hypercore.is_none()
-                && options.postgres_env.is_none(),
-            "ph-rs build takes storage and service policy from the host"
-        );
-        ensure!(
             !self.run.check && (self.run.port.is_none() || self.tauri),
             "--port needs --tauri for packaging. Use ph-rs dev --check for launch checks"
         );
@@ -272,7 +264,7 @@ impl Build {
         } else {
             None
         };
-        let (site, bundle) = self.run.site(&config, &work, &options.package)?;
+        let (site, bundle) = self.run.site(&config, &work, &options.shared.package)?;
         if let Some(shell) = &shell {
             shell.check_site(&bundle)?;
         }
@@ -287,7 +279,7 @@ impl Build {
             })
             .transpose()?;
         let packages = if services.is_some() {
-            options.package.as_slice()
+            options.shared.package.as_slice()
         } else {
             &[]
         };
@@ -300,7 +292,7 @@ impl Build {
             services,
         };
         let mut result =
-            installer.build_with_shell(packages, options.no_examples, shell.as_ref())?;
+            installer.build_with_shell(packages, options.shared.no_examples, shell.as_ref())?;
         result["notices"] = json!(deployment.notices);
         Ok(result)
     }

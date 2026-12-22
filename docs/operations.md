@@ -207,6 +207,24 @@ A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` se
 
 `ph-rs --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file.
 
+A `ph-rs` command accepts only the runtime options that it uses, before or after its name. Any other option is an error, for example `--data-dir` with `ph-rs new`. `ph-rs COMMAND --help` lists the options of a command:
+
+| Commands | Runtime options |
+| --- | --- |
+| `serve` | All options except `--branch` |
+| `run`, `dev` | As `serve`, without `--config` and `--switchboard-config`. The host file has these settings |
+| `doctor`, `import`, `backup`, `channels`, `rebuild`, `compact`, `processors`, `token` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
+| `create`, `get`, `list`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename`, `duplicate`, `delete`, `drive`, `access`, `export`, `sync` | The same options and `--branch` |
+| `restore`, `hypercore import` | The options of `doctor` without `--memory` |
+| `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
+| `models`, `inspect`, `bindings`, `cases` | The settings file and the model options |
+| `identity` | The settings file and `--data-dir` |
+| `connect build`, `host import` | `--package` |
+| `build`, `bundle` | `--package` and `--no-examples` |
+| `new`, `generate`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |
+
+The settings file is `--config` or `--switchboard-config`. Repeat `--package` on one side of the command name. Values on both sides are not combined, and the later side counts.
+
 ### Where a server reads its settings
 
 A server combines these layers. Each layer wins over the layers above it in the table.

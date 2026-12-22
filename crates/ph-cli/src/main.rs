@@ -16,6 +16,7 @@ mod processors;
 mod project;
 mod registry;
 mod scaffold;
+mod shared;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -24,6 +25,7 @@ use ph_sdk::{Action, Creation, DocumentKey, Filter, OperationFilter, Propagation
 use ph_store::Reclaim;
 use ph_sync::SyncManager;
 use serde_json::{Value, json};
+use shared::{Shared, uses, within};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -37,36 +39,8 @@ use std::{
     version
 )]
 struct Options {
-    /// JSON runtime configuration. Resolve relative paths from this file.
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-    /// Use the server's runtime, environment and attachment storage settings.
-    #[arg(long, global = true, conflicts_with = "config")]
-    switchboard_config: Option<PathBuf>,
-    #[arg(long, global = true, env = "PH_DATA_DIR")]
-    data_dir: Option<PathBuf>,
-    #[arg(long, global = true)]
-    memory: bool,
-    /// Load an approved code-first package manifest. Repeat for dependencies.
-    #[arg(long, global = true, value_name = "MANIFEST")]
-    package: Vec<PathBuf>,
-    /// Read the PostgreSQL URL from this environment variable.
-    #[arg(long, global = true)]
-    postgres_env: Option<String>,
-    /// Persist the Reactor in a private, append-only Hypercore directory.
-    #[arg(long, global = true)]
-    hypercore: Option<PathBuf>,
-    /// Load the example models. The local commands do so by default.
-    #[arg(long, global = true, conflicts_with = "no_examples")]
-    examples: bool,
-    #[arg(long, global = true)]
-    no_examples: bool,
-    /// Accept, for this start of a server, access settings that open documents
-    /// which were protected before. Later starts do not need it.
-    #[arg(long, global = true)]
-    confirm_open: bool,
-    #[arg(long, default_value = "main", global = true)]
-    branch: String,
+    #[command(flatten)]
+    shared: Shared,
     #[command(subcommand)]
     command: Command,
     /// The variables that the project's `.env` file set.
@@ -76,10 +50,13 @@ struct Options {
 #[derive(Subcommand)]
 enum Command {
     /// Start a host export, or an installed host.js using the original exporter.
+    #[command(args = uses(shared::HOST))]
     Run(host::Run),
     /// Open a host's Connect interface in a native window.
+    #[command(args = uses(shared::HOST))]
     Dev(host::Dev),
     /// Package a desktop host, its site and optional local services.
+    #[command(args = uses(shared::INSTALLER))]
     Build(Box<host::Build>),
     /// List v2 project run records, including TypeScript hosts.
     Ps(host::Control),
@@ -90,14 +67,15 @@ enum Command {
         control: host::Control,
     },
     /// Export a trusted TS host or turn an export into native and browser settings.
-    #[command(subcommand)]
+    #[command(subcommand, args = within(shared::PACKAGES))]
     Host(host::Command),
     /// Build a native desktop distributable with cargo-packager.
+    #[command(args = uses(shared::INSTALLER))]
     Bundle(bundle::Options),
     /// Build the Connect-compatible Rust WebAssembly worker and its browser assets.
     Worker(worker::Options),
     /// Build, package or inspect a browser application for Switchboard.
-    #[command(subcommand)]
+    #[command(subcommand, args = within(shared::PACKAGES))]
     Connect(connect::Command),
     /// Generate a code-first model, SDK app, GraphQL server and native editor.
     New {
@@ -111,7 +89,7 @@ enum Command {
     /// Add a model, editor, subgraph or processor to a Rust project.
     Generate(generate::Generate),
     /// Manage the app DID, local wallet and signed Renown credentials.
-    #[command(subcommand)]
+    #[command(subcommand, args = uses(shared::IDENTITY))]
     Identity(identity::Command),
     /// List approved models, hosts, or installed module exports.
     #[command(subcommand)]
@@ -119,6 +97,7 @@ enum Command {
     /// Discover packages, pin npm releases and retrieve workflow pieces.
     Registry(registry::Options),
     /// Verify portable code-first behavior cases or serve the JSON Lines protocol.
+    #[command(args = uses(shared::CATALOG))]
     Cases {
         #[arg(required_unless_present = "stdio", conflicts_with = "stdio")]
         paths: Vec<PathBuf>,
@@ -126,15 +105,19 @@ enum Command {
         stdio: bool,
     },
     /// Move a quiescent TypeScript operation log to a fresh Rust profile.
-    #[command(subcommand)]
+    #[command(subcommand, args = within(shared::RUNTIME))]
     Hypercore(hypercore::Command),
     /// Open, migrate, recover and verify projections against a fresh replay.
+    #[command(args = uses(shared::RUNTIME))]
     Doctor,
     /// Show model IDs and pinned versions.
+    #[command(args = uses(shared::CATALOG))]
     Models,
     /// Generate a typed Rust consumer of a registered code-first model.
+    #[command(args = uses(shared::CATALOG))]
     Bindings(bindings::Options),
     /// Print a model's code-first definition or generated GraphQL schema.
+    #[command(args = uses(shared::CATALOG))]
     Inspect {
         model: String,
         #[arg(long)]
@@ -143,6 +126,7 @@ enum Command {
         sdl: bool,
     },
     /// Start Switchboard over the selected runtime.
+    #[command(args = uses(shared::SERVER))]
     Serve {
         #[arg(long)]
         port: Option<u16>,
@@ -151,6 +135,7 @@ enum Command {
         #[arg(long, requires = "connect")]
         connect_sha256: Option<String>,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Create {
         model: String,
         name: String,
@@ -167,6 +152,7 @@ enum Command {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         folder: Option<String>,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     List {
         #[arg(long)]
         model: Option<String>,
@@ -176,11 +162,13 @@ enum Command {
         #[arg(long)]
         deleted: bool,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Get {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
     },
     /// Send an action or send a JSON array with --actions.
+    #[command(args = uses(shared::DOCUMENTS))]
     Apply {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -195,18 +183,21 @@ enum Command {
         #[arg(long)]
         group: bool,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Undo {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         #[arg(long, default_value = "global")]
         scope: String,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Redo {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         #[arg(long, default_value = "global")]
         scope: String,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     History {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -215,21 +206,25 @@ enum Command {
         #[arg(long)]
         effective: bool,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Upgrade {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         version: u32,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Rename {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         name: String,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Duplicate {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         name: String,
     },
+    #[command(args = uses(shared::DOCUMENTS))]
     Delete {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -243,29 +238,29 @@ enum Command {
         #[arg(long)]
         keep_slug: bool,
     },
-    #[command(subcommand)]
+    #[command(subcommand, args = uses(shared::DOCUMENTS))]
     Drive(Drive),
     /// Manage document grants, access and group membership.
+    #[command(args = uses(shared::DOCUMENTS))]
     Access(access::Access),
     /// Export a signed document archive to a new file.
+    #[command(args = uses(shared::DOCUMENTS))]
     Export {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         path: PathBuf,
     },
     /// Verify and import a signed document archive.
-    Import {
-        path: PathBuf,
-    },
+    #[command(args = uses(shared::RUNTIME))]
+    Import { path: PathBuf },
     /// Save a consistent store backup and the local attachment cache. Keys stay separate.
-    Backup {
-        path: PathBuf,
-    },
+    #[command(args = uses(shared::RUNTIME))]
+    Backup { path: PathBuf },
     /// Restore a backup into an empty store after checking integrity and required models.
-    Restore {
-        path: PathBuf,
-    },
+    #[command(args = uses(shared::PERSISTENT))]
+    Restore { path: PathBuf },
     /// Sync a collection in both directions and report the durable positions.
+    #[command(args = uses(shared::DOCUMENTS))]
     Sync {
         /// Shared /d/ link or GraphQL Reactor URL.
         url: String,
@@ -287,15 +282,19 @@ enum Command {
         #[arg(long)]
         scope: Vec<String>,
     },
+    #[command(args = uses(shared::RUNTIME))]
     Channels,
+    #[command(args = uses(shared::RUNTIME))]
     Rebuild,
     /// Make the store smaller: convert the records of earlier versions and
     /// delete expired job receipts. You can stop it and run it again.
+    #[command(args = uses(shared::RUNTIME))]
     Compact,
     /// Inspect, retry or replay the processors of a stopped server.
-    #[command(subcommand)]
+    #[command(subcommand, args = uses(shared::RUNTIME))]
     Processors(processors::Processors),
     /// Print a short-lived Authorization header value (including Bearer).
+    #[command(args = uses(shared::RUNTIME))]
     Token {
         #[arg(long)]
         audience: Option<String>,
@@ -391,21 +390,26 @@ impl Options {
             Command::Run(run) => Some(run.project()),
             Command::Dev(dev) => Some(dev.project()),
             Command::Serve { .. } => Some(Path::new(".")),
-            _ => self.switchboard_config.as_ref().map(|_| Path::new(".")),
+            _ => self
+                .shared
+                .switchboard_config
+                .as_ref()
+                .map(|_| Path::new(".")),
         }
     }
     fn config(&self) -> Result<ph_switchboard::Config> {
         use ph_switchboard::ConfigFile;
         let mut settings = if let Some(folder) = self.server_folder() {
             // The variable names the same file for `ph-switchboard`.
-            let named = matches!(self.command, Command::Serve { .. }) && self.config.is_none();
+            let named =
+                matches!(self.command, Command::Serve { .. }) && self.shared.config.is_none();
             let named = named
                 .then(|| ph_switchboard::dotenv::variable("PH_SWITCHBOARD_CONFIG"))
                 .flatten()
                 .map(PathBuf::from);
             let file = match (
-                self.switchboard_config.as_ref().or(named.as_ref()),
-                &self.config,
+                self.shared.switchboard_config.as_ref().or(named.as_ref()),
+                &self.shared.config,
             ) {
                 (Some(path), _) => Some(ConfigFile::read(path)?),
                 (None, Some(path)) => Some(ConfigFile::read_node(path)?),
@@ -414,7 +418,7 @@ impl Options {
             ph_switchboard::Config::resolve(folder, file, ph_switchboard::dotenv::variable)?
         } else {
             let mut node = Config::default();
-            if let Some(path) = &self.config {
+            if let Some(path) = &self.shared.config {
                 node = serde_json::from_slice(&fs::read(path)?)?;
                 node.resolve_paths(path.parent().unwrap_or(Path::new(".")));
             }
@@ -427,24 +431,24 @@ impl Options {
         Ok(settings)
     }
     fn override_config(&self, settings: &mut ph_switchboard::Config) -> Result<()> {
-        settings.authorization.confirm_open |= self.confirm_open;
+        settings.authorization.confirm_open |= self.shared.confirm_open;
         let cfg = &mut settings.node;
-        if let Some(dir) = &self.data_dir {
+        if let Some(dir) = &self.shared.data_dir {
             cfg.data_dir = dir.clone();
         }
-        if let Some(name) = &self.postgres_env {
+        if let Some(name) = &self.shared.postgres_env {
             cfg.postgres_env = Some(name.clone());
         }
-        if let Some(path) = &self.hypercore {
+        if let Some(path) = &self.shared.hypercore {
             cfg.hypercore = Some(path.clone());
         }
-        cfg.examples = (cfg.examples || self.examples) && !self.no_examples;
-        if self.memory {
+        cfg.examples = (cfg.examples || self.shared.examples) && !self.shared.no_examples;
+        if self.shared.memory {
             cfg.memory = true;
             cfg.postgres_env = None;
             cfg.hypercore = None;
         }
-        cfg.packages.extend(self.package.iter().cloned());
+        cfg.packages.extend(self.shared.package.iter().cloned());
         settings.validate()
     }
 }
@@ -455,16 +459,17 @@ fn print(value: &Value) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
-    let mut options = Options::parse();
+    let read = || Options::read(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    let mut options = read();
     if let Some(folder) = options.server_folder().map(Path::to_owned) {
         // SAFETY: the runtime below starts the first threads.
         let names = unsafe { ph_switchboard::dotenv::load(&folder)? };
         // Options such as PH_DATA_DIR can come from the file.
-        let data_dir = options.data_dir.take();
-        options = Options::parse();
+        let data_dir = options.shared.data_dir.take();
+        options = read();
         if matches!(options.command, Command::Run(_) | Command::Dev(_)) {
             // A host file names its own storage. Only a flag or the shell moves it.
-            options.data_dir = data_dir;
+            options.shared.data_dir = data_dir;
         }
         options.dotenv = names;
         // The author of a package needs its output.
@@ -482,10 +487,10 @@ async fn execute(options: Options) -> Result<()> {
         } => return print(&scaffold::create(path, sdk.as_deref(), *template)?),
         Command::Generate(generate) => return print(&generate.run()?),
         Command::Bundle(bundle) => {
-            return print(&bundle.build(&options.package, options.no_examples)?);
+            return print(&bundle.build(&options.shared.package, options.shared.no_examples)?);
         }
         Command::Worker(worker) => return print(&worker.build()?),
-        Command::Connect(command) => return print(&command.run(&options.package)?),
+        Command::Connect(command) => return print(&command.run(&options.shared.package)?),
         Command::Run(run) => return run.start(&options).await,
         Command::Dev(dev) => return dev.start(&options).await,
         Command::Build(build) => return print(&build.build(&options)?),
@@ -498,7 +503,7 @@ async fn execute(options: Options) -> Result<()> {
                     .await?,
             );
         }
-        Command::Host(command) => return print(&command.run(&options.package)?),
+        Command::Host(command) => return print(&command.run(&options.shared.package)?),
         Command::Package(pkg) => return print(&pkg.run().await?),
         Command::Registry(options) => return print(&options.run().await?),
         _ => {}
@@ -575,7 +580,7 @@ async fn execute(options: Options) -> Result<()> {
     let result = run(
         &runtime,
         options.command,
-        &options.branch,
+        &options.shared.branch,
         &settings.attachments,
     )
     .await;
@@ -947,10 +952,10 @@ mod parser_tests {
             ],
             vec!["ph-rs", "history", "--effective", "notes"],
         ] {
-            Options::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            Options::read(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
         assert!(
-            Options::try_parse_from([
+            Options::read([
                 "ph-rs",
                 "create",
                 "lab/sprint",

@@ -62,13 +62,8 @@ fn command(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 fn invoke(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ph-rs"))
-        .arg("--data-dir")
-        .arg(dir)
-        .args(args)
-        .env_remove("PH_DATA_DIR")
-        .output()
-        .unwrap()
+    let options = ["--data-dir", dir.to_str().unwrap()];
+    command(Path::new("."), &[&options, args].concat())
 }
 fn ph(dir: &Path, args: &[&str]) -> Value {
     let out = invoke(dir, args);
@@ -212,23 +207,23 @@ fn signed_access_and_group_management_survive_independent_processes() {
 #[test]
 fn usage_and_new_projects_name_the_installed_command() {
     let root = tempfile::tempdir().unwrap();
-    let store = root.path().join("store");
-    let version = invoke(&store, &["--version"]);
+    let version = command(root.path(), &["--version"]);
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("ph-rs "));
-    let command = format!("Usage: ph-rs{}", std::env::consts::EXE_SUFFIX);
-    let help = invoke(&store, &["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout).contains(&command));
+    let program = format!("Usage: ph-rs{}", std::env::consts::EXE_SUFFIX);
+    let help = command(root.path(), &["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains(&program));
     for args in [&["drive", "create"][..], &["generate", "model"]] {
-        let error = invoke(&store, args);
+        let error = command(root.path(), args);
         assert!(!error.status.success());
-        let usage = format!("{command} {}", args.join(" "));
+        let usage = format!("{program} {}", args.join(" "));
         let stderr = String::from_utf8_lossy(&error.stderr);
         assert!(stderr.contains(&usage), "{stderr}");
     }
     for template in ["notes", "tracker"] {
         let project = root.path().join(template);
         let path = project.to_str().unwrap();
-        let report = ph(&store, &["new", "--template", template, path]);
+        let out = command(root.path(), &["new", "--template", template, path]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         let next = report["start"].to_string();
         assert!(!next.contains("\"ph "), "{next}");
         let mut pending = vec![project];
@@ -248,6 +243,32 @@ fn usage_and_new_projects_name_the_installed_command() {
             );
         }
     }
+}
+#[test]
+fn a_command_refuses_the_runtime_options_it_does_not_use() {
+    let root = tempfile::tempdir().unwrap();
+    for (args, option) in [
+        (
+            &["new", "demo", "--postgres-env", "NOPE"][..],
+            "--postgres-env",
+        ),
+        (&["--data-dir", "store", "new", "demo"], "--data-dir"),
+        (&["ps", "--config", "missing.json"], "--config"),
+        (&["--branch", "draft", "ps"], "--branch"),
+    ] {
+        let out = command(root.path(), args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(error.contains(option), "{args:?}: {error}");
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let help = command(root.path(), &["new", "--help"]);
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--template"));
+    assert!(
+        !help.contains("--data-dir") && !help.contains("Runtime"),
+        "{help}"
+    );
 }
 #[test]
 fn processors_are_listed_and_named_before_a_change() {

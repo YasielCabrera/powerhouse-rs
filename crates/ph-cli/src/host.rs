@@ -1,3 +1,4 @@
+use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use ph_host::{Deployment, Export, Sources};
@@ -27,6 +28,7 @@ pub enum Command {
     /// Inspect one data-only ph-host-export file without loading a project module.
     Inspect(Input),
     /// Write standalone JSON configurations into a fresh directory.
+    #[command(args = uses(shared::PACKAGES))]
     Import {
         #[command(flatten)]
         input: Input,
