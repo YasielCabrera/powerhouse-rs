@@ -1,7 +1,7 @@
 use crate::{
     Action, CORE, Call, Effect, Environment, Failure, Files, OnFailure, Outcome, Result, Run,
     Secrets, Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
-    blocks::Core,
+    blocks::{Core, TIMEOUT},
     digest,
     journal::{Job, Slot},
     resolve,
@@ -21,8 +21,9 @@ use uuid::Uuid;
 /// The names that TypeScript gives to runs that were stopped.
 const DEADLINE: &str = "RunDeadlineExceeded";
 const EXPIRED: &str = "WaitpointExpired";
-const TIMEOUT: &str = "TimeoutError";
 const OVERDUE: &str = "Run exceeded its runTimeoutSeconds and was cancelled";
+/// Why an outcome is unknown after a crash or a lost lease.
+const LOST: &str = "the server stopped before the call was answered";
 fn cancelled() -> Option<String> {
     Some("Cancelled".into())
 }
@@ -235,6 +236,7 @@ impl Builder {
                     self.0.block(s)?.validate(&f.id, s)?;
                 }
             }
+            self.0.warn_unconfirmed(f)?;
         }
         Ok(self.0)
     }
@@ -260,6 +262,7 @@ impl Engine {
                 s.connection_id.is_none(),
                 "core steps do not take credentials"
             );
+            ensure!(s.effect.is_none(), "core steps do not take an effect");
             Ok(Arc::new(Core(s.action_name.clone())))
         } else {
             self.blocks
@@ -346,17 +349,11 @@ impl Engine {
         if let Some(index) = job.entry.working {
             let step = &mut job.entry.run.steps[index];
             if step.status == StepStatus::Running && step.effect == Effect::External {
-                step.status = StepStatus::Indeterminate;
-                step.ended_at = Some(now);
-                step.error = Some("lost reply to external action".to_owned());
-                return self
-                    .finish(
-                        job,
-                        lease,
-                        Status::Failed,
-                        Some("external action requires reconciliation".into()),
-                    )
-                    .await;
+                step.give_up(LOST, now);
+                let step = step.clone();
+                let flow = self.pinned(&job.entry.run).await?;
+                let error = step.unconfirmed(flow.as_ref());
+                return self.finish(job, lease, Status::Failed, Some(error)).await;
             }
         }
         if self.cancelled(id).await? {
@@ -582,11 +579,6 @@ impl Engine {
             let step = &d.steps[idx];
             let path = format!("{}{}", current.prefix, step.id);
             let skip = step.skip == Some(true) || !active;
-            let effect = if skip {
-                Effect::Pure
-            } else {
-                self.block(step)?.effect()
-            };
             let key = digest(&(&state.run.id, &path))?;
             let mut input = Value::Null;
             let mut refused = None;
@@ -600,6 +592,11 @@ impl Engine {
                     Err(e) => refused = Some(Failure::new("ExpressionError", e.to_string())),
                 }
             }
+            let effect = if skip {
+                Effect::Pure
+            } else {
+                step.effect_of(self.block(step)?.as_ref(), &input)
+            };
             let hash = crate::replay::fingerprint(d, step)?;
             let mut entry = StepRecord {
                 step_id: step.id.clone(),
@@ -620,10 +617,11 @@ impl Engine {
                 effect,
                 config_hash: hash,
                 idempotency_key: key,
+                settled: None,
             };
             let repeats = !skip && !step.is_core("loop") && effect != Effect::Read;
             let old = match previous.filter(|_| repeats) {
-                Some(previous) => state.repeats(previous, step, &entry)?,
+                Some(previous) => self.finished(state, previous, step, &entry).await?,
                 None => None,
             };
             if skip {
@@ -656,7 +654,13 @@ impl Engine {
         let block = self.block(step)?;
         // The access of this server can have changed since the run started.
         block.validate(&flow.id, step)?;
-        ensure!(record.effect == block.effect(), "registered effect changed");
+        // The statement about this call can have changed since the last attempt.
+        record.effect = step.effect_of(block.as_ref(), &record.input);
+        let lost = record.status == StepStatus::Running && record.attempts > 0;
+        if lost && record.effect == Effect::External {
+            record.give_up(LOST, now);
+            bail!("{}", record.unconfirmed(Some(flow)));
+        }
         let resumed = record.status == StepStatus::Waiting;
         if record.attempts == 0 || (resumed && job.entry.resume.is_none()) {
             record.attempts += 1;
@@ -765,6 +769,8 @@ impl Engine {
                 record.error_name = Some(f.name);
                 if f.indeterminate {
                     record.status = StepStatus::Indeterminate;
+                    record.ended_at = Some(now);
+                    bail!("{}", record.unconfirmed(Some(flow)));
                 } else if let Some(delay) = delay {
                     record.status = StepStatus::Waiting;
                     let due = now.saturating_add(delay);
@@ -801,6 +807,11 @@ impl Engine {
     ) -> Result<std::result::Result<Outcome, Failure>> {
         let run = &job.entry.run;
         let record = &run.steps[job.entry.working.context("missing active step")?];
+        // Nothing was sent yet, so this failure is no unknown outcome.
+        let ready = self.holding(lease, Duration::MAX, action.prepare()).await?;
+        if let Some(Err(error)) = ready {
+            return Ok(Err(Failure::new("WorkerError", error.to_string())));
+        }
         let now = self.store.now_ms().await?;
         let timeout = step
             .timeout_seconds
@@ -900,23 +911,18 @@ impl Engine {
                 _ => 0,
             };
             if size > self.limits.output_bytes {
-                return Err(
-                    if matches!(record.effect, Effect::External | Effect::Idempotent) {
-                        Failure::indeterminate("action returned oversized output")
-                    } else {
-                        Failure::new("OutputLimit", "action returned oversized output")
-                    },
-                );
+                return Err(Failure {
+                    indeterminate: true,
+                    ..Failure::new("OutputLimit", "action returned oversized output")
+                });
             }
             outcome
         };
         let done = self.holding(lease, timeout, invoke).await?;
-        Ok(done.unwrap_or_else(|| {
-            Err(if record.effect == Effect::External {
-                Failure::indeterminate("external action deadline passed")
-            } else {
-                Failure::new(TIMEOUT, "action deadline passed")
-            })
+        let outcome = done.unwrap_or_else(|| Err(Failure::timeout(timeout)));
+        Ok(outcome.map_err(|failure| Failure {
+            indeterminate: failure.indeterminate && record.effect == Effect::External,
+            ..failure
         }))
     }
     pub async fn tick(&self) -> Result<usize> {

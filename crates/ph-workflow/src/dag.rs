@@ -126,8 +126,7 @@ impl Journal {
         frame.scope["steps"][&step.key] = json!({"output":step.output,"error":step.error});
         frame.done.insert(step.step_id.clone());
         let taken = frame.decide(d, &step.step_id, step.port.as_deref())?;
-        if step.status == StepStatus::Indeterminate || (step.status == StepStatus::Failed && !taken)
-        {
+        if step.status == StepStatus::Failed && !taken {
             anyhow::bail!("{}", step.error.as_deref().unwrap_or("step failed"))
         }
         Ok(())

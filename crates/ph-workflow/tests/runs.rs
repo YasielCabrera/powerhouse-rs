@@ -5,7 +5,7 @@ use ph_workflow::*;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -766,9 +766,17 @@ async fn a_run_of_a_former_definition_does_not_park_the_current_one() -> Result<
     Ok(())
 }
 
-/// The messages that were logged as errors.
-#[derive(Clone, Default)]
-struct Log(Arc<std::sync::Mutex<Vec<String>>>);
+/// The messages of one level.
+#[derive(Clone)]
+struct Log(Arc<std::sync::Mutex<Vec<String>>>, tracing::Level);
+impl Log {
+    fn of(level: tracing::Level) -> Self {
+        Self(Default::default(), level)
+    }
+    fn text(&self) -> String {
+        self.0.lock().unwrap().join(" ")
+    }
+}
 impl tracing::field::Visit for Log {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         let line = format!("{field}={value:?}");
@@ -777,7 +785,7 @@ impl tracing::field::Visit for Log {
 }
 impl tracing::Subscriber for Log {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::ERROR
+        *metadata.level() == self.1
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -794,13 +802,13 @@ impl tracing::Subscriber for Log {
 async fn notify_logs_the_failed_run_of_a_trigger() -> Result<()> {
     let store = memory();
     let engine = open(&store, &[&only_step("", json!({"onFailure":"NOTIFY"}))])?;
-    let log = Log::default();
+    let log = Log::of(tracing::Level::ERROR);
     let _guard = tracing::subscriber::set_default(log.clone());
     engine.run("flow", "manual", json!({})).await?;
-    assert!(log.0.lock().unwrap().is_empty());
+    assert_eq!(log.text(), "");
     let run = engine.run("flow", "webhook/1", json!({})).await?;
     assert_eq!(run.status, Status::Failed);
-    let text = log.0.lock().unwrap().join(" ");
+    let text = log.text();
     assert!(text.contains(&run.id) && text.contains("NOTIFY"), "{text}");
     assert!(engine.parked().await?.is_empty());
     Ok(())
@@ -951,5 +959,243 @@ async fn a_delay_longer_than_the_limit_fails_at_once() -> Result<()> {
         .await?;
     // It ends by itself, so it cannot expire.
     assert_eq!(run.waiting.unwrap().expires_at, None);
+    Ok(())
+}
+
+/// An external call that answers only after the given number of silent ones.
+#[derive(Clone)]
+struct Silent(Arc<AtomicUsize>, usize);
+#[async_trait]
+impl Action for Silent {
+    async fn execute(&self, c: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        if self.0.fetch_add(1, Ordering::SeqCst) < self.1 {
+            std::future::pending::<()>().await;
+        }
+        Ok(Outcome::next(c.input.clone()))
+    }
+}
+/// A silent call with a retry and an `error` branch.
+fn silent(effect: Value) -> Workflow {
+    let mut send = step("send", "external", json!({"to":"x"}));
+    send["retry"] = json!({"maxAttempts":3});
+    if !effect.is_null() {
+        send["effect"] = effect;
+    }
+    let steps = vec![
+        send,
+        step(
+            "after",
+            "assert",
+            json!({"value":"{{steps.send.output.to}}"}),
+        ),
+        step("recover", "assert", json!({"value":"{{steps.send.error}}"})),
+    ];
+    let edges = vec![
+        edge("send", "after", "next"),
+        edge("send", "recover", "error"),
+    ];
+    flow(steps, edges, json!({}))
+}
+fn silent_engine(flow: &Workflow, silent: usize) -> Result<(Engine, Arc<AtomicUsize>)> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = Builder::new(memory())
+        .limits(Limits {
+            step_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .action("example", "1", "external", Silent(calls.clone(), silent))?
+        .workflow(flow.clone())?
+        .build()?;
+    Ok((engine, calls))
+}
+
+#[tokio::test]
+async fn a_step_that_is_safe_to_repeat_is_retried_after_a_timeout() -> Result<()> {
+    let log = Log::of(tracing::Level::WARN);
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let safe = silent(json!("IDEMPOTENT"));
+    let (engine, calls) = silent_engine(&safe, 9)?;
+    assert_eq!(log.text(), "");
+    let run = engine.run("flow", "1", json!({})).await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let send = run.step("send").context("send")?;
+    assert_eq!((send.status, send.attempts), (StepStatus::Failed, 3));
+    assert_eq!(send.error_name.as_deref(), Some("PieceWorkerTimeoutError"));
+    assert_eq!(
+        run.step("recover").context("recover")?.status,
+        StepStatus::Succeeded
+    );
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+
+    let (engine, calls) = silent_engine(&safe, 1)?;
+    let run = engine.run("flow", "1", json!({})).await?;
+    assert_eq!(
+        run.step("after").context("after")?.status,
+        StepStatus::Succeeded
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Finished work is not repeated, as in TypeScript.
+    let rerun = engine.rerun(&run.id, "2").await?;
+    let rerun = engine.drive(&rerun.id).await?;
+    assert_eq!(
+        rerun.step("send").context("send")?.status,
+        StepStatus::Replayed
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_administrator_settles_or_repeats_an_unknown_outcome() -> Result<()> {
+    let log = Log::of(tracing::Level::WARN);
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (engine, calls) = silent_engine(&silent(Value::Null), 3)?;
+    let setting = r#""effect": "IDEMPOTENT""#;
+    let warning = log.text();
+    assert!(
+        warning.contains(setting) && warning.contains("retry and `error` branch"),
+        "{warning}"
+    );
+    let fail = async |delivery: &str| -> Result<Run> {
+        let run = engine.run("flow", delivery, json!({})).await?;
+        assert_eq!(run.status, Status::Failed);
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].status, StepStatus::Indeterminate);
+        assert_eq!(run.steps[0].attempts, 1);
+        Ok(run)
+    };
+    let done = |output: Value| Settled::Succeeded {
+        port: "next".into(),
+        output,
+    };
+    let run = fail("1").await?;
+    let error = run.error.context("error")?;
+    assert!(
+        error.contains(setting) && error.contains("settleWorkflowStep"),
+        "{error}"
+    );
+    let refused = engine.rerun(&run.id, "refused").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("repeatIndeterminate"),
+        "{refused}"
+    );
+
+    // It worked. The rerun goes on with the output that the person gave.
+    let admin = || Some("0xadmin".to_owned());
+    assert!(
+        engine
+            .settle_step(&run.id, "other", Settled::Failed, admin())
+            .await
+            .is_err()
+    );
+    let typo = Settled::Succeeded {
+        port: "nxt".into(),
+        output: Value::Null,
+    };
+    let refused = engine.settle_step(&run.id, "send", typo, admin()).await;
+    assert!(refused.unwrap_err().to_string().contains("nxt"));
+    let settled = engine
+        .settle_step(&run.id, "send", done(json!({"to":"seen"})), admin())
+        .await?;
+    let note = settled.steps[0].settled.as_ref().context("settlement")?;
+    assert_eq!(note.by, admin());
+    assert!(
+        note.reason
+            .as_ref()
+            .is_some_and(|r| r.contains("timed out"))
+    );
+    assert_eq!(settled.status, Status::Failed);
+    assert!(
+        engine
+            .settle_step(&run.id, "send", Settled::Failed, admin())
+            .await
+            .is_err()
+    );
+    let rerun = engine.rerun(&run.id, "worked").await?;
+    let rerun = engine.drive(&rerun.id).await?;
+    assert_eq!(rerun.status, Status::Succeeded, "{:?}", rerun.error);
+    assert_eq!(
+        rerun.step("send").context("send")?.status,
+        StepStatus::Replayed
+    );
+    assert_eq!(
+        rerun.step("after").context("after")?.output["value"],
+        "seen"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // It did not work, so an ordinary rerun repeats it. This one is lost too.
+    let run = fail("2").await?;
+    engine
+        .settle_step(&run.id, "send", Settled::Failed, admin())
+        .await?;
+    let rerun = engine.rerun(&run.id, "failed").await?;
+    let rerun = engine.drive(&rerun.id).await?;
+    assert_eq!(rerun.steps[0].status, StepStatus::Indeterminate);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Nobody knows, and a person decides to repeat it.
+    let again = engine.rerun_and_repeat(&rerun.id, "confirmed").await?;
+    let again = engine.drive(&again.id).await?;
+    assert_eq!(again.status, Status::Succeeded, "{:?}", again.error);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+/// Reads, and fails while it is told to.
+struct Look(Arc<AtomicBool>);
+#[async_trait]
+impl Action for Look {
+    fn effect(&self) -> Effect {
+        Effect::Read
+    }
+    async fn execute(&self, _: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(Failure::new("Unavailable", "HTTP 503"));
+        }
+        Ok(Outcome::next(Value::Null))
+    }
+}
+#[tokio::test]
+async fn a_settled_step_is_not_repeated_after_a_rerun_that_did_not_reach_it() -> Result<()> {
+    let (calls, broken) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let steps = vec![
+        step("look", "read", json!({})),
+        step("send", "external", json!({})),
+    ];
+    let engine = Builder::new(memory())
+        .limits(Limits {
+            step_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .action("example", "1", "external", Silent(calls.clone(), 1))?
+        .action("example", "1", "read", Look(broken.clone()))?
+        .workflow(flow(steps, vec![edge("look", "send", "next")], json!({})))?
+        .build()?;
+    let first = engine.run("flow", "1", json!({})).await?;
+    let done = Settled::Succeeded {
+        port: "next".into(),
+        output: json!("paid"),
+    };
+    engine.settle_step(&first.id, "send", done, None).await?;
+
+    broken.store(true, Ordering::SeqCst);
+    let second = engine.rerun(&first.id, "2").await?;
+    let second = engine.drive(&second.id).await?;
+    assert_eq!(second.status, Status::Failed);
+    assert!(second.step("send").is_none());
+
+    broken.store(false, Ordering::SeqCst);
+    let third = engine.rerun(&second.id, "3").await?;
+    let third = engine.drive(&third.id).await?;
+    let send = third.step("send").context("send")?;
+    assert_eq!(
+        (send.status, &send.output),
+        (StepStatus::Replayed, &json!("paid"))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }

@@ -27,20 +27,19 @@ fn trigger(name: &str, config: Value) -> Value {
     json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":name,"config":config})
 }
 async fn builder(store: Arc<dyn Store>) -> Result<Builder> {
+    let options = json!({"name":PIECE,"version":"1","effects":{"props":"PURE","flaky":"EXTERNAL"}});
+    piece(Builder::new(store), options).await
+}
+async fn piece(builder: Builder, package: Value) -> Result<Builder> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let options = NodeOptions {
         project_root: root.join("../..").canonicalize()?,
         ..Default::default()
     };
     let path = root.join("tests/fixtures/piece.mjs");
-    let entry = PackageEntry::trusted(
-        path.to_str().context("path")?,
-        "piece",
-        "piece",
-        json!({"name":PIECE,"version":"1","effects":{"props":"PURE","flaky":"EXTERNAL"}}),
-    );
+    let entry = PackageEntry::trusted(path.to_str().context("path")?, "piece", "piece", package);
     let access = Access::new(BTreeMap::new(), || anyhow::bail!("no identity"));
-    Builder::new(store)
+    builder
         .secrets(Connections)
         .piece(entry, options, access)
         .await
@@ -488,5 +487,70 @@ async fn a_long_step_reports_progress_and_holds_up_nobody() -> Result<()> {
     let run = engine.get(&slow.id).await?;
     assert_eq!(run.steps[0].output["percent"], 100);
     assert_eq!(engine.drive(&slow.id).await?.status, Status::Succeeded);
+    Ok(())
+}
+
+/// Send a request to a server that never answers. Gives the finished run and
+/// the number of requests that arrived.
+async fn send(action: &str, config: Value, effect: Value) -> Result<(Run, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const HTTP: &str = "@activepieces/piece-http";
+    let hits = Arc::new(AtomicUsize::new(0));
+    let site = axum::Router::new().fallback({
+        let hits = hits.clone();
+        move || async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<String>().await
+        }
+    });
+    let site = ph_api::serve_router(site, "127.0.0.1:0".parse()?).await?;
+    let mut request = step("send", action, config);
+    request["pieceName"] = json!(HTTP);
+    request["config"]["url"] = json!(format!("http://{}/", site.address));
+    request["timeoutSeconds"] = json!(1);
+    request["retry"] = json!({"maxAttempts":2});
+    if !effect.is_null() {
+        request["effect"] = effect;
+    }
+    let mut flow = flow("send", Value::Null, vec![request])?;
+    let recover = json!({"id":"recover","key":"recover","actionName":"assert","pieceName":CORE,"pieceVersion":"1","config":{"value":"{{steps.send.error}}"}});
+    flow.definition.steps.push(serde_json::from_value(recover)?);
+    let edge = json!({"id":"error","from":"send","to":"recover","port":"error"});
+    flow.definition.edges.push(serde_json::from_value(edge)?);
+    let options = json!({"name":HTTP,"version":"1","allowAddresses":["127.0.0.1"]});
+    let builder = piece(Builder::new(memory()), options).await?;
+    let engine = builder.workflow(flow)?.build()?;
+    let run = engine.run("send", "1", json!({})).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), site.stop()).await;
+    Ok((run, hits.load(Ordering::SeqCst)))
+}
+#[tokio::test]
+async fn only_a_request_that_is_safe_to_repeat_is_sent_again() -> Result<()> {
+    let request = |method: &str| json!({"method":method});
+    let (get, look, stated, post, careful) = tokio::try_join!(
+        send("send_request", request("GET"), Value::Null),
+        send("look", json!({}), Value::Null),
+        send("send_request", request("POST"), json!("IDEMPOTENT")),
+        send("send_request", request("POST"), Value::Null),
+        send("send_request", request("GET"), json!("EXTERNAL")),
+    )?;
+    for (run, hits) in [get, look, stated] {
+        assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+        assert_eq!(run.steps[0].attempts, 2);
+        assert_eq!(
+            run.steps[0].error_name.as_deref(),
+            Some("PieceWorkerTimeoutError")
+        );
+        assert_eq!(
+            run.step("recover").context("recover")?.status,
+            StepStatus::Succeeded
+        );
+        assert_eq!(hits, 2);
+    }
+    for (run, hits) in [post, careful] {
+        assert_eq!(run.status, Status::Failed);
+        assert_eq!(run.steps[0].status, StepStatus::Indeterminate);
+        assert_eq!(hits, 1);
+    }
     Ok(())
 }

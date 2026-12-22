@@ -632,6 +632,33 @@ A rerun uses the current definition and does not repeat a step that succeeded, u
 
 A loop goes over its items again. A step in it is not repeated if the item, the connections between the steps of the loop, and the step itself are the same.
 
+### Settle a step whose outcome is unknown
+
+When a call times out, loses its worker or returns too much data, or when the server stops during a call, nobody knows whether the call worked. The step then ends as `INDETERMINATE` and the run as `FAILED`. The server does not make such a call again without permission: the retry and the `error` branch of the step do not apply, and `rerun` is refused. When the call fails with an answer, such as an error of the service, both apply as usual.
+
+A step that is safe to repeat never gets this state. It fails like any other step, so its retry and `error` branch work. The first of these that says something decides:
+
+1. `effect` of the step in the workflow. Set `"effect": "IDEMPOTENT"` if a second call does no harm, or `"EXTERNAL"` to be careful.
+2. `effects` in the options of the piece, for example `"effects": { "send": "IDEMPOTENT" }`, for all steps with this action.
+3. The piece itself. An action with the `classification` `READ` or `SEARCH` is safe, except one that can write to the Reactor. An action with `requireReactor: "read"` is safe, and so is `send_request` of `@activepieces/piece-http` with the method `GET` or `HEAD`.
+
+Every other action of a piece counts as `EXTERNAL`. At a start, the log names each such step that has a retry or an `error` branch.
+
+All calls of one piece share a worker. A call that times out ends this worker, and with it the other calls that are at work there.
+
+To go on after an `INDETERMINATE` step, first look at the target, for example the list of payments. Then an administrator uses `/graphql/workflows`. `path` is the `path` of the step in the run, or its `stepId` if `path` is empty.
+
+```graphql
+# It worked. The rerun uses this output and does not repeat the step.
+mutation { settleWorkflowStep(id: "RUN", path: "STEP", outcome: SUCCEEDED, output: { id: "42" }) }
+# It did not work. The rerun repeats the step.
+mutation { settleWorkflowStep(id: "RUN", path: "STEP", outcome: FAILED) }
+# Repeat it without knowing. It can do its work twice.
+mutation { rerunWorkflow(id: "RUN", delivery: "UNIQUE", repeatIndeterminate: true) }
+```
+
+If the workflow goes on from another port than `next`, name it with `port`. A settled run stays `FAILED`. Start its rerun with `rerun` or `rerunWorkflow`. The run keeps who settled the step, when, and the former error. This does not end the parked state of the workflow.
+
 ### Act on failed workflow runs
 
 `policy.onFailure` applies to runs that a trigger started. A failed manual run, rerun or step test changes nothing.
