@@ -58,7 +58,7 @@ ph-rs ps --project "$PROJECT" --user-data "$PWD/profiles"
 ph-rs stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
 ```
 
-The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph-rs ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. Use [`ph-rs dev` and `ph-rs build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
+The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph-rs ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. It sends a signal on macOS and Linux and uses the pipe `\\.\pipe\ph-stop-PID` on Windows. The [stop check](../interop/host-stop.mjs) runs it. Use [`ph-rs dev` and `ph-rs build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
 
 ## Enroll a client and synchronize a private drive
 
