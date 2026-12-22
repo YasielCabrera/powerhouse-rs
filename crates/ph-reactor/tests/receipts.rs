@@ -1,0 +1,156 @@
+//! Receipts of finished jobs are deleted after their retention time. The log
+//! still recognizes a repeated action, and nothing that waits loses a receipt.
+use anyhow::Result;
+use ph_reactor::{
+    Action, Admission, Config, Creation, DocumentKey, JobStatus, MemoryStore, Plan, Reactor, Store,
+};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+fn open(store: &Arc<MemoryStore>, retention: Option<Duration>) -> Result<Reactor> {
+    let config = Config {
+        job_retention: retention,
+        ..Config::default()
+    };
+    Reactor::builder(ph_examples::registry()?)
+        .config(config)
+        .store(store.clone())
+        .build()
+}
+/// Every finished receipt is already expired.
+const NOW: Option<Duration> = Some(Duration::ZERO);
+
+async fn sprint(r: &Reactor) -> Result<DocumentKey> {
+    let job = r.create(ph_examples::SPRINT, Creation::default()).await?;
+    Ok(job.document().await?.key())
+}
+fn goal(text: &str) -> Action {
+    Action::new("SET_GOAL", json!({"goal":text}))
+}
+fn plan(name: &str, key: &DocumentKey, parents: &[&str]) -> Plan {
+    serde_json::from_value(json!({
+        "key":name,"documentIdOrSlug":key.document_id,"actions":[goal(name)],"scope":"global","dependsOn":parents
+    }))
+    .unwrap()
+}
+async fn left(store: &MemoryStore, namespace: &str) -> Result<usize> {
+    Ok(store.scan(namespace, "", None, 1024).await?.len())
+}
+
+#[tokio::test]
+async fn a_repeated_action_is_a_duplicate_after_its_receipt_expired() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(&store, NOW)?;
+    let key = sprint(&r).await?;
+    let mut signed = goal("Ship it");
+    r.identity().sign(&key.document_id, &mut signed, "")?;
+    let job = r.submit(&key, vec![signed.clone()]).await?;
+    job.readable().await?;
+    let failed = r
+        .submit(&DocumentKey::main("absent"), vec![goal("Nowhere")])
+        .await?;
+    assert_eq!(failed.wait_status(true).await?.status, JobStatus::Failed);
+
+    for kept in [None, Some(Duration::from_secs(3600))] {
+        assert_eq!(open(&store, kept)?.prune_receipts(|| false).await?, 0);
+    }
+    assert_eq!(r.prune_receipts(|| true).await?, 0);
+    assert_eq!(r.prune_receipts(|| false).await?, 3);
+    assert_eq!(left(&store, "reactor.job").await?, 0);
+    assert_eq!(r.prune_receipts(|| false).await?, 0);
+
+    let unknown = |e: anyhow::Error| assert!(e.to_string().starts_with("JobNotFoundError"), "{e}");
+    let view = r.local();
+    let wait = tokio::time::timeout(Duration::from_secs(5), view.wait_for_job(&job.id));
+    unknown(wait.await?.unwrap_err());
+    unknown(job.readable().await.unwrap_err());
+    unknown(r.handle(&job.id).await.err().unwrap());
+
+    let before = r.history(&key).await?;
+    let again = r.execute(&key, vec![signed]).await?.result.unwrap();
+    assert_eq!((again.appended, again.duplicates), (0, 1));
+    assert_eq!(r.history(&key).await?.streams, before.streams);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unfinished_jobs_and_what_they_depend_on_keep_their_receipts() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(&store, NOW)?;
+    let (a, b) = (sprint(&r).await?, sprint(&r).await?);
+    r.prune_receipts(|| false).await?;
+
+    // Written, but not yet visible to readers.
+    r.pause_projections();
+    let written = r.submit(&a, vec![goal("Written")]).await?;
+    written.written().await?;
+    assert_eq!(r.prune_receipts(|| false).await?, 0);
+    r.resume_projections().await?;
+    assert_eq!(written.readable().await?.status, JobStatus::ReadReady);
+    assert_eq!(r.prune_receipts(|| false).await?, 1);
+
+    r.pause_queue();
+    let waiting = r
+        .accept_batch(
+            vec![plan("first", &a, &[]), plan("next", &b, &["first"])],
+            Admission::Local,
+        )
+        .await?;
+    assert_eq!(r.prune_receipts(|| false).await?, 0);
+    // The first job finished and the process ended before the second ran.
+    let (first, next) = (waiting.jobs[0].1.id.clone(), waiting.jobs[1].1.id.clone());
+    let mut done = store.get("reactor.job", &first).await?;
+    let job = done.value.as_mut().unwrap();
+    job["status"] = json!("READ_READY");
+    job["completedAt"] = job["createdAt"].clone();
+    let mut batch = ph_store::Commit::default();
+    batch
+        .put("reactor.job", &first, done.value.unwrap())
+        .delete("reactor.input", &first)
+        .delete("reactor.queue", a.storage_key());
+    store.commit(batch).await?;
+    assert_eq!(r.prune_receipts(|| false).await?, 0);
+
+    drop(waiting);
+    let r = open(&store, NOW)?;
+    r.recover().await?;
+    assert_eq!(
+        r.local().wait_for_job(&next).await?.status,
+        JobStatus::ReadReady
+    );
+    assert_eq!(r.local().require(&b).await?.state["global"]["goal"], "next");
+    assert_eq!(left(&store, "reactor.batch").await?, 1);
+    assert_eq!(r.prune_receipts(|| false).await?, 2);
+    assert_eq!(left(&store, "reactor.batch").await?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleanup_and_a_purge_can_release_the_same_batches() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(&store, NOW)?;
+    let (a, b) = (sprint(&r).await?, sprint(&r).await?);
+    let id = &a.document_id;
+    for round in 0..4 {
+        for _ in 0..40 {
+            let plans = vec![plan("one", &b, &[]), plan("two", &b, &["one"])];
+            r.submit_batch(plans, Admission::Local)
+                .await?
+                .wait()
+                .await?;
+        }
+        let cleanup = |r: Reactor| tokio::spawn(async move { r.prune_receipts(|| false).await });
+        let (first, second) = (cleanup(r.clone()), cleanup(r.clone()));
+        if round == 3 {
+            let delete = Action::scoped("document", "DELETE_DOCUMENT", json!({"documentId":id}));
+            r.execute(&a, vec![delete]).await?.ensure_applied()?;
+            r.purge(id).await?;
+        }
+        first.await??;
+        second.await??;
+        r.prune_receipts(|| false).await?;
+        assert_eq!(left(&store, "reactor.job").await?, 0);
+        assert_eq!(left(&store, "reactor.batch").await?, 0);
+    }
+    Ok(())
+}

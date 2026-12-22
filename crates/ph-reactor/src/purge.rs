@@ -1,8 +1,8 @@
 //! Permanent erasure is a privileged operation. A signed main/document
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
-    ACCOUNTS, ADMISSIONS, Action, BATCH, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, HELD, INPUT,
-    JOB, Job, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature,
+    ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, HELD, INPUT, JOB,
+    Job, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature,
     conflict,
     execution::{DISPATCH, Dispatch, Head},
     over_limit,
@@ -322,22 +322,7 @@ impl Reactor {
             erased.is_disjoint(&needed),
             "PurgeBusyError: pending dependents"
         );
-        for (batch_id, removed) in releases {
-            let (rev, index) = self
-                .record::<crate::jobs::BatchIndex>(BATCH, &batch_id)
-                .await?;
-            let mut index = index.context("missing batch index")?;
-            index.remaining = index
-                .remaining
-                .checked_sub(removed)
-                .context("invalid batch member count")?;
-            batch.guard(BATCH, &batch_id, rev);
-            if index.remaining == 0 {
-                batch.delete(BATCH, &batch_id);
-            } else {
-                batch.put(BATCH, &batch_id, json!(index));
-            }
-        }
+        self.release_batches(releases, &mut batch).await?;
         let local = from_peer.is_none();
         let mut collections = BTreeSet::from([id.to_owned()]);
         let mut kind = None;

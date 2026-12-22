@@ -169,7 +169,7 @@ impl Service {
                     .read()
                     .job(id)
                     .await?
-                    .context("JobNotFoundError")?)
+                    .unwrap_or_else(|| ph_reactor::Job::missing(id)))
             }
             "isDocumentIdTaken" => json!(reactor.is_document_id_taken(text(&a[0])?).await?),
             "describe" => json!(self.client.read().describe(&key(&a[0], &a[1])?).await?),

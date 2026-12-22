@@ -203,7 +203,7 @@ impl WriteHandle {
         self.reactor
             .receipt(&self.id, Some(&self.batch))
             .await?
-            .context("Job not found")
+            .with_context(|| unknown(&self.id))
     }
     pub async fn written(&self) -> Result<Job> {
         self.wait(false).await
@@ -246,6 +246,10 @@ impl WriteHandle {
     }
 }
 
+pub(crate) fn unknown(id: &str) -> String {
+    format!("JobNotFoundError: job {id} is unknown, or its receipt expired")
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Queue {
     pub jobs: VecDeque<String>,
@@ -286,7 +290,7 @@ impl Reactor {
         Ok(Some(job))
     }
     pub async fn handle(&self, id: &str) -> Result<WriteHandle> {
-        let job = self.job(id).await?.context("Job not found")?;
+        let job = self.job(id).await?.with_context(|| unknown(id))?;
         Ok(WriteHandle {
             reactor: self.clone(),
             id: id.to_owned(),

@@ -207,3 +207,15 @@ async fn generic_parents_and_relationship_moves_keep_separate_job_destinations()
     assert!(s.client.read().edges(&right, false, None).await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn an_expired_job_answers_at_once() -> Result<()> {
+    let s = setup()?;
+    let job = s.call("tab", "read.getJobStatus", json!(["gone"])).await?;
+    assert_eq!(job["status"], "FAILED");
+    assert_eq!(job["error"]["name"], "JobNotFoundError");
+    let wait = s.call("tab", "read.waitForJob", json!(["gone"])).await;
+    let error = wait.unwrap_err().to_string();
+    assert!(error.starts_with("JobNotFoundError"), "{error}");
+    Ok(())
+}
