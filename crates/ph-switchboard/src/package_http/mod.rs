@@ -139,9 +139,6 @@ impl Catalog {
             .chain(scopes.iter().map(|s| s.name.clone()))
             .collect()
     }
-    pub fn from_nodes(nodes: &[Node], graphs: &[NodeGraph], max_body: usize) -> Result<Self> {
-        Self::with_plugins(nodes, graphs, &[], max_body)
-    }
     pub fn with_plugins(
         nodes: &[Node],
         graphs: &[NodeGraph],

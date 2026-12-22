@@ -39,6 +39,10 @@ pub type Events = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'static>>;
 pub trait Subgraph: Send + Sync + 'static {
     /// Route component, for instance `projects` in `/graphql/projects`.
     fn name(&self) -> &str;
+    /// The package that this subgraph comes from.
+    fn package(&self) -> Option<&str> {
+        None
+    }
     fn sdl(&self) -> &str;
     /// Publish the code-first document types and federation service SDL
     /// in this standalone endpoint.
@@ -139,31 +143,62 @@ impl ApiBuilder {
         Ok(self)
     }
     pub fn mount(&mut self, subgraph: Arc<dyn Subgraph>) -> Result<()> {
-        let name = subgraph.name();
-        validate_route(name)?;
-        ensure!(
-            !self.graphs.contains_key(name),
-            "subgraph already mounted: {name}"
-        );
-        self.graphs.insert(name.to_owned(), subgraph);
-        Ok(())
+        mount(&mut self.graphs, subgraph)
     }
     pub fn build(self) -> Result<Api> {
-        let compiled = Compiled::new(
-            self.graphs,
-            1,
-            Default::default(),
-            &self.host.reactor.registry(),
-            &self.host.limits,
-        )?;
-        Ok(Api {
-            host: self.host,
+        Ok(self.build_with(&[])?.0)
+    }
+    /// Also serve these subgraphs, but leave out each one that does not fit to
+    /// the mounted ones and to those before it. The errors come with their
+    /// position in the list.
+    pub fn build_with(
+        self,
+        optional: &[Arc<dyn Subgraph>],
+    ) -> Result<(Api, Vec<(usize, anyhow::Error)>)> {
+        let Self { host, graphs } = self;
+        let registry = host.reactor.registry();
+        let compile =
+            |graphs| Compiled::new(graphs, 1, Default::default(), &registry, &host.limits);
+        let with = |graphs: &Graphs, more: &[Arc<dyn Subgraph>]| {
+            let mut graphs = graphs.clone();
+            for graph in more {
+                mount(&mut graphs, graph.clone())?;
+            }
+            compile(graphs)
+        };
+        let mut refused = vec![];
+        let compiled = match with(&graphs, optional) {
+            Ok(compiled) => compiled,
+            Err(_) => {
+                let mut compiled = compile(graphs)?;
+                for (index, graph) in optional.iter().enumerate() {
+                    match with(&compiled.graphs, std::slice::from_ref(graph)) {
+                        Ok(next) => compiled = next,
+                        Err(error) => refused.push((index, error)),
+                    }
+                }
+                compiled
+            }
+        };
+        let api = Api {
+            host,
             compiled: Arc::new(RwLock::new(compiled)),
             updates: Default::default(),
-        })
+        };
+        Ok((api, refused))
     }
 }
 
+fn mount(graphs: &mut Graphs, graph: Arc<dyn Subgraph>) -> Result<()> {
+    let name = graph.name();
+    validate_route(name)?;
+    if let Some(other) = graphs.get(name) {
+        let (graph, other) = (label(graph.as_ref()), label(other.as_ref()));
+        anyhow::bail!("{graph} has the name of the mounted {other}");
+    }
+    graphs.insert(name.to_owned(), graph);
+    Ok(())
+}
 fn validate_route(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -175,7 +210,7 @@ fn validate_route(name: &str) -> Result<()> {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-        "invalid or reserved subgraph route"
+        "invalid or reserved subgraph route: {name:?}"
     );
     Ok(())
 }
@@ -315,10 +350,11 @@ impl Api {
         for graph in add {
             let name = graph.name().to_owned();
             validate(&name)?;
-            ensure!(
-                replace || !graphs.contains_key(&name),
-                "subgraph already mounted: {name}"
-            );
+            if !replace {
+                mount(&mut graphs, graph)?;
+                lifetimes.remove(&name);
+                continue;
+            }
             if !graphs
                 .get(&name)
                 .is_some_and(|prior| Arc::ptr_eq(prior, &graph))
@@ -374,15 +410,10 @@ impl Compiled {
                 .document_catalog()
                 .then(|| crate::discovery::Discovery::new(g.as_ref(), registry))
                 .transpose()?;
-            schemas.insert(
-                route.clone(),
-                compile(
-                    shared.get(route).into_iter().chain([g]).cloned(),
-                    &lifetimes,
-                    discovery,
-                    cost,
-                )?,
-            );
+            let own = shared.get(route).into_iter().chain([g]).cloned();
+            let schema = compile(own, &lifetimes, discovery, cost)
+                .with_context(|| format!("{} has an invalid schema", label(g.as_ref())))?;
+            schemas.insert(route.clone(), schema);
         }
         schemas.insert(
             String::new(),
@@ -486,8 +517,8 @@ fn context(
             arguments: Value::Object(arguments),
             parent: ctx
                 .parent_value
-                .downcast_ref::<Value>()
-                .cloned()
+                .downcast_ref::<Item>()
+                .map(|item| item.value.clone())
                 .unwrap_or_default(),
             selection: selection(ctx.field()),
         },
@@ -611,38 +642,66 @@ pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
     Error::new(message).extend_with(|_, e| e.set("code", code))
 }
 
+/// The name of a subgraph in an error.
+pub(crate) fn label(graph: &dyn Subgraph) -> String {
+    match graph.package() {
+        Some(package) => format!("subgraph {} of {package}", graph.name()),
+        None => format!("subgraph {}", graph.name()),
+    }
+}
+fn same(a: &Arc<dyn Subgraph>, b: &Arc<dyn Subgraph>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+/// A value and the subgraph that gave it. Several packages can define the same
+/// type, and each one resolves its own values.
+struct Item {
+    value: Value,
+    source: Arc<dyn Subgraph>,
+}
+
 #[derive(Default)]
 struct Catalog {
     objects: BTreeSet<String>,
     enums: BTreeSet<String>,
-    abstracts: BTreeMap<String, Arc<dyn Subgraph>>,
+    abstracts: BTreeMap<String, Vec<Arc<dyn Subgraph>>>,
 }
 impl Catalog {
-    fn field(&self, ty: &TypeRef, value: Value) -> async_graphql::Result<FieldValue<'static>> {
+    fn field(
+        &self,
+        ty: &TypeRef,
+        value: Value,
+        source: &Arc<dyn Subgraph>,
+    ) -> async_graphql::Result<FieldValue<'static>> {
         if value.is_null() {
             return Ok(FieldValue::value(ConstValue::Null));
         }
+        let item = |value| {
+            let source = source.clone();
+            FieldValue::owned_any(Item { value, source })
+        };
         match ty {
-            TypeRef::NonNull(inner) => self.field(inner, value),
+            TypeRef::NonNull(inner) => self.field(inner, value, source),
             TypeRef::List(inner) => {
                 let Value::Array(list) = value else {
                     return Err(Error::new("expected list"));
                 };
                 Ok(FieldValue::list(
                     list.into_iter()
-                        .map(|item| self.field(inner, item))
+                        .map(|item| self.field(inner, item, source))
                         .collect::<async_graphql::Result<Vec<_>>>()?,
                 ))
             }
             TypeRef::Named(name) if self.abstracts.contains_key(name.as_ref()) => {
-                let ty = self.abstracts[name.as_ref()]
+                let graphs = &self.abstracts[name.as_ref()];
+                let graph = graphs.iter().find(|graph| same(graph, source));
+                let ty = graph
+                    .unwrap_or(&graphs[0])
                     .concrete_type(name, &value)
                     .ok_or_else(|| Error::new("missing abstract type discriminator"))?;
-                Ok(FieldValue::owned_any(value).with_type(ty))
+                Ok(item(value).with_type(ty))
             }
-            TypeRef::Named(name) if self.objects.contains(name.as_ref()) => {
-                Ok(FieldValue::owned_any(value))
-            }
+            TypeRef::Named(name) if self.objects.contains(name.as_ref()) => Ok(item(value)),
             TypeRef::Named(name) if self.enums.contains(name.as_ref()) => {
                 let text = value
                     .as_str()
@@ -654,24 +713,36 @@ impl Catalog {
     }
 }
 
+/// A subgraph that defines a field, and whether it has a resolver for it.
+type Owner = (Arc<dyn Subgraph>, bool);
+
 fn field(
     parent: String,
     def: &FieldDefinition,
-    graph: Arc<dyn Subgraph>,
+    owners: Vec<Arc<dyn Subgraph>>,
     catalog: Arc<Catalog>,
 ) -> Field {
     let name = def.name.node.to_string();
     let ty = type_ref(&def.ty.node);
-    let custom =
-        matches!(parent.as_str(), "Query" | "Mutation") || graph.custom_field(&parent, &name);
+    let root = matches!(parent.as_str(), "Query" | "Mutation");
+    let owners: Arc<[Owner]> = owners
+        .into_iter()
+        .map(|graph| {
+            let custom = root || graph.custom_field(&parent, &name);
+            (graph, custom)
+        })
+        .collect();
     let mut field = Field::new(name.clone(), ty.clone(), move |ctx| {
-        let graph = graph.clone();
+        let owners = owners.clone();
         let parent = parent.clone();
         let name = name.clone();
         let ty = ty.clone();
         let catalog = catalog.clone();
         FieldFuture::new(async move {
-            let value = if custom {
+            let item = ctx.parent_value.downcast_ref::<Item>();
+            let own = item.and_then(|item| owners.iter().find(|(g, _)| same(g, &item.source)));
+            let (graph, custom) = own.unwrap_or(&owners[0]);
+            let (value, source) = if *custom {
                 let result = async {
                     let (session, request) = context(&ctx, &parent, &name)?;
                     graph
@@ -681,7 +752,7 @@ fn field(
                 }
                 .await;
                 match result {
-                    Ok(value) => value,
+                    Ok(value) => (value, graph),
                     Err(err) if !matches!(ty, TypeRef::NonNull(_)) => {
                         ctx.add_error(ctx.set_error_path(err.into_server_error(ctx.item.pos)));
                         return Ok(None);
@@ -689,16 +760,14 @@ fn field(
                     Err(err) => return Err(err),
                 }
             } else {
-                ctx.parent_value
-                    .try_downcast_ref::<Value>()?
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default()
+                let item = ctx.parent_value.try_downcast_ref::<Item>()?;
+                let value = item.value.get(&name).cloned().unwrap_or_default();
+                (value, &item.source)
             };
             if value.is_null() {
                 Ok(None)
             } else {
-                Ok(Some(catalog.field(&ty, value)?))
+                Ok(Some(catalog.field(&ty, value, source)?))
             }
         })
     });
@@ -743,7 +812,7 @@ fn subscription(
                 .take_until(session.host.shutdown.clone().cancelled_owned());
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
-                catalog.field(&ty, result.map_err(graphql_error)?)
+                catalog.field(&ty, result.map_err(graphql_error)?, &graph)
             }))
         })
     });
@@ -754,6 +823,146 @@ fn subscription(
 }
 
 type Definition = (TypeDefinition, Arc<dyn Subgraph>);
+
+fn is_root(name: &str) -> bool {
+    matches!(name, "Query" | "Mutation" | "Subscription")
+}
+
+/// What a client can see of a type, without the order and the descriptions.
+#[derive(Default, PartialEq)]
+struct Shape {
+    kind: &'static str,
+    interfaces: BTreeSet<String>,
+    members: BTreeMap<String, String>,
+}
+impl Shape {
+    fn new<'a>(definitions: impl Iterator<Item = &'a TypeDefinition>) -> Self {
+        let argument = |v: &InputValueDefinition| match &v.default_value {
+            Some(default) => format!("{} = {}", v.ty.node, default.node),
+            None => v.ty.node.to_string(),
+        };
+        let mut shape = Self::default();
+        for definition in definitions {
+            let (kind, fields, interfaces) = match &definition.kind {
+                TypeKind::Object(o) => ("object", &o.fields[..], &o.implements[..]),
+                TypeKind::Interface(i) => ("interface", &i.fields[..], &i.implements[..]),
+                TypeKind::Scalar => ("scalar", &[][..], &[][..]),
+                TypeKind::Union(union) => {
+                    let names = union.members.iter().map(|m| m.node.to_string());
+                    shape.members.extend(names.map(|n| (n, String::new())));
+                    ("union", &[][..], &[][..])
+                }
+                TypeKind::Enum(items) => {
+                    let names = items.values.iter().map(|v| v.node.value.node.to_string());
+                    shape.members.extend(names.map(|n| (n, String::new())));
+                    ("enum", &[][..], &[][..])
+                }
+                TypeKind::InputObject(object) => {
+                    let fields = object.fields.iter().map(|f| &f.node);
+                    let fields = fields.map(|f| (f.name.node.to_string(), argument(f)));
+                    shape.members.extend(fields);
+                    ("input", &[][..], &[][..])
+                }
+            };
+            shape.kind = kind;
+            shape
+                .interfaces
+                .extend(interfaces.iter().map(|i| i.node.to_string()));
+            for field in fields.iter().map(|f| &f.node) {
+                let arguments = field.arguments.iter().map(|a| &a.node);
+                let arguments: BTreeMap<_, _> = arguments
+                    .map(|a| (a.name.node.to_string(), argument(a)))
+                    .collect();
+                let text = format!("{} {arguments:?}", field.ty.node);
+                shape.members.insert(field.name.node.to_string(), text);
+            }
+        }
+        shape
+    }
+}
+
+/// Check that these definitions of one type fit together, and put the complete
+/// ones before the extensions.
+fn reconcile(name: &str, entries: &mut [Definition]) -> Result<()> {
+    if !is_root(name) {
+        entries.sort_by_key(|(def, _)| def.extend);
+    }
+    if let Some((def, graph)) = entries.iter().find(|(def, _)| {
+        entries.len() > 1 && def.extend && !matches!(def.kind, TypeKind::Object(_))
+    }) {
+        let kind = Shape::new([def].into_iter()).kind;
+        anyhow::bail!(
+            "{} extends the {kind} {name}, but only object types can have extensions",
+            label(graph.as_ref())
+        );
+    }
+    let all = |graph: &Arc<dyn Subgraph>| {
+        let own = entries.iter().filter(|(_, other)| same(graph, other));
+        Shape::new(own.map(|(def, _)| def))
+    };
+    let (first, rest) = entries.split_first().context("undefined type")?;
+    for (def, graph) in rest {
+        if is_root(name) || def.extend || matches!(def.kind, TypeKind::Scalar) {
+            ensure!(
+                Shape::new([def].into_iter()).kind == Shape::new([&first.0].into_iter()).kind,
+                "{} and {} use the name {name} for different kinds of GraphQL types",
+                label(first.1.as_ref()),
+                label(graph.as_ref())
+            );
+            continue;
+        }
+        ensure!(
+            !same(&first.1, graph),
+            "{} defines the GraphQL type {name} twice",
+            label(graph.as_ref())
+        );
+        ensure!(
+            all(&first.1) == all(graph),
+            "{} and {} have different definitions of the GraphQL type {name}",
+            label(first.1.as_ref()),
+            label(graph.as_ref())
+        );
+    }
+    Ok(())
+}
+type SharedField<'a> = (&'a FieldDefinition, Vec<Arc<dyn Subgraph>>);
+
+/// The fields of an object, each with all subgraphs that define it.
+fn fields<'a>(name: &str, entries: &'a [Definition]) -> Result<Vec<SharedField<'a>>> {
+    let complete = |graph: &Arc<dyn Subgraph>| {
+        let mut entries = entries.iter();
+        !is_root(name) && entries.any(|(def, other)| !def.extend && same(graph, other))
+    };
+    let mut fields: Vec<SharedField<'_>> = vec![];
+    for (def, graph) in entries {
+        let TypeKind::Object(object) = &def.kind else {
+            continue;
+        };
+        for field in &object.fields {
+            let field = &field.node;
+            let known = fields
+                .iter_mut()
+                .find(|(f, _)| f.name.node == field.name.node);
+            let Some((_, owners)) = known else {
+                fields.push((field, vec![graph.clone()]));
+                continue;
+            };
+            // Each package has the whole type, so it can have each field once.
+            ensure!(
+                owners
+                    .iter()
+                    .all(|other| !same(other, graph) && complete(other))
+                    && complete(graph),
+                "{} and {} both define the GraphQL field {name}.{}",
+                label(owners[0].as_ref()),
+                label(graph.as_ref()),
+                field.name.node
+            );
+            owners.push(graph.clone());
+        }
+    }
+    Ok(fields)
+}
 
 fn compile(
     graphs: impl IntoIterator<Item = Arc<dyn Subgraph>>,
@@ -766,7 +975,7 @@ fn compile(
     let service = discovery.as_ref().map(|d| d.service());
     for graph in graphs.into_iter().chain(service) {
         let parsed = parse_schema(graph.sdl())
-            .with_context(|| format!("invalid {} schema", graph.name()))?;
+            .with_context(|| format!("invalid schema of {}", label(graph.as_ref())))?;
         for item in parsed.definitions {
             let TypeSystemDefinition::Type(ty) = item else {
                 continue;
@@ -778,45 +987,20 @@ fn compile(
                     catalog.objects.insert(name.clone());
                 }
                 TypeKind::Interface(_) | TypeKind::Union(_) => {
-                    catalog.abstracts.insert(name.clone(), graph.clone());
+                    let graphs = catalog.abstracts.entry(name.clone()).or_default();
+                    graphs.push(graph.clone());
                 }
                 TypeKind::Enum(_) => {
                     catalog.enums.insert(name.clone());
                 }
                 _ => (),
             }
-            let entries = definitions.entry(name.clone()).or_default();
-            if let Some((existing, _)) = entries.first() {
-                if matches!(
-                    (&def.kind, &existing.kind),
-                    (TypeKind::Scalar, TypeKind::Scalar)
-                ) {
-                    continue;
-                }
-                if name == "Revision"
-                    && let (TypeKind::Object(a), TypeKind::Object(b)) = (&def.kind, &existing.kind)
-                {
-                    let shape = |object: &async_graphql_parser::types::ObjectType| {
-                        object
-                            .fields
-                            .iter()
-                            .map(|f| (f.node.name.node.to_string(), f.node.ty.node.to_string()))
-                            .collect::<Vec<_>>()
-                    };
-                    ensure!(shape(a) == shape(b), "incompatible Revision types");
-                    continue;
-                }
-                ensure!(
-                    matches!(
-                        (&def.kind, &existing.kind),
-                        (TypeKind::Object(_), TypeKind::Object(_))
-                    ) && (def.extend
-                        || matches!(name.as_str(), "Query" | "Mutation" | "Subscription")),
-                    "duplicate GraphQL type {name}"
-                );
-            }
+            let entries = definitions.entry(name).or_default();
             entries.push((def, graph.clone()));
         }
+    }
+    for (name, entries) in &mut definitions {
+        reconcile(name, entries)?;
     }
     let catalog = Arc::new(catalog);
     let mut schema = gql::Schema::build(
@@ -910,7 +1094,6 @@ fn compile(
                 schema = schema.register(iface);
             }
             TypeKind::Object(_) => {
-                let mut names = BTreeSet::new();
                 let mut obj = gql::Object::new(&name);
                 if let Some(description) = &def.description {
                     obj = obj.description(&description.node);
@@ -919,34 +1102,23 @@ fn compile(
                 if let Some(description) = &def.description {
                     sub = sub.description(&description.node);
                 }
-                for (def, graph) in &entries {
-                    let TypeKind::Object(object) = &def.kind else {
-                        unreachable!()
-                    };
-                    for interface in &object.implements {
-                        obj = obj.implement(interface.node.to_string());
+                let interfaces = entries.iter().filter_map(|(def, _)| match &def.kind {
+                    TypeKind::Object(object) => Some(&object.implements),
+                    _ => None,
+                });
+                let mut names = BTreeSet::new();
+                for interface in interfaces.flatten().map(|i| i.node.to_string()) {
+                    if names.insert(interface.clone()) {
+                        obj = obj.implement(interface);
                     }
-                    for f in &object.fields {
-                        ensure!(
-                            names.insert(f.node.name.node.to_string()),
-                            "duplicate GraphQL field {name}.{}",
-                            f.node.name.node
-                        );
-                        if name == "Subscription" {
-                            sub = sub.field(subscription(
-                                &f.node,
-                                graph.clone(),
-                                catalog.clone(),
-                                lifetimes[graph.name()].clone(),
-                            ));
-                        } else {
-                            obj = obj.field(field(
-                                name.clone(),
-                                &f.node,
-                                graph.clone(),
-                                catalog.clone(),
-                            ));
-                        }
+                }
+                for (def, owners) in fields(&name, &entries)? {
+                    if name == "Subscription" {
+                        let lifetime = lifetimes[owners[0].name()].clone();
+                        let graph = owners[0].clone();
+                        sub = sub.field(subscription(def, graph, catalog.clone(), lifetime));
+                    } else {
+                        obj = obj.field(field(name.clone(), def, owners, catalog.clone()));
                     }
                 }
                 if name == "Subscription" {

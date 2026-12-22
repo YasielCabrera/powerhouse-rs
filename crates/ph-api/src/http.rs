@@ -166,6 +166,12 @@ async fn ready(State(api): State<Api>) -> Response {
     if held > 0 {
         body += &format!("\naccepted writes that wait for a missing model: {held}");
     }
+    // The other packages work, and a restart may not help either.
+    for omission in api.host.omitted.list() {
+        // Everybody can read this. The reason can hold paths and addresses.
+        let (package, export) = (omission.package, omission.export);
+        body += &format!("\nsubgraph {export} of {package} is left out, see the log");
+    }
     (StatusCode::OK, body).into_response()
 }
 async fn asset(Path(name): Path<String>, headers: HeaderMap) -> Response {

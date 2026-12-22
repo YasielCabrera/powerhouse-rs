@@ -3,12 +3,14 @@
 mod background;
 mod config;
 pub mod dotenv;
+mod failures;
 mod inspection;
 mod metrics;
 mod package_http;
 mod packages;
 pub mod plugins;
 mod provision;
+use failures::Failures;
 use plugins::{Hook, Pipeline};
 pub use provision::ExtensionLimits;
 use provision::Provision;
@@ -42,7 +44,7 @@ use ph_sdk::CancellationToken;
 pub use ph_secrets as secrets;
 pub use ph_workflow as workflow;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 
 /// Write the log to stderr. `RUST_LOG` selects levels per module, `LOG_LEVEL`
 /// is the TypeScript name, and `default` applies when neither is set.
@@ -647,6 +649,7 @@ impl Installation {
                 builder.mount(Arc::new(graph.clone()))?;
             }
         }
+        let failures = Failures::new(config.strict_extensions, host.omitted.clone());
         let mut graphs = vec![];
         let mut nodes = workflow_nodes;
         let mut runners = processors
@@ -667,28 +670,34 @@ impl Installation {
             {
                 continue;
             }
-            for index in 0..package.extensions.len() {
+            for (index, extension) in package.extensions.iter().enumerate() {
                 let (entry, options) = provision.entry(package, index)?;
+                let part = failures::part(&package.name, extension);
                 match entry.kind() {
                     "subgraph" => {
-                        let graph =
-                            NodeGraph::open_with(entry, options, Some(host.clone())).await?;
-                        builder.mount(Arc::new(graph.clone()))?;
-                        graphs.push(graph);
+                        match NodeGraph::open_with(entry, options, Some(host.clone())).await {
+                            Ok(graph) => graphs.push(graph),
+                            Err(e) => failures.leave_out(&package.name, &extension.export, e)?,
+                        }
                     }
                     "processor" => {
                         let timeout = options.timeout;
-                        let processor =
+                        let processor = async {
                             NodeProcessor::open_with(entry, options, Some(host.clone()))
                                 .await?
                                 .with_host(host.clone())
-                                .await?;
+                                .await
+                        };
+                        let processor = processor.await.context(part)?;
                         nodes.push(processor.node());
                         let mut runner = Runner::new(reactor.clone(), processor)?;
                         runner.timeout = timeout;
                         runners.push(runner);
                     }
-                    "job" => tasks.push(Arc::new(NodeTask::open(entry, options).await?)),
+                    "job" => {
+                        let task = NodeTask::open(entry, options).await.context(part)?;
+                        tasks.push(Arc::new(task));
+                    }
                     // Browser and CLI entrypoints are activated by those hosts.
                     "editor" | "app" | "function" | "piece" | "plugin" => {}
                     kind => anyhow::bail!("unsupported extension {kind} in {}", package.name),
@@ -730,15 +739,15 @@ impl Installation {
             priority.clone(),
             host.clone(),
             site.as_ref().and_then(|s| s.models.clone()),
+            failures.clone(),
         );
-        let fixed = package_http::Catalog::with_plugins(
-            &nodes,
-            &graphs,
-            &contributed,
-            host.limits.max_body_bytes,
-        )?;
+        let max_body = host.limits.max_body_bytes;
+        let (mut graphs, fixed) = failures
+            .routes(&nodes, graphs, &contributed, max_body)
+            .await?;
         managed.reserve_http(fixed.owners(&scopes))?;
-        managed.restore(&mut builder).await?;
+        let count = graphs.len();
+        graphs.extend(managed.restore().await?);
         builder.mount(Arc::new(managed.clone()))?;
         let inspection = inspection::Inspector::new(
             config,
@@ -758,7 +767,25 @@ impl Installation {
             builder.mount(Arc::new(inspection::SyncAdmin(host.clone())))?;
             builder.mount(Arc::new(inspection::Admin(inspection)))?;
         }
-        let api = builder.build()?;
+        // The order of the packages in the settings decides a conflict. The
+        // graphs of this server and of its plugins come before all of them.
+        let optional = graphs
+            .iter()
+            .map(|g| Arc::new(g.clone()) as Arc<dyn Subgraph>);
+        let (api, refused) = builder.build_with(&optional.collect::<Vec<_>>())?;
+        let mut refused = refused.into_iter().collect::<BTreeMap<_, _>>();
+        let mut fits = vec![];
+        let mut added = vec![];
+        for (index, graph) in graphs.into_iter().enumerate() {
+            match refused.remove(&index) {
+                Some(error) => failures.close(&graph, error).await?,
+                None if index < count => fits.push(graph),
+                None => added.push(graph),
+            }
+        }
+        let graphs = fits;
+        let fixed = package_http::Catalog::with_plugins(&nodes, &graphs, &contributed, max_body)?;
+        managed.serve(added)?;
         piece_access.attach(&api)?;
         let mut router = ph_api::router(api.clone()).merge(package_http::router(
             &host,
@@ -992,7 +1019,7 @@ impl App {
         let mut workers = self.workers.status();
         workers.extend(self.managed.workers());
         let replay = self.runtime.reactor().config().replay;
-        json!({"appKey":self.runtime.key.did(),"subgraphs":self.api.routes(),"workers":workers,"connect":self.connect,
+        json!({"appKey":self.runtime.key.did(),"subgraphs":self.api.routes(),"omittedSubgraphs":self.api.host.omitted.list(),"workers":workers,"connect":self.connect,
             "plugins":self.plugin_names(),
             "workflowRuntime":if self.api.routes().iter().any(|name|name=="workflow-runtime") {"active"}
                 else if self.config.workflow_runtime==Some(true) {"requires-administrator"} else {"disabled"},

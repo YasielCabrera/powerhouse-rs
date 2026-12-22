@@ -322,6 +322,9 @@ impl Node {
     pub fn package(&self) -> Option<&str> {
         self.0.entry.package.as_ref().map(|p| p.name.as_str())
     }
+    pub fn export(&self) -> &str {
+        self.0.entry.export()
+    }
     pub async fn handle_http(
         &self,
         ctx: &RequestContext,

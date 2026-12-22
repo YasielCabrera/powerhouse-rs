@@ -167,6 +167,8 @@ pub struct Host {
     pub request_timeout: Option<std::time::Duration>,
     pub(crate) callers: crate::limits::Callers,
     subscriptions: crate::limits::Subscriptions,
+    /// The subgraphs of packages that this server runs without.
+    pub omitted: crate::Omitted,
     permissions: Permissions,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -206,6 +208,7 @@ impl Host {
             request_timeout: None,
             callers: Default::default(),
             subscriptions: Default::default(),
+            omitted: Default::default(),
             permissions,
             policy_lock: Arc::default(),
         }

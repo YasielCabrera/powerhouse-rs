@@ -17,14 +17,14 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 
 | Path | Purpose |
 | --- | --- |
-| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It answers 200 and names each model that stored documents need and the server lacks |
+| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It answers 200 and names each model that stored documents need and the server lacks, and each [package subgraph that is left out](#packages-that-fail-at-startup) |
 | `/graphql`, `/graphql/r`, `/graphql/{name}` | Composed API, Reactor API and individual subgraphs |
 | `/graphql/{name}/schema.graphql` | Schema for a named graph |
 | `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
 | `/graphql/subscriptions`, `/graphql/stream` | WebSocket and server-sent events. Named graphs have the same suffixes |
 | `/d/{drive}` | Resolve a shared drive link to its canonical ID and GraphQL endpoint |
 | `/attachments/reservations`, `/attachments/{hash}` | Reserve and upload bytes, then fetch via an authorized document reference |
-| `/metrics`, `/operations`, `/admin` | Metrics, JSON status and operator console if enabled |
+| `/metrics`, `/operations`, `/admin` | Metrics, JSON status and operator console if enabled. `omittedSubgraphs` in `/operations` lists the package subgraphs that are left out |
 | `/api/{package}/…`, `/webhooks/{token}` | Registered HTTP handlers and webhook receivers |
 
 `--check` opens the store, loads configured packages and prepares the application without accepting HTTP traffic. It can initialize a new store and execute trusted package code. Use `ph-rs package verify` to check files offline. Stop a running server with Ctrl-C or SIGTERM. Allow the configured drain interval for tasks and requests to finish.
@@ -348,6 +348,20 @@ An invalid value stops startup.
 - The process of a **host plugin** never starts again on its own. Restart the server after it ended.
 - One process runs at most 128 calls at a time.
 - A process has at least 2 minutes to load its package.
+
+### Packages that fail at startup
+
+A server starts without a package subgraph that fails to load, to set up or to compose with the schemas of the others. Everything else runs, also the other parts of the same package. The log and `omittedSubgraphs` in `/operations` name the package, the export and the reason. `/ready` still answers 200 and names the package and the export. It does not have the reason, because it needs no login. Restart the server after you fixed the cause.
+
+A model, a processor, a job or a plugin that fails still stops the start with an error that names it, because results would change without it.
+
+**When two packages conflict, the one that comes first in `node.packages` is served.** The later subgraph is left out as a whole, on `/graphql` and on its own endpoint, and the reason names both packages. The schemas of the server, of models and of plugins come before all packages. Packages that an operator installed at run time come last. These are conflicts:
+
+- Both packages define a type with the same name in different ways. The order of fields and the descriptions do not count. With the same definition, both load, and each package resolves the values that it returned.
+- Both define the same field of `Query`, `Mutation`, `Subscription` or an extended type.
+- Both subgraphs have the same name.
+
+Set `strictExtensions` or `PH_STRICT_EXTENSIONS=true` to stop the start for every failure. Use it with `--check` before a deployment. The installation of a package on a running server always fails as a whole.
 
 ### Addresses, browsers and proxies
 

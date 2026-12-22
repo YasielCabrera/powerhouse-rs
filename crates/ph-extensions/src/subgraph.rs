@@ -64,6 +64,9 @@ impl Subgraph for NodeGraph {
     fn name(&self) -> &str {
         &self.name
     }
+    fn package(&self) -> Option<&str> {
+        self.worker.package()
+    }
     fn sdl(&self) -> &str {
         &self.sdl
     }
