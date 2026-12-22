@@ -79,6 +79,13 @@ function warnModels(info) {
 function abortError() {
   return new DOMException("Operation aborted", "AbortError");
 }
+// A connection that waits for more events than this gets the current state of
+// its subscriptions instead of them. The same limit holds for the messages that
+// a tab gets after its last sign of life.
+const eventLimit = 1024;
+// Moves with every operation of a document.
+const stamp = ({ header }) =>
+  JSON.stringify([header.revision, header.lastModifiedAtUtcIso]);
 const writing = (method) =>
   method.startsWith("write.") ||
   /^(?:drives\.)?(create|execute|upgrade|undo$|redo$|rename|set|add|update|remove|move|delete|load|copy)/.test(
@@ -622,7 +629,7 @@ export class ReactorHost {
   }
 }
 
-class Connection {
+export class Connection {
   constructor(host, port) {
     this.host = host;
     this.port = port;
@@ -630,7 +637,9 @@ class Connection {
     this.pending = new Map();
     this.subs = new Map();
     this.live = new Map();
-    this.events = Promise.resolve();
+    this.waiting = [];
+    this.unread = 0;
+    this.held = new Map();
     this.receive = (e) => {
       if (!this.ready && e.data?.k === "ph-profile") {
         const ok = Boolean(
@@ -655,8 +664,36 @@ class Connection {
     this.subs.clear();
     for (const dispose of this.live.values()) dispose();
     this.live.clear();
+    this.held.clear();
     for (const controller of this.pending.values()) controller.abort();
     this.host.instance?.forget(this.session);
+  }
+  // A tab sends a ping every two seconds. Without one its port only collects
+  // messages, because the tab stands still.
+  takes() {
+    if (this.pings && this.unread >= eventLimit && !this.behind) {
+      this.behind = true;
+      this.waiting = [];
+    }
+    return !this.behind;
+  }
+  notify(msg) {
+    this.unread++;
+    this.post(msg);
+  }
+  awake() {
+    this.unread = 0;
+    if (!this.behind) return;
+    this.behind = false;
+    for (const [id, results] of this.held) this.show(id, results);
+    this.refresh();
+  }
+  // Each result of a live query replaces the one before.
+  show(id, results) {
+    if (this.takes()) {
+      this.held.delete(id);
+      this.notify({ k: "event-live", id, results });
+    } else this.held.set(id, results);
   }
   close(notify = true) {
     if (this.closed) return;
@@ -669,15 +706,19 @@ class Connection {
       this.host.options.onIdle?.(this.host);
   }
   update(event) {
-    if (!this.ready || this.closed) return;
+    if (!this.ready || this.closed || !this.takes()) return;
     if (event.type === "RESYNC") {
-      this.post({ k: "reload", reason: "resubscribe after event backlog" });
+      this.refresh();
       return;
     }
     if (event.type === "JOB" || event.type === "SIGNATURE_REFUSED") return;
     const targets = [...this.subs.values()];
     if (!targets.length) return;
-    this.events = this.events.then(async () => {
+    if (this.waiting.length >= eventLimit) {
+      this.refresh();
+      return;
+    }
+    this.waiting.push(async (current) => {
       for (const sub of targets) {
         const { id, search = {}, view = {} } = sub;
         if (this.subs.get(id) !== sub) continue;
@@ -689,7 +730,8 @@ class Connection {
             search,
             view,
           ]);
-          if (this.subs.get(id) !== sub) continue;
+          if (!this.takes() || !current() || this.subs.get(id) !== sub)
+            continue;
           if (!change) {
             // Evict a stale visible row after loss of access. Never expose
             // a newly hidden identifier or an unauthorized relationship.
@@ -697,33 +739,112 @@ class Connection {
               ["UPDATED", "DELETED"].includes(event.type) &&
               sub.seen.delete(event.key.documentId)
             )
-              this.post({
-                k: "event",
-                id,
-                change: {
-                  type: "deleted",
-                  documents: [],
-                  context: { childId: event.key.documentId },
-                },
-              });
+              this.gone(id, event.key.documentId);
             continue;
           }
           if (change.type === "deleted") {
             const seen = sub.seen.delete(change.context.childId);
             if (!seen && change.context.purged) continue;
           }
-          for (const doc of change.documents) sub.seen.add(doc.header.id);
-          this.post({ k: "event", id, change });
+          for (const doc of change.documents)
+            sub.seen.set(doc.header.id, stamp(doc));
+          this.notify({ k: "event", id, change });
         } catch (error) {
-          this.subs.delete(id);
-          this.post({ k: "sub-err", id, error: errorInfo(error) });
+          this.fail(id, error);
         }
       }
     });
+    this.deliver();
+  }
+  // One event after the other. `current` is false when a refresh replaces the
+  // events.
+  async deliver() {
+    if (this.delivering) return;
+    this.delivering = true;
+    while (!this.closed && (this.stale || this.waiting.length)) {
+      if (this.stale) {
+        this.stale = false;
+        this.waiting = [];
+        await this.resend();
+        continue;
+      }
+      const { waiting } = this;
+      await waiting.shift()(() => !this.closed && waiting === this.waiting);
+    }
+    this.delivering = false;
+  }
+  fail(id, error) {
+    this.subs.delete(id);
+    this.post({ k: "sub-err", id, error: errorInfo(error) });
+  }
+  gone(id, childId) {
+    const change = { type: "deleted", documents: [], context: { childId } };
+    this.notify({ k: "event", id, change });
+  }
+  // Events were lost, or too many of them wait. The worker still has the
+  // current state, so the page needs no reload, which would lose open forms.
+  refresh() {
+    this.stale = true;
+    this.waiting = [];
+    this.deliver();
+  }
+  // Sends each document that changed once.
+  async resend() {
+    for (const sub of [...this.subs.values()]) {
+      const { id, search, view, seen, opening } = sub;
+      const active = () =>
+        !this.closed && this.subs.get(id) === sub && this.takes();
+      const missing = new Set(seen.keys());
+      const compare = async (search) => {
+        for await (const doc of this.found(search, view)) {
+          if (!active()) return;
+          const known = seen.get(doc.header.id);
+          missing.delete(doc.header.id);
+          const next = stamp(doc);
+          if (known === next) continue;
+          seen.set(doc.header.id, next);
+          const type = known || opening ? "updated" : "created";
+          if (type === "created")
+            this.host.arrived({
+              documentId: doc.header.id,
+              branch: view?.branch ?? "main",
+            });
+          this.notify({ k: "event", id, change: { type, documents: [doc] } });
+        }
+      };
+      try {
+        await compare(search);
+        // A change during the search can move a document to a page that was
+        // read before.
+        if (active() && missing.size)
+          await compare({ ...search, ids: [...missing] });
+        for (const childId of missing) {
+          if (!active()) break;
+          seen.delete(childId);
+          this.gone(id, childId);
+        }
+      } catch (error) {
+        if (active()) this.fail(id, error);
+      }
+    }
+  }
+  async *found(search, view) {
+    const call = (method, args) => this.host.call(this.session, method, args);
+    let page = await call("read.find", [
+      search,
+      view,
+      { cursor: "", limit: 1000 },
+    ]);
+    while (true) {
+      yield* page.results;
+      if (!page.nextToken) return;
+      page = await call("page", page.nextToken);
+    }
   }
   message(msg) {
     if (!msg || this.closed) return;
     const { id, k } = msg;
+    this.awake();
     // RPC v4 sends the initial identity just after hello and registration
     // of its bus listeners. Select and verify the account before any reads.
     if (
@@ -746,6 +867,7 @@ class Connection {
       return;
     }
     if (k === "ping") {
+      this.pings = true;
       this.post({
         k: "pong",
         id,
@@ -770,6 +892,7 @@ class Connection {
     if (k === "unsub-live") {
       this.live.get(id)?.();
       this.live.delete(id);
+      this.held.delete(id);
       this.pending.get(id)?.abort();
       return;
     }
@@ -933,19 +1056,17 @@ class Connection {
     if (k === "page") return call("page", msg.token);
     if (k === "sync-op") return this.host.network.op(method, args);
     if (k === "sub") {
-      const sub = { id, search: msg.search, view: msg.view, seen: new Set() };
+      const { search, view } = msg;
+      const sub = { id, search, view, seen: new Map(), opening: true };
       this.subs.set(id, sub);
       try {
-        let page = await call("read.find", [
-          msg.search,
-          msg.view,
-          { cursor: "", limit: 1000 },
-        ]);
-        while (!signal.aborted) {
-          for (const d of page.results) sub.seen.add(d.header.id);
-          if (!page.nextToken) break;
-          page = await call("page", page.nextToken);
+        for await (const doc of this.found(search, view)) {
+          if (signal.aborted) break;
+          // An event that came first is newer than this row.
+          if (!sub.seen.has(doc.header.id))
+            sub.seen.set(doc.header.id, stamp(doc));
         }
+        sub.opening = false;
       } catch (error) {
         this.subs.delete(id);
         throw error;
@@ -964,7 +1085,7 @@ class Connection {
           sql,
           params ?? [],
           (results) => {
-            if (!signal.aborted) this.post({ k: "event-live", id, results });
+            if (!signal.aborted) this.show(id, results);
           },
         );
         const dispose = () => subscription.unsubscribe();

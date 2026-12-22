@@ -1,11 +1,18 @@
-// Many edits at the same time.
+// Many edits at the same time, and a tab that stands still while they arrive.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { browserName, launch } from "./launch.mjs";
 import { serveFixtures } from "./fixtures.mjs";
 
-const server = createServer(serveFixtures);
+// A tab that asks for /pause does nothing else until the answer.
+let resume;
+const paused = Promise.withResolvers();
+const server = createServer((req, res) => {
+  if (req.url !== "/pause") return serveFixtures(req, res);
+  resume = () => res.writeHead(200).end();
+  paused.resolve();
+});
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = "http://127.0.0.1:" + server.address().port;
@@ -150,6 +157,62 @@ try {
   assert.deepEqual(listed.after, [listed.id]);
   await synced.close();
   console.log("PASS a tab learns that the document of a listed file arrived");
+
+  const writer = await tab("pause");
+  const reader = await tab("pause");
+  const drive = await create(writer, "powerhouse/reactor-drive");
+  await reader.evaluate(async (id) => {
+    globalThis.names = [];
+    client.read.subscribe({ ids: [id] }, (event) =>
+      names.push(event.documents[0].header.name),
+    );
+    await client.read.get(id);
+    const draft = document.createElement("input");
+    draft.value = "Not saved yet";
+    document.body.append(draft);
+    setTimeout(() => {
+      const request = new XMLHttpRequest();
+      request.open("GET", "/pause", false);
+      request.send();
+      globalThis.resumed = true;
+    });
+  }, drive);
+  await paused.promise;
+  // One job, so the worker cannot answer between its 2,000 events.
+  await writer.evaluate(async (id) => {
+    const actions = Array.from({ length: 1000 }, () => ({
+      id: crypto.randomUUID(),
+      type: "ADD_RELATIONSHIP",
+      scope: "document",
+      timestampUtcMs: new Date().toISOString(),
+      input: {
+        sourceId: id,
+        targetId: crypto.randomUUID(),
+        relationshipType: "child",
+        metadata: null,
+      },
+    }));
+    await (
+      await client.write.execute(id, "main", actions)
+    ).readable;
+    await (
+      await client.write.rename(id, "After the pause")
+    ).readable;
+  }, drive);
+  resume();
+  await reader.waitForFunction(() => names.at(-1) === "After the pause");
+  const shown = await reader.evaluate(() => ({
+    resumed,
+    reloads,
+    events: names.length,
+    draft: document.querySelector("input").value,
+  }));
+  assert.deepEqual(shown.reloads, []);
+  assert.equal(shown.draft, "Not saved yet");
+  assert(shown.resumed);
+  assert(shown.events < 1024, shown.events + " events after the pause");
+  assert.deepEqual(await writer.evaluate(() => reloads), []);
+  console.log("PASS a paused tab gets the current state without a reload");
   console.log("PASS " + browserName + " bursts of changes");
 } finally {
   clearTimeout(limit);

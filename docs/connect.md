@@ -170,6 +170,8 @@ Everyone who can open the page can then use these controls on their own local st
 
 The worker writes edits that arrive together to the browser storage in groups. It reports an edit, and sends its event to the tabs, only after the group is in the storage. So an edit that the page saw as written is still there after the worker or the browser ends.
 
+A tab can miss changes, for example while the browser holds a background tab still. The worker stores at most 1,024 messages for such a tab. When the tab answers again, the worker sends it each document of its open views that changed, once and in its current state. The page does not reload, so text that is not saved yet stays in its form.
+
 ### When the workspace does not open
 
 | Message | Cause and action |
