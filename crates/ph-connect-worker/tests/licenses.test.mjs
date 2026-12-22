@@ -22,7 +22,7 @@ test("the license list names packages of scripts and stylesheets", async () => {
     manifest("node_modules/used");
     put(
       "node_modules/used/esm/package.json",
-      '{"type":"module","version":"1.0.0"}',
+      '{"name":"used","type":"module","version":"1.0.0"}',
     );
     put("node_modules/used/esm/index.js", "export const used = 1;");
     manifest("node_modules/unused");

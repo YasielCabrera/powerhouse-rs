@@ -111,7 +111,7 @@ impl Notices {
                     .or_else(|| text(&info["author"]))
                     .into_iter()
                     .collect(),
-                texts: texts(&directory)?,
+                texts: npm_texts(&directory, &info)?,
             };
             let name = info["name"].as_str().context("npm package name")?;
             self.insert(name, info["version"].as_str().unwrap_or_default(), package);
@@ -226,6 +226,21 @@ impl Notices {
     }
 }
 
+/// A package that comes from its source repository can leave its license at the
+/// top of that repository. Its manifest says how far up that is.
+fn npm_texts(directory: &Path, info: &Value) -> Result<BTreeSet<String>> {
+    let own = texts(directory)?;
+    let inner = info["repository"]["directory"].as_str().map(Path::new);
+    match inner.filter(|inner| own.is_empty() && directory.ends_with(inner)) {
+        Some(inner) => {
+            let root = directory.ancestors().nth(inner.components().count());
+            // The folders below hold the licenses of other packages.
+            texts_within(root.context("repository folder")?, 0)
+        }
+        None => Ok(own),
+    }
+}
+
 /// The host target and the version of the compiler.
 pub fn compiler() -> Result<(String, String)> {
     let output = Command::new("rustc").arg("-vV").output()?;
@@ -239,6 +254,9 @@ pub fn compiler() -> Result<(String, String)> {
 
 /// The license files of a package, and of the code that it carries.
 fn texts(package: &Path) -> Result<BTreeSet<String>> {
+    texts_within(package, 4)
+}
+fn texts_within(package: &Path, levels: usize) -> Result<BTreeSet<String>> {
     let mut texts = BTreeSet::new();
     let mut pending = vec![(package.to_owned(), 0)];
     while let Some((directory, depth)) = pending.pop() {
@@ -254,7 +272,7 @@ fn texts(package: &Path) -> Result<BTreeSet<String>> {
                     "examples",
                     "benches",
                 ];
-                if depth < 4 && !name.starts_with('.') && !other.contains(&name.as_str()) {
+                if depth < levels && !name.starts_with('.') && !other.contains(&name.as_str()) {
                     pending.push((entry.path(), depth + 1));
                 }
             } else if is_license(&name) || directory.ends_with("fonts") && name.ends_with(".txt") {
@@ -334,6 +352,23 @@ mod tests {
         fs::create_dir_all(directory.join("src"))?;
         fs::write(directory.join("src/lib.rs"), "")?;
         Ok(fs::write(directory.join("Cargo.toml"), manifest)?)
+    }
+
+    #[test]
+    fn a_package_in_its_repository_has_the_license_of_the_repository() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let inner = root.path().join("packages/shared");
+        fs::create_dir_all(&inner)?;
+        fs::create_dir_all(root.path().join("packages/other"))?;
+        fs::write(root.path().join("LICENSE"), "Shared terms")?;
+        fs::write(root.path().join("packages/other/LICENSE"), "Other terms")?;
+        let info = |directory| serde_json::json!({"repository":{"directory":directory}});
+        let read = |directory| npm_texts(&inner, &info(directory));
+        assert_eq!(read("packages/shared")?, ["Shared terms".to_owned()].into());
+        assert!(read("packages/elsewhere")?.is_empty());
+        fs::write(inner.join("LICENSE"), "Own terms")?;
+        assert_eq!(read("packages/shared")?, ["Own terms".to_owned()].into());
+        Ok(())
     }
 
     #[test]

@@ -13,6 +13,15 @@ import { dirname, join, resolve, sep } from "node:path";
 const packages = new Set();
 
 function owner(file) {
+  // A package can have more manifests in its folders. They repeat its name and
+  // version but not its license, so take the folder that npm made.
+  const parts = file.split(sep);
+  const at = parts.lastIndexOf("node_modules") + 1;
+  if (at) {
+    const depth = parts[at].startsWith("@") ? 2 : 1;
+    const dir = parts.slice(0, at + depth).join(sep);
+    if (existsSync(join(dir, "package.json"))) return dir;
+  }
   for (let dir = dirname(file); dir !== dirname(dir); dir = dirname(dir)) {
     const manifest = join(dir, "package.json");
     if (!existsSync(manifest)) continue;
