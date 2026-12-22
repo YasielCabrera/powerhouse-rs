@@ -47,7 +47,21 @@ export async function branchesOf(store, id) {
   return branches;
 }
 
-const oldFormat = "It has an earlier document format.";
+// The one protocol that Rust supports. TypeScript reads a document without
+// versions as the first one.
+const supported = { "base-reducer": 3, signature: 2 };
+const isSupported = (versions) =>
+  Object.entries(supported).every(([name, n]) => versions[name] === n);
+const protocolText = (versions) =>
+  `base-reducer ${versions["base-reducer"] ?? 1} and ` +
+  (versions.signature === undefined
+    ? "legacy signatures"
+    : `signature ${versions.signature}`);
+const oldFormat = (versions) =>
+  `It has an earlier document format: ${protocolText(versions)}. This version supports ${protocolText(supported)}. Copy the document in TypeScript first, see "Copy documents of an earlier protocol" in docs/operations.md.`;
+const versionsOf = (branches) =>
+  branches.get("main")?.get("document")?.[0]?.action.input.protocolVersions ??
+  {};
 const driveTypes = ["powerhouse/document-drive", "powerhouse/reactor-drive"];
 
 // Why Rust cannot hold this document, or undefined.
@@ -58,9 +72,8 @@ function refusal(type, branches, models, place) {
     const created = scopes.get("document")?.[0];
     if (created?.action.type !== "CREATE_DOCUMENT")
       return "Its history has no beginning.";
-    const protocol = created.action.input.protocolVersions ?? {};
-    if (protocol["base-reducer"] !== 3 || protocol.signature !== 2)
-      return oldFormat;
+    const versions = created.action.input.protocolVersions ?? {};
+    if (!isSupported(versions)) return oldFormat(versions);
     for (const rows of scopes.values()) {
       if (rows.some((row, i) => row.index !== i))
         return "Its history is not complete.";
@@ -136,6 +149,7 @@ export async function documentsOf(store, models, place = "This site") {
     ).map((row) => row.id),
   );
   const result = [];
+  const rebuilt = new Map();
   for (const { id, type } of rows) {
     const branches = await branchesOf(store, id);
     const view = views.get(id) ?? {};
@@ -144,7 +158,8 @@ export async function documentsOf(store, models, place = "This site") {
     let drive;
     // TypeScript gives this format to each drive with a chosen id, but its
     // documents can have the current one. They need a drive that lists them.
-    if (reason === oldFormat && driveTypes.includes(type) && !view.deleted) {
+    const earlier = reason === oldFormat(versionsOf(branches));
+    if (earlier && driveTypes.includes(type) && !view.deleted) {
       if (connected.has("drive.main." + id))
         reason +=
           " Its documents are copied, and they appear when the Switchboard has a new drive with them.";
@@ -153,7 +168,7 @@ export async function documentsOf(store, models, place = "This site") {
         drive = await earlierDrive(store, { id, type, name }, view);
       }
     }
-    result.push({
+    const document = {
       id,
       type,
       name,
@@ -167,14 +182,16 @@ export async function documentsOf(store, models, place = "This site") {
           ),
         ),
       ),
-    });
+    };
+    result.push(document);
+    if (drive) rebuilt.set(document, oldFormat(versionsOf(branches)));
   }
   // A new drive is of no use when all its documents stay behind.
   const copied = new Set(result.filter((d) => !d.reason).map((d) => d.id));
-  for (const document of result) {
-    const files = document.drive?.nodes.filter(({ kind }) => kind === "file");
-    if (!files?.length || files.some(({ id }) => copied.has(id))) continue;
-    document.reason = oldFormat;
+  for (const [document, reason] of rebuilt) {
+    const files = document.drive.nodes.filter(({ kind }) => kind === "file");
+    if (!files.length || files.some(({ id }) => copied.has(id))) continue;
+    document.reason = reason;
     document.drive = undefined;
   }
   return result;

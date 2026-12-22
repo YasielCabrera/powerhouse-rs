@@ -90,6 +90,10 @@ impl Archive {
         let mut operations = files.remove("operations.json").context("missing history")?;
         for (scope, rows) in operations.as_object_mut().context("invalid operations")? {
             for row in rows.as_array_mut().context("invalid operation stream")? {
+                // An earlier protocol also has signatures of another form.
+                if row["action"]["type"] == "CREATE_DOCUMENT" {
+                    ph_wire::check_protocol(&row["action"]["input"]["protocolVersions"])?;
+                }
                 ensure!(row["action"]["scope"] == *scope, "action scope mismatch");
                 normalize_signatures(&mut row["action"])?;
             }

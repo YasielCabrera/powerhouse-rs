@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -229,6 +229,24 @@ pub fn protocols() -> Value {
     json!({"base-reducer":3,"signature":2})
 }
 
+/// Refuse a document of another protocol. `versions` are the ones that its
+/// creation names. A document without them has the first protocol.
+pub fn check_protocol(versions: &Value) -> Result<()> {
+    if *versions == protocols() {
+        return Ok(());
+    }
+    let base = versions["base-reducer"].as_u64().unwrap_or(1);
+    let signature = match versions["signature"].as_u64() {
+        Some(version) => format!("signature {version}"),
+        None => "legacy signatures".into(),
+    };
+    bail!(Fault::PEER_PROTOCOL_UNSUPPORTED.because(format!(
+        "the document has base-reducer {base} and {signature}, and this version supports base-reducer 3 and signature 2. {PROTOCOL_GUIDE}"
+    )))
+}
+/// The next step for a document of another protocol.
+pub const PROTOCOL_GUIDE: &str = "Copy the document in TypeScript first, see \"Copy documents of an earlier protocol\" in docs/operations.md";
+
 pub fn check_genesis(key: &DocumentKey, action: &Action) -> Result<()> {
     let input = &action.input;
     ensure!(
@@ -250,10 +268,7 @@ pub fn check_genesis(key: &DocumentKey, action: &Action) -> Result<()> {
         .as_str()
         .context("missing creation nonce")?;
     validate_name(nonce)?;
-    ensure!(
-        input["protocolVersions"] == protocols(),
-        "unsupported document protocol"
-    );
+    check_protocol(&input["protocolVersions"])?;
     ensure!(
         signing["documentType"] == model
             && signing["signature"] == key.document_id
@@ -410,6 +425,26 @@ mod tests {
             let next = Action::new("GO", json!({})).id;
             assert!(next > id);
             id = next;
+        }
+    }
+    #[test]
+    fn a_refused_protocol_names_both_versions_and_the_next_step() {
+        check_protocol(&protocols()).unwrap();
+        for (versions, found) in [
+            (json!(null), "base-reducer 1 and legacy signatures"),
+            (
+                json!({"base-reducer":2,"signature":2}),
+                "base-reducer 2 and signature 2",
+            ),
+            (
+                json!({"base-reducer":3}),
+                "base-reducer 3 and legacy signatures",
+            ),
+        ] {
+            let error = check_protocol(&versions).unwrap_err().to_string();
+            assert!(error.contains(&format!("has {found}")), "{error}");
+            assert!(error.contains("supports base-reducer 3 and signature 2"));
+            assert!(error.contains("Copy documents of an earlier protocol"));
         }
     }
 }

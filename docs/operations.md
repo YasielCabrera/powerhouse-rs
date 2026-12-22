@@ -313,7 +313,7 @@ The command needs Node and an SDK checkout with its npm dependencies, because it
    ph-rs --switchboard-config team.json import-server --from-env OLD_DATABASE_URL --check
    ```
 
-   `skipped` lists each document that cannot move, with its reason. Install a missing model with `--package` or in the settings. The check does not know packages that you installed in the running server.
+   `skipped` lists each document that cannot move, with its reason. Install a missing model with `--package` or in the settings. The check does not know packages that you installed in the running server. For a document with an unsupported protocol, first [copy it in TypeScript](#copy-documents-of-an-earlier-protocol).
 
 3. Stop the TypeScript server and run the same command without `--check`. If it stops before the end, run it again. A second run adds only what is missing.
 4. Read the result, do the work that `manual` lists, and start the new server.
@@ -336,6 +336,35 @@ The import compares the state hash of every operation with the original. It does
 
 Keep the old store until you have checked the result.
 
+#### Copy documents of an earlier protocol
+
+This server supports only documents with base-reducer 3 and signature 2. The TypeScript server also keeps documents with an earlier protocol. An import, a sync and `--check` refuse them and name the protocol of the document. The protocol is part of the ID of a document, so TypeScript cannot change it in place. It can make a copy.
+
+[A script](../scripts/copy-drive-to-protocol-3.mjs) copies a `powerhouse/document-drive` with all its documents, or one document outside every drive. It does not copy a `powerhouse/reactor-drive`, only the documents in it, one at a time. It runs the original TypeScript packages.
+
+1. Stop the TypeScript server and make a backup of its store.
+2. Run the script in this repository after `npm ci --ignore-scripts`, or copy it to your TypeScript project and run it there:
+
+   ```sh
+   node scripts/copy-drive-to-protocol-3.mjs --drive <drive ID> \
+     --store /srv/old/.ph/reactor-storage --package ./my-models.mjs
+   ```
+
+   For one document, use `--document` with its ID instead of `--drive`. For PostgreSQL, use `--store-env` with the name of the variable that has the URL. `--package` takes a module with your document models. Repeat it for more. If the old server had feature flags, pass them as JSON with `--feature-flags`. If the drive or a document is protected, add `--account` with an address that may change it.
+
+3. Read the result. It lists the old and the new ID of the drive and of each document. `skipped` lists the files whose document does not open.
+4. Import the store. The copies move, and the originals stay in `skipped`.
+
+The copy has the same contents, folders, grants and relationships. In the contents, the script replaces each ID of a copied document or folder with the new one. It replaces an ID that you chose, such as `office`, only where it is the whole text. These things do not move:
+
+- The history. Each copy starts with the present contents, so the earlier operations and their signatures stay in the old store.
+- The slug of the drive. After the import, set it with `ph-rs apply <new drive ID> SET_SLUG '{"slug":"archive"}'`. For a protected drive, an account with a grant must do this in Connect or over GraphQL.
+- Links from documents outside the drive, and grants to a group outside the drive. They still name the old IDs.
+
+The script also copies the documents of the drive that already have the supported protocol. The import moves their originals too, with a second drive if the original drive had an earlier format. Delete the one that you do not need.
+
+If the script stops with an error, restore the backup before you run it again. Otherwise the store keeps an incomplete copy.
+
 #### Synchronize with a server that keeps running
 
 1. Give the new server a new data directory and, for PostgreSQL, a new empty database. Set `node.documentDrive` if you have [drives from TypeScript](#drives-from-typescript). Install the document models that your documents use.
@@ -345,7 +374,8 @@ Keep the old store until you have checked the result.
    ph-rs --switchboard-config team.json sync --channel move "https://old.example/d/<drive ID>"
    ```
 
-   Use another channel name for each drive. For a server with access control, [enroll the new server](#enroll-a-client-and-synchronize-a-private-drive) and add `--authenticated`. In the result, `pending`, `held` and `deadLetters` must be 0.
+   Use another channel name for each drive. For a server with access control, [enroll the new server](#enroll-a-client-and-synchronize-a-private-drive) and add `--authenticated`. In the result, `pending`, `held` and `deadLetters` must be 0, and `heldByServer` must be an empty list. It names the documents that the old server does not send, because this server does not support their protocol. It is `null` if the old server does not tell, which needs an administrator there. [Copy those documents](#copy-documents-of-an-earlier-protocol) first.
+
 3. Compare the documents of both servers. A document outside every drive does not sync. Export it and use `ph-rs import`.
 4. Copy what does not sync: grants and other access settings, attachments, and the tables of packages.
 5. Start the new server and point your clients to it. Keep the old store until you have checked the result.

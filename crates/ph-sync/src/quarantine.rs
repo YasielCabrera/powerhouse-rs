@@ -15,6 +15,7 @@ const UNREQUESTED: &str = "OUTSIDE_FILTER";
 /// The type of a dead letter for a row that was dropped, because its signature
 /// does not verify. It stays until the row arrives with a valid one.
 pub(crate) const SIGNATURE: &str = "SIGNATURE_INVALID";
+pub(crate) const UNSUPPORTED: &str = "PEER_PROTOCOL_UNSUPPORTED";
 /// The most dead letters of a channel, as in TypeScript. More documents can
 /// wait. A reset of the channel reports the next ones.
 const MAX_LETTERS: usize = 100;
@@ -72,8 +73,8 @@ pub(crate) fn classify(message: &str) -> &'static str {
         "AUTH_TIMESTAMP_NOT_MONOTONIC"
     } else if message.contains("missing genesis") || message.contains("DocumentNotFound") {
         "MISSING_OPERATIONS"
-    } else if message.contains("PEER_PROTOCOL_UNSUPPORTED") {
-        "PEER_PROTOCOL_UNSUPPORTED"
+    } else if message.contains(UNSUPPORTED) {
+        UNSUPPORTED
     } else if message.contains("InvalidSignatureError") {
         SIGNATURE
     } else if message.contains("Forbidden") {
@@ -87,7 +88,7 @@ pub(crate) fn classify(message: &str) -> &'static str {
 fn repairable(kind: &str) -> bool {
     matches!(
         kind,
-        "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | "PEER_PROTOCOL_UNSUPPORTED"
+        "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | UNSUPPORTED
     )
 }
 /// The failure is not about the rows. The same page can succeed later.
