@@ -398,6 +398,8 @@ mutation { inspectionRerunProcessor(processorId: "PROCESSOR", fromOrdinal: 0, cl
 
 `clear: true` first calls the `clear()` of the processor. It is refused if a selected processor has no `clear()`.
 
+**Replay once after an upgrade.** In earlier builds, package processors on a server with the policy `ADMIN_ONLY`, or with `protectedByDefault`, did not receive the operations of protected documents. Positions stay as they were, so these operations are not delivered by themselves. Run `processors replay` for each package processor of such a server.
+
 ## Backup and recovery drill
 
 Stop the profile's writer. Keep all configuration, model packages and credentials needed to replay its history available. Use a private directory outside version control. With `team.json` from above, create a new snapshot directory.

@@ -46,6 +46,8 @@ pub struct View {
     pub(crate) reactor: Reactor,
     pub subject: Subject,
     pub(crate) permissions: Option<Permissions>,
+    /// Set only for the host's own trusted code, see `unrestricted`.
+    pub(crate) unrestricted: bool,
 }
 
 /// Minimal, subject-scoped routing data from the authoritative write head.
@@ -134,6 +136,13 @@ impl Reactor {
 }
 
 impl View {
+    /// Read every document and scope, whatever its policy says. This is for
+    /// code that the host itself trusts with the whole store. Never use it to
+    /// answer a caller.
+    pub fn unrestricted(mut self) -> Self {
+        self.unrestricted = true;
+        self
+    }
     /// Apply an additional host read policy at every lookup, including
     /// indirect grants inherited from a document referencing a group.
     pub fn with_permissions(
@@ -242,6 +251,10 @@ impl View {
         self.access_head(key, &head).await
     }
     async fn access_head(&self, key: &DocumentKey, head: &Head) -> Result<BTreeSet<String>> {
+        if self.unrestricted {
+            let all = [GLOBAL, LOCAL, "document", AUTH, ph_wire::HEADER];
+            return Ok(all.map(str::to_owned).into());
+        }
         let mut scopes = BTreeSet::new();
         let state = &head.document.state;
         let groups = self.reactor.groups(state).await?;

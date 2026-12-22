@@ -7,7 +7,8 @@ use ph_drive::DRIVE;
 use ph_sdk::{Document, DocumentKey, Filter, OperationFilter, reactor::Row};
 use std::{collections::BTreeSet, time::Duration};
 
-/// Documents and handlers of one factory. A handler that throws is an answer,
+/// Documents and handlers of one factory. Package code is trusted, so the
+/// reads are not limited to what some user may see. A handler that throws is an answer,
 /// `{"error": message}`. An `Err` means that the host cannot run it now: the
 /// record is not parked, and the delivery is tried again.
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]

@@ -5,6 +5,7 @@ use ph_api::Host;
 use ph_extensions::{
     Commit, Node, NodeOptions, NodeProcessor, PackageEntry, Runner, Value, inspect_processors, json,
 };
+use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
 use ph_sdk::{Action, Client, Document, Propagation, Reactor, system_models};
 use std::path::{Path, PathBuf};
@@ -447,6 +448,46 @@ async fn deletions_and_purges_survive_a_restart_before_their_delivery() -> Resul
         .count();
     assert_eq!(removed, 1);
     node.close().await
+}
+
+#[tokio::test]
+async fn a_document_closed_to_readers_still_reaches_the_processors() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, file) = b.drive("One").await?;
+    let admin = "0x000000000000000000000000000000000000aaaa";
+    let policies = [
+        AuthorizationPolicy::DocumentPermissions,
+        AuthorizationPolicy::AdminOnly,
+    ];
+    let mut expected = Vec::new();
+    for policy in policies {
+        let access = Authorization::new(policy, [admin.into()], true);
+        let host = Host::new(b.reactor.clone(), access, Credentials::default());
+        let visitor = host.request(Default::default());
+        let (runner, node) = b.open_with(host, json!({})).await?;
+        runner.catch_up().await?;
+        if policy == AuthorizationPolicy::DocumentPermissions {
+            let grants = json!([
+                {"id":"read","effect":"allow","description":"fixture",
+                 "principal":{"address":admin},"capability":{"can":"read"}},
+                {"id":"write","effect":"allow","description":"fixture",
+                 "principal":{"anyone":true},"capability":{"can":"execute"}},
+            ]);
+            let close = json!({"version":1,"grants":grants});
+            let action = Action::scoped("auth", "INITIALIZE_AUTH", close);
+            b.client.apply(&file.key(), action).await?;
+        }
+        assert!(visitor.get(&file.key()).await?.is_none());
+        let goal = format!("{policy:?}");
+        b.goal(&file, &goal).await?;
+        runner.catch_up().await?;
+        expected.push(goal);
+        assert_eq!(b.goals(&one, "content"), expected);
+        let row = b.events().into_iter().rfind(|r| r["event"] == "SET_GOAL");
+        assert_eq!(row.unwrap()["state"], true);
+        node.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -102,6 +102,12 @@ mod guest {
         reactor: Reactor,
         factory: DriveFactory,
     }
+    impl Package {
+        /// The project installed this code, so it sees the whole store.
+        fn view(&self) -> ph_reactor::View {
+            self.reactor.local().unrestricted()
+        }
+    }
     #[async_trait(?Send)]
     impl FactoryHost for &Package {
         fn factory(&self) -> &DriveFactory {
@@ -112,17 +118,17 @@ mod guest {
             Ok(Value::Null)
         }
         async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
-            self.reactor.local().find(filter).await
+            self.view().find(filter).await
         }
         async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
-            self.reactor.local().get(key).await
+            self.view().get(key).await
         }
         async fn operations(
             &self,
             key: &DocumentKey,
             filter: &OperationFilter,
         ) -> Result<Vec<Row>> {
-            self.reactor.local().operations(key, filter).await
+            self.view().operations(key, filter).await
         }
         async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
             self.reactor.check_author()?;

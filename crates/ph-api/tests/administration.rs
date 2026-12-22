@@ -865,3 +865,50 @@ async fn a_lost_caller_requirement_does_not_open_the_server() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    ph_sdk::system_models::register(&mut registry)?;
+    let reactor = Reactor::memory(registry)?;
+    for policy in [
+        AuthorizationPolicy::DocumentPermissions,
+        AuthorizationPolicy::AdminOnly,
+    ] {
+        let access = Authorization::new(policy, [ALICE.into()], true);
+        let host = Host::new(reactor.clone(), access, Credentials::default());
+        let client = ph_sdk::Client::new(reactor.clone());
+        let doc = client.create_named(ph_examples::SPRINT, "Private").await?;
+        let key = doc.key();
+        let visitor = host.request(Identity::default());
+        let server = host.processor_context();
+        assert!(visitor.get(&key).await?.is_none());
+        assert_eq!(server.require(&key).await?.header.id, doc.header.id);
+        let filter = ph_sdk::Filter::default();
+        assert!(visitor.find(&filter).await?.is_empty());
+        assert!(!server.find(&filter).await?.is_empty());
+
+        // Reading as the server gives no other right, and it does not spread.
+        assert!(!server.is_admin()? && !server.is_operator()?);
+        let edit = ph_sdk::Action::new("SET_GOAL", json!({"goal":"changed"}));
+        for context in [&server, &visitor] {
+            assert!(context.submit(&key, vec![edit.clone()]).await.is_err());
+        }
+        assert_eq!(server.require(&key).await?.state["global"]["goal"], "");
+        let next = host.request(Identity::default());
+        assert!(next.get(&key).await?.is_none());
+        let signed_in = host.request(login(&host, BOB)?);
+        assert!(signed_in.get(&key).await?.is_none());
+        // Not even through a subgraph that the processor may query.
+        let api = Api::new(host.clone())?;
+        let server = server.with_indexes(api.downgrade(), ["r".into()].into());
+        let query = format!(
+            r#"{{document(identifier:"{}"){{document{{id}}}}}}"#,
+            doc.header.id
+        );
+        let answer = server.query_index("r", &query, &Value::Null).await?;
+        assert!(answer["data"]["document"].is_null(), "{answer}");
+        assert_eq!(answer["errors"][0]["message"], "DOCUMENT_NOT_FOUND");
+    }
+    Ok(())
+}
