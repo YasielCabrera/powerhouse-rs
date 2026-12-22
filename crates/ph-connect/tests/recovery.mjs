@@ -236,11 +236,57 @@ async function releases(serviceWorkers) {
   );
 }
 
-async function damaged() {
-  await browse("damaged");
+async function controls() {
+  await browse("controls");
   const page = await tab();
   await page.goto(origin);
   await home(page);
+  const drive = page.getByRole("link", { name: "Research" }).first();
+  await page.getByRole("heading", { name: "Create New Drive" }).click();
+  await page.getByRole("textbox", { name: "Drive name" }).fill("Research");
+  await button(page, "Create new drive").click();
+  await drive.waitFor();
+  await page.evaluate(async () => {
+    const reservation = await ph.attachmentService.reserve({
+      mimeType: "text/plain",
+      fileName: "notes.txt",
+    });
+    await reservation.send(new Blob(["Field notes"]));
+  });
+  const files = async () => {
+    const { held, bytesHeld } = await ask(page, {
+      k: "inspector-op",
+      method: "attachments.info",
+    });
+    return { held, bytesHeld };
+  };
+  assert.deepEqual(await files(), { held: 1, bytesHeld: 11 });
+
+  await page.goto(origin + "/settings/about");
+  await button(page, "Open Inspector").click();
+  const notice = page.locator("#ph-worker-notice");
+  const show = async (name, text) => {
+    await page.getByRole("tab", { name, exact: true }).click();
+    await page
+      .getByRole("tabpanel", { name, exact: true })
+      .getByText(text, { exact: true })
+      .first()
+      .waitFor();
+  };
+  await show("Queue", "Running");
+  await button(page, "Pause").click();
+  await notice.getByText("queue.pause").waitFor();
+  console.log("PASS a control that needs an administrator says why it failed");
+
+  await page.goto(origin + "/settings/danger-zone");
+  await button(page, "Clear Storage").click();
+  await button(page.getByRole("dialog"), "Clear Storage").click();
+  await home(page);
+  await ready(page);
+  assert.equal(await drive.count(), 0);
+  assert.deepEqual(await files(), { held: 0, bytesHeld: 0 });
+  console.log("PASS Clear Storage removed the drive and the attached bytes");
+
   // Damage a file of the database, as an interrupted write can.
   await page.goto(origin + "/powerhouse.config.json");
   await page.evaluate(
@@ -314,7 +360,7 @@ const scenarios = {
   held: heldProfile,
   releases: () => releases("block"),
   cached: () => releases("allow"),
-  damaged,
+  controls,
   account,
 };
 try {

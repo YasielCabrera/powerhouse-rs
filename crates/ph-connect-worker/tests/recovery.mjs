@@ -161,6 +161,12 @@ try {
   await waiter.close();
   console.log("PASS a second owner reports that it waits and then opens");
 
+  await assert.rejects(
+    old.evaluate(() =>
+      session.request({ k: "inspector-op", method: "queue.pause", args: [] }),
+    ),
+    /AdminDeniedError.*queue\.pause.*allowAdmin/,
+  );
   await old.evaluate(() => session.admin("restart"));
   await Promise.all([old, next].map((page) => reloaded(page, "admin restart")));
   await reload(old);
@@ -174,7 +180,7 @@ try {
   assert.equal(cleared.key, info.key);
   assert.equal((await old.evaluate(() => session.query(sql)))[0].n, 0);
   await old.close();
-  console.log("PASS restart and clear storage move the tabs to a new worker");
+  console.log("PASS restart and clear storage need no permission");
 
   const full = await tab();
   await boot(full, "limit");
