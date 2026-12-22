@@ -659,6 +659,10 @@ mutation { rerunWorkflow(id: "RUN", delivery: "UNIQUE", repeatIndeterminate: tru
 
 If the workflow goes on from another port than `next`, name it with `port`. A settled run stays `FAILED`. Start its rerun with `rerun` or `rerunWorkflow`. The run keeps who settled the step, when, and the former error. This does not end the parked state of the workflow.
 
+### Retry and timeout of a step
+
+A failed step uses the first retry that is set: its own `retry`, then `policy.defaultRetry` of the workflow, then the `defaultRetry` of the action in the piece. A step with `"maxAttempts": 1` is not repeated. In `policy.defaultRetry`, one attempt counts as not set. The time for one attempt is `timeoutSeconds` of the step, then `defaultTimeoutSeconds` of the action, then `stepTimeoutMs` in `workflowLimits`. A test of one step uses only the retry of the step itself.
+
 ### Act on failed workflow runs
 
 `policy.onFailure` applies to runs that a trigger started. A failed manual run, rerun or step test changes nothing.

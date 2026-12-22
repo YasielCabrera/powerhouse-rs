@@ -554,3 +554,42 @@ async fn only_a_request_that_is_safe_to_repeat_is_sent_again() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Result<()> {
+    let once = json!({"maxAttempts":1});
+    let twice = json!({"maxAttempts":2});
+    let workflow = |id: &str, own: &Value, shared: &Value| -> Result<Workflow> {
+        let mut step = step("a", "stubborn", json!({}));
+        step["retry"] = own.clone();
+        let mut flow = flow(id, Value::Null, vec![step])?;
+        flow.policy.default_retry = serde_json::from_value(shared.clone())?;
+        Ok(flow)
+    };
+    let engine = builder(memory())
+        .await?
+        .workflow(workflow("piece", &Value::Null, &Value::Null)?)?
+        .workflow(workflow("unset", &Value::Null, &once)?)?
+        .workflow(workflow("workflow", &Value::Null, &twice)?)?
+        .workflow(workflow("step", &once, &twice)?)?
+        .workflow(flow(
+            "slow",
+            Value::Null,
+            vec![step("a", "sluggish", json!({}))],
+        )?)?
+        .build()?;
+    for (id, attempts) in [("piece", 3), ("unset", 3), ("workflow", 2), ("step", 1)] {
+        let run = engine.run(id, "1", json!({})).await?;
+        assert_eq!(run.status, Status::Failed);
+        assert_eq!(run.steps[0].attempts, attempts, "{id}");
+    }
+    let started = std::time::Instant::now();
+    let run = engine.run("slow", "1", json!({})).await?;
+    assert!(
+        run.error
+            .context("error")?
+            .contains("timed out after 1000ms")
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    Ok(())
+}

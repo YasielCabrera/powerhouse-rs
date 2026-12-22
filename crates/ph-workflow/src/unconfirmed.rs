@@ -59,7 +59,7 @@ impl StepRecord {
 impl Workflow {
     /// What the author set up for a failure of this step.
     fn recovery(&self, step: &Step) -> Option<&'static str> {
-        let retry = step.retry.as_ref().or(self.policy.default_retry.as_ref());
+        let retry = step.retry.as_ref().or(self.policy.retry());
         let retry = retry.is_some_and(|retry| retry.max_attempts > 1);
         let mut edges = self.definition.edges.iter();
         let branch = edges.any(|edge| edge.from == step.id && edge.port == "error");
