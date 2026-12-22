@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 const TYPE: &str = "ph-delegation+jwt";
 const OPERATION: &str = "PUBLISH_WORKFLOW";
+const TAG: &str = "dlg1";
+const BINDING: &str = "dlg1-";
 const TOLERANCE_SECONDS: i64 = 300;
 
 /// A statement can only authorize PUBLISH_WORKFLOW. The host must also check
@@ -29,6 +31,20 @@ pub struct Delegation {
     pub id: String,
     pub issued_at: i64,
     pub expires_at: i64,
+}
+
+impl Delegation {
+    /// The resource is a whole document or one workflow in it. An action that
+    /// names a workflow must name the same one.
+    pub fn covers(&self, document_id: &str, workflow_id: Option<&str>) -> bool {
+        let Some(rest) = self.resource.strip_prefix(document_id) else {
+            return false;
+        };
+        rest.is_empty()
+            || rest.strip_prefix("/workflow:").is_some_and(|id| {
+                !id.is_empty() && !id.contains('/') && workflow_id.is_none_or(|target| target == id)
+            })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -87,7 +103,10 @@ impl AppKey {
 
 /// Use as the signed previous-state-hash field of the v2 outer action.
 pub fn delegation_binding(statement: &str) -> String {
-    format!("dlg1-{}", URL_SAFE_NO_PAD.encode(Sha256::digest(statement)))
+    format!(
+        "{BINDING}{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(statement))
+    )
 }
 
 /// Check the statement against the actual delegate, person, operation and
@@ -156,18 +175,38 @@ fn tuple(value: &Value) -> Result<[&str; 5]> {
     }
 }
 
-pub(crate) fn ordinary_key(action: &Value) -> Result<&str> {
-    let Some([only]) = action["context"]["signer"]["signatures"]
-        .as_array()
-        .map(Vec::as_slice)
-    else {
-        return Err(IdentityError::Delegation);
+/// The tag of an entry that holds a statement, whatever else is wrong with it.
+fn is_statement(entry: &Value) -> bool {
+    let tag = match entry {
+        Value::String(joined) => joined.split(", ").next(),
+        other => other[0].as_str(),
     };
-    let single = tuple(only)?;
-    if single[0] == "dlg1" || single[3].starts_with("dlg1-") {
-        return Err(IdentityError::Delegation);
+    tag == Some(TAG)
+}
+
+/// The signing tuple is the last entry. Any other entry with the delegation
+/// tag, or a tuple that names a statement, makes the action a delegated one.
+/// The number of entries says nothing, because clients sign actions again.
+fn carried(action: &Value) -> Result<([&str; 5], Option<[&str; 5]>)> {
+    let (last, earlier) = action["context"]["signer"]["signatures"]
+        .as_array()
+        .and_then(|list| list.split_last())
+        .ok_or(IdentityError::Delegation)?;
+    let signed = tuple(last)?;
+    let mut statements = earlier.iter().filter(|entry| is_statement(entry));
+    match (statements.next(), statements.next()) {
+        (None, _) if !is_statement(last) && !signed[3].starts_with(BINDING) => Ok((signed, None)),
+        (Some(entry), None) => Ok((signed, Some(tuple(entry)?))),
+        _ => Err(IdentityError::Delegation),
     }
-    Ok(single[1])
+}
+
+/// The key of an action that carries no part of a delegation.
+pub(crate) fn ordinary_key(action: &Value) -> Result<&str> {
+    match carried(action)? {
+        (signed, None) => Ok(signed[1]),
+        _ => Err(IdentityError::Delegation),
+    }
 }
 
 /// Call after the outer action signature has been verified. `None` as the
@@ -177,20 +216,11 @@ pub fn verify_delegated_action(
     action: &Value,
     mutation_environment: Option<&str>,
 ) -> Result<Option<Delegation>> {
-    let signatures = action["context"]["signer"]["signatures"]
-        .as_array()
-        .ok_or(IdentityError::Delegation)?;
-    let (entry, signed) = match signatures.as_slice() {
-        [_] => {
-            ordinary_key(action)?;
-            return Ok(None);
-        }
-        [entry, signed] => (tuple(entry)?, tuple(signed)?),
-        _ => return Err(IdentityError::Delegation),
+    let (signed, Some(entry)) = carried(action)? else {
+        return Ok(None);
     };
     let signer = Claims::from_action(action)?;
-    if entry[0] != "dlg1"
-        || !entry[2].is_empty()
+    if !entry[2].is_empty()
         || !entry[4].is_empty()
         || entry[3].len() > MAX_JWS_BYTES
         || signed[1] != signer.app_key

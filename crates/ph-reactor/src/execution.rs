@@ -315,10 +315,12 @@ impl Reactor {
             && checkpoint.can_append(self.config().replay, actions)
         {
             let ids: Vec<_> = actions.iter().map(|a| a.operation_id(key)).collect();
-            if !self
-                .store()
-                .has_operations(&key.document_id, &key.branch, &ids)
-                .await?
+            let distinct = ids.iter().collect::<BTreeSet<_>>().len() == ids.len();
+            if distinct
+                && !self
+                    .store()
+                    .has_operations(&key.document_id, &key.branch, &ids)
+                    .await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
@@ -365,7 +367,11 @@ impl Reactor {
         {
             return Err(ph_store::StoreError::Conflict("history advanced".into()).into());
         }
-        let delta = history.plan(key, actions.to_vec(), self.config().max_rewind)?;
+        let incoming = match input.source_peer {
+            Some(_) => history.without_repeats(key, actions),
+            None => actions.to_vec(),
+        };
+        let delta = history.plan(key, incoming, self.config().max_rewind)?;
         // Local commands carry a precondition. Accepted peer history carries
         // an immutable replay boundary which may precede our latest edits.
         if input.source_peer.is_none() {

@@ -5602,6 +5602,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ph-identity",
  "ph-remote",
  "ph-signing",
  "ph-store",

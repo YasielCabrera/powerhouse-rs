@@ -157,6 +157,13 @@ async fn capture_document(
         for op in &page.items {
             op.validate(key)?;
             ph_signing::verify_for(&key.document_id, &key.branch, &op.action)?;
+            let delegation = ph_identity::verify_delegated_action(&json!(op.action), None)?;
+            ensure!(
+                delegation.is_none_or(|d| {
+                    d.covers(&key.document_id, op.action.input["workflowId"].as_str())
+                }),
+                "delegation for another resource"
+            );
             let stream = streams.entry(op.action.scope.clone()).or_default();
             ensure!(
                 stream.len() == op.index as usize,

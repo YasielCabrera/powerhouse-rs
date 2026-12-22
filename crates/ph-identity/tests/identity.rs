@@ -434,8 +434,25 @@ fn malformed_or_stripped_delegations_never_fall_back_to_ordinary_trust() {
             "accepted changed {path}"
         );
     }
-    let mut ordinary = action.clone();
-    ordinary["context"]["signer"]["signatures"] = json!([tuples[1]]);
-    ordinary["context"]["signer"]["signatures"][0][3] = json!("");
-    assert_eq!(verify_delegated_action(&ordinary, None).unwrap(), None);
+    let with = |signatures: Value| {
+        let mut changed = action.clone();
+        changed["context"]["signer"]["signatures"] = signatures;
+        verify_delegated_action(&changed, None)
+    };
+    let mut ordinary = tuples[1].clone();
+    ordinary[3] = json!("");
+    // The content of the entries decides, and not their number.
+    assert_eq!(with(json!([ordinary])).unwrap(), None);
+    assert_eq!(with(json!([ordinary, ordinary])).unwrap(), None);
+    assert_eq!(with(json!(["a, b, c, d, e", ordinary])).unwrap(), None);
+    assert!(
+        with(json!([ordinary, tuples[0], tuples[1]]))
+            .unwrap()
+            .is_some()
+    );
+    assert!(with(json!([tuples[0], ordinary])).is_err());
+    assert!(with(json!([ordinary, tuples[1]])).is_err());
+    assert!(with(json!(["dlg1", ordinary])).is_err());
+    assert!(with(json!([["dlg1"], ordinary])).is_err());
+    assert!(with(json!([])).is_err());
 }

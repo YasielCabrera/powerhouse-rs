@@ -15,6 +15,10 @@ pub use ph_wire::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// The most signatures that one action can carry. Clients append one each time
+/// they sign an action again, and only the last one is verified.
+pub const MAX_SIGNATURES: usize = 16;
+
 const P256_PREFIX: [u8; 2] = [0x80, 0x24];
 const DID_PREFIX: &str = "did:key:z";
 
@@ -158,17 +162,11 @@ pub fn verify(doc: &str, action: &Action) -> Result<()> {
     verify_for(doc, "main", action)
 }
 
+/// Verify the last signature, as TypeScript does. A client that signs an
+/// action again appends to the list, so earlier entries prove nothing. One of
+/// them can be a delegation, and the caller must check its authority with
+/// `ph_identity::verify_delegated_action`.
 pub fn verify_for(doc: &str, branch: &str, action: &Action) -> Result<()> {
-    verify_inner(doc, branch, action, false)
-}
-
-/// Caller must also validate the authority, expiry and binding of a preceding
-/// delegation. This entry point only checks its final P-256 tuple.
-pub fn verify_delegated_tuple(doc: &str, branch: &str, action: &Action) -> Result<()> {
-    verify_inner(doc, branch, action, true)
-}
-
-fn verify_inner(doc: &str, branch: &str, action: &Action, delegated: bool) -> Result<()> {
     ensure!(
         !doc.is_empty() && !branch.is_empty(),
         "missing signing target"
@@ -178,10 +176,19 @@ fn verify_inner(doc: &str, branch: &str, action: &Action, delegated: bool) -> Re
     let signer: Signer =
         serde_json::from_value(context["signer"].clone()).context("invalid signer")?;
     ensure!(
-        signer.signatures.len() == (if delegated { 2 } else { 1 }),
-        "expected exactly one signature"
+        signer.signatures.len() <= MAX_SIGNATURES,
+        "too many signatures"
     );
-    let parts: Vec<_> = signer.signatures.last().unwrap().split(", ").collect();
+    // Readers split every entry, so none may have another shape.
+    ensure!(
+        signer
+            .signatures
+            .iter()
+            .all(|entry| entry.split(", ").count() == 5),
+        "expected five signature fields"
+    );
+    let last = signer.signatures.last().context("missing signature")?;
+    let parts: Vec<_> = last.split(", ").collect();
     let [time, did, hash, previous, sig]: [&str; 5] = parts
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected five signature fields"))?;
@@ -212,4 +219,32 @@ fn verify_inner(doc: &str, branch: &str, action: &Action, delegated: bool) -> Re
     let signature = Signature::from_slice(&hex::decode(raw)?)?;
     key.verify(&message([time, did, hash, previous]), &signature)
         .context("P-256 verification failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_of_the_list_has_the_shape_of_a_signature() -> Result<()> {
+        let identity = Identity::ephemeral();
+        let mut action = Action::new("EDIT", json!({"text":"x"}));
+        identity.sign("doc", &mut action, "")?;
+        let valid = action.context.as_ref().unwrap()["signer"]["signatures"][0].clone();
+        let valid_list = |signatures: Value| {
+            let mut action = action.clone();
+            action.context.as_mut().unwrap()["signer"]["signatures"] = signatures;
+            verify("doc", &action).is_ok()
+        };
+        let many = |count: usize| Value::Array(vec![valid.clone(); count]);
+        assert!(valid_list(many(MAX_SIGNATURES)));
+        assert!(!valid_list(many(MAX_SIGNATURES + 1)));
+        assert!(valid_list(json!(["a, b, c, d, e", valid])));
+        for junk in [json!("junk"), json!(1), json!(null), json!(["a"])] {
+            assert!(!valid_list(json!([junk, valid])), "{junk}");
+        }
+        assert!(!valid_list(json!({"0": valid})));
+        assert!(!valid_list(json!(["junk"])));
+        Ok(())
+    }
 }
