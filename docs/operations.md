@@ -290,6 +290,21 @@ Code of a package starts without the environment of the server. List the variabl
 
 TypeScript runs packages in the server process, where they can read every variable. When you move such a package, list the variables that it reads.
 
+### Read the output of packages
+
+The log has everything that package code writes to its console, line by line:
+
+```text
+ WARN package: invoice 7 has no customer package="@team/billing" extension="Billing"
+```
+
+- `console.debug`, `console.warn` and `console.error` set the level of a line. `console.log`, `console.info` and `process.stdout` give `INFO`. `process.stderr` and Node itself give `ERROR`.
+- `RUST_LOG=info,package=debug` shows the debug lines of packages without those of the server. `package=off` hides all output of packages. `ph-rs` commands show package output from `INFO`.
+- An uncaught error ends the process of the package. The log has its stack and then the reason for the end. The next call starts a new process. Only the process of a host plugin does not start again.
+- A line has at most 8 KiB. Colors and control characters are removed, and values from `extensionEnvironment` are replaced with their names.
+- A process can write 500 lines at once and then 100 lines per second. The log reports once that a part is missing. The package never waits for the log.
+- Output of workflow pieces is not in the log, because a piece has the credentials of a connection.
+
 ### Addresses, browsers and proxies
 
 These settings decide who can reach a server and which address it gives to clients. They apply to GraphQL, WebSockets, event streams, MCP, attachments and package routes.

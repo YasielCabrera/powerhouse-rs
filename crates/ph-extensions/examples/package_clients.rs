@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
         ),
         NodeOptions {
             project_root: root,
-            inherit_stderr: true,
+            output: ph_extensions::Output::Print,
             ..Default::default()
         },
     )

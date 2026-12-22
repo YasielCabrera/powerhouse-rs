@@ -13,7 +13,7 @@ fn root() -> PathBuf {
 async fn open(reactor: &Reactor, output: &Path) -> Result<(Runner, Node)> {
     let options = NodeOptions {
         project_root: root(),
-        inherit_stderr: true,
+        output: ph_extensions::Output::Print,
         ..Default::default()
     };
     let entry = PackageEntry::trusted(

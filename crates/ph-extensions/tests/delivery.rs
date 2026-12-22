@@ -50,7 +50,7 @@ impl Bench {
             .canonicalize()?;
         let options = NodeOptions {
             project_root: root,
-            inherit_stderr: true,
+            output: ph_extensions::Output::Print,
             max_frame_bytes: extra["frame"].as_u64().map_or(16 << 20, |n| n as usize),
             ..Default::default()
         };

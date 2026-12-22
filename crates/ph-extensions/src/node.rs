@@ -7,12 +7,12 @@ use connection::Connection;
 pub use http::{ByteStream, HttpReply};
 pub(crate) use listeners::Listeners;
 use ph_api::RequestContext;
-pub use ph_model_js::NodeOptions;
+pub use ph_model_js::{NodeOptions, Output};
 use ph_packages::VerifiedPackage;
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::Mutex,
 };
 
@@ -204,25 +204,14 @@ impl Connection {
             .arg(source.len().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if options.inherit_stderr {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
+            .stderr(options.stderr())
             .kill_on_drop(true)
             .spawn()
             .context("could not start Node extension worker")?;
         let mut stdin = child.stdin.take().context("extension input")?;
         stdin.write_all(source.as_bytes()).await?;
         let stdout = child.stdout.take().context("extension output")?;
-        let session = Self::spawn(
-            entry.package.as_ref().map(|p| p.name.clone()),
-            child,
-            stdin,
-            stdout,
-            options.max_frame_bytes,
-            ph_model_js::Secrets::new(&options.environment),
-        );
+        let session = Self::spawn(entry, options, child, stdin, stdout);
         // The setup of a processor reads like its deliveries. Everything else
         // starts without rights and gets the context of each caller.
         let setup = host.map(|h| match entry.kind() {
@@ -474,6 +463,7 @@ impl Node {
         self.0.closing.cancel();
         let mut live = self.0.live.lock().await;
         if let Some(session) = live.take().filter(|s| s.alive()) {
+            session.closing();
             let result = tokio::time::timeout(
                 self.0.options.timeout.min(Duration::from_secs(5)),
                 session.exchange(json!({"method":"close"}), None, false, None),

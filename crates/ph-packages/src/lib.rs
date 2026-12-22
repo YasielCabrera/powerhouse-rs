@@ -164,6 +164,7 @@ impl PackageLoader {
                     .clone()
                     .ok_or_else(|| ModelError::Unavailable("Node host disabled".into()))?;
                 node.project_root = package.root.clone();
+                node.package = Some(package.name.clone());
                 node.approved_sources = Some(package.approved_paths());
                 let approval = package.approval();
                 node.recheck = Some(Recheck::new(move || approval.check()));

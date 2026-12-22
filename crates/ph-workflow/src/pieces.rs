@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use ph_api::{Api, RequestContext, WeakApi};
-use ph_extensions::{Node, NodeOptions, PackageEntry, PieceCall};
+use ph_extensions::{Node, NodeOptions, Output, PackageEntry, PieceCall};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -321,7 +321,8 @@ impl Builder {
                 && !cfg.version.trim().is_empty(),
             "invalid or reserved piece name"
         );
-        options.inherit_stderr = false;
+        // Output could have the credentials of a connection.
+        options.output = Output::Discard;
         if let Some(mb) = self.0.limits.worker_memory_mb {
             options.heap_mb = mb;
         }

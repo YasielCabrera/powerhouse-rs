@@ -82,7 +82,7 @@ impl Site {
             tokens.push(key.bearer(address, "eip155", 1, now(), 180, None)?);
         }
         let mut builder = Builder::new(config);
-        builder.javascript.inherit_stderr = true;
+        builder.javascript.output = ph_extensions::Output::Print;
         builder.javascript.timeout = Duration::from_secs(30);
         if let Some(url) = database {
             builder

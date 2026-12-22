@@ -1,6 +1,6 @@
 use crate::{Result, RunResponse, Services, Value, WaitKind, WaitRequest, async_trait, json};
 use anyhow::{Context, bail, ensure};
-use ph_extensions::{NodeOptions, execute_package};
+use ph_extensions::{NodeOptions, Output, execute_package};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use zeroize::Zeroizing;
@@ -262,7 +262,7 @@ impl Action for NodeAction {
             "executionType":if c.resume.is_some(){"RESUME"}else{"BEGIN"},"resumePayload":c.resume});
         let mut options = self.options.clone();
         if c.credential.is_some() {
-            options.inherit_stderr = false;
+            options.output = Output::Discard;
         }
         execute_package(&self.specifier, &self.export, vec![arg], options)
             .await

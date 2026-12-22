@@ -178,7 +178,7 @@ pub fn lines(path: &Path) -> Vec<Value> {
 pub async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
     let started = Instant::now();
     while !done() {
-        ensure!(started.elapsed() < Duration::from_secs(30), "{what}");
+        ensure!(started.elapsed() < Duration::from_secs(10), "{what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Ok(())

@@ -467,7 +467,8 @@ fn main() -> Result<()> {
             options.data_dir = data_dir;
         }
         options.dotenv = names;
-        ph_switchboard::log("warn");
+        // The author of a package needs its output.
+        ph_switchboard::log("warn,package=info");
     }
     execute(options)
 }
