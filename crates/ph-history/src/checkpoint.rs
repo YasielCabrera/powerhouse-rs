@@ -1,9 +1,14 @@
 //! A checkpoint permits forward-only evaluation of a strict suffix. It is a
-//! cache. The signed log is always sufficient to reconstruct it. No wall-clock
-//! ordering shortcut is valid across a model upgrade or a group dependency.
-use crate::{Delta, Document, Evidence, History, Projection, Replay, ReplayOptions, Targets};
+//! cache. The signed log is always sufficient to reconstruct it. An upgrade
+//! belongs to the prefix, so an operation that sorts before it needs a replay.
+use crate::{
+    Delta, Document, Evidence, History, Projection, Replay, ReplayOptions, Targets,
+    replay::is_migration,
+};
 use anyhow::{Context, Result};
-use ph_wire::{Action, DocumentKey, GLOBAL, LOCAL, compare_ids, parse_millis, state_hash};
+use ph_wire::{
+    Action, DocumentKey, GLOBAL, LOCAL, Operation, compare_ids, parse_millis, state_hash,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,13 +67,17 @@ impl Checkpoint {
     }
     /// Construct only from a complete replay with current group evidence.
     pub fn from_projection(p: &Projection, options: ReplayOptions) -> Result<Option<Self>> {
-        if !p.document.ready()
-            || p.document.deleted()
-            || p.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
-            || p.rows
-                .iter()
-                .any(|r| r.action.kind == "UPGRADE_DOCUMENT" && r.action.input["fromVersion"] != 0)
-        {
+        // An upgrade can name more operations than this log has, for example
+        // while a peer still sends them. The next ones then sort before it.
+        let incomplete = |op: &Operation| {
+            is_migration(&op.action)
+                && [GLOBAL, LOCAL].iter().any(|scope| {
+                    op.action.input["revision"][scope]
+                        .as_u64()
+                        .is_some_and(|n| n > p.document.revision(scope).into())
+                })
+        };
+        if !p.document.ready() || p.document.deleted() || p.rows.iter().any(incomplete) {
             return Ok(None);
         }
         let mut checkpoint = Self {
@@ -156,7 +165,8 @@ pub struct Suffix {
 impl Replay<'_> {
     /// The caller must verify that the operation IDs are absent in every
     /// physical stream of this document and guard the head and affected
-    /// stream revisions on commit. Group-dependent heads use full replay.
+    /// stream revisions on commit. Group-dependent heads use full replay. For
+    /// a group document, `membership` holds only the changes of the suffix.
     pub fn append_new(
         &self,
         checkpoint: &Checkpoint,

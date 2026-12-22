@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ph_history::{Evidence, MemberChange, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
-use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, Row, parse_millis, timestamp};
+use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, Row, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -375,6 +375,7 @@ impl Reactor {
                     .store()
                     .has_operations(&key.document_id, &key.branch, &ids)
                     .await?
+                && let Some(mut membership) = self.membership(head, batch).await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
@@ -385,7 +386,7 @@ impl Reactor {
                 let mut next = head.clone();
                 next.bindings.clear();
                 let suffix = actions.to_vec();
-                if let Some(result) = self
+                if let Some((delta, mut projection, head)) = self
                     .compute(move || {
                         let replay = Replay {
                             registry: &registry,
@@ -411,7 +412,9 @@ impl Reactor {
                     })
                     .await?
                 {
-                    return Ok(result);
+                    membership.append(&mut projection.membership);
+                    projection.membership = membership;
+                    return Ok((delta, projection, head));
                 }
             }
         }
@@ -478,6 +481,37 @@ impl Reactor {
         }
         let (projection, head) = self.derive(key, log, batch).await?;
         Ok((delta, projection, head))
+    }
+
+    /// The member changes that precede an append. Documents that rely on a
+    /// group read them from its record. `None` asks for a full replay, because
+    /// the record does not end where the head does.
+    async fn membership(
+        &self,
+        head: &Head,
+        batch: &mut Commit,
+    ) -> Result<Option<Vec<MemberChange>>> {
+        let document = &head.document;
+        let key = document.key();
+        if document.header.document_type != GROUP_DOCUMENT_TYPE || key.branch != "main" {
+            return Ok(Some(vec![]));
+        }
+        let (revision, changes) = self
+            .record::<Vec<MemberChange>>(GROUP, &key.document_id)
+            .await?;
+        let changes = changes.unwrap_or_default();
+        let current = match changes.last() {
+            Some(last) => {
+                last.operation.index.checked_add(1) == Some(document.revision(GLOBAL))
+                    && last.state == document.state[GLOBAL]
+            }
+            None => document.revision(GLOBAL) == 0,
+        };
+        if !current {
+            return Ok(None);
+        }
+        batch.guard(GROUP, &key.document_id, revision);
+        Ok(Some(changes))
     }
 
     pub(crate) async fn execute_input(

@@ -3,8 +3,8 @@
 //! version that kept every signer address in the head and in each keyframe.
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
-use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store};
-use ph_store::Snapshot;
+use ph_reactor::{Action, Config, Creation, DocumentKey, Job, MemoryStore, Reactor, Store};
+use ph_store::{Commit, Snapshot};
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,12 +99,15 @@ async fn create(r: &Reactor, kind: &str) -> Result<DocumentKey> {
 }
 async fn upgrade(r: &Reactor, key: &DocumentKey, clock: &mut Clock) -> Result<()> {
     let doc = r.replay(key).await?.document;
-    let input = json!({"fromVersion":doc.version(),"toVersion":doc.version()+1,
-        "revision":doc.revisions,"documentId":key.document_id,"model":KIND});
-    let action = Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input);
+    let action = upgrading(key, doc.version(), json!(doc.revisions));
     r.execute(key, vec![clock.stamp(action)?])
         .await?
         .ensure_applied()
+}
+fn upgrading(key: &DocumentKey, from: u32, revision: Value) -> Action {
+    let input = json!({"fromVersion":from,"toVersion":from+1,
+        "revision":revision,"documentId":key.document_id,"model":KIND});
+    Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input)
 }
 async fn undo(r: &Reactor, key: &DocumentKey, clock: &mut Clock) -> Result<()> {
     let target = r.local().targets(key, GLOBAL).await?.undo_target;
@@ -370,6 +373,214 @@ async fn the_records_of_a_small_document_stay_small() -> Result<()> {
     assert!(measured[2].0 < measured[0].0 + 100, "{measured:?}");
     let added = [measured[1].1 - measured[0].1, measured[2].1 - measured[1].1];
     assert!(added[1] < added[0] + added[0] / 20, "{measured:?}");
+    Ok(())
+}
+
+/// Submit the action to `r`, and to a copy of the store whose checkpoints are
+/// deleted, so that the copy replays the complete log. Compare what both store.
+async fn both(r: &Reactor, keys: &[&DocumentKey], action: Action) -> Result<()> {
+    compare(r, keys, async |r| {
+        r.execute(keys[0], vec![action.clone()]).await
+    })
+    .await
+}
+async fn compare(
+    r: &Reactor,
+    keys: &[&DocumentKey],
+    write: impl AsyncFn(&Reactor) -> Result<Job>,
+) -> Result<()> {
+    let copy = Arc::new(MemoryStore::resume(r.store().export().await?)?);
+    let mut stripped = Commit::default();
+    for key in keys {
+        let slot = key.storage_key();
+        let mut head = copy.get("reactor.head", &slot).await?.value.unwrap();
+        head["checkpoint"] = Value::Null;
+        stripped.put("reactor.head", slot, head);
+    }
+    copy.commit(stripped).await?;
+    let full = open(copy)?.with_author(r.identity().clone(), || Ok(()));
+    let expected = write(&full).await?;
+    let result = write(r).await?;
+    assert_eq!(
+        json!(result.result.unwrap().outcomes),
+        json!(expected.result.unwrap().outcomes)
+    );
+    for key in keys {
+        let (stored, wanted) = (stored(r, key).await?, stored(&full, key).await?);
+        assert_eq!(stored, wanted);
+        let replay = r.replay(key).await?;
+        assert_eq!(stored["document"], json!(replay.document));
+        assert_eq!(stored["targets"], json!(replay.targets));
+        if !replay.membership.is_empty() {
+            let states = replay.membership.iter().map(|c| &c.state);
+            assert_eq!(stored["members"], json!(states.collect::<Vec<_>>()));
+        }
+        assert!(r.validate_document(key).await?.is_consistent);
+    }
+    Ok(())
+}
+async fn stored(r: &Reactor, key: &DocumentKey) -> Result<Value> {
+    let head = r.store().get("reactor.head", &key.storage_key()).await?;
+    let head = head.value.context("missing head")?;
+    let group = r.store().get("reactor.group", &key.document_id).await?;
+    let members = group.value.unwrap_or(json!([]));
+    let members = members.as_array().context("invalid members")?;
+    let mut rows = vec![];
+    for (scope, stream) in r.history(key).await?.streams {
+        for op in stream {
+            // Each host makes its own signature.
+            rows.push(json!([
+                scope,
+                op.index,
+                op.skip,
+                op.action.id,
+                op.hash,
+                op.error,
+                op.denied_reason
+            ]));
+        }
+    }
+    Ok(
+        json!({"document":head["document"],"targets":head["targets"],"rows":rows,
+        "hash":ph_wire::state_hash(&head["document"]["state"])?,
+        "members":members.iter().map(|m| &m["state"]).collect::<Vec<_>>()}),
+    )
+}
+
+#[tokio::test]
+async fn writes_around_upgrades_equal_a_full_replay() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    let mut late = vec![];
+    for from in 1..=3 {
+        late.push(clock.fold(100 + i64::from(from))?);
+        for by in 1..=3 {
+            both(&r, &[&key], clock.fold(by)?).await?;
+        }
+        if from < 3 {
+            let doc = r.replay(&key).await?.document;
+            let upgrade = upgrading(&key, from, json!(doc.revisions));
+            both(&r, &[&key], clock.stamp(upgrade)?).await?;
+            assert_eq!(r.replay(&key).await?.document.version(), from + 1);
+        }
+    }
+    // The fourth undo crosses the last upgrade, and the seventh the first.
+    for _ in 0..7 {
+        let targets = r.local().targets(&key, GLOBAL).await?;
+        let input = json!({"target":targets.undo_target.context("nothing to undo")?});
+        both(&r, &[&key], clock.stamp(Action::new("RETRACT", input))?).await?;
+    }
+    // After the last upgrade, between both, and before the first one.
+    while let Some(action) = late.pop() {
+        both(&r, &[&key], action).await?;
+        both(&r, &[&key], clock.fold(9)?).await?;
+    }
+    assert_eq!(r.verify_projections().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upgrade_that_names_missing_operations_equals_a_full_replay() -> Result<()> {
+    let source = open(Arc::new(MemoryStore::default()))?;
+    let mut clock = Clock::new()?;
+    let key = create(&source, KIND).await?;
+    // The author's clock went back before the upgrade.
+    let mut revisions = json!(source.replay(&key).await?.document.revisions);
+    revisions[GLOBAL] = json!(4);
+    let upgrade = clock.stamp(upgrading(&key, 1, revisions))?;
+    for by in 1..=4 {
+        send(&source, &key, clock.fold(by)?).await?;
+    }
+    source
+        .execute(&key, vec![upgrade])
+        .await?
+        .ensure_applied()?;
+    for by in 5..=7 {
+        send(&source, &key, clock.fold(by)?).await?;
+    }
+    let mut rows = vec![];
+    for event in source.store().feed(0, 100).await? {
+        rows.push(ph_reactor::event_row(&event)?);
+    }
+    // A peer can send the scope of the upgrade before the edits it names.
+    rows.sort_by_key(|row| row.operation.action.scope != DOCUMENT);
+    let r = open(Arc::new(MemoryStore::default()))?;
+    r.ingest("peer", &rows[..3]).await?;
+    assert_eq!(r.replay(&key).await?.document.version(), 2);
+    for row in &rows[3..] {
+        let rows = std::slice::from_ref(row);
+        compare(&r, &[&key], async |r| r.ingest("peer", rows).await).await?;
+    }
+    let (sent, received) = (source.replay(&key).await?, r.replay(&key).await?);
+    assert_eq!(sent.document.state, received.document.state);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_members_equal_a_full_replay() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut clock = Clock::new()?;
+    let group = create(&r, ph_policy::GROUP_DOCUMENT_TYPE).await?;
+    let member = |kind: &str, who: &str| Action::new(kind, json!({"address":who}));
+    let late = clock.stamp(member("ADD_MEMBER", "0x9"))?;
+    let me = r.identity().user().address.clone();
+    both(&r, &[&group], clock.stamp(member("ADD_MEMBER", &me))?).await?;
+    // A document that asks the group for its verdicts.
+    let guarded = create(&r, KIND).await?;
+    let grants: Vec<_> = [(GLOBAL, "execute"), (DOCUMENT, "read"), (AUTH, "read")]
+        .into_iter()
+        .map(|(scope, can)| {
+            json!({"id":format!("{can}-{scope}"),"effect":"allow","description":"",
+                "principal":{"group":group.document_id},"capability":{"can":can,"scope":scope}})
+        })
+        .collect();
+    let init = json!({"version":1,"grants":grants});
+    let init = clock.stamp(Action::scoped(AUTH, "INITIALIZE_AUTH", init))?;
+    both(&r, &[&guarded, &group], init).await?;
+    let moved = clock.fold(2)?;
+    for (kind, who) in [
+        ("ADD_MEMBER", "0x1"),
+        ("REMOVE_MEMBER", me.as_str()),
+        ("ADD_MEMBER", "0x2"),
+        ("REMOVE_MEMBER", "0x1"),
+        ("ADD_MEMBER", me.as_str()),
+    ] {
+        both(&r, &[&group, &guarded], clock.stamp(member(kind, who))?).await?;
+        both(&r, &[&guarded, &group], clock.fold(3)?).await?;
+    }
+    let row = clock.stamp(Action::new("SET_NAME", json!({"name":"Team"})));
+    both(&r, &[&group], row?).await?;
+    both(&r, &[&group, &guarded], late).await?;
+    both(
+        &r,
+        &[&group, &guarded],
+        clock.stamp(member("REMOVE_MEMBER", "0x9"))?,
+    )
+    .await?;
+    // The rows after this one get new positions and keep their verdicts.
+    both(&r, &[&guarded, &group], moved).await?;
+    let denied = r.replay(&guarded).await?.rows;
+    let denied = denied.iter().filter(|row| row.denied_reason.is_some());
+    assert_eq!(denied.count(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_append_after_an_upgrade_reduces_only_itself() -> Result<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let r = open_counted(Arc::new(MemoryStore::default()), &calls)?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    for by in 0..20 {
+        send(&r, &key, clock.fold(by)?).await?;
+    }
+    upgrade(&r, &key, &mut clock).await?;
+    for by in 0..3 {
+        let before = calls.load(SeqCst);
+        send(&r, &key, clock.fold(by)?).await?;
+        assert_eq!(calls.load(SeqCst), before + 1);
+    }
     Ok(())
 }
 
