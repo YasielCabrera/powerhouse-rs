@@ -1,7 +1,11 @@
 //! Per-stream operation cursors used by the read client, browser RPC and
 //! GraphQL. Storage ordinals are private to a replica, even after rejoin.
-use crate::{DocumentKey, Operation, OperationFilter, View};
+use crate::{
+    DocumentKey, Operation, OperationFilter, View, event_row,
+    view::{Selection, may_send, pause},
+};
 use anyhow::{Context, Result, ensure};
+use ph_store::Stream;
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
@@ -67,12 +71,39 @@ impl View {
             }
         }
         let multi = composite.is_some() || scopes.len() > 1;
-        for row in self.operations(&key, filter).await? {
-            let op = row.operation;
-            if let Some((start, stream)) = scopes.get_mut(&op.action.scope)
-                && op.index >= *start
-            {
-                stream.push(op);
+        if filter.effective {
+            for row in self.operations(&key, filter).await? {
+                let op = row.operation;
+                if let Some((start, stream)) = scopes.get_mut(&op.action.scope)
+                    && op.index >= *start
+                {
+                    stream.push(op);
+                }
+            }
+        } else {
+            // Read each stream from its position, and only as far as needed
+            // to know whether another page follows.
+            let selection = Selection::new(filter)?;
+            let wanted = limit.map_or(usize::MAX, |limit| limit as usize + 1);
+            for (scope, (start, found)) in &mut scopes {
+                let stream = Stream::new(&key.document_id, &key.branch, scope);
+                let start = (*start).max(filter.since_revision.unwrap_or_default());
+                let mut next = u64::from(start);
+                while found.len() < wanted {
+                    let size = (wanted - found.len()).clamp(64, 1024) as u32;
+                    let events = self.reactor.store().stream(&stream, next, size).await?;
+                    for event in &events {
+                        next = event.index + 1;
+                        let op = event_row(event)?.operation;
+                        if may_send(&visible, &op) && selection.contains(&op)? {
+                            found.push(op);
+                        }
+                    }
+                    if events.len() < size as usize {
+                        break;
+                    }
+                    pause().await;
+                }
             }
         }
         let mut active = BTreeMap::new();

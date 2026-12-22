@@ -1,0 +1,396 @@
+//! Measure the work that must not grow with the size of a server: children of
+//! a drive, documents, history, drives of a processor, polls and accounts.
+//! Each case runs on SQLite, over the same calls that a client uses.
+//!
+//!     cargo run --release -p ph-switchboard --example scale -- children 5000
+//!
+//! Without arguments every case runs with the sizes in `docs/qualification.md`.
+use anyhow::{Context, Result, ensure};
+use ph_api::{Api, Host, Identity, Request, Value, async_trait, json};
+use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_processors::{Commit, Delivery, DriveFactory, FactoryHost, Processor, Runner};
+use ph_sdk::{
+    Action, Client, Document, DocumentKey, Filter, OperationFilter, Reactor, Subject, reactor::Row,
+    system_models,
+};
+use ph_store::Store;
+use ph_store_sqlite::SqliteStore;
+use ph_sync::{Remote, SyncManager};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
+
+fn registry() -> Result<ph_sdk::Registry> {
+    let mut registry = ph_examples::registry()?;
+    system_models::register(&mut registry)?;
+    Ok(registry)
+}
+/// Fill a store in memory, because a disk needs milliseconds for each commit.
+async fn seed(drives: usize, children: usize) -> Result<(Client, Vec<Document>)> {
+    let client = Client::new(Reactor::memory(registry()?)?);
+    let mut created = Vec::new();
+    for n in 0..drives {
+        let drive = client
+            .create_named(system_models::DRIVE, &format!("Drive {n}"))
+            .await?;
+        let files = client.drive(&drive.key());
+        for i in 0..children {
+            files
+                .create(ph_examples::SPRINT, &format!("File {n}.{i}"), None)
+                .await?;
+        }
+        created.push(drive);
+    }
+    Ok((client, created))
+}
+async fn on_disk(source: &Client, dir: &Path) -> Result<Reactor> {
+    let store = Arc::new(SqliteStore::open(dir.join("scale.sqlite")).await?);
+    store
+        .restore(source.reactor().store().export().await?)
+        .await?;
+    Reactor::builder(registry()?).store(store).build()
+}
+fn open(reactor: Reactor) -> Result<Api> {
+    Api::new(Host::open(reactor))
+}
+async fn ask(api: &Api, who: &Identity, query: &str) -> Result<Value> {
+    let response = api
+        .execute("r", who.clone(), Request::new(query.to_owned()))
+        .await?;
+    ensure!(response.errors.is_empty(), "{:?}", response.errors);
+    Ok(response.data.into_json()?)
+}
+fn ms(elapsed: Duration) -> f64 {
+    (elapsed.as_micros() as f64 / 10.0).round() / 100.0
+}
+/// The median of several rounds. The first round warms the caches.
+async fn median(mut run: impl AsyncFnMut() -> Result<()>) -> Result<f64> {
+    run().await?;
+    let mut times = Vec::new();
+    for _ in 0..15 {
+        let start = Instant::now();
+        run().await?;
+        times.push(start.elapsed());
+    }
+    times.sort();
+    Ok(ms(times[times.len() / 2]))
+}
+fn report(value: Value) {
+    println!("{value}");
+}
+
+async fn children(count: usize) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(dir.path().join("scale.sqlite")).await?);
+    let reactor = Reactor::builder(registry()?).store(store.clone()).build()?;
+    let api = open(reactor.clone())?;
+    let who = Identity::default();
+    let drive = Client::new(reactor)
+        .create_named(system_models::DRIVE, "Imports")
+        .await?;
+    let create = format!(
+        r#"mutation{{createEmptyDocument(documentType:"{}",parentIdOrSlug:"{}"){{id}}}}"#,
+        ph_examples::SPRINT,
+        drive.header.id
+    );
+    let mut groups = Vec::new();
+    let mut start = Instant::now();
+    for n in 1..=count {
+        ask(&api, &who, &create).await?;
+        if n % 100 == 0 {
+            groups.push(ms(start.elapsed()) / 100.0);
+            start = Instant::now();
+        }
+    }
+    let mut sizes = BTreeMap::new();
+    for namespace in ["reactor.head", "reactor.view"] {
+        let record = store.get(namespace, &drive.key().storage_key()).await?;
+        let value = record.value.context("missing drive record")?;
+        sizes.insert(namespace, value.to_string().len());
+    }
+    let (first, last) = (groups[0], groups[groups.len() - 1]);
+    let sampled: Vec<_> = groups.iter().step_by((groups.len() / 10).max(1)).collect();
+    report(
+        json!({"case":"children","count":count,"msFirst100":first,"msLast100":last,
+        "ratio":(last / first * 100.0).round() / 100.0,"msPer100":sampled,"driveBytes":sizes}),
+    );
+    Ok(())
+}
+
+async fn list(documents: usize) -> Result<()> {
+    let (source, drives) = seed(documents / 50, 50).await?;
+    let dir = tempfile::tempdir()?;
+    let api = open(on_disk(&source, dir.path()).await?)?;
+    let who = Identity::default();
+    let id = &drives[0].header.id;
+    let file = source
+        .read()
+        .edges(&drives[0].key(), false, None)
+        .await?
+        .first()
+        .context("missing child")?
+        .target_id
+        .clone();
+    let queries = [
+        (
+            "children",
+            format!(r#"{{findDocuments(search:{{parentId:"{id}"}}){{items{{id}}}}}}"#),
+            50,
+        ),
+        (
+            "drives",
+            format!(
+                r#"{{findDocuments(search:{{type:"{}"}},paging:{{limit:1000}}){{items{{id}}}}}}"#,
+                system_models::DRIVE
+            ),
+            drives.len(),
+        ),
+        (
+            "parents",
+            format!(
+                r#"{{findDocuments:documentIncomingRelationships(targetIdOrSlug:"{file}",relationshipType:"{}"){{items{{id}}}}}}"#,
+                ph_drive::CHILD
+            ),
+            1,
+        ),
+    ];
+    let mut times = BTreeMap::new();
+    for (name, query, expected) in &queries {
+        let spent = median(async || {
+            let found = ask(&api, &who, query).await?;
+            let count = found["findDocuments"]["items"].as_array().map(Vec::len);
+            ensure!(count == Some(*expected), "{name}: {found}");
+            Ok(())
+        })
+        .await?;
+        times.insert(*name, spent);
+    }
+    report(json!({"case":"list","documents":documents,"ms":times}));
+    Ok(())
+}
+
+async fn operations(count: usize) -> Result<()> {
+    let client = Client::new(Reactor::memory(registry()?)?);
+    let doc = client.create_named(ph_examples::SPRINT, "Log").await?;
+    for from in (0..count).step_by(500) {
+        // Two edits of one millisecond can change places in the log.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let edits = (from..from + 500)
+            .map(|n| Action::new("SET_GOAL", json!({"goal":format!("Goal {n}")})));
+        let written = client.execute(&doc.key(), edits.collect()).await?;
+        written.document().await?;
+    }
+    let dir = tempfile::tempdir()?;
+    let api = open(on_disk(&client, dir.path()).await?)?;
+    let who = Identity::default();
+    let mut times = BTreeMap::new();
+    for (name, since) in [("first", 0), ("last", count - 100)] {
+        let query = format!(
+            r#"{{documentOperations(filter:{{documentIdOrSlug:"{}",scopes:["global"],sinceRevision:{since}}},paging:{{limit:100}}){{items{{index}}}}}}"#,
+            doc.header.id
+        );
+        let spent = median(async || {
+            let page = ask(&api, &who, &query).await?;
+            let items = &page["documentOperations"]["items"];
+            ensure!(items.as_array().is_some_and(|v| v.len() == 100) && items[0]["index"] == since);
+            Ok(())
+        })
+        .await?;
+        times.insert(name, spent);
+    }
+    report(json!({"case":"operations","history":count,"ms":times}));
+    Ok(())
+}
+
+/// A native factory with one processor per drive that takes every operation.
+struct Every {
+    reactor: Reactor,
+    driver: DriveFactory,
+}
+#[async_trait]
+impl Processor for Every {
+    fn name(&self) -> &str {
+        "every"
+    }
+    fn initial(&self) -> Value {
+        self.driver.initial()
+    }
+    async fn process(&self, _: &Delivery, _: &mut Value, _: &mut Commit) -> Result<()> {
+        anyhow::bail!("a factory delivers per drive")
+    }
+    fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
+        Ok(Some(Box::new(Guest(self))))
+    }
+}
+struct Guest<'a>(&'a Every);
+#[async_trait]
+impl FactoryHost for Guest<'_> {
+    fn factory(&self) -> &DriveFactory {
+        &self.0.driver
+    }
+    fn describe(&self) -> Result<Value> {
+        Ok(json!({}))
+    }
+    async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
+        self.0.reactor.local().find(filter).await
+    }
+    async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
+        self.0.reactor.local().get(key).await
+    }
+    async fn operations(&self, key: &DocumentKey, filter: &OperationFilter) -> Result<Vec<Row>> {
+        self.0.reactor.local().operations(key, filter).await
+    }
+    async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
+        Ok(match payload["method"].as_str() {
+            Some("openDrive") => json!({"records":[{"slot":"0","index":0,"clearable":true}]}),
+            _ => json!({}),
+        })
+    }
+}
+
+async fn processors(drives: usize) -> Result<()> {
+    let (source, created) = seed(drives, 50).await?;
+    let dir = tempfile::tempdir()?;
+    let reactor = on_disk(&source, dir.path()).await?;
+    let client = Client::new(reactor.clone());
+    let edge = client.read().edges(&created[0].key(), false, None).await?;
+    let file = DocumentKey::main(&edge.first().context("missing child")?.target_id);
+    let every = Every {
+        reactor: reactor.clone(),
+        driver: DriveFactory::new(&Value::Null)?,
+    };
+    let runner = Runner::new(reactor, every)?;
+    let start = Instant::now();
+    runner.catch_up().await?;
+    let backfill = ms(start.elapsed());
+    let mut times = Vec::new();
+    for n in 0..15 {
+        let edit = Action::new("SET_GOAL", json!({"goal":format!("Goal {n}")}));
+        client.apply(&file, edit).await?;
+        let start = Instant::now();
+        let sent = runner.step().await?;
+        ensure!(
+            sent == 1,
+            "{sent} events instead of one: {:?}",
+            runner.records().await?.first()
+        );
+        times.push(start.elapsed());
+    }
+    times.sort();
+    report(
+        json!({"case":"processors","drives":drives,"documents":drives * 50,
+        "msPerEvent":ms(times[7]),"msBackfill":backfill}),
+    );
+    Ok(())
+}
+
+async fn poll(members: usize) -> Result<()> {
+    let (source, drives) = seed(1, members).await?;
+    let dir = tempfile::tempdir()?;
+    let host = on_disk(&source, dir.path()).await?;
+    let server = SyncManager::new(host).peer(Subject::default());
+    let client = SyncManager::new(Reactor::memory(registry()?)?);
+    let channel = Remote::drive("scale", &drives[0].header.id);
+    let limit = Duration::from_secs(120);
+    let start = Instant::now();
+    client.sync(&channel, &server, limit).await?;
+    let bootstrap = ms(start.elapsed());
+    let spent = median(async || {
+        let round = client.sync(&channel, &server, limit).await?;
+        ensure!(round.received == 0 && round.pushed == 0, "{round:?}");
+        Ok(())
+    })
+    .await?;
+    report(json!({"case":"poll","members":members,"msIdle":spent,"msBootstrap":bootstrap}));
+    Ok(())
+}
+
+async fn accounts(count: usize) -> Result<()> {
+    let (source, _) = seed(4, 50).await?;
+    let dir = tempfile::tempdir()?;
+    let reactor = on_disk(&source, dir.path()).await?;
+    let file = dir.path().join("credentials.json");
+    let credentials = Credentials::open_or_create(&file)?;
+    let claims = |app: &AppKey, address: String| Claims {
+        address,
+        app_key: app.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    let app = AppKey::generate();
+    credentials.grant(&claims(&app, OWNER.into()), None)?;
+    // One grant per account rewrites the file each time, so repeat the entry.
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    let grants = stored["grants"].as_array_mut().context("missing grants")?;
+    for n in 1..=count {
+        let mut grant = grants[0].clone();
+        grant["address"] = json!(format!("0x{n:040x}"));
+        grants.push(grant);
+    }
+    std::fs::write(&file, stored.to_string())?;
+    let policy = Authorization::new(AuthorizationPolicy::Open, [], false);
+    let api = Api::new(Host::new(reactor, policy, credentials))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let bearer = app.bearer(OWNER, "eip155", 1, now, 600, None)?;
+    let owner = api.host.authenticate(Some(&bearer))?;
+    let query = format!(
+        r#"{{findDocuments(search:{{type:"{}"}},paging:{{limit:200}}){{items{{id}}}}}}"#,
+        ph_examples::SPRINT
+    );
+    let mut times = BTreeMap::new();
+    for (name, who) in [("anonymous", Identity::default()), ("signedIn", owner)] {
+        let spent = median(async || {
+            let found = ask(&api, &who, &query).await?;
+            let count = found["findDocuments"]["items"].as_array().map(Vec::len);
+            ensure!(count == Some(200), "{name}: {found}");
+            Ok(())
+        })
+        .await?;
+        times.insert(name, spent);
+    }
+    report(json!({"case":"accounts","accounts":count,"documents":200,"ms":times}));
+    Ok(())
+}
+
+async fn run(case: &str, size: usize) -> Result<()> {
+    match case {
+        "children" => children(size).await,
+        "list" => list(size).await,
+        "operations" => operations(size).await,
+        "processors" => processors(size).await,
+        "poll" => poll(size).await,
+        "accounts" => accounts(size).await,
+        _ => anyhow::bail!("unknown case {case}"),
+    }
+}
+
+#[tokio::main(worker_threads = 4)]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [case, sizes @ ..] = args.as_slice() {
+        ensure!(!sizes.is_empty(), "give one or more sizes");
+        for size in sizes {
+            run(case, size.parse()?).await?;
+        }
+        return Ok(());
+    }
+    for (case, sizes) in [
+        ("children", &[5_000][..]),
+        ("list", &[1_000, 10_000]),
+        ("operations", &[1_000, 20_000]),
+        ("processors", &[20, 200]),
+        ("poll", &[100, 1_000]),
+        ("accounts", &[0, 2_000]),
+    ] {
+        for size in sizes {
+            run(case, *size).await?;
+        }
+    }
+    Ok(())
+}
