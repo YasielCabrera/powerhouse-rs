@@ -54,17 +54,71 @@ instruments! {
     refusals:Counter<u64>,u64_counter,"reactor.signature.refusals","{operation}";
     request:Histogram<f64>,f64_histogram,"http.server.request.duration","s";
 }
+/// The label names and values are those of the TypeScript package
+/// `opentelemetry-instrumentation-reactor`, so that its dashboards work.
+pub(super) fn truth(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+/// The connections of the server. TypeScript hosts choose this name.
+pub(super) fn pool() -> [KeyValue; 1] {
+    [KeyValue::new("pool", "host")]
+}
+
 impl Metrics {
-    pub(super) fn publish(&self, delay: Option<Duration>, elapsed: Duration, operations: usize) {
-        // The Rust read model publishes in one transaction. The index stage
-        // and full indexing interval therefore refer to the same work.
-        let tag = [KeyValue::new("stage", "document")];
-        self.index.record(ms(elapsed), &tag);
-        self.indexing.record(ms(elapsed), &[]);
-        self.stage.record(ms(elapsed), &tag);
-        self.batch.record(operations as u64, &[]);
-        if let Some(d) = delay {
-            self.wait.record(ms(d.saturating_sub(elapsed)), &[]);
-        }
+    pub(super) fn event(&self, kind: &'static str) {
+        self.events.add(1, &[KeyValue::new("event.type", kind)]);
     }
+    fn stage(&self, stage: &'static str, elapsed: Duration) {
+        self.stage
+            .record(ms(elapsed), &[KeyValue::new("stage", stage)]);
+    }
+    fn indexed(&self, name: &'static str, stage: &'static str, elapsed: Duration, success: bool) {
+        self.stage(stage, elapsed);
+        let labels = [
+            KeyValue::new("read_model.name", name),
+            KeyValue::new("stage", stage),
+            KeyValue::new("indexing.success", truth(success)),
+        ];
+        self.indexing.record(ms(elapsed), &labels);
+        self.event("READMODEL_INDEXED");
+    }
+    /// The documents and their links are one read model here.
+    pub(super) fn published(
+        &self,
+        delay: Option<Duration>,
+        elapsed: Duration,
+        emit: Duration,
+        operations: usize,
+    ) {
+        self.indexed("document-view", "pre_ready", elapsed, true);
+        self.stage("emit", emit);
+        self.batch.record(operations as u64, &[]);
+        if let Some(delay) = delay {
+            let wait = delay.saturating_sub(elapsed + emit);
+            self.wait.record(ms(wait), &[]);
+        }
+        self.event("READMODEL_BATCH_COMPLETED");
+    }
+    /// A processor got new operations.
+    pub(super) fn processed(&self, elapsed: Duration, success: bool) {
+        self.indexed("processor-manager", "post_ready", elapsed, success);
+    }
+    /// A processor caught up with operations that it had missed.
+    pub(super) fn swept(&self, name: &str, elapsed: Duration, operations: usize, success: bool) {
+        let labels = consumer(name);
+        self.sweep.record(ms(elapsed), &labels);
+        if operations > 0 {
+            self.replayed.add(operations as u64, &labels);
+        }
+        if !success {
+            self.failures.add(1, &labels);
+        }
+        self.event("CATCHUP_SWEPT");
+    }
+}
+pub(super) fn consumer(name: &str) -> [KeyValue; 2] {
+    [
+        KeyValue::new("consumer", name.to_owned()),
+        KeyValue::new("thread", "host"),
+    ]
 }

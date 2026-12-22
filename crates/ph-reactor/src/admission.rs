@@ -165,7 +165,7 @@ impl Reactor {
         let environment = (!peer).then_some(self.identity().did());
         check_created_id(key, action)
             .and_then(|()| check_signature(key, action, environment))
-            .map_err(|error| self.refuse_signature(key, &action.scope, peer, error))
+            .map_err(|error| self.refuse_signature(key, action, peer, error))
     }
 
     /// Check an operation that a peer sent. An error refuses only this one.
@@ -189,7 +189,7 @@ impl Reactor {
                 action.timestamp_utc_ms, operation.timestamp_utc_ms
             ),
         );
-        Err(self.refuse_signature(&context.key(), &action.scope, true, refused))
+        Err(self.refuse_signature(&context.key(), action, true, refused))
     }
 
     /// Report a refusal and give it the class that clients match. Do not
@@ -197,16 +197,17 @@ impl Reactor {
     pub(crate) fn refuse_signature(
         &self,
         key: &DocumentKey,
-        scope: &str,
+        action: &Action,
         peer: bool,
         error: SignatureError,
     ) -> anyhow::Error {
         self.emit(crate::Event::SignatureRefused {
             key: key.clone(),
-            scope: scope.into(),
+            scope: action.scope.clone(),
             action_id: error.action_id.clone(),
             path: if peer { "load" } else { "mutation" },
             code: error.code.as_str(),
+            scheme: ph_signing::scheme(action),
         });
         anyhow::Error::new(error).context(Fault::INVALID_SIGNATURE)
     }
@@ -249,7 +250,7 @@ impl Reactor {
             ) {
                 let reason = "has a key that may not sign as its account";
                 let refused = unauthorized(key, action, reason);
-                return Err(self.refuse_signature(key, &action.scope, peer, refused));
+                return Err(self.refuse_signature(key, action, peer, refused));
             }
             checks.lost += started.elapsed();
             if checks.lost >= self.config().trust_retry {

@@ -155,6 +155,8 @@ pub enum Event {
         action_id: String,
         path: &'static str,
         code: &'static str,
+        /// The form of the signature, as [`ph_signing::scheme`] names it.
+        scheme: &'static str,
     },
     Job {
         id: String,
@@ -331,22 +333,16 @@ impl Reactor {
         self.0.events.subscribe()
     }
     pub(crate) fn emit(&self, event: Event) {
-        let kind = match &event {
-            Event::SignatureRefused { path, code, .. } => {
-                self.observe(Observation::SignatureRefused { path, code });
-                "signature-refused"
-            }
-            Event::Job { id, status, .. } => {
-                self.observe(Observation::Job {
-                    id,
-                    status: *status,
-                });
-                "job"
-            }
-            Event::Document { .. } => "document",
-            Event::Purged { .. } => "purged",
-        };
-        self.observe(Observation::Event(kind));
+        match &event {
+            Event::SignatureRefused {
+                path, code, scheme, ..
+            } => self.observe(Observation::SignatureRefused { path, code, scheme }),
+            Event::Job { id, status, .. } => self.observe(Observation::Job {
+                id,
+                status: *status,
+            }),
+            Event::Document { .. } | Event::Purged { .. } => {}
+        }
         let _ = self.0.events.send(event);
     }
     pub fn pause_projections(&self) {

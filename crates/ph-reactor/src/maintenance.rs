@@ -13,7 +13,7 @@ use ph_wire::Fault;
 
 const REBUILDS: &str = "rebuilds";
 use anyhow::{Context, Result};
-use ph_store::{Commit, StoreError};
+use ph_store::{Commit, StoreError, Stream};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +25,30 @@ impl Reactor {
             self.project(&entry.key).await?;
         }
         self.refresh_groups().await
+    }
+    /// The highest ordinal up to which every operation is in the documents
+    /// that readers get. It is the head of the store if nothing waits.
+    pub async fn settled_through(&self, head: u64) -> Result<u64> {
+        let mut settled = head;
+        // Job ids sort by admission, so the oldest operations are among these.
+        for entry in self.store().scan(PROJECT, "", None, 512).await? {
+            let Some(job) = self.record::<Job>(JOB, &entry.key).await?.1 else {
+                continue;
+            };
+            let appended = job.result.map_or(0, |result| result.appended) as u64;
+            let mut last = 0;
+            for at in &job.consistency_token.coordinates {
+                let stream = Stream::new(&at.document_id, &at.branch, &at.scope);
+                let index = at.operation_index.into();
+                let events = self.store().stream(&stream, index, 1).await?;
+                last = events.first().map_or(last, |event| last.max(event.ordinal));
+            }
+            // One commit appends all operations of a job.
+            if appended > 0 && last > 0 {
+                settled = settled.min(last.saturating_sub(appended));
+            }
+        }
+        Ok(settled)
     }
     pub(crate) async fn project(&self, id: &str) -> Result<()> {
         for _ in 0..MAX_TRIES {
@@ -85,12 +109,14 @@ impl Reactor {
         {
             self.refresh_groups().await?;
         }
+        let duration = started.elapsed();
         for (previous, document, edges) in changes {
             self.changes(previous.as_ref(), &document, edges);
         }
         self.observe(crate::Observation::Published {
             id,
-            duration: started.elapsed(),
+            duration,
+            emit: started.elapsed() - duration,
             operations: job.result.as_ref().map_or(0, |r| r.appended),
         });
         job.notify(self);

@@ -515,6 +515,7 @@ impl Runner {
         let release = self.reactor.store().release_lease(&lease).await;
         self.reactor
             .observe(ph_sdk::reactor::Observation::Processor {
+                name: self.name(),
                 duration: m.elapsed(),
                 operations: result.as_ref().copied().unwrap_or_default(),
                 success: result.is_ok() && release.is_ok(),

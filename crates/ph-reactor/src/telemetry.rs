@@ -6,18 +6,21 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Observation<'a> {
-    Event(&'static str),
     SignatureRefused {
         path: &'static str,
         code: &'static str,
+        scheme: &'static str,
     },
     /// Temporary correlation handle only. Never use an ID as a metric label.
     Job {
         id: &'a str,
         status: JobStatus,
     },
+    /// One attempt of a job.
     Executed {
         id: &'a str,
+        /// The executor that ran it, from 0.
+        worker: usize,
         duration: Duration,
         operations: usize,
         failed: bool,
@@ -25,10 +28,15 @@ pub enum Observation<'a> {
     Published {
         id: &'a str,
         duration: Duration,
+        /// The time to announce the changes after the commit.
+        emit: Duration,
         operations: usize,
     },
-    DeadLetters(usize),
+    DeadLetter {
+        remote: &'a str,
+    },
     Processor {
+        name: &'a str,
         duration: Duration,
         operations: usize,
         success: bool,

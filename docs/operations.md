@@ -274,6 +274,21 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
 * The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
+### Exported metrics
+
+The metrics that OTLP export sends have the names, units and labels of the TypeScript package `opentelemetry-instrumentation-reactor`, so its dashboards and alerts work. [A test](../crates/ph-switchboard/tests/telemetry.rs) compares them with a recorded list. Earlier versions of this server used other labels, such as `success` for `job.success`.
+
+| Only TypeScript has | Reason |
+| --- | --- |
+| `reactor.host.cpu.utilization` | It measures the Node process. Use the metrics of the system or the container |
+| `reactor.host.eventloop.utilization` | Rust has no event loop |
+| `reactor.host.eventloop.delay.p50`, `.p95`, `.p99` and `.max` | Rust has no event loop |
+
+- `http.server.request.duration` exists only in Rust.
+- `reactor.catchup.settle_lag` counts the operations in the store that readers do not see yet. In TypeScript it counts those that a database transaction still holds back.
+- The documents and their links are one read model, with the name `document-view`. Each processor is a `consumer` of its own, where TypeScript has one for all of them.
+- `pool` is always `host`.
+
 ### One writer for each store
 
 One process at a time writes to a store. It holds a lease in the database and renews it while it runs. `node.leaseMs` sets the length, 30 seconds by default. Use the same length for all servers of a store. The database checks the lease inside each write, so two processes never both write. Never delete the lease record to take over from a running server.

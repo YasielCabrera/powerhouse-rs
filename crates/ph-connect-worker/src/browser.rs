@@ -445,8 +445,9 @@ impl WorkerReactor {
                         action_id,
                         path,
                         code,
+                        scheme,
                     }) => json!({
-                        "type":"SIGNATURE_REFUSED","key":key,"scope":scope,"actionId":action_id,"path":path,"code":code
+                        "type":"SIGNATURE_REFUSED","key":key,"scope":scope,"actionId":action_id,"path":path,"code":code,"scheme":scheme
                     }),
                     Ok(Event::Job { id, key, status }) => {
                         json!({"type":"JOB","id":id,"key":key,"status":status})
