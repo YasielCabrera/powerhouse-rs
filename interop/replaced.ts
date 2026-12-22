@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { requestStop } from "@powerhousedao/host-core";
 import { startConnect, startServer } from "./server.ts";
 import { Sprint } from "./sprint.ts";
 
@@ -107,7 +108,7 @@ async function startRust(data: string, port: number, peers: object[] = []) {
       return found.document?.document.state.global.goal;
     },
     async close() {
-      proc.kill("SIGTERM");
+      if (!(await requestStop(proc.pid!))) proc.kill();
       const [code] = await exit;
       assert.equal(code, 0, "exit code of the Rust server");
     },
@@ -273,7 +274,9 @@ async function backlog() {
   assert.equal(waiting.length, 10_000);
   server = await startRust(data, port);
   const channel = client.channel();
-  await until(() => channel.outbox.items.length === 0, "the backlog", 90_000);
+  // The client waits longer after each failed attempt, up to a minute here, and
+  // a debug build then needs half a minute for the push.
+  await until(() => channel.outbox.items.length === 0, "the backlog", 240_000);
   assert.deepEqual(channel.deadLetter.items, []);
   for (const id of ids) assert.equal(await server.goal(id), "9-99");
   console.log("PASS  A TypeScript client with 10,000 offline operations");

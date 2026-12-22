@@ -15,6 +15,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { requestStop } from "@powerhousedao/host-core";
 import {
   createRemoteAttachmentService,
   AttachmentAlreadyExists,
@@ -81,7 +82,7 @@ const start = async () => {
     return {
       url,
       stop: async () => {
-        child.kill("SIGTERM");
+        await requestStop(child.pid);
         const signal = new AbortController();
         try {
           const [code] = await Promise.race([
@@ -91,7 +92,7 @@ const start = async () => {
               throw Error("shutdown timeout");
             }),
           ]);
-          if (process.platform !== "win32") assert.equal(code, 0);
+          assert.equal(code, 0);
         } finally {
           signal.abort();
         }

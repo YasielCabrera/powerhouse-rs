@@ -61,7 +61,9 @@ fn limits_have_checked_settings() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+// Like the real server. On one thread, the work on a large body can keep the
+// writer lease from being renewed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_mutations_work_and_larger_ones_get_a_json_error() -> Result<()> {
     let mut config = memory();
     let routes = &mut config.server.limits.route_body_bytes;

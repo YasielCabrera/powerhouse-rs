@@ -299,8 +299,14 @@ impl Files for Shelf {
 }
 #[tokio::test]
 async fn files_stay_with_their_run_and_private_addresses_are_refused() -> Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
+    // Fetch refuses some ports up to 10080 by itself. Windows can assign them.
+    let (listener, address) = loop {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        if address.port() > 10080 {
+            break (listener, address);
+        }
+    };
     let engine = builder(memory())
         .await?
         .files(Shelf::default())

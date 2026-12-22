@@ -1,4 +1,8 @@
-use std::{fs, process::Command};
+use std::{
+    fs,
+    io::{Read, Seek},
+    process::Command,
+};
 use tempfile::TempDir;
 
 const PORT: &str = "55433";
@@ -17,22 +21,37 @@ pub(super) fn command(tool: &str) -> Command {
 }
 
 pub(super) fn run(command: &mut Command) {
-    let output = command
-        .output()
+    // The server that pg_ctl starts keeps the output handles on Windows. A pipe
+    // would stay open until that server stops.
+    let mut output = tempfile::tempfile().unwrap();
+    let status = command
+        .stdout(output.try_clone().unwrap())
+        .stderr(output.try_clone().unwrap())
+        .status()
         .expect("install PostgreSQL tools initdb and pg_ctl");
-    if !output.status.success()
+    if !status.success()
         && let Some(log) = command.get_args().skip_while(|arg| *arg != "-l").nth(1)
         && let Ok(body) = fs::read_to_string(log)
     {
         let lines: Vec<_> = body.lines().collect();
         eprintln!("{}", lines[lines.len().saturating_sub(12)..].join("\n"));
     }
+    let mut text = Vec::new();
+    output.rewind().unwrap();
+    output.read_to_end(&mut text).unwrap();
     assert!(
-        output.status.success(),
-        "command {command:?}: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        status.success(),
+        "command {command:?}: {}",
+        String::from_utf8_lossy(&text)
     );
+}
+
+/// A password for a server that other local accounts can reach.
+fn secret() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    (0..4u8)
+        .map(|n| format!("{:016x}", RandomState::new().hash_one(n)))
+        .collect()
 }
 
 impl Cluster {
@@ -53,28 +72,45 @@ impl Cluster {
     pub fn start() -> Self {
         let directory = Self::private_dir().unwrap();
         let db = directory.path().join("db");
-        run(command("initdb")
-            .args([
-                "--locale=C",
-                "--encoding=UTF8",
-                "--auth-local=trust",
-                "--auth-host=reject",
-                "--username=ph_store_test",
-            ])
-            .arg("--pgdata")
-            .arg(&db));
+        let password = directory.path().join("password");
+        let mut init = command("initdb");
+        init.args([
+            "--locale=C",
+            "--encoding=UTF8",
+            "--username=ph_store_test",
+            "--auth-local=trust",
+        ]);
+        if cfg!(windows) {
+            fs::write(&password, secret()).unwrap();
+            init.arg("--auth-host=scram-sha-256")
+                .arg("--pwfile")
+                .arg(&password);
+        } else {
+            init.arg("--auth-host=reject");
+        }
+        run(init.arg("--pgdata").arg(&db));
         let socket = directory.path();
         let path = socket.to_string_lossy().replace('\'', "''");
-        fs::write(
-            db.join("postgresql.auto.conf"),
+        let settings = if cfg!(windows) {
+            // Clients on Windows cannot open a Unix socket by its path.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .unwrap()
+                .port();
+            format!(
+                "listen_addresses = '127.0.0.1'\n\
+                 unix_socket_directories = ''\n\
+                 port = {port}\n"
+            )
+        } else {
             format!(
                 "listen_addresses = ''\n\
                  unix_socket_directories = '{path}'\n\
                  unix_socket_permissions = 0700\n\
                  port = {PORT}\n"
-            ),
-        )
-        .unwrap();
+            )
+        };
+        fs::write(db.join("postgresql.auto.conf"), settings).unwrap();
         run(command("pg_ctl")
             .arg("-D")
             .arg(&db)
@@ -96,6 +132,15 @@ impl Cluster {
     }
 
     pub fn url(&self) -> String {
+        if cfg!(windows) {
+            let read = |name| fs::read_to_string(self.directory.path().join(name)).unwrap();
+            let state = read("db/postmaster.pid");
+            let port = state.lines().nth(3).unwrap();
+            let password = read("password");
+            return format!(
+                "postgres://ph_store_test:{password}@127.0.0.1:{port}/postgres?sslmode=disable"
+            );
+        }
         let socket = self
             .directory
             .path()

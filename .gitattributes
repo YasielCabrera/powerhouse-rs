@@ -1,1 +1,3 @@
+# Checks compare many files by bytes, so every checkout uses LF.
+* text=auto eol=lf
 contracts/** text eol=lf
