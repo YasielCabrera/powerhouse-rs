@@ -14,6 +14,7 @@ mod state;
 use anyhow::{Result, ensure};
 pub use inbox::{ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
+use ph_store::StoreError;
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
 pub use requester::{Exchange, Remote, Transport};
 pub use responder::LocalPeer;
@@ -127,15 +128,24 @@ impl SyncManager {
         self.recover_channels().await
     }
     /// Resume durable inboxes after the embedding host has recovered its
-    /// Reactor and installed the current authorization state.
+    /// Reactor and installed the current authorization state. A page that
+    /// cannot be applied stays in its inbox and stops only its own channel,
+    /// which reports the reason as a dead letter.
     pub async fn recover_channels(&self) -> Result<usize> {
         let states = self.channels().await?;
         let mut count = 0;
         for channel in states {
             let _guard = self.lock(&channel.storage_key()).await;
             let mut state = self.load(channel.role, &channel.id).await?;
-            if self.resume_inbox(&mut state).await? {
-                count += 1
+            match self.resume_inbox(&mut state).await {
+                Ok(resumed) => count += usize::from(resumed),
+                Err(error) if error.is::<StoreError>() => return Err(error),
+                Err(error) => tracing::error!(
+                    channel = %state.name,
+                    id = %state.id,
+                    role = ?state.role,
+                    "the channel is stopped, because a stored page cannot be applied: {error:#}"
+                ),
             }
         }
         Ok(count)
