@@ -297,6 +297,9 @@ async fn load_filters_one_bad_signature_and_retains_independent_valid_rows() -> 
     let ch = mgr.load(Role::Request, "p1").await?;
     assert_eq!(ch.progress.processed, 6);
     assert_eq!(ch.progress.signature_refusals, 1);
+    assert_eq!(ch.dead_letters.len(), 1);
+    assert_eq!(ch.dead_letters[0].error_type, "SIGNATURE_INVALID");
+    assert_eq!(ch.dead_letters[0].document_id, id);
     assert_eq!(ch.progress.acknowledged, 0);
     assert!(matches!(
         events.try_recv()?,

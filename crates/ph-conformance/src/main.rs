@@ -164,11 +164,14 @@ impl Driver {
                   "scope":op.action.scope,"index":op.index,"error":op.error,"deniedReason":op.denied_reason}));
             }
         }
-        let info = self
-            .manager
-            .load(Role::Request, &self.remote.id)
-            .await?
-            .info();
+        let channel = self.manager.load(Role::Request, &self.remote.id).await?;
+        let info = channel.info();
+        // The contract counts operations that wait. This port also lists a
+        // refused signature for its operator, and `deliver` returns that event.
+        let letters = channel.dead_letters.iter();
+        let refused = letters
+            .filter(|letter| letter.error_type != "SIGNATURE_INVALID")
+            .count();
         let peer = self.peer.0.lock().unwrap();
         let poll = peer.polls.last().context("missing poll")?;
         ensure!(
@@ -179,7 +182,7 @@ impl Driver {
             "state":doc.as_ref().map(|d|&d.state["global"]),"hash":doc.as_ref().map(|d|d.hash("global")),
             "history":history,"received":poll.outbox_ack,"seen":poll.outbox_latest,
             "acked":info.progress.acknowledged,"pending":info.pending,"pushed":peer.pushed,
-            "refused":info.failed,"invalidEffect":invalid
+            "refused":refused,"invalidEffect":invalid
         }))
     }
 }

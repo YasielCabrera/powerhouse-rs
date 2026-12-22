@@ -159,10 +159,7 @@ impl SyncManager {
             }
         }
         for letter in &channel.dead_letters {
-            // The rows are stored. A TypeScript peer would stop the document.
-            if letter.error_type == crate::HASH_MISMATCH
-                || !self.access.read(subject, &letter.document_id)
-            {
+            if channel.is_local_report(letter) || !self.access.read(subject, &letter.document_id) {
                 continue;
             }
             // The client itself sent a document that does not exist here.
