@@ -102,6 +102,15 @@ impl SyncManager {
             // announcement that was too old to replace the held one is current.
             return Ok(result);
         }
+        if input.outbox_latest > channel.progress.emitted {
+            tracing::warn!(
+                channel = channel.name,
+                received = input.outbox_latest,
+                sent = channel.progress.emitted,
+                "the client knows later positions than this server, so it gets everything again"
+            );
+            channel.restart(input.outbox_latest);
+        }
         channel.ack(input.outbox_ack)?;
         channel.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         for refusal in input.refusals.into_iter().flatten().take(128) {

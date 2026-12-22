@@ -273,6 +273,7 @@ if (profiles.has("interop")) {
     "priority.mjs",
     "request-peer.ts",
     "serve-peer.ts",
+    "replaced.ts",
     "attachments.ts",
     "platform.mjs",
     "document-drive.mjs",

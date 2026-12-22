@@ -106,6 +106,49 @@ async fn a_push_that_crosses_a_restart_is_accepted() -> Result<()> {
 }
 
 #[tokio::test]
+async fn clients_continue_after_the_data_of_a_server_is_replaced() -> Result<()> {
+    let (host, server) = app()?;
+    let (drive, key) = sprint(&host).await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive("laptop", &drive.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let backup = host.reactor().store().export().await?;
+    for n in 0..4 {
+        goal(&host, &key, &format!("lost {n}")).await?;
+    }
+    sync.sync(&remote, &peer(&server), TIME).await?;
+
+    // An older copy of the data, then a new server that got it from a peer.
+    let (older, first) = app()?;
+    older.reactor().store().restore(backup).await?;
+    let (fresh, second) = app()?;
+    second
+        .sync(
+            &Remote::drive("copy", &drive.document_id),
+            &peer(&first),
+            TIME,
+        )
+        .await?;
+    for (n, (host, server)) in [(older, first), (fresh, second)].iter().enumerate() {
+        let edit = format!("server {n}");
+        goal(host, &key, &edit).await?;
+        let exchange = sync.sync(&remote, &peer(server), TIME).await?;
+        assert_eq!(exchange.applied, 1, "only the new edit is new");
+        assert_eq!(current(&client, &key).await?, edit);
+        let answer = format!("client {n}");
+        goal(&client, &key, &answer).await?;
+        sync.sync(&remote, &peer(server), TIME).await?;
+        assert_eq!(current(host, &key).await?, answer);
+        let idle = sync.sync(&remote, &peer(server), TIME).await?;
+        assert_eq!((idle.received, idle.pushed, idle.dead_letters), (0, 0, 0));
+    }
+    let rows = client.read().operations(&key, &Default::default()).await?;
+    let unique: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.operation.id).collect();
+    assert_eq!(unique.len(), rows.len());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_new_registration_with_an_older_manifest_is_no_error() -> Result<()> {
     let (host, server) = app()?;
     let (drive, _) = sprint(&host).await?;
@@ -165,5 +208,39 @@ async fn a_client_whose_clock_went_back_still_syncs_both_ways() -> Result<()> {
     goal(&client, &key, "from the client").await?;
     sync.sync(&remote, &peer(&server), TIME).await?;
     assert_eq!(current(&host, &key).await?, "from the client");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restored_server_still_sends_a_deletion() -> Result<()> {
+    let (host, server) = app()?;
+    let (drive, key) = sprint(&host).await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive("laptop", &drive.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    // The backup holds the deletion, which the client has not received.
+    host.drive(&drive).remove(&key.document_id, true).await?;
+    let backup = host.reactor().store().export().await?;
+    let (_, restored) = app()?;
+    restored.reactor().store().restore(backup).await?;
+    let position = 1_000;
+    let page = peer(&restored)
+        .poll(ph_sync::Poll {
+            channel_id: "laptop".into(),
+            outbox_ack: position,
+            outbox_latest: position,
+            manifest_revision: Some(sync.manifest().revision.clone()),
+            refusals: None,
+        })
+        .await?;
+    let kinds: Vec<_> = page
+        .envelopes
+        .iter()
+        .flat_map(|e| e.rows())
+        .filter(|r| r.context.document_id == key.document_id)
+        .map(|r| r.operation.action.kind.as_str())
+        .collect();
+    assert!(kinds.contains(&"DELETE_DOCUMENT"), "{kinds:?}");
+    assert!(client.read().get(&key).await?.is_some());
     Ok(())
 }

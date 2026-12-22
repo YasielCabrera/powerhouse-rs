@@ -255,6 +255,10 @@ One channel, document or model with a problem does not stop the server. It makes
 
 Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is always refused while stored documents use its models.
 
+### Replace the server behind an address
+
+Clients keep their channel when a server restarts with other features, gets an older copy of its data, or is replaced by another server with the same drive. They need no new registration by hand, and they send again what the server has not confirmed. **A client does not send again what the earlier server had confirmed.** After you restore an older copy, connect a Rust peer that has the later edits under a **new** channel ID. It then sends its whole history. A reset of its old channel is not enough, because a channel never returns the edits that it received from that server.
+
 ### Drives from TypeScript
 
 TypeScript's `client.drives.create` and Connect make a `powerhouse/document-drive`. Before you synchronize or import one, set `node.documentDrive` to `true` in a server configuration, or `documentDrive` in a runtime configuration. Without the setting, Rust refuses the drive with `ModelUnavailable: powerhouse/document-drive`. The setting replaces the `lab/drive` example, because both use the GraphQL name `DocumentDrive`. A `powerhouse/reactor-drive` needs no setting.
