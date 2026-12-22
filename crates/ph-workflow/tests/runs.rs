@@ -190,7 +190,7 @@ async fn crashed_external_call_is_never_blindly_repeated() -> Result<()> {
             .build()
     };
     let a = create()?;
-    let r = a.fire("flow", "event", json!({})).await?;
+    let r = a.fire("flow", "webhook/event", json!({})).await?;
     let id = r.id.clone();
     let handle = tokio::spawn(async move { a.drive(&id).await });
     tokio::time::timeout(Duration::from_secs(2), signal.notified()).await?;
@@ -208,7 +208,7 @@ async fn crashed_external_call_is_never_blindly_repeated() -> Result<()> {
     assert_eq!(recovered.steps[0].status, StepStatus::Indeterminate);
     assert!(b.rerun(&r.id, "retry").await.is_err());
     assert!(b.parked().await?.contains("flow"));
-    assert!(b.fire("flow", "new", Value::Null).await.is_err());
+    assert!(b.fire("flow", "webhook/new", Value::Null).await.is_err());
     b.unpark("flow").await?;
     assert!(b.parked().await?.is_empty());
     Ok(())
@@ -616,5 +616,151 @@ async fn a_rerun_repeats_a_loop_whose_body_changed() -> Result<()> {
     assert_eq!(calls, 2);
     assert_eq!(at("each[1]/item"), Replayed);
     assert_eq!(at("each[2]/item"), Succeeded);
+    Ok(())
+}
+
+fn only_step(value: &str, policy: Value) -> Workflow {
+    flow(
+        vec![step("a", "assert", json!({"value":value}))],
+        vec![],
+        policy,
+    )
+}
+#[tokio::test]
+async fn only_a_triggers_run_parks_and_only_triggers_are_refused() -> Result<()> {
+    let policy = json!({"onFailure":"PARK","concurrency":"QUEUE"});
+    let store = memory();
+    let broken = only_step("{{trigger.payload.value}}", policy.clone());
+    let engine = open(&store, &[&broken])?;
+    let bad = json!({"value":""});
+    let manual = engine.run("flow", "manual", bad.clone()).await?;
+    assert_eq!(manual.status, Status::Failed);
+    let rerun = engine.rerun(&manual.id, "again").await?;
+    assert_eq!(engine.drive(&rerun.id).await?.status, Status::Failed);
+    assert!(engine.parked().await?.is_empty());
+
+    let failing = engine.fire("flow", "webhook/1", bad.clone()).await?;
+    let queued = engine.fire("flow", "webhook/2", bad.clone()).await?;
+    assert_eq!(engine.drive(&failing.id).await?.status, Status::Failed);
+    assert!(engine.parked().await?.contains("flow"));
+    let refused = engine.fire("flow", "webhook/3", bad.clone()).await;
+    assert_eq!(refused.unwrap_err().to_string(), "workflow parked");
+    // A trigger's run in the queue doesn't start any more. It would hold up
+    // the manual runs that test a fix.
+    let queued = engine.drive(&queued.id).await?;
+    assert_eq!(queued.status, Status::Cancelled);
+    assert_eq!(queued.error_name.as_deref(), Some("WorkflowParked"));
+    let good = json!({"value":"fixed"});
+    let manual = engine.run("flow", "test the fix", good.clone()).await?;
+    assert_eq!(manual.status, Status::Succeeded, "{:?}", manual.error);
+
+    // The state outlives a restart, but not a changed definition.
+    let engine = open(&store, &[&broken])?;
+    assert!(engine.parked().await?.contains("flow"));
+    let fixed = open(&store, &[&only_step("fixed", policy)])?;
+    assert!(fixed.parked().await?.is_empty());
+    let run = fixed.run("flow", "webhook/4", bad.clone()).await?;
+    assert_eq!(run.status, Status::Succeeded);
+    // Going back does not bring it back.
+    let engine = open(&store, &[&broken])?;
+    assert!(engine.parked().await?.is_empty());
+
+    engine.run("flow", "webhook/5", bad).await?;
+    assert!(engine.parked().await?.contains("flow"));
+    engine.unpark("flow").await?;
+    let run = engine.run("flow", "webhook/6", good).await?;
+    assert_eq!(run.status, Status::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_clears_the_parked_state_of_a_changed_workflow() -> Result<()> {
+    let policy = json!({"onFailure":"PARK"});
+    let (broken, fixed) = (only_step("", policy.clone()), only_step("fixed", policy));
+    let store = memory();
+    open(&store, &[&broken])?
+        .run("flow", "webhook/1", json!({}))
+        .await?;
+    let parked = async |engine: &Engine| Ok::<_, anyhow::Error>(!engine.parked().await?.is_empty());
+    let revision =
+        || async { Ok::<_, anyhow::Error>(store.get("workflow.scheduler", "slots").await?) };
+    // As an earlier version left it, without the revision that failed.
+    let row = revision().await?;
+    let mut slots = row.value.unwrap();
+    slots.as_object_mut().unwrap().remove("parked_revisions");
+    let mut batch = ph_store::Commit::default();
+    batch.put("workflow.scheduler", "slots", slots);
+    store.commit(batch).await?;
+    for (flow, expected) in [(&broken, true), (&fixed, false), (&broken, false)] {
+        let engine = open(&store, &[flow])?;
+        assert_eq!(parked(&engine).await?, expected);
+        let before = revision().await?;
+        let scheduler = Scheduler::start(&engine);
+        if before.value.unwrap()["parked"] != json!([]) {
+            until("the parked state to be stored", async || {
+                let slots = revision().await?.value.unwrap();
+                let known = slots["parked_revisions"]["flow"].is_string();
+                Ok(
+                    (known == expected && (slots["parked"] == json!(["flow"])) == expected)
+                        .then_some(()),
+                )
+            })
+            .await?;
+        }
+        scheduler.stop().await?;
+        assert_eq!(parked(&engine).await?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_of_a_former_definition_does_not_park_the_current_one() -> Result<()> {
+    let policy = json!({"onFailure":"PARK"});
+    let store = memory();
+    let old = open(&store, &[&only_step("", policy.clone())])?;
+    let run = old.fire("flow", "webhook/1", json!({})).await?;
+    let engine = open(&store, &[&only_step("fixed", policy)])?;
+    assert_eq!(engine.drive(&run.id).await?.status, Status::Failed);
+    assert!(engine.parked().await?.is_empty());
+    Ok(())
+}
+
+/// The messages that were logged as errors.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<String>>>);
+impl tracing::field::Visit for Log {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let line = format!("{field}={value:?}");
+        self.0.lock().unwrap().push(line);
+    }
+}
+impl tracing::Subscriber for Log {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::ERROR
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+#[tokio::test]
+async fn notify_logs_the_failed_run_of_a_trigger() -> Result<()> {
+    let store = memory();
+    let engine = open(&store, &[&only_step("", json!({"onFailure":"NOTIFY"}))])?;
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    engine.run("flow", "manual", json!({})).await?;
+    assert!(log.0.lock().unwrap().is_empty());
+    let run = engine.run("flow", "webhook/1", json!({})).await?;
+    assert_eq!(run.status, Status::Failed);
+    let text = log.0.lock().unwrap().join(" ");
+    assert!(text.contains(&run.id) && text.contains("NOTIFY"), "{text}");
+    assert!(engine.parked().await?.is_empty());
     Ok(())
 }
