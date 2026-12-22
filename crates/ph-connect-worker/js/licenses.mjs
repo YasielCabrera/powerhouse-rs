@@ -15,12 +15,10 @@ const packages = new Set();
 function owner(file) {
   for (let dir = dirname(file); dir !== dirname(dir); dir = dirname(dir)) {
     const manifest = join(dir, "package.json");
-    // A nested manifest can hold the module type alone.
-    if (
-      existsSync(manifest) &&
-      JSON.parse(readFileSync(manifest, "utf8")).version
-    )
-      return dir;
+    if (!existsSync(manifest)) continue;
+    // A nested manifest can hold only the module type and the version.
+    const { name, version } = JSON.parse(readFileSync(manifest, "utf8"));
+    if (name && version) return dir;
   }
   throw Error("No package contains " + file);
 }

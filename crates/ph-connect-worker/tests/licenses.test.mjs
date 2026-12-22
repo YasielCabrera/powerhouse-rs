@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
 import { record, recordStyles, save } from "../js/licenses.mjs";
@@ -14,10 +14,16 @@ test("the license list names packages of scripts and stylesheets", async () => {
     writeFileSync(join(root, path), text);
   };
   const manifest = (path, more = {}) =>
-    put(path + "/package.json", JSON.stringify({ version: "1.0.0", ...more }));
+    put(
+      path + "/package.json",
+      JSON.stringify({ name: basename(path), version: "1.0.0", ...more }),
+    );
   try {
     manifest("node_modules/used");
-    put("node_modules/used/esm/package.json", '{"type":"module"}');
+    put(
+      "node_modules/used/esm/package.json",
+      '{"type":"module","version":"1.0.0"}',
+    );
     put("node_modules/used/esm/index.js", "export const used = 1;");
     manifest("node_modules/unused");
     put("node_modules/unused/index.js", "export const unused = 1;");
