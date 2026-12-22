@@ -15,7 +15,10 @@ import {
   buildClientSchema,
   getIntrospectionQuery,
 } from "graphql";
-import { buildDocumentModelSchema } from "@powerhousedao/reactor-api";
+import {
+  buildDocumentModelSchema,
+  getGeneratedDocumentModelTypes,
+} from "@powerhousedao/reactor-api";
 import { inspectDocumentModelDefinition } from "document-model";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
 import { Sprint } from "./sprint.ts";
@@ -31,7 +34,7 @@ const model = (name) =>
       ),
     ),
   ).documentModels.at(-1);
-const schemas = JSON.parse(
+const { models: schemas, shared } = JSON.parse(
   execFileSync(
     fileURLToPath(
       new URL("../target/debug/examples/model_schema", import.meta.url),
@@ -78,12 +81,13 @@ function servedModel(data, declarations) {
   );
 }
 
-for (const m of [
+const models = [
   Sprint,
   model("board"),
   model("reactor_drive"),
   model("reactor_group"),
-]) {
+];
+for (const m of models) {
   assert.equal(inspectDocumentModelDefinition(m).kind, "structured");
   const { documentType, graphQLName } = m.definition.model;
   const specification = schemas[documentType].specification;
@@ -115,5 +119,27 @@ for (const m of [
       " generated and served " +
       declarations.length +
       " GraphQL declarations match the TypeScript code-first API",
+  );
+}
+
+// The names that a package subgraph can use without defining them.
+for (const [name, installed] of [
+  ["none", []],
+  ["models", models],
+]) {
+  const { definitions, names } = getGeneratedDocumentModelTypes(installed);
+  const served = parse(shared[name]).definitions;
+  // A schema needs a root type.
+  const root = parse("type Query { ready: Boolean }").definitions;
+  assert.deepEqual(
+    served.map((d) => d.name.value).sort(),
+    Array.from(names).sort(),
+  );
+  assert.deepEqual(
+    normalize([...root, ...served]).split("\n"),
+    normalize([...root, ...definitions]).split("\n"),
+  );
+  console.log(
+    `PASS  ${names.size} shared types of ${installed.length} models match getGeneratedDocumentModelTypes`,
   );
 }

@@ -61,9 +61,8 @@ impl Discovery {
         use apollo_compiler::ast::Document;
         let endpoint = Document::parse(graph.sdl().to_owned(), "endpoint.graphql")
             .map_err(|e| anyhow!("{}", e.errors))?;
-        let mut documents =
-            Document::parse(crate::models::document_types(registry)?, "catalog.graphql")
-                .map_err(|e| anyhow!("{}", e.errors))?;
+        let mut documents = Document::parse(crate::shared_types(registry)?, "catalog.graphql")
+            .map_err(|e| anyhow!("{}", e.errors))?;
         // The typed graph already owns its state declarations and scalar
         // catalog. Never shadow one of its types with a second declaration.
         let owned = endpoint

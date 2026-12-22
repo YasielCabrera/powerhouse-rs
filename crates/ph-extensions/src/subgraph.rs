@@ -96,6 +96,9 @@ impl Subgraph for NodeGraph {
     fn sdl(&self) -> &str {
         &self.sdl
     }
+    fn shared_types(&self) -> bool {
+        true
+    }
     fn custom_field(&self, parent: &str, field: &str) -> bool {
         self.fields.contains(&format!("{parent}.{field}"))
     }

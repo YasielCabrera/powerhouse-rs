@@ -19,7 +19,7 @@ pub struct ModelGraph {
     namespace: String,
     schema: String,
     actions: BTreeMap<String, (String, String, bool)>,
-    abstracts: BTreeMap<String, Vec<types::Member>>,
+    abstracts: Abstracts,
 }
 
 fn fields(value: &Value) -> impl Iterator<Item = &Value> {
@@ -39,10 +39,16 @@ fn identifier(text: &str) -> Result<&str> {
     Ok(text)
 }
 
+type Abstracts = BTreeMap<String, Vec<types::Member>>;
+pub(crate) struct DocumentTypes {
+    pub sdl: String,
+    pub abstracts: Abstracts,
+}
+
 /// Standalone Reactor endpoints include the registered document state types
 /// in introspection. They are generated from the same model definitions as
 /// the executable model subgraphs, including after a live package change.
-pub(crate) fn document_types(registry: &ph_model::Registry) -> Result<String> {
+pub(crate) fn document_types(registry: &ph_model::Registry) -> Result<DocumentTypes> {
     let fields = "id: String! name: String! documentType: String! revision: Int!
         createdAtUtcIso: DateTime! lastModifiedAtUtcIso: DateTime!
         operations(skip: Int, first: Int): [Operation!]! stateJSON: JSONObject";
@@ -62,13 +68,17 @@ pub(crate) fn document_types(registry: &ph_model::Registry) -> Result<String> {
     "#
     );
     let mut scalars = types::scalar_catalog();
+    let mut abstracts = Abstracts::new();
     for model in registry.registered() {
         if registry.latest(model.id()).map(Model::version) != Some(model.version()) {
             continue;
         }
         let prefix = text(&model.definition()["model"], "graphQLName")?;
         let spec = model.specification();
-        schema.push_str(&types::state_declarations(prefix, spec, &mut scalars)?);
+        let state = types::state_declarations(prefix, spec)?;
+        schema.push_str(&state.declarations);
+        scalars.extend(state.scalars);
+        abstracts.extend(state.abstracts);
         let state = match spec["state"]["global"]["root"]["name"].as_str() {
             Some(name) => format!("{prefix}_{}", identifier(name)?),
             None => "JSONObject".to_owned(),
@@ -78,7 +88,24 @@ pub(crate) fn document_types(registry: &ph_model::Registry) -> Result<String> {
     for name in scalars {
         schema.push_str(&format!("scalar {name}\n"));
     }
-    Ok(schema)
+    Ok(DocumentTypes {
+        sdl: schema,
+        abstracts,
+    })
+}
+/// The type of a value with one of these members as its type.
+pub(crate) fn concrete_type(members: &[types::Member], value: &Value) -> Option<String> {
+    let declared = value["__typename"].as_str();
+    let item = members
+        .iter()
+        .find(|m| declared.is_some_and(|ty| m.name == ty || m.qualified == ty))
+        .or_else(|| {
+            members
+                .iter()
+                .find(|m| m.unique.iter().any(|key| value.get(key).is_some()))
+        })
+        .or_else(|| members.first())?;
+    Some(item.qualified.clone())
 }
 impl ModelGraph {
     pub fn new(model: &Model) -> Result<Self> {
@@ -175,18 +202,7 @@ impl Subgraph for ModelGraph {
         true
     }
     fn concrete_type(&self, name: &str, value: &Value) -> Option<String> {
-        let members = self.abstracts.get(name)?;
-        let declared = value["__typename"].as_str();
-        let item = members
-            .iter()
-            .find(|m| declared.is_some_and(|ty| m.name == ty || m.qualified == ty))
-            .or_else(|| {
-                members
-                    .iter()
-                    .find(|m| m.unique.iter().any(|key| value.get(key).is_some()))
-            })
-            .or_else(|| members.first())?;
-        Some(item.qualified.clone())
+        concrete_type(self.abstracts.get(name)?, value)
     }
     fn custom_field(&self, parent: &str, _: &str) -> bool {
         parent == format!("{}Queries", self.namespace)

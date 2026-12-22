@@ -1,7 +1,7 @@
 //! Used by interop/model-schema.mjs. Exercise the same dynamic schema build
 //! and introspection path used by live calls, including the aggregate graph.
 use anyhow::{Result, ensure};
-use ph_api::{ApiBuilder, Host, ModelGraph, Subgraph};
+use ph_api::{ApiBuilder, Host, ModelGraph, Subgraph, shared_types};
 use serde_json::{Map, json};
 use std::io::Read;
 #[tokio::main]
@@ -13,6 +13,8 @@ async fn main() -> Result<()> {
     models.register_all(ph_sprint_example::board::models()?)?;
     let mut builder = ApiBuilder::new(Host::open(ph_reactor::Reactor::memory(models.clone())?));
     let mut result = Map::new();
+    let mut compared = ph_model::Registry::new();
+    let none = shared_types(&compared)?;
     for id in [
         ph_examples::SPRINT,
         "lab/board",
@@ -20,6 +22,7 @@ async fn main() -> Result<()> {
         ph_system_models::GROUP,
     ] {
         let model = models.latest(id).expect("example installed");
+        compared.register(model.clone())?;
         let graph = ModelGraph::new(model)?;
         result.insert(
             id.into(),
@@ -38,6 +41,7 @@ async fn main() -> Result<()> {
         info["source"] = json!(source);
         info["service"] = response.data.into_json()?;
     }
-    println!("{}", serde_json::to_string(&result)?);
+    let shared = json!({"none":none,"models":shared_types(&compared)?});
+    println!("{}", json!({"models":result,"shared":shared}));
     Ok(())
 }
