@@ -207,3 +207,25 @@ fn processors_are_listed_and_named_before_a_change() {
         assert!(error.contains("ProcessorNotFoundError"), "{error}");
     }
 }
+
+#[tokio::test]
+async fn compact_makes_a_store_of_an_earlier_version_smaller() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let fixture = include_str!("../../ph-reactor/tests/fixtures/earlier-store.json");
+    let mut fixture: Value = serde_json::from_str(fixture)?;
+    let store = ph_runtime::Config::at(root.path()).database().await?;
+    store
+        .restore(serde_json::from_value(fixture["store"].take())?)
+        .await?;
+    drop(store);
+    let done = ph(root.path(), &["compact"]);
+    assert_eq!(done["documents"], 5);
+    let size = |name: &str| done["bytes"][name].as_u64().unwrap();
+    assert!(size("after") < size("before"), "{done}");
+    let again = ph(root.path(), &["compact"]);
+    assert_eq!(
+        (&again["documents"], &again["keyframesRewritten"]),
+        (&0.into(), &0.into())
+    );
+    Ok(())
+}

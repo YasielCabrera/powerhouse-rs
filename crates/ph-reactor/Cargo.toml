@@ -33,4 +33,5 @@ wasm-bindgen-futures = "0.4"
 [dev-dependencies]
 ph-examples = { path = "../ph-examples" }
 ph-store-sqlite = { path = "../ph-store-sqlite" }
+ph-system-models = { path = "../ph-system-models" }
 tempfile.workspace = true

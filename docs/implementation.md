@@ -47,6 +47,20 @@ Every replica owns its own signing material, physical indexes, queue, channel po
 4. **Commit.** [Execution](../crates/ph-reactor/src/execution.rs) guards the records used by the decision. The store publishes the job's event append, head and result together with durable projection work. A conflicting revision forces a fresh decision. `written()` can finish before a materialized view catches up. Inspect the outcome of each action. A committed domain rejection differs from a failed job.
 5. **Read.** [The view](../crates/ph-reactor/src/view.rs) applies the caller's permissions. A consistency token names the coordinates a read must cover. `readable()` waits for publication. `document()` additionally requires the edit to have applied. Use change notifications to invalidate caches and refresh from the authorized view after gaps. Derived search and analytics indexes have independent progress.
 
+The log is the only record that cannot be lost. This table tells what the store keeps beside it for one document:
+
+| Record | Contents | Computed again from the log |
+| --- | --- | --- |
+| Event | The signed operation and the account that its signer was verified for | No |
+| `reactor.accounts` | Verified accounts of operations that an earlier version wrote. New events have their own | No |
+| `reactor.head` | Current state, the next undo and redo target of each scope, replay checkpoint, referenced groups | Yes, by `rebuild` |
+| `reactor.view` | The state that readers get | Yes, by `rebuild` |
+| `reactor.group` | The members of a group after each change | Yes, by `rebuild` |
+| `reactor.keyframe` | State, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
+| `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No |
+
+An edit in the `global` or `local` scope continues from the checkpoint in the head. A late action, an undo, a change in another scope, a group, a document that refers to one and a document with a model upgrade need a replay of the complete log.
+
 A batch is a dependency graph of individual jobs. A job can touch several targets, for example creating a document and linking it to a parent. Do not assume that every sibling in a batch rolls back with a failed job. Check all receipts, including blocked descendants. The [scheduler tests](../crates/ph-reactor/tests/scheduler.rs) and [cross-target tests](../crates/ph-reactor/tests/targets.rs) exercise these cases.
 
 ## Follow a synchronization round

@@ -18,6 +18,8 @@ mod files;
 extern "C" {
     #[wasm_bindgen(catch,js_name=phModelCall)]
     fn call_guest(host: u32, request: &str) -> std::result::Result<String, JsValue>;
+    #[wasm_bindgen(js_namespace = console)]
+    fn warn(message: &str);
 }
 fn invoke(host: u32, request: Value) -> ph_model::Result<Value> {
     let reply =
@@ -107,6 +109,7 @@ pub struct WorkerReactor {
     service: Service,
     key: AppKey,
     stop: CancellationToken,
+    cleanup: Arc<tokio::sync::Mutex<()>>,
     expires: Option<i64>,
     changed: Vec<ph_sdk::ModelChange>,
 }
@@ -181,6 +184,7 @@ impl WorkerReactor {
         let service = Service::new(Client::new(reactor));
         service.sync.recover().await?;
         Ok(Self {
+            cleanup: clean_up(service.client.reactor().clone(), stop.clone()),
             service,
             key,
             stop,
@@ -188,6 +192,30 @@ impl WorkerReactor {
             changed: report.changed,
         })
     }
+}
+
+/// A browser has no command line, so the worker makes its own store smaller.
+/// The lock is held while records change.
+fn clean_up(reactor: Reactor, stop: CancellationToken) -> Arc<tokio::sync::Mutex<()>> {
+    const FIRST_MS: u32 = 60_000;
+    const INTERVAL_MS: u32 = 60 * 60_000;
+    let active = Arc::new(tokio::sync::Mutex::new(()));
+    let lock = active.clone();
+    spawn_local(async move {
+        let mut wait = FIRST_MS;
+        while stop
+            .run_until_cancelled(gloo_timers::future::TimeoutFuture::new(wait))
+            .await
+            .is_some()
+        {
+            let _active = lock.lock().await;
+            if let Err(e) = reactor.compact(|| stop.is_cancelled()).await {
+                warn(&format!("old records were not removed: {e:#}"));
+            }
+            wait = INTERVAL_MS;
+        }
+    });
+    active
 }
 
 #[wasm_bindgen]
@@ -438,6 +466,8 @@ impl WorkerReactor {
     pub async fn drain(&self) -> std::result::Result<(), JsValue> {
         self.stop_processors();
         self.stop.cancel();
+        // The next instance opens the same store. Let the last commit end.
+        drop(self.cleanup.lock().await);
         self.service
             .client
             .reactor()

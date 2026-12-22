@@ -1,0 +1,412 @@
+//! Records beside the log must not grow with its length, and what they answer
+//! must equal a full replay. `fixtures/earlier-store.json` was written by the
+//! version that kept every signer address in the head and in each keyframe.
+use anyhow::{Context, Result};
+use ph_model::{Model, ModelBuilder, ModelType, Registry};
+use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store};
+use ph_store::Snapshot;
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis, timestamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+};
+
+const KIND: &str = "lab/mix";
+const EARLIER: &str = include_str!("fixtures/earlier-store.json");
+
+#[derive(Default, Serialize, Deserialize, ModelType)]
+struct Mix {
+    n: i64,
+}
+#[derive(Serialize, Deserialize, ModelType)]
+struct Fold {
+    by: i64,
+}
+
+/// The result depends on the order of the edits, on the version that reduced
+/// each one and on the place of every upgrade.
+fn mix(version: u32, calls: &Arc<AtomicUsize>) -> Result<Model> {
+    let calls = calls.clone();
+    let factor = 29 + i64::from(version) * 2;
+    let model = ModelBuilder::new(KIND, "Mix", version, Mix::default())
+        .global::<Fold>("m", "fold", move |s, i, _| {
+            calls.fetch_add(1, SeqCst);
+            s.n = (s.n * factor + i.by) % 1_000_003;
+            Ok(())
+        })
+        .build()?;
+    Ok(match version {
+        1 => model,
+        _ => model.with_upgrade(version - 1, |doc, _| {
+            let mut next = doc.clone();
+            next["state"][GLOBAL]["n"] = json!(doc["state"][GLOBAL]["n"].as_i64().unwrap() + 7);
+            Ok(next)
+        }),
+    })
+}
+
+fn open(store: Arc<dyn Store>) -> Result<Reactor> {
+    open_counted(store, &Default::default())
+}
+fn open_counted(store: Arc<dyn Store>, calls: &Arc<AtomicUsize>) -> Result<Reactor> {
+    let mut registry = Registry::new();
+    registry.register_all([
+        mix(1, calls)?,
+        mix(2, calls)?,
+        mix(3, calls)?,
+        ph_system_models::group()?,
+    ])?;
+    let config = Config {
+        keyframes: serde_json::from_value(json!({"default":{"interval":4}}))?,
+        ..Config::default()
+    };
+    Reactor::builder(registry)
+        .config(config)
+        .store(store)
+        .build()
+}
+
+/// Every action gets its own time, so a test can submit one late.
+struct Clock(i64);
+impl Clock {
+    fn new() -> Result<Self> {
+        Ok(Self(parse_millis(&timestamp())? + 1000))
+    }
+    fn stamp(&mut self, mut action: Action) -> Result<Action> {
+        self.0 += 10;
+        action.timestamp_utc_ms = millis_iso(self.0)?;
+        Ok(action)
+    }
+    fn fold(&mut self, by: i64) -> Result<Action> {
+        self.stamp(Action::new("FOLD", json!({"by":by})))
+    }
+}
+
+async fn send(r: &Reactor, key: &DocumentKey, action: Action) -> Result<()> {
+    r.submit(key, vec![action]).await?.readable().await?;
+    Ok(())
+}
+async fn create(r: &Reactor, kind: &str) -> Result<DocumentKey> {
+    let version = (kind == KIND).then_some(1);
+    let handle = r.create_at(kind, version, Creation::default()).await?;
+    Ok(handle.document().await?.key())
+}
+async fn upgrade(r: &Reactor, key: &DocumentKey, clock: &mut Clock) -> Result<()> {
+    let doc = r.replay(key).await?.document;
+    let input = json!({"fromVersion":doc.version(),"toVersion":doc.version()+1,
+        "revision":doc.revisions,"documentId":key.document_id,"model":KIND});
+    let action = Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input);
+    r.execute(key, vec![clock.stamp(action)?])
+        .await?
+        .ensure_applied()
+}
+async fn undo(r: &Reactor, key: &DocumentKey, clock: &mut Clock) -> Result<()> {
+    let target = r.local().targets(key, GLOBAL).await?.undo_target;
+    let input = json!({"target":target.context("nothing to undo")?});
+    send(r, key, clock.stamp(Action::new("RETRACT", input))?).await
+}
+
+/// What a caller can observe of every document, at each point of its history.
+async fn observe(r: &Reactor, keys: &BTreeMap<String, DocumentKey>) -> Result<Value> {
+    let mut seen = json!({});
+    let view = r.local().unrestricted();
+    for (name, key) in keys {
+        let mut past = BTreeMap::new();
+        for event in r
+            .store()
+            .document(&key.document_id, "main", 0, 1024)
+            .await?
+        {
+            if let Ok(doc) = r.document_through(key, event.ordinal).await {
+                past.insert(event.ordinal, ph_wire::state_hash(&json!(doc))?);
+            }
+        }
+        let mut targets = json!({});
+        for scope in [GLOBAL, LOCAL] {
+            targets[scope] = json!(view.targets(key, scope).await?);
+        }
+        seen[name] = json!({"document":view.require(key).await?,"targets":targets,
+            "history":r.history(key).await?.streams,"past":past});
+    }
+    Ok(seen)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Earlier {
+    keys: BTreeMap<String, DocumentKey>,
+    seen: Value,
+    store: Snapshot,
+}
+
+/// Run on the version before a change of these records, with the path of the
+/// new fixture in `PH_FIXTURE`.
+#[tokio::test]
+#[ignore = "writes a fixture"]
+async fn write_fixture() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let mut clock = Clock::new()?;
+    let plain = create(&r, KIND).await?;
+    let late = clock.fold(3)?;
+    for by in 0..9 {
+        send(&r, &plain, clock.fold(by)?).await?;
+    }
+    undo(&r, &plain, &mut clock).await?;
+    send(&r, &plain, late).await?;
+    send(&r, &plain, clock.fold(5)?).await?;
+
+    let upgraded = create(&r, KIND).await?;
+    for _ in 0..2 {
+        for by in 0..5 {
+            send(&r, &upgraded, clock.fold(by)?).await?;
+        }
+        upgrade(&r, &upgraded, &mut clock).await?;
+    }
+    send(&r, &upgraded, clock.fold(8)?).await?;
+
+    let me = r.identity().user().address.clone();
+    let group = create(&r, ph_policy::GROUP_DOCUMENT_TYPE).await?;
+    let member = |kind: &str, who: &str| Action::new(kind, json!({"address":who}));
+    for who in [&me, "0x1", "0x2"] {
+        send(&r, &group, clock.stamp(member("ADD_MEMBER", who))?).await?;
+    }
+    // Both verdicts need the address that was verified at admission.
+    let mut documents = BTreeMap::new();
+    for (name, principal) in [
+        ("grouped", json!({"group":group.document_id})),
+        ("addressed", json!({"address":me})),
+    ] {
+        let key = create(&r, KIND).await?;
+        let grant = |scope: &str, can: &str| {
+            json!({"id":format!("{can}-{scope}"),"effect":"allow","description":"",
+            "principal":principal,"capability":{"can":can,"scope":scope}})
+        };
+        let grants = [
+            grant(GLOBAL, "execute"),
+            grant(DOCUMENT, "read"),
+            grant(AUTH, "read"),
+        ];
+        let init = json!({"version":1,"grants":grants});
+        let init = Action::scoped(AUTH, "INITIALIZE_AUTH", init);
+        send(&r, &key, clock.stamp(init)?).await?;
+        for by in 0..5 {
+            send(&r, &key, clock.fold(by)?).await?;
+        }
+        documents.insert(name.to_owned(), key);
+    }
+    send(&r, &group, clock.stamp(member("REMOVE_MEMBER", "0x1"))?).await?;
+    documents.extend([
+        ("plain".to_owned(), plain),
+        ("upgraded".to_owned(), upgraded),
+        ("group".to_owned(), group),
+    ]);
+    assert_eq!(r.verify_projections().await?, documents.len());
+    let fixture = Earlier {
+        seen: observe(&r, &documents).await?,
+        store: store.export().await?,
+        keys: documents,
+    };
+    std::fs::write(std::env::var("PH_FIXTURE")?, serde_json::to_vec(&fixture)?)?;
+    Ok(())
+}
+
+async fn earlier() -> Result<(Earlier, Arc<MemoryStore>, Reactor)> {
+    let fixture: Earlier = serde_json::from_str(EARLIER)?;
+    let store = Arc::new(MemoryStore::resume(fixture.store.clone())?);
+    let r = open(store.clone())?;
+    Ok((fixture, store, r))
+}
+#[tokio::test]
+async fn an_earlier_store_reads_the_same() -> Result<()> {
+    let (fixture, _, r) = earlier().await?;
+    assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
+    Ok(())
+}
+
+fn records<'a>(image: &'a Snapshot, namespace: &str) -> Vec<&'a Value> {
+    let found = image.records.iter().filter(|r| r.namespace == namespace);
+    found.filter_map(|r| r.value.as_ref()).collect()
+}
+fn bytes(image: &Snapshot, namespace: &str) -> usize {
+    let values = records(image, namespace).into_iter();
+    values.map(|value| value.to_string().len()).sum()
+}
+
+#[tokio::test]
+async fn an_earlier_store_accepts_the_next_writes() -> Result<()> {
+    for compacted in [false, true] {
+        let (fixture, store, r) = earlier().await?;
+        if compacted {
+            r.compact(|| false).await?;
+        }
+        let mut clock = Clock::new()?;
+        // The verdict on these replayed operations needs the address that
+        // only the earlier version verified.
+        let addressed = &fixture.keys["addressed"];
+        let late = clock.fold(4)?;
+        send(&r, addressed, clock.fold(5)?).await?;
+        send(&r, addressed, late).await?;
+        for name in ["plain", "upgraded", "grouped"] {
+            send(&r, &fixture.keys[name], clock.fold(6)?).await?;
+        }
+        undo(&r, &fixture.keys["upgraded"], &mut clock).await?;
+        for (name, key) in &fixture.keys {
+            let full = r.replay(key).await?;
+            assert!(full.rows.iter().all(|row| row.denied_reason.is_none()));
+            assert!(
+                r.validate_document(key).await?.is_consistent,
+                "{name} {compacted}"
+            );
+            for event in r
+                .store()
+                .document(&key.document_id, "main", 0, 1024)
+                .await?
+            {
+                if let Ok(past) = r.replay_through(key, event.ordinal).await {
+                    let cached = r.document_through(key, event.ordinal).await?;
+                    assert_eq!(cached, past.document, "{name} {}", event.ordinal);
+                }
+            }
+            r.rebuild(key).await?;
+            assert_eq!(r.replay(key).await?.document, full.document, "{name}");
+        }
+        assert_eq!(r.verify_projections().await?, fixture.keys.len());
+        let heads = store.export().await?;
+        let mut heads = records(&heads, "reactor.head").into_iter();
+        assert!(heads.all(|head| head.get("bindings").is_none()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_can_stop_anywhere_and_run_again() -> Result<()> {
+    let (fixture, store, r) = earlier().await?;
+    let before = store.export().await?;
+    let steps = Cell::new(0);
+    let first = r
+        .compact(|| {
+            steps.set(steps.get() + 1);
+            false
+        })
+        .await?;
+    assert_eq!(first.documents, fixture.keys.len());
+    assert!(first.keyframes_rewritten > 0 && first.keyframes_removed > 0);
+    let done = store.export().await?;
+    for namespace in ["reactor.head", "reactor.keyframe"] {
+        let (old, new) = (bytes(&before, namespace), bytes(&done, namespace));
+        assert!(new < old, "{namespace}: {old} to {new}");
+    }
+    assert_eq!(json!(before.events), json!(done.events));
+    assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
+    assert_eq!(r.compact(|| false).await?, Default::default());
+    assert_eq!(json!(store.export().await?), json!(done));
+
+    for stop in 0..steps.get() {
+        let store = Arc::new(MemoryStore::resume(fixture.store.clone())?);
+        let r = open(store.clone())?;
+        let checks = Cell::new(0);
+        let interrupted = r.compact(|| {
+            checks.set(checks.get() + 1);
+            checks.get() > stop
+        });
+        interrupted.await?;
+        assert_eq!(
+            observe(&r, &fixture.keys).await?,
+            fixture.seen,
+            "stop {stop}"
+        );
+        drop(r);
+        let r = open(store.clone())?;
+        r.compact(|| false).await?;
+        assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
+        let values = |image: &Snapshot| {
+            ["reactor.head", "reactor.accounts", "reactor.keyframe"]
+                .map(|namespace| json!(records(image, namespace)))
+        };
+        assert_eq!(values(&store.export().await?), values(&done));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_purge_erases_the_accounts_of_an_earlier_version() -> Result<()> {
+    let (fixture, store, r) = earlier().await?;
+    r.compact(|| false).await?;
+    let slot = fixture.keys["plain"].storage_key();
+    assert!(store.get("reactor.accounts", &slot).await?.value.is_some());
+    let id = &fixture.keys["plain"].document_id;
+    let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", json!({"documentId":id}));
+    r.execute(&fixture.keys["plain"], vec![delete])
+        .await?
+        .ensure_applied()?;
+    r.purge(id).await?;
+    let left = store.get("reactor.accounts", &slot).await?.value;
+    assert_eq!(left, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_records_of_a_small_document_stay_small() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    let mut measured = vec![];
+    for edits in 1..=240 {
+        send(&r, &key, clock.fold(1)?).await?;
+        if edits % 80 == 0 {
+            let image = store.export().await?;
+            let head = bytes(&image, "reactor.head");
+            measured.push((head, bytes(&image, "reactor.keyframe")));
+        }
+    }
+    // Only the digits of the counters can grow.
+    assert!(measured[2].0 < measured[0].0 + 100, "{measured:?}");
+    let added = [measured[1].1 - measured[0].1, measured[2].1 - measured[1].1];
+    assert!(added[1] < added[0] + added[0] / 20, "{measured:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_past_state_with_permissions_continues_from_a_keyframe() -> Result<()> {
+    let (fixture, store, r) = earlier().await?;
+    let mut clock = Clock::new()?;
+    let key = &fixture.keys["addressed"];
+    for by in 0..6 {
+        send(&r, key, clock.fold(by)?).await?;
+    }
+    let present = r.replay(key).await?.document;
+    let last = store.head().await?;
+    let current = store.export().await?;
+    // The same log as an earlier version left it, with the addresses apart.
+    let mut apart = current.clone();
+    let slot = key.storage_key();
+    let accounts = apart
+        .records
+        .iter_mut()
+        .find(|r| r.namespace == "reactor.accounts" && r.key == slot);
+    let accounts = accounts.and_then(|r| r.value.as_mut()).context("moved")?;
+    let mut moved = 0;
+    for event in &mut apart.events {
+        let payload = event.payload.as_object_mut().context("payload")?;
+        if let Some(account) = payload.remove("account") {
+            accounts[&event.operation_id] = account;
+            moved += 1;
+        }
+    }
+    assert_eq!(moved, 6);
+    for image in [current, apart] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let r = open_counted(Arc::new(MemoryStore::resume(image)?), &calls)?;
+        assert_eq!(r.document_through(key, last).await?, present);
+        // The fourth new edit brought a keyframe, so two edits follow it.
+        assert_eq!(calls.load(SeqCst), 2);
+    }
+    Ok(())
+}

@@ -1,8 +1,9 @@
 //! Permanent erasure is a privileged operation. A signed main/document
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
-    ADMISSIONS, Action, BATCH, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, HELD, INPUT, JOB, Job,
-    MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature, conflict,
+    ACCOUNTS, ADMISSIONS, Action, BATCH, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, HELD, INPUT,
+    JOB, Job, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature,
+    conflict,
     execution::{DISPATCH, Dispatch, Head},
     over_limit,
 };
@@ -389,6 +390,7 @@ impl Reactor {
                 .guard(QUEUE, &entry.key, q.revision)
                 .guard(HEAD, &entry.key, entry.revision)
                 .delete(HEAD, &entry.key)
+                .delete(ACCOUNTS, &entry.key)
                 .delete(VIEW, &entry.key);
             let slug = DocumentKey::new(&doc.header.slug, &doc.header.branch).storage_key();
             let (rev, bound) = self.record::<String>(SLUG, &slug).await?;

@@ -195,14 +195,13 @@ impl Reactor {
         for _ in 0..MAX_TRIES {
             let (rev, old) = self.head(key).await?;
             let old = old.context("DocumentNotFoundError")?;
-            let history = self.history(key).await?;
-            for op in history.streams.values().flatten() {
+            let log = self.log(key, Some(&old)).await?;
+            for op in log.history.streams.values().flatten() {
                 check_signature(key, &op.action, None)?;
             }
             let mut batch = Commit::default();
-            let (p, head) = self
-                .derive(key, history, old.bindings.clone(), &mut batch)
-                .await?;
+            let (p, head) = self.derive(key, log, &mut batch).await?;
+            self.move_accounts(&old, &mut batch).await?;
             self.aliases(&mut batch, key, Some(&old), &head).await?;
             if !self.keyframe_issues(key).await?.is_empty() {
                 self.purge_keyframes(key, &mut batch).await?;

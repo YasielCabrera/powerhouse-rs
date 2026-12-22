@@ -9,6 +9,8 @@ mod catalog;
 pub use catalog::ModelUpdate;
 mod batch;
 mod client;
+mod compaction;
+pub use compaction::Compaction;
 mod deletion;
 pub use client::{
     ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,
@@ -60,6 +62,8 @@ use tokio::sync::broadcast;
 pub use view::{Filter, OperationFilter, ReplicationBasis, View, may_send};
 
 const HEAD: &str = "reactor.head";
+/// Verified accounts from the time before the log carried them. Written once.
+const ACCOUNTS: &str = "reactor.accounts";
 const VIEW: &str = "reactor.view";
 const QUEUE: &str = "reactor.queue";
 /// Accepted jobs outside every queue because their model is missing.

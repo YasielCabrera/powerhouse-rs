@@ -20,7 +20,8 @@ mod worker;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use ph_runtime::{Config, Peer, Runtime};
-use ph_sdk::{Action, Creation, DocumentKey, Filter, OperationFilter, Propagation};
+use ph_sdk::{Action, Creation, DocumentKey, Filter, OperationFilter, Propagation, Reactor};
+use ph_store::Reclaim;
 use ph_sync::SyncManager;
 use serde_json::{Value, json};
 use std::{
@@ -288,6 +289,9 @@ enum Command {
     },
     Channels,
     Rebuild,
+    /// Make the store smaller: convert the records of earlier versions. You
+    /// can stop it and run it again.
+    Compact,
     /// Inspect, retry or replay the processors of a stopped server.
     #[command(subcommand)]
     Processors(processors::Processors),
@@ -868,9 +872,48 @@ async fn run(
         Command::Backup { path } => backup::save(runtime, attachments, &path).await?,
         Command::Processors(command) => command.run(r).await?,
         Command::Rebuild => json!({"rebuilt":r.rebuild_all().await?}),
+        Command::Compact => compact(r).await?,
         _ => anyhow::bail!("command requires a different runtime"),
     };
     Ok(value)
+}
+
+async fn compact(reactor: &Reactor) -> Result<Value> {
+    let changed = reactor.compact(|| false).await?;
+    // The database gives free space back in steps of limited length.
+    let mut size: Option<(u64, u64)> = None;
+    let mut message = "";
+    let mut busy = 0;
+    loop {
+        match reactor.store().reclaim(10_000).await? {
+            Reclaim::Busy if busy < 5 => {
+                busy += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Reclaim::Busy => {
+                message = "The database was busy, so its files may still hold free space. Run the command again.";
+                break;
+            }
+            Reclaim::Unsupported(reason) => {
+                message = reason;
+                break;
+            }
+            Reclaim::Done { before, after, .. } => {
+                size = Some((size.map_or(before, |(first, _)| first), after));
+                if after >= before {
+                    break;
+                }
+            }
+        }
+    }
+    let mut result = json!(changed);
+    if let Some((before, after)) = size {
+        result["bytes"] = json!({"before":before,"after":after});
+    }
+    if !message.is_empty() {
+        result["message"] = json!(message);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

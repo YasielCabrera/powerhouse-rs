@@ -128,18 +128,15 @@ fn check_created_id(key: &DocumentKey, action: &Action) -> Result<(), SignatureE
 /// for example to a server that was restored from a backup, long after the
 /// signer's credential ended. Storing it again changes nothing, so the host is
 /// not asked twice.
-struct Stored {
-    bindings: SubjectBindings,
-    history: ph_history::History,
-}
+struct Stored(crate::execution::Log);
 impl Stored {
     fn accepted(&self, key: &DocumentKey, action: &Action) -> Option<Option<String>> {
         let id = action.operation_id(key);
-        let mut rows = self.history.stream(&action.scope).iter();
+        let mut rows = self.0.history.stream(&action.scope).iter();
         let row = rows.find(|row| row.id == id)?;
         row.action
             .same_signed_payload(action)
-            .then(|| self.bindings.get(&id).cloned())
+            .then(|| self.0.accounts.get(&id).cloned())
     }
 }
 
@@ -240,15 +237,8 @@ impl Reactor {
     }
 
     async fn stored(&self, key: &DocumentKey) -> Result<Stored> {
-        Ok(Stored {
-            bindings: self
-                .head(key)
-                .await?
-                .1
-                .map(|head| head.bindings)
-                .unwrap_or_default(),
-            history: self.history(key).await?,
-        })
+        let (_, head) = self.head(key).await?;
+        Ok(Stored(self.log(key, head.as_ref()).await?))
     }
 
     pub async fn create(&self, model: &str, creation: Creation) -> Result<WriteHandle> {
