@@ -4,6 +4,7 @@ import { analyticsAdapter } from "../../ph-extensions/analytics.mjs";
 import { Kysely } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { PGlite } from "@electric-sql/pglite";
+import { BrowserFiles } from "../../ph-store-browser/js/files.mjs";
 import { live } from "@electric-sql/pglite/live";
 import { createRelationalDb } from "@powerhousedao/shared/processors";
 import {
@@ -128,7 +129,10 @@ export class ProcessorOwner {
       storage?.directory === "memory://"
         ? "memory://"
         : "idb://ph-projections-v1-" + this.owner.journal.namespace;
-    const db = new PGlite(directory, {
+    const db = new PGlite({
+      ...(directory.startsWith("idb://")
+        ? { fs: new BrowserFiles(directory.slice(6)) }
+        : { dataDir: directory }),
       ...storage?.options,
       extensions: { live },
       relaxedDurability: false,

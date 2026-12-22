@@ -462,13 +462,21 @@ try {
   );
   await wrong.close();
   const contender = await tab();
-  await assert.rejects(
-    contender.evaluate((ns) => boot(ns, false), namespace),
-    /StorageOwned/,
+  await contender.evaluate((ns) => {
+    globalThis.opened = false;
+    boot(ns, false).then(() => (globalThis.opened = true));
+  }, namespace);
+  await contender.waitForFunction(
+    async (name) =>
+      (await navigator.locks.query()).pending.some(
+        (lock) => lock.name === name,
+      ),
+    "ph-rust-v1-" + namespace,
   );
+  assert.equal(await contender.evaluate(() => opened), false);
   await contender.close();
   console.log(
-    "PASS abort · signing prompt refusal · package and SQL controls · protocol mismatch · second writer blocked",
+    "PASS abort · signing prompt refusal · package and SQL controls · protocol mismatch · second writer waits",
   );
   await two.evaluate(() => retireProfile());
   await one.evaluate(() => session.packages(["guest"]));
