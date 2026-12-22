@@ -367,13 +367,16 @@ async fn route(
     } else {
         String::new()
     };
-    let Some((origin, proto, host)) = origin(&web.host, &parts.headers) else {
+    let Some(address) = web.host.trust.address(&parts.headers) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let prefix = &web.host.prefix;
+    // The path of a request misses what the proxy removed from it.
+    let outside = format!("{}{}", address.origin(), address.prefix);
+    let mount = &web.host.prefix;
     let full = original.path_and_query().map_or("/", |v| v.as_str());
-    let input = json!({"index":spec.index,"params":params,"verb":method.as_str(),"url":format!("{origin}{full}"),
-        "path":full,"headers":headers,"body":body,"authEnabled":enabled,"transport":{"host":host,"proto":proto,"prefix":prefix,"baseUrl":format!("{origin}{prefix}")}});
+    let input = json!({"index":spec.index,"params":params,"verb":method.as_str(),"url":format!("{outside}{full}"),
+        "path":full,"headers":headers,"body":body,"authEnabled":enabled,"transport":{"host":address.authority,"proto":address.scheme,
+            "prefix":format!("{}{mount}", address.prefix),"baseUrl":format!("{outside}{mount}")}});
     match endpoint
         .node
         .stream_http(ctx, input, write, upload)
@@ -399,29 +402,6 @@ async fn route(
 fn too_large() -> Response {
     let body = json!({"error":"Payload too large","code":"PAYLOAD_TOO_LARGE"});
     (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response()
-}
-fn origin(host: &Host, headers: &HeaderMap) -> Option<(String, String, String)> {
-    let url = if let Some(value) = &host.public_origin {
-        url::Url::parse(value).ok()?
-    } else {
-        let authority = headers
-            .get(header::HOST)?
-            .to_str()
-            .ok()?
-            .parse::<axum::http::uri::Authority>()
-            .ok()?;
-        url::Url::parse(&format!("http://{authority}")).ok()?
-    };
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    let base = url.origin().ascii_serialization();
-    let authority = base.split_once("://")?.1.to_owned();
-    Some((base, url.scheme().into(), authority))
 }
 fn plain_headers(headers: &HeaderMap, custom: bool) -> Value {
     let mut values = json!({});

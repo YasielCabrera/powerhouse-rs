@@ -196,6 +196,67 @@ async fn rust_and_ts_routes_share_auth_and_namespaces() -> Result<()> {
     app.stop().await
 }
 
+/// A package builds links from the address in its request.
+#[tokio::test]
+async fn package_routes_see_the_address_that_the_client_used() -> Result<()> {
+    const PAGE: &str = "https://app.example.org";
+    let path = "/hub/api/@sample/rest/projects/1?ok=2";
+    for (trusted, public) in [
+        (true, None),
+        (false, None),
+        (true, Some("https://switchboard.test")),
+    ] {
+        let tmp = scratch()?;
+        let (mut cfg, _) = configure(tmp.path(), "Routes")?;
+        cfg.server.trust_forwarded_headers = trusted;
+        cfg.server.public_url = public.map(str::to_owned);
+        cfg.server.origins = vec![PAGE.into()];
+        let app = start(cfg).await?;
+        let base = format!("http://{}", app.address());
+        let http = reqwest::Client::new();
+        let get = |prefix: &str| {
+            http.get(format!("{base}{path}"))
+                .header("x-forwarded-proto", "https")
+                .header("x-forwarded-host", "sb.example.org, inner")
+                .header("x-forwarded-prefix", prefix)
+        };
+        let reply: Value = get("/team").send().await?.json().await?;
+        let outside = match (public, trusted) {
+            (Some(origin), _) => origin.to_owned(),
+            (None, true) => "https://sb.example.org/team".into(),
+            (None, false) => base.clone(),
+        };
+        assert_eq!(reply["request"], format!("{outside}{path}"));
+        assert_eq!(reply["origin"], format!("{outside}/hub"));
+        let unusable = get("//elsewhere").send().await?.status();
+        let expected = if trusted && public.is_none() {
+            400
+        } else {
+            200
+        };
+        assert_eq!(unusable, expected);
+
+        // A page of another origin may send the headers of the package.
+        let preflight = http
+            .request(reqwest::Method::OPTIONS, format!("{base}{path}"))
+            .header("origin", PAGE)
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "x-team")
+            .send()
+            .await?;
+        assert_eq!(
+            preflight.headers()["access-control-allow-headers"],
+            "x-team"
+        );
+        let response = get("").header("origin", PAGE).header("x-team", "blue");
+        let response = response.send().await?;
+        assert_eq!(response.headers()["access-control-allow-origin"], PAGE);
+        assert_eq!(response.json::<Value>().await?["team"], "blue");
+        app.stop().await?;
+    }
+    Ok(())
+}
+
 async fn graph(app: &Switchboard, token: &str, q: &'static str) -> Result<Value> {
     let actor = app.app.api.host.authenticate(Some(token))?;
     let result = app.app.api.execute("routes", actor, q).await?;

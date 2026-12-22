@@ -213,9 +213,34 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 * Default persistent storage is SQLite. For PostgreSQL set `node.postgresEnv` to the **name** of an environment variable holding the connection URL. Switchboard also recognizes `PH_REACTOR_DATABASE_URL` and `PH_SWITCHBOARD_DATABASE_URL`. Keep `node.dataDir` private and durable on both backends. The data directory still contains identity and other deployment state.
 * `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer.
 * `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. `node.documentDrive` adds the drive model of [TypeScript clients](#drives-from-typescript). Install matching definitions on each peer before admitting writes.
-* `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. Set `server.origins` to explicit browser origins without paths. Only enable `trustForwardedHeaders` behind a trusted proxy that replaces incoming headers.
+* `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. See [addresses, browsers and proxies](#addresses-browsers-and-proxies).
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
 * The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+
+### Addresses, browsers and proxies
+
+These settings decide who can reach a server and which address it gives to clients. They apply to GraphQL, WebSockets, event streams, MCP, attachments and package routes.
+
+| Setting | Variable | Effect |
+| --- | --- | --- |
+| `server.origins` | `PH_SWITCHBOARD_ORIGINS` | Web pages of another origin that can use the server, such as `http://localhost:3000`. Separate several origins with commas in the variable. `*` allows every page |
+| `server.allowedHosts` | `PH_SWITCHBOARD_ALLOWED_HOSTS` | More host names that requests can use, such as `docs.example.org`. A port has no effect. `*` allows every name |
+| `server.publicUrl` | `PH_SWITCHBOARD_PUBLIC_URL`, `PUBLIC_URL` | The one address that clients use. It wins over every request header |
+| `server.trustForwardedHeaders` | None | Reads `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Prefix` and `X-Forwarded-For`. Only set it behind a proxy that overwrites these headers |
+
+**Pages of another origin are refused by default.** TypeScript allows all of them. When Connect or another web app runs on its own origin, list that origin. A server without `origins` logs one line about this at startup. Pages that the server itself serves, such as a mounted Connect site and GraphiQL, need no setting. The server never allows cookies from another origin, so `*` gives a page no more rights than any other caller. Do not use `*` on an `OPEN` server on your own computer: every web page that you visit could then read and change its documents.
+
+**A server checks the host name of a request** if it listens on a loopback address or has the `OPEN` policy. Without this check, a hostile web page could point its own name at the server and use it from your browser. These names always work:
+
+- IP addresses, `localhost`, and names that end in `.localhost`.
+- Names without a dot, such as the container name `switchboard`.
+- The hosts of `publicUrl`, `origins`, `allowedHosts` and `mcp.allowedHosts`. A name must be complete. Patterns such as `*.example.org` stop startup.
+
+Any other name gets status 403 with the code `HOST_NOT_ALLOWED`. The first refusal is logged. `/health` and `/ready` accept every name, because load balancers and container platforms choose the name themselves.
+
+A server with sign-in that listens on a network address, including `0.0.0.0`, accepts every name, because such a page has no token and can only do what the server allows without one. Set `allowedHosts` to make it check too. Do so on a private network if callers without a token can read documents, for example with `DEFAULT_PROTECTION=false`. Otherwise a web page could reach them through the browser of someone on that network. An `OPEN` server on `0.0.0.0` does check, so list the names that its clients use, such as `switchboard.default.svc.cluster.local` or `host.docker.internal`.
+
+**Behind a proxy**, set `publicUrl` if the server has one public address. If it has several, set `trustForwardedHeaders`, and list the names in `allowedHosts` when the proxy passes the original `Host` header on. Once `allowedHosts` has names, `X-Forwarded-Host` must match them too. Without the list, the proxy must refuse the names that it does not serve. Drive links, attachment links and the `request.url` of package routes then use the address that the client used. Providers store the addresses of webhooks and OAuth callbacks, so those only come from `publicUrl`.
 
 ### Models that change or disappear
 
@@ -323,7 +348,7 @@ The service issues a short-lived upload destination for a staging object. It che
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
 | Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. |
 | Workflow execution | Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
-| MCP | Configure `mcp` with explicit `allowedHosts`. The `/mcp` endpoint authenticates each request. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
+| MCP | Configure `mcp`. The `/mcp` endpoint authenticates each request and follows the [host and origin rules](#addresses-browsers-and-proxies) of the server. If `mcp.allowedHosts` is set, `/mcp` answers only to those names, not even to `localhost`. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
 
 Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections.

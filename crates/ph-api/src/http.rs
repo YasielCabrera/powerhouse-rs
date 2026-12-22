@@ -27,6 +27,8 @@ use std::{collections::BTreeSet, convert::Infallible, net::SocketAddr, time::Dur
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tower_http::trace::TraceLayer;
 
+/// The GraphQL routes. Put [`crate::Trust::protect`] around the complete router
+/// of the server, as [`serve`] does.
 pub fn router(api: Api) -> Router {
     Router::new()
         .route("/", get(explorer))
@@ -113,7 +115,7 @@ impl FromRequestParts<Api> for Client {
             Some(value.to_str().ok()?.rsplit(',').next()?.trim().to_owned())
         };
         let peer = parts.extensions.get::<connections::Peer>();
-        let trusted = api.host.trust_forwarded_headers;
+        let trusted = api.host.trust.trusts_forwarded_headers();
         Ok(Self(
             trusted
                 .then(forwarded)
@@ -495,23 +497,8 @@ async fn upgrade(
     protocol: GraphQLProtocol,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-        let authority = origin
-            .to_str()
-            .ok()
-            .and_then(|s| s.parse::<axum::http::Uri>().ok())
-            .and_then(|url| url.authority().map(|a| a.to_string()));
-        if authority.is_none()
-            || (authority.as_deref() != host
-                && !api
-                    .host
-                    .origins
-                    .iter()
-                    .any(|v| v.as_bytes() == origin.as_bytes()))
-        {
-            return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
-        }
+    if !api.host.trust.allows_page(&headers) {
+        return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
     }
     if api.schema(route).is_err() {
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
@@ -542,7 +529,8 @@ impl Server {
 pub async fn serve(api: Api, address: SocketAddr) -> Result<Server> {
     api.host.recover().await?;
     let limits = api.host.limits.clone();
-    serve_with(router(api), address, &limits).await
+    let router = api.host.trust.protect(router(api.clone()));
+    serve_with(router, address, &limits).await
 }
 pub async fn serve_router(router: Router, address: SocketAddr) -> Result<Server> {
     serve_with(router, address, &Limits::default()).await

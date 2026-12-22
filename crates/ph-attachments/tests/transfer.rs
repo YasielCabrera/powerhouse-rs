@@ -158,6 +158,37 @@ async fn streamed_replication_eviction_and_revocation() -> Result<()> {
     .await?;
     let signed = target["url"].as_str().unwrap();
     assert_eq!(reqwest::get(signed).await?.status(), 200);
+    // Behind a trusted proxy the link names the address of the client.
+    for (trusted, expected) in [
+        (true, "https://docs.example.org/team/hub"),
+        (false, "http://127.0.0.1"),
+    ] {
+        let mut host = host.clone();
+        host.prefix = "/hub".into();
+        host.trust = ph_api::Trust::default().forwarded_headers(trusted);
+        let routes = Routes::new(host, store.clone()).signed(DownloadSigner::ephemeral(), None)?;
+        let server = serve_router(router(routes), "127.0.0.1:0".parse()?).await?;
+        let target: serde_json::Value = reqwest::Client::new()
+            .get(format!(
+                "http://{}/attachments/{hash}/download-target?documentId={id}",
+                server.address
+            ))
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "docs.example.org")
+            .header("x-forwarded-prefix", "/team")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let link = target["url"].as_str().unwrap();
+        assert!(link.starts_with(expected), "{link}");
+        assert!(
+            link.contains(&format!("/hub/attachments/{hash}?")),
+            "{link}"
+        );
+        server.stop().await?;
+    }
     source.undo(&doc.key(), "global").await?;
     assert_eq!(reqwest::get(signed).await?.status(), 404);
     assert!(remote.pull(&cache, &user, id, &hash).await.is_err());

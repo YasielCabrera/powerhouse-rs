@@ -15,8 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-/// Leave public_url unset only for development on loopback. Never build a
-/// signed target from a forwarded host supplied by an untrusted caller.
+/// Leave public_url unset only for development on loopback, or behind a proxy
+/// whose forwarded headers the server trusts.
 #[derive(Clone)]
 pub struct Routes {
     pub host: Host,
@@ -134,17 +134,20 @@ impl Routes {
         if let Some(url) = &self.public_url {
             return Ok(url.clone());
         }
-        let authority = headers
-            .get(header::HOST)
-            .context("missing host")?
-            .to_str()?
-            .parse::<axum::http::uri::Authority>()?;
+        let trust = &self.host.trust;
+        let address = trust.address(headers).context("invalid host")?;
+        let url = Url::parse(&format!(
+            "{}{}{}/",
+            address.origin(),
+            address.prefix,
+            self.host.prefix
+        ))?;
         ensure!(
-            matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")
-                && !authority.as_str().contains('@'),
+            trust.trusts_forwarded_headers()
+                || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
             Error::Invalid
         );
-        Ok(Url::parse(&format!("http://{authority}"))?)
+        Ok(url)
     }
 }
 pub fn router(config: Routes) -> Router {

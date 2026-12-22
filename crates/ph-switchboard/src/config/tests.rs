@@ -242,6 +242,42 @@ fn a_server_offers_examples_only_on_request() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn trusted_pages_and_names_come_from_the_file_or_the_environment() -> Result<()> {
+    let folder = Folder::new(json!({}));
+    let file = json!({"server": {
+        "origins": ["https://app.example.org"], "allowedHosts": ["a.example.org"],
+    }});
+    let (config, _) = folder.load(Some(file.clone()), &[])?;
+    assert_eq!(config.server.origins, ["https://app.example.org"]);
+    assert_eq!(config.server.allowed_hosts, ["a.example.org"]);
+    let pairs = [
+        (
+            "PH_SWITCHBOARD_ORIGINS",
+            "http://localhost:3000, https://b.example.org/,",
+        ),
+        ("PH_SWITCHBOARD_ALLOWED_HOSTS", "b.example.org:4001"),
+    ];
+    let (config, _) = folder.load(Some(file), &pairs)?;
+    let origins = ["http://localhost:3000", "https://b.example.org/"];
+    assert_eq!(config.server.origins, origins);
+    assert_eq!(config.server.allowed_hosts, ["b.example.org:4001"]);
+    environment(&[
+        ("PH_SWITCHBOARD_ORIGINS", "*"),
+        ("PH_SWITCHBOARD_ALLOWED_HOSTS", "*"),
+    ])?;
+    for (name, value, setting) in [
+        (pairs[0].0, "app.example.org", "server.origins"),
+        (pairs[0].0, "https://a.example.org/x", "server.origins"),
+        (pairs[0].0, "https://*.example.org", "server.origins"),
+        (pairs[1].0, "https://a.example.org", "server.allowedHosts"),
+    ] {
+        let error = format!("{:#}", environment(&[(name, value)]).err().unwrap());
+        assert!(error.contains(setting) && error.contains(value), "{error}");
+    }
+    Ok(())
+}
+
 /// A value for a variable, and the variables that it needs beside it.
 type Example = (&'static str, Vec<(&'static str, &'static str)>);
 

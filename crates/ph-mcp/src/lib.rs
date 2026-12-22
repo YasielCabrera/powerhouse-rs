@@ -275,6 +275,9 @@ impl ServerHandler for Tools {
 }
 
 async fn authenticate(State(host): State<Host>, mut request: Request, next: Next) -> Response {
+    if !host.trust.allows_page(request.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let auth = request
         .headers()
         .get(AUTHORIZATION)
@@ -292,8 +295,9 @@ async fn authenticate(State(host): State<Host>, mut request: Request, next: Next
     next.run(request).await
 }
 
-/// Mount an authenticated stateless MCP endpoint. Host and Origin validation
-/// apply in addition to Switchboard's bearer-token and per-document policy.
+/// Mount an authenticated stateless MCP endpoint. The origin check of the server
+/// applies in addition to its bearer-token and per-document policy. Serve this
+/// behind `Trust::protect`, which checks the host name.
 pub fn router(host: Host, options: Options) -> Router {
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -302,8 +306,8 @@ pub fn router(host: Host, options: Options) -> Router {
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(host.limits.max_body_bytes)
-        .with_allowed_origins(host.origins.clone())
-        .enforce_origin_validation()
+        // The server has checked the host name, and `authenticate` checks the page.
+        .disable_allowed_hosts()
         .with_cancellation_token(host.shutdown.child_token());
     if !options.allowed_hosts.is_empty() {
         config = config.with_allowed_hosts(options.allowed_hosts.clone())

@@ -42,10 +42,7 @@ impl WebhookStore {
             store: host.reactor.store().clone(),
             base: format!(
                 "{}{}/webhooks",
-                host.public_origin
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim_end_matches('/'),
+                host.trust.public().unwrap_or(""),
                 host.prefix
             ),
         }

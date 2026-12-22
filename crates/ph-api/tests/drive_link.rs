@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ph_api::{Api, Host, serve};
+use ph_api::{Api, Host, Trust, serve};
 use ph_sdk::{Client, Reactor};
 use serde_json::Value;
 
@@ -17,8 +17,10 @@ async fn only_explicit_proxies_can_override_the_discovery_origin() -> Result<()>
     ] {
         let mut host = Host::open(reactor.clone());
         host.prefix = "/work".into();
-        host.trust_forwarded_headers = trust;
-        host.public_origin = canonical.map(String::from);
+        host.trust = Trust::default().forwarded_headers(trust);
+        if let Some(origin) = canonical {
+            host.trust = host.trust.public_origin(origin)?;
+        }
         let server = serve(Api::new(host)?, "127.0.0.1:0".parse()?).await?;
         let request = |prefix: &str| {
             http.get(format!("http://{}/d/releases/", server.address))
