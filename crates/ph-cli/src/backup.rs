@@ -79,7 +79,13 @@ fn check_file(root: &Path, header: &ph_attachments::Header) -> Result<()> {
 }
 pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Result<Value> {
     ensure!(!path.try_exists()?, "backup destination already exists");
-    let temp = tempfile::tempdir_in(parent(path))?;
+    let mut folder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        folder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = folder.tempdir_in(parent(path))?;
     if settings.s3.is_some() {
         settings.service(runtime)?.sweep().await?;
     }
@@ -130,6 +136,12 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     snapshot.validate()?;
     ensure!(snapshot.head == manifest.head, "backup position mismatch");
     let files = headers(&snapshot)?;
+    if ph_attachments::is_open_to_others(path) {
+        eprintln!(
+            "warning: every user of this machine can read the backup in {}. Run chmod 700 on this folder if they should not",
+            path.display()
+        );
+    }
     for h in &files {
         check_file(path, h)?;
     }
@@ -170,4 +182,46 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     Ok(
         json!({"restored":path,"head":manifest.head,"sameIdentity":same_identity,"originalKey":manifest.identity,"attachments":files.len()}),
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ph_attachments::{Options, hash};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_backup_and_an_external_attachment_folder_are_private() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mode = |path: &Path| {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            mode & 0o777
+        };
+        let volume = |name: &str| Attachments {
+            directory: Some(root.path().join(name)),
+            ..Default::default()
+        };
+        let settings = volume("volume");
+        let runtime = Runtime::open(Config::at(root.path().join("data"))).await?;
+        let files = settings.service(&runtime)?;
+        assert_eq!(mode(&root.path().join("volume")), 0o700);
+        let user = runtime.reactor().subject();
+        let options = Options::new("note.txt", "text/plain");
+        let id = files.reserve(&user, options).await?.reservation_id;
+        files.put(&user, &id, "note".into()).await?;
+        let backup = root.path().join("backup");
+        assert_eq!(save(&runtime, &settings, &backup).await?["attachments"], 1);
+        runtime.close().await?;
+        assert_eq!(mode(&backup), 0o700);
+        assert_eq!(mode(&backup.join("attachments")), 0o700);
+
+        let config = Config::at(root.path().join("restored"));
+        let settings = volume("restored-volume");
+        restore(config.clone(), &settings, &backup).await?;
+        assert_eq!(mode(&root.path().join("restored-volume")), 0o700);
+        let runtime = Runtime::open(config).await?;
+        let (_, file) = settings.service(&runtime)?.get(&hash(b"note")).await?;
+        assert_eq!(file.bytes().await?.as_ref(), b"note");
+        runtime.close().await
+    }
 }
