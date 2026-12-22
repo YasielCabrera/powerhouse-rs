@@ -237,7 +237,8 @@ impl WriteHandle {
             ensure!(
                 start.elapsed() < self.reactor.config().read_timeout,
                 "JobTimeoutError: {}",
-                self.id
+                self.reactor
+                    .late(format!("job {} is not finished", self.id))
             );
             crate::wake_on(&mut events,|e|matches!(e, Event::Job{id,status,..}
                 if id==self.id&&(status==JobStatus::Failed||status==JobStatus::ReadReady||(!readable&&status.written())))).await;
@@ -364,9 +365,14 @@ impl Reactor {
             for (key, additions) in &grouped {
                 let (rev, current) = self.record::<Queue>(QUEUE, key).await?;
                 let mut queue = current.unwrap_or_default();
+                let (waiting, most) = (queue.jobs.len(), self.config().queue_capacity);
                 ensure!(
-                    queue.jobs.len() + additions.len() <= self.config().queue_capacity,
-                    "QueueFullError"
+                    waiting + additions.len() <= most,
+                    crate::exceeded(
+                        format!("QueueFullError: {waiting} jobs wait for this document"),
+                        "maxQueuedJobs",
+                        most
+                    )
                 );
                 queue.jobs.extend(additions.iter().cloned());
                 batch.guard(QUEUE, key, rev).put(QUEUE, key, json!(queue));

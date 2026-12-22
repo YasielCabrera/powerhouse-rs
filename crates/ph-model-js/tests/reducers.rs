@@ -190,7 +190,7 @@ fn a_call_after_a_timeout_succeeds() {
     );
     let error = send(&model, model.initial("global"), "SPIN", json!({})).unwrap_err();
     assert!(
-        matches!(error, ModelError::Host(ref m) if m.contains("timed out")),
+        matches!(error, ModelError::Host(ref m) if m.contains("timed out. The limit node.modelLimits.callSeconds is 4 seconds")),
         "{error}"
     );
     bump(&model).unwrap();
@@ -223,7 +223,10 @@ mod quickjs {
             .unwrap()
             .remove(0);
         matches_typescript(&model, false);
-        for (kind, cause) in [("SPIN", "interrupted"), ("HOARD", "out of memory")] {
+        for (kind, cause) in [
+            ("SPIN", "callSeconds is 1 seconds"),
+            ("HOARD", "workerMemoryMb is 64 MB"),
+        ] {
             let error = send(&model, model.initial("global"), kind, json!({})).unwrap_err();
             assert!(
                 matches!(error, ModelError::Host(ref m) if m.contains(cause)),

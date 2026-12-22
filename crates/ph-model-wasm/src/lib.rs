@@ -1,12 +1,13 @@
 //! Run import-free code-first models in a resource-limited Wasmi interpreter.
 //! Compilation is shared, while each invocation receives a fresh instance.
 use ph_model::{
-    DomainError, Model, ModelError, Registry, Result, Transition, Value, json, wasm::ABI_VERSION,
+    DomainError, Model, ModelError, Registry, Result, Transition, Value, json, limit,
+    wasm::ABI_VERSION,
 };
 use serde::Deserialize;
 mod schema;
 use std::sync::Arc;
-use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
+use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, TrapCode};
 
 #[derive(Clone, Debug)]
 pub struct WasmOptions {
@@ -31,6 +32,30 @@ impl Default for WasmOptions {
 
 fn fault(message: impl std::fmt::Display) -> ModelError {
     ModelError::Host(format!("Wasm: {message}"))
+}
+
+fn too_large(what: &str, size: usize, max: usize) -> ModelError {
+    let what = format!("{what} of {size} bytes is too large");
+    fault(limit(what, "maxMessageBytes", max))
+}
+
+/// A trap, with the setting when a limit caused it.
+fn trap(options: &WasmOptions, error: wasmi::Error) -> ModelError {
+    match error.as_trap_code() {
+        Some(TrapCode::OutOfFuel) => {
+            let value = format!("{} WebAssembly instructions", options.fuel);
+            fault(limit(
+                "the call needs too many instructions",
+                "callSeconds",
+                value,
+            ))
+        }
+        Some(TrapCode::GrowthOperationLimited) => {
+            let value = format!("{} MB", options.max_memory_bytes >> 20);
+            fault(limit("out of memory", "workerMemoryMb", value))
+        }
+        _ => fault(error),
+    }
 }
 
 struct Guest {
@@ -59,7 +84,11 @@ impl Guest {
     fn invoke(&self, request: Value) -> Result<Value> {
         let data = serde_json::to_vec(&request).map_err(fault)?;
         if data.len() > self.options.max_frame_bytes {
-            return Err(fault("request size limit exceeded"));
+            return Err(too_large(
+                "a call",
+                data.len(),
+                self.options.max_frame_bytes,
+            ));
         }
         let limits = StoreLimitsBuilder::new()
             .instances(1)
@@ -88,17 +117,18 @@ impl Guest {
         let output = instance
             .get_typed_func::<(), u32>(&store, "output")
             .map_err(fault)?;
+        let trap = |error| trap(&self.options, error);
         let ptr = prepare
             .call(&mut store, u32::try_from(data.len()).map_err(fault)?)
-            .map_err(fault)?;
+            .map_err(trap)?;
         memory
             .write(&mut store, ptr as usize, &data)
             .map_err(fault)?;
-        let len = run.call(&mut store, ()).map_err(fault)? as usize;
+        let len = run.call(&mut store, ()).map_err(trap)? as usize;
         if len > self.options.max_frame_bytes {
-            return Err(fault("response size limit exceeded"));
+            return Err(too_large("an answer", len, self.options.max_frame_bytes));
         }
-        let start = output.call(&mut store, ()).map_err(fault)? as usize;
+        let start = output.call(&mut store, ()).map_err(trap)? as usize;
         let end = start
             .checked_add(len)
             .ok_or_else(|| fault("invalid guest offset"))?;

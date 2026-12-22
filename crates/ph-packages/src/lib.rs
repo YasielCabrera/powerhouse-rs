@@ -6,11 +6,13 @@
 //! read-only and pin relevant files (including the lockfile) as artifacts.
 pub mod archive;
 mod capture;
+mod limits;
 mod manifest;
 mod node_tree;
 pub use node_tree::NodeTree;
 pub mod npm;
 pub use capture::Capture;
+pub use limits::{ModelLimits, PackageLimits};
 mod verify;
 pub use manifest::{Artifact, Binding, ExtensionEntry, ModelPin, PackageManifest, sha256};
 pub use verify::{Extension, VerifiedPackage, verify};
@@ -41,6 +43,8 @@ pub struct PackageLoader {
     pub wasm: Option<WasmOptions>,
     #[cfg(feature = "quickjs")]
     pub quickjs: Option<ph_model_js::QuickJsOptions>,
+    /// The choices of the operator. They win over the options of each host.
+    pub limits: ModelLimits,
     factories: BTreeMap<String, Factory>,
 }
 
@@ -51,6 +55,7 @@ impl Default for PackageLoader {
             wasm: Some(WasmOptions::default()),
             #[cfg(feature = "quickjs")]
             quickjs: Some(ph_model_js::QuickJsOptions::default()),
+            limits: ModelLimits::default(),
             factories: BTreeMap::new(),
         }
     }
@@ -155,6 +160,7 @@ impl PackageLoader {
     }
 
     fn bind(&self, package: &VerifiedPackage, binding: &Binding) -> Result<Vec<Model>> {
+        let limits = self.limits.of(&package.name);
         match binding {
             Binding::Node {
                 path, export, args, ..
@@ -163,6 +169,7 @@ impl PackageLoader {
                     .node
                     .clone()
                     .ok_or_else(|| ModelError::Unavailable("Node host disabled".into()))?;
+                limits.node(&mut node);
                 node.project_root = package.root.clone();
                 node.package = Some(package.name.clone());
                 node.approved_sources = Some(package.approved_paths());
@@ -173,10 +180,11 @@ impl PackageLoader {
             Binding::Wasm {
                 path, definition, ..
             } => {
-                let wasm = self
+                let mut wasm = self
                     .wasm
-                    .as_ref()
+                    .clone()
                     .ok_or_else(|| ModelError::Unavailable("Wasm host disabled".into()))?;
+                limits.wasm(&mut wasm);
                 let bytes = package.bytes(path)?;
                 match definition {
                     Some(file) => {
@@ -191,10 +199,11 @@ impl PackageLoader {
             }
             #[cfg(feature = "quickjs")]
             Binding::QuickJs { path, .. } => {
-                let quickjs = self
+                let mut quickjs = self
                     .quickjs
-                    .as_ref()
+                    .clone()
                     .ok_or_else(|| ModelError::Unavailable("QuickJS host disabled".into()))?;
+                limits.quickjs(&mut quickjs);
                 let bundle = std::str::from_utf8(package.bytes(path)?)
                     .map_err(|e| ModelError::Invalid(format!("invalid JavaScript bundle: {e}")))?;
                 quickjs.load(bundle)

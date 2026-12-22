@@ -156,6 +156,12 @@ impl Reactor {
         }
         batch
     }
+    fn check_batch(&self, jobs: usize) -> Result<()> {
+        let most = self.config().max_actions;
+        let what = || format!("a batch has {jobs} jobs");
+        ensure!(jobs <= most, crate::exceeded(what(), "maxActions", most));
+        Ok(())
+    }
     pub async fn accept_batch(&self, plans: Vec<Plan>, admission: Admission) -> Result<Batch> {
         self.accept_plans(plans, Some(admission), None).await
     }
@@ -163,10 +169,7 @@ impl Reactor {
     /// Persist the remaining dependencies in the same commit as the jobs.
     pub async fn accept_load_batch(&self, peer: &str, jobs: Vec<LoadPlan>) -> Result<Batch> {
         validate_name(peer)?;
-        ensure!(
-            jobs.len() <= self.config().max_actions,
-            "batch size limit exceeded"
-        );
+        self.check_batch(jobs.len())?;
         let mut types = BTreeMap::new();
         let mut plans = Vec::with_capacity(jobs.len());
         for item in &jobs {
@@ -237,10 +240,7 @@ impl Reactor {
         admission: Option<Admission>,
         import: Option<Import>,
     ) -> Result<Batch> {
-        ensure!(
-            plans.len() <= self.config().max_actions,
-            "batch size limit exceeded"
-        );
+        self.check_batch(plans.len())?;
         let sorted = order(&plans)?;
         let ids: BTreeMap<_, _> = plans
             .iter()

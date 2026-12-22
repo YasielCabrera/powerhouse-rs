@@ -406,6 +406,10 @@ fn conflict(error: &anyhow::Error) -> bool {
         .downcast_ref::<StoreError>()
         .is_some_and(StoreError::is_conflict)
 }
+/// A limit that a request reached, with the setting that changes it.
+fn exceeded(what: impl std::fmt::Display, setting: &str, value: usize) -> String {
+    format!("{what}. The limit node.limits.{setting} is {value}")
+}
 fn over_limit() -> anyhow::Error {
     anyhow::anyhow!("ReactorBusyError: retry budget exceeded")
 }

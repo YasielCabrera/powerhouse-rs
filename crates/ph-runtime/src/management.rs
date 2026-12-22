@@ -239,6 +239,18 @@ impl PackageManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+    /// Report limits for packages that this host does not have. The name may
+    /// have a typing error, and the package then runs with other limits.
+    pub(crate) fn check_names<'a>(&self, limited: impl Iterator<Item = &'a String>) {
+        let installed = self.state().records;
+        for name in limited {
+            if !installed.contains_key(name) && !self.allowed.contains_key(name) {
+                tracing::warn!(
+                    "node.modelLimits.packages names {name}, but this server has no such package"
+                );
+            }
+        }
+    }
     pub fn installed(&self) -> Vec<Installed> {
         self.state().records.into_values().collect()
     }

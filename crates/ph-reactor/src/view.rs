@@ -121,7 +121,11 @@ impl Reactor {
             *index = (*index).max(c.operation_index);
             ensure!(
                 required.len() <= self.config().max_actions,
-                "invalid consistency token"
+                crate::exceeded(
+                    "invalid consistency token: it names too many documents",
+                    "maxActions",
+                    self.config().max_actions
+                )
             );
         }
         for (key, positions) in required {
@@ -140,13 +144,17 @@ impl Reactor {
         }
         Ok(true)
     }
+    pub(crate) fn late(&self, what: impl std::fmt::Display) -> String {
+        let seconds = self.config().read_timeout.as_secs_f64();
+        format!("{what}. The limit node.limits.readSeconds is {seconds}")
+    }
     pub async fn wait_for(&self, token: &ConsistencyToken) -> Result<()> {
         let start = Instant::now();
         let mut events = self.subscribe();
         while !self.consistent(token).await? {
             ensure!(
                 start.elapsed() < self.config().read_timeout,
-                Fault::CONSISTENCY_TIMEOUT
+                Fault::CONSISTENCY_TIMEOUT.because(self.late("the write is not readable yet"))
             );
             crate::wake_on(&mut events,|event|matches!(event,crate::Event::Job{key,status:crate::JobStatus::ReadReady,..}
                 if token.coordinates.iter().any(|c|c.document_id==key.document_id&&c.branch==key.branch))).await;

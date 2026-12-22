@@ -2,10 +2,10 @@ use crate::{
     NodeOptions,
     host::{Engine, Fault, decode_reply},
 };
-use ph_model::{ModelError, Result, Value};
+use ph_model::{ModelError, Result, Value, limit};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Sender},
     time::Duration,
 };
@@ -39,8 +39,19 @@ pub(crate) struct Worker {
     sender: Sender<Packet>,
     next_id: u64,
     max_frame: usize,
+    heap_mb: u32,
     startup_timeout: Duration,
     timeout: Duration,
+}
+
+/// Node aborts when its heap is full. Windows has no signals, so there it ends
+/// with the exit code of an abort.
+fn ran_out_of_memory(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(6) {
+        return true;
+    }
+    status.code() == Some(134)
 }
 
 impl Drop for Worker {
@@ -98,6 +109,7 @@ impl Worker {
             sender,
             next_id: 1,
             max_frame,
+            heap_mb: options.heap_mb,
             startup_timeout: options.startup_timeout,
             timeout: options.timeout,
         };
@@ -135,8 +147,12 @@ impl Worker {
                         if n == 0 {
                             return Err(exited("worker exited before responding"));
                         }
-                        if n > max_frame || response.last() != Some(&b'\n') {
-                            return Err(broken("truncated or oversized response"));
+                        if n > max_frame {
+                            let what = "the answer of the model is too large";
+                            return Err(broken(limit(what, "maxMessageBytes", max_frame)));
+                        }
+                        if response.last() != Some(&b'\n') {
+                            return Err(exited("worker exited before the end of its answer"));
                         }
                         Ok(response)
                     })();
@@ -152,7 +168,8 @@ impl Worker {
 
     /// Import a module. Only the first request of a worker does this.
     pub fn open(&mut self, mut request: Value) -> Result<Value> {
-        self.request(&mut request, self.startup_timeout)
+        let late = "the import of the model timed out";
+        self.request(&mut request, self.startup_timeout, late.into())
             .map_err(|fault| ModelError::Host(fault.cause().to_owned()))
             .and_then(decode_reply)
     }
@@ -161,31 +178,65 @@ impl Worker {
         &mut self,
         request: &mut Value,
         timeout: Duration,
+        late: String,
     ) -> std::result::Result<Value, Fault> {
         let id = self.next_id;
         request["id"] = Value::from(id);
         let mut bytes = request.to_string().into_bytes();
         bytes.push(b'\n');
         if bytes.len() > self.max_frame {
-            return Err(Fault::Refused(text("request exceeds frame limit")));
+            let what = format!("a call of {} bytes is too large", bytes.len());
+            let cause = limit(what, "maxMessageBytes", self.max_frame);
+            return Err(Fault::Refused(text(cause)));
         }
         self.next_id += 1;
         let (reply, result) = mpsc::channel();
         self.sender.send((bytes, reply)).map_err(exited)?;
-        let frame = result.recv_timeout(timeout).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => broken("worker timed out"),
-            mpsc::RecvTimeoutError::Disconnected => exited("worker disconnected"),
-        })??;
+        let frame = result
+            .recv_timeout(timeout)
+            .unwrap_or_else(|error| {
+                Err(match error {
+                    mpsc::RecvTimeoutError::Timeout => broken(late),
+                    mpsc::RecvTimeoutError::Disconnected => exited("worker disconnected"),
+                })
+            })
+            .map_err(|fault| self.explain(fault))?;
         let response: Value = serde_json::from_slice(&frame).map_err(broken)?;
         if response["id"] != id {
             return Err(broken("response id mismatch"));
         }
         Ok(response)
     }
+
+    /// Say that a worker ended because it needed too much memory.
+    fn explain(&mut self, fault: Fault) -> Fault {
+        let Fault::Exited(cause) = &fault else {
+            return fault;
+        };
+        // The pipe closes just before the process ends.
+        let status = (0..25).find_map(|_| {
+            let status = self.child.try_wait().ok()?;
+            if status.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            status
+        });
+        if !status.is_some_and(ran_out_of_memory) {
+            return fault;
+        }
+        let megabytes = format!("{} MB", self.heap_mb);
+        Fault::Exited(limit(
+            format!("{cause}, because it needed more memory"),
+            "workerMemoryMb",
+            megabytes,
+        ))
+    }
 }
 
 impl Engine for Worker {
     fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
-        self.request(request, self.timeout)
+        let seconds = format!("{} seconds", self.timeout.as_secs_f64());
+        let late = limit("worker timed out", "callSeconds", seconds);
+        self.request(request, self.timeout, late)
     }
 }

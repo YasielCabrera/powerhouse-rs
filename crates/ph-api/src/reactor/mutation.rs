@@ -520,9 +520,10 @@ async fn batch(ctx: &RequestContext, args: &Value, selection: &Value) -> Result<
         .saturating_mul(plans.len())
         .saturating_mul(39)
         .saturating_mul(copies);
+    let most = ctx.host.reactor.config().max_job_bytes;
     ensure!(
-        ids_bytes <= ctx.host.reactor.config().max_job_bytes,
-        Fault::BAD_USER_INPUT.because("requested batchJobIds exceeds the job byte limit, omit batchJobIds or use smaller batches")
+        ids_bytes <= most,
+        Fault::BAD_USER_INPUT.because(format!("the requested batchJobIds need {ids_bytes} bytes. The limit node.limits.maxJobBytes is {most}. Omit batchJobIds or use smaller batches"))
     );
     let batch = ctx.submit_batch(plans).await?;
     let result = batch.wait().await?;
