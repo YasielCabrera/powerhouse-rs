@@ -73,7 +73,7 @@ try {
   }
   await assert.rejects(exec("--hypercore", old, "doctor"), /external writes/);
   await assert.rejects(ph("hypercore", "import", bad), /differs from source/);
-  assert.deepEqual(await ph("hypercore", "check", old), {
+  assert.deepEqual(await exec("hypercore", "check", old), {
     documents: 1,
     operations: ops.length,
     imported: false,

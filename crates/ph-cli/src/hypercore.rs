@@ -1,5 +1,6 @@
 //! Offline, all-or-nothing migration of a signed operation log. No code is
 //! selected from the source. Installed model pins and trust come from Config.
+use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use ph_runtime::{Builder, Config, Runtime};
@@ -13,8 +14,10 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 #[derive(Subcommand)]
 pub enum Command {
     /// Import a complete signed operation log. No attachments or peer cursors.
+    #[command(args = uses(shared::PERSISTENT))]
     Import { source: PathBuf },
     /// Validate and replay the log without opening a destination database.
+    #[command(args = uses(shared::REPLAY))]
     Check { source: PathBuf },
 }
 

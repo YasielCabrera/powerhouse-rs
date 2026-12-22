@@ -1,3 +1,4 @@
+use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use ph_connect::{Bundle, Shell, pack};
@@ -19,6 +20,7 @@ pub enum Command {
         output: PathBuf,
     },
     /// Compile a code-first project with the Connect UI and Rust worker.
+    #[command(args = uses(shared::PACKAGES))]
     Build {
         /// App with web/Cargo.toml or app.tsx, a public configuration and code-first models.
         project: PathBuf,
