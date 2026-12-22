@@ -615,6 +615,8 @@ input.on(parentPort ? "message" : "line", (packet) => {
     stream: envelope.request.stream,
     live: ["subscribe", "next", "notify"].includes(envelope.request.method),
     write: envelope.write,
+    user: envelope.user,
+    access: envelope.access,
     active: true,
     controller: new AbortController(),
   };
@@ -632,7 +634,12 @@ input.on(parentPort ? "message" : "line", (packet) => {
         throw new Error("Unawaited service call");
       send({ id, value: value ?? null });
     } catch (error) {
-      send({ id, error: String(error?.message ?? error).slice(0, 2048) });
+      const code = error?.extensions?.code;
+      send({
+        id,
+        error: String(error?.message ?? error).slice(0, 2048),
+        code: typeof code === "string" ? code : undefined,
+      });
     } finally {
       scope.active = false;
       active.delete(id);

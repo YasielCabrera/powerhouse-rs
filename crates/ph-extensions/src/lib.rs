@@ -6,6 +6,7 @@ pub use ph_processors::{
 };
 mod supervisor;
 pub use supervisor::{Monitor, Supervisor, TaskStatus};
+mod access;
 mod clients;
 mod factory;
 mod node;

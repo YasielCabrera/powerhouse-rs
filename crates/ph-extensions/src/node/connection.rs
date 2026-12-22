@@ -13,6 +13,17 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
+/// The requests that run for the caller in their context.
+const CALLER_METHODS: [&str; 7] = [
+    "resolve",
+    "subscribe",
+    "next",
+    "notify",
+    "http",
+    "webhook",
+    "webhookPolicy",
+];
+
 type Packet = (Value, OwnedSemaphorePermit);
 type Routes = Arc<StdMutex<HashMap<u64, mpsc::Sender<Packet>>>>;
 
@@ -222,8 +233,20 @@ impl Connection {
         // twice, as base64 and parsed, where an escape takes up to six bytes.
         let text = |value: &Value| value.as_str().map_or(0, str::len);
         let limit = self.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
-        let mut frame =
-            serde_json::to_vec(&json!({"id":id,"request":request,"user":subject,"write":write}))?;
+        // Setup, lifecycle hooks and processors run for nobody. They learn the
+        // settings of the host, but they get no answer about a caller.
+        let caller = context.filter(|_| {
+            let method = request["method"].as_str().unwrap_or_default();
+            CALLER_METHODS.contains(&method)
+        });
+        let access = match context {
+            Some(ctx) => json!({"settings":ctx.access_settings()?,
+                "caller":caller.map(RequestContext::caller_access).transpose()?}),
+            None => Value::Null,
+        };
+        let mut frame = serde_json::to_vec(
+            &json!({"id":id,"request":request,"user":subject,"write":write,"access":access}),
+        )?;
         if frame.len() >= limit {
             return Err(HandlerFailed("extension request too large".into()).into());
         }
@@ -275,7 +298,11 @@ impl Connection {
                     let stream = transfer.as_deref_mut().context("no HTTP body is active")?;
                     stream.handle(&method, result["args"].take()).await?
                 } else {
-                    calls += 1;
+                    // TypeScript has no limit for checks, and a list asks
+                    // once for each row. The deadline of the call applies.
+                    if method != "access.decide" {
+                        calls += 1;
+                    }
                     if calls > 4096 * rows {
                         let message = "too many service calls from one resolver";
                         return Err(HandlerFailed(message.into()).into());
@@ -291,6 +318,18 @@ impl Connection {
                                     .await
                             }
                             None => Err(anyhow::anyhow!("no workflow step is active")),
+                        },
+                        _ if method.starts_with("access.") => match caller {
+                            Some(ctx) => {
+                                crate::access::service(
+                                    ctx,
+                                    &method["access.".len()..],
+                                    &result["args"],
+                                    write,
+                                )
+                                .await
+                            }
+                            None => Err(anyhow::anyhow!(crate::access::NO_CALLER)),
                         },
                         Some(ctx) if method.starts_with("events.") => {
                             if let Some(feeds) = listeners {
@@ -323,7 +362,12 @@ impl Connection {
                         // Trying again would ask for the same answer.
                         return Err(HandlerFailed(e.into()).into());
                     }
-                    bail!("extension error: {e}")
+                    let message = format!("extension error: {e}");
+                    let code = result["code"].as_str().unwrap_or_default();
+                    return Err(match ph_api::Refusal::new(code, message.clone()) {
+                        Some(refusal) => refusal.into(),
+                        None => anyhow::anyhow!(message),
+                    });
                 }
                 return result
                     .get_mut("value")

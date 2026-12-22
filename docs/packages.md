@@ -194,7 +194,9 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | --- | --- |
 | **Subgraph arguments, also the fields of `BaseSubgraph`** | |
 | `reactorClient`, `readClient` | The operations of the TypeScript client, with the rights of the caller. Writes need a mutation |
-| `authorizationService`, `readableDocuments`, `documentPermissionService` | Not supported yet |
+| `authorizationService` | All members, for the [caller of the current request](#decide-who-can-read-your-data) |
+| `readableDocuments` | `filterFor`, and with it `readableFilter`, `applyReadableFilter`, `isDocumentListed` and `defineIndexSubgraph` |
+| `documentPermissionService` | Permissions, protection and operation permissions of documents, by the rules of the `auth` subgraph. As in TypeScript, only with the policy `DOCUMENT_PERMISSIONS`. Other members are not supported |
 | `relationalDb` | Only with a database. Set the name of an environment variable with a PostgreSQL URL for the package in `extensionDatabases`, or import it with the option `database: "memory"` for data that a restart loses. A default database is not supported yet |
 | `analyticsStore` | The analytics store of the host |
 | `attachments` | The attachment service, if the host has one |
@@ -217,6 +219,17 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | Other members of `api` | Not supported |
 | `attachmentService`, `privacyConfig`, `privacy`, `workflows`, `workflowsOrchestration`, `workflowsRetry` | Not supported |
 
+#### Decide who can read your data
+
+The host decides every check for the caller of the request that asks, with the permissions of that moment. `assertCanRead`, `assertCanWrite` and `isListedAdmin` of `BaseSubgraph` work as in TypeScript, and a refusal has the code `FORBIDDEN`.
+
+- Ask only about `ctx.user`. A question about another address is an error.
+- Ask only during the request. `onSetup`, timers and code that continues after the answer have no caller, so a check there is an error. Only `authorizationService.config` also works in `onSetup`.
+- Create a filter with `readableFilter(ctx)` in each request. A filter of another request is an error.
+- If the host cannot answer, the check throws. It never returns an empty list instead.
+
+The host computes the readable documents again for each query that uses a filter, so the cost grows with the number of documents. If the list is larger than a message to the package can be, the query fails. The [access tests](../crates/ph-switchboard/tests/package_access.rs) show these rules.
+
 #### Environment, logs and limits
 
 These parts differ without an error, because JavaScript gives no way to refuse them.
@@ -225,9 +238,9 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | --- | --- |
 | `process.env` | Not supported yet. Variables of the server are `undefined`. Use package options for settings that are not secret |
 | `console` and `ctx.logger` | Not supported yet. The server discards the output |
-| Limits | A call may take 10 seconds, a process may use 256 MB of heap, and a message may have 16 MiB. A request may call the services of the host 4,096 times. Settings for them are not supported yet |
+| Limits | A call may take 10 seconds, a process may use 256 MB of heap, and a message may have 16 MiB. A request may call the services of the host 4,096 times, where authorization checks do not count. Settings for them are not supported yet |
 | Subscriptions | Each open subscription of a package subgraph runs its own process. Sharing one process is not supported yet |
-| Errors | The message. Codes and `extensions` are not supported yet |
+| Errors | The message, and the codes `FORBIDDEN` and `UNAUTHENTICATED`. Other codes and `extensions` are not supported yet |
 | Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
 
 ### Write a processor

@@ -1,0 +1,146 @@
+//! What package code may ask about the caller of the current request. Every
+//! answer comes from the live permissions. An answer that the host cannot
+//! give is an error, never a refusal or an empty list.
+use super::*;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+type Links = BTreeMap<String, BTreeSet<String>>;
+
+/// A right on one document, as the TypeScript authorization service names it.
+#[derive(Clone, Copy, Debug)]
+pub enum Right<'a> {
+    Read,
+    Write,
+    Manage,
+    /// Execute one type of operation.
+    Execute(&'a str),
+}
+impl Right<'_> {
+    fn check(
+        self,
+        auth: &Authorization,
+        id: &str,
+        user: Option<&str>,
+        links: Option<&Links>,
+    ) -> bool {
+        match self {
+            Self::Read => auth.access_via(id, user, PermissionLevel::Read, links),
+            Self::Write => auth.access_via(id, user, PermissionLevel::Write, links),
+            Self::Manage => auth.can_manage(id, user),
+            Self::Execute(operation) => auth.can_mutate_via(id, operation, user, links),
+        }
+    }
+}
+
+fn unavailable<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
+    anyhow::anyhow!("authorization unavailable")
+}
+
+impl Permissions {
+    /// `None` while a commit changes the parents of the document.
+    fn answer(&self, id: &str, user: Option<&str>, right: Right<'_>) -> Result<Option<bool>> {
+        if self.1.read().map_err(unavailable)?.contains(id) {
+            // Its creation has not finished, so nobody can use it yet.
+            return Ok(Some(false));
+        }
+        let auth = self.0.read().map_err(unavailable)?;
+        match &self.2 {
+            None => Ok(Some(right.check(&auth, id, user, None))),
+            Some(index) => index.decide(id, |links| right.check(&auth, id, user, Some(links))),
+        }
+    }
+}
+
+impl RequestContext {
+    /// The settings of the host that decide access.
+    pub fn access_settings(&self) -> Result<Value> {
+        let auth = self.host.permissions.0.read().map_err(unavailable)?;
+        Ok(
+            json!({"policy":auth.policy(),"admins":auth.admins(),"defaultProtection":auth.default_protection()}),
+        )
+    }
+    /// What the caller may do on the whole server.
+    pub fn caller_access(&self) -> Result<Value> {
+        self.valid()?;
+        let auth = self.host.permissions.0.read().map_err(unavailable)?;
+        let user = self.subject.address.as_deref();
+        Ok(json!({"supremeAdmin":auth.is_supreme_admin(user),"canCreate":auth.can_create(user)}))
+    }
+    /// Whether the caller has the right on a document, by its canonical id.
+    pub async fn authorize(&self, id: &str, right: Right<'_>) -> Result<bool> {
+        Ok(!self.permitted(vec![id.to_owned()], right).await?.is_empty())
+    }
+    /// The documents that the permissions of the host let the caller read.
+    /// Only the `DOCUMENT_PERMISSIONS` policy decides per document.
+    pub async fn readable_documents(&self) -> Result<Vec<String>> {
+        let index = self.host.permissions.2.as_ref();
+        let ids = index
+            .context("the access policy does not decide per document")?
+            .documents()?;
+        self.permitted(ids, Right::Read).await
+    }
+    async fn permitted(&self, mut ids: Vec<String>, right: Right<'_>) -> Result<Vec<String>> {
+        let user = self.subject.address.as_deref();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut permitted = vec![];
+        loop {
+            self.valid()?;
+            let mut waiting = vec![];
+            for (n, id) in ids.into_iter().enumerate() {
+                if n % 1024 == 1023 {
+                    tokio::task::yield_now().await;
+                }
+                match self.host.permissions.answer(&id, user, right)? {
+                    Some(true) => permitted.push(id),
+                    Some(false) => {}
+                    None => waiting.push(id),
+                }
+            }
+            if waiting.is_empty() {
+                self.valid()?;
+                return Ok(permitted);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "authorization unavailable, the parents of a document are changing"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            ids = waiting;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_host_that_cannot_answer_gives_an_error() -> Result<()> {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let policy = AuthorizationPolicy::DocumentPermissions;
+        let host = Host::new(
+            reactor,
+            Authorization::new(policy, [], false),
+            Credentials::default(),
+        );
+        let ctx = host.request(Identity::default());
+        assert!(ctx.authorize("open", Right::Read).await?);
+        assert!(ctx.readable_documents().await?.is_empty());
+
+        // A writer that panics leaves permissions that nobody can trust.
+        let permissions = host.permissions.0.clone();
+        let writer = std::thread::spawn(move || {
+            let _guard = permissions.write();
+            panic!("a failed change");
+        });
+        assert!(writer.join().is_err());
+        assert!(ctx.authorize("open", Right::Read).await.is_err());
+        assert!(ctx.caller_access().is_err());
+        assert!(ctx.access_settings().is_err());
+        Ok(())
+    }
+}

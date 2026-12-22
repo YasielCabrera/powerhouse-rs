@@ -258,6 +258,8 @@ if (pg && !ignored) {
     "ph-switchboard",
     "--test",
     "relational",
+    "--test",
+    "package_access",
     "--",
     "--include-ignored",
   );
