@@ -12,6 +12,13 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use web_time::Instant;
 
+/// The in-memory store never waits. Let other tasks and timers run between
+/// two pages of a long read.
+async fn pause() {
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::task::yield_now().await;
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Filter {
@@ -452,6 +459,7 @@ impl View {
                 let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
                 self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
                     .await?;
+                pause().await;
             }
         } else {
             let mut after = None;
@@ -463,6 +471,7 @@ impl View {
                 if done {
                     break;
                 }
+                pause().await;
             }
         }
         result.sort_by(|a, b| {
@@ -657,6 +666,7 @@ impl View {
             if done {
                 return Ok(result);
             }
+            pause().await;
         }
     }
     pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<Targets> {

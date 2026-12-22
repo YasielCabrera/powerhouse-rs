@@ -132,3 +132,206 @@ async fn ordinary_fragments_work_and_unbounded_chains_are_refused() -> Result<()
     }
     server.stop().await
 }
+
+#[tokio::test]
+async fn many_listings_are_refused_before_any_runs() -> Result<()> {
+    let server = open().await?;
+    let url = format!("http://{}/graphql", server.address);
+    let client = reqwest::Client::new();
+    let run = async |query: String, variables: Value| -> Result<Value> {
+        let body = json!({"query":query,"variables":variables});
+        Ok(client.post(&url).json(&body).send().await?.json().await?)
+    };
+    let listings = |count: usize, paging: &str| {
+        let fields = (0..count)
+            .map(|n| {
+                format!("a{n}:findDocuments(search:{{type:\"lab/sprint\"}}{paging}){{items{{id}}}}")
+            })
+            .collect::<Vec<_>>();
+        fields.join(" ")
+    };
+    let writes = (0..10_000)
+        .map(|n| format!("c{n}:createEmptyDocument(documentType:\"lab/sprint\"){{id}} "))
+        .collect::<String>();
+    let refused = |answer: &Value| {
+        assert_eq!(answer["data"], Value::Null);
+        assert_eq!(
+            answer["errors"][0]["extensions"]["code"], "QUERY_TOO_COMPLEX",
+            "{answer}"
+        );
+    };
+    refused(&run(format!("mutation{{{writes}}}"), json!({})).await?);
+    refused(&run(format!("{{{}}}", listings(1_000, "")), json!({})).await?);
+    // The page size counts, as a literal, a variable or a default value.
+    let page = |size: &str| listings(50, &format!(",paging:{size}"));
+    refused(&run(format!("{{{}}}", page("{limit:10000}")), json!({})).await?);
+    let query = format!("query($p:PagingInput){{{}}}", page("$p"));
+    refused(&run(query.clone(), json!({"p":{"limit":10_000}})).await?);
+    let query_limit = format!("query($n:Int=10000){{{}}}", page("{limit:$n}"));
+    refused(&run(query_limit.clone(), json!({})).await?);
+
+    // No document exists, so none of the refused fields ran.
+    for (query, variables) in [
+        (query, json!({"p":{"limit":10}})),
+        (query_limit, json!({"n":10})),
+        (format!("{{{}}}", listings(100, "")), json!({})),
+        (
+            format!("{{{}}}", listings(1, ",paging:{limit:10000}")),
+            json!({}),
+        ),
+    ] {
+        let answer = run(query, variables).await?;
+        assert_eq!(answer["errors"], Value::Null);
+        assert_eq!(answer["data"]["a0"]["items"], json!([]), "{answer}");
+    }
+    server.stop().await
+}
+
+#[tokio::test]
+async fn large_values_may_not_be_repeated_without_end() -> Result<()> {
+    let server = open().await?;
+    let url = format!("http://{}/graphql", server.address);
+    let client = reqwest::Client::new();
+    let run = async |query: String, variables: Value| -> Result<Value> {
+        let body = json!({"query":query,"variables":variables});
+        Ok(client.post(&url).json(&body).send().await?.json().await?)
+    };
+    let refused = |answer: &Value| {
+        assert_eq!(answer["data"], Value::Null);
+        assert_eq!(
+            answer["errors"][0]["extensions"]["code"], "QUERY_TOO_COMPLEX",
+            "{}",
+            answer["errors"]
+        );
+    };
+    // Each field gets its own copy of the variable.
+    let using = |count: usize| {
+        let fields = (0..count)
+            .map(|n| format!("a{n}:findDocuments(search:{{type:$t}}){{items{{id}}}} "))
+            .collect::<String>();
+        format!("query($t:String){{{fields}}}")
+    };
+    let large = json!({"t":"x".repeat(1_000_000)});
+    refused(&run(using(100), large.clone()).await?);
+    let answer = run(using(20), large.clone()).await?;
+    assert_eq!(answer["data"]["a0"]["items"], json!([]));
+    // Checking an operation copies its variables, even if it does not run.
+    let operations = (0..100)
+        .map(|n| {
+            format!("query q{n}($t:String){{findDocuments(search:{{type:$t}}){{items{{id}}}}}} ")
+        })
+        .collect::<String>();
+    refused(&run(operations, large).await?);
+
+    // One long value is one token, many short ones are not.
+    let list = format!(
+        "{{findDocuments(search:{{type:[{}]}})}}",
+        "1 ".repeat(1_000_001)
+    );
+    refused(&run(list, json!({})).await?);
+    let long = format!(
+        "{{findDocuments(search:{{type:\"{}\"}}){{items{{id}}}}}}",
+        "1 ".repeat(1_000_001)
+    );
+    let answer = run(long, json!({})).await?;
+    assert_eq!(answer["data"]["findDocuments"]["items"], json!([]));
+    server.stop().await
+}
+
+#[tokio::test]
+async fn introspection_costs_no_more_than_plain_fields() -> Result<()> {
+    let server = open().await?;
+    let nested = (0..9).fold("name".to_owned(), |inner, _| {
+        format!("kind name ofType{{{inner}}}")
+    });
+    let query = format!(
+        "{{__schema{{types{{fields(includeDeprecated:true){{name args{{type{{{nested}}}}}
+        type{{{nested} fields{{name type{{{nested}}}}}}}}}}}}}}}"
+    );
+    for route in ["", "/r"] {
+        let answer: Value = reqwest::Client::new()
+            .post(format!("http://{}/graphql{route}", server.address))
+            .json(&json!({"query":query}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(answer["errors"], Value::Null);
+        ensure!(answer["data"]["__schema"]["types"].is_array(), "{answer}");
+    }
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_connection_has_a_limited_number_of_subscriptions() -> Result<()> {
+    let mut host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    host.limits = std::sync::Arc::new(ph_api::Limits {
+        max_subscriptions: 2,
+        ..Default::default()
+    });
+    let server = ph_api::serve(Api::new(host)?, "127.0.0.1:0".parse()?).await?;
+    let mut request =
+        format!("ws://{}/graphql/subscriptions", server.address).into_client_request()?;
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "graphql-transport-ws".parse()?);
+    let (mut socket, _) = connect_async(request).await?;
+    let subscribe = |id: &str, query: &str| {
+        Message::text(json!({"id":id,"type":"subscribe","payload":{"query":query}}).to_string())
+    };
+    let changes = "subscription{documentChanges{type}}";
+    socket
+        .send(Message::text(json!({"type":"connection_init"}).to_string()))
+        .await?;
+    for id in ["1", "2", "3"] {
+        socket.send(subscribe(id, changes)).await?;
+    }
+    let mut next = async |id: &str| -> Result<Value> {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = socket.next().await;
+                let Some(Ok(Message::Text(text))) = frame else {
+                    anyhow::bail!("socket closed");
+                };
+                let frame: Value = serde_json::from_str(&text)?;
+                ensure!(frame["id"].is_null() || frame["id"] == id, "{frame}");
+                if frame["id"] == id && frame["type"] == "next" {
+                    return Ok(frame["payload"].clone());
+                }
+                if frame["type"] == "complete" {
+                    continue;
+                }
+            }
+        })
+        .await?
+    };
+    let refused = next("3").await?;
+    assert_eq!(
+        refused["errors"][0]["extensions"]["code"],
+        "TOO_MANY_SUBSCRIPTIONS"
+    );
+    drop(next);
+    // A finished subscription frees its place.
+    let complete = json!({"id":"1","type":"complete"}).to_string();
+    socket.send(Message::text(complete)).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    socket.send(subscribe("4", "{system{version}}")).await?;
+    loop {
+        let Some(Ok(Message::Text(text))) = timeout(Duration::from_secs(2), socket.next()).await?
+        else {
+            anyhow::bail!("socket closed");
+        };
+        let frame: Value = serde_json::from_str(&text)?;
+        if frame["id"] == "4" {
+            assert!(frame["payload"]["data"]["system"]["version"].is_string());
+            break;
+        }
+    }
+    let pair = "subscription{a:documentChanges{type} b:documentChanges{type}}";
+    let answer = websocket(&server.address.to_string(), pair).await?;
+    assert_eq!(
+        answer["errors"][0]["message"],
+        "Anonymous Subscription must select only one top level field."
+    );
+    server.stop().await
+}

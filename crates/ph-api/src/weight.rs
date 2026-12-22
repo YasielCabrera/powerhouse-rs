@@ -2,24 +2,50 @@
 //! follows every copy of a fragment when it checks its own limits, so a
 //! short query can ask for 2^30 visits. Measure each fragment once instead.
 use async_graphql::{
-    ErrorExtensionValues, Pos, Request, ServerError, ServerResult, ValidationResult,
+    ErrorExtensionValues, Pos, Positioned, Request, ServerError, ServerResult, ValidationResult,
+    Value, Variables,
     extensions::{
         Extension, ExtensionContext, ExtensionFactory, NextPrepareRequest, NextValidation,
     },
+    registry::{MetaField, Registry},
 };
-use async_graphql_parser::types::{ExecutableDocument, Selection, SelectionSet};
+use async_graphql_parser::types::{
+    ExecutableDocument, Field, OperationDefinition, OperationType, Selection, SelectionSet,
+};
+use async_graphql_value::{Name, Value as Input};
 use async_trait::async_trait;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// Fields, fragments and spreads in one request after expansion.
 pub(crate) const MAX_SELECTIONS: usize = 20_000;
 /// Nested selection sets, counted through fragments.
 pub(crate) const MAX_NESTING: usize = 64;
 
-pub(crate) struct QueryWeight;
+/// Names, numbers and signs in the text of a query. Its syntax tree takes far
+/// more memory than the text.
+const MAX_TOKENS: usize = 1_000_000;
+/// Bytes of arguments that a query may repeat. The library copies a variable
+/// for each field that uses it. The values that a request contains are free.
+const MAX_REPEATED: u64 = 64 * 1024 * 1024;
+/// Cost of a field that calls a resolver. A plain field of its result is 1.
+const RESOLVER: u64 = 100;
+/// Cost of finding the rows of a list, before the rows themselves.
+const LISTING: u64 = 2_000;
+/// Rows to expect from a list without a page size.
+const PAGE: u64 = 100;
+/// The largest page that a resolver returns.
+const MAX_PAGE: u64 = 10_000;
+
+#[derive(Clone, Copy)]
+pub(crate) struct QueryWeight {
+    pub max_cost: u64,
+}
 impl ExtensionFactory for QueryWeight {
     fn create(&self) -> Arc<dyn Extension> {
-        Arc::new(Self)
+        Arc::new(*self)
     }
 }
 #[async_trait]
@@ -31,7 +57,14 @@ impl Extension for QueryWeight {
         next: NextPrepareRequest<'_>,
     ) -> ServerResult<Request> {
         let mut request = next.run(ctx, request).await?;
-        aside(|| check(request.parsed_query()?))?;
+        parse(&mut request)?;
+        aside(|| {
+            let variables = std::mem::take(&mut request.variables);
+            let registry = &ctx.schema_env.registry;
+            let result = check(request.parsed_query()?, registry, &variables, self.max_cost);
+            request.variables = variables;
+            result
+        })?;
         Ok(request)
     }
     async fn validation(
@@ -43,9 +76,68 @@ impl Extension for QueryWeight {
     }
 }
 
+/// Parse a query once for all its readers.
+pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> {
+    if crowded(&request.query) {
+        return Err(refusal(
+            format!(
+                "Query is too complex. Its text has more than {MAX_TOKENS} tokens. \
+                 Send large values as variables."
+            ),
+            "QUERY_TOO_COMPLEX",
+            None,
+        ));
+    }
+    aside(|| request.parsed_query())
+}
+fn crowded(query: &str) -> bool {
+    if query.len() <= MAX_TOKENS {
+        return false;
+    }
+    let bytes = query.as_bytes();
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b'+');
+    let (mut at, mut tokens) = (0, 0);
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        at += match rest[0] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => {
+                at += 1;
+                continue;
+            }
+            b'#' => rest
+                .iter()
+                .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                .count(),
+            b'"' if rest.starts_with(b"\"\"\"") => quoted(rest, b"\"\"\""),
+            b'"' => quoted(rest, b"\""),
+            byte if word(byte) => rest.iter().take_while(|b| word(**b)).count(),
+            _ => 1,
+        };
+        tokens += 1;
+        if tokens > MAX_TOKENS {
+            return true;
+        }
+    }
+    false
+}
+/// The length of a string with its quotes.
+fn quoted(text: &[u8], quote: &[u8]) -> usize {
+    let mut at = quote.len();
+    while at < text.len() {
+        if text[at] == b'\\' {
+            at += 2;
+        } else if text[at..].starts_with(quote) {
+            return at + quote.len();
+        } else {
+            at += 1;
+        }
+    }
+    text.len()
+}
+
 /// Parsing and validation never wait, so a slow document would hold a runtime
 /// thread. Hand the other tasks of that thread over first.
-fn aside<T>(work: impl FnOnce() -> T) -> T {
+pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
         tokio::task::block_in_place(work)
@@ -63,17 +155,74 @@ pub(crate) fn refusal(message: impl Into<String>, code: &str, pos: Option<Pos>) 
     error
 }
 
-fn check(doc: &ExecutableDocument) -> ServerResult<()> {
+fn check(
+    doc: &ExecutableDocument,
+    registry: &Registry,
+    variables: &Variables,
+    max_cost: u64,
+) -> ServerResult<()> {
     let mut scale = Scale {
         doc,
+        registry,
+        variables,
+        defaults: HashMap::new(),
         fragments: HashMap::new(),
         visited: 0,
+        sizes: HashMap::new(),
+        given: variables.values().map(constant).sum(),
     };
-    let mut total = 0;
-    for (_, operation) in doc.operations.iter() {
-        let weight = scale.set(&operation.node.selection_set.node, 0)?;
+    let (mut total, mut values) = (0, 0_u64);
+    for (name, operation) in doc.operations.iter() {
+        let (definition, pos) = (&operation.node, operation.pos);
+        // The variables of an operation can change the cost of a fragment.
+        scale.fragments.clear();
+        scale.defaults = defaults(definition);
+        scale.sizes.clear();
+        let root = match definition.ty {
+            OperationType::Query => Some(registry.query_type.as_str()),
+            OperationType::Mutation => registry.mutation_type.as_deref(),
+            OperationType::Subscription => registry.subscription_type.as_deref(),
+        };
+        let weight = scale.set(root.unwrap_or_default(), &definition.selection_set.node, 0)?;
         total = weight.selections.saturating_add(total);
         bounded(total)?;
+        values = values.saturating_add(weight.values);
+        if values.saturating_sub(scale.given) > MAX_REPEATED {
+            return Err(refusal(
+                "Query is too complex. It repeats large arguments.",
+                "QUERY_TOO_COMPLEX",
+                Some(pos),
+            ));
+        }
+        if weight.cost > max_cost {
+            return Err(refusal(
+                format!(
+                    "Query is too complex. Its estimated cost is {} and the limit is {max_cost}.",
+                    weight.cost
+                ),
+                "QUERY_TOO_COMPLEX",
+                Some(pos),
+            ));
+        }
+        if definition.ty == OperationType::Subscription {
+            let mut names = HashSet::new();
+            scale.outputs(
+                &definition.selection_set.node,
+                &mut names,
+                &mut HashSet::new(),
+            );
+            if names.len() > 1 {
+                let subject = match name {
+                    Some(name) => format!("Subscription \"{name}\""),
+                    None => "Anonymous Subscription".into(),
+                };
+                return Err(refusal(
+                    format!("{subject} must select only one top level field."),
+                    "GRAPHQL_VALIDATION_FAILED",
+                    Some(pos),
+                ));
+            }
+        }
     }
     // Validation also walks the fragments that no operation uses.
     for name in doc.fragments.keys() {
@@ -97,14 +246,47 @@ struct Weight {
     selections: usize,
     /// Selection sets below this one.
     height: usize,
+    /// Estimated work of one evaluation.
+    cost: u64,
+    /// Bytes of its arguments, with variables filled in.
+    values: u64,
+}
+/// Roughly the memory of one value.
+const NODE: u64 = 32;
+fn constant(value: &Value) -> u64 {
+    match value {
+        Value::String(text) => NODE + text.len() as u64,
+        Value::List(items) => items.iter().fold(NODE, |sum, v| sum + constant(v)),
+        Value::Object(fields) => {
+            let sizes = fields.iter().map(|(k, v)| k.len() as u64 + constant(v));
+            NODE + sizes.sum::<u64>()
+        }
+        _ => NODE,
+    }
+}
+fn defaults(operation: &OperationDefinition) -> HashMap<&str, Value> {
+    let definitions = operation.variable_definitions.iter();
+    definitions
+        .filter_map(|v| {
+            let default = v.node.default_value.as_ref()?;
+            Some((v.node.name.node.as_str(), default.node.clone()))
+        })
+        .collect()
 }
 struct Scale<'a> {
     doc: &'a ExecutableDocument,
+    registry: &'a Registry,
+    variables: &'a Variables,
+    defaults: HashMap<&'a str, Value>,
     fragments: HashMap<&'a str, Weight>,
     visited: usize,
+    sizes: HashMap<&'a str, u64>,
+    /// Bytes of all values in the request itself.
+    given: u64,
 }
 impl<'a> Scale<'a> {
-    fn set(&mut self, set: &'a SelectionSet, depth: usize) -> ServerResult<Weight> {
+    fn set(&mut self, parent: &str, set: &'a SelectionSet, depth: usize) -> ServerResult<Weight> {
+        let registry = self.registry;
         let mut weight = Weight::default();
         for item in &set.items {
             self.visited += 1;
@@ -112,12 +294,25 @@ impl<'a> Scale<'a> {
             let nested = match &item.node {
                 Selection::Field(field) => {
                     let set = &field.node.selection_set.node;
-                    (!set.items.is_empty())
-                        .then(|| self.nested(set, depth, item.pos))
-                        .transpose()?
+                    let name = field.node.name.node.as_str();
+                    let ty = registry.types.get(parent);
+                    let definition = ty.and_then(|ty| ty.field_by_name(name));
+                    let child = definition
+                        .and_then(|field| registry.concrete_type_by_name(&field.ty))
+                        .map_or("", |ty| ty.name());
+                    let nested = (!set.items.is_empty())
+                        .then(|| self.nested(child, set, depth, item.pos))
+                        .transpose()?;
+                    let below = nested.map_or(0, |n| n.cost);
+                    let price = self.price(parent, definition, &field.node, below);
+                    weight.cost = weight.cost.saturating_add(price);
+                    nested.map(|n| Weight { cost: 0, ..n })
                 }
                 Selection::InlineFragment(fragment) => {
-                    Some(self.nested(&fragment.node.selection_set.node, depth, item.pos)?)
+                    let condition = fragment.node.type_condition.as_ref();
+                    let parent = condition.map_or(parent, |c| c.node.on.node.as_str());
+                    let set = &fragment.node.selection_set.node;
+                    Some(self.nested(parent, set, depth, item.pos)?)
                 }
                 // Validation reports the name of a missing fragment.
                 Selection::FragmentSpread(spread) => {
@@ -133,17 +328,156 @@ impl<'a> Scale<'a> {
                     }
                 }
             };
+            let mut arguments = match &item.node {
+                Selection::Field(field) => self.arguments(&field.node.arguments),
+                _ => 0,
+            };
+            for directive in item.node.directives() {
+                let used = self.arguments(&directive.node.arguments);
+                arguments = arguments.saturating_add(used);
+            }
+            weight.values = weight.values.saturating_add(arguments);
             weight.selections = weight.selections.saturating_add(1);
             if let Some(nested) = nested {
                 weight.selections = weight.selections.saturating_add(nested.selections);
                 weight.height = weight.height.max(nested.height + 1);
+                weight.cost = weight.cost.saturating_add(nested.cost);
+                weight.values = weight.values.saturating_add(nested.values);
             }
         }
         Ok(weight)
     }
-    fn nested(&mut self, set: &'a SelectionSet, depth: usize, pos: Pos) -> ServerResult<Weight> {
+    fn nested(
+        &mut self,
+        parent: &str,
+        set: &'a SelectionSet,
+        depth: usize,
+        pos: Pos,
+    ) -> ServerResult<Weight> {
         shallow(depth + 1, pos)?;
-        self.set(set, depth + 1)
+        self.set(parent, set, depth + 1)
+    }
+    fn arguments(&mut self, arguments: &'a [(Positioned<Name>, Positioned<Input>)]) -> u64 {
+        arguments.iter().fold(0, |sum, (_, value)| {
+            sum.saturating_add(self.size(&value.node))
+        })
+    }
+    /// Bytes of an argument. A literal is a given value, a variable repeats one.
+    fn size(&mut self, value: &'a Input) -> u64 {
+        let own = match value {
+            Input::Variable(name) => {
+                if let Some(size) = self.sizes.get(name.as_str()) {
+                    return *size;
+                }
+                let size = match self.variables.get(name) {
+                    Some(value) => constant(value),
+                    None => {
+                        let size = self.defaults.get(name.as_str()).map_or(NODE, constant);
+                        self.given = self.given.saturating_add(size);
+                        size
+                    }
+                };
+                self.sizes.insert(name.as_str(), size);
+                return size;
+            }
+            Input::String(text) => NODE + text.len() as u64,
+            Input::List(items) => {
+                return items
+                    .iter()
+                    .fold(NODE, |sum, item| sum.saturating_add(self.size(item)));
+            }
+            Input::Object(fields) => {
+                return fields.iter().fold(NODE, |sum, (name, item)| {
+                    sum.saturating_add(name.len() as u64)
+                        .saturating_add(self.size(item))
+                });
+            }
+            _ => NODE,
+        };
+        self.given = self.given.saturating_add(own);
+        own
+    }
+    /// Only root fields and fields with arguments call a resolver. The rest
+    /// read a value that is already loaded.
+    fn price(&self, parent: &str, field: Option<&MetaField>, call: &Field, below: u64) -> u64 {
+        // Introspection reads the schema, which is already in memory.
+        let field = field.filter(|f| !parent.starts_with("__") && !f.name.starts_with("__"));
+        let Some(field) = field else {
+            return below.saturating_add(1);
+        };
+        let root = [
+            &self.registry.mutation_type,
+            &self.registry.subscription_type,
+        ]
+        .into_iter()
+        .flatten()
+        .chain([&self.registry.query_type])
+        .any(|name| name == parent);
+        if !root && field.args.is_empty() {
+            return below.saturating_add(1);
+        }
+        let paged = ["paging", "limit", "first"]
+            .into_iter()
+            .find(|name| field.args.contains_key(*name));
+        if paged.is_none() && !field.ty.starts_with('[') {
+            return RESOLVER.saturating_add(below);
+        }
+        let rows = paged
+            .and_then(|name| self.integer(call.get_argument(name).map(|v| &v.node)?))
+            // The resolvers read 0 as "not set".
+            .filter(|rows| *rows > 0)
+            .unwrap_or(PAGE)
+            .min(MAX_PAGE);
+        LISTING.saturating_add(rows.saturating_mul(below.max(1)))
+    }
+    /// The page size in `limit: 10`, `paging: {limit: 10}` or a variable.
+    fn integer(&self, value: &Input) -> Option<u64> {
+        match value {
+            Input::Number(number) => number.as_u64(),
+            Input::Object(fields) => match fields.get("limit")? {
+                Input::Object(_) => None,
+                limit => self.integer(limit),
+            },
+            Input::Variable(name) => {
+                let given = self.variables.get(name);
+                let value = given.or_else(|| self.defaults.get(name.as_str()))?;
+                match value {
+                    Value::Number(number) => number.as_u64(),
+                    Value::Object(fields) => match fields.get("limit")? {
+                        Value::Number(number) => number.as_u64(),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    /// Names of the top level fields in a response.
+    fn outputs(
+        &self,
+        set: &'a SelectionSet,
+        names: &mut HashSet<&'a str>,
+        seen: &mut HashSet<&'a str>,
+    ) {
+        for item in &set.items {
+            match &item.node {
+                Selection::Field(field) => {
+                    names.insert(field.node.response_key().node.as_str());
+                }
+                Selection::InlineFragment(fragment) => {
+                    self.outputs(&fragment.node.selection_set.node, names, seen)
+                }
+                Selection::FragmentSpread(spread) => {
+                    let name = &spread.node.fragment_name.node;
+                    if seen.insert(name.as_str())
+                        && let Some(fragment) = self.doc.fragments.get(name)
+                    {
+                        self.outputs(&fragment.node.selection_set.node, names, seen)
+                    }
+                }
+            }
+        }
     }
     fn fragment(&mut self, name: &str, depth: usize) -> ServerResult<Weight> {
         if let Some(weight) = self.fragments.get(name) {
@@ -153,7 +487,8 @@ impl<'a> Scale<'a> {
         let Some((name, fragment)) = self.doc.fragments.get_key_value(name) else {
             return Ok(Weight::default());
         };
-        let weight = self.set(&fragment.node.selection_set.node, depth)?;
+        let parent = fragment.node.type_condition.node.on.node.as_str();
+        let weight = self.set(parent, &fragment.node.selection_set.node, depth)?;
         self.fragments.insert(name, weight);
         Ok(weight)
     }

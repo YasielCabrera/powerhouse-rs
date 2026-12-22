@@ -22,7 +22,8 @@ use std::{
 };
 
 pub use hooks::WebhookStore;
-const MAX_BODY: usize = 8 * 1024 * 1024;
+/// The largest reply to a webhook.
+const MAX_REPLY: usize = 8 * 1024 * 1024;
 const DEFAULT_BODY: usize = 1024 * 1024;
 
 /// A Rust package mounts an ordinary Axum router beneath /api/<npm name>.
@@ -138,13 +139,14 @@ impl Catalog {
             .chain(scopes.iter().map(|s| s.name.clone()))
             .collect()
     }
-    pub fn from_nodes(nodes: &[Node], graphs: &[NodeGraph]) -> Result<Self> {
-        Self::with_plugins(nodes, graphs, &[])
+    pub fn from_nodes(nodes: &[Node], graphs: &[NodeGraph], max_body: usize) -> Result<Self> {
+        Self::with_plugins(nodes, graphs, &[], max_body)
     }
     pub fn with_plugins(
         nodes: &[Node],
         graphs: &[NodeGraph],
         plugins: &[extensions::PluginServices],
+        max_body: usize,
     ) -> Result<Self> {
         let mut catalog = Self::default();
         let entries = nodes
@@ -181,9 +183,14 @@ impl Catalog {
             }
             for route in inventory.routes {
                 ensure!(
-                    (route.body == "stream" || route.max_body_bytes <= MAX_BODY)
-                        && matches!(route.body.as_str(), "parsed" | "none" | "raw" | "stream"),
-                    "invalid body mode or request limit above 8 MiB"
+                    matches!(route.body.as_str(), "parsed" | "none" | "raw" | "stream"),
+                    "invalid body mode"
+                );
+                ensure!(
+                    route.body == "stream" || route.max_body_bytes <= max_body,
+                    "route {} of {name} accepts {} bytes, more than server.limits.maxBodyBytes ({max_body})",
+                    route.path,
+                    route.max_body_bytes
                 );
                 let path = format!("/{name}{}", template(&route.path)?);
                 let endpoint = Endpoint {
@@ -349,12 +356,12 @@ async fn route(
         ));
         String::new()
     } else if write && spec.body != "none" {
-        let Ok(bytes) = to_bytes(stream, spec.max_body_bytes).await else {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                axum::Json(json!({"error":"Payload too large"})),
-            )
-                .into_response();
+        let limit = spec.max_body_bytes;
+        let Some(stream) = ph_api::within_limit(&parts.headers, stream, limit).await else {
+            return too_large();
+        };
+        let Ok(bytes) = to_bytes(stream, limit).await else {
+            return too_large();
         };
         STANDARD.encode(bytes)
     } else {
@@ -389,6 +396,10 @@ async fn route(
     }
 }
 
+fn too_large() -> Response {
+    let body = json!({"error":"Payload too large","code":"PAYLOAD_TOO_LARGE"});
+    (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response()
+}
 fn origin(host: &Host, headers: &HeaderMap) -> Option<(String, String, String)> {
     let url = if let Some(value) = &host.public_origin {
         url::Url::parse(value).ok()?
@@ -464,6 +475,6 @@ fn reply(v: &Value, head: bool) -> Result<Response> {
     } else {
         STANDARD.decode(v["body"].as_str().unwrap_or(""))?
     };
-    ensure!(bytes.len() <= MAX_BODY, "response too large");
+    ensure!(bytes.len() <= MAX_REPLY, "response too large");
     Ok(response.body(Body::from(bytes))?)
 }

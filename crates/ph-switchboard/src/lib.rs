@@ -409,6 +409,8 @@ impl Installation {
         host.prefix = config.server.prefix.clone();
         host.public_origin = config.server.public_url.clone();
         host.trust_forwarded_headers = config.server.trust_forwarded_headers;
+        host.limits = Arc::new(config.server.limits.clone());
+        host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
         let hooks = package_http::WebhookStore::new(&host);
         host.provide("webhooks", hooks.clone())?;
         host.recover().await?;
@@ -716,7 +718,12 @@ impl Installation {
             host.clone(),
             site.as_ref().and_then(|s| s.models.clone()),
         );
-        let fixed = package_http::Catalog::with_plugins(&nodes, &graphs, &contributed)?;
+        let fixed = package_http::Catalog::with_plugins(
+            &nodes,
+            &graphs,
+            &contributed,
+            host.limits.max_body_bytes,
+        )?;
         managed.reserve_http(fixed.owners(&scopes))?;
         managed.restore(&mut builder).await?;
         builder.mount(Arc::new(managed.clone()))?;
@@ -825,8 +832,17 @@ impl Installation {
                 }
                 let started = std::time::Instant::now();
                 let result = match tokio::time::timeout(timeout, next.run(req)).await {
+                    Ok(response) if plain_too_large(&response) => api::failure(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "PAYLOAD_TOO_LARGE",
+                        "The request body is too large.",
+                    ),
                     Ok(response) => response,
-                    Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+                    Err(_) => api::failure(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "REQUEST_TIMEOUT",
+                        &api::too_slow(timeout),
+                    ),
                 };
                 controller.request(started.elapsed());
                 result
@@ -878,6 +894,14 @@ impl Installation {
             router,
         })
     }
+}
+/// Axum refuses a large body with a line of text.
+fn plain_too_large(response: &axum::response::Response) -> bool {
+    response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_none_or(|kind| kind.as_bytes().starts_with(b"text/plain"))
 }
 impl Attachments {
     /// Open the same content store for HTTP, peer sync and offline recovery.
@@ -989,7 +1013,12 @@ impl App {
     pub async fn start(mut self) -> Result<Switchboard> {
         let starting = async {
             self.services.activate().await?;
-            api::serve_router(self.router(), self.config.address()).await
+            api::serve_with(
+                self.router(),
+                self.config.address(),
+                &self.config.server.limits,
+            )
+            .await
         }
         .await;
         match starting {
