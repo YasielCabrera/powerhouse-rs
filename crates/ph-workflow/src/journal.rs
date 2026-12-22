@@ -425,6 +425,12 @@ impl Engine {
             // The record and the output of the step show the same time.
             let now = self.store.now_ms().await?;
             let payload = if waiting.kind == WaitKind::Approval {
+                // Earlier versions let such a run wait.
+                let flow = self.pinned(run).await?;
+                let steps = flow.iter().flat_map(|flow| &flow.definition.steps);
+                for step in steps.filter(|step| step.id == waiting.step_id) {
+                    crate::waits::check_approvers(step, &waiting.step(run)?.input)?;
+                }
                 run.approval_payload(&payload, now)?
             } else {
                 payload.clone()

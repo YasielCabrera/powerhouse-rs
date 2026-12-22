@@ -296,7 +296,7 @@ async fn every_field_answers_each_caller_by_its_grant() -> Result<()> {
     let base = tempfile::tempdir()?;
     let mut cfg = configuration(base.path())?;
     cfg.workflows[0].definition.steps[1].config["approvers"] =
-        json!([A, format!("did:pkh:eip155:1:{WRITER}")]);
+        json!(format!("{A}, did:pkh:eip155:1:{WRITER}"));
     cfg.workflows.push(flow(
         "hook",
         json!({"triggerName":"webhook","config":{"scheme":"none"}}),
@@ -396,6 +396,51 @@ async fn every_field_answers_each_caller_by_its_grant() -> Result<()> {
     ] {
         managed.deny(query, json!({})).await?;
     }
+    callers.server.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approver_decides_with_a_grant_and_nobody_else_does() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let mut cfg = configuration(base.path())?;
+    // The payload names the approvers, as text.
+    let config = &mut cfg.workflows[0].definition.steps[1].config;
+    config["approvers"] = json!("{{trigger.payload.approvers}}");
+    let callers = Callers::start(cfg).await?;
+    callers.grant("qa", WRITER, "WRITE").await?;
+    let wait = async |approvers: &str| -> Result<Value> {
+        let payload = json!({"name":"x","approvers":approvers});
+        let id = run(&callers.admin, "qa", payload).await?["runId"].clone();
+        let found = callers
+            .writer
+            .call(
+                "query($id:String!){workflowRuntime{run(id:$id){waitpoints{id approval{approvers}}}}}",
+                json!({"id":id}),
+            )
+            .await?;
+        Ok(found["run"]["waitpoints"][0].clone())
+    };
+    let decide = "mutation($id:String!){workflowRuntime{resolveWaitpoint(waitpointId:$id,approved:true){status decidedBy}}}";
+    let other = wait(&format!("{A}\n{READER},")).await?;
+    assert_eq!(other["approval"]["approvers"], json!([A, READER]));
+    let refused = callers
+        .writer
+        .request(decide, json!({"id":other["id"]}))
+        .await?;
+    assert!(refused.to_string().contains("approvers"), "{refused}");
+    // The list alone gives no access to the workflow.
+    callers
+        .reader
+        .deny(decide, json!({"id":other["id"]}))
+        .await?;
+
+    let own = wait(&WRITER.to_uppercase().replace("0X", "0x")).await?;
+    let done = callers.writer.call(decide, json!({"id":own["id"]})).await?;
+    assert_eq!(done["resolveWaitpoint"]["decidedBy"], WRITER);
+
+    let failed = run(&callers.admin, "qa", json!({"name":"x","approvers":""})).await?;
+    assert_eq!(failed["status"], "FAILED", "{failed}");
     callers.server.stop().await?;
     Ok(())
 }

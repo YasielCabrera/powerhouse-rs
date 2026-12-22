@@ -62,6 +62,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
   - The OAuth fields, and options that a piece reads from the Reactor, are only for administrators. TypeScript reads such options with the access of the caller.
   - Administrators see every run, also one with data of a document whose signed policy hides it from them. Everyone else needs the same access to the documents of a run as in TypeScript. A run that did not record its documents is only for administrators. The result of an action hides the data of documents that the caller cannot read.
   - The token in the address of a webhook or a waiting run is replaced in every other field.
+- An `approvers` setting that has a value but gives no address fails the step in Rust. TypeScript then lets everyone decide who may change the workflow. See [approvals](operations.md#decide-who-approves).
 - Rust keeps the unfinished runs of a workflow that was removed until somebody with a grant or an administrator cancels them. TypeScript cancels such a run when it resumes. See [workflow changes](operations.md#change-a-workflow-that-has-unfinished-runs).
 - Rust asks for a confirmation before new settings open documents that were protected. TypeScript applies the settings of each start without a check. See [access settings](operations.md#change-the-access-settings).
 - Rust refuses every write to a document whose model is not installed, also the ones that need no reducer, such as a rename or a deletion. See [missing models](operations.md#models-that-change-or-disappear).

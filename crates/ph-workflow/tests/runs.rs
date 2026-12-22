@@ -321,6 +321,143 @@ async fn wait_history_restricts_approvers_reason_and_expiry() -> Result<()> {
     Ok(())
 }
 
+/// One approval, whose settings can use the values of the payload.
+async fn ask(config: Value, payload: Value) -> Result<(Engine, Run)> {
+    let workflow = flow(vec![step("approve", "approval", config)], vec![], json!({}));
+    let engine = Builder::new(memory()).workflow(workflow)?.build()?;
+    let run = engine.run("flow", "first", payload).await?;
+    Ok((engine, run))
+}
+
+#[tokio::test]
+async fn approvers_are_a_list_or_text() -> Result<()> {
+    let (ada, bob) = ("did:pkh:eip155:1:0xAda", "0xb0b");
+    let both = json!([ada, bob]);
+    for (setting, value) in [
+        (
+            json!([" did:pkh:eip155:1:0xAda ", "0xb0b", "", null, "0xb0b"]),
+            Value::Null,
+        ),
+        (json!("did:pkh:eip155:1:0xAda,0xb0b"), Value::Null),
+        (json!("{{trigger.payload.who}}"), json!([ada, bob])),
+        (
+            json!("{{trigger.payload.who}}"),
+            json!(format!("\t{ada} ,\n {bob},")),
+        ),
+        (json!(["{{trigger.payload.who}}", bob]), json!(ada)),
+    ] {
+        let case = format!("{setting} {value}");
+        let (engine, run) = ask(json!({"approvers":setting}), json!({"who":value})).await?;
+        let wait = run.waiting.as_ref().context(case.clone())?;
+        assert_eq!(wait.record(&run)?["approval"]["approvers"], both, "{case}");
+        let decide = async |actor: Value| {
+            let answer = json!({"decidedBy":actor,"approved":true});
+            engine.resume(&run.id, &wait.waitpoint_id, answer).await
+        };
+        assert!(decide(json!("0xEve")).await.is_err(), "{case}");
+        assert!(decide(Value::Null).await.is_err(), "{case}");
+        decide(json!("0xADA")).await.context(case)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approver_setting_that_names_nobody_opens_nothing() -> Result<()> {
+    let from = |name: &str| json!(format!("{{{{trigger.payload.{name}?}}}}"));
+    let payload = json!({"none":null,"blank":" , ","empty":[],"blanks":["",null],"number":7,"nested":[["0xada"]]});
+    let mut settings = vec![json!(" "), json!([""]), json!(false)];
+    let names = [
+        "none", "blank", "empty", "blanks", "number", "nested", "missing",
+    ];
+    settings.extend(names.map(from));
+    for setting in settings {
+        let (_, run) = ask(json!({"approvers":setting}), payload.clone()).await?;
+        assert_eq!(run.status, Status::Failed, "{setting}");
+        // The author sees the error where the setting is.
+        let failed = &run.steps[0];
+        assert_eq!(failed.status, StepStatus::Failed, "{setting}");
+        assert_eq!(failed.error_name.as_deref(), Some("CoreActionError"));
+        let error = failed.error.as_deref().context("step error")?;
+        assert!(error.contains("approver"), "{setting}: {error}");
+        assert!(run.error.context("run error")?.contains(error), "{setting}");
+    }
+    // Without the setting, whoever may start the workflow may decide.
+    for config in [
+        json!({}),
+        json!({"approvers":null}),
+        json!({"approvers":""}),
+        json!({"approvers":[]}),
+    ] {
+        let (_, run) = ask(config.clone(), json!({})).await?;
+        assert_eq!(run.status, Status::Waiting, "{config}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approval_that_an_earlier_version_left_open_accepts_nobody() -> Result<()> {
+    let store = memory();
+    let config = json!({"approvers":"{{trigger.payload.who}}"});
+    let workflow = flow(vec![step("approve", "approval", config)], vec![], json!({}));
+    let engine = Builder::new(store.clone()).workflow(workflow)?.build()?;
+    let run = engine.run("flow", "first", json!({"who":"0xada"})).await?;
+    let wait = &run.waiting.as_ref().context("waiting")?.waitpoint_id;
+
+    // That version let the run wait although the expression gave nothing.
+    let row = store.get("workflow.runs", &run.id).await?;
+    let mut stored = row.value.context("run")?;
+    let input = stored
+        .pointer_mut("/run/steps/0/input/approvers")
+        .context("approvers")?;
+    *input = Value::Null;
+    let mut change = ph_store::Commit::default();
+    change
+        .guard("workflow.runs", &run.id, row.revision)
+        .put("workflow.runs", &run.id, stored);
+    store.commit(change).await?;
+    let answer = json!({"decidedBy":"0xeve","approved":true});
+    let error = engine.resume(&run.id, wait, answer).await.err();
+    let error = error.context("the decision must be refused")?;
+    assert!(error.to_string().contains("names nobody"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unknown_reason_rule_requires_no_reason() -> Result<()> {
+    for (rule, expected) in [
+        (json!("sometimes"), "none"),
+        (json!(3), "none"),
+        (Value::Null, "none"),
+        (json!("both"), "both"),
+    ] {
+        let (engine, run) = ask(json!({"reasonRequiredOn":rule}), json!({})).await?;
+        let wait = run.waiting.as_ref().context("waiting")?;
+        assert_eq!(wait.record(&run)?["approval"]["reasonRequiredOn"], expected);
+        let answer = json!({"decidedBy":"0xada","approved":false});
+        let decided = engine.resume(&run.id, &wait.waitpoint_id, answer).await;
+        assert_eq!(decided.is_ok(), expected == "none", "{rule}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wait_with_an_invalid_expiration_fails_its_step() -> Result<()> {
+    let steps = ["approval", "waitForWebhook"];
+    for action in steps {
+        let config = json!({"expiresAfter":"soon"});
+        let workflow = flow(vec![step("wait", action, config)], vec![], json!({}));
+        let engine = Builder::new(memory())
+            .public_url("http://localhost")?
+            .workflow(workflow)?
+            .build()?;
+        let run = engine.run("flow", "first", json!({})).await?;
+        assert_eq!(run.status, Status::Failed, "{action}");
+        assert_eq!(run.steps[0].status, StepStatus::Failed, "{action}");
+        assert_eq!(run.steps[0].error.as_deref(), Some("invalid expiration"));
+    }
+    Ok(())
+}
+
 const DEFINITIONS: &str = "workflow.definitions";
 async fn definitions(store: &Arc<dyn Store>) -> Result<Vec<String>> {
     let rows = store.scan(DEFINITIONS, "", None, 100).await?;
