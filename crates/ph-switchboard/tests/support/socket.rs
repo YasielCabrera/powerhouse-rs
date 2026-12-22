@@ -9,6 +9,22 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderName},
 };
 
+/// All answers to one operation over server-sent events.
+#[allow(dead_code)]
+pub async fn events(url: &str, headers: &[(&str, &str)], query: &str) -> Result<Vec<Value>> {
+    let mut request = reqwest::Client::new()
+        .post(format!("{url}/graphql/stream"))
+        .header("accept", "text/event-stream")
+        .json(&json!({ "query": query }));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let text = request.send().await?.text().await?;
+    let data = text.lines().filter_map(|line| line.strip_prefix("data:"));
+    let answers = data.filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    Ok(answers.filter(Value::is_object).collect())
+}
+
 pub struct Socket {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     early: HashMap<String, Vec<Value>>,

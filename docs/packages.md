@@ -262,7 +262,7 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | `console` and `ctx.logger` | [In the log of the server](operations.md#read-the-output-of-packages), with the name of the package. The logger of `document-model` reads its level from `LOG_LEVEL`, which the operator can list for the package |
 | Limits | A call, the heap of a process and the size of a message have [limits that the operator can set](operations.md#limit-the-code-of-packages). A request may call the services of the host 4,096 times, where authorization checks do not count |
 | Subscriptions | All subscriptions of a subgraph run in its one process, as in TypeScript. The operator [limits their number](operations.md#request-limits). [See below](#write-a-subscription) |
-| Errors | The message, and the codes `FORBIDDEN` and `UNAUTHENTICATED`. A call that ends at its limit gives `TIMEOUT`. Other codes and `extensions` are not supported yet |
+| Errors | The message and the `extensions` of the error that a resolver throws, on every transport. [See below](#throw-an-error-from-a-resolver) |
 | Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
 
 #### Write a subscription
@@ -273,6 +273,15 @@ The subscriptions and queries of all callers share the process and the memory of
 - **Slow clients.** The server asks for the next event when the client has taken the one before. Until then a document listener receives nothing, and the server keeps its changes. A client that is too far behind gets an error and its subscription ends.
 - **Lost clients.** The server asks a silent WebSocket for an answer every 12 seconds, as TypeScript does, and closes it if none arrives. The cleanup of the generator then runs. A generator that waits for something else than its next event must listen to `ctx.signal`, because JavaScript runs its cleanup only after that.
 - **Failures.** An error ends one subscription. Code that blocks the process or ends it also ends the other subscriptions of the subgraph. Their clients get an error, and the next request starts the process again.
+
+#### Throw an error from a resolver
+
+Throw a `GraphQLError` to give the client a code and more fields. The client receives its message and its `extensions` unchanged, as in TypeScript, with these limits:
+
+- An error without a code gets `INTERNAL_SERVER_ERROR`. Words in its message change nothing. An error of a service of the server, such as `ctx.clients`, keeps the code of the server.
+- Codes with which the server itself reports something become `INTERNAL_SERVER_ERROR`, because clients and peers decide with them. Examples are `TIMEOUT`, `TOO_MANY_SUBSCRIPTIONS`, `SUBGRAPH_RETIRED` and `MALFORMED_STORED_OPERATION`. `FORBIDDEN` and `UNAUTHENTICATED` are allowed.
+- `extensions` with more than 16,384 characters of JSON, or that are not JSON, are left out except for the code. The log of the package has the reason. A message is cut after 2,048 characters.
+- The values of the variables of the package are replaced by their names, also in `extensions`.
 
 #### Types that packages share
 

@@ -1,6 +1,6 @@
 // A package that reports what its host gives to it.
-import { BaseSubgraph } from "@powerhousedao/reactor-api";
-import { parse } from "graphql";
+import { BaseSubgraph, ForbiddenError } from "@powerhousedao/reactor-api";
+import { GraphQLError, parse } from "graphql";
 import type { IRelationalDb } from "@powerhousedao/shared/processors";
 import { Migrator, sql } from "kysely";
 import { appendFileSync } from "node:fs";
@@ -30,6 +30,43 @@ async function notes(db: IRelationalDb) {
     .addColumn("at", "timestamp")
     .execute();
   return own;
+}
+
+const nested = (depth: number): unknown => (depth ? [nested(depth - 1)] : 1);
+/** The errors that a resolver can throw. The input can hold a code. */
+const errors: Record<string, (host: any) => unknown> = {
+  budget: () =>
+    new GraphQLError("Budget exceeded", {
+      extensions: { code: "BUDGET_EXCEEDED", limit: 5 },
+    }),
+  forbidden: () => new ForbiddenError("no access here"),
+  plain: () => new Error("UNAUTHENTICATED and FORBIDDEN are words"),
+  text: () => "only a text",
+  secret() {
+    const secret = process.env.PROBE_SECRET!;
+    const extensions = { code: "OWN", list: [{ ["of " + secret]: secret }] };
+    return new GraphQLError("The key " + secret, { extensions });
+  },
+  large: () =>
+    new GraphQLError("Too much", {
+      extensions: { code: "OWN", text: "x".repeat(20_000) },
+    }),
+  deep: () =>
+    new GraphQLError("Too deep", {
+      extensions: { code: "OWN", nested: nested(2000) },
+    }),
+  circular() {
+    const extensions: Record<string, unknown> = { code: "OWN" };
+    extensions.self = extensions;
+    return new GraphQLError("Around", { extensions });
+  },
+  missing: ({ ctx }) => ctx.clients.read.get("no-such-document"),
+  write: ({ ctx }) => ctx.clients.write,
+};
+async function raise(input: string, host: unknown): Promise<never> {
+  if (errors[input]) throw await errors[input](host);
+  const extensions = { code: input, detail: "of the package" };
+  throw new GraphQLError("FORBIDDEN is a word", { extensions });
 }
 
 const actions: Record<string, (input: string, host: any) => unknown> = {
@@ -138,6 +175,7 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
     return tables.some((table: any) => table.name === "held");
   },
   text: (length) => "x".repeat(+length),
+  raise,
   headers: (_, { ctx }) => ctx.headers,
   process: () => process.pid,
   ended: () => ended,
@@ -205,6 +243,11 @@ const streams: Record<string, (input: string, host: any) => any> = {
   async *fail(text) {
     yield "first";
     throw new Error(text);
+  },
+  raise,
+  async *raiseLater(input, host) {
+    yield "first";
+    await raise(input, host);
   },
   refuse(text) {
     throw new Error(text);
