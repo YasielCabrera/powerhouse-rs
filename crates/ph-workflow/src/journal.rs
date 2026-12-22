@@ -5,6 +5,7 @@ use crate::{
     definitions::DEFINITIONS,
     digest, json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
+    observe::Leg,
 };
 use anyhow::{Context, bail, ensure};
 use ph_store::{Commit, Lease};
@@ -37,6 +38,13 @@ impl Pool {
     pub fn unfinished(&self) -> impl Iterator<Item = &String> {
         let pending = self.pending.iter().map(|(id, _)| id);
         pending.chain(self.active.keys()).chain(self.waiting.keys())
+    }
+    pub fn counts(&self) -> crate::RunCounts {
+        crate::RunCounts {
+            in_flight: self.active.len(),
+            waiting: self.pending.len(),
+            suspended: self.waiting.len(),
+        }
     }
     pub fn remove(&mut self, id: &str) {
         self.active.remove(id);
@@ -345,6 +353,9 @@ impl Engine {
                 .put(RUNS, &run_id, serde_json::to_value(journal)?);
             match self.store.commit(b).await {
                 Ok(_) => {
+                    if run.status.terminal() {
+                        self.leg_ended(Leg::of(&run), run.status, now);
+                    }
                     self.wake.notify_one();
                     return Ok(run);
                 }

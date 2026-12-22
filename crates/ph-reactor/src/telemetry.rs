@@ -1,7 +1,7 @@
 //! Synchronous observation of *committed* lifecycle events. A subscriber
 //! receives no payloads or credentials. It must enqueue its own network I/O.
 use crate::{JobStatus, Reactor};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -42,17 +42,64 @@ pub enum Observation<'a> {
         success: bool,
         replay: bool,
     },
+    /// One leg of a workflow run ended or paused.
+    WorkflowRun {
+        status: &'static str,
+        trigger: &'a str,
+        duration: Duration,
+    },
+    /// One attempt of a workflow step.
+    WorkflowStep {
+        piece: &'a str,
+        succeeded: bool,
+        duration: Duration,
+    },
+    WorkflowPhase {
+        phase: &'static str,
+        duration: Duration,
+    },
+    Failure(Failure<'a>),
+}
+/// A failure that an operator should look at. The names come from schemas,
+/// packages and settings, never from a request or a document. The text of the
+/// error is only in the log, because it can have both.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Failure<'a> {
+    /// A resolver failed with an error that is not for its client.
+    Resolver {
+        graph: &'a str,
+        package: Option<&'a str>,
+        parent: &'a str,
+        field: &'a str,
+    },
+    /// An HTTP route of a package failed.
+    Route { package: &'a str },
+    /// A process of package code ended although nobody stopped it.
+    Worker { package: &'a str, part: &'a str },
 }
 pub trait Observer: std::fmt::Debug + Send + Sync + 'static {
     fn record(&self, event: Observation<'_>);
 }
+/// Several observers of one Reactor.
+impl Observer for Vec<Arc<dyn Observer>> {
+    fn record(&self, event: Observation<'_>) {
+        for observer in self {
+            notify(observer.as_ref(), event);
+        }
+    }
+}
+/// An observer that panics must not stop the work that it observes.
+pub fn notify(observer: &dyn Observer, event: Observation<'_>) {
+    let record = std::panic::AssertUnwindSafe(|| observer.record(event));
+    if std::panic::catch_unwind(record).is_err() {
+        tracing::error!("Reactor observer failed");
+    }
+}
 impl Reactor {
     pub fn observe(&self, value: Observation<'_>) {
-        if let Some(sink) = &self.0.config.observer
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.record(value)))
-                .is_err()
-        {
-            tracing::error!("Reactor observer failed");
+        if let Some(observer) = &self.0.config.observer {
+            notify(observer.as_ref(), value);
         }
     }
 }

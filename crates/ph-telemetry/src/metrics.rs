@@ -9,11 +9,11 @@ pub(super) fn ms(d: Duration) -> f64 {
 }
 
 macro_rules! instruments{
-    ($($field:ident:$ty:ty,$builder:ident,$name:literal,$unit:literal;)+)=>{
-        pub(super) struct Metrics{
+    ($set:ident;$($field:ident:$ty:ty,$builder:ident,$name:literal,$unit:literal;)+)=>{
+        pub(super) struct $set{
             $(pub $field:$ty,)+
         }
-        impl Metrics{
+        impl $set{
             pub fn new(meter:&Meter)->Self{
                 Self{$($field:meter.$builder($name).with_unit($unit).build(),)+}
             }
@@ -21,6 +21,7 @@ macro_rules! instruments{
     }
 }
 instruments! {
+    Metrics;
     enqueued:Counter<u64>,u64_counter,"reactor.queue.jobs.enqueued","{job}";
     dequeued:Counter<u64>,u64_counter,"reactor.queue.jobs.dequeued","{job}";
     completed:Counter<u64>,u64_counter,"reactor.queue.jobs.completed","{job}";
@@ -54,6 +55,17 @@ instruments! {
     refusals:Counter<u64>,u64_counter,"reactor.signature.refusals","{operation}";
     request:Histogram<f64>,f64_histogram,"http.server.request.duration","s";
 }
+instruments! {
+    Workflows;
+    runs:Counter<u64>,u64_counter,"workflow.runs","{run}";
+    run:Histogram<f64>,f64_histogram,"workflow.run.duration","ms";
+    step:Histogram<f64>,f64_histogram,"workflow.step.duration","ms";
+    phase:Histogram<f64>,f64_histogram,"workflow.phase.duration","ms";
+    in_flight:Gauge<u64>,u64_gauge,"workflow.runs.in_flight","{run}";
+    waiting:Gauge<u64>,u64_gauge,"workflow.runs.waiting","{run}";
+    suspended:Gauge<u64>,u64_gauge,"workflow.runs.suspended","{run}";
+}
+
 /// The label names and values are those of the TypeScript package
 /// `opentelemetry-instrumentation-reactor`, so that its dashboards work.
 pub(super) fn truth(value: bool) -> &'static str {

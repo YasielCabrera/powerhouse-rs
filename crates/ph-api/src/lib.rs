@@ -38,8 +38,8 @@ pub use async_graphql::{Request, Response};
 pub use async_trait::async_trait;
 pub use drives::DriveGraph;
 pub use engine::{
-    Api, ApiBuilder, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal, STORE_UNAVAILABLE,
-    Subgraph, WeakApi, store_unavailable,
+    Api, ApiBuilder, Consequence, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal,
+    STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable,
 };
 pub use headers::Headers;
 pub use http::{

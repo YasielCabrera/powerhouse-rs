@@ -127,7 +127,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 | --- | --- |
 | [ph-api](../crates/ph-api) · [ph-switchboard](../crates/ph-switchboard) | Composed and individual subgraphs, generated model APIs, GraphiQL, WebSocket and SSE streams, permissions, server lifecycle, management and operations UI. |
 | [ph-host](../crates/ph-host) · [ph-processors](../crates/ph-processors) · [ph-extensions](../crates/ph-extensions) | Host exports, deployment settings, run records, plugin order, durable processor checkpoints, supervision and TypeScript service adapters. |
-| [ph-analytics](../crates/ph-analytics) · [ph-inspector](../crates/ph-inspector) · [ph-telemetry](../crates/ph-telemetry) | Analytics projections, scoped diagnostic views, execution observations, metrics and optional OTLP export. |
+| [ph-analytics](../crates/ph-analytics) · [ph-inspector](../crates/ph-inspector) · [ph-telemetry](../crates/ph-telemetry) | Analytics projections, scoped diagnostic views, execution observations, metrics, optional OTLP export and error reports. |
 | [ph-workflow](../crates/ph-workflow) · [ph-secrets](../crates/ph-secrets) | Workflow definitions, execution journals, schedules, webhooks, polling triggers, subflows, waits, approved pieces, run files, OAuth and encrypted service credentials. |
 | [ph-mcp](../crates/ph-mcp) · [ph-ai](../crates/ph-ai) · [ph-privacy](../crates/ph-privacy) | Authenticated tools, model gateway, disclosure, erasure planning and purge propagation. |
 

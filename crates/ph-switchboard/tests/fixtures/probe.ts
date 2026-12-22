@@ -344,6 +344,14 @@ export class LargeRoute extends Probe {
     this.http.post("large", options, () => new Response());
   }
 }
+/** A route that fails with a text of its environment. */
+export class BadRoute extends Probe {
+  override async onSetup() {
+    this.http.get("bad", { auth: "public" }, () =>
+      actions.fail!("PROBE_SECRET", {}),
+    );
+  }
+}
 /** Packages with this subgraph share the type `Money`. */
 export class Ledger extends BaseSubgraph {
   name: string;

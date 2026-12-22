@@ -15,6 +15,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use ph_api::{RequestContext, Value, json};
+use ph_sdk::reactor::{Failure, Observation};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -396,11 +397,16 @@ async fn route(
                 let body = json!({"error":late.to_string(),"code":late.code()});
                 (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
             }
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(json!({"error":"Internal server error"})),
-            )
-                .into_response(),
+            _ => {
+                if !error.is::<ph_api::Consequence>() {
+                    let package = endpoint.node.package().unwrap_or_default();
+                    tracing::warn!("an HTTP route of {package} failed: {error:#}");
+                    let failure = Failure::Route { package };
+                    web.host.reactor.observe(Observation::Failure(failure));
+                }
+                let body = json!({"error":"Internal server error"});
+                (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response()
+            }
         },
     }
 }

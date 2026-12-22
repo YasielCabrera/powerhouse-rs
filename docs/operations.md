@@ -272,7 +272,7 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 * `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. `node.documentDrive` adds the drive model of [TypeScript clients](#drives-from-typescript). Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. See [addresses, browsers and proxies](#addresses-browsers-and-proxies).
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
-* The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+* The operations console requires an administrator outside local open mode. [Metrics, traces and error reports](#metrics-traces-and-error-reports) can go to other services. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
 ### Exported metrics
 
@@ -535,6 +535,39 @@ A server with sign-in that listens on a network address, including `0.0.0.0`, ac
 **Behind a proxy**, set `publicUrl` if the server has one public address. If it has several, set `trustForwardedHeaders`, and list the names in `allowedHosts` when the proxy passes the original `Host` header on. Once `allowedHosts` has names, `X-Forwarded-Host` must match them too. Without the list, the proxy must refuse the names that it does not serve. Drive links, attachment links and the `request.url` of package routes then use the address that the client used. Providers store the addresses of webhooks and OAuth callbacks, so those only come from `publicUrl`.
 
 A request with a `Drive-Id` header gets status 421 when the server does not hold that drive, also when the caller could not read it. Someone who knows a drive ID can therefore learn whether a server holds that drive, as in TypeScript.
+
+### Metrics, traces and error reports
+
+A server sends nothing to another service by default. These settings start an export:
+
+| Variable | Effect |
+| --- | --- |
+| `PH_OTEL_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Sends metrics and traces to this OTLP/HTTP collector. The server adds `/v1/metrics` and `/v1/traces`. The first name wins |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `TEMPO_ENDPOINT` | Sends traces to this full URL, such as `http://tempo:4318/v1/traces`. The first name wins. Without a collector for metrics, only traces are sent |
+| `OTEL_SERVICE_NAME` | Name of the server in all exported data, `powerhouse-rs` by default |
+| `OTEL_RESOURCE_ATTRIBUTES` | More attributes, as `key=value,key=value` with percent-encoded values |
+| `TENANT_ID`, `NODE_ENV` | Set `tenant.id` and `deployment.environment`. `OTEL_RESOURCE_ATTRIBUTES` wins. TypeScript exports `default` and `development` when they are not set, and Rust exports nothing |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between two exports of metrics |
+| `OTEL_SDK_DISABLED=true` | Stops the export of metrics and traces |
+| `SENTRY_DSN` | Reports failures to Sentry or a service with its protocol |
+| `SENTRY_ENV`, `SENTRY_RELEASE` | Environment and release in each report. The release is `powerhouse-rs@<version>` by default |
+
+The `telemetry` and `errorReports` sections of the `--config` file have the same settings. `telemetry.sampleRatio` sends only a part of the traces.
+
+**Workflows** have seven metrics with the names, units and labels of TypeScript: `workflow.runs`, `workflow.run.duration`, `workflow.step.duration`, `workflow.phase.duration`, `workflow.runs.in_flight`, `workflow.runs.waiting` and `workflow.runs.suspended`. A run that waits for an approval counts once with the status `WAITING`, and again when it ends. TypeScript also counts a run that it refuses before the start, with the status `REFUSED`. Rust does not count it. The phases of Rust are `load`, `journal.start`, `journal.step`, `journal.finish` and `worker.run`.
+
+**An error report says where something failed, not why.** It has the kind of the failure, the environment, the release, and the names of the package, subgraph, type and field. It never has the text of the error, a header, a user, a document or the name of the machine, because the text can contain a token or a part of a document. The log has the text and the ID of the report. The server reports:
+
+- a resolver that fails in a way that this server did not foresee: package code threw an error, or a library or the database failed. An answer that the server chose, such as `FORBIDDEN` or `No search criteria provided`, is not reported, also when its code is `INTERNAL_SERVER_ERROR` as in TypeScript.
+- a package route that fails.
+- a process of a package that ends, or that the server ends because it does not answer. The requests that waited for it are not reported again.
+- a panic of the server, with its place in the source, and a start that fails after the settings were read.
+
+A job that fails is not reported. `powerhouse_jobs_failed_total` counts it.
+
+The server sends at most 60 reports in a minute, and at most 10 with the same names. It only logs the rest. `SENTRY_DSN` turns on errors alone, without traces or performance data.
+
+**The server has no profiler.** `PYROSCOPE_*` has no effect, and startup says so. Attach an external profiler to the process, such as `perf`, Grafana Alloy with eBPF, or `samply`.
 
 ### Models that change or disappear
 

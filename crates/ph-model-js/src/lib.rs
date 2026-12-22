@@ -53,6 +53,22 @@ pub struct NodeOptions {
     /// Runs before a stopped process is started again. Return an error when
     /// the sources on disk are no longer the approved ones.
     pub recheck: Option<Recheck>,
+    /// Runs when a process ends although nobody stopped it.
+    pub crashed: Option<Crashed>,
+}
+
+/// Receives the package and the part of it that crashed.
+#[derive(Clone)]
+pub struct Crashed(Arc<Report>);
+type Report = dyn Fn(&str, &str) + Send + Sync;
+
+impl Crashed {
+    pub fn new(report: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+    pub fn report(&self, package: &str, part: &str) {
+        (self.0)(package, part);
+    }
 }
 
 #[derive(Clone)]
@@ -99,6 +115,7 @@ impl Default for NodeOptions {
             environment: BTreeMap::new(),
             approved_sources: None,
             recheck: None,
+            crashed: None,
         }
     }
 }
@@ -175,12 +192,17 @@ impl NodeOptions {
             Ok((worker, models))
         };
         let recheck = self.recheck.clone();
-        host_models(Host::new(start()?, move || {
+        let mut host = Host::new(start()?, move || {
             if let Some(Recheck(check)) = &recheck {
                 check()?;
             }
             start()
-        }))
+        });
+        if let Some(crashed) = self.crashed.clone() {
+            let package = self.package.clone().unwrap_or_else(|| specifier.to_owned());
+            host.on_crash(move || crashed.report(&package, "models"));
+        }
+        host_models(host)
     }
 }
 

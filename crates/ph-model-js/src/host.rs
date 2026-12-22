@@ -85,6 +85,7 @@ pub(crate) struct Host<E> {
     names: String,
     slot: Mutex<Slot<E>>,
     down: Mutex<Option<String>>,
+    crashed: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct Slot<E> {
@@ -121,7 +122,11 @@ impl<E: Engine> Host<E> {
                 retry_at: None,
             }),
             down: Mutex::new(None),
+            crashed: None,
         }
+    }
+    pub fn on_crash(&mut self, report: impl Fn() + Send + Sync + 'static) {
+        self.crashed = Some(Box::new(report));
     }
 
     pub fn models(&self) -> &Value {
@@ -132,6 +137,7 @@ impl<E: Engine> Host<E> {
         // A panic cannot leave a wrong answer behind: the next reply would
         // carry another id, which is a fault.
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reported = false;
         loop {
             let fresh = slot.engine.is_none();
             let engine = self.engine(&mut slot)?;
@@ -144,6 +150,11 @@ impl<E: Engine> Host<E> {
             }
             slot.engine = None;
             slot.cause = fault.cause().to_owned();
+            // A second engine that ends on the same request is not another crash.
+            if let Some(report) = self.crashed.as_ref().filter(|_| !reported) {
+                report();
+                reported = true;
+            }
             // An engine that ended while it was idle did not see this request.
             // One that ends right after its start ended because of it. Earlier
             // requests can have filled the memory of an engine that is not new.
@@ -292,6 +303,20 @@ mod tests {
         // Asking is enough to recover. A server that is not ready gets no calls.
         assert_eq!(host.unavailable(), None);
         assert_eq!(starts.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn a_request_that_ends_two_engines_is_one_crash() {
+        let mut host = Host::new((Stopped, json!([1])), || Ok((Stopped, json!([1]))));
+        let crashes = Arc::new(AtomicU32::new(0));
+        let count = crashes.clone();
+        host.on_crash(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        for expected in 1..=2 {
+            assert!(matches!(host.call(json!({})), Err(ModelError::Stopped(_))));
+            assert_eq!(crashes.load(Ordering::Relaxed), expected);
+        }
     }
 
     #[test]

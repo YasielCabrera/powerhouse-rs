@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, ensure};
 use ph_api::{Api, RequestContext, WeakApi};
 use ph_extensions::{Node, NodeOptions, Output, PackageEntry, PieceCall};
+use ph_sdk::reactor::Observation;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -302,9 +303,15 @@ impl Action for Block {
         };
         // The worker's own limit answers first, so a slow piece is stopped
         // rather than left running behind a step that has already failed.
+        let started = std::time::Instant::now();
         let reply = self
             .invoke(task, message, None, Some(c.services), Some(c.timeout))
-            .await?;
+            .await;
+        c.services.engine.observe(Observation::WorkflowPhase {
+            phase: "worker.run",
+            duration: started.elapsed(),
+        });
+        let reply = reply?;
         Ok(match reply {
             Reply {
                 waitpoint: Some(waitpoint),

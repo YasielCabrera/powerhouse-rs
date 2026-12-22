@@ -4,10 +4,12 @@ use crate::{
     blocks::{Core, TIMEOUT},
     digest,
     journal::{Job, Slot},
+    observe::Leg,
     resolve,
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::{CancellationToken, Task, async_trait};
+use ph_sdk::reactor::{Observation, Observer};
 use ph_store::{Lease, Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -129,6 +131,7 @@ pub struct Engine {
     /// The latest update of each running step. Lost with the process.
     pub(crate) progress: Arc<Mutex<BTreeMap<String, (String, Value)>>>,
     pub(crate) previews: crate::runtime::Previews,
+    pub(crate) observer: Option<Arc<dyn Observer>>,
 }
 pub struct Builder(pub(crate) Engine);
 impl Builder {
@@ -149,10 +152,16 @@ impl Builder {
             public_url: None,
             progress: Default::default(),
             previews: Default::default(),
+            observer: None,
         })
     }
     pub fn limits(mut self, limits: Limits) -> Self {
         self.0.limits = limits;
+        self
+    }
+    /// Receives the times and results of runs, for metrics.
+    pub fn observer(mut self, observer: Option<Arc<dyn Observer>>) -> Self {
+        self.0.observer = observer;
         self
     }
     pub fn workflow(mut self, flow: Workflow) -> Result<Self> {
@@ -379,7 +388,8 @@ impl Engine {
             }
         }
         // Only now, so that a run without its definition can still be cancelled.
-        let Some(mut flow) = self.runnable(&job.entry.run).await? else {
+        let loading = self.runnable(&job.entry.run);
+        let Some(mut flow) = self.phase("load", loading).await? else {
             self.set_aside(&job.entry.run, lease).await?;
             return Ok(job.entry.run);
         };
@@ -404,7 +414,8 @@ impl Engine {
             None
         };
         job.entry.run.status = Status::Running;
-        self.save(&mut job, lease).await?;
+        self.phase("journal.start", self.save(&mut job, lease))
+            .await?;
         if !job.entry.started {
             if let Err(failure) = self.start_trigger(&job.entry.run, &flow, lease).await? {
                 let error = format!("the trigger could not start this run: {failure}");
@@ -463,9 +474,13 @@ impl Engine {
             }
             if job.entry.run.paused() {
                 job.entry.run.deadline = None;
-                self.suspend(&mut job, lease).await?;
+                let leg = Leg::of(&job.entry.run);
+                self.phase("journal.step", self.suspend(&mut job, lease))
+                    .await?;
+                self.leg_ended(leg, Status::Waiting, self.store.now_ms().await?);
             } else {
-                self.save(&mut job, lease).await?;
+                self.phase("journal.step", self.save(&mut job, lease))
+                    .await?;
             }
             if job.entry.run.status == Status::Waiting {
                 return Ok(job.entry.run);
@@ -517,6 +532,8 @@ impl Engine {
     ) -> Result<Run> {
         let now = self.store.now_ms().await?;
         let r = &mut job.entry.run;
+        // The leg of a paused run ended with its pause.
+        let leg = if r.paused() { None } else { Leg::of(r) };
         for step in &mut r.steps {
             match step.status {
                 StepStatus::Running if status == Status::Cancelled => {
@@ -548,7 +565,9 @@ impl Engine {
         if job.entry.run.test_step.is_some() {
             self.keep_test(&job.entry.run).await?;
         }
-        self.save(&mut job, lease).await?;
+        self.phase("journal.finish", self.save(&mut job, lease))
+            .await?;
+        self.leg_ended(leg, status, now);
         self.wake.notify_one();
         self.report_failure(&job.entry.run).await?;
         Ok(job.entry.run)
@@ -669,8 +688,16 @@ impl Engine {
         record.error = None;
         record.error_name = None;
         // The intent, resolved input and stable key are durable before calling out.
-        self.save(job, lease).await?;
+        self.phase("journal.step", self.save(job, lease)).await?;
+        let started = Instant::now();
         let outcome = self.invoke(job, step, block.as_ref(), lease).await?;
+        if !matches!(outcome, Ok(Outcome::Loop)) {
+            self.observe(Observation::WorkflowStep {
+                piece: &step.piece_name,
+                succeeded: outcome.is_ok(),
+                duration: started.elapsed(),
+            });
+        }
         let now = self.store.now_ms().await?;
         self.progress
             .lock()

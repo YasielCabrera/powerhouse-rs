@@ -34,13 +34,17 @@ pub use ph_analytics as analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
-use ph_extensions::{Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, Runner, Supervisor};
+use ph_extensions::{
+    Crashed, Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, Runner, Supervisor,
+};
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
 pub use ph_runtime::{self as runtime, Runtime};
 pub use ph_sdk as sdk;
 use ph_sdk::CancellationToken;
+use ph_sdk::reactor::Observer;
 pub use ph_secrets as secrets;
+use ph_telemetry::Reporter;
 pub use ph_workflow as workflow;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -192,28 +196,55 @@ impl Builder {
             // Plugins can already create tables.
             self.config.node.check_storage().await?;
         }
+        let reporter = match self.config.error_reports.clone() {
+            Some(options) => Some(ph_telemetry::Reporter::open(options).await?),
+            None => None,
+        };
+        if let Some(reporter) = reporter.clone() {
+            let crashed = Crashed::new(move |package, part| reporter.worker(package, part));
+            if let Some(node) = &mut self.runtime.loader.node {
+                node.crashed = Some(crashed.clone());
+            }
+            self.javascript.crashed = Some(crashed);
+        }
+        let result = Box::pin(self.prepare_reported(reporter.clone())).await;
+        if result.is_err()
+            && let Some(reporter) = reporter
+        {
+            reporter.start_failed();
+            let _ = reporter.close().await;
+        }
+        result
+    }
+    async fn prepare_reported(mut self, reporter: Option<Reporter>) -> Result<App> {
         let provision = Provision::new(&self.config, self.javascript.clone())?;
         let pipeline = Pipeline::prepare(&mut self.config, &provision, &self.plugins, None).await?;
         self.runtime.config = self.config.node.clone();
-        let result = Box::pin(self.prepare_with(pipeline.clone(), provision)).await;
+        let result = Box::pin(self.prepare_with(pipeline.clone(), provision, reporter)).await;
         if result.is_err() {
             let _ = pipeline.close().await;
         }
         result
     }
-    async fn prepare_with(mut self, pipeline: Arc<Pipeline>, provision: Provision) -> Result<App> {
-        let telemetry = if let Some(options) = self.config.telemetry.clone() {
-            anyhow::ensure!(
-                self.runtime.reactor.observer.is_none(),
-                "the reactor already has a telemetry observer"
-            );
-            let telemetry = ph_telemetry::Telemetry::open(options).await?;
-            self.runtime.reactor.observer = Some(telemetry.observer());
-            Some(telemetry)
-        } else {
-            None
+    async fn prepare_with(
+        mut self,
+        pipeline: Arc<Pipeline>,
+        provision: Provision,
+        reporter: Option<Reporter>,
+    ) -> Result<App> {
+        let mut observers: Vec<Arc<dyn Observer>> = vec![];
+        observers.extend(self.runtime.reactor.observer.take());
+        let telemetry = match self.config.telemetry.clone() {
+            Some(options) => Some(ph_telemetry::Telemetry::open(options).await?),
+            None => None,
         };
+        observers.extend(telemetry.iter().map(|t| t.observer()));
+        observers.extend(reporter.iter().map(|r| Arc::new(r.clone()) as _));
+        if !observers.is_empty() {
+            self.runtime.reactor.observer = Some(Arc::new(observers));
+        }
         let result = Box::pin(self.assemble(telemetry.clone(), pipeline, provision)).await;
+        let result = result.map(|app| App { reporter, ..app });
         if result.is_err()
             && let Some(exporter) = telemetry
         {
@@ -253,7 +284,7 @@ impl Builder {
             "the owning application manages peers"
         );
         ensure!(
-            config.telemetry.is_none(),
+            config.telemetry.is_none() && config.error_reports.is_none(),
             "configure telemetry when creating the runtime"
         );
         ensure!(
@@ -318,9 +349,9 @@ impl Builder {
         if let Some(t) = &telemetry {
             let live = composition.managed.clone();
             let fixed = composition.processors.clone();
-            let sampler = t.sampler(runtime.reactor().clone(), move || {
-                fixed.iter().cloned().chain(live.runners()).collect()
-            });
+            let runners = move || fixed.iter().cloned().chain(live.runners()).collect();
+            let workflows = composition.workflow_engine.clone();
+            let sampler = t.sampler(runtime.reactor().clone(), runners, workflows);
             composition.tasks.push(Arc::new(sampler));
             let exporter = t.clone();
             composition.router =
@@ -341,6 +372,7 @@ impl Builder {
         Ok(App {
             waiting,
             telemetry,
+            reporter: None,
             runtime,
             config,
             services: composition,
@@ -381,6 +413,7 @@ pub struct Embedded {
     managed: packages::Packages,
     provision: Provision,
     drain: Duration,
+    workflow_engine: Option<workflow::Engine>,
 }
 impl Installation {
     async fn configure(
@@ -509,6 +542,7 @@ impl Installation {
             builder.mount(Arc::new(renown::Directory(runtime.credentials.clone())))?;
         }
         let mut workflow_routes = None;
+        let mut workflow_engine = None;
         let piece_access = workflow::pieces::Access::new(
             config.workflow_access.clone(),
             runtime.token_provider(60, host.audience.clone()),
@@ -635,7 +669,8 @@ impl Installation {
             if let Some(manager) = &oauth {
                 setup = setup.oauth(manager.clone());
             }
-            let engine = setup.build()?;
+            let engine = setup.observer(reactor.config().observer.clone()).build()?;
+            workflow_engine = Some(engine.clone());
             workflow_nodes.extend(engine.piece_workers());
             processors.extend(engine.document_triggers().await?);
             builder.mount(Arc::new(workflow::RuntimeGraph::new(
@@ -975,6 +1010,7 @@ impl Installation {
             processors: runners,
             tasks,
             router,
+            workflow_engine,
         })
     }
 }
@@ -1068,6 +1104,7 @@ pub struct App {
     /// The listener of a start that had to wait.
     waiting: Option<api::Waiting>,
     pub telemetry: Option<ph_telemetry::Telemetry>,
+    reporter: Option<Reporter>,
     pub runtime: Runtime,
     pub config: Config,
     pub services: Embedded,
@@ -1122,6 +1159,9 @@ impl App {
         match starting {
             Ok(server) => Ok(Switchboard { app: self, server }),
             Err(e) => {
+                if let Some(reporter) = &self.reporter {
+                    reporter.start_failed();
+                }
                 let _ = self.close().await;
                 Err(e)
             }
@@ -1130,8 +1170,14 @@ impl App {
     pub async fn close(self) -> Result<()> {
         let mut result = self.services.close().await;
         result = result.and(self.runtime.close().await);
-        if let Some(exporter) = self.telemetry {
-            result = result.and(exporter.close().await);
+        // A collector that is away must not make a complete stop a failure.
+        if let Some(exporter) = self.telemetry
+            && let Err(error) = exporter.close().await
+        {
+            tracing::warn!("the last metrics and traces were not sent: {error:#}");
+        }
+        if let Some(reporter) = self.reporter {
+            result = result.and(reporter.close().await);
         }
         result
     }

@@ -20,4 +20,5 @@ pub use node::{
     execute_package, invoke,
 };
 use ph_api::RequestContext;
+pub use ph_model_js::Crashed;
 pub use subgraph::{NodeGraph, NodeProcessor, NodeTask};
