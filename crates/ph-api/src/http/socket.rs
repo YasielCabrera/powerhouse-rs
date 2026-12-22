@@ -5,13 +5,19 @@ use crate::{Host, Identity};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{SinkExt, StreamExt, channel::mpsc};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 const REQUIRED: &str = "authentication-required";
 const REJECTED: &str = "bearer-rejected";
 const REVOKED: &str = "credential-revoked";
+/// Ask a silent client for an answer after this time, as in TypeScript. A
+/// client that disconnects without closing would keep its subscriptions.
+const KEEP_ALIVE: Duration = Duration::from_secs(12);
 
 async fn verify(host: &Host, header: Identity, params: Value) -> Result<Identity, &'static str> {
     let params = host
@@ -43,6 +49,9 @@ pub(super) async fn serve(
     header: Identity,
 ) {
     let (mut output, input) = ws.split();
+    let heard = Arc::new(AtomicBool::new(true));
+    let hears = heard.clone();
+    let input = input.inspect(move |_| hears.store(true, Ordering::Relaxed));
     let (sink, mut frames) = mpsc::channel(1);
     let host = schema.api.host.clone();
     let verifier = host.clone();
@@ -61,6 +70,8 @@ pub(super) async fn serve(
     let mut finished = false;
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let started = tokio::time::Instant::now();
+    let mut keep_alive = tokio::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
     let init = tokio::time::sleep(Duration::from_secs(10));
     tokio::pin!(init);
     let close = loop {
@@ -69,6 +80,10 @@ pub(super) async fn serve(
             _=host.shutdown.cancelled()=>break (1001,"shutdown"),
             _=&mut init,if actor.get().is_none()=>break (4408,"Connection initialisation timeout"),
             _=sweep.tick()=>None,
+            _=keep_alive.tick()=>{
+                if !heard.swap(false,Ordering::Relaxed){return}
+                Some(Message::Ping(Default::default()))
+            }
             next=frames.next()=>match next{Some(v)=>Some(v),None=>return},
             _=&mut driver,if !finished=>{finished=true;continue}
         };

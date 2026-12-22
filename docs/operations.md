@@ -331,7 +331,7 @@ The log has what package code writes to its console, line by line:
 
 ### Limit the code of packages
 
-Each export of a package runs in its own Node process, and each open subscription in one more. TypeScript has no limits for this code. Set the limits of each process in `extensionLimits`, or with a variable:
+Each export of a package runs in its own Node process, which also runs all of its subscriptions. TypeScript has no limits for this code. Set the limits of each process in `extensionLimits`, or with a variable:
 
 | `extensionLimits` | Variable | Default | Applies to |
 | --- | --- | --- | --- |
@@ -471,6 +471,7 @@ Some settings stop startup instead, because continuing would be unsafe:
 | `maxConnections` | 1,024 | Open connections. When all are taken, the server closes the connection that has waited longest without a request. Requests, event streams and WebSockets in progress are never closed for this. Event streams and WebSockets can take seven eighths of the places. The next one gets status 503 with the code `TOO_MANY_STREAMS` |
 | `headerSeconds` | 60, as in Node | The time to send a complete request header, and the time an idle connection stays open |
 | `maxSubscriptions` | 256 | Operations that run at once on one WebSocket. The next one gets a `TOO_MANY_SUBSCRIPTIONS` error |
+| `maxPackageSubscriptions` | 1,024 | Subscriptions of package subgraphs that are open at once, for all clients together. The next one gets a `TOO_MANY_SUBSCRIPTIONS` error with this number, and the open ones continue. A closed subscription makes room when the package has cleaned up, or after 5 seconds. One client can take all places, so limit the connections of a client in the proxy of a public server |
 | `maxRunningQueries` | 64 | Queries and mutations of one caller that run at once. More wait in line. A caller is a signed-in address, or else a client IP address |
 | `maxQueryCost` | 1,000,000 | The estimated work of one operation. See below |
 

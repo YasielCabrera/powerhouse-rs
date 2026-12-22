@@ -12,7 +12,15 @@ function run(source) {
   const { port1, port2 } = new MessageChannel();
   const shared = new SharedArrayBuffer(4);
   const wake = new Int32Array(shared);
-  const pending = new Set();
+  // The request of each call that blocks the worker, and the open requests.
+  const pending = new Map();
+  const requests = new Map();
+  const reply = (packet) => {
+    pending.delete(packet.call);
+    port1.postMessage(packet);
+    Atomics.add(wake, 0, 1);
+    Atomics.notify(wake, 0);
+  };
   const worker = new Worker(source, {
     eval: true,
     execArgv: [
@@ -24,16 +32,27 @@ function run(source) {
   });
   const input = createInterface({ input: process.stdin });
   worker.on("message", (packet) => {
-    if (packet.sync) pending.add(packet.call);
+    const { id, call } = packet;
+    if (call === undefined) requests.delete(id);
+    // The server answers no call of a request that it ended. A worker that
+    // waits for such an answer would stop all other requests, too.
+    if (packet.sync && requests.get(id)?.cancelled)
+      return reply({ id, call, cancelled: true });
+    if (packet.sync) pending.set(call, id);
     process.stdout.write(packet.line);
   });
   input.on("line", (line) => {
     const packet = JSON.parse(line);
-    if (packet.call !== undefined && pending.delete(packet.call)) {
-      port1.postMessage(packet);
-      Atomics.add(wake, 0, 1);
-      Atomics.notify(wake, 0);
-    } else worker.postMessage(packet);
+    if (packet.call !== undefined && pending.has(packet.call))
+      return reply(packet);
+    if (packet.request) requests.set(packet.id, { cancelled: false });
+    // The worker first sees the end of the request, and then its last call.
+    worker.postMessage(packet);
+    const request = packet.cancel && requests.get(packet.id);
+    if (!request) return;
+    request.cancelled = true;
+    for (const [call, id] of pending)
+      if (id === packet.id) reply({ id, call, cancelled: true });
   });
   input.on("close", () => worker.terminate());
   let outOfMemory = false;

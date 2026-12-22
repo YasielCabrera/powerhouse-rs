@@ -1,12 +1,11 @@
 mod connection;
 pub(crate) use connection::forward;
 mod http;
-mod listeners;
+mod streams;
 use crate::{Database, Result, Value, json};
 use anyhow::{Context, bail, ensure};
 use connection::Connection;
 pub use http::{ByteStream, HttpReply};
-pub(crate) use listeners::Listeners;
 use ph_api::RequestContext;
 pub use ph_model_js::{NodeOptions, Output};
 use ph_packages::VerifiedPackage;
@@ -37,7 +36,7 @@ pub(crate) struct Scope<'a> {
     context: Option<&'a RequestContext>,
     write: bool,
     transfer: Option<&'a mut http::Transfer>,
-    listeners: Option<&'a Listeners>,
+    listeners: Option<&'a streams::Listeners>,
     piece: Option<&'a dyn PieceHost>,
 }
 
@@ -353,19 +352,6 @@ impl Node {
         }
         self.request(input, Some(ctx), write).await
     }
-    pub(crate) async fn independent(&self) -> Result<Self> {
-        let worker = Self::open_with(
-            self.0.entry.clone(),
-            self.0.options.clone(),
-            self.0.setup.clone(),
-        )
-        .await?;
-        ensure!(
-            worker.description() == self.description(),
-            "extension changed on restart"
-        );
-        Ok(worker)
-    }
     /// The running worker, or a new one. A start imports the package again, so
     /// it has the startup deadline and not the deadline of the waiting call.
     async fn connection(&self) -> Result<Arc<Connection>> {
@@ -455,40 +441,6 @@ impl Node {
     }
     pub(crate) fn overdue(&self, action: &str) -> anyhow::Error {
         self.0.entry.overdue(action, self.0.options.timeout)
-    }
-    /// Waiting for a subscription event can legitimately take hours. Check
-    /// the same process and the caller's session while its next() is pending.
-    /// A hung JS event loop still has the normal per-request deadline.
-    pub(crate) async fn next_event(
-        &self,
-        ctx: &RequestContext,
-        stream: u64,
-        feeds: &Listeners,
-    ) -> Result<Value> {
-        let timeout = self.0.options.timeout;
-        let worker = self.connection().await?;
-        let heartbeat = async {
-            loop {
-                tokio::time::sleep(timeout.min(Duration::from_secs(2))).await;
-                ctx.valid()?;
-                let pong = tokio::time::timeout(
-                    timeout,
-                    worker.exchange(json!({"method":"ping"}), Some(ctx), false, None),
-                )
-                .await
-                .context("subscription worker is unresponsive")??;
-                ensure!(pong == true, "invalid subscription heartbeat");
-            }
-        };
-        tokio::select! {
-            result=worker.exchange_in(json!({"method":"next","stream":stream}),Scope {
-                context: Some(ctx),
-                listeners: Some(feeds),
-                ..Default::default()
-            })=>result,
-            err=heartbeat=>err,
-            _=self.0.closing.cancelled()=>bail!("extension has retired"),
-        }
     }
     pub async fn close(&self) -> Result<()> {
         self.0.closing.cancel();

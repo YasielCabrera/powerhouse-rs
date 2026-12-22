@@ -9,9 +9,12 @@ use ph_sdk::system_models;
 use ph_switchboard::{Builder, Config, Switchboard, api};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
+#[path = "support/socket.rs"]
+mod socket;
 #[allow(dead_code)]
 #[path = "../../ph-store-pg/tests/support/mod.rs"]
 mod support;
+use socket::Socket;
 
 const ADMIN: &str = "0x000000000000000000000000000000000000AAaa";
 const READER: &str = "0x000000000000000000000000000000000000bbbb";
@@ -286,6 +289,54 @@ async fn an_answer_belongs_to_one_request() -> Result<()> {
     .await?;
     assert_eq!(next().await?, format!("{READER} false"));
     drop(events);
+    site.server.stop().await
+}
+
+#[tokio::test]
+async fn subscriptions_in_one_process_keep_their_own_caller() -> Result<()> {
+    let site = Site::start(AuthorizationPolicy::DocumentPermissions, None).await?;
+    let url = site.server.url();
+    let sealed = site.document("Sealed").await?;
+    let query = format!(r#"subscription{{changes(id:"{sealed}")}}"#);
+    let seen = |frame: Value| parsed(&frame["payload"], "changes");
+    let mut sockets = vec![];
+    for (address, token, tenant) in [
+        (ADMIN, &site.admin, "of the admin"),
+        (READER, &site.reader, "of the reader"),
+    ] {
+        let sent = [("authorization", token.as_str()), ("x-tenant", tenant)];
+        let mut socket = Socket::open(&url, &sent).await?;
+        socket.start("1", &query).await?;
+        let first = seen(socket.next("1").await?)?;
+        let allowed = address == ADMIN;
+        assert_eq!(first["address"], address);
+        assert_eq!(first["tenant"], tenant);
+        assert_eq!(first["read"], allowed.to_string(), "{first}");
+        assert_eq!(first["name"] == r#""Sealed""#, allowed, "{first}");
+        let filter = if allowed { "all" } else { "ids" };
+        assert_eq!(first["filter"], format!("{filter:?}"));
+        sockets.push(socket);
+    }
+    let client = &site.server.app.runtime.client;
+    let key = ph_sdk::DocumentKey::main(&sealed);
+    let rename = async |name: &str| client.rename(&key, name).await;
+    // Only the administrator hears of a change that only they may read.
+    for name in ["One", "Two"] {
+        rename(name).await?;
+        let change = seen(sockets[0].next("1").await?)?;
+        assert_eq!(change["address"], ADMIN);
+        assert_eq!(change["tenant"], "of the admin");
+        ensure!(change["otherRead"].to_string().contains(OTHER_CALLER));
+    }
+    site.share(&sealed).await?;
+    rename("Three").await?;
+    let change = seen(sockets[1].next("1").await?)?;
+    assert_eq!(change["address"], READER);
+    assert_eq!(change["tenant"], "of the reader");
+    assert_eq!(change["events"], 1, "{change}");
+    assert_eq!(change["name"], r#""Three""#);
+    ensure!(change["otherRead"].to_string().contains(OTHER_CALLER));
+    drop(sockets);
     site.server.stop().await
 }
 
