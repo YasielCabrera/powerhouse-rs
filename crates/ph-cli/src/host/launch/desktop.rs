@@ -148,12 +148,13 @@ pub(super) async fn wait(
     origin: &str,
     window: Option<&WindowLaunch>,
     lost: Option<CancellationToken>,
+    signal: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     let lost = lost.unwrap_or_default();
     let stop = async {
         tokio::select! {
             _=lost.cancelled()=>anyhow::bail!("writer lease lost"),
-            result=shutdown_signal()=>result,
+            result=signal=>result,
             _=lease.requested()=>Ok(())
         }
     };

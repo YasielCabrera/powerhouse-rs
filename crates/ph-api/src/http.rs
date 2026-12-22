@@ -23,8 +23,15 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, convert::Infallible, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeSet,
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 
 /// The GraphQL routes. Put [`crate::Trust::protect`] around the complete router
@@ -529,7 +536,49 @@ pub async fn serve(api: Api, address: SocketAddr) -> Result<Server> {
 pub async fn serve_router(router: Router, address: SocketAddr) -> Result<Server> {
     serve_with(router, address, &Limits::default()).await
 }
+/// Answer `/health` on the address of a server that is not ready yet.
+pub struct Waiting {
+    server: Server,
+    complete: Arc<OnceLock<Router>>,
+}
+impl Waiting {
+    pub async fn serve(prefix: &str, address: SocketAddr, limits: &Limits) -> Result<Self> {
+        let complete = Arc::<OnceLock<Router>>::default();
+        let (current, health) = (complete.clone(), format!("{prefix}/health"));
+        let router = Router::new().fallback(move |request: axum::extract::Request| {
+            let (router, alive) = (current.get().cloned(), request.uri().path() == health);
+            async move {
+                match router {
+                    Some(router) => router
+                        .oneshot(request)
+                        .await
+                        .unwrap_or_else(|never| match never {}),
+                    None if alive => "OK".into_response(),
+                    None => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "waiting for another server to release the store",
+                    )
+                        .into_response(),
+                }
+            }
+        });
+        let server = listen(router, address, limits).await?;
+        tracing::info!(address = %server.address, "answering health checks during the wait");
+        Ok(Self { server, complete })
+    }
+    /// Use the complete server from the next request on.
+    pub fn complete(self, router: Router) -> Server {
+        let _ = self.complete.set(router);
+        tracing::info!(address = %self.server.address, "Switchboard listening");
+        self.server
+    }
+}
 pub async fn serve_with(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
+    let server = listen(router, address, limits).await?;
+    tracing::info!(address = %server.address, "Switchboard listening");
+    Ok(server)
+}
+async fn listen(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let (stop, rx) = oneshot::channel::<()>();
@@ -548,7 +597,6 @@ pub async fn serve_with(router: Router, address: SocketAddr, limits: &Limits) ->
         };
         tokio::join!(listener.run(stop_streams.clone()), stopping);
     });
-    tracing::info!(%address,"Switchboard listening");
     Ok(Server {
         address,
         stop,

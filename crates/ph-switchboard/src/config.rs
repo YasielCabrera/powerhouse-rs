@@ -210,6 +210,11 @@ pub struct ServerConfig {
     pub inspection_calls_per_minute: u32,
     pub drain_seconds: u64,
     pub request_seconds: u64,
+    /// How long a start waits for another server that has the store. 0 does
+    /// not wait. The default is 5 seconds more than `node.leaseMs`, so that
+    /// one start after a crash succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_wait_ms: Option<u64>,
     pub limits: ph_api::Limits,
     pub prefix: String,
 }
@@ -232,6 +237,7 @@ impl Default for ServerConfig {
             inspection_calls_per_minute: 6,
             drain_seconds: 30,
             request_seconds: 60,
+            lease_wait_ms: None,
             limits: Default::default(),
             prefix: String::new(),
         }
@@ -330,6 +336,10 @@ impl Default for Attachments {
     }
 }
 impl Config {
+    pub(crate) fn lease_wait(&self) -> std::time::Duration {
+        let default = self.node.lease_ms.saturating_add(5_000);
+        std::time::Duration::from_millis(self.server.lease_wait_ms.unwrap_or(default))
+    }
     /// Freeze deployment options for a desktop distribution. Resolve project
     /// drive names/icons on the build machine. Installed packages, data and
     /// listeners are assigned by the launcher on the destination machine.

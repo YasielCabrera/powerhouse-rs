@@ -367,6 +367,10 @@ pub trait Store: Send + Sync {
     async fn restore(&self, snapshot: Snapshot) -> Result<()>;
     async fn now_ms(&self) -> Result<u64>;
 
+    /// The stored lease, also after it has expired. None after a release.
+    async fn lease(&self, name: &str) -> Result<Option<Lease>> {
+        lease::read(self, name).await
+    }
     async fn acquire_lease(&self, name: &str, owner: &str, ttl_ms: u64) -> Result<Lease> {
         lease::acquire(self, name, owner, ttl_ms).await
     }
