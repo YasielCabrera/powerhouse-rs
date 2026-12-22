@@ -71,7 +71,7 @@ impl super::Node {
             ),
         )
         .await
-        .context("subscription setup deadline exceeded")??;
+        .map_err(|_| self.overdue("answer"))??;
         Ok(())
     }
     /// Drive notifications alongside the package's pending AsyncIterator.

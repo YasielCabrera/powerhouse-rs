@@ -277,6 +277,25 @@ fn workflow_limits(limits: &mut ph_workflow::Limits, read: Read<'_>) -> Result<(
     Ok(())
 }
 
+fn extension_limits(limits: &mut crate::ExtensionLimits, read: Read<'_>) -> Result<()> {
+    for (name, field) in [
+        ("PH_EXTENSION_CALL_SECONDS", &mut limits.call_seconds),
+        (
+            "PH_EXTENSION_PROCESSOR_SECONDS",
+            &mut limits.processor_seconds,
+        ),
+    ] {
+        *field = positive(read, name)?.or(*field);
+    }
+    if let Some(mb) = positive(read, "PH_EXTENSION_WORKER_MEMORY_MB")? {
+        limits.worker_memory_mb = Some(mb.try_into()?);
+    }
+    if let Some(bytes) = positive(read, "PH_EXTENSION_MAX_MESSAGE_BYTES")? {
+        limits.max_message_bytes = Some(bytes.try_into()?);
+    }
+    Ok(())
+}
+
 pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     // The name before PH_WORKFLOWS_SECRETS_MASTER_KEY. Without this check the
     // server would encrypt secrets with a key that the operator did not choose.
@@ -396,6 +415,7 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
         }
     }
     workflow_limits(&mut config.workflow_limits, read)?;
+    extension_limits(&mut config.extension_limits, read)?;
     if let Some(enabled) = boolean(read, "PH_PRIVACY_ENABLED")? {
         if enabled {
             config.privacy.get_or_insert_default();

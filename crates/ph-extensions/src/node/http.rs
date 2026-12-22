@@ -112,7 +112,7 @@ impl Node {
         }));
         let head = match tokio::time::timeout(self.0.options.timeout, rx.recv())
             .await
-            .context("HTTP response deadline exceeded")?
+            .map_err(|_| self.overdue("answer"))?
         {
             Some(Part::Headers(v)) => v,
             None => {

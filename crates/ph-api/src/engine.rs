@@ -505,6 +505,14 @@ impl Refusal {
             .find(|known| *known == code)?;
         Some(Self { code, message })
     }
+    /// Package code did not answer in its time.
+    pub fn timeout(message: String) -> Self {
+        let code = "TIMEOUT";
+        Self { code, message }
+    }
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -23,6 +23,7 @@ async function closeSubscription(stream) {
 let sequence = 0,
   component,
   graph,
+  kind,
   config;
 function send(packet) {
   // A reducer may be holding an Immer draft. Serialize it while the draft
@@ -377,6 +378,7 @@ async function initialize(req) {
   modelRuntime = installSourceLoader(entry, req.approvedSources);
   const module = await import(entry);
   component = select(module, req.export);
+  kind = req.kind;
   config = req.options ?? {};
   if (req.kind === "piece") {
     if (config.guardNetwork !== false)
@@ -583,6 +585,14 @@ function selectionSet(value) {
     })),
   };
 }
+/** Answer a request once. Its code can use no host service after that. */
+function finish(scope, answer) {
+  if (!scope.active) return;
+  send({ id: scope.id, ...answer });
+  scope.active = false;
+  active.delete(scope.id);
+  for (const [seq, pc] of pending) if (pc.id === scope.id) pending.delete(seq);
+}
 const input = parentPort ?? createInterface({ input: process.stdin });
 input.on(parentPort ? "message" : "line", (packet) => {
   const envelope = parentPort ? packet : JSON.parse(packet);
@@ -597,6 +607,11 @@ input.on(parentPort ? "message" : "line", (packet) => {
         if (pc.method === "http.read") pc.resolve(null);
         else pc.reject(new Error("Request cancelled"));
       }
+      // One slow request must not end the others, and a plugin never starts
+      // again. For other kinds the host ends the process, because the old call
+      // could still work while its next try runs.
+      if (["subgraph", "plugin"].includes(kind))
+        setTimeout(() => finish(scope, { error: "Request cancelled" }), 250);
     }
     return;
   }
@@ -632,18 +647,14 @@ input.on(parentPort ? "message" : "line", (packet) => {
       }
       if ([...pending.values()].some((item) => item.id === id))
         throw new Error("Unawaited service call");
-      send({ id, value: value ?? null });
+      finish(scope, { value: value ?? null });
     } catch (error) {
       const code = error?.extensions?.code;
-      send({
-        id,
-        error: String(error?.message ?? error).slice(0, 2048),
+      finish(scope, {
+        // The host shortens it after it replaced the values of variables.
+        error: String(error?.message ?? error).slice(0, 16384),
         code: typeof code === "string" ? code : undefined,
       });
-    } finally {
-      scope.active = false;
-      active.delete(id);
-      for (const [seq, pc] of pending) if (pc.id === id) pending.delete(seq);
     }
     if (envelope.request.method === "close") input.close();
   });

@@ -238,9 +238,9 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | --- | --- |
 | `process.env` | `PATH`, and the variables that the operator [lists for the package](operations.md#give-variables-to-a-package). Other variables of the server are `undefined`, where TypeScript shows all of them |
 | `console` and `ctx.logger` | [In the log of the server](operations.md#read-the-output-of-packages), with the name of the package. The logger of `document-model` reads its level from `LOG_LEVEL`, which the operator can list for the package |
-| Limits | A call may take 10 seconds, a process may use 256 MB of heap, and a message may have 16 MiB. A request may call the services of the host 4,096 times, where authorization checks do not count. Settings for them are not supported yet |
+| Limits | A call, the heap of a process and the size of a message have [limits that the operator can set](operations.md#limit-the-code-of-packages). A request may call the services of the host 4,096 times, where authorization checks do not count |
 | Subscriptions | Each open subscription of a package subgraph runs its own process. Sharing one process is not supported yet |
-| Errors | The message, and the codes `FORBIDDEN` and `UNAUTHENTICATED`. Other codes and `extensions` are not supported yet |
+| Errors | The message, and the codes `FORBIDDEN` and `UNAUTHENTICATED`. A call that ends at its limit gives `TIMEOUT`. Other codes and `extensions` are not supported yet |
 | Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
 
 #### Types that packages share

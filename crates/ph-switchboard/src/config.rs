@@ -48,6 +48,8 @@ pub struct Config {
     /// Package name to the variables of this server that its code can read.
     /// This holds names, never values.
     pub extension_environment: std::collections::BTreeMap<String, Vec<String>>,
+    /// Limits of each process of package code.
+    pub extension_limits: crate::ExtensionLimits,
     pub workflows: Vec<ph_workflow::Workflow>,
     /// An explicit host plugin can mount the runtime before any definitions
     /// are installed. Serving workflows always requires signed-in admins.
@@ -76,6 +78,7 @@ impl Default for Config {
             host_plugins: None,
             extension_databases: Default::default(),
             extension_environment: Default::default(),
+            extension_limits: Default::default(),
             workflows: vec![],
             workflow_runtime: None,
             workflow_oauth: None,

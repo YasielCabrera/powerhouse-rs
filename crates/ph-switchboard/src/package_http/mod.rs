@@ -391,11 +391,17 @@ async fn route(
             Ok(builder.body(body)?)
         }) {
         Ok(response) => response,
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error":"Internal server error"})),
-        )
-            .into_response(),
+        Err(error) => match error.downcast_ref::<ph_api::Refusal>() {
+            Some(late) if late.code() == "TIMEOUT" => {
+                let body = json!({"error":late.to_string(),"code":late.code()});
+                (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
+            }
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":"Internal server error"})),
+            )
+                .into_response(),
+        },
     }
 }
 

@@ -190,7 +190,7 @@ impl Pipeline {
             let (package, index) = available
                 .get(module)
                 .with_context(|| format!("missing approved plugin module {module}"))?;
-            let options = provision.options(&package.name)?;
+            let options = provision.options(&package.name, "plugin")?;
             let mut entry = PackageEntry::approved(package.clone(), *index)?;
             if let Some(settings) = settings {
                 entry = entry.plugin_config(settings)?;

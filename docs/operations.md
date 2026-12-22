@@ -305,6 +305,26 @@ The log has everything that package code writes to its console, line by line:
 - A process can write 500 lines at once and then 100 lines per second. The log reports once that a part is missing. The package never waits for the log.
 - Output of workflow pieces is not in the log, because a piece has the credentials of a connection.
 
+### Limit the code of packages
+
+Each export of a package runs in its own Node process, and each open subscription in one more. TypeScript has no limits for this code. Set the limits of each process in `extensionLimits`, or with a variable:
+
+| `extensionLimits` | Variable | Default | Applies to |
+| --- | --- | --- | --- |
+| `callSeconds` | `PH_EXTENSION_CALL_SECONDS` | `server.requestSeconds`, 60 | One call of a resolver, a route or a plugin hook, and one run of a job. From 1 to 3,600 |
+| `processorSeconds` | `PH_EXTENSION_PROCESSOR_SECONDS` | 20 | One operation in a processor. A batch has this time for each of its operations, up to 5 minutes or one longer operation. After a crash of the server, a processor continues when this time and 10 seconds are over |
+| `workerMemoryMb` | `PH_EXTENSION_WORKER_MEMORY_MB` | 256 | The JavaScript heap. From 128 to 65,536 |
+| `maxMessageBytes` | `PH_EXTENSION_MAX_MESSAGE_BYTES` | 16 MiB | One message between the server and the process, such as the answer of a resolver. From 1 MiB to 256 MiB |
+
+An invalid value stops startup.
+
+- **A call that takes too long** gets an error with the code `TIMEOUT`, and a package route gives status 504. The log names the package. The request itself ends after `server.requestSeconds`, so also raise that setting for a slower resolver.
+- After the limit, `ctx.signal` is aborted and the call can use no service of the host. Other calls of the package continue. If the code does not let go, for example in an endless loop, the server ends the process and starts a new one for the next call. It always ends the process of a late processor, job or piece, so that the old call cannot run beside its next try.
+- **A process that needs too much memory** ends. The log names the package and `workerMemoryMb`, and the next call starts a new process.
+- The process of a **host plugin** never starts again on its own. Restart the server after it ended.
+- One process runs at most 128 calls at a time.
+- A process has at least 2 minutes to load its package.
+
 ### Addresses, browsers and proxies
 
 These settings decide who can reach a server and which address it gives to clients. They apply to GraphQL, WebSockets, event streams, MCP, attachments and package routes.
@@ -482,7 +502,7 @@ Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORK
 | `PH_WORKFLOWS_POLL_INTERVAL_MS` | `pollIntervalMs` | 1 minute |
 | `PH_WORKFLOWS_WEBHOOK_RECONCILE_MS` | `webhookReconcileMs` | 15 minutes |
 | `PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS` | `webhookTimeoutMs` | 30 seconds |
-| `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workerMemoryMb` | Node's own limit |
+| `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workerMemoryMb` | [`extensionLimits.workerMemoryMb`](#limit-the-code-of-packages) |
 | `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `allowAddresses` | None |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
 

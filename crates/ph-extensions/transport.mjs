@@ -36,7 +36,9 @@ function run(source) {
     } else worker.postMessage(packet);
   });
   input.on("close", () => worker.terminate());
+  let outOfMemory = false;
   worker.on("error", (error) => {
+    outOfMemory = error?.code === "ERR_WORKER_OUT_OF_MEMORY";
     const text = "\n" + inspect(error).slice(0, 65536).replaceAll("\x01", "");
     try {
       writeSync(2, text.replaceAll("\n", "\n\x01e") + "\n");
@@ -45,6 +47,6 @@ function run(source) {
   worker.on("exit", (code) => {
     port1.close();
     input.close();
-    process.exitCode = code;
+    process.exitCode = outOfMemory ? 134 : code;
   });
 }
