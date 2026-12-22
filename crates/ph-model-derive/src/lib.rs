@@ -66,33 +66,31 @@ fn check_options(options: &[Meta], allowed: &[&str]) -> syn::Result<()> {
     Ok(())
 }
 
-fn primitive_default(options: &[Meta]) -> syn::Result<Option<&Expr>> {
+/// The expression of `default = ...`. The contract checks its value.
+fn default_value(options: &[Meta]) -> syn::Result<Option<&Expr>> {
     let Some(option) = options.iter().find(|opt| opt.path().is_ident("default")) else {
         return Ok(None);
     };
-    if let Meta::NameValue(pair) = option {
-        match &pair.value {
-            Expr::Lit(literal)
-                if matches!(
-                    literal.lit,
-                    Lit::Bool(_) | Lit::Int(_) | Lit::Float(_) | Lit::Str(_)
-                ) =>
-            {
-                return Ok(Some(&pair.value));
-            }
-            Expr::Unary(negative)
-                if matches!(negative.op, syn::UnOp::Neg(_))
-                    && matches!(negative.expr.as_ref(),Expr::Lit(literal) if matches!(literal.lit,Lit::Int(_)|Lit::Float(_))) =>
-            {
-                return Ok(Some(&pair.value));
-            }
-            _ => {}
-        }
+    match option {
+        Meta::NameValue(pair) => Ok(Some(&pair.value)),
+        _ => Err(syn::Error::new_spanned(
+            option,
+            "expected ph(default = value)",
+        )),
     }
-    Err(syn::Error::new_spanned(
-        option,
-        "expected a string, boolean or numeric input default",
-    ))
+}
+
+/// The types of `key(TypeA, TypeB)`.
+fn listed(options: &[Meta], key: &str) -> syn::Result<Vec<syn::Type>> {
+    let Some(option) = options.iter().find(|opt| opt.path().is_ident(key)) else {
+        return Ok(vec![]);
+    };
+    let Meta::List(list) = option else {
+        let message = format!("expected ph({key}(Type))");
+        return Err(syn::Error::new_spanned(option, message));
+    };
+    let types = list.parse_args_with(Punctuated::<syn::Type, Token![,]>::parse_terminated)?;
+    Ok(types.into_iter().collect())
 }
 
 fn rename(
@@ -143,26 +141,19 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             };
             check_options(
                 &options,
-                &["name", "description", "interface", "implements"],
+                &[
+                    "name",
+                    "description",
+                    "interface",
+                    "implements",
+                    "auxiliary",
+                ],
             )?;
             let interface = options
                 .iter()
                 .any(|option| option.path().is_ident("interface"));
-            let mut interfaces = Vec::new();
-            for option in &options {
-                if let Meta::List(list) = option
-                    && list.path.is_ident("implements")
-                {
-                    interfaces.extend(
-                        list.parse_args_with(Punctuated::<syn::Type, Token![,]>::parse_terminated)?,
-                    );
-                } else if option.path().is_ident("implements") {
-                    return Err(syn::Error::new_spanned(
-                        option,
-                        "expected ph(implements(InterfaceType))",
-                    ));
-                }
-            }
+            let interfaces = listed(&options, "implements")?;
+            let auxiliary = listed(&options, "auxiliary")?;
             let mut entries = Vec::new();
             let mut apply_defaults = Vec::new();
             for field in &fields.named {
@@ -195,9 +186,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 let field_description = optional_text(&options, "description")?;
                 let deprecated = optional_text(&options, "deprecated")?;
                 let scalar = attr(&options, "scalar")?;
-                let field_default = primitive_default(&options)?.map(|value| {
+                let field_default = default_value(&options)?.map(|value| {
                     apply_defaults.push(quote! {
-                        object.entry(#key).or_insert_with(||::ph_model::json!(#value));
+                        ::ph_model::fill_default::<#ty>(object,#key,||::ph_model::json!(#value));
                     });
                     quote! {
                         if usage == ::ph_model::Usage::Input {
@@ -230,6 +221,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     const INTERFACE:bool=#interface;
                     fn interfaces(types:&mut ::ph_model::TypeSet)->Vec<::ph_model::Value>{
                         vec![#(<#interfaces as ::ph_model::ModelType>::reference(types,::ph_model::Usage::State)),*]
+                    }
+                    fn auxiliary(types:&mut ::ph_model::TypeSet){
+                        #(<#auxiliary as ::ph_model::ModelType>::reference(types,::ph_model::Usage::State);)*
                     }
                     fn fields(types:&mut ::ph_model::TypeSet,usage: ::ph_model::Usage)->Vec<::ph_model::Value>{
                         vec![#(#entries),*]

@@ -1,4 +1,4 @@
-use crate::{ModelError, Result, Value, catch_host, json};
+use crate::{ModelError, Result, Value, catch_host, json, types::runs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use unicode_normalization::is_nfc;
@@ -55,6 +55,24 @@ pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("expected nonempty {key}")))
 }
 
+/// GraphQL has no form for an object with other keys.
+fn literal_names(value: &Value) -> Result<()> {
+    let printable = |key: &str| {
+        !key.is_empty()
+            && !key.as_bytes()[0].is_ascii_digit()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    match value {
+        Value::Array(items) => items.iter().try_for_each(literal_names),
+        Value::Object(fields) => fields.iter().try_for_each(|(key, value)| {
+            if !printable(key) {
+                return Err(invalid(format!("key {key:?} is not a GraphQL name")));
+            }
+            literal_names(value)
+        }),
+        _ => Ok(()),
+    }
+}
 pub(crate) fn name(s: &str) -> Result<()> {
     if s.is_empty()
         || s.starts_with("__")
@@ -507,9 +525,8 @@ impl Contract {
             _ => Err(invalid(format!("unresolved type {ty}"))),
         }
     }
-    /// The Rust derive emits only the primitive and enum defaults that an
-    /// operation validator applies at execution. Other GraphQL literals in
-    /// imported declarations are validated by their own compiler.
+    /// The rules of TypeScript for the defaults of a model. Imported
+    /// declarations are checked by their own compiler.
     pub(crate) fn validate_authored_defaults(&self, spec: &Value) -> Result<()> {
         let nested = self.types.values().filter(|ty| ty["kind"] == "input");
         let roots = self
@@ -521,25 +538,115 @@ impl Contract {
                 let Some(value) = item.get("defaultValue") else {
                     continue;
                 };
-                let reference = &item["type"];
                 let key = field(item, "key")?;
-                if reference["kind"] == "list"
-                    || !(value.is_string() || value.is_boolean() || value.is_number())
-                    || (reference["name"] == "Int"
-                        && value.as_i64().and_then(|n| i32::try_from(n).ok()).is_none())
-                {
-                    return Err(invalid(format!("invalid primitive defaultValue for {key}")));
+                self.check_default(&item["type"], value)
+                    .map_err(|error| match error {
+                        ModelError::Invalid(why) => {
+                            invalid(format!("invalid defaultValue for {key}: {why}"))
+                        }
+                        error => error,
+                    })?;
+                if self.builds_itself(record, item) {
+                    return Err(invalid(format!(
+                        "invalid defaultValue for {key}: it builds input {} from itself",
+                        record["name"]
+                    )));
                 }
-                self.validate_value(
-                    reference,
-                    value,
-                    &format!("defaultValue for {key}"),
-                    0,
-                    &mut vec![],
-                )?;
             }
         }
         Ok(())
+    }
+    fn check_default(&self, ty: &Value, value: &Value) -> Result<()> {
+        if value.is_null() {
+            if ty["required"] == true {
+                return Err(invalid("null is not accepted by a required field"));
+            }
+            return Ok(());
+        }
+        if ty["kind"] == "list" {
+            // GraphQL turns a single value into a list.
+            let one = std::slice::from_ref(value);
+            let mut items = value.as_array().map_or(one, Vec::as_slice).iter();
+            return items.try_for_each(|item| self.check_default(&ty["item"], item));
+        }
+        let target = field(ty, "name")?;
+        let input = self.types.get(target).filter(|t| t["kind"] == "input");
+        let Some(input) = input else {
+            let number = value.as_i64().and_then(|n| i32::try_from(n).ok());
+            if target == "Int" && number.is_none() {
+                return Err(invalid(format!("{value} is not a signed 32-bit integer")));
+            }
+            literal_names(value)?;
+            // GraphQL turns the integer into a text.
+            let text = (target == "ID" && value.is_i64()).then(|| Value::from(value.to_string()));
+            let mut checks = vec![];
+            let value = text.as_ref().unwrap_or(value);
+            self.validate_value(ty, value, "value", 0, &mut checks)?;
+            return self.validate_package("value", &checks);
+        };
+        let Some(object) = value.as_object() else {
+            return Err(invalid(format!("{value} is not an object for {target}")));
+        };
+        let fields = list(input, "fields")?;
+        for (key, value) in object {
+            let placeholder = fields.is_empty() && key == "_empty";
+            if placeholder && (value.is_null() || value.is_boolean()) {
+                continue;
+            }
+            if !fields.iter().any(|f| f["key"] == *key) {
+                return Err(invalid(format!("{key} is not declared on {target}")));
+            }
+        }
+        for f in fields {
+            let key = field(f, "key")?;
+            match object.get(key) {
+                Some(value) => self.check_default(&f["type"], value)?,
+                None if f["type"]["required"] == true && f.get("defaultValue").is_none() => {
+                    return Err(invalid(format!("{target} needs the field {key}")));
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+    /// The input types that a default holds an object of.
+    fn default_objects<'a>(&'a self, ty: &Value, value: &Value, found: &mut Vec<&'a Value>) {
+        if ty["kind"] == "list" {
+            let one = std::slice::from_ref(value);
+            for item in value.as_array().map_or(one, Vec::as_slice) {
+                self.default_objects(&ty["item"], item, found);
+            }
+            return;
+        }
+        let input = ty["name"].as_str().and_then(|name| self.types.get(name));
+        let (Some(input), Some(object)) = (input, value.as_object()) else {
+            return;
+        };
+        if input["kind"] == "input" {
+            found.push(input);
+            for f in input["fields"].as_array().into_iter().flatten() {
+                if let Some(value) = f["key"].as_str().and_then(|key| object.get(key)) {
+                    self.default_objects(&f["type"], value, found);
+                }
+            }
+        }
+    }
+    /// GraphQL servers never finish the schema of such a type.
+    fn builds_itself(&self, owner: &Value, field: &Value) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![];
+        self.default_objects(&field["type"], &field["defaultValue"], &mut pending);
+        while let Some(input) = pending.pop() {
+            if input["name"] == owner["name"] {
+                return true;
+            }
+            if seen.insert(input["name"].as_str()) {
+                for f in input["fields"].as_array().into_iter().flatten() {
+                    self.default_objects(&f["type"], &f["defaultValue"], &mut pending);
+                }
+            }
+        }
+        false
     }
 
     pub fn validate_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<()> {
@@ -614,9 +721,8 @@ impl Contract {
         }
         for f in fields {
             let key = field(f, "key")?;
-            let default = f.get("defaultValue").filter(|v| {
-                f["type"]["kind"] != "list" && (v.is_number() || v.is_boolean() || v.is_string())
-            });
+            let default = f.get("defaultValue");
+            let default = default.filter(|v| runs(f["type"]["kind"] == "list", v));
             let data = obj.get(key).or(default).unwrap_or(&Value::Null);
             self.validate_value(
                 &f["type"],

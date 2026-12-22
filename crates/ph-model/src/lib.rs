@@ -24,6 +24,8 @@ pub use ph_model_derive::ModelType;
 pub use registry::{Registry, family};
 pub use scalar::{Representation, Scalar};
 pub use serde_json::{Value, json};
+#[doc(hidden)]
+pub use types::fill_default;
 pub use types::{ModelType, Record, TypeSet, Usage, compact_type};
 
 use serde::{Deserialize, Serialize};

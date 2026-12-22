@@ -102,8 +102,13 @@ impl Types<'_> {
             return Ok(text(v, "")?.into());
         }
         if let Some(obj) = v.as_object() {
-            let entries = obj
-                .iter()
+            // A JSON object here has no order. Authors write the declared one.
+            let position =
+                |key: &str| fields(&definition["fields"]).position(|field| field["name"] == key);
+            let mut entries: Vec<_> = obj.iter().collect();
+            entries.sort_by_key(|(key, _)| position(key).unwrap_or(usize::MAX));
+            let entries = entries
+                .into_iter()
                 .map(|(key, value)| {
                     let name = super::identifier(key)?;
                     let ty = fields(&definition["fields"])
