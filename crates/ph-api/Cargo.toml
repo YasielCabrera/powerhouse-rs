@@ -42,3 +42,4 @@ ph-examples = {path="../ph-examples"}
 ph-sync-graphql = {path="../ph-sync-graphql"}
 ph-sprint-example = { path = "../ph-sprint-example" }
 ph-system-models = { path = "../ph-system-models" }
+tokio-tungstenite = "0.29"
