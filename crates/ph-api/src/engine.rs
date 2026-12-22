@@ -147,6 +147,7 @@ impl ApiBuilder {
             1,
             Default::default(),
             &self.host.reactor.registry(),
+            &self.host.limits,
         )?;
         Ok(Api {
             host: self.host,
@@ -316,7 +317,8 @@ impl Api {
             }
             graphs.insert(name, graph);
         }
-        let replacement = Compiled::new(graphs, revision + 1, lifetimes, registry)?;
+        let replacement =
+            Compiled::new(graphs, revision + 1, lifetimes, registry, &self.host.limits)?;
         Ok(GraphChange {
             target: self.compiled.clone(),
             replacement,
@@ -331,7 +333,9 @@ impl Compiled {
         revision: u64,
         mut lifetimes: Lifetimes,
         registry: &ph_model::Registry,
+        limits: &crate::Limits,
     ) -> Result<Self> {
+        let cost = limits.max_query_cost;
         lifetimes.retain(|route, _| graphs.contains_key(route));
         for route in graphs.keys() {
             lifetimes.entry(route.clone()).or_default();
@@ -342,11 +346,14 @@ impl Compiled {
                 .document_catalog()
                 .then(|| crate::discovery::Discovery::new(g.as_ref(), registry))
                 .transpose()?;
-            schemas.insert(route.clone(), compile([g.clone()], &lifetimes, discovery)?);
+            schemas.insert(
+                route.clone(),
+                compile([g.clone()], &lifetimes, discovery, cost)?,
+            );
         }
         schemas.insert(
             String::new(),
-            compile(graphs.values().cloned(), &lifetimes, None)?,
+            compile(graphs.values().cloned(), &lifetimes, None, cost)?,
         );
         Ok(Self {
             graphs,
@@ -632,6 +639,7 @@ fn compile(
     graphs: impl IntoIterator<Item = Arc<dyn Subgraph>>,
     lifetimes: &Lifetimes,
     discovery: Option<crate::discovery::Discovery>,
+    max_cost: u64,
 ) -> Result<gql::Schema> {
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
     let mut catalog = Catalog::default();
@@ -698,7 +706,8 @@ fn compile(
             .contains_key("Subscription")
             .then_some("Subscription"),
     )
-    .extension(crate::weight::QueryWeight)
+    .extension(crate::weight::QueryWeight { max_cost })
+    .extension(crate::pace::Pace)
     .extension(crate::paths::Paths)
     .extension(crate::unions::UnionFragments)
     .limit_depth(32)

@@ -201,9 +201,13 @@ impl Connection {
             .reserve()
             .await
             .context("extension disconnected")?;
+        // The HTTP route has already limited its own body. A webhook sends it
+        // twice, as base64 and parsed, where an escape takes up to six bytes.
+        let text = |value: &Value| value.as_str().map_or(0, str::len);
+        let limit = self.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
         let mut frame =
             serde_json::to_vec(&json!({"id":id,"request":request,"user":subject,"write":write}))?;
-        ensure!(frame.len() < self.limit, "extension request too large");
+        ensure!(frame.len() < limit, "extension request too large");
         frame.push(b'\n');
         {
             let mut routes = lock(&self.routes);

@@ -179,6 +179,42 @@ A TypeScript setting with no Rust counterpart logs a warning at startup that nam
 
 **Match the reorder limit in a mixed fleet.** TypeScript refuses a late edit that would reorder more than 1,000 operations. Rust accepts up to 50,000 by default. Set `node.maxRewind` to the TypeScript peers' limit, or raise theirs. Otherwise Rust can accept an edit that those peers refuse.
 
+### Request limits
+
+`server.limits` in the Switchboard settings bounds what one client can ask for. An omitted setting keeps its default, which leaves room for TypeScript clients, large sync pushes and Connect:
+
+| `server.limits` | Default | Applies to |
+| --- | --- | --- |
+| `maxBodyBytes` | 50 MiB, as in TypeScript | GraphQL and MCP requests. It is also the most that a package route or webhook can declare as its own `maxBodyBytes`. A route that asks for more stops startup with an error that names this setting. The highest value is 256 MiB |
+| `routeBodyBytes` | None | Another body limit for one GraphQL path without the mount prefix, such as `{"/graphql/r": 104857600}` for sync pushes |
+| `maxMessageBytes` | 50 MiB | One WebSocket message |
+| `maxConnections` | 1,024 | Open connections. When all are taken, the server closes the connection that has waited longest without a request. Requests, event streams and WebSockets in progress are never closed for this. Event streams and WebSockets can take seven eighths of the places. The next one gets status 503 with the code `TOO_MANY_STREAMS` |
+| `headerSeconds` | 60, as in Node | The time to send a complete request header, and the time an idle connection stays open |
+| `maxSubscriptions` | 256 | Operations that run at once on one WebSocket. The next one gets a `TOO_MANY_SUBSCRIPTIONS` error |
+| `maxRunningQueries` | 64 | Queries and mutations of one caller that run at once. More wait in line. A caller is a signed-in address, or else a client IP address |
+| `maxQueryCost` | 1,000,000 | The estimated work of one operation. See below |
+
+Other limits have their own place:
+
+| Limit | Setting or fixed value |
+| --- | --- |
+| Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60 |
+| Attachment size | `attachments.maxBytes`, 256 MiB |
+| Workflow webhook body | `workflowLimits.inputBytes` |
+| Package route without `maxBodyBytes` | 1 MiB, as in TypeScript. Routes with `body: "stream"` have no limit |
+| Actions in one MCP call | 256 |
+| Actions in one job | 4,096 actions and 64 MiB. A package model runs in a worker that accepts less: 16 MiB in Node, 8 MiB in QuickJS and WebAssembly |
+| Selected fields in one query, with fragments expanded | 20,000 |
+| Text of one query | 1,000,000 tokens. Send large values as variables |
+| Copies of large arguments in one query | 64 MiB |
+| Nested selections in one query, counted through fragments | 64, and 32 levels of fields |
+
+The server estimates the cost of an operation before it runs any field. A plain field costs 1. A field that calls a resolver costs 100. A list costs 2,000, plus the cost of one row for each row in the page. The page size comes from `paging.limit`, `limit` or `first`, and is 100 when the query does not set it or sets it to 0. `documentOperations` returns every operation when the query sets no page size, but still counts as 100 rows, because TypeScript clients ask for it that way. About 450 small listings fit in one request, and so does one page of 10,000 documents with 90 fields each. A query over a limit gets a `QUERY_TOO_COMPLEX` error.
+
+A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. A request that takes too long gets status 504 and the code `REQUEST_TIMEOUT`. Both have a JSON body. On a WebSocket or event stream, the same code arrives as a GraphQL error.
+
+**Put a reverse proxy in front of a public server.** These limits protect one process from a few careless or hostile clients. They do not stop many addresses at once. Let the proxy end TLS, buffer slow requests and limit the request rate per address. Behind a proxy, set `trustForwardedHeaders` so that anonymous callers are told apart by the last address in `X-Forwarded-For`. Otherwise all of them share one line. Keep the process's open-file limit well above `maxConnections`, because the store and package workers need files too.
+
 ### Direct S3 uploads
 
 A deployment using the TypeScript S3 settings sets `PH_ATTACHMENT_STORAGE=s3` and provides `PH_ATTACHMENT_S3_BUCKET`, `PH_ATTACHMENT_S3_ENDPOINT`, `PH_ATTACHMENT_S3_REGION`, `PH_ATTACHMENT_S3_ACCESS_KEY_ID` and `PH_ATTACHMENT_S3_SECRET_ACCESS_KEY`. Keep credentials in a secret manager. Optional settings include `PH_ATTACHMENT_S3_FORCE_PATH_STYLE`, `S3_ATTACHMENT_PREFIX`, `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` and `PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS`. Use the normal `ph-switchboard` build with the `s3` feature and configure any required bucket CORS policy for the chosen browser origins.

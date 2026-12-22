@@ -338,9 +338,12 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
     let max_body = policy["maxBodyBytes"]
         .as_u64()
         .unwrap_or(DEFAULT_BODY as u64)
-        .min(MAX_BODY as u64) as usize;
+        .min(web.host.limits.max_body_bytes as u64) as usize;
+    let Some(stream) = ph_api::within_limit(&parts.headers, stream, max_body).await else {
+        return Ok(too_large());
+    };
     let Ok(raw) = to_bytes(stream, max_body).await else {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+        return Ok(too_large());
     };
     let mut extra = String::new();
     let headers = &parts.headers;

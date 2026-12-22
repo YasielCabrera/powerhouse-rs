@@ -124,6 +124,11 @@ pub struct Host {
     pub public_origin: Option<String>,
     /// Only enable behind a proxy which overwrites the forwarded headers.
     pub trust_forwarded_headers: bool,
+    pub limits: Arc<crate::Limits>,
+    /// Ends a query or mutation on a WebSocket or an event stream. The HTTP
+    /// server applies the same time to ordinary requests itself.
+    pub request_timeout: Option<std::time::Duration>,
+    pub(crate) callers: crate::limits::Callers,
     permissions: Permissions,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -159,6 +164,9 @@ impl Host {
             prefix: String::new(),
             public_origin: None,
             trust_forwarded_headers: false,
+            limits: Default::default(),
+            request_timeout: None,
+            callers: Default::default(),
             permissions,
             policy_lock: Arc::default(),
         }

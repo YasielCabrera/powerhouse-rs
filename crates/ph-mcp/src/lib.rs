@@ -301,7 +301,7 @@ pub fn router(host: Host, options: Options) -> Router {
     let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        .with_max_request_body_bytes(1_048_576)
+        .with_max_request_body_bytes(host.limits.max_body_bytes)
         .with_allowed_origins(host.origins.clone())
         .enforce_origin_validation()
         .with_cancellation_token(host.shutdown.child_token());

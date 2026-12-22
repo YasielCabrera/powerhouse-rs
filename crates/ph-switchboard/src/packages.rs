@@ -207,6 +207,7 @@ impl Packages {
         running.http = Arc::new(package_http::Catalog::from_nodes(
             &running.nodes,
             &running.graphs,
+            self.0.host.limits.max_body_bytes,
         )?);
         ensure!(
             self.0

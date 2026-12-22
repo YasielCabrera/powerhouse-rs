@@ -85,6 +85,8 @@ pub struct Config {
     pub observer: Option<Arc<dyn Observer>>,
     pub max_rewind: usize,
     pub max_actions: usize,
+    /// The actions of one job as JSON. Leave room for the envelope around the
+    /// largest request body that a server accepts.
     pub max_job_bytes: usize,
     pub queue_capacity: usize,
     pub executors: usize,
@@ -101,7 +103,7 @@ impl Default for Config {
             observer: None,
             max_rewind: 50_000,
             max_actions: 4096,
-            max_job_bytes: 16 * 1024 * 1024,
+            max_job_bytes: 64 * 1024 * 1024,
             queue_capacity: 8192,
             executors: scheduler::default_limit(),
             projection_worker: false,

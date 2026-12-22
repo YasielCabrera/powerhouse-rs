@@ -84,6 +84,7 @@ pub struct ServerConfig {
     pub inspection_admin: bool,
     pub drain_seconds: u64,
     pub request_seconds: u64,
+    pub limits: ph_api::Limits,
     pub prefix: String,
 }
 impl Default for ServerConfig {
@@ -103,6 +104,7 @@ impl Default for ServerConfig {
             inspection_admin: false,
             drain_seconds: 30,
             request_seconds: 60,
+            limits: Default::default(),
             prefix: String::new(),
         }
     }
@@ -354,6 +356,7 @@ impl Config {
             (1..=3600).contains(&s.drain_seconds) && (1..=3600).contains(&s.request_seconds),
             "invalid deadline"
         );
+        s.limits.validate()?;
         ensure!(
             s.prefix.is_empty()
                 || s.prefix.starts_with('/')

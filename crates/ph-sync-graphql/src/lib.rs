@@ -15,7 +15,8 @@ use std::{sync::Arc, time::Duration};
 pub const POLL: &str = include_str!("operations.graphql");
 pub const TOUCH: &str = "mutation Touch($input: TouchChannelInput!) {touchChannel(input:$input){success ackOrdinal manifest}}";
 pub const PUSH: &str = "mutation Push($envelopes:[SyncEnvelopeInput!]!, $peerManifestRevision:String){pushSyncEnvelopes(envelopes:$envelopes,peerManifestRevision:$peerManifestRevision)}";
-const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Room for one operation of the largest job, with its envelope and escapes.
+const MAX_BODY: usize = 128 * 1024 * 1024;
 type Credentials = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 mod discovery;
 pub use discovery::DriveInfo;

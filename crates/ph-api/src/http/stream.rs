@@ -14,7 +14,8 @@ use futures::{
     stream::{BoxStream, once},
 };
 use ph_sdk::CancellationToken;
-use std::{any::TypeId, convert::Infallible, sync::Arc, time::Duration};
+use std::{any::TypeId, sync::Arc};
+use tokio::sync::Semaphore;
 
 #[derive(Clone)]
 pub(super) struct Stop(pub CancellationToken);
@@ -24,9 +25,22 @@ pub(super) struct Stop(pub CancellationToken);
 #[derive(Clone)]
 pub(super) struct Live {
     pub api: Api,
-    pub route: String,
+    route: String,
+    client: Arc<Client>,
+    /// Places for operations on this connection.
+    places: Arc<Semaphore>,
 }
-fn failure(message: &'static str) -> Payload {
+impl Live {
+    pub fn new(api: Api, route: &str, client: Client) -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(api.host.limits.max_subscriptions)),
+            route: route.to_owned(),
+            client: Arc::new(client),
+            api,
+        }
+    }
+}
+fn problem(message: &'static str) -> Payload {
     Payload::from_errors(vec![ServerError::new(message, None)])
 }
 impl Api {
@@ -54,7 +68,7 @@ impl Api {
                 && selected.next().is_none(),
             "expected a single GraphQL subscription"
         );
-        Ok(run(self.schema(route)?, self, identity, request))
+        Ok(run(self.schema(route)?, self, identity, request, None))
     }
 }
 impl Executor for Live {
@@ -62,7 +76,7 @@ impl Executor for Live {
         self.api
             .execute(&self.route, Identity::default(), request)
             .await
-            .unwrap_or_else(|_| failure("SUBGRAPH_NOT_FOUND"))
+            .unwrap_or_else(|_| problem("SUBGRAPH_NOT_FOUND"))
     }
     fn execute_stream(
         &self,
@@ -74,11 +88,28 @@ impl Executor for Live {
             .and_then(|d| d.get(&TypeId::of::<Identity>()))
             .and_then(|v| v.downcast_ref::<Identity>())
         else {
-            return once(async { failure("UNAUTHENTICATED") }).boxed();
+            return once(async { problem("UNAUTHENTICATED") }).boxed();
+        };
+        let Ok(place) = self.places.clone().try_acquire_owned() else {
+            let limit = self.api.host.limits.max_subscriptions;
+            let refused = crate::weight::refusal(
+                format!("This connection already runs {limit} operations."),
+                "TOO_MANY_SUBSCRIPTIONS",
+                None,
+            );
+            return once(async { Payload::from_errors(vec![refused]) }).boxed();
         };
         match self.api.schema(&self.route) {
-            Ok(schema) => run(schema, &self.api, identity.clone(), request),
-            Err(_) => once(async { failure("SUBGRAPH_NOT_FOUND") }).boxed(),
+            Ok(schema) => {
+                let client = Some(self.client.clone());
+                run(schema, &self.api, identity.clone(), request, client)
+                    .map(move |event| {
+                        let _held = &place;
+                        event
+                    })
+                    .boxed()
+            }
+            Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
         }
     }
 }
@@ -86,30 +117,59 @@ fn run(
     schema: async_graphql::dynamic::Schema,
     api: &Api,
     identity: Identity,
-    request: Request,
+    mut request: Request,
+    client: Option<Arc<Client>>,
 ) -> BoxStream<'static, Payload> {
     let signed = identity.claims().is_some();
     let ctx = api.host.request(identity);
     let shutdown = api.host.shutdown.clone();
     async_stream::stream!{
-        if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield failure("UNAUTHENTICATED");return;}
+        if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");return;}
+        // A subscription holds its connection's place. Only other operations
+        // count as running queries.
+        let once=!subscribes(&mut request);
+        let limit=ctx.host.request_timeout.filter(|_|once);
+        let mut deadline=std::pin::pin!(tokio::time::sleep(limit.unwrap_or_default()));
+        let _running=match &client{
+            Some(client) if once=>tokio::select!{
+                place=client.enter(&ctx.host,&ctx.identity)=>place,
+                _=&mut deadline,if limit.is_some()=>{yield late(limit);return;}
+            },
+            _=>None,
+        };
         let mut events=schema.execute_stream(request.data(ctx.clone()));
         let mut check=tokio::time::interval_at(tokio::time::Instant::now()+Duration::from_secs(1),Duration::from_secs(1));
         loop{
             tokio::select!{
                 biased;
                 _=shutdown.cancelled()=>break,
+                _=&mut deadline,if limit.is_some()=>{yield late(limit);break;}
                 _=check.tick(),if signed=>{
-                    if ctx.host.admit(&ctx.identity).await.is_err(){yield failure("UNAUTHENTICATED");break;}
+                    if ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");break;}
                 }
                 next=events.next()=>{
                     let Some(event)=next else{break};
-                    if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield failure("UNAUTHENTICATED");break;}
+                    if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");break;}
                     yield event;
                 }
             }
         }
     }.boxed()
+}
+fn late(limit: Option<Duration>) -> Payload {
+    let message = too_slow(limit.unwrap_or_default());
+    Payload::from_errors(vec![crate::weight::refusal(
+        message,
+        "REQUEST_TIMEOUT",
+        None,
+    )])
+}
+fn subscribes(request: &mut Request) -> bool {
+    crate::weight::parse(request).is_ok_and(|doc| {
+        doc.operations
+            .iter()
+            .all(|(_, op)| op.node.ty == OperationType::Subscription)
+    })
 }
 fn accepts(headers: &HeaderMap) -> bool {
     headers
@@ -132,14 +192,15 @@ fn accepts(headers: &HeaderMap) -> bool {
 async fn stream(
     api: Api,
     route: &str,
+    client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     if !accepts(&headers) {
         return denial(StatusCode::NOT_ACCEPTABLE, "EXPECTED_EVENT_STREAM");
     }
-    let identity = match authenticate(&api, &headers, &request, route, "/stream").await {
+    let identity = match authenticate(&api, &headers, &mut request, route, "/stream").await {
         Ok(i) => i,
         Err(response) => return response,
     };
@@ -147,7 +208,7 @@ async fn stream(
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
     let lifetime = stop.map(|Extension(Stop(token))| token).unwrap_or_default();
-    let mut events = run(schema, &api, identity, request)
+    let mut events = run(schema, &api, identity, request, Some(Arc::new(client)))
         .take_until(lifetime.cancelled_owned())
         .boxed();
     let stream = async_stream::stream! {
@@ -172,25 +233,28 @@ async fn stream(
 }
 pub(super) async fn post(
     State(api): State<Api>,
+    client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Response {
-    stream(api, "", stop, headers, request).await
+    stream(api, "", client, stop, headers, request).await
 }
 pub(super) async fn graph_post(
     State(api): State<Api>,
     Path(route): Path<String>,
+    client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Response {
-    stream(api, &route, stop, headers, request).await
+    stream(api, &route, client, stop, headers, request).await
 }
 
 async fn query(
     api: Api,
     route: &str,
+    client: Client,
     headers: HeaderMap,
     raw: Option<String>,
     sse: bool,
@@ -229,40 +293,44 @@ async fn query(
         return denial(StatusCode::METHOD_NOT_ALLOWED, "MUTATION_REQUIRES_POST");
     }
     if sse {
-        stream(api, route, stop, headers, request).await
+        stream(api, route, client, stop, headers, request).await
     } else {
-        execute(api, route, headers, request).await
+        execute(api, route, client, headers, request).await
     }
 }
 pub(super) async fn get(
     State(api): State<Api>,
+    client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, "", headers, raw, true, stop).await
+    query(api, "", client, headers, raw, true, stop).await
 }
 pub(super) async fn graph_get(
     State(api): State<Api>,
     Path(route): Path<String>,
+    client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, &route, headers, raw, true, stop).await
+    query(api, &route, client, headers, raw, true, stop).await
 }
 pub(super) async fn get_query(
     State(api): State<Api>,
+    client: Client,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, "", headers, raw, false, None).await
+    query(api, "", client, headers, raw, false, None).await
 }
 pub(super) async fn get_subgraph_query(
     State(api): State<Api>,
     Path(route): Path<String>,
+    client: Client,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, &route, headers, raw, false, None).await
+    query(api, &route, client, headers, raw, false, None).await
 }

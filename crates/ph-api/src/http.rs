@@ -1,7 +1,8 @@
+mod connections;
 mod discovery;
 mod socket;
 mod stream;
-use crate::{Api, Request};
+use crate::{Api, Limits, Request};
 use anyhow::{Context, Result};
 use async_graphql::{
     Data,
@@ -10,13 +11,19 @@ use async_graphql::{
 use async_graphql_axum::{GraphQLProtocol, GraphQLWebSocket};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, WebSocketUpgrade},
-    http::{HeaderMap, StatusCode, header},
+    body::Body,
+    extract::{
+        DefaultBodyLimit, FromRequestParts, MatchedPath, Path, RawPathParams, State,
+        WebSocketUpgrade, rejection::RawPathParamsRejection,
+    },
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::{convert::Infallible, net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tower_http::trace::TraceLayer;
 
@@ -38,10 +45,94 @@ pub fn router(api: Api) -> Router {
         .route("/graphql/{route}/subscriptions", get(graph_websocket))
         .route("/subscriptions", get(websocket))
         .route("/graphql/{route}/schema.graphql", get(sdl))
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(from_fn_with_state(api.clone(), body_limit))
         .layer(TraceLayer::new_for_http().make_span_with(|r:&axum::extract::Request|
             tracing::info_span!("http",method=%r.method(),path=r.uri().path())))
         .with_state(api)
+}
+async fn body_limit(
+    State(api): State<Api>,
+    route: Option<MatchedPath>,
+    names: Result<RawPathParams, RawPathParamsRejection>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    // Compare the decoded route, the way the handlers see it.
+    let mut path = route.map_or_else(String::new, |route| route.as_str().to_owned());
+    for (name, value) in names.iter().flatten() {
+        path = path.replace(&format!("{{{name}}}"), value);
+    }
+    let path = path.strip_prefix(&api.host.prefix).unwrap_or(&path);
+    let limit = api.host.limits.body(path);
+    let (parts, body) = request.into_parts();
+    if let Some(body) = within_limit(&parts.headers, body, limit).await {
+        let mut request = axum::extract::Request::from_parts(parts, body);
+        DefaultBodyLimit::max(limit).apply(&mut request);
+        let response = next.run(request).await;
+        if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+            return response;
+        }
+    }
+    failure(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "PAYLOAD_TOO_LARGE",
+        &format!("The request body is larger than {limit} bytes."),
+    )
+}
+/// None for a body that announces more than `limit` bytes. Like Express, read
+/// and drop it first. A client that still sends would miss the answer.
+pub async fn within_limit(headers: &HeaderMap, body: Body, limit: usize) -> Option<Body> {
+    let length = headers.get(header::CONTENT_LENGTH);
+    let length = length.and_then(|v| v.to_str().ok()?.parse().ok());
+    let length: usize = length.unwrap_or(0);
+    if length <= limit {
+        return Some(body);
+    }
+    if length <= crate::limits::MAX_SIZE && !headers.contains_key(header::EXPECT) {
+        let mut rest = body.into_data_stream();
+        while let Some(Ok(_)) = rest.next().await {}
+    }
+    None
+}
+pub fn too_slow(limit: Duration) -> String {
+    format!("The request did not finish in {} seconds.", limit.as_secs())
+}
+/// Who asks, for the limit on running queries: the signed-in user, or else
+/// the address of the client.
+struct Client(Option<String>);
+impl FromRequestParts<Api> for Client {
+    type Rejection = Infallible;
+    async fn from_request_parts(parts: &mut Parts, api: &Api) -> Result<Self, Infallible> {
+        // The proxy itself appends the last address.
+        let forwarded = || {
+            let value = parts
+                .headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()?;
+            Some(value.to_str().ok()?.rsplit(',').next()?.trim().to_owned())
+        };
+        let peer = parts.extensions.get::<connections::Peer>();
+        let trusted = api.host.trust_forwarded_headers;
+        Ok(Self(
+            trusted
+                .then(forwarded)
+                .flatten()
+                .or_else(|| peer.map(|p| p.0.ip().to_string())),
+        ))
+    }
+}
+impl Client {
+    async fn enter(
+        &self,
+        host: &crate::Host,
+        identity: &crate::Identity,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let user = identity.subject().address;
+        let caller = user.or_else(|| self.0.clone()).unwrap_or_default();
+        let limit = host.limits.max_running_queries;
+        host.callers.enter(&caller, limit).await
+    }
 }
 async fn ready(State(api): State<Api>) -> Response {
     if !api.host.shutdown.is_cancelled() && api.host.reactor.store().head().await.is_ok() {
@@ -168,9 +259,13 @@ async fn sdl(State(api): State<Api>, Path(route): Path<String>, headers: HeaderM
         .into_response()
 }
 fn denial(status: StatusCode, code: &str) -> Response {
+    failure(status, code, code)
+}
+/// An HTTP failure in the shape of a GraphQL error.
+pub fn failure(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
-        Json(json!({"errors":[{"message":code,"extensions":{"code":code}}]})),
+        Json(json!({"errors":[{"message":message,"extensions":{"code":code}}]})),
     )
         .into_response()
 }
@@ -220,7 +315,7 @@ async fn admission(
 async fn authenticate(
     api: &Api,
     headers: &HeaderMap,
-    request: &Request,
+    request: &mut Request,
     route: &str,
     suffix: &str,
 ) -> Result<crate::Identity, Response> {
@@ -262,8 +357,14 @@ async fn authenticate(
     }
     Ok(identity)
 }
-async fn execute(api: Api, route: &str, headers: HeaderMap, request: Request) -> Response {
-    let identity = match authenticate(&api, &headers, &request, route, "").await {
+async fn execute(
+    api: Api,
+    route: &str,
+    client: Client,
+    headers: HeaderMap,
+    mut request: Request,
+) -> Response {
+    let identity = match authenticate(&api, &headers, &mut request, route, "").await {
         Ok(id) => id,
         Err(response) => return response,
     };
@@ -271,19 +372,20 @@ async fn execute(api: Api, route: &str, headers: HeaderMap, request: Request) ->
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let _running = client.enter(&api.host, &identity).await;
     match api.execute_admitted(route, identity, request, origin).await {
         Ok(response) => Json(response).into_response(),
         Err(_) => denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND"),
     }
 }
-fn creating_drive(request: &Request, id: &str) -> bool {
+fn creating_drive(request: &mut Request, id: &str) -> bool {
     use async_graphql_parser::types::{OperationType, Selection};
-    let Ok(doc) = async_graphql_parser::parse_query(&request.query) else {
+    let (variables, chosen) = (request.variables.clone(), request.operation_name.clone());
+    let Ok(doc) = crate::weight::parse(request) else {
         return false;
     };
     let mut selected = doc.operations.iter().filter(|(name, _)| {
-        request
-            .operation_name
+        chosen
             .as_deref()
             .is_none_or(|n| name.is_some_and(|k| k.as_str() == n))
     });
@@ -304,7 +406,7 @@ fn creating_drive(request: &Request, id: &str) -> bool {
         let v = arg
             .node
             .clone()
-            .into_const_with(|name| request.variables.get(&name).cloned().ok_or(()))
+            .into_const_with(|name| variables.get(&name).cloned().ok_or(()))
             .ok()?;
         serde_json::to_value(v).ok()
     };
@@ -326,39 +428,44 @@ fn creating_drive(request: &Request, id: &str) -> bool {
 }
 async fn post(
     State(api): State<Api>,
+    client: Client,
     headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Response {
-    execute(api, "", headers, request).await
+    execute(api, "", client, headers, request).await
 }
 async fn graph_post(
     State(api): State<Api>,
     Path(route): Path<String>,
+    client: Client,
     headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Response {
-    execute(api, &route, headers, request).await
+    execute(api, &route, client, headers, request).await
 }
 async fn websocket(
     State(api): State<Api>,
     protocol: GraphQLProtocol,
+    client: Client,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(api, "", headers, protocol, ws).await
+    upgrade(api, "", client, headers, protocol, ws).await
 }
 async fn graph_websocket(
     State(api): State<Api>,
     Path(route): Path<String>,
     protocol: GraphQLProtocol,
+    client: Client,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(api, &route, headers, protocol, ws).await
+    upgrade(api, &route, client, headers, protocol, ws).await
 }
 async fn upgrade(
     api: Api,
     route: &str,
+    client: Client,
     headers: HeaderMap,
     protocol: GraphQLProtocol,
     ws: WebSocketUpgrade,
@@ -387,44 +494,52 @@ async fn upgrade(
     let Ok(identity) = resolve(&api, &headers).await else {
         return denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
     };
-    let schema = stream::Live {
-        api,
-        route: route.to_owned(),
-    };
+    let largest = api.host.limits.max_message_bytes;
+    let schema = stream::Live::new(api, route, client);
     ws.protocols(ALL_WEBSOCKET_PROTOCOLS)
-        .max_message_size(8 * 1024 * 1024)
+        .max_message_size(largest)
+        .max_frame_size(largest)
         .on_upgrade(move |ws| socket::serve(ws, schema, protocol, identity))
 }
 
 pub struct Server {
     pub address: SocketAddr,
     stop: oneshot::Sender<()>,
-    task: JoinHandle<std::io::Result<()>>,
+    task: JoinHandle<()>,
 }
 impl Server {
     pub async fn stop(self) -> Result<()> {
         let _ = self.stop.send(());
-        self.task.await??;
+        self.task.await?;
         Ok(())
     }
 }
 pub async fn serve(api: Api, address: SocketAddr) -> Result<Server> {
     api.host.recover().await?;
-    serve_router(router(api), address).await
+    let limits = api.host.limits.clone();
+    serve_with(router(api), address, &limits).await
 }
 pub async fn serve_router(router: Router, address: SocketAddr) -> Result<Server> {
+    serve_with(router, address, &Limits::default()).await
+}
+pub async fn serve_with(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let (stop, rx) = oneshot::channel::<()>();
     let stop_streams = ph_sdk::CancellationToken::new();
     let router = router.layer(axum::Extension(stream::Stop(stop_streams.clone())));
+    let listener = connections::Listener {
+        listener,
+        router,
+        max: limits.max_connections,
+        header: Duration::from_secs(limits.header_seconds),
+    };
     let task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-                stop_streams.cancel();
-            })
-            .await
+        let stopping = async {
+            let _ = rx.await;
+            stop_streams.cancel();
+        };
+        tokio::join!(listener.run(stop_streams.clone()), stopping);
     });
     tracing::info!(%address,"Switchboard listening");
     Ok(Server {
