@@ -24,6 +24,8 @@ pub enum Error {
     Invalid,
     #[error("unauthenticated")]
     Unauthenticated,
+    #[error("too many open reservations, at most {0} for one account")]
+    TooManyReservations(usize),
     #[error("forbidden")]
     Forbidden,
 }

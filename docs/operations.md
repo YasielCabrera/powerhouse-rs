@@ -714,6 +714,7 @@ Other limits have their own place:
 | --- | --- |
 | Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60 |
 | Attachment size | `attachments.maxBytes`, 256 MiB |
+| Open reservations of one account for attachments | `attachments.maxOpenReservations` or `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS`, 1,000. `0` turns the limit off. The next request gets status 429 until an upload finishes, is cancelled or expires |
 | Workflow webhook body | `workflowLimits.inputBytes` |
 | Package route without `maxBodyBytes` | 1 MiB, as in TypeScript. Routes with `body: "stream"` have no limit |
 | Actions in one MCP call | 256 |

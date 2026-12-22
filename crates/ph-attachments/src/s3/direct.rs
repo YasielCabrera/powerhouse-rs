@@ -2,7 +2,9 @@
 //! PUT has no Switchboard callback, so reads, retries and the background sweep
 //! settle reservations by validating the bytes before publishing metadata.
 use super::{ACCESS, S3Config, SECRET, required};
-use crate::{Error, HEADER, Header, Path, RESERVATION, Reservation, Service, Status, archive};
+use crate::{
+    Error, HEADER, Header, Path, Pending, RESERVATION, Reservation, Service, Status, archive,
+};
 use anyhow::{Context, Result, ensure};
 use axum::http::{Method, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -101,9 +103,10 @@ impl Service {
 
     pub(crate) async fn finish_direct(
         &self,
-        r: &Reservation,
+        pending: &Pending,
         revision: u64,
     ) -> Result<Option<Header>> {
+        let r = &pending.reservation;
         let kind = &r.options;
         let hash = kind.client_hash.as_deref().ok_or(Error::Invalid)?;
         let size = kind.size_bytes.ok_or(Error::Invalid)?;
@@ -134,9 +137,8 @@ impl Service {
             Ok(()) => {}
             Err(e) if e.is::<archive::IntegrityError>() => {
                 let mut batch = Commit::default();
-                batch
-                    .guard(RESERVATION, id, revision)
-                    .delete(RESERVATION, id);
+                batch.guard(RESERVATION, id, revision);
+                pending.remove(&mut batch);
                 if let Err(e) = store.commit(batch).await
                     && !e.is_conflict()
                 {
@@ -147,7 +149,7 @@ impl Service {
             }
             Err(e) => return Err(e),
         }
-        let result = match self.publish(id, revision, header).await {
+        let result = match self.publish(pending, revision, header).await {
             Ok(v) => Some(v.header),
             Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::Missing)) => store
                 .get(HEADER, hash)

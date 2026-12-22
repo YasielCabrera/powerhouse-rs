@@ -404,6 +404,18 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
             _ => anyhow::bail!("PH_ATTACHMENT_STORAGE must be filesystem or s3"),
         }
     }
+    let number = |name: &str| {
+        read(name)
+            .map(|s| {
+                s.parse()
+                    .with_context(|| format!("{name} must be a whole number"))
+            })
+            .transpose()
+    };
+    let limits = &mut config.attachments;
+    if let Some(open) = number("PH_ATTACHMENT_MAX_OPEN_RESERVATIONS")? {
+        limits.max_open_reservations = open;
+    }
     if let Some(prefix) = read("BASE_PATH") {
         config.server.prefix = prefix.trim_end_matches('/').into();
     }

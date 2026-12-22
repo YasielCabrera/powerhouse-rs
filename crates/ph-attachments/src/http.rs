@@ -185,6 +185,10 @@ impl IntoResponse for Failure {
                 (404, json!({"error":"Attachment not found"}))
             }
             Some(Error::Invalid) => (400, json!({"error":"Invalid attachment request"})),
+            Some(Error::TooManyReservations(limit)) => (
+                429,
+                json!({"error":"Too many open reservations","limit":limit}),
+            ),
             Some(Error::TooLarge) => (413, json!({"error":"Upload too large"})),
             None => (500, json!({"error":"Internal error"})),
         };

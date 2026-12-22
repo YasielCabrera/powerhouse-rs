@@ -1076,6 +1076,7 @@ impl Attachments {
         };
         service.max_bytes = a.max_bytes;
         service.ttl_seconds = a.reservation_ttl_seconds;
+        service.max_open_reservations = a.max_open_reservations;
         Ok(service)
     }
 }
