@@ -13,7 +13,7 @@ fn limits() -> PoolLimits {
         ..Default::default()
     }
 }
-/// The message, which must not have the secrets.
+/// Both ways to use the URL fail. Return the message without its secrets.
 async fn failure(url: &str) -> String {
     let source = Source::parse(url).unwrap();
     let opened = source.open(limits()).await.err().unwrap().to_string();
@@ -37,6 +37,9 @@ async fn a_refused_connection_names_the_address() {
         "{error}"
     );
     assert!(error.contains("connection was refused"), "{error}");
+    let checked = Source::parse(&url).unwrap().is_typescript(limits()).await;
+    let checked = checked.unwrap_err().to_string();
+    assert!(checked.contains("connection was refused"), "{checked}");
 }
 
 #[tokio::test]

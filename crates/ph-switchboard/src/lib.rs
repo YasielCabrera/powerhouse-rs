@@ -166,6 +166,10 @@ impl Builder {
     pub async fn prepare(mut self) -> Result<App> {
         self.config.node = self.runtime.config.clone();
         self.config.validate()?;
+        if self.runtime.backend.is_none() {
+            // Plugins can already create tables.
+            self.config.node.check_storage().await?;
+        }
         let provision = Provision::new(&self.config, self.javascript.clone())?;
         let pipeline = Pipeline::prepare(&mut self.config, &provision, &self.plugins, None).await?;
         self.runtime.config = self.config.node.clone();

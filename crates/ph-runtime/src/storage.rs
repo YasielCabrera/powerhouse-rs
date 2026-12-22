@@ -1,8 +1,13 @@
-//! Open the store that the settings name.
+//! Find out what a database holds before this port writes
+//! to it. A TypeScript server uses the same settings and other formats, so a
+//! moved server would otherwise start empty beside its own documents.
 use crate::Config;
 use anyhow::{Context, Result, ensure};
 use ph_store::Store;
 use std::sync::Arc;
+
+const GUIDE: &str =
+    "\"Move the documents of a TypeScript server\" in docs/operations.md tells how to move them";
 
 impl Config {
     #[cfg(feature = "postgres")]
@@ -13,7 +18,7 @@ impl Config {
         let url = std::env::var(name).with_context(|| format!("missing database URL in {name}"))?;
         ensure!(
             ph_store_pg::Source::is_url(&url),
-            "{name} must have a postgres:// or postgresql:// URL. A TypeScript server also takes the folder of a PGlite store there, but this server does not support PGlite stores"
+            "{name} must have a postgres:// or postgresql:// URL. A TypeScript server also takes the folder of a PGlite store there, but this server does not support PGlite stores. {GUIDE}"
         );
         let source = ph_store_pg::Source::parse(&url).with_context(|| format!("invalid {name}"))?;
         let mut limits = ph_store_pg::PoolLimits::default();
@@ -26,6 +31,22 @@ impl Config {
         Ok(Some((source, limits)))
     }
 
+    /// Refuse the store of a TypeScript server. This writes nothing, so call
+    /// it before anything else uses the database.
+    pub async fn check_storage(&self) -> Result<()> {
+        #[cfg(feature = "postgres")]
+        if let Some((source, limits)) = self.postgres()?
+            && !self.allow_typescript_database
+        {
+            ensure!(
+                !source.is_typescript(limits).await?,
+                "{} has the documents of a TypeScript reactor in its schema \"reactor\". This server cannot read that format and would start empty. Nothing was changed. Use another database. {GUIDE}. To create the tables of this server beside the others, set node.allowTypescriptDatabase or PH_ALLOW_TYPESCRIPT_DATABASE to true for the first start",
+                source.place()
+            );
+        }
+        Ok(())
+    }
+
     fn sqlite(&self) -> std::path::PathBuf {
         self.data_dir.join("reactor.sqlite3")
     }
@@ -34,6 +55,7 @@ impl Config {
     /// Runtime::open so every commit includes a live ownership fence.
     pub async fn database(&self) -> Result<Arc<dyn Store>> {
         self.validate()?;
+        self.check_storage().await?;
         self.directory()?;
         if self.memory {
             return Ok(Arc::new(ph_store::MemoryStore::default()));

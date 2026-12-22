@@ -221,6 +221,24 @@ impl Source {
         }
     }
 
+    /// True for a database with the tables of a TypeScript reactor and none
+    /// of this port. It changes nothing.
+    pub async fn is_typescript(&self, limits: PoolLimits) -> Result<bool, OpenError> {
+        let mut db = self.connect(limits.acquire_timeout).await?;
+        // The catalog also answers a user without rights on the schema.
+        let found = sqlx::query_scalar(
+            r#"SELECT to_regclass('ph_store_clock') IS NULL AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'reactor' AND c.relname = 'Operation')"#,
+        )
+        .fetch_one(&mut db)
+        .await
+        .map_err(|e| self.failed(&self.describe(&e)))?;
+        let _ = db.close().await;
+        Ok(found)
+    }
+
     pub async fn open(&self, limits: PoolLimits) -> Result<PgStore, OpenError> {
         // The pool only tells that the time is over, and not why.
         let _ = self.connect(limits.acquire_timeout).await?.close().await;

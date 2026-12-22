@@ -54,6 +54,10 @@ pub struct Config {
     pub node_binary: Option<PathBuf>,
     /// Name of an environment variable containing a PostgreSQL URL.
     pub postgres_env: Option<String>,
+    /// Create the tables of this port in a database that holds a TypeScript
+    /// reactor. The documents of that reactor stay unread.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_typescript_database: bool,
     /// Exclusive append-only Hyperbee directory. Requires the Node reference adapter.
     pub hypercore: Option<PathBuf>,
     pub memory: bool,
@@ -107,6 +111,7 @@ impl Default for Config {
             project_root: None,
             drives: vec![],
             postgres_env: None,
+            allow_typescript_database: false,
             node_binary: None,
             hypercore: None,
             memory: false,
@@ -416,6 +421,9 @@ impl Builder {
     pub async fn open(self) -> Result<Runtime> {
         self.config.validate()?;
         let mut cfg = self.config;
+        if self.backend.is_none() {
+            cfg.check_storage().await?;
+        }
         cfg.drives = cfg.resolve_drives()?;
         cfg.document_drive |= cfg
             .drives
