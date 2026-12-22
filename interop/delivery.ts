@@ -7,11 +7,13 @@ import {
 } from "@powerhousedao/shared/processors";
 import type { PHDocumentHeader } from "document-model";
 import { appendFileSync, existsSync } from "node:fs";
+import { Sprint } from "./sprint.ts";
 
 export async function processorFactory(host: IReactorProcessorHostModuleBase) {
   const path = String(host.config?.get("output"));
   const emit = (record: object) =>
     appendFileSync(path, JSON.stringify(record) + "\n");
+  emit({ event: "host", ...host.host });
   return async function (drive: PHDocumentHeader): Promise<ProcessorRecord[]> {
     emit({ event: "open", drive: drive.id, name: drive.name });
     if (existsSync(path + ".refuse") && drive.name !== "Two")
@@ -53,19 +55,33 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
               removed,
               state: context.resultingState !== undefined,
             });
+            if (goal === "dispatch" || goal === "dispatch and wait") {
+              const job = await host.dispatch.execute(
+                context.documentId,
+                "main",
+                [Sprint.actions.setGoal({ goal: "dispatched" })],
+              );
+              emit({ event: "dispatched", id, status: job.status });
+              if (goal === "dispatch") continue;
+              const done = await host.read.waitForJob(job.id);
+              emit({ event: "settled", id, status: done.status });
+            }
             // Finishes after the handler has already returned.
             if (goal === "unawaited") void host.read.get(context.documentId);
             if (goal?.startsWith("large "))
               await host.read.getOperations(context.documentId);
+            if (goal?.startsWith("read model "))
+              host.getReadModel(goal.slice("read model ".length));
           }
         },
       },
     });
     if (existsSync(path + ".invalid") && drive.name !== "Two")
       return [{ ...record("content", []), id: 5 as unknown as string }];
-    return [
+    const records = [
       record("content", ["global"]),
       record("all", ["global", "document"]),
     ];
+    return host.config?.get("single") ? records.slice(1) : records;
   };
 }

@@ -110,6 +110,15 @@ async fn composite(
     }
     Ok(result)
 }
+/// A write of a processor returns when its job is accepted. The caller waits
+/// for the job if it needs the result.
+async fn accepted(primary: &WriteHandle) -> Result<Value> {
+    let job = primary.info().await?;
+    Ok(
+        json!({"documentId":primary.key.document_id,"branch":primary.key.branch,"jobId":primary.id,
+        "job":ph_sdk::job_info(&job)}),
+    )
+}
 fn action(item: &Value) -> Result<Action> {
     if item.get("id").is_some() || item.get("context").is_some() {
         return ph_wire::action_from_json(item.clone());
@@ -349,7 +358,11 @@ pub(crate) async fn service(
                 .iter()
                 .map(action)
                 .collect::<Result<Vec<_>>>()?;
-            receipt(ctx, ctx.submit(&key(args)?, actions).await?).await
+            let handle = ctx.submit(&key(args)?, actions).await?;
+            if args["accepted"] == true {
+                return accepted(&handle).await;
+            }
+            receipt(ctx, handle).await
         }
         "taken" if write => Ok(json!(ctx.is_taken(&key(args)?).await?)),
         method if method.starts_with("drive.") => drives::service(ctx, method, args, write).await,

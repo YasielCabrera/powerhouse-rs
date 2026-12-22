@@ -193,6 +193,22 @@ A processor receives the committed operations that match its filter. The host ru
 - **Missing models.** An operation of a document whose model is not installed arrives without `resultingState`.
 - **Deletions.** A processor receives the `DELETE_DOCUMENT` operation of a document if its filter includes the `document` scope. The deletion of its own drive always arrives, as the last operation before `onDisconnect`. A purge arrives as a `PURGE_DOCUMENT` operation in the same way, at the matching processors of every drive. Call `deletedDocumentId(operation)` from `@powerhousedao/shared/processors` to recognize both and to remove your rows. If the processor throws, the server keeps the deletion until a retry delivers it.
 
+The factory receives this host object:
+
+| Member | Support |
+| --- | --- |
+| `read` | All read operations of the TypeScript client, for every document |
+| `client` | The deprecated TypeScript client, for reads. Use `dispatch` to write |
+| `dispatch` | `execute`, `createInDrive` and `deleteDocument`, only inside `onOperations` and only with the package option `allowDispatch: true`. They return when the job is accepted. To wait for the result, call `read.waitForJob(id)`. On a server that protects a document, the same checks as for an anonymous caller apply to the write |
+| `host` | `key`, `address` and `requiresPerson`. `requiresPerson` is `true` unless the policy is `OPEN` |
+| `processorApp` | `switchboard` on a server, `connect` in the browser |
+| `config` | The `config` object of the package options, as a `Map` |
+| `relationalDb` | On a server, set `PH_EXTENSION_DATABASE_URL`, or the option `database: "memory"` for data that a restart loses. Always present in the browser |
+| `analyticsStore` | The analytics store of the host |
+| `attachments` | The attachment service, if the host has one |
+| `http` | Routes of the package, on a server only |
+| `getReadModel` | `document-view` only. Instead of `document-indexer`, call `read.getOutgoingRelationshipEdges` and `read.getIncomingRelationshipEdges`. Give other read models their own table in `relationalDb` |
+
 A processor can also define `onPurge(documentId)`. Only Rust hosts call it, so prefer `deletedDocumentId`.
 
 ### Use a published workflow piece

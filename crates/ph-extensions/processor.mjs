@@ -75,20 +75,28 @@ function fullClient() {
 
 async function hostModule(request) {
   const client = fullClient();
-  async function result(commit, created = false) {
-    const handle = await commit;
-    const { job } = await handle.readable;
+  // As in TypeScript, a write returns when its job is accepted. A processor
+  // that needs the result waits for the job with read.waitForJob.
+  async function accepted(method, args, created = false) {
+    if (!local.getStore()?.write)
+      throw new Error(
+        "FORBIDDEN: dispatch works only inside onOperations, and the processor needs the option allowDispatch: true",
+      );
+    const answer = await call(method, { ...args, accepted: true });
+    const { job, documentId } = Array.isArray(answer) ? answer[0] : answer;
     return {
       id: job.id,
       status: job.status,
-      ...(created ? { documentId: handle.documentId } : {}),
+      ...(created ? { documentId } : {}),
     };
   }
   const dispatch = {
-    execute: (...args) => result(clients.write.execute(...args)),
-    createInDrive: (...args) =>
-      result(clients.write.drives.addFile(...args), true),
-    deleteDocument: (...args) => result(clients.write.deleteDocument(...args)),
+    execute: (id, branch, actions) =>
+      accepted("execute", { id, branch, actions }),
+    createInDrive: (id, document, parent) =>
+      accepted("drive.addFile", { id, document, parent }, true),
+    deleteDocument: (id, propagate) =>
+      accepted("delete", { ids: [id], propagate }),
   };
   return {
     read,
@@ -99,10 +107,7 @@ async function hostModule(request) {
     attachments,
     host: request.host,
     config: new Map(Object.entries(config.config ?? {})),
-    getReadModel(name) {
-      if (name === "document" || name === "document-view") return read;
-      throw new Error('Unavailable read model "' + name + '"');
-    },
+    getReadModel: (name) => processorReadModel(name, read),
   };
 }
 

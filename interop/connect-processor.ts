@@ -120,7 +120,8 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
                       }),
                     ],
                   );
-                  if (result.status !== "READ_READY" || source !== "writer")
+                  const { status } = await host.read.waitForJob(result.id);
+                  if (status !== "READ_READY" || source !== "writer")
                     throw Error("Wrong dispatch result");
                 } catch (error) {
                   if (

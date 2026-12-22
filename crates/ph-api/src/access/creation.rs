@@ -72,6 +72,17 @@ impl RequestContext {
         changes: Vec<Action>,
         drafts: &[serde_json::Value],
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+        let (handle, children) = self.submit_drafts(parent, changes, drafts).await?;
+        handle.readable().await?.ensure_applied()?;
+        Ok((handle, children))
+    }
+    /// Like `link_drafts`, but returns when the parent accepted the change.
+    pub async fn submit_drafts(
+        &self,
+        parent: &DocumentKey,
+        changes: Vec<Action>,
+        drafts: &[serde_json::Value],
+    ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
         let key = self.require(parent).await?.key();
         let mut pending = BTreeSet::new();
         for draft in drafts {
@@ -99,7 +110,6 @@ impl RequestContext {
             children.push(self.create_draft(draft).await?);
         }
         let handle = self.submit(&key, changes).await?;
-        handle.readable().await?.ensure_applied()?;
         Ok((handle, children))
     }
 

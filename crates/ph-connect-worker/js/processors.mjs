@@ -11,7 +11,10 @@ import {
   createReactorClientProxy,
   MessageRouter,
 } from "@powerhousedao/reactor/rpc";
-import { processorSession } from "../../ph-extensions/processor-session.mjs";
+import {
+  processorReadModel,
+  processorSession,
+} from "../../ph-extensions/processor-session.mjs";
 import { localAttachmentService } from "./attachments.mjs";
 
 const sessions = new Map();
@@ -31,20 +34,20 @@ function adapter(owner, spec, channel, db, analyticsStore, report) {
   router.attach(transport);
   const client = createReactorClientProxy(router, { registry: spec.registry });
   const read = client.read;
-  async function result(commit, created = false) {
-    const handle = await commit;
-    const { job } = await handle.readable;
-    return {
-      id: job.id,
-      status: job.status,
-      ...(created ? { documentId: handle.documentId } : {}),
-    };
+  // As in TypeScript, a write returns when its job is accepted. A processor
+  // that needs the result waits for the job with read.waitForJob.
+  async function accepted(commit, created = false) {
+    const { jobId, documentId } = await commit;
+    const status = jobId
+      ? (await read.getJobStatus(jobId)).status
+      : "READ_READY";
+    return { id: jobId, status, ...(created ? { documentId } : {}) };
   }
   const dispatch = {
-    execute: (...args) => result(client.write.execute(...args)),
+    execute: (...args) => accepted(client.write.execute(...args)),
     createInDrive: (...args) =>
-      result(client.write.drives.addFile(...args), true),
-    deleteDocument: (...args) => result(client.write.deleteDocument(...args)),
+      accepted(client.write.drives.addFile(...args), true),
+    deleteDocument: (...args) => accepted(client.write.deleteDocument(...args)),
   };
   const module = {
     client,
@@ -62,10 +65,7 @@ function adapter(owner, spec, channel, db, analyticsStore, report) {
       requiresPerson: false,
     },
     config: new Map(Object.entries(spec.config ?? {})),
-    getReadModel(name) {
-      if (name === "document" || name === "document-view") return read;
-      throw Error("Unavailable read model " + name);
-    },
+    getReadModel: (name) => processorReadModel(name, read),
   };
   const session = processorSession({
     create: () => spec.create(module),

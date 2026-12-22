@@ -211,6 +211,12 @@ pub(super) async fn service(ctx: &RequestContext, op: &str, args: &Value) -> Res
             );
             let (handles, parts) = ctx.delete_jobs(ids, args["propagate"] == "cascade").await?;
             let mut result = vec![];
+            if args["accepted"] == true {
+                for h in &handles {
+                    result.push(accepted(h).await?);
+                }
+                return Ok(json!(result));
+            }
             for h in handles {
                 result.push(composite(ctx, h, parts.clone(), None).await?);
             }
