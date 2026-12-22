@@ -32,10 +32,11 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             let options = search(args)?;
             let doc = ctx.read_document(&key, options.scopes.as_deref()).await?;
             let children = ctx.view.related(&doc.key(), false, Some("child")).await?;
+            let readable = ctx.reader();
             let child_ids: Vec<_> = children
                 .into_iter()
                 .map(|child| child.header.id)
-                .filter(|id| ctx.can_read(id))
+                .filter(|id| readable(id))
                 .collect();
             Ok(json!({"document":gql_document(&doc),"childIds":child_ids}))
         }
@@ -74,6 +75,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             let kind = args["relationshipType"].as_str();
             let edges = ctx.view.edges(&doc.key(), incoming, kind).await?;
             let scopes = search(args)?.scopes;
+            let readable = ctx.reader();
             let mut result = vec![];
             for edge in edges {
                 let target = if incoming {
@@ -81,7 +83,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                 } else {
                     &edge.target_id
                 };
-                if !ctx.can_read(target) {
+                if !readable(target) {
                     continue;
                 }
                 if field.ends_with("Edges") {
@@ -98,6 +100,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                     result.push(gql_document(&doc));
                 }
             }
+            ctx.valid()?;
             discovery_page(result, paging, false)
         }
         "jobStatus" => {
@@ -159,24 +162,26 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             Ok(json!(ctx.host.sync.poll(&ctx.subject, poll).await?))
         }
         "syncHolds" => {
+            let channels = ctx.host.sync.channels().await?;
+            let readable = ctx.reader();
+            let admin = ctx.is_admin()?;
             let mut result = Vec::new();
-            for channel in ctx.host.sync.channels().await? {
+            for channel in channels {
                 if args["remoteName"]
                     .as_str()
                     .is_some_and(|n| n != channel.name)
-                    || !ctx.can_read(&channel.drive)
+                    || !readable(&channel.drive)
                 {
                     continue;
                 }
-                if !ctx.is_admin()? && (channel.role != Role::Serve || channel.owner != ctx.subject)
-                {
+                if !admin && (channel.role != Role::Serve || channel.owner != ctx.subject) {
                     continue;
                 }
                 for hold in channel.holds.into_values() {
                     if args["documentId"]
                         .as_str()
                         .is_none_or(|s| s == hold.document_id)
-                        && ctx.can_read(&hold.document_id)
+                        && readable(&hold.document_id)
                     {
                         result.push(hold)
                     }

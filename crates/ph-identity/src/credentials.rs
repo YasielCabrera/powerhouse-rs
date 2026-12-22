@@ -8,8 +8,9 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
 };
+use zeroize::Zeroizing;
 
 const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -96,13 +97,18 @@ impl Snapshot {
     }
 }
 
+/// A parsed registry with the exact bytes that it was parsed from.
+struct Parsed(Zeroizing<Vec<u8>>, Registry);
+
 enum Storage {
     Memory(Mutex<Registry>),
-    Disk(PathBuf),
+    Disk(PathBuf, Mutex<Option<Parsed>>),
 }
 
 /// Local authority over which accounts a key may represent. Each disk-backed
 /// check rereads the current registry, including revocations by another process.
+/// It parses the file again only when the bytes differ from the last read. The
+/// time and size of a file cannot tell this: two changes can share both.
 /// Missing or malformed authority data never grants access.
 #[derive(Clone)]
 pub struct Credentials(Arc<Storage>, pub(crate) Option<Arc<Enrollment>>);
@@ -116,7 +122,10 @@ impl Default for Credentials {
 impl Credentials {
     /// Create an empty registry if needed. An existing invalid registry is an error.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
-        let storage = Self(Arc::new(Storage::Disk(path.as_ref().to_path_buf())), None);
+        let storage = Self(
+            Arc::new(Storage::Disk(path.as_ref().to_path_buf(), Mutex::default())),
+            None,
+        );
         storage.access(true, |_| ())?;
         Ok(storage)
     }
@@ -127,24 +136,32 @@ impl Credentials {
                 let mut registry = registry.lock().map_err(|_| IdentityError::Unavailable)?;
                 Ok(f(&mut registry))
             }
-            Storage::Disk(path) => {
+            Storage::Disk(path, parsed) => {
                 let file = LockedFile::acquire(path)?;
-                let mut registry = match file.read(MAX_REGISTRY_BYTES)? {
-                    Some(bytes) => serde_json::from_slice::<Snapshot>(&bytes)
-                        .map_err(|_| IdentityError::Unavailable)?
-                        .into_registry()?,
-                    None if write => Registry::default(),
-                    None => return Err(IdentityError::Unavailable),
+                // Taken out, so that a failure below leaves nothing behind.
+                let last = parsed.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let mut current = match (file.read(MAX_REGISTRY_BYTES)?, last) {
+                    (Some(bytes), Some(last)) if bytes == last.0 => last,
+                    (Some(bytes), _) => {
+                        let registry = serde_json::from_slice::<Snapshot>(&bytes)
+                            .map_err(|_| IdentityError::Unavailable)?
+                            .into_registry()?;
+                        Parsed(bytes, registry)
+                    }
+                    (None, _) if write => Parsed(Zeroizing::default(), Registry::default()),
+                    (None, _) => return Err(IdentityError::Unavailable),
                 };
-                let result = f(&mut registry);
+                let result = f(&mut current.1);
                 if write {
-                    let bytes = serde_json::to_vec(&Snapshot::from_registry(&registry))
+                    let bytes = serde_json::to_vec(&Snapshot::from_registry(&current.1))
                         .map_err(|_| IdentityError::Unavailable)?;
                     if bytes.len() as u64 > MAX_REGISTRY_BYTES {
                         return Err(IdentityError::Unavailable);
                     }
                     file.write(&bytes)?;
+                    current.0 = Zeroizing::new(bytes);
                 }
+                *parsed.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
                 Ok(result)
             }
         }

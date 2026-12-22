@@ -628,7 +628,14 @@ impl RequestContext {
         Ok(())
     }
     pub fn can_read(&self, id: &str) -> bool {
-        self.valid().is_ok() && (self.server || self.host.permissions.read(&self.subject, id))
+        self.reader()(id)
+    }
+    /// `can_read` for a list. It checks the account once, now, and the
+    /// permissions for each document. Take it after the list is loaded. A loop
+    /// that also loads documents ends with `valid`.
+    pub fn reader(&self) -> impl Fn(&str) -> bool + Send + Sync + '_ {
+        let valid = self.valid().is_ok();
+        move |id| valid && (self.server || self.host.permissions.read(&self.subject, id))
     }
     pub fn can_change(&self, id: &str, operation: &str) -> bool {
         self.valid().is_ok()
@@ -671,7 +678,7 @@ impl RequestContext {
         let Some(mut value) = self.view.get(&k).await? else {
             return Ok(None);
         };
-        value.retain_children(|id| self.can_read(id));
+        value.retain_children(self.reader());
         Ok(Some(value))
     }
     pub async fn require(&self, key: &DocumentKey) -> Result<Document> {
@@ -692,7 +699,8 @@ impl RequestContext {
     pub async fn sources(&self, key: &DocumentKey) -> Result<Vec<ph_sdk::reactor::Edge>> {
         self.valid()?;
         let mut edges = self.view.sources(key, None).await?;
-        edges.retain(|edge| self.can_read(&edge.source_id) && self.can_read(&edge.target_id));
+        let readable = self.reader();
+        edges.retain(|edge| readable(&edge.source_id) && readable(&edge.target_id));
         Ok(edges)
     }
     pub async fn find(&self, filter: &ph_sdk::Filter) -> Result<Vec<Document>> {
@@ -705,10 +713,10 @@ impl RequestContext {
             .await?;
         }
         let mut docs = self.view.find(filter).await?;
-        docs.retain(|doc| self.can_read(&doc.header.id));
+        let readable = self.reader();
+        docs.retain(|doc| readable(&doc.header.id));
         for doc in &mut docs {
-            doc.relationships
-                .retain(|edge| self.can_read(&edge.target_id));
+            doc.relationships.retain(|edge| readable(&edge.target_id));
         }
         Ok(docs)
     }

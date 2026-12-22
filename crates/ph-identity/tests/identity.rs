@@ -240,6 +240,29 @@ fn revocation_is_observed_by_existing_readers() {
     assert!(!subscriber.is_authorized(&user, NOW).unwrap());
 }
 
+/// Two changes can share the size and the time of the file.
+#[test]
+fn a_change_with_the_same_size_and_time_is_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bindings.json");
+    let db = Credentials::open_or_create(&path).unwrap();
+    let [user, other] = [0, 1].map(|_| account(&AppKey::generate()));
+    db.grant(&user, None).unwrap();
+    assert!(db.is_authorized(&user, NOW).unwrap());
+    let before = fs::metadata(&path).unwrap();
+    let replaced = fs::read_to_string(&path)
+        .unwrap()
+        .replace(&user.app_key, &other.app_key);
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, replaced.as_bytes()).unwrap();
+    file.set_modified(before.modified().unwrap()).unwrap();
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert!(!db.is_authorized(&user, NOW).unwrap());
+    assert!(db.is_authorized(&other, NOW).unwrap());
+}
+
 #[test]
 fn websocket_rechecks_do_not_treat_bad_authorization_as_anonymous() {
     let client = AppKey::generate();
