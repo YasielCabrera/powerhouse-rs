@@ -263,6 +263,10 @@ pub struct Access {
     pub admins: Vec<String>,
     pub protected_by_default: bool,
     pub audience: Option<String>,
+    /// Set by `--confirm-open` for one start. A settings file cannot hold it,
+    /// because it would then also accept a later mistake.
+    #[serde(skip)]
+    pub confirm_open: bool,
 }
 impl Default for Access {
     fn default() -> Self {
@@ -275,6 +279,7 @@ impl Default for Access {
             admins: vec![],
             protected_by_default: true,
             audience: None,
+            confirm_open: false,
         }
     }
 }
@@ -399,7 +404,7 @@ impl Config {
             && read("DEFAULT_PROTECTION").is_none()
         {
             notices.push(
-                "DEFAULT_PROTECTION is not set, so this server refuses callers without a grant on documents that have no permissions of their own. The TypeScript server lets them read and write these documents. Set DEFAULT_PROTECTION to true or false. The first stored permission makes the choice permanent".into(),
+                "DEFAULT_PROTECTION is not set, so this server refuses callers without a grant on documents that have no permissions of their own. The TypeScript server lets them read and write these documents. Set DEFAULT_PROTECTION to true or false.".into(),
             );
         }
         Ok(notices)
@@ -771,6 +776,10 @@ pub struct Options {
     pub connect_sha256: Option<String>,
     #[arg(long)]
     pub rebuild: bool,
+    /// Accept, for this start, access settings that open documents which were
+    /// protected before. Later starts do not need it.
+    #[arg(long)]
+    pub confirm_open: bool,
     /// Maximum concurrent reductions. Zero selects serial execution.
     #[arg(long)]
     pub workers: Option<usize>,
@@ -818,6 +827,7 @@ impl Options {
             });
         }
         cfg.node.rebuild |= self.rebuild;
+        cfg.authorization.confirm_open |= self.confirm_open;
         cfg.node.packages.extend(self.package.iter().cloned());
         cfg.validate()?;
         Ok(cfg)

@@ -4,6 +4,7 @@
 use super::*;
 use opentelemetry::context::FutureExt;
 use ph_reactor::{Batch, CREATED, Plan};
+use ph_store::StoreError;
 use ph_wire::DOCUMENT;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -195,11 +196,7 @@ impl RequestContext {
             async move {
                 if restricted {
                     ensure!(
-                        host.permissions
-                            .1
-                            .write()
-                            .map_err(|_| anyhow::anyhow!("unavailable policy gate"))?
-                            .insert(key.document_id.clone()),
+                        host.hide_id(&key.document_id)?,
                         "DocumentAlreadyExistsError"
                     );
                 }
@@ -232,6 +229,14 @@ impl RequestContext {
 }
 
 impl Host {
+    fn hide_id(&self, id: &str) -> Result<bool> {
+        let mut hidden = self
+            .permissions
+            .1
+            .write()
+            .map_err(|_| anyhow::anyhow!("unavailable policy gate"))?;
+        Ok(hidden.insert(id.into()))
+    }
     fn publish_id(&self, id: &str) -> Result<()> {
         self.permissions
             .1
@@ -250,28 +255,42 @@ impl Host {
         batch.guard(CREATED, id, row.revision).delete(CREATED, id);
         self.commit_permissions(batch, |auth| {
             ensure!(
-                auth.policy() == AuthorizationPolicy::DocumentPermissions,
-                "incompatible creation receipt"
-            );
-            ensure!(
                 auth.permissions(id).is_none(),
                 "a document with these permissions already exists"
             );
-            auth.initialize(id, &request.creator, None);
+            // The other policies do not use the default protection, so its value
+            // is no choice for a document that was created under this one.
+            let protected =
+                (auth.policy() != AuthorizationPolicy::DocumentPermissions).then_some(true);
+            auth.initialize(id, &request.creator, protected);
             auth.set_parents(id, request.parents);
             Ok(())
         })
         .await
     }
+    /// The owner of an interrupted creation is recorded under every policy, so
+    /// that a later change back finds it.
     pub(super) async fn recover_creations(&self) -> Result<()> {
+        let mut after = None;
         loop {
-            let rows = self.reactor.store().scan(CREATED, "", None, 256).await?;
-            if rows.is_empty() {
+            let rows = self
+                .reactor
+                .store()
+                .scan(CREATED, "", after.as_deref(), 256)
+                .await?;
+            let Some(last) = rows.last() else {
                 break;
-            }
+            };
+            after = Some(last.key.clone());
             for row in rows {
-                self.apply_creation(&row.key).await?;
-                self.publish_id(&row.key)?;
+                let Err(error) = self.apply_creation(&row.key).await else {
+                    continue;
+                };
+                if error.downcast_ref::<StoreError>().is_some() {
+                    return Err(error);
+                }
+                tracing::error!(document = %row.key, "the document stays hidden, because its owner could not be recorded: {error:#}");
+                self.hide_id(&row.key)?;
             }
         }
         Ok(())

@@ -8,6 +8,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 const ADMIN: &str = "0x1111111111111111111111111111111111111111";
@@ -32,7 +33,11 @@ struct Server {
 }
 impl Server {
     fn start(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Self> {
-        let args = [&["--memory", "--port", "0"], args].concat();
+        Self::start_stored(folder, &[&["--memory"], args].concat(), env)
+    }
+    /// Keep the documents in the data directory that the settings name.
+    fn start_stored(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Self> {
+        let args = [&["--port", "0"], args].concat();
         let mut child = command(folder, &args, env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -290,5 +295,46 @@ async fn default_protection_decides_who_reads_a_document_without_permissions() -
         assert_eq!(name == "Older", !protected, "{answer}");
         server.stop().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_settings_file_does_not_open_a_protected_store() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let env = folder.path().join(".env");
+    let protected = format!("AUTH_ENABLED=true\nADMINS={ADMIN}\n");
+    // A killed server keeps its lease on the store for a moment.
+    std::fs::write(
+        folder.path().join("server.json"),
+        json!({"node": {"dataDir": "data", "leaseMs": 1200}}).to_string(),
+    )?;
+    let start = |args: &[&str]| {
+        let args = [&["--config", "server.json"], args].concat();
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            match Server::start_stored(folder.path(), &args, &[]) {
+                Err(error)
+                    if error.to_string().contains("writer lease") && Instant::now() < limit =>
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                result => return result,
+            }
+        }
+    };
+    std::fs::write(&env, &protected)?;
+    assert!(!start(&[])?.create().await?.1);
+
+    std::fs::remove_file(&env)?;
+    let error = start(&[]).err().context("open")?.to_string();
+    assert!(error.contains("--confirm-open"), "{error}");
+    assert!(start(&["--confirm-open"])?.create().await?.1);
+    // The confirmation counts once, and the store remembers the result.
+    assert!(start(&[])?.create().await?.1);
+    std::fs::write(&env, &protected)?;
+    assert!(!start(&[])?.create().await?.1);
+    // A settings file cannot confirm.
+    let setting = json!({"authorization": {"confirmOpen": true}});
+    assert!(serde_json::from_value::<Config>(setting).is_err());
     Ok(())
 }
