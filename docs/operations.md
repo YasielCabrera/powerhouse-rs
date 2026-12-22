@@ -242,6 +242,20 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
 * The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
+### Storage growth and cleanup
+
+The operation log keeps every signed operation. The records beside it stay small: the record of the current state follows the size of the document, not the number of edits. Only a rename, a change of folders and a move in a drive add a few bytes for good, because the listing of a drive needs their times. The state is also saved after every 10 operations of a scope, so that a read of an old version need not start at the first operation. For documents with a large state, set a longer `interval` or a limit `keep` in `node.keyframes`. The defaults are those of TypeScript, which keeps all saved states.
+
+**After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run:
+
+```sh
+ph-rs --switchboard-config team.json compact
+```
+
+The command converts the old records and gives the free space back to the file system. It never changes the operation log. You can stop it at any time and run it again. After a forced stop, first wait 30 seconds, until the lease of the stopped process ends. It reports what it changed, and the size of the database before and after. When the database is busy or cannot give space back, `message` tells what to do. A large PostgreSQL table takes longer than the limit of 10 seconds. The database then reuses the free space, and `message` names the statement that makes the table smaller. A Hypercore store is append-only, so its directory does not become smaller. Connect converts the store in the browser by itself, one minute after it starts.
+
+**An earlier version cannot open the store any more** after the new version wrote to it or compacted it. It stops with ``missing field `bindings` ``. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+
 ### Addresses, browsers and proxies
 
 These settings decide who can reach a server and which address it gives to clients. They apply to GraphQL, WebSockets, event streams, MCP, attachments and package routes.

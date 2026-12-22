@@ -118,3 +118,34 @@ async fn postgres_contract() -> Result<()> {
     drop(cluster);
     Ok(())
 }
+
+/// `ph-reactor` checks what this store answers after it was compacted. Here
+/// both databases must become smaller and end with the same records.
+async fn compacted(store: Arc<dyn Store>) -> anyhow::Result<ph_store::Snapshot> {
+    let fixture = include_str!("../../ph-reactor/tests/fixtures/earlier-store.json");
+    let mut fixture: serde_json::Value = serde_json::from_str(fixture)?;
+    let earlier: ph_store::Snapshot = serde_json::from_value(fixture["store"].take())?;
+    store.restore(earlier).await?;
+    let r = ph_reactor::Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let changed = r.compact(|| false).await?;
+    assert!(changed.documents > 0 && changed.keyframes_rewritten > 0);
+    assert_eq!(r.compact(|| false).await?, Default::default());
+    assert!(matches!(
+        store.reclaim(5_000).await?,
+        ph_store::Reclaim::Done { before, after, .. } if after < before
+    ));
+    Ok(store.export().await?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+async fn both_databases_compact_a_store_of_an_earlier_version() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let postgres = compacted(Arc::new(PgStore::connect(&cluster.url()).await?)).await?;
+    let directory = tempfile::tempdir()?;
+    let file = SqliteStore::open(directory.path().join("store.db")).await?;
+    assert_eq!(postgres, compacted(Arc::new(file)).await?);
+    Ok(())
+}

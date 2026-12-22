@@ -101,10 +101,13 @@ impl Backend for PgStore {
             .execute(&mut db)
             .await
         {
-            Err(sqlx::Error::Database(e))
-                if matches!(e.code().as_deref(), Some("55P03" | "57014")) =>
-            {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => {
                 return Ok(Reclaim::Busy);
+            }
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014") => {
+                return Ok(Reclaim::Unsupported(
+                    "The table is too large to rewrite within the time limit. PostgreSQL reuses its free space. To make it smaller, stop the server and run VACUUM (FULL) ph_store_kv in the database.",
+                ));
             }
             other => {
                 other?;

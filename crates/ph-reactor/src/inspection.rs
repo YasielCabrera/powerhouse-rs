@@ -125,23 +125,20 @@ impl Reactor {
             };
             let mut dependencies = Commit::default();
             report.keyframe_issues = self.keyframe_issues(&key).await?;
-            match self.history(&key).await {
+            match self.log(&key, Some(&head)).await {
                 Err(e) if e.downcast_ref::<StoreError>().is_some() => return Err(e),
                 Err(_) => report
                     .stream_order_issues
                     .push(json!({"reason":"invalid-stream-order-or-row"})),
-                Ok(history) => {
-                    for (scope, rows) in &history.streams {
+                Ok(log) => {
+                    for (scope, rows) in &log.history.streams {
                         for row in rows {
                             if check_signature(&key, &row.action, None).is_err() {
                                 report.stream_order_issues.push(json!({"reason":"invalid-signature","scope":scope,"index":row.index}));
                             }
                         }
                     }
-                    match self
-                        .derive(&key, history, head.bindings, &mut dependencies)
-                        .await
-                    {
+                    match self.derive(&key, log, &mut dependencies).await {
                         Ok((projection, rebuilt)) => {
                             if head.targets != rebuilt.targets
                                 || head.checkpoint.as_ref().is_some_and(|cp| {

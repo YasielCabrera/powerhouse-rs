@@ -2,14 +2,17 @@
 //! one stream. The snapshot represents the end of the whole job, located by
 //! the job's final event across its streams. Ordinal reads can therefore
 //! never see an action that had not yet happened at their requested ordinal.
-use crate::{Document, DocumentKey, HEAD, Operation, Reactor, event_row, execution::Head};
+use crate::{
+    Document, DocumentKey, HEAD, Operation, Reactor, Targets, event_row,
+    execution::{Head, account},
+};
 use anyhow::{Result, ensure};
-use ph_history::{Evidence, Replay};
+use ph_history::{Checkpoint, Evidence, Replay};
 use ph_store::{Commit, Entry, Stream};
 use ph_wire::state_hash;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DATA: &str = "reactor.keyframe";
 const INDEX: &str = "reactor.keyframe-index";
@@ -81,6 +84,36 @@ struct Meta {
     anchor_id: String,
     checksum: String,
     bytes: u64,
+    /// 0 is a copy of the whole head, which earlier versions stored.
+    #[serde(default)]
+    format: u8,
+}
+const FORMAT: u8 = 1;
+impl Meta {
+    fn seal(&mut self, name: &str, data: &serde_json::Value) -> Result<()> {
+        self.format = FORMAT;
+        self.bytes = serde_json::to_vec(data)?.len() as u64;
+        self.checksum = state_hash(&json!([name, self.anchor_id, data]))?;
+        Ok(())
+    }
+}
+
+/// What a read continues from. Nothing here has an entry for every operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    document: Document,
+    targets: BTreeMap<String, Targets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
+    /// Only in copies by earlier versions. A read cannot continue from them.
+    #[serde(default, skip_serializing)]
+    groups: BTreeSet<String>,
+}
+impl Saved {
+    fn usable(&self) -> bool {
+        self.checkpoint.is_some() && self.groups.is_empty()
+    }
 }
 
 fn prefix(key: &DocumentKey) -> String {
@@ -112,7 +145,8 @@ impl Reactor {
         let ty = &doc.header.document_type;
         let rule = self.config().keyframes.rule(ty);
         let key = doc.key();
-        if !doc.ready() {
+        // Without a checkpoint no read can continue from the state.
+        if !doc.ready() || head.checkpoint.is_none() || !head.groups.is_empty() {
             return Ok(());
         }
         for scope in scopes {
@@ -123,8 +157,8 @@ impl Reactor {
                 continue;
             }
             let name = slot(&key, scope, revision)?;
-            let data = json!(head);
-            let meta = Meta {
+            let data = json!({"document":doc,"targets":head.targets,"checkpoint":head.checkpoint});
+            let mut meta = Meta {
                 key: key.clone(),
                 document_type: ty.clone(),
                 scope: scope.clone(),
@@ -132,9 +166,11 @@ impl Reactor {
                 anchor_scope: anchor.action.scope.clone(),
                 anchor_index: anchor.index,
                 anchor_id: anchor.id.clone(),
-                bytes: serde_json::to_vec(&data)?.len() as u64,
-                checksum: state_hash(&json!([&name, &anchor.id, &data]))?,
+                bytes: 0,
+                checksum: String::new(),
+                format: FORMAT,
             };
+            meta.seal(&name, &data)?;
             batch.put(INDEX, &name, json!(meta)).put(DATA, &name, data);
             if let Some(keep) = rule.keep {
                 let mut remaining = keep - 1;
@@ -258,13 +294,14 @@ impl Reactor {
         if meta.checksum != state_hash(&json!([&name, &meta.anchor_id, &body]))? {
             return Ok(None);
         }
-        let Ok(saved) = serde_json::from_value::<Head>(body) else {
+        let Ok(saved) = serde_json::from_value::<Saved>(body) else {
             return Ok(None);
         };
+        let usable = saved.usable();
         let doc = saved.document;
         if doc.key() != *key
             || doc.revision(&meta.scope).checked_sub(1) != Some(meta.revision)
-            || !saved.groups.is_empty()
+            || !usable
         {
             return Ok(None);
         }
@@ -277,6 +314,7 @@ impl Reactor {
         // Suffix replay is limited to strict forward appends. On a rewrite,
         // ACL change, upgrade, undo or a suspect cache, replay the signed log.
         let mut suffix = Vec::new();
+        let mut accounts = BTreeMap::new();
         let mut after = best;
         while after < ordinal {
             let events = self
@@ -290,6 +328,9 @@ impl Reactor {
                     break;
                 }
                 after = event.ordinal;
+                if let Some(address) = account(&event) {
+                    accounts.insert(event.operation_id.clone(), address.to_owned());
+                }
                 let op = event_row(&event)?.operation;
                 if op.skip != 0
                     || !cp.can_append(self.config().replay, std::slice::from_ref(&op.action))
@@ -305,6 +346,9 @@ impl Reactor {
         if suffix.is_empty() {
             return Ok(Some(doc));
         }
+        if accounts.len() < suffix.len() {
+            accounts.extend(self.earlier_accounts(key, Some(&current)).await?);
+        }
         let actions: Vec<_> = suffix.iter().map(|o| o.action.clone()).collect();
         let registry = self.registry();
         let replay = Replay {
@@ -312,7 +356,7 @@ impl Reactor {
             options: self.config().replay,
         };
         let evidence = Evidence {
-            bindings: current.bindings,
+            bindings: accounts,
             groups: Default::default(),
         };
         let Ok(Some(result)) = replay.append_new(&cp, &doc, &saved.targets, &actions, &evidence)
@@ -345,7 +389,74 @@ pub struct Frame {
     version: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct Rewritten {
+    pub rewritten: usize,
+    pub removed: usize,
+}
+
 impl Reactor {
+    /// Replace the copies of the whole head that earlier versions stored. A
+    /// copy that no read can continue from is deleted. A damaged one stays, so
+    /// that `doctor` still reports it.
+    pub(crate) async fn rewrite_keyframes(
+        &self,
+        key: &DocumentKey,
+        stop: &impl Fn() -> bool,
+    ) -> Result<Rewritten> {
+        let mut total = Rewritten::default();
+        let earlier: Vec<_> = self
+            .frame_index(key, INDEX)
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                let meta = serde_json::from_value::<Meta>(row.value).ok()?;
+                (meta.format < FORMAT).then_some((row.key, row.revision, meta))
+            })
+            .collect();
+        for chunk in earlier.chunks(32) {
+            if stop() {
+                break;
+            }
+            let mut batch = Commit::default();
+            let mut done = Rewritten::default();
+            for (name, revision, meta) in chunk {
+                let Some(body) = self.store().get(DATA, name).await?.value else {
+                    continue;
+                };
+                if state_hash(&json!([name, meta.anchor_id, body]))? != meta.checksum {
+                    continue;
+                }
+                let Ok(saved) = serde_json::from_value::<Saved>(body) else {
+                    continue;
+                };
+                batch.guard(INDEX, name, *revision);
+                if saved.usable() {
+                    let data = json!(saved);
+                    let mut meta = meta.clone();
+                    meta.seal(name, &data)?;
+                    batch.put(INDEX, name, json!(meta)).put(DATA, name, data);
+                    done.rewritten += 1;
+                } else {
+                    forget(&mut batch, name);
+                    done.removed += 1;
+                }
+            }
+            if batch.changes.is_empty() {
+                continue;
+            }
+            match self.store().commit(batch).await {
+                // A write or another cleanup replaced a row. The next run
+                // finds what is left.
+                Err(e) if e.is_conflict() => continue,
+                result => result?,
+            };
+            total.rewritten += done.rewritten;
+            total.removed += done.removed;
+        }
+        Ok(total)
+    }
+
     pub async fn keyframe_targets(&self) -> Result<Vec<Target>> {
         let mut targets = Vec::new();
         let mut after = None;
@@ -460,7 +571,7 @@ impl Reactor {
                 issues.push(problem("keyframe-checksum-mismatch"));
                 continue;
             }
-            let Ok(head) = serde_json::from_value::<Head>(body) else {
+            let Ok(head) = serde_json::from_value::<Saved>(body) else {
                 issues.push(problem("invalid-keyframe-state"));
                 continue;
             };

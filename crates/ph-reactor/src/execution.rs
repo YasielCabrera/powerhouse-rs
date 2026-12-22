@@ -1,6 +1,6 @@
 use crate::{
-    ConsistencyToken, Document, DocumentKey, GROUP, GROUP_DIRTY, HEAD, History, Job, JobStatus,
-    Outcome, Projection, Reactor, ResultSet, SLUG, Targets, admission::Input,
+    ACCOUNTS, ConsistencyToken, Document, DocumentKey, GROUP, GROUP_DIRTY, HEAD, History, Job,
+    JobStatus, Outcome, Projection, Reactor, ResultSet, SLUG, Targets, admission::Input,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{Evidence, MemberChange, Replay, SubjectBindings};
@@ -17,6 +17,9 @@ pub(crate) const DISPATCH: &str = "reactor.dispatch";
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Head {
     pub document: Document,
+    /// Earlier versions kept the account of every operation here. The next
+    /// write or `compact` moves them to `ACCOUNTS`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: SubjectBindings,
     pub targets: BTreeMap<String, Targets>,
     pub groups: BTreeSet<String>,
@@ -61,6 +64,18 @@ pub struct Dispatch {
 }
 
 const REPLAYED: &str = "replayed";
+/// The account that the signer was verified for at admission. The log keeps it
+/// beside the operation because nothing can derive it again later.
+const ACCOUNT: &str = "account";
+pub(crate) fn account(event: &Stored) -> Option<&str> {
+    event.payload[ACCOUNT].as_str()
+}
+
+/// A physical log and the evidence that its replay needs.
+pub(crate) struct Log {
+    pub history: History,
+    pub accounts: SubjectBindings,
+}
 
 /// Whether this event only repositions an operation the log already holds.
 /// A late operation re-appends every operation that sorts after it.
@@ -115,11 +130,54 @@ impl Reactor {
     /// Internal, unfiltered physical history for trusted projection and sync
     /// adapters. Public application reads must go through `View`.
     pub async fn history(&self, key: &DocumentKey) -> Result<History> {
-        self.history_through(key, u64::MAX).await
+        Ok(self.read_log(key, u64::MAX).await?.history)
     }
-    async fn history_through(&self, key: &DocumentKey, ordinal: u64) -> Result<History> {
+    /// The complete log for a replay. Read `head` before you call this: a
+    /// concurrent write can move the accounts that it still holds.
+    pub(crate) async fn log(&self, key: &DocumentKey, head: Option<&Head>) -> Result<Log> {
+        self.log_through(key, head, u64::MAX).await
+    }
+    async fn log_through(
+        &self,
+        key: &DocumentKey,
+        head: Option<&Head>,
+        ordinal: u64,
+    ) -> Result<Log> {
+        let mut log = self.read_log(key, ordinal).await?;
+        log.accounts.extend(self.earlier_accounts(key, head).await?);
+        Ok(log)
+    }
+    /// Accounts that an earlier version stored outside the log.
+    pub(crate) async fn earlier_accounts(
+        &self,
+        key: &DocumentKey,
+        head: Option<&Head>,
+    ) -> Result<SubjectBindings> {
+        let (_, moved) = self
+            .record::<SubjectBindings>(ACCOUNTS, &key.storage_key())
+            .await?;
+        let mut accounts = moved.unwrap_or_default();
+        accounts.extend(head.map(|h| h.bindings.clone()).unwrap_or_default());
+        Ok(accounts)
+    }
+    /// Move them out of a head in the commit that replaces this head.
+    pub(crate) async fn move_accounts(&self, head: &Head, batch: &mut Commit) -> Result<()> {
+        if !head.bindings.is_empty() {
+            let slot = head.document.key().storage_key();
+            let revision = self.store().get(ACCOUNTS, &slot).await?.revision;
+            let accounts = self
+                .earlier_accounts(&head.document.key(), Some(head))
+                .await?;
+            batch
+                .guard(ACCOUNTS, &slot, revision)
+                .put(ACCOUNTS, &slot, json!(accounts));
+        }
+        Ok(())
+    }
+    async fn read_log(&self, key: &DocumentKey, ordinal: u64) -> Result<Log> {
         self.verify_profile().await?;
         let mut history = History::default();
+        let mut accounts = SubjectBindings::new();
         let mut after = 0;
         loop {
             let rows = self
@@ -129,26 +187,29 @@ impl Reactor {
             let done = rows.len() < 1024;
             for event in rows {
                 if event.ordinal > ordinal {
-                    return Ok(history);
+                    return Ok(Log { history, accounts });
                 }
                 after = event.ordinal;
+                if let Some(account) = account(&event) {
+                    accounts.insert(event.operation_id.clone(), account.to_owned());
+                }
                 history.push(event_row(&event)?.operation)?;
                 if after == ordinal {
-                    return Ok(history);
+                    return Ok(Log { history, accounts });
                 }
             }
             if done {
-                return Ok(history);
+                return Ok(Log { history, accounts });
             }
         }
     }
     pub(crate) async fn derive(
         &self,
         key: &DocumentKey,
-        history: History,
-        bindings: SubjectBindings,
+        log: Log,
         batch: &mut Commit,
     ) -> Result<(Projection, Head)> {
+        let Log { history, accounts } = log;
         let mut referenced = BTreeSet::new();
         let mut last_auth = None;
         for op in history.stream(AUTH) {
@@ -167,7 +228,7 @@ impl Reactor {
             }
         }
         let mut evidence = Evidence {
-            bindings,
+            bindings: accounts,
             groups: BTreeMap::new(),
         };
         if self.config().replay.auth_groups {
@@ -182,14 +243,13 @@ impl Reactor {
         let registry = self.registry();
         let key = key.clone();
         let options = self.config().replay;
-        let (projection, bindings) = self
+        let projection = self
             .compute(move || {
                 let replay = Replay {
                     registry: &registry,
                     options,
                 };
-                let projection = replay.derive(&key, &history, &evidence)?;
-                Ok((projection, evidence.bindings))
+                replay.derive(&key, &history, &evidence)
             })
             .await?;
         let head = Head {
@@ -216,7 +276,7 @@ impl Reactor {
                 })
                 .filter_map(|r| r.action.input["targetId"].as_str().map(str::to_owned))
                 .collect(),
-            bindings,
+            bindings: SubjectBindings::new(),
             last_auth,
         };
         Ok((projection, head))
@@ -243,15 +303,9 @@ impl Reactor {
     /// Rewrites and retractions after the requested event are excluded.
     pub async fn replay_through(&self, key: &DocumentKey, ordinal: u64) -> Result<Projection> {
         let (_, head) = self.head(key).await?;
-        let history = self.history_through(key, ordinal).await?;
-        let (projection, _) = self
-            .derive(
-                key,
-                history,
-                head.context("DocumentNotFoundError")?.bindings,
-                &mut Commit::default(),
-            )
-            .await?;
+        let head = head.context("DocumentNotFoundError")?;
+        let log = self.log_through(key, Some(&head), ordinal).await?;
+        let (projection, _) = self.derive(key, log, &mut Commit::default()).await?;
         Ok(projection)
     }
 
@@ -329,6 +383,7 @@ impl Reactor {
                     groups: Default::default(),
                 };
                 let mut next = head.clone();
+                next.bindings.clear();
                 let suffix = actions.to_vec();
                 if let Some(result) = self
                     .compute(move || {
@@ -351,7 +406,6 @@ impl Reactor {
                         };
                         next.document = suffix.projection.document.clone();
                         next.targets.clone_from(&suffix.projection.targets);
-                        next.bindings.extend(evidence.bindings);
                         next.checkpoint = Some(suffix.next);
                         Ok(Some((suffix.delta, suffix.projection, next)))
                     })
@@ -361,7 +415,8 @@ impl Reactor {
                 }
             }
         }
-        let mut history = self.history(key).await?;
+        let mut log = self.log(key, previous).await?;
+        let history = &mut log.history;
         if let Some(head) = &previous
             && history.revisions() != head.document.revisions
         {
@@ -413,16 +468,15 @@ impl Reactor {
                 }
             }
         }
-        let mut bindings = previous.map(|h| h.bindings.clone()).unwrap_or_default();
         for (id, address) in &input.bindings {
             if delta.incoming.contains(id) {
-                bindings.insert(id.clone(), address.clone());
+                log.accounts.insert(id.clone(), address.clone());
             }
         }
         for row in &delta.rows {
-            history.push(row.clone())?;
+            log.history.push(row.clone())?;
         }
-        let (projection, head) = self.derive(key, history, bindings, batch).await?;
+        let (projection, head) = self.derive(key, log, batch).await?;
         Ok((delta, projection, head))
     }
 
@@ -721,8 +775,11 @@ impl Reactor {
                 .get(row.id.as_str())
                 .context("missing effective operation")?;
             let mut payload = json!({"documentType":document.header.document_type,"operation":op});
+            // The first event of a replayed operation has its account.
             if !delta.incoming.contains(&op.id) {
                 payload[REPLAYED] = json!(true);
+            } else if let Some(address) = input.bindings.get(&op.id) {
+                payload[ACCOUNT] = json!(address);
             }
             batch.append(Append {
                 stream: Stream::new(&key.document_id, &key.branch, &op.action.scope),
@@ -741,6 +798,9 @@ impl Reactor {
                 .is_none_or(|old| old.groups != head.groups)
             {
                 head.index_references(batch, false);
+            }
+            if let Some(previous) = &previous {
+                self.move_accounts(previous, batch).await?;
             }
             batch.put(HEAD, key.storage_key(), json!(head));
             if document.header.document_type == GROUP_DOCUMENT_TYPE && key.branch == "main" {
