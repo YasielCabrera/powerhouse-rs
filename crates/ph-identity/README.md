@@ -50,7 +50,7 @@ Use HTTPS or a trusted local channel for bearer transport. These tokens can be r
 
 ## Keep keys private
 
-`AppKey::open_or_create` stores an **unencrypted PKCS#8** private key. Use a private directory controlled by the application account. Unix loads reject other owners, group or public permissions, hard links and symbolic links. On Windows, secure the directory's inherited ACL before creating the files. Atomic replacements use a stable sibling lock file. An existing malformed key is an error. For platform-managed storage, inject a key with `AppKey::from_signing_key`. Browser builds use injected or in-memory keys and host-managed storage.
+`AppKey::open_or_create` stores an **unencrypted PKCS#8** private key. Use a private directory controlled by the application account. Unix loads reject other owners, group or public permissions, hard links and symbolic links. On Windows, secure the directory's inherited ACL before creating the files. Atomic replacements use a stable sibling lock file. An existing malformed key is an error. For platform-managed storage, inject a key with `AppKey::from_signing_key`, or with `AppKey::from_key_pair` for the JSON Web Key pair of a TypeScript host. Browser builds use injected or in-memory keys and host-managed storage.
 
 `AppKey::rotate` replaces the key file. Update the authorized binding separately with `replace_key` or a fresh signed credential, revoke old sessions, and reconnect with the new key. Keep the old public proofs needed for history. A new app key does not inherit creator rights from an existing signed document.
 
