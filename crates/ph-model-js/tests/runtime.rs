@@ -222,7 +222,7 @@ fn a_crashed_reducer_stays_a_host_error_and_the_environment_is_explicit() {
         .unwrap()
         .replace("state.minutes -= minutes;", "process.exit(15);");
     assert!(fixture.contains("process.exit(15)"));
-    fs::write(&module,format!("{fixture}\nexport const leaked = process.env.CARGO_MANIFEST_DIR;\nexport const allowed = process.env.PH_TEST;\nexport const inherited: string[] = Object.keys(process.env).filter((name) => name.toUpperCase() !== 'PATH' && name !== 'PH_TEST');")).unwrap();
+    fs::write(&module,format!("{fixture}\nexport const leaked = process.env.CARGO_MANIFEST_DIR;\nexport const allowed = process.env.PH_TEST;\nexport const inherited: string[] = Object.keys(process.env).filter((name) => name.toUpperCase() !== 'PATH' && name !== 'PH_TEST' && name !== '__CF_USER_TEXT_ENCODING');")).unwrap();
     let options = NodeOptions {
         environment: [("PH_TEST".into(), "granted".into())].into(),
         ..Default::default()

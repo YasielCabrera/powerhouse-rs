@@ -18,9 +18,7 @@ pub struct Probe {
 }
 impl Probe {
     pub fn new() -> Result<Self> {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()?;
+        let root = dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
         Ok(Self {
             folder: tempfile::tempdir_in(root.join("target"))?,
             settings: json!({
@@ -153,8 +151,17 @@ impl Server {
     }
     /// Stop the server the way an operator does.
     pub fn stop(mut self) -> Result<()> {
-        let pid = self.child.id().to_string();
-        Command::new("kill").args(["-TERM", &pid]).status()?;
+        let pid = self.child.id();
+        #[cfg(windows)]
+        drop(
+            File::options()
+                .write(true)
+                .open(format!(r"\\.\pipe\ph-stop-{pid}"))?,
+        );
+        #[cfg(not(windows))]
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()?;
         ensure!(self.child.wait()?.success(), "{}", self.log());
         Ok(())
     }
