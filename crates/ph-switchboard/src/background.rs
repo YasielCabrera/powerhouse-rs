@@ -2,6 +2,28 @@ use anyhow::Result;
 use ph_extensions::{CancellationToken, Task, async_trait};
 use ph_runtime::PeerSession;
 use std::time::Duration;
+use tokio::sync::watch;
+
+/// Finishes what an outage of the store interrupted.
+pub(crate) struct Resume {
+    pub host: ph_api::Host,
+    pub regained: watch::Receiver<u64>,
+}
+#[async_trait]
+impl Task for Resume {
+    fn name(&self) -> &str {
+        "powerhouse/store-outages"
+    }
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        // After a failure the supervisor runs this again, and the clone still
+        // has the outage that it did not finish.
+        let mut regained = self.regained.clone();
+        while let Some(Ok(())) = stop.run_until_cancelled(regained.changed()).await {
+            self.host.resume().await?;
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct Follower {
     pub session: PeerSession,

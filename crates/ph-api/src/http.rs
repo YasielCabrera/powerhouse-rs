@@ -143,9 +143,20 @@ impl Client {
         host.callers.enter(&caller, limit).await
     }
 }
+/// A load balancer waits only a short time for `/ready`.
+const STORE_ANSWER: Duration = Duration::from_secs(2);
 async fn ready(State(api): State<Api>) -> Response {
-    if api.host.shutdown.is_cancelled() || api.host.reactor.store().head().await.is_err() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "starting").into_response();
+    let refuse = |reason: &'static str| (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+    if api.host.shutdown.is_cancelled() {
+        return refuse("starting");
+    }
+    let store = api.host.reactor.store();
+    if !store.writable() {
+        return refuse("the server lost its store and waits for it");
+    }
+    let head = tokio::time::timeout(STORE_ANSWER, store.head()).await;
+    if !matches!(head, Ok(Ok(_))) {
+        return refuse("the store does not answer");
     }
     // A model that is down can restart its process here, which blocks.
     let registry = api.host.reactor.registry();
@@ -399,7 +410,19 @@ async fn execute(
     let _running = client.enter(&api.host, &identity).await;
     let request = request.data(crate::Headers::new(&headers));
     match api.execute_admitted(route, identity, request, origin).await {
-        Ok(response) => Json(response).into_response(),
+        Ok(response) => {
+            let code = async_graphql::Value::from(crate::STORE_UNAVAILABLE);
+            let refused = response.errors.iter().any(|error| {
+                let fields = error.extensions.as_ref();
+                fields.is_some_and(|fields| fields.get("code") == Some(&code))
+            });
+            let status = if refused {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(response)).into_response()
+        }
         Err(_) => denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND"),
     }
 }

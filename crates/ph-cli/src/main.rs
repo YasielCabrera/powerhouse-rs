@@ -568,7 +568,7 @@ async fn execute(options: Options) -> Result<()> {
             };
             print(&json!({"url":server.url(),"status":server.app.status()}))?;
             let lost = server.lost();
-            let result = tokio::select! {_=lost.cancelled()=>Err(anyhow::anyhow!("writer lease lost")),s=signal=>s};
+            let result = tokio::select! {_=lost.cancelled()=>Err(anyhow::anyhow!(ph_runtime::LOST)),s=signal=>s};
             return result.and(server.stop().await);
         }
         Command::Models | Command::Inspect { .. } => {

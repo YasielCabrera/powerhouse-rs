@@ -153,12 +153,12 @@ impl JournalStore {
         }
         Ok(inner)
     }
-    pub async fn healthy(&self) -> bool {
-        self.inner.lock().await.healthy
-    }
 }
 #[async_trait]
 impl Store for JournalStore {
+    async fn healthy(&self) -> bool {
+        self.inner.lock().await.healthy
+    }
     async fn close(&self) -> Result<()> {
         let mut inner = self.inner.lock().await;
         inner.healthy = false;

@@ -291,9 +291,33 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
         Err(StoreError::LeaseLost(_))
     ));
     assert_eq!(b.get("stats", "unauthorized").await?, Record::default());
+    // The same owner can continue a lease that has ended, but only once.
+    let resumed = b.resume_lease(&lease, 60_000).await?;
+    assert_eq!(resumed.fence, lease.fence + 1);
+    assert!(
+        a.resume_lease(&lease, 60_000)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    assert!(
+        a.resume_lease(&resumed, 60_000)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
+    let lease = b.renew_lease(&resumed, 200).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
     let replacement = a.acquire_lease("projector", "a", 60_000).await?;
     assert!(replacement.fence > lease.fence);
     a.release_lease(&replacement).await?;
+    // The other process has already left, and that changes nothing.
+    assert!(
+        b.resume_lease(&lease, 60_000)
+            .await
+            .unwrap_err()
+            .is_conflict()
+    );
 
     let mut purge = Commit::default();
     purge.purge("one").delete("jobs", "alpha");

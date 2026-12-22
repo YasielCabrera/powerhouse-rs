@@ -221,15 +221,40 @@ impl RequestContext {
                     return Err(error);
                 }
                 let handle = accepted?;
-                host.reactor.run(&key).await?;
-                if restricted {
-                    let job = handle.wait_status(false).await?;
-                    if job.status.written() {
-                        host.apply_creation(&key.document_id).await?;
-                    }
-                    host.publish_id(&key.document_id)?;
+                if !restricted {
+                    host.reactor.run(&key).await?;
+                    return Ok(handle);
                 }
-                Ok(handle)
+                let done = host.finish_creation(&handle).await;
+                if done.as_ref().is_err_and(|error| error.is::<StoreError>()) {
+                    // Nobody can see the document before this is done, so
+                    // continue after an outage of the store.
+                    let handle = handle.clone();
+                    tokio::spawn(async move {
+                        let pause = std::time::Duration::from_secs(1);
+                        while let Some(()) = host
+                            .shutdown
+                            .run_until_cancelled(tokio::time::sleep(pause))
+                            .await
+                        {
+                            // The owner can be stored already, and readers
+                            // must not see the document without it.
+                            let done = match host.reload_permissions().await {
+                                Ok(()) => host.finish_creation(&handle).await,
+                                failed => failed,
+                            };
+                            match done {
+                                Err(error) if error.is::<StoreError>() => {}
+                                Err(error) => {
+                                    tracing::error!(document = %handle.key.document_id, "the document stays hidden: {error:#}");
+                                    return;
+                                }
+                                Ok(()) => return,
+                            }
+                        }
+                    });
+                }
+                done.map(|()| handle)
             }
             .with_current_context(),
         )
@@ -239,6 +264,15 @@ impl RequestContext {
 }
 
 impl Host {
+    /// Run the creation, record the owner, and only then show the document.
+    async fn finish_creation(&self, handle: &ph_sdk::WriteHandle) -> Result<()> {
+        self.reactor.run(&handle.key).await?;
+        let job = handle.wait_status(false).await?;
+        if job.status.written() {
+            self.apply_creation(&handle.key.document_id).await?;
+        }
+        self.publish_id(&handle.key.document_id)
+    }
     fn hide_id(&self, id: &str) -> Result<bool> {
         Ok(self.permissions.hidden()?.insert(id.into()))
     }
@@ -284,6 +318,10 @@ impl Host {
             };
             after = Some(last.key.clone());
             for row in rows {
+                // The request that creates this document still records it.
+                if self.permissions.hidden()?.contains(&row.key) {
+                    continue;
+                }
                 let Err(error) = self.apply_creation(&row.key).await else {
                     continue;
                 };

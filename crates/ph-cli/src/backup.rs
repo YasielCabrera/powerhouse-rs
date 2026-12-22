@@ -111,10 +111,7 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
         &temp.path().join("manifest.json"),
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
-    ensure!(
-        !runtime.lost().is_cancelled(),
-        "lost ownership during backup"
-    );
+    ensure!(runtime.store().writable(), "lost ownership during backup");
     fs::rename(temp.path(), path)?;
     Ok(
         json!({"backup":path,"head":snapshot.head,"sha256":manifest.store_sha256,"key":manifest.identity,"attachments":files.len(),"includesApplicationKey":false}),

@@ -19,7 +19,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 
 | Path | Purpose |
 | --- | --- |
-| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It also answers 503 while the server [waits for its store](#one-writer-for-each-store), and `/health` still answers 200. It answers 200 and names each model that stored documents need and the server lacks, and each [package subgraph that is left out](#packages-that-fail-at-startup) |
+| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It also answers 503 while the server [waits for its store or cannot write to it](#one-writer-for-each-store), and `/health` still answers 200. It answers 200 and names each model that stored documents need and the server lacks, and each [package subgraph that is left out](#packages-that-fail-at-startup) |
 | `/graphql`, `/graphql/r`, `/graphql/{name}` | Composed API, Reactor API and individual subgraphs |
 | `/graphql/{name}/schema.graphql` | Schema for a named graph |
 | `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
@@ -284,7 +284,9 @@ One process at a time writes to a store. It holds a lease in the database and re
 - The wait must be longer than the time between the two steps. A rolling update in Kubernetes stops the old pod only after the new one is ready, and the new one is never ready while the old one runs. Use the `Recreate` strategy.
 - Requests fail between the stop of the old server and the start of the new one. Clients that sync try again.
 
-**Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a server that only waits.
+**A server survives an outage of its database.** A GraphQL request that needs the database then gets status 503 and the code `STORE_UNAVAILABLE`, so that sync clients of Rust and TypeScript try again. When the lease ends during the outage, the server refuses every write at once in the same way. An MCP tool reports the reason as a tool error. After the database returns, the server takes the lease again and finishes the jobs that it had accepted. If another process had the lease in between, the server stops with an error and never writes again.
+
+**Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a healthy server during every outage of the database.
 
 ### Move the documents of a TypeScript server
 

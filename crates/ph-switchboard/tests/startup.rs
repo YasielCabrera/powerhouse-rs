@@ -1,14 +1,24 @@
-//! How a server starts beside another one.
+//! How a server starts beside another one, and what it answers while its store
+//! is away.
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
 use anyhow::{Context, Result, ensure};
+use outage::{Outage, WRITER};
+use ph_switchboard::{Builder, Config};
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     time::timeout,
 };
 
-const WRITER: &str = "runtime/writer";
 const LIMIT: Duration = Duration::from_secs(30);
 const CREATE: &str =
     r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;
@@ -139,5 +149,58 @@ async fn one_start_succeeds_after_a_server_was_killed() -> Result<()> {
         // This gives the server no time to release its lease.
         child.kill().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_refuses_writes_during_an_outage_and_then_continues() -> Result<()> {
+    let store = Outage::new();
+    let mut config = Config::default();
+    config.node.memory = true;
+    config.node.lease_ms = 1000;
+    config.server.port = 0;
+    let mut builder = Builder::new(config);
+    builder.runtime = builder.runtime.store(store.clone());
+    let server = builder.start().await?;
+    let url = server.url();
+    let create = || post(&url, "/graphql", json!({"query": CREATE}));
+    let (status, body) = create().await?;
+    assert_eq!((status, &body["errors"]), (200, &Value::Null));
+
+    store.down.store(true, SeqCst);
+    let writer: Arc<dyn ph_runtime::Store> = server.app.runtime.store().clone();
+    let state = |writable: bool| {
+        let writer = writer.clone();
+        timeout(LIMIT, async move {
+            while writer.writable() != writable {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    state(false).await?;
+    let (status, body) = create().await?;
+    assert_eq!(status, 503, "{body}");
+    let code = &body["errors"][0]["extensions"]["code"];
+    assert_eq!(code, "STORE_UNAVAILABLE", "{body}");
+    // A sync client only tries a failed read again if its status is 503.
+    let query = r#"{findDocuments(search:{type:"powerhouse/reactor-drive"}){items{id}}}"#;
+    let (status, body) = post(&url, "/graphql", json!({"query": query})).await?;
+    assert_eq!(status, 503, "{body}");
+    let code = &body["errors"][0]["extensions"]["code"];
+    assert_eq!(code, "STORE_UNAVAILABLE", "{body}");
+    assert!(!body.to_string().contains("connection refused"), "{body}");
+    assert_eq!(get(&url, "/health").await?, 200);
+    assert_eq!(get(&url, "/ready").await?, 503);
+    // A route that is not GraphQL.
+    let upload = reqwest::Client::new().post(format!("{url}/attachments/reservations"));
+    let upload = timeout(LIMIT, upload.json(&json!({})).send()).await??;
+    assert_eq!(upload.status(), 503);
+
+    store.down.store(false, SeqCst);
+    state(true).await?;
+    assert_eq!(get(&url, "/ready").await?, 200);
+    let (status, body) = create().await?;
+    assert_eq!((status, &body["errors"]), (200, &Value::Null));
+    server.stop().await?;
     Ok(())
 }

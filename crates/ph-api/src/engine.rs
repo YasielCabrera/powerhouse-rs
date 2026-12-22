@@ -17,6 +17,7 @@ use async_graphql_parser::{
 use async_graphql_value::{ConstValue, Name};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use ph_store::StoreError;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -528,7 +529,7 @@ fn context(
 /// The codes that only the server itself gives. Clients and peers decide with
 /// them, so package code cannot use them: a sync client continues after some,
 /// and others say that a request never ran.
-const SERVER_CODES: [&str; 19] = [
+const SERVER_CODES: [&str; 20] = [
     "AUTH_EVALUATION_UNSUPPORTED",
     "ActionDeniedError",
     "ChannelOwnerMismatchError",
@@ -543,12 +544,19 @@ const SERVER_CODES: [&str; 19] = [
     "REQUEST_TIMEOUT",
     "SERVER_SHUTDOWN",
     "SIGNED_ACTION_REQUIRED",
+    STORE_UNAVAILABLE,
     "SUBGRAPH_NOT_FOUND",
     "SUBGRAPH_RETIRED",
     "TIMEOUT",
     "TOO_MANY_STREAMS",
     "TOO_MANY_SUBSCRIPTIONS",
 ];
+
+/// The server cannot write now. HTTP answers have the status 503.
+pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
+/// Why a write is refused while the server has no lease on its store.
+pub const NOT_WRITABLE: &str =
+    "The server cannot write now, because it lost the connection to its store. Try again later.";
 
 /// An error with the code and the other fields that a client receives.
 #[derive(Debug)]
@@ -594,6 +602,17 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 
+/// Why a request failed that can succeed after an outage of the store. The
+/// text of the database is for the log, not for a client.
+pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
+    error.chain().find_map(|cause| match cause.downcast_ref()? {
+        StoreError::LeaseLost(_) => Some(NOT_WRITABLE),
+        StoreError::Backend(_) => {
+            Some("The server lost the connection to its store. Try again later.")
+        }
+        _ => None,
+    })
+}
 pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
     let message = format!("{error:#}");
     if let Some(refusal) = error.downcast_ref::<Refusal>() {
@@ -604,6 +623,10 @@ pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
                 }
             }
         });
+    }
+    if let Some(reason) = store_unavailable(&error) {
+        tracing::warn!("a request failed, because the store is not available: {message}");
+        return Error::new(reason).extend_with(|_, e| e.set("code", STORE_UNAVAILABLE));
     }
     let code = [
         "BAD_USER_INPUT",
@@ -745,10 +768,20 @@ fn field(
             let (value, source) = if *custom {
                 let result = async {
                     let (session, request) = context(&ctx, &parent, &name)?;
-                    graph
-                        .resolve(&session, request)
-                        .await
-                        .map_err(graphql_error)
+                    let store = session.host.reactor.store().clone();
+                    let refused = || {
+                        let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
+                        Err(graphql_error(refusal.into()))
+                    };
+                    let writes = parent == "Mutation";
+                    if writes && !store.writable() {
+                        return refused();
+                    }
+                    let result = graph.resolve(&session, request).await;
+                    if writes && result.is_err() && !store.writable() {
+                        return refused();
+                    }
+                    result.map_err(graphql_error)
                 }
                 .await;
                 match result {

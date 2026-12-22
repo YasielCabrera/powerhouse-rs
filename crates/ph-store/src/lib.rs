@@ -367,6 +367,16 @@ pub trait Store: Send + Sync {
     async fn restore(&self, snapshot: Snapshot) -> Result<()>;
     async fn now_ms(&self) -> Result<u64>;
 
+    /// False while every commit is refused, because a wrapper lost its right to
+    /// write. Reading can still work. A store has no such state of its own.
+    fn writable(&self) -> bool {
+        true
+    }
+    /// False when the store cannot work again until it is opened again.
+    async fn healthy(&self) -> bool {
+        true
+    }
+
     /// The stored lease, also after it has expired. None after a release.
     async fn lease(&self, name: &str) -> Result<Option<Lease>> {
         lease::read(self, name).await
@@ -376,6 +386,11 @@ pub trait Store: Send + Sync {
     }
     async fn renew_lease(&self, lease: &Lease, ttl_ms: u64) -> Result<Lease> {
         lease::renew(self, lease, ttl_ms).await
+    }
+    /// Take a lease again that ended without a release. It fails with a
+    /// conflict if anybody had the lease since then, or if it has not ended.
+    async fn resume_lease(&self, lease: &Lease, ttl_ms: u64) -> Result<Lease> {
+        lease::resume(self, lease, ttl_ms).await
     }
     async fn release_lease(&self, lease: &Lease) -> Result<()> {
         lease::release(self, lease).await

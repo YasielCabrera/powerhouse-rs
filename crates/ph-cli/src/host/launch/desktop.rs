@@ -153,7 +153,7 @@ pub(super) async fn wait(
     let lost = lost.unwrap_or_default();
     let stop = async {
         tokio::select! {
-            _=lost.cancelled()=>anyhow::bail!("writer lease lost"),
+            _=lost.cancelled()=>anyhow::bail!(ph_runtime::LOST),
             result=signal=>result,
             _=lease.requested()=>Ok(())
         }

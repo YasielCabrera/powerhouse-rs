@@ -52,6 +52,7 @@ regex = "1"
 default = ["s3"]
 s3 = ["ph-attachments/s3"]
 [dev-dependencies]
+async-trait.workspace = true
 ph-sprint-example={path="../ph-sprint-example"}
 ph-signing={path="../ph-signing"}
 ph-drive={path="../ph-drive"}
