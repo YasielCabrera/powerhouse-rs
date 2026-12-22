@@ -35,7 +35,10 @@ pub use anyhow::Result;
 pub use async_graphql::{Request, Response};
 pub use async_trait::async_trait;
 pub use drives::DriveGraph;
-pub use engine::{Api, ApiBuilder, Events, FieldRequest, GraphChange, Refusal, Subgraph, WeakApi};
+pub use engine::{
+    Api, ApiBuilder, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal, STORE_UNAVAILABLE,
+    Subgraph, WeakApi, store_unavailable,
+};
 pub use headers::Headers;
 pub use http::{
     Server, Waiting, failure, router, serve, serve_router, serve_with, too_slow, within_limit,

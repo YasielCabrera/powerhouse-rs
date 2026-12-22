@@ -1,16 +1,23 @@
 //! Start the real binary with a PostgreSQL database.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    time::{Instant, sleep, timeout},
+};
 #[allow(dead_code, reason = "the other tests use the rest")]
 #[path = "../../ph-store-pg/tests/support/mod.rs"]
 mod support;
 use support::Cluster;
 
+const CREATE: &str =
+    r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;
 const TABLES: &str = "SELECT count(*) FROM pg_class WHERE relname LIKE 'ph\\_store%'";
 
 fn command(folder: &Path, url: &str, args: &[&str]) -> Command {
@@ -76,5 +83,57 @@ async fn the_database_of_a_typescript_server_is_refused_until_it_is_allowed() ->
         assert!(output.status.success(), "{error}");
     }
     assert_eq!(pg.sql("typescript", operations), stored);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn a_server_writes_again_after_40_seconds_without_postgres() -> Result<()> {
+    let pg = Cluster::start();
+    let dir = tempfile::tempdir()?;
+    let mut child = command(dir.path(), &pg.url(), &["--port", "0"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = BufReader::new(child.stdout.take().context("stdout")?);
+    let mut ready = String::new();
+    timeout(Duration::from_secs(60), output.read_line(&mut ready)).await??;
+    let ready: Value = serde_json::from_str(&ready)?;
+    let url = ready["url"].as_str().context("url")?;
+    let client = reqwest::Client::new();
+    let create = async || -> Result<(u16, Value)> {
+        let request = client.post(format!("{url}/graphql"));
+        let request = request.json(&json!({"query": CREATE})).send();
+        let response = timeout(Duration::from_secs(60), request).await??;
+        Ok((response.status().as_u16(), response.json().await?))
+    };
+    let (status, body) = create().await?;
+    ensure!(status == 200 && body["errors"].is_null(), "{body}");
+
+    // The outage itself is longer than the default lease of 30 seconds.
+    let stopped = Instant::now();
+    pg.stop();
+    let asked = Instant::now();
+    let answer = client.get(format!("{url}/ready")).send().await?;
+    assert_eq!(answer.status(), 503);
+    assert!(asked.elapsed() < Duration::from_secs(10));
+    sleep(Duration::from_secs(38).saturating_sub(stopped.elapsed())).await;
+    let (status, body) = create().await?;
+    assert_eq!(status, 503, "{body}");
+    let code = &body["errors"][0]["extensions"]["code"];
+    assert_eq!(code, "STORE_UNAVAILABLE", "{body}");
+    sleep(Duration::from_secs(40).saturating_sub(stopped.elapsed())).await;
+    pg.resume();
+
+    timeout(Duration::from_secs(30), async {
+        while client.get(format!("{url}/ready")).send().await?.status() != 200 {
+            sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    let (status, body) = create().await?;
+    ensure!(status == 200 && body["errors"].is_null(), "{body}");
+    assert!(child.try_wait()?.is_none());
+    child.kill().await?;
     Ok(())
 }

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use ph_switchboard::{Builder, Options, dotenv};
+use ph_switchboard::{Builder, Options, dotenv, runtime::LOST};
 use std::{io::Write, path::Path, pin::pin};
 
 fn main() -> Result<()> {
@@ -32,7 +32,7 @@ async fn serve(options: Options) -> Result<()> {
     std::io::stdout().flush()?;
     let lost = sb.lost();
     let result = tokio::select! {
-        _=lost.cancelled()=>Err(anyhow::anyhow!("writer lease lost")),
+        _=lost.cancelled()=>Err(anyhow::anyhow!(LOST)),
         signal=signal=>signal
     };
     result.and(sb.stop().await)

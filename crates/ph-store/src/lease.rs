@@ -137,6 +137,24 @@ pub(crate) async fn renew<S: Store + ?Sized>(store: &S, lease: &Lease, ttl: u64)
     Ok(next)
 }
 
+/// Continue a lease of the same owner that has ended. The guard on its fence
+/// fails if anybody had the lease since then.
+pub(crate) async fn resume<S: Store + ?Sized>(store: &S, lease: &Lease, ttl: u64) -> Result<Lease> {
+    let next = Lease {
+        fence: increment(lease.fence)?,
+        expires_at_ms: expires(store.now_ms().await?, ttl)?,
+        ..lease.clone()
+    };
+    let mut batch = Commit::default();
+    batch.guard(NAMESPACE, &lease.name, lease.fence).put(
+        NAMESPACE,
+        &lease.name,
+        serde_json::json!(next),
+    );
+    store.commit(batch).await?;
+    Ok(next)
+}
+
 pub(crate) async fn release<S: Store + ?Sized>(store: &S, lease: &Lease) -> Result<()> {
     let mut batch = Commit::default();
     batch.fence(lease).delete(NAMESPACE, &lease.name);

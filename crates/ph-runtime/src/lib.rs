@@ -30,6 +30,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 
 /// The key pair that signs for this process, in place of the stored key.
 const KEY_ENV: &str = "PH_RENOWN_PRIVATE_KEY";
@@ -325,8 +326,12 @@ pub struct Runtime {
     cleanup: Cleanup,
 }
 
-/// Deletes expired job receipts while the runtime is open. Dropping it asks
-/// the task to stop before the next commit, never inside one.
+/// What a server prints when `Runtime::lost` ends it.
+pub const LOST: &str = "the writer lease of the store is lost, and another process can have it. The log tells more. Start this server again";
+
+/// Deletes expired job receipts while the runtime is open, and runs the jobs
+/// that an outage of the store interrupted. Dropping it asks the task to stop
+/// before the next commit, never inside one.
 struct Cleanup {
     task: tokio::task::JoinHandle<()>,
     stop: CancellationToken,
@@ -335,22 +340,37 @@ impl Cleanup {
     const FIRST: Duration = Duration::from_secs(60);
     const INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-    fn start(reactor: Reactor, session: &CancellationToken) -> Self {
+    fn start(
+        reactor: Reactor,
+        mut regained: watch::Receiver<u64>,
+        session: &CancellationToken,
+    ) -> Self {
         let stop = session.child_token();
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            let mut wait = Self::FIRST;
-            while stopped
-                .run_until_cancelled(tokio::time::sleep(wait))
-                .await
-                .is_some()
-            {
+            let mut next = tokio::time::Instant::now() + Self::FIRST;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => return,
+                    _ = tokio::time::sleep_until(next) => {}
+                    Ok(()) = regained.changed() => {
+                        if let Err(e) = reactor.recover().await {
+                            tracing::warn!("accepted writes still wait after the outage: {e:#}");
+                            if e.is::<ph_store::StoreError>() {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                regained.mark_changed();
+                            }
+                        }
+                        continue;
+                    }
+                }
                 match reactor.prune_receipts(|| stopped.is_cancelled()).await {
                     Ok(0) => {}
                     Ok(count) => tracing::debug!(count, "deleted expired job receipts"),
                     Err(e) => tracing::warn!("expired job receipts were not deleted: {e:#}"),
                 }
-                wait = Self::INTERVAL;
+                next = tokio::time::Instant::now() + Self::INTERVAL;
             }
         });
         Self { task, stop }
@@ -371,8 +391,15 @@ impl Runtime {
     pub fn store(&self) -> &Arc<dyn Store> {
         self.reactor().store()
     }
+    /// Cancelled when this process may not write any more. An outage of the
+    /// store alone does not cancel it: see `Store::writable`.
     pub fn lost(&self) -> CancellationToken {
         self.owner.lost()
+    }
+    /// Changes after each outage that this process survived. A commit without
+    /// an answer can have reached the store, so read caches again.
+    pub fn regained(&self) -> watch::Receiver<u64> {
+        self.owner.regained()
     }
     pub fn bearer(&self, duration: u64, audience: Option<&str>) -> Result<String> {
         self.token_provider(duration, audience.map(str::to_owned))()
@@ -380,7 +407,13 @@ impl Runtime {
     pub async fn close(mut self) -> Result<()> {
         self.session.cancel();
         let _ = (&mut self.cleanup.task).await;
-        let drained = self.reactor().recover().await;
+        // Accepted writes also run at the next start. Without a store, this
+        // would only delay the stop.
+        let drained = if self.store().writable() {
+            self.reactor().recover().await
+        } else {
+            Ok(0)
+        };
         let released = self.owner.close().await;
         drained?;
         released?;
@@ -528,7 +561,7 @@ impl Builder {
             }
         };
         Ok(Runtime {
-            cleanup: Cleanup::start(client.reactor().clone(), &session),
+            cleanup: Cleanup::start(client.reactor().clone(), owner.regained(), &session),
             owner,
             session,
             client,

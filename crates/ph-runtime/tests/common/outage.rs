@@ -1,0 +1,118 @@
+use async_trait::async_trait;
+use ph_store::{
+    Commit, Entry, Event, Lease, MemoryStore, Receipt, Record, Result, Snapshot, Store, StoreError,
+    Stream,
+};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
+};
+
+/// The lease that lets one process write.
+pub const WRITER: &str = "runtime/writer";
+
+/// A database that this process can lose. Another process reads and writes
+/// `inner` directly.
+#[derive(Default)]
+pub struct Outage {
+    pub inner: MemoryStore,
+    /// While true, no request reaches the database.
+    pub down: AtomicBool,
+    /// The next commit to this namespace reaches the database, and its answer
+    /// is lost.
+    pub silent: Mutex<Option<&'static str>>,
+    /// Milliseconds that a commit to the namespace `slow` needs to get there.
+    pub delay: AtomicU64,
+    /// How many commits this process sent.
+    pub commits: AtomicUsize,
+}
+
+#[allow(dead_code, reason = "each test file uses its own part")]
+impl Outage {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+    /// Lose the answer of the next commit to this namespace.
+    pub fn lose(&self, namespace: &'static str) {
+        *self.silent.lock().unwrap() = Some(namespace);
+    }
+    pub fn is_silent(&self, namespace: Option<&str>) -> bool {
+        *self.silent.lock().unwrap() == namespace
+    }
+    fn connect(&self) -> Result<&MemoryStore> {
+        if self.down.load(SeqCst) {
+            return Err(StoreError::Backend("connection refused".into()));
+        }
+        Ok(&self.inner)
+    }
+    /// The lease in the database.
+    pub async fn stored(&self) -> Lease {
+        self.inner.lease(WRITER).await.unwrap().unwrap()
+    }
+    /// Another process becomes the writer as soon as the lease allows it.
+    pub async fn take(&self, owner: &str, ttl_ms: u64) -> Lease {
+        loop {
+            match self.inner.acquire_lease(WRITER, owner, ttl_ms).await {
+                Ok(lease) => return lease,
+                Err(StoreError::Conflict(_)) => tokio::task::yield_now().await,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Store for Outage {
+    async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
+        self.connect()?.get(namespace, key).await
+    }
+    async fn scan(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        let store = self.connect()?;
+        store.scan(namespace, prefix, after, limit).await
+    }
+    async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
+        self.connect()?.stream(stream, from, limit).await
+    }
+    async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
+        self.connect()?.document(id, branch, after, limit).await
+    }
+    async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
+        self.connect()?.feed(after, limit).await
+    }
+    async fn head(&self) -> Result<u64> {
+        self.connect()?.head().await
+    }
+    async fn is_purged(&self, document_id: &str) -> Result<bool> {
+        self.connect()?.is_purged(document_id).await
+    }
+    async fn commit(&self, batch: Commit) -> Result<Receipt> {
+        self.commits.fetch_add(1, SeqCst);
+        if batch.changes.iter().any(|(name, ..)| name == "slow") {
+            let delay = self.delay.load(SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let mut names = batch.changes.iter().map(|(name, ..)| name.as_str());
+        let lost = names.any(|name| self.is_silent(Some(name)));
+        let receipt = self.connect()?.commit(batch).await?;
+        if lost {
+            *self.silent.lock().unwrap() = None;
+            return Err(StoreError::Backend("connection closed".into()));
+        }
+        Ok(receipt)
+    }
+    async fn export(&self) -> Result<Snapshot> {
+        self.connect()?.export().await
+    }
+    async fn restore(&self, snapshot: Snapshot) -> Result<()> {
+        self.connect()?.restore(snapshot).await
+    }
+    async fn now_ms(&self) -> Result<u64> {
+        self.connect()?.now_ms().await
+    }
+}

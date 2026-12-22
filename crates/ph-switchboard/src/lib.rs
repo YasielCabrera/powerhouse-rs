@@ -876,6 +876,10 @@ impl Installation {
                 interval: Duration::from_millis(peer.interval_ms),
             }));
         }
+        tasks.push(Arc::new(background::Resume {
+            host: host.clone(),
+            regained: runtime.regained(),
+        }));
         for proc in &runners {
             proc.checkpoint().await?;
         }
@@ -911,13 +915,26 @@ impl Installation {
         };
         let lost = runtime.lost();
         let cancelled = host.shutdown.clone();
+        let store = reactor.store().clone();
         let timeout = Duration::from_secs(config.server.request_seconds);
         router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let unavailable = lost.is_cancelled() || cancelled.is_cancelled();
             let controller = priority.clone();
+            let path = req.uri().path();
+            // GraphQL and MCP also read with POST. They refuse each write.
+            let mixed = path.starts_with("/graphql") || path == "/mcp";
+            let writes = !mixed && !req.method().is_safe();
+            let store = store.clone();
             async move {
+                let refuse = || {
+                    let status = StatusCode::SERVICE_UNAVAILABLE;
+                    api::failure(status, api::STORE_UNAVAILABLE, api::NOT_WRITABLE)
+                };
                 if unavailable && req.uri().path() != "/health" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "starting").into_response();
+                }
+                if writes && !store.writable() {
+                    return refuse();
                 }
                 let started = std::time::Instant::now();
                 let result = match tokio::time::timeout(timeout, next.run(req)).await {
@@ -934,6 +951,9 @@ impl Installation {
                     ),
                 };
                 controller.request(started.elapsed());
+                if writes && result.status().is_server_error() && !store.writable() {
+                    return refuse();
+                }
                 result
             }
         }));

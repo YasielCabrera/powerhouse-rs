@@ -1,0 +1,108 @@
+//! What callers may see and do after the answer of a commit was lost.
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
+use anyhow::Result;
+use outage::Outage;
+use ph_api::{Host, Identity};
+use ph_identity::{
+    AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
+};
+use ph_sdk::{Creation, Reactor};
+use ph_store::Store;
+use std::{
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
+const GUEST: &str = "0x000000000000000000000000000000000000bbbb";
+const POLICY: &str = "switchboard.authorization";
+
+fn login(host: &Host, address: &str) -> Result<Identity> {
+    let app = AppKey::generate();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let claims = Claims {
+        address: address.into(),
+        app_key: app.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    host.credentials.grant(&claims, None)?;
+    host.authenticate(Some(&app.bearer(address, "eip155", 1, now, 120, None)?))
+}
+fn host(store: &Arc<Outage>, protected: bool) -> Result<Host> {
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let auth = Authorization::new(policy, [], protected);
+    Ok(Host::new(reactor.build()?, auth, Credentials::default()))
+}
+fn open(store: &Arc<Outage>, protected: bool) -> Result<(Host, Identity, Identity)> {
+    let host = host(store, protected)?;
+    let (owner, guest) = (login(&host, OWNER)?, login(&host, GUEST)?);
+    Ok((host, owner, guest))
+}
+fn sprint() -> Creation {
+    Creation {
+        name: "Team".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_grant_ends_although_the_answer_was_lost() -> Result<()> {
+    let store = Outage::new();
+    let (host, owner, guest) = open(&store, true)?;
+    let ctx = host.request(owner);
+    let id = ctx.create(ph_examples::SPRINT, sprint()).await?.header.id;
+    let mutable = |host: &Host| host.request(guest.clone()).can_change(&id, "SET_GOAL");
+    let level = PermissionLevel::Write;
+    ctx.grant(&id, GUEST, level).await?;
+    assert!(mutable(&host));
+
+    store.lose(POLICY);
+    assert!(ctx.revoke(&id, GUEST).await.is_err());
+    assert!(!mutable(&host));
+
+    // Now the store has the change, and does not answer the next question.
+    ctx.grant(&id, GUEST, level).await?;
+    let other = self::host(&store, true)?;
+    other.recover().await?;
+    other
+        .edit_permissions(|auth| {
+            auth.revoke(&id, GUEST);
+        })
+        .await?;
+    assert!(mutable(&host));
+    store.down.store(true, SeqCst);
+    assert!(host.resume().await.is_err());
+    store.down.store(false, SeqCst);
+    host.resume().await?;
+    assert!(!mutable(&host));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_document_appears_with_its_owner_after_a_lost_answer() -> Result<()> {
+    let store = Outage::new();
+    // Everyone can read a document without permissions of its own.
+    let (host, owner, guest) = open(&store, false)?;
+    store.lose(POLICY);
+    let ctx = host.request(owner);
+    let created = ctx.create(ph_examples::SPRINT, sprint());
+    assert!(created.await.is_err());
+    let events = store.inner.feed(0, 1).await?;
+    let id = &events[0].stream.document_id;
+    assert!(!host.request(guest.clone()).can_read(id));
+    let reader = || host.request(guest.clone());
+    let shown = async {
+        while !reader().can_read(id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), shown).await?;
+    let stored = host.authorization()?;
+    assert!(stored.can_manage(id, Some(OWNER)));
+    assert!(!stored.can_manage(id, Some(GUEST)));
+    Ok(())
+}

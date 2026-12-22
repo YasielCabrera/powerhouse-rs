@@ -380,6 +380,35 @@ impl Host {
         self.sync.recover_channels().await?;
         Ok(())
     }
+    /// Continue after an outage of the store. A commit without an answer can
+    /// have reached it, so read what this process keeps in memory again.
+    pub async fn resume(&self) -> Result<()> {
+        self.reload_permissions().await?;
+        self.reactor.load_parents().await?;
+        self.reactor.recover().await?;
+        self.recover_creations().await?;
+        self.sync.recover_channels().await?;
+        Ok(())
+    }
+    async fn reload_permissions(&self) -> Result<()> {
+        let _lock = self.policy_lock.lock().await;
+        *self.permissions.edit()? = self.stored_permissions().await?.1;
+        Ok(())
+    }
+    /// The stored grants under the settings of this start, and their revision.
+    async fn stored_permissions(&self) -> Result<(u64, Authorization)> {
+        let record = self.reactor.store().get(POLICY, "current").await?;
+        let settings = self.permissions.snapshot()?;
+        let current = match record.value {
+            Some(value) => {
+                let mut stored: Authorization = serde_json::from_value(value)?;
+                stored.configure(&settings);
+                stored
+            }
+            None => settings,
+        };
+        Ok((record.revision, current))
+    }
     /// Combine the stored grants with the settings of this start. The settings
     /// are stored too, so that the next start can tell whether it opens
     /// documents because a settings file or a variable is missing.
@@ -462,26 +491,24 @@ impl Host {
         update: impl FnOnce(&mut Authorization) -> Result<T>,
     ) -> Result<T> {
         let lock = self.policy_lock.clone().lock_owned().await;
-        let record = self.reactor.store().get(POLICY, "current").await?;
-        let settings = self.permissions.snapshot()?;
-        let mut current = match record.value {
-            Some(value) => {
-                let mut stored: Authorization = serde_json::from_value(value)?;
-                stored.configure(&settings);
-                stored
-            }
-            None => settings,
-        };
+        let (revision, mut current) = self.stored_permissions().await?;
         let result = update(&mut current)?;
         batch
-            .guard(POLICY, "current", record.revision)
+            .guard(POLICY, "current", revision)
             .put(POLICY, "current", json!(current));
         // A disconnected caller must not leave revoked access in the live
         // cache after the store has accepted the revocation.
         let host = self.clone();
         tokio::spawn(async move {
             let _lock = lock;
-            host.reactor.store().commit(batch).await?;
+            if let Err(error) = host.reactor.store().commit(batch).await {
+                // The store can still have the change. If it does not answer
+                // now, `resume` reads it later.
+                if let Ok((_, stored)) = host.stored_permissions().await {
+                    *host.permissions.edit()? = stored;
+                }
+                return Err(error.into());
+            }
             *host.permissions.edit()? = current;
             Ok::<_, anyhow::Error>(())
         })
