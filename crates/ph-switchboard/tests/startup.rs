@@ -204,3 +204,26 @@ async fn a_server_refuses_writes_during_an_outage_and_then_continues() -> Result
     server.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_busy_port_is_named_with_an_alternative() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = taken.local_addr()?.port();
+    let start = |port: String, metrics: String| {
+        let mut command = command(folder.path(), &["--memory", "--port", &port]);
+        command.env("PH_METRICS_ADDRESS", metrics);
+        async move { anyhow::Ok(timeout(LIMIT, command.output()).await??) }
+    };
+    for (port, metrics, expected) in [
+        (port, 0, "Use --port 0 for a free one"),
+        (0, port, "Use port 0 in PH_METRICS_ADDRESS for a free one"),
+    ] {
+        let output = start(port.to_string(), format!("127.0.0.1:{metrics}")).await?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        ensure!(!output.status.success() && output.stdout.is_empty());
+        let busy = format!("port {} on 127.0.0.1 is in use", port.max(metrics));
+        ensure!(log.contains(&busy) && log.contains(expected), "{log}");
+    }
+    Ok(())
+}
