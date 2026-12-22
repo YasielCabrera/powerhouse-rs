@@ -92,6 +92,26 @@ npm run verify -- all --keep-going
 
 `WASM_BINDGEN` can point to a matching binary. `CHROME_PATH` selects an installed Chromium executable. `PH_BROWSER=firefox` selects one engine in the browser-only profile. The full run selects all three. Check [the pinned CLI lookup](../crates/ph-connect-worker/js/bindgen.mjs) after a dependency update.
 
+### Growth with the size of a server
+
+These costs must stay about the same when a server gets larger. Tests in the suite count the records that each path reads and writes. This benchmark measures the time in a release build, on SQLite and over the calls that a client uses:
+
+```sh
+cargo run --release -p ph-switchboard --example scale
+cargo run --release -p ph-switchboard --example scale -- children 5000
+```
+
+Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac. Compare the two sizes, not the times with those of another machine.
+
+| Case | Smaller | Larger |
+| --- | --- | --- |
+| `children`: create a document in a drive | 53 ms, the first 100 | 57 ms, the last 100 of 5,000 |
+| `list`: 50 children of one drive | 2.8 ms, 1,000 documents on the server | 3.3 ms, 10,000 documents |
+| `operations`: a page of 100 | 1.5 ms, history of 1,000 | 2.0 ms, history of 20,000 |
+| `processors`: one event | 14 ms, 1,000 documents in 20 drives | 16 ms, 10,000 documents in 200 drives |
+| `poll`: nothing new | 9.8 ms, 100 documents in the drive | 8.2 ms, 1,000 documents |
+| `accounts`: list 200 documents with 2,000 accounts | 8.8 ms, anonymous | 9.2 ms, signed in |
+
 ### Hosted checks
 
 The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects` and `desktop` on Linux x64, and `core` on macOS arm64. It builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.

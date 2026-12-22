@@ -3,6 +3,7 @@
 //! so the other records and drives go on.
 use crate::{
     DriveFactory, FactoryHost, HandlerFailed, Result, Runner, Value, json,
+    members::{Branch, Change, Members},
     processor::{ACKS, Checkpoint},
     records::{
         Cursor, DRIVES, Descriptor, Drive, Drives, Failure, Positions, Record, advance, applied,
@@ -39,6 +40,16 @@ pub(crate) struct Sessions {
     drives: BTreeMap<String, Option<Arc<Vec<Descriptor>>>>,
     /// More is waiting than the feed after the checkpoint.
     pub waiting: bool,
+    /// What the last pass knew, so that an event reads only its own drives.
+    kept: Option<Kept>,
+}
+/// Everything here is stored too. It is read again when another writer moved
+/// the checkpoint, and after a pass that failed.
+struct Kept {
+    revision: u64,
+    drives: Drives,
+    active: BTreeSet<String>,
+    members: Members,
 }
 impl Sessions {
     pub fn descriptor(&self, drive: &str, slot: &str) -> Option<Descriptor> {
@@ -48,38 +59,6 @@ impl Sessions {
 }
 fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
     sessions.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The drives of one branch, and every document that each of them contains.
-#[derive(Default)]
-struct Branch {
-    drives: BTreeMap<String, Document>,
-    members: BTreeMap<String, BTreeSet<String>>,
-}
-impl Branch {
-    fn new(drives: BTreeMap<String, Document>) -> Self {
-        let children = |id: &str| {
-            drives.get(id).into_iter().flat_map(|doc| {
-                doc.relationships
-                    .iter()
-                    .filter(|e| matches!(e.relationship_type.as_str(), "child" | CHILD))
-                    .map(|e| e.target_id.clone())
-            })
-        };
-        let mut members = BTreeMap::new();
-        for id in drives.keys() {
-            let mut seen = BTreeSet::from([id.clone()]);
-            let mut pending: Vec<_> = children(id).collect();
-            while let Some(next) = pending.pop() {
-                if drives.get(&next).is_none_or(|doc| !doc.deleted()) && !seen.contains(&next) {
-                    pending.extend(children(&next));
-                }
-                seen.insert(next);
-            }
-            members.insert(id.clone(), seen);
-        }
-        Self { drives, members }
-    }
 }
 
 #[derive(Clone)]
@@ -103,7 +82,9 @@ pub(crate) struct Pass<'a> {
     drives: Drives,
     dirty: BTreeSet<String>,
     acks: Vec<(String, u64)>,
-    docs: BTreeMap<String, Branch>,
+    /// The drives that can need work without a new event.
+    active: BTreeSet<String>,
+    members: Members,
     pub count: usize,
 }
 impl<'a> Pass<'a> {
@@ -114,8 +95,23 @@ impl<'a> Pass<'a> {
         measurement: &'a mut Measurement,
     ) -> Result<Self> {
         let (revision, cp, installed) = runner.load().await?;
+        let kept = lock(&runner.sessions).kept.take();
+        let kept = match kept.filter(|kept| kept.revision == revision) {
+            Some(kept) => kept,
+            None => {
+                let drives = load(runner.reactor.store().as_ref(), runner.name()).await?;
+                Kept {
+                    revision,
+                    active: drives.keys().cloned().collect(),
+                    drives,
+                    members: Members::default(),
+                }
+            }
+        };
         let mut pass = Self {
-            drives: load(runner.reactor.store().as_ref(), runner.name()).await?,
+            drives: kept.drives,
+            active: kept.active,
+            members: kept.members,
             saved: cp.ordinal,
             saved_at: Instant::now(),
             runner,
@@ -126,7 +122,6 @@ impl<'a> Pass<'a> {
             cp,
             dirty: BTreeSet::new(),
             acks: Vec::new(),
-            docs: BTreeMap::new(),
             count: 0,
         };
         // The installation boundary belongs to the first run, even if there
@@ -160,7 +155,32 @@ impl<'a> Pass<'a> {
         if first {
             self.sessions().started = true;
         }
+        let mut active = std::mem::take(&mut self.active);
+        active.retain(|key| self.drives.contains_key(key) && !self.at_rest(key));
+        let kept = Kept {
+            revision: self.revision,
+            drives: std::mem::take(&mut self.drives),
+            active,
+            members: std::mem::take(&mut self.members),
+        };
+        self.sessions().kept = Some(kept);
         Ok(())
+    }
+    /// Whether only a new event can give this drive something to do.
+    fn at_rest(&self, key: &str) -> bool {
+        let drive = &self.drives[key];
+        let sessions = self.sessions();
+        drive.removal.is_none()
+            && drive.joined.is_none()
+            && drive.failure.is_none()
+            && drive.owed.is_empty()
+            && sessions.drives.get(key).is_some_and(Option::is_some)
+            && drive.records.iter().all(|(slot, record)| {
+                record.cursor.is_none()
+                    && record.error.is_none()
+                    && record.owed.is_empty()
+                    && sessions.descriptor(key, slot).is_some()
+            })
     }
     async fn advance(&mut self) -> Result<()> {
         let store = self.runner.reactor.store();
@@ -186,7 +206,7 @@ impl<'a> Pass<'a> {
             self.runner.reactor.project_pending().await?;
         }
         let rows = self.rows(page).await?;
-        self.read_drives(&rows).await?;
+        self.read_drives(&rows, !markers.is_empty()).await?;
         self.owe(&markers);
         self.bind().await?;
         self.settle().await?;
@@ -202,7 +222,10 @@ impl<'a> Pass<'a> {
     /// Whether a record can receive something apart from the feed.
     fn waiting(&self) -> bool {
         let sessions = self.sessions();
-        self.drives.iter().any(|(key, drive)| {
+        self.active.iter().any(|key| {
+            let Some(drive) = self.drives.get(key) else {
+                return false;
+            };
             drive.records.iter().any(|(slot, record)| {
                 record.error.is_none()
                     && (drive.removal.is_some()
@@ -246,6 +269,7 @@ impl<'a> Pass<'a> {
             }
         }
         self.dirty.extend(drives.keys().cloned());
+        self.active.extend(drives.keys().cloned());
         self.drives.extend(drives);
         self.cp.state = json!({"installedAt":self.cp.state["installedAt"]});
         Ok(())
@@ -290,42 +314,68 @@ impl<'a> Pass<'a> {
         Ok(rows)
     }
 
-    async fn read_drives(&mut self, rows: &[Arc<Row>]) -> Result<()> {
+    /// Learn what changed since the last pass, from the rows after it.
+    async fn read_drives(&mut self, rows: &[Arc<Row>], purged: bool) -> Result<()> {
         let mut branches = BTreeSet::from(["main".to_owned()]);
         branches.extend(rows.iter().map(|row| row.context.branch.clone()));
-        branches.extend(self.drives.values().map(|drive| drive.branch.clone()));
+        let reactor = &self.runner.reactor;
+        let rebuilds = reactor.rebuilds().await?;
+        // A process without projections can read a document of before a row.
+        if purged || rebuilds != self.members.rebuilds || !reactor.projections_enabled() {
+            self.members = Members {
+                rebuilds,
+                ..Default::default()
+            };
+        }
+        if self.members.branches.is_empty() {
+            branches.extend(self.drives.values().map(|drive| drive.branch.clone()));
+        }
+        let mut found = Vec::new();
         for branch in branches {
-            let mut drives = BTreeMap::new();
+            if self.members.branches.contains_key(&branch) {
+                continue;
+            }
+            let mut drives = Vec::new();
             for kind in &self.factory().types {
-                for doc in self
-                    .host
-                    .find(&Filter {
-                        document_type: Some(kind.clone()),
-                        branch: Some(branch.clone()),
-                        include_deleted: true,
-                        ..Default::default()
-                    })
-                    .await?
-                {
-                    drives.insert(doc.header.id.clone(), doc);
-                }
+                let filter = Filter {
+                    document_type: Some(kind.clone()),
+                    branch: Some(branch.clone()),
+                    include_deleted: true,
+                    ..Default::default()
+                };
+                drives.extend(self.host.find(&filter).await?);
             }
-            for doc in drives.values() {
-                let key = doc.key();
-                let kind = &doc.header.document_type;
-                if let Some(drive) = self.drives.get_mut(&key.storage_key()) {
-                    drive.document_type.clone_from(kind);
-                } else if !doc.deleted() {
-                    let cursor = Cursor {
-                        ordinal: self.cp.ordinal,
-                        ..Default::default()
-                    };
-                    self.dirty.insert(key.storage_key());
-                    self.drives
-                        .insert(key.storage_key(), Drive::new(&key, kind, cursor));
-                }
+            found.extend(drives.iter().map(Document::without_links));
+            self.members.branches.insert(branch, Branch::new(drives));
+        }
+        let types = &self.host.factory().types;
+        let changed = rows
+            .iter()
+            .filter(|row| types.contains(&row.context.document_type));
+        let mut changes = BTreeMap::<DocumentKey, Change>::new();
+        for row in changed {
+            let context = &row.context;
+            let key = DocumentKey::new(&context.document_id, &context.branch);
+            changes.entry(key).or_default().add(row);
+        }
+        for (key, change) in changes {
+            found.extend(self.members.refresh(reactor, &key, change).await?);
+        }
+        for doc in found {
+            let key = doc.key();
+            let name = key.storage_key();
+            let kind = &doc.header.document_type;
+            if let Some(drive) = self.drives.get_mut(&name) {
+                drive.document_type.clone_from(kind);
+            } else if !doc.deleted() {
+                let cursor = Cursor {
+                    ordinal: self.cp.ordinal,
+                    ..Default::default()
+                };
+                self.dirty.insert(name.clone());
+                self.active.insert(name.clone());
+                self.drives.insert(name, Drive::new(&key, kind, cursor));
             }
-            self.docs.insert(branch, Branch::new(drives));
         }
         Ok(())
     }
@@ -368,12 +418,15 @@ impl<'a> Pass<'a> {
             self.acks.push((key.clone(), *revision));
             self.cp.purged += 1;
         }
+        if !markers.is_empty() {
+            self.active.extend(self.drives.keys().cloned());
+        }
     }
 
     /// Run the factory for each drive that has no processors in this process.
     async fn bind(&mut self) -> Result<()> {
         let first = !self.sessions().started;
-        for key in self.drives.keys().cloned().collect::<Vec<_>>() {
+        for key in self.active.clone() {
             let open = self.sessions().drives.get(&key).cloned();
             let drive = self.drives.get_mut(&key).expect("listed drive");
             if first && open.is_none() && drive.removal.is_some() {
@@ -395,10 +448,7 @@ impl<'a> Pass<'a> {
     }
     async fn open_drive(&mut self, key: &str) -> Result<()> {
         let drive = &self.drives[key];
-        let doc = self
-            .docs
-            .get(&drive.branch)
-            .and_then(|branch| branch.drives.get(&drive.id));
+        let doc = self.members.document(&drive.key());
         let header = match doc {
             Some(doc) => doc.as_ph_document()["header"].clone(),
             None if drive.removal.is_some() => erased_header(drive),
@@ -497,7 +547,8 @@ impl<'a> Pass<'a> {
     ) -> Result<(Vec<Item>, Option<u64>)> {
         let mut items = Vec::new();
         let Some(members) = self
-            .docs
+            .members
+            .branches
             .get(&key.branch)
             .and_then(|branch| branch.members.get(&key.document_id))
         else {
@@ -560,11 +611,39 @@ impl<'a> Pass<'a> {
         Ok((items, None))
     }
 
+    /// The drives that contain a document of these rows, and the ones that can
+    /// need work without a new event.
+    fn receivers(&self, rows: &[Arc<Row>]) -> BTreeSet<String> {
+        let mut keys = self.active.clone();
+        for row in rows {
+            let context = &row.context;
+            let owners = self
+                .members
+                .branches
+                .get(&context.branch)
+                .and_then(|branch| branch.owners.get(&context.document_id));
+            for id in owners.into_iter().flatten() {
+                keys.insert(DocumentKey::new(id, &context.branch).storage_key());
+            }
+            if row.operation.action.kind == "DELETE_DOCUMENT" {
+                let had = self.drives.iter().filter(|(_, drive)| {
+                    drive.branch == context.branch
+                        && (drive.id == context.document_id
+                            || drive.positions.contains_key(&context.document_id))
+                });
+                keys.extend(had.map(|(key, _)| key.clone()));
+            }
+        }
+        keys.retain(|key| self.drives.contains_key(key));
+        keys
+    }
+
     /// One page for every record that follows the checkpoint.
     async fn deliver_page(&mut self, rows: &[Arc<Row>], end: u64) -> Result<()> {
         let start = self.cp.ordinal;
         let mut finished = Vec::new();
-        for key in self.drives.keys().cloned().collect::<Vec<_>>() {
+        for key in self.receivers(rows) {
+            self.active.insert(key.clone());
             let drive = &self.drives[&key];
             if drive.removal.is_some() {
                 continue;
@@ -628,8 +707,9 @@ impl<'a> Pass<'a> {
             }
             self.dirty.insert(key);
         }
-        for drive in self.drives.values_mut() {
-            for record in drive.records.values_mut() {
+        for key in &self.active {
+            let records = self.drives.get_mut(key).map(|drive| &mut drive.records);
+            for record in records.into_iter().flat_map(BTreeMap::values_mut) {
                 if record.error.is_none()
                     && record.cursor.as_ref().is_some_and(|c| c.ordinal == end)
                 {
@@ -643,7 +723,7 @@ impl<'a> Pass<'a> {
     /// One page for each record that is behind the checkpoint.
     async fn catch_up(&mut self) -> Result<()> {
         let end = self.cp.ordinal;
-        for key in self.drives.keys().cloned().collect::<Vec<_>>() {
+        for key in self.active.clone() {
             if self.drives[&key].removal.is_some() {
                 continue;
             }
@@ -753,7 +833,7 @@ impl<'a> Pass<'a> {
 
     /// Deliver the purges that records owe.
     async fn settle(&mut self) -> Result<()> {
-        for key in self.drives.keys().cloned().collect::<Vec<_>>() {
+        for key in self.active.clone() {
             for slot in self.slots(&key) {
                 self.settle_record(&key, &slot).await?;
             }
@@ -805,7 +885,7 @@ impl<'a> Pass<'a> {
     /// The last delivery of a deleted or purged drive, whatever the filter
     /// of a record and whatever it still missed. Then its processors close.
     async fn remove_drives(&mut self) -> Result<()> {
-        for key in self.drives.keys().cloned().collect::<Vec<_>>() {
+        for key in self.active.clone() {
             let drive = &self.drives[&key];
             let Some(ordinal) = drive.removal else {
                 continue;
@@ -852,6 +932,7 @@ impl<'a> Pass<'a> {
             // A row without records is kept in case the factory failed.
             if self.drives[&key].records.is_empty() {
                 self.drives.remove(&key);
+                self.active.remove(&key);
                 self.dirty.insert(key.clone());
                 self.sessions().drives.remove(&key);
             } else {
@@ -889,13 +970,10 @@ impl<'a> Pass<'a> {
     }
     fn header(&self, key: &str) -> Value {
         let drive = &self.drives[key];
-        self.docs
-            .get(&drive.branch)
-            .and_then(|branch| branch.drives.get(&drive.id))
-            .map_or_else(
-                || erased_header(drive),
-                |doc| doc.as_ph_document()["header"].clone(),
-            )
+        self.members.document(&drive.key()).map_or_else(
+            || erased_header(drive),
+            |doc| doc.as_ph_document()["header"].clone(),
+        )
     }
     fn delivery(&self, key: &str, slot: &str, rows: Vec<Value>) -> Result<Value> {
         Ok(
@@ -1162,7 +1240,9 @@ impl Runner {
 
     /// Run the factory of a drive again, in the next step.
     pub(crate) fn reopen(&self, key: &str) {
-        lock(&self.sessions).drives.remove(key);
+        let mut sessions = lock(&self.sessions);
+        sessions.drives.remove(key);
+        sessions.kept = None;
     }
     /// A clear of the whole factory must reach everything it derived.
     pub(crate) fn ensure_clearable(&self) -> Result<()> {
@@ -1344,7 +1424,7 @@ impl Runner {
     ) -> Result<()> {
         let mut measurement = Measurement::new(true, 0.);
         let mut pass = Pass::open(self, host, lease, &mut measurement).await?;
-        pass.read_drives(&[]).await?;
+        pass.read_drives(&[], false).await?;
         pass.bind().await?;
         pass.save().await
     }
