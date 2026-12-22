@@ -238,6 +238,7 @@ impl Config {
     /// Create the data directory if it is missing. Git ignores a new one,
     /// because it holds signing keys.
     pub fn directory(&self) -> Result<()> {
+        self.refuse_foreign_folder()?;
         if !self.memory && !self.data_dir.exists() {
             let mut dir = std::fs::DirBuilder::new();
             dir.recursive(true);

@@ -190,3 +190,35 @@ fn a_host_keeps_its_data_when_the_environment_file_names_another_folder() {
     assert!(!shell.path().join("other").exists());
     assert!(!project.path().join("other").exists());
 }
+
+#[test]
+fn no_command_opens_a_pglite_folder() {
+    let shell = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let host = export(shell.path());
+    let root = project.path().to_str().unwrap();
+    // The host of the export keeps its data in this folder.
+    let folder = project.path().join(".ph/reactor-storage");
+    fs::create_dir_all(folder.join("base")).unwrap();
+    fs::write(folder.join("PG_VERSION"), "17\n").unwrap();
+    let data = folder.to_str().unwrap();
+    for args in [
+        &[
+            "run",
+            &host,
+            "--project",
+            root,
+            "--data-dir",
+            data,
+            "--check",
+        ][..],
+        &["--data-dir", data, "list"],
+        &["--data-dir", data, "serve", "--port", "0"],
+    ] {
+        let output = command(shell.path(), args).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(error.contains("PGlite folder"), "{args:?}: {error}");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "{args:?}");
+    }
+}
