@@ -517,6 +517,7 @@ impl Reactor {
             result.outcomes.extend(current.outcomes);
             result.appended += current.appended;
             result.duplicates += current.duplicates;
+            result.read_only |= current.read_only;
             token
                 .coordinates
                 .extend(segment.consistency_token.coordinates);
@@ -557,6 +558,7 @@ impl Reactor {
             .collect();
         let mut result = ResultSet {
             duplicates: actions.len(),
+            read_only: true,
             ..Default::default()
         };
         for action in actions {

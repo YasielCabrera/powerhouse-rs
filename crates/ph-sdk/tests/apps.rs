@@ -53,6 +53,17 @@ async fn native_models_watches_cancellation_and_zip() -> Result<()> {
     let mut bad = Archive::decode(&archive.encode()?)?;
     bad.operations.get_mut(GLOBAL).unwrap()[0].action.input["title"] = "tampered".into();
     assert!(other.import(bad).await.is_err());
+    let mut differs = Archive::decode(&archive.encode()?)?;
+    let last = differs.operations.get_mut(GLOBAL).unwrap().last_mut();
+    last.unwrap().hash = "another state".into();
+    let fresh = client()?;
+    let error = fresh.import(differs).await.err().unwrap();
+    assert!(error.to_string().starts_with("HashMismatchError"));
+    assert!(fresh.read().get(&sprint.key).await?.is_none());
+    let bare: Client = Reactor::memory(ph_sdk::Registry::default())?.into();
+    let error = bare.import(archive).await.err().unwrap();
+    assert!(error.to_string().starts_with("ModelUnavailable"));
+    assert!(bare.read().get(&sprint.key).await?.is_none());
     Ok(())
 }
 

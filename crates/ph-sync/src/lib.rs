@@ -12,7 +12,7 @@ mod requester;
 mod responder;
 mod state;
 use anyhow::{Result, ensure};
-pub use inbox::{ProgressReceipt, ordered};
+pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
 use ph_store::StoreError;
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};

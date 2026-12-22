@@ -228,6 +228,12 @@ One channel, document or model with a problem does not stop the server. It makes
 
 Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is always refused while stored documents use its models.
 
+### Drives from TypeScript
+
+`ph-rs import <file>` opens a file that TypeScript exported. When the last state hash in the file differs from the state that Rust computes, it stores nothing and fails with `HashMismatchError`. Rust cannot compare a protected document before it stores the file, so it logs a warning for that one.
+
+When the state of a synchronized drive differs from the peer, Rust keeps the rows and adds a `HASH_MISMATCH` dead letter to the channel. The message names the row and both hashes. The dead letter goes away when a later row gives both peers the same state again. The usual cause is a peer with another version of the drive model.
+
 ### Execution and service settings
 
 Set `node.workers`, `--workers` or `REACTOR_WORKERS` to size the execution pool. An omitted native limit uses available parallelism minus two, clamped to 1–8. Zero serializes execution. A positive explicit value can be at most 256. Jobs targeting the same document wait for their predecessors. `node.projectionWorker`, `--projection-worker` or `REACTOR_PROJECTION_WORKER` moves publication onto a separate task and releases the executor permit before publishing. The originating job still waits for visibility. Watch active workers, pending keys, retries and projection progress in `/operations`. Measure capacity with your real reducers and database before changing limits.
