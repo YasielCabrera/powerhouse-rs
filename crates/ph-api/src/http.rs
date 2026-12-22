@@ -626,6 +626,12 @@ pub async fn serve_with(router: Router, address: SocketAddr, limits: &Limits) ->
     tracing::info!(address = %server.address, "Switchboard listening");
     Ok(server)
 }
+/// A listener for `/metrics` alone.
+pub async fn serve_metrics(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
+    let server = listen(router, address, limits).await?;
+    tracing::info!(address = %server.address, "serving metrics");
+    Ok(server)
+}
 async fn listen(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use axum::{
     Router,
     extract::{Request, State},
@@ -9,13 +9,138 @@ use axum::{
 };
 use ph_api::Api;
 use ph_extensions::Runner;
+use ph_sdk::reactor::{JobStatus, Observation, Observer};
 use prometheus_client::{
     encoding::text::encode,
-    metrics::{counter::Counter, gauge::Gauge},
+    metrics::{counter::Counter, family::Family, gauge::Gauge},
     registry::Registry,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
+
+/// The token of a scraper. It opens only `/metrics`.
+#[derive(Clone)]
+pub(crate) struct Token([u8; 32]);
+impl Token {
+    const VARIABLE: &str = "PH_METRICS_TOKEN";
+
+    pub fn read(server: &crate::ServerConfig) -> Result<Option<Self>> {
+        let own = server.metrics_token_env.as_deref();
+        let name = own.unwrap_or(Self::VARIABLE);
+        let value = crate::dotenv::variable(name);
+        let token = value.as_deref().map(str::trim).map(|text| {
+            ensure!(text.len() >= 32, "{name} needs at least 32 characters");
+            Ok(Self(Sha256::digest(text).into()))
+        });
+        let token = token.transpose()?;
+        ensure!(token.is_some() || own.is_none(), "{name} is not set");
+        let public = server.metrics_address.filter(|a| !a.ip().is_loopback());
+        if let Some(address) = public {
+            ensure!(
+                token.is_some(),
+                "the metrics address {address} is not a loopback address, so it needs a token in {name}"
+            );
+        }
+        Ok(token)
+    }
+    fn allows(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all(header::AUTHORIZATION).iter();
+        let (Some(value), None) = (values.next(), values.next()) else {
+            return false;
+        };
+        let bearer = value.to_str().ok().and_then(|text| {
+            let (scheme, token) = text.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+        });
+        bearer.is_some_and(|token| Sha256::digest(token).ct_eq(&self.0).into())
+    }
+}
+
+type Labels = [(&'static str, String); 2];
+/// What only the Reactor and the workflows can count, from their start on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Counts {
+    completed: Counter,
+    failed: Counter,
+    runs: Family<Labels, Counter>,
+}
+impl Observer for Counts {
+    fn record(&self, event: Observation<'_>) {
+        match event {
+            Observation::Job { status, .. } => match status {
+                JobStatus::WriteReady => {
+                    self.completed.inc();
+                }
+                JobStatus::Failed => {
+                    self.failed.inc();
+                }
+                _ => {}
+            },
+            Observation::WorkflowRun {
+                status, trigger, ..
+            } => {
+                let trigger = trigger.split(':').next().unwrap_or_default();
+                let labels = [("status", status.into()), ("trigger", trigger.into())];
+                self.runs.get_or_create(&labels).inc();
+            }
+            _ => {}
+        }
+    }
+}
+/// The values that are read when somebody asks.
+#[derive(Clone, Default)]
+struct Current {
+    queued: Gauge,
+    executing: Gauge,
+    executors: Gauge,
+    active: Gauge,
+    pool: Gauge,
+    idle: Gauge,
+    waiting: Gauge,
+    runs_in_flight: Gauge,
+    runs_waiting: Gauge,
+    runs_suspended: Gauge,
+}
+impl Current {
+    fn register(&self, registry: &mut Registry, workflows: bool) {
+        for (name, help, gauge) in [
+            ("queue_depth", "Jobs that wait", &self.queued),
+            ("queue_executing", "Jobs that run now", &self.executing),
+            ("executors", "Most jobs at the same time", &self.executors),
+            ("executors_active", "Executors in use", &self.active),
+            ("db_pool_size", "Open database connections", &self.pool),
+            ("db_pool_idle", "Unused database connections", &self.idle),
+            (
+                "db_pool_waiting",
+                "Requests that wait for a database connection",
+                &self.waiting,
+            ),
+        ] {
+            registry.register(format!("powerhouse_{name}"), help, gauge.clone());
+        }
+        if !workflows {
+            return;
+        }
+        for (name, help, gauge) in [
+            ("in_flight", "Workflow runs that work", &self.runs_in_flight),
+            (
+                "waiting",
+                "Workflow runs that wait for a free place",
+                &self.runs_waiting,
+            ),
+            (
+                "suspended",
+                "Workflow runs that wait for an answer or a time",
+                &self.runs_suspended,
+            ),
+        ] {
+            let name = format!("powerhouse_workflow_runs_{name}");
+            registry.register(name, help, gauge.clone());
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Metrics {
@@ -27,21 +152,42 @@ struct Metrics {
     head: Gauge,
     lag: Gauge,
     holds: Gauge,
+    current: Current,
+    workflows: Option<ph_workflow::Engine>,
+    token: Option<Token>,
     registry: Arc<Registry>,
     local: bool,
     platform: Arc<serde_json::Value>,
     workers: ph_extensions::Monitor,
     start: std::time::Instant,
 }
-pub(crate) fn mount(
-    router: Router,
-    api: Api,
-    processors: Vec<Runner>,
-    local: bool,
-    workers: ph_extensions::Monitor,
-    runtime: &ph_runtime::Runtime,
-    managed: crate::packages::Packages,
-) -> Router {
+pub(crate) struct Sources<'a> {
+    pub api: Api,
+    pub processors: Vec<Runner>,
+    /// The server listens on a loopback address.
+    pub local: bool,
+    pub workers: ph_extensions::Monitor,
+    pub runtime: &'a ph_runtime::Runtime,
+    pub managed: crate::packages::Packages,
+    pub workflows: Option<ph_workflow::Engine>,
+    pub token: Option<Token>,
+    /// `None` if the Reactor has an observer of its own application.
+    pub counts: Option<Counts>,
+}
+/// Returns the router with the routes of an operator, and a router with
+/// `/metrics` alone for its own listener.
+pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
+    let Sources {
+        api,
+        processors,
+        local,
+        workers,
+        runtime,
+        managed,
+        workflows,
+        token,
+        counts,
+    } = sources;
     let mut registry = Registry::default();
     let requests = Counter::default();
     let errors = Counter::default();
@@ -73,6 +219,23 @@ pub(crate) fn mount(
         "Outstanding sync holds",
         holds.clone(),
     );
+    let current = Current::default();
+    current.register(&mut registry, workflows.is_some());
+    if let Some(counts) = counts {
+        registry.register(
+            "powerhouse_jobs_completed",
+            "Jobs whose operations are stored",
+            counts.completed,
+        );
+        registry.register("powerhouse_jobs_failed", "Jobs that failed", counts.failed);
+        if workflows.is_some() {
+            registry.register(
+                "powerhouse_workflow_runs",
+                "Workflow runs that ended or paused",
+                counts.runs,
+            );
+        }
+    }
     let backend = if runtime.config.memory {
         "Memory"
     } else if runtime.config.postgres_env.is_some() {
@@ -98,10 +261,16 @@ pub(crate) fn mount(
         head,
         lag,
         holds,
+        current,
+        workflows,
+        token,
         registry: Arc::new(registry),
         local,
     };
-    router
+    let scrape = Router::new()
+        .route("/metrics", get(scrape_route))
+        .with_state(metrics.clone());
+    let router = router
         .merge(
             Router::new()
                 .route("/metrics", get(metrics_route))
@@ -127,7 +296,8 @@ pub(crate) fn mount(
                 )
                 .with_state(metrics.clone()),
         )
-        .layer(middleware::from_fn_with_state(metrics, count))
+        .layer(middleware::from_fn_with_state(metrics, count));
+    (router, scrape)
 }
 async fn count(State(m): State<Metrics>, req: Request, next: Next) -> Response {
     m.requests.inc();
@@ -179,6 +349,25 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
         worst = worst.max(lag);
         processors.push(json!({"name":runner.name(),"ordinal":ordinal,"lag":lag,"processed":checkpoint.processed,"errored":errored}));
     }
+    let current = &m.current;
+    let reactor = &m.api.host.reactor;
+    let queue = reactor.queue_state().await?;
+    current.queued.set(queue.total_pending as i64);
+    current.executing.set(queue.total_executing as i64);
+    let execution = reactor.worker_stats();
+    current.executors.set(execution.executors as i64);
+    current.active.set(execution.active as i64);
+    if let Some(pool) = reactor.store().pool_stats() {
+        current.pool.set(pool.size.into());
+        current.idle.set(pool.idle as i64);
+        current.waiting.set(pool.waiting as i64);
+    }
+    if let Some(engine) = &m.workflows {
+        let runs = engine.counts().await?;
+        current.runs_in_flight.set(runs.in_flight as i64);
+        current.runs_waiting.set(runs.waiting as i64);
+        current.runs_suspended.set(runs.suspended as i64);
+    }
     let holds = channels.iter().map(|c| c.holds.len()).sum::<usize>();
     m.head.set(head as i64);
     m.lag.set(worst as i64);
@@ -201,7 +390,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     workers.extend(m.managed.workers());
     Ok(
         json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,"platform":platform,
-        "workers":workers,"execution":m.api.host.reactor.worker_stats(),"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
+        "workers":workers,"execution":execution,"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
         "policy":m.api.host.authorization()?.policy(),"observedAt":ph_runtime::now()}),
     )
 }
@@ -222,10 +411,21 @@ async fn console() -> Response {
         (header::REFERRER_POLICY,"no-referrer"),(header::CACHE_CONTROL,"no-store")],axum::response::Html(include_str!("../assets/admin.html"))).into_response()
 }
 async fn metrics_route(State(m): State<Metrics>, headers: HeaderMap) -> Response {
-    if !authorized(&m, &headers).await {
+    let scraper = m.token.as_ref().is_some_and(|t| t.allows(&headers));
+    if !scraper && !authorized(&m, &headers).await {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if collect(&m).await.is_err() {
+    values(&m).await
+}
+/// Without a token, only programs on this computer can reach the listener.
+async fn scrape_route(State(m): State<Metrics>, headers: HeaderMap) -> Response {
+    if m.token.as_ref().is_some_and(|t| !t.allows(&headers)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    values(&m).await
+}
+async fn values(m: &Metrics) -> Response {
+    if collect(m).await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let mut text = String::new();
