@@ -179,7 +179,7 @@ impl Packages {
                     let processor =
                         NodeProcessor::open_with(entry, options, Some(self.0.host.clone()))
                             .await?
-                            .with_host(self.0.host.clone(), Default::default())
+                            .with_host(self.0.host.clone())
                             .await?;
                     running.nodes.push(processor.node());
                     let runner = Runner::new(self.0.reactor.clone(), processor)?

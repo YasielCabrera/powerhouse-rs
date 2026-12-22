@@ -12,6 +12,7 @@ mod host;
 mod hypercore;
 mod identity;
 mod packages;
+mod processors;
 mod project;
 mod registry;
 mod scaffold;
@@ -287,6 +288,9 @@ enum Command {
     },
     Channels,
     Rebuild,
+    /// Inspect, retry or replay the processors of a stopped server.
+    #[command(subcommand)]
+    Processors(processors::Processors),
     /// Print a short-lived Authorization header value (including Bearer).
     Token {
         #[arg(long)]
@@ -862,6 +866,7 @@ async fn run(
             json!({"token":runtime.bearer(seconds,audience.as_deref())?})
         }
         Command::Backup { path } => backup::save(runtime, attachments, &path).await?,
+        Command::Processors(command) => command.run(r).await?,
         Command::Rebuild => json!({"rebuilt":r.rebuild_all().await?}),
         _ => anyhow::bail!("command requires a different runtime"),
     };

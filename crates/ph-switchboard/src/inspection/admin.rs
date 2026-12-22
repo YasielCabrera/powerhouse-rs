@@ -41,11 +41,7 @@ impl Subgraph for Admin {
             }
             "inspectionRetryProcessor" | "inspectionRerunProcessor" => {
                 let id = text(args, "processorId")?;
-                let runner = s
-                    .runners()
-                    .into_iter()
-                    .find(|r| r.name() == id)
-                    .context("ProcessorNotFoundError")?;
+                let runner = Runner::owner_of(&s.runners(), id).await?;
                 let target = s.host.reactor.store().head().await?;
                 if request.field == "inspectionRerunProcessor" {
                     let from = args["fromOrdinal"].as_f64().context("BAD_USER_INPUT")?;
@@ -53,16 +49,13 @@ impl Subgraph for Admin {
                         (0.0..=9007199254740991.0).contains(&from) && from.fract() == 0.0,
                         "BAD_USER_INPUT: invalid ordinal"
                     );
-                    if args["clear"] == true {
-                        runner.reset().await?;
-                    } else {
-                        runner.rewind(from as u64).await?;
-                    }
+                    runner.rerun(id, from as u64, args["clear"] == true).await?;
+                } else {
+                    runner.retry(id).await?;
                 }
-                runner.wake();
                 // The supervised runner owns the lease. Timing out only stops
                 // this observer. No transaction or effect is cancelled.
-                runner.wait_through(target, Duration::from_secs(2)).await?;
+                runner.wait_for(id, target, Duration::from_secs(2)).await?;
                 Ok(json!(true))
             }
             other => s.keyframes.resolve(other, args),

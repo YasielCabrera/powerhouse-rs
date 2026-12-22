@@ -157,13 +157,9 @@ pub(crate) async fn service(
         }
         "processorState" => {
             let key = key(args)?;
-            let Some(document) = ctx
-                .processor_document(&key, args["ordinal"].as_u64())
-                .await?
-            else {
-                return Ok(Value::Null);
-            };
-            Ok(ph_processors::resulting_state(document))
+            ph_processors::resulting_state(
+                ctx.processor_document(&key, args["ordinal"].as_u64()).await,
+            )
         }
         "draft" => draft(ctx, args),
         "signaturePolicy" => Ok(json!("v2-required")),

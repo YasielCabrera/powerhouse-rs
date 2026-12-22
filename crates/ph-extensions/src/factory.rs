@@ -1,26 +1,35 @@
 //! Native adapter for the shared per-drive processor runtime.
-use crate::{Delivery, Node, RequestContext, Result, Value, async_trait, json};
-use anyhow::Context;
+use crate::{Node, RequestContext, Result, Value, async_trait, json};
+use anyhow::{Context, ensure};
 use ph_api::{Host, Identity};
-use ph_processors::{DriveFactory, FactoryHost};
+use ph_processors::{DriveFactory, FactoryHost, HandlerFailed};
 use ph_sdk::{Document, DocumentKey, Filter, OperationFilter, reactor::Row};
+use std::time::Duration;
 
 pub(crate) struct Factory {
     driver: DriveFactory,
     host: Option<Host>,
-    principal: Identity,
     allow_dispatch: bool,
 }
 struct Native<'a> {
     ctx: RequestContext,
     worker: &'a Node,
-    key: &'a str,
-    allow_dispatch: bool,
+    factory: &'a Factory,
+    host: &'a Host,
 }
 #[async_trait]
 impl FactoryHost for Native<'_> {
-    fn app_key(&self) -> &str {
-        self.key
+    fn factory(&self) -> &DriveFactory {
+        &self.factory.driver
+    }
+    fn describe(&self) -> Result<Value> {
+        crate::node::describe_host(self.host)
+    }
+    fn timeout(&self) -> Duration {
+        self.worker.timeout()
+    }
+    fn batch_bytes(&self) -> usize {
+        self.worker.max_frame_bytes() / 2
     }
     async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
         self.ctx.find(filter).await
@@ -28,18 +37,32 @@ impl FactoryHost for Native<'_> {
     async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
         self.ctx.get(key).await
     }
-    async fn may_deliver(&self, row: &Row) -> Result<bool> {
-        self.ctx.may_deliver(row).await
-    }
-    async fn snapshot(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        self.ctx.processor_document(key, None).await
-    }
     async fn operations(&self, key: &DocumentKey, filter: &OperationFilter) -> Result<Vec<Row>> {
         self.ctx.operations(key, filter).await
     }
-    async fn request(&self, payload: Value) -> Result<Value> {
-        let write = self.allow_dispatch && payload["method"] == "deliver";
-        self.worker.request(payload, Some(&self.ctx), write).await
+    async fn ready(&self) -> Result<()> {
+        self.worker.start().await
+    }
+    async fn request(&self, payload: Value, limit: Duration) -> Result<Value> {
+        let write = self.factory.allow_dispatch && payload["method"] == "deliver";
+        // The caller already enforces the limit.
+        let limit = limit.saturating_add(Duration::from_secs(1));
+        for attempt in 0.. {
+            match self
+                .worker
+                .run(payload.clone(), &self.ctx, write, limit)
+                .await
+            {
+                // The process may have died for another reason. A handler
+                // that stops it again is at fault.
+                Err(_) if attempt == 0 && self.worker.lost().await => self.ready().await?,
+                Err(error) if self.worker.lost().await => {
+                    return Err(HandlerFailed(error.to_string()).into());
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the second attempt always answers")
     }
 }
 impl Factory {
@@ -47,50 +70,41 @@ impl Factory {
         Ok(Self {
             driver: DriveFactory::new(options)?,
             host: None,
-            principal: Identity::default(),
             allow_dispatch: options["allowDispatch"] == true,
         })
     }
-    pub async fn attach(&mut self, host: Host, principal: Identity) -> Result<()> {
+    pub async fn attach(&mut self, host: Host) -> Result<()> {
         self.driver.installed_at(host.reactor.store().head().await?);
-        self.principal = principal;
         self.host = Some(host);
         Ok(())
     }
-    fn context<'a>(&'a self, worker: &'a Node) -> Result<Native<'a>> {
+    pub fn context<'a>(&'a self, worker: &'a Node) -> Result<impl FactoryHost + 'a> {
         let host = self
             .host
             .as_ref()
             .context("processor factory needs a host")?;
-        let ctx = host.request(self.principal.clone());
+        let ctx = host.request(Identity::default());
         ctx.valid()?;
         Ok(Native {
             ctx,
             worker,
-            allow_dispatch: self.allow_dispatch,
-            key: host.reactor.identity().did(),
+            factory: self,
+            host,
         })
     }
     pub fn initial(&self) -> Value {
         self.driver.initial()
     }
-    pub async fn prepare(&self, worker: &Node) -> Result<()> {
-        self.driver.prepare(&self.context(worker)?).await
-    }
-    pub async fn process(
-        &self,
-        worker: &Node,
-        delivery: &Delivery,
-        state: &mut Value,
-    ) -> Result<()> {
-        self.driver
-            .process(&self.context(worker)?, delivery, state)
-            .await
-    }
     pub async fn clear(&self, worker: &Node) -> Result<()> {
-        self.context(worker)?
-            .request(json!({"method":"clearProcessor"}))
+        let answer = self
+            .context(worker)?
+            .request(json!({"method":"clearProcessor"}), worker.timeout())
             .await?;
+        ensure!(
+            answer["error"].is_null(),
+            "processor clear failed: {}",
+            answer["error"]
+        );
         Ok(())
     }
 }

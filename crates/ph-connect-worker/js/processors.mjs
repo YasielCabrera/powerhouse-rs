@@ -24,7 +24,7 @@ globalThis.phProcessorCall = async (handle, raw) => {
   return JSON.stringify(result);
 };
 
-function adapter(owner, spec, channel, db, analyticsStore) {
+function adapter(owner, spec, channel, db, analyticsStore, report) {
   const connection = channel(spec);
   const router = new MessageRouter(crypto.randomUUID());
   const transport = createPortTransport(connection.port);
@@ -74,40 +74,32 @@ function adapter(owner, spec, channel, db, analyticsStore) {
       return owner.call(connection.id, "internal.processorState", [request]);
     },
   });
-  let busy;
+  let running = 0;
   return {
-    prepare: () => session.prepare({ app: "connect", key: owner.info.key }),
+    prepare: () => session.prepare({ app: "connect" }),
     async request(msg) {
       owner.authorize();
-      // A Wasm timeout cancels its future, but JavaScript callbacks may
-      // still be completing. Never invoke a timed-out callback concurrently.
-      if (busy) throw Error("ProcessorBusy");
-      switch (msg.method) {
-        case "openDrive":
-          busy = session.openDrive(msg);
-          break;
-        case "deliver":
-          busy = session.deliver(msg);
-          break;
-        case "purgeProcessor":
-          busy = session.lifecycle("onPurge", msg.id);
-          break;
-        case "clearProcessor":
-          busy = session.lifecycle("clear");
-          break;
-        default:
-          throw Error("UnknownProcessorMethod");
-      }
+      const methods = {
+        openDrive: session.openDrive,
+        deliver: session.deliver,
+        closeDrive: session.closeDrive,
+        clearProcessor: session.clear,
+      };
+      if (!Object.hasOwn(methods, msg.method))
+        throw Error("UnknownProcessorMethod");
+      running++;
       try {
-        return await busy;
+        const answer = await methods[msg.method](msg);
+        if (answer.error) report(Error(answer.error));
+        return answer;
       } finally {
-        busy = null;
+        running--;
       }
     },
     update: (event) => connection.update(event),
     async close() {
       try {
-        if (!busy) await session.lifecycle("onDisconnect");
+        if (!running) await session.lifecycle("onDisconnect");
       } finally {
         router.detach();
         transport.close();
@@ -229,6 +221,7 @@ export class ProcessorOwner {
           this.channel,
           spec.relational !== false ? this.relational : undefined,
           analytics,
+          (error) => this.report(spec.name, error),
         );
         this.active.set(host, entry);
         sessions.set(host, entry);

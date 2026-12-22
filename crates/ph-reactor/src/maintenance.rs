@@ -9,7 +9,8 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 impl Reactor {
-    pub(crate) async fn project_pending(&self) -> Result<()> {
+    /// Bring the documents up to date with the operations already written.
+    pub async fn project_pending(&self) -> Result<()> {
         // Job ids sort by admission, so changes are published in that order.
         for entry in self.entries(PROJECT).await? {
             self.project(&entry.key).await?;

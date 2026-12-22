@@ -1,0 +1,64 @@
+// Records every delivery, and fails while a switch file exists. The two
+// processors differ only in their filter.
+import type { IReactorProcessorHostModuleBase } from "@powerhousedao/reactor";
+import type { ProcessorRecord } from "@powerhousedao/shared/processors";
+import type { PHDocumentHeader } from "document-model";
+import { appendFileSync, existsSync } from "node:fs";
+
+export async function processorFactory(host: IReactorProcessorHostModuleBase) {
+  const path = String(host.config?.get("output"));
+  const emit = (record: object) =>
+    appendFileSync(path, JSON.stringify(record) + "\n");
+  return async function (drive: PHDocumentHeader): Promise<ProcessorRecord[]> {
+    emit({ event: "open", drive: drive.id, name: drive.name });
+    if (existsSync(path + ".refuse") && drive.name !== "Two")
+      throw new Error("no processors for this drive");
+    const record = (
+      id: string,
+      scope: string[],
+      documentType = ["lab/sprint", "lab/drive"],
+    ): ProcessorRecord => ({
+      id,
+      filter: { documentType, branch: ["main"], scope },
+      replayState: "exact",
+      processor: {
+        async onDisconnect() {
+          emit({ event: "close", drive: drive.id, id });
+        },
+        async onOperations(operations) {
+          emit({
+            event: "batch",
+            drive: drive.id,
+            id,
+            size: operations.length,
+          });
+          for (const { operation, context } of operations) {
+            const { type, input } = operation.action;
+            const goal = (input as { goal?: string }).goal;
+            if (goal === "poison" && existsSync(path + ".poison"))
+              throw new Error("poisoned by " + id);
+            emit({
+              event: type,
+              drive: drive.id,
+              id,
+              document: context.documentId,
+              ordinal: context.ordinal,
+              goal,
+              state: context.resultingState !== undefined,
+            });
+            // Finishes after the handler has already returned.
+            if (goal === "unawaited") void host.read.get(context.documentId);
+            if (goal?.startsWith("large "))
+              await host.read.getOperations(context.documentId);
+          }
+        },
+      },
+    });
+    if (existsSync(path + ".invalid") && drive.name !== "Two")
+      return [{ ...record("content", []), id: 5 as unknown as string }];
+    return [
+      record("content", ["global"]),
+      record("all", ["global", "document"]),
+    ];
+  };
+}

@@ -172,9 +172,12 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     let mut worst = 0;
     for runner in m.processors.iter().chain(m.managed.runners().iter()) {
         let checkpoint = runner.checkpoint().await?;
-        let lag = head.saturating_sub(checkpoint.ordinal);
+        let records = runner.records().await?;
+        let ordinal = records.iter().map(|r| r.ordinal).min().unwrap_or_default();
+        let errored = records.iter().filter(|r| r.error.is_some()).count();
+        let lag = head.saturating_sub(ordinal);
         worst = worst.max(lag);
-        processors.push(json!({"name":runner.name(),"ordinal":checkpoint.ordinal,"lag":lag,"processed":checkpoint.processed}));
+        processors.push(json!({"name":runner.name(),"ordinal":ordinal,"lag":lag,"processed":checkpoint.processed,"errored":errored}));
     }
     let holds = channels.iter().map(|c| c.holds.len()).sum::<usize>();
     m.head.set(head as i64);

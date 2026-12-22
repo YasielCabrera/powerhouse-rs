@@ -685,7 +685,7 @@ impl Installation {
                         let processor =
                             NodeProcessor::open_with(entry, options.clone(), Some(host.clone()))
                                 .await?
-                                .with_host(host.clone(), Default::default())
+                                .with_host(host.clone())
                                 .await?;
                         nodes.push(processor.node());
                         runners.push(Runner::new(reactor.clone(), processor)?);

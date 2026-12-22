@@ -18,6 +18,7 @@ tokio.workspace = true
 ph-runtime = { path = "../ph-runtime" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
+ph-processors = { path = "../ph-processors" }
 ph-extensions = { path = "../ph-extensions" }
 ph-packages = { path = "../ph-packages" }
 ph-codegen = { path = "../ph-codegen" }

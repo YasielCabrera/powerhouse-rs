@@ -184,6 +184,16 @@ Use a receiving Connect project without a duplicate `lab/sprint` registration. R
 
 The Node host implements the shared read, write, job, drive and change-subscription operations through its scoped client. The [client comparisons](../interop/clients.mjs) call the same [cases](../interop/client-cases.mjs) through a real TypeScript Reactor, the Rust Node bridge and the browser RPC client. Check each operation a package needs, including the shape of errors and its token-bounded reads. Native JS methods cannot synchronously return Rust service objects.
 
+### Write a processor
+
+A processor receives the committed operations that match its filter. The host runs the exported factory for each drive, and each processor that it returns keeps its own position. The [delivery tests](../crates/ph-extensions/tests/delivery.rs) show the rules below.
+
+- **Batches.** `onOperations` receives the waiting operations in order, up to 500 at a time. The same operations can arrive again after a crash, so write by document ID or operation ID.
+- **Errors.** A processor that throws stops with the status `errored`. Its later operations wait, and all other processors and drives continue. A restart does not retry it. [Retry it](operations.md#inspect-retry-and-replay-processors) after you fix the cause. If the server cannot run the processor at the moment, for example because the database of the Reactor is not reachable, the server tries again itself.
+- **Missing models.** An operation of a document whose model is not installed arrives without `resultingState`.
+
+A processor can also define `onPurge(documentId)`, which only Rust hosts call.
+
 ### Use a published workflow piece
 
 Activepieces packages run without changes. Install the exact version with your package manager, then import the piece by its export name:

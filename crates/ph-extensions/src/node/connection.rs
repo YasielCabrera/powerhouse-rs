@@ -2,6 +2,7 @@
 //! A cancelled resolver cannot leave a partial line on the pipe or consume
 //! somebody else's service response. The worker owns no Rust service handles.
 use super::*;
+use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
 use std::{
     collections::HashMap,
@@ -156,9 +157,25 @@ impl Connection {
         self.stop.cancel();
         self.ended.cancelled().await;
     }
-    async fn send(&self, packet: Value) -> Result<()> {
+    /// Answer a service call. An answer that does not fit becomes the error
+    /// of that call. Returns whether it did fit.
+    async fn answer(&self, id: u64, call: u64, value: Value) -> Result<bool> {
+        let packet = json!({"id":id,"call":call,"value":value});
         let mut frame = serde_json::to_vec(&packet)?;
+        let fits = frame.len() < self.limit;
+        if !fits {
+            let error = "service answer too large, read fewer documents or operations";
+            frame = serde_json::to_vec(&json!({"id":id,"call":call,"error":error}))?;
+        }
+        self.write(frame).await?;
+        Ok(fits)
+    }
+    async fn send(&self, packet: Value) -> Result<()> {
+        let frame = serde_json::to_vec(&packet)?;
         ensure!(frame.len() < self.limit, "extension request too large");
+        self.write(frame).await
+    }
+    async fn write(&self, mut frame: Vec<u8>) -> Result<()> {
         frame.push(b'\n');
         self.writer
             .send(frame)
@@ -207,8 +224,12 @@ impl Connection {
         let limit = self.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
         let mut frame =
             serde_json::to_vec(&json!({"id":id,"request":request,"user":subject,"write":write}))?;
-        ensure!(frame.len() < limit, "extension request too large");
+        if frame.len() >= limit {
+            return Err(HandlerFailed("extension request too large".into()).into());
+        }
         frame.push(b'\n');
+        // A processor batch has the allowance of its operations.
+        let rows = request["rows"].as_array().map_or(1, |r| r.len().max(1));
         {
             let mut routes = lock(&self.routes);
             ensure!(self.alive(), "extension is closed");
@@ -222,6 +243,7 @@ impl Connection {
             rx,
         };
         let mut calls = 0;
+        let mut oversized = false;
         let mut upload = transfer.as_deref_mut().and_then(|t| t.upload.take());
         let mut read_call: Option<u64> = None;
         loop {
@@ -254,7 +276,10 @@ impl Connection {
                     stream.handle(&method, result["args"].take()).await?
                 } else {
                     calls += 1;
-                    ensure!(calls <= 4096, "too many service calls from one resolver");
+                    if calls > 4096 * rows {
+                        let message = "too many service calls from one resolver";
+                        return Err(HandlerFailed(message.into()).into());
+                    }
                     if method == "resource" && result["args"]["name"] == "webhooks" {
                         result["args"]["input"]["owner"] =
                             json!(self.owner.as_deref().context("unbound route owner")?);
@@ -291,10 +316,13 @@ impl Connection {
                         }
                     }
                 };
-                self.send(json!({"id":id,"call":call,"value":value}))
-                    .await?;
+                oversized |= !self.answer(id, call, value).await?;
             } else {
                 if let Some(e) = result["error"].as_str() {
+                    if oversized {
+                        // Trying again would ask for the same answer.
+                        return Err(HandlerFailed(e.into()).into());
+                    }
                     bail!("extension error: {e}")
                 }
                 return result
