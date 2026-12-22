@@ -77,14 +77,14 @@ impl Protocol {
                 self.create_signature_policy.as_deref(),
                 None | Some("v2-required")
             ),
-            "This port requires v2-required signatures"
+            "createSignaturePolicy must be \"v2-required\". This port does not support \"legacy\""
         );
         ensure!(
             matches!(
                 self.unsupported_stored_documents.as_deref(),
                 None | Some("refuse")
             ),
-            "This port requires unsupportedStoredDocuments=refuse"
+            "unsupportedStoredDocuments must be \"refuse\". This port does not support \"read-only\""
         );
         Ok(self
             .feature_flags

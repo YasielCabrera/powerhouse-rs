@@ -210,6 +210,23 @@ The copy can stop at any time, for example when the user closes the tab. The nex
 
 A database of PostgreSQL 16, which older Connect releases wrote, is read with the PGlite version for it. The files for the copy are not part of the offline cache, so the copy needs a connection to the site. Other visitors do not load them.
 
+### A site with the legacy signature policy
+
+`ph-rs connect build` stops when `powerhouse.config.json` has one of these values, because the Rust Reactor supports only the value in the last column.
+
+| Key in `connect.reactor` | Refused | Supported |
+| --- | --- | --- |
+| `createSignaturePolicy` | `legacy` | `v2-required` |
+| `unsupportedStoredDocuments` | `read-only` | `refuse` |
+
+Keep the TypeScript worker until these steps are complete.
+
+1. Update every peer that synchronizes with the site to a version that accepts `v2-required` documents.
+2. Set `createSignaturePolicy` to `v2-required` in the TypeScript site and deploy it. New documents then have the supported format. Existing documents keep their format.
+3. Create a new document for each legacy document that the site still needs, and enter its content again. A legacy document cannot be converted, because its ID and signatures belong to its format.
+4. Open the TypeScript site without `unsupportedStoredDocuments`. If it refuses to start, it names the document versions that it cannot run. The Rust worker cannot open those documents either.
+5. Remove both keys, or set the supported values, and build the site again.
+
 For a custom shell, `ph-rs worker ./worker.mjs -o dist/__reactor_worker__` packages the Rust owner, key worker, PGlite assets and setup module. Include the approved models in the worker configuration. Await `prepareConnect({ namespace })` from `/__reactor_worker__/prepare.js` before importing the Connect entry. Use the same namespace in the app. See the [owner adapter](../crates/ph-connect-worker/js/host.mjs) and [production build](../crates/ph-connect/js/build.mjs).
 
 A custom shell with both workers can use the [worker handoff helper](../crates/ph-connect-worker/js/handoff.mjs). It keeps the TypeScript and Rust stores separate. Route writes through its shared lock in every tab, pause peer sync, enumerate complete readable documents and run `switchTo` with the other worker. It verifies signed prefixes and applied results before changing the active profile. A divergent destination blocks the switch. Resume sync after releasing the lock. Test rollback with the same procedure. This helper does not transfer attachment caches, identity secrets or private plugin state. See the [two-tab test](../crates/ph-connect-worker/tests/connect/journey.mjs), the [site upgrade test](../crates/ph-connect/tests/upgrade.mjs) and the [installed site tests](../crates/ph-connect/tests/site.mjs).
