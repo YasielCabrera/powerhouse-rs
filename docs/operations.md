@@ -242,6 +242,8 @@ A server with sign-in that listens on a network address, including `0.0.0.0`, ac
 
 **Behind a proxy**, set `publicUrl` if the server has one public address. If it has several, set `trustForwardedHeaders`, and list the names in `allowedHosts` when the proxy passes the original `Host` header on. Once `allowedHosts` has names, `X-Forwarded-Host` must match them too. Without the list, the proxy must refuse the names that it does not serve. Drive links, attachment links and the `request.url` of package routes then use the address that the client used. Providers store the addresses of webhooks and OAuth callbacks, so those only come from `publicUrl`.
 
+A request with a `Drive-Id` header gets status 421 when the server does not hold that drive, also when the caller could not read it. Someone who knows a drive ID can therefore learn whether a server holds that drive, as in TypeScript.
+
 ### Models that change or disappear
 
 One channel, document or model with a problem does not stop the server. It makes only that part unavailable.

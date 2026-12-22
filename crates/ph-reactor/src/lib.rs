@@ -349,6 +349,14 @@ impl Reactor {
             }
         }
     }
+    /// The type of a stored document that is not deleted. This does not ask who
+    /// may read the document, so do not pass the answer on to a caller.
+    pub async fn stored_type(&self, key: &DocumentKey) -> Result<Option<String>> {
+        let (_, head) = self.head(key).await?;
+        let document = head.map(|head| head.document);
+        let live = document.filter(|doc| doc.ready() && !doc.deleted());
+        Ok(live.map(|doc| doc.header.document_type))
+    }
     async fn record<T: DeserializeOwned>(&self, ns: &str, key: &str) -> Result<(u64, Option<T>)> {
         let r = self.store().get(ns, key).await?;
         Ok((r.revision, r.value.map(serde_json::from_value).transpose()?))

@@ -63,14 +63,16 @@ async fn folder_queries_distinguish_root_from_all_and_return_typed_nodes() -> Re
 
 #[tokio::test]
 async fn signed_remote_calls_retain_receipts_scopes_events_and_cursor_order() -> Result<()> {
-    let r = ph_reactor::Reactor::memory(ph_examples::registry()?)?;
+    let mut models = ph_examples::registry()?;
+    ph_system_models::register(&mut models)?;
+    let r = ph_reactor::Reactor::memory(models)?;
     let svc = ph_api::serve(
         ph_api::Api::new(ph_api::Host::open(r.clone()))?,
         "127.0.0.1:0".parse()?,
     )
     .await?;
     let peer = Client::new(&format!("http://{}/graphql/r", svc.address))?;
-    let hub = peer.create_empty(ph_examples::DRIVE, None).await?;
+    let hub = peer.create_empty(ph_system_models::DRIVE, None).await?;
     let peer = peer.for_drive(&hub.id)?;
     let file = peer
         .create_empty(ph_examples::SPRINT, Some(&hub.id))

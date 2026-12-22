@@ -7,6 +7,11 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{Kind, Listing, Node};
 use ph_sdk::DocumentKey;
 
+/// The types of TypeScript drives, which a `drive-id` header can name.
+pub(crate) fn is_drive(document_type: &str) -> bool {
+    [ph_drive::DRIVE, ph_drive::document_drive::ID].contains(&document_type)
+}
+
 pub struct DriveGraph;
 
 const MAX_PAGE: i64 = 10_000;

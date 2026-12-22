@@ -190,6 +190,15 @@ impl Host {
         self.services.insert(name.into(), Arc::new(service));
         Ok(())
     }
+    /// Whether this server stores the drive, also when no caller may read it.
+    /// Only a decision about the right server may use this.
+    pub async fn holds_drive(&self, id: &str) -> Result<bool> {
+        if id.contains('.') || ph_wire::validate_name(id).is_err() {
+            return Ok(false);
+        }
+        let kind = self.reactor.stored_type(&DocumentKey::main(id)).await?;
+        Ok(kind.is_some_and(|kind| crate::drives::is_drive(&kind)))
+    }
     /// Local-only convenience. A remote authority never falls through
     /// to the local grant file when it is unavailable or denies a key.
     pub fn authenticate(&self, header: Option<&str>) -> Result<Identity> {

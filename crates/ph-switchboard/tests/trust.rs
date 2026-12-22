@@ -1,9 +1,12 @@
 //! Which addresses, pages and proxies a running server accepts.
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use axum::{Router, routing::get};
 use ph_api::json;
 use ph_identity::AuthorizationPolicy;
-use ph_switchboard::{Config, Switchboard, api, mcp, sdk::system_models::DRIVE};
+use ph_switchboard::{
+    Config, Switchboard, api, mcp,
+    sdk::{Propagation, system_models::DRIVE},
+};
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::Value;
 
@@ -225,4 +228,51 @@ async fn allowed_pages_use_every_transport() -> Result<()> {
         server.stop().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_hidden_drive_is_not_reported_as_elsewhere() -> Result<()> {
+    let mut config = memory();
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    config.authorization.admins = vec![ADMIN.into()];
+    config.node.examples = true;
+    let server = Switchboard::start(config).await?;
+    let client = &server.app.runtime.client;
+    let drive = client.create_named(DRIVE, "Private").await?.header.id;
+    let sprint = client.create_named(ph_examples::SPRINT, "Private").await?;
+    let sprint = sprint.header.id;
+    let ask = async |id: Option<&str>, query: String| -> Result<(u16, Value)> {
+        let mut request = Client::new()
+            .post(format!("{}/graphql", server.url()))
+            .json(&json!({"query":query}));
+        if let Some(id) = id {
+            request = request.header("drive-id", id);
+        }
+        let response = request.send().await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    };
+    let typename = || "{__typename}".to_owned();
+    for id in [None, Some(""), Some(drive.as_str())] {
+        let (status, body) = ask(id, typename()).await?;
+        assert_eq!(status, 200, "{id:?}");
+        assert_eq!(body["data"]["__typename"], "Query", "{id:?}");
+    }
+    for id in ["unknown", "not.an.id", sprint.as_str()] {
+        let (status, body) = ask(Some(id), typename()).await?;
+        assert_eq!(status, 421, "{id}");
+        assert_eq!(body, json!({"error":"wrong-shard","driveId":id}));
+    }
+    // The header changes nothing about what the caller learns of the drive.
+    let read = format!(r#"{{document(idOrSlug:"{drive}"){{document{{id name}}}}}}"#);
+    let hidden = ask(Some(&drive), read.clone()).await?;
+    assert_eq!(hidden, ask(None, read.clone()).await?);
+    let unknown = ask(None, read.replace(&drive, "unknown")).await?;
+    let code = |answer: &(u16, Value)| answer.1["errors"][0]["extensions"]["code"].clone();
+    assert_eq!(code(&hidden), code(&unknown));
+    assert!(!hidden.1.to_string().contains("Private"));
+
+    let key = ph_switchboard::sdk::DocumentKey::main(&drive);
+    client.delete(&key, Propagation::Cascade).await?;
+    ensure!(ask(Some(&drive), typename()).await?.0 == 421);
+    server.stop().await
 }

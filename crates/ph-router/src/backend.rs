@@ -57,7 +57,7 @@ impl Endpoint for Embedded {
         let ctx = self.api.host.request(self.identity.clone());
         ctx.valid()?;
         if let Some(drive) = &r.drive
-            && ctx.get(&ph_sdk::DocumentKey::main(drive)).await?.is_none()
+            && !self.api.host.holds_drive(drive).await?
         {
             return Err(Refused { owner_hint: None }.into());
         }
