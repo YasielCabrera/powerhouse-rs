@@ -4,7 +4,11 @@ import {
   buildWorkerVersion,
   buildWorkerConstruct,
 } from "connect/worker-client";
+import { createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { useRelationalQuery } from "@powerhousedao/reactor-browser";
 import { attachProfile } from "../../js/profile.mjs";
+import { SprintGoals } from "../../../../interop/connect-relational.ts";
 import { workerNameForGen, readWorkerGen } from "connect/worker-name";
 import { DriveCollectionId } from "@powerhousedao/reactor";
 import { Sprint, baseDocumentModels } from "./typescript-models.mjs";
@@ -84,6 +88,33 @@ globalThis.start = async function (mode, namespace) {
     remotes: sync.list().map((r) => r.meta.name),
     info: await m.adminClient.info(),
   };
+};
+// An editor for each drive, with the hook that a project imports.
+const goals = (db) =>
+  db.selectFrom("goals").select("goal").orderBy("goal").compile();
+function Goals({ drive }) {
+  const { result, error } = useRelationalQuery(SprintGoals, drive, goals);
+  const text = result?.rows.map((row) => row.goal).join(", ");
+  return createElement("p", { id: "goals-" + drive }, error?.message ?? text);
+}
+globalThis.showGoals = (drives) => {
+  const root = document.body.appendChild(document.createElement("div"));
+  createRoot(root).render(
+    drives.map((drive) => createElement(Goals, { key: drive, drive })),
+  );
+};
+globalThis.addSprint = async (drive, goal) => {
+  const { header } = await (
+    await client.write.createEmpty("lab/sprint", { parentIdentifier: drive })
+  ).document();
+  await setGoal(header.id, goal);
+  return header.id;
+};
+globalThis.setGoal = async (id, goal) => {
+  const action = Sprint.actions.setGoal({ goal });
+  await (
+    await client.write.execute(id, "main", [action])
+  ).readable;
 };
 globalThis.addRemote = async (drive) => {
   const target = DriveCollectionId.forDrive(drive);

@@ -36,9 +36,10 @@ try {
       session.router.on("event-live", (msg) =>
         live.push(msg.results.rows.map((row) => row.goal)),
       );
-      session.router.on("live-err", (msg) =>
-        console.error("live", msg.error.message),
-      );
+      globalThis.refused = {};
+      session.router.on("live-err", (msg) => {
+        refused[msg.id] = msg.error.message;
+      });
       session.router.post({
         k: "sub-live",
         id: "read-model",
@@ -74,10 +75,25 @@ try {
       await delay(20);
     }
   };
-  await assert.rejects(
-    page.evaluate(() => session.query("DELETE FROM ph_records")),
-    /QueryNotApproved/,
-  );
+  const table = projectionQuery.match(/FROM (\S+)/)[1];
+  for (const [sql, reason] of [
+    ["DELETE FROM ph_records", /QueryNotApproved.* worker\.mjs/],
+    ["SELECT * FROM ph_records", /"ph_records" does not exist/],
+    [`INSERT INTO ${table} (key) VALUES ('page')`, /QueryNotApproved/],
+    [`DROP TABLE ${table}`, /QueryNotApproved/],
+  ]) {
+    await assert.rejects(
+      page.evaluate((sql) => session.query(sql), sql),
+      reason,
+    );
+    const live = await page.evaluate(async (sql) => {
+      session.router.post({ k: "sub-live", id: sql, sql, params: [] });
+      while (!refused[sql]) await new Promise((r) => setTimeout(r, 10));
+      return refused[sql];
+    }, sql);
+    assert.match(live, reason);
+  }
+  await assert.rejects(inspect("db.query", "SELECT 1"), /AdminDeniedError/);
   await assert.rejects(
     page.evaluate(() =>
       session.request({

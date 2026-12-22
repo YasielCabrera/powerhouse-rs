@@ -119,7 +119,7 @@ try {
   browser = await launch();
   for (const mode of process.argv.slice(2).length
     ? process.argv.slice(2)
-    : ["reference", "owner", "handoff", "ports"]) {
+    : ["reference", "owner", "handoff", "ports", "queries"]) {
     const namespace = "ph-" + mode + "-" + randomUUID();
     if (mode === "ports") {
       const context = await browser.newContext();
@@ -137,6 +137,46 @@ try {
         );
         console.log(
           "PASS TypeScript and Rust workers synchronized a drive in both directions over a MessageChannel and retired it",
+        );
+      } finally {
+        await context.close();
+      }
+      continue;
+    }
+    if (mode === "queries") {
+      const context = await browser.newContext();
+      try {
+        const p = await context.newPage();
+        p.on("pageerror", (e) => console.error(e.message));
+        await p.goto(origin);
+        await p.waitForFunction(() => typeof start === "function");
+        await deadline(
+          p.evaluate((ns) => start("owner", ns), namespace),
+          "worker with a processor",
+        );
+        const shows = (drive, text) =>
+          p.waitForFunction(
+            ([drive, text]) =>
+              document.getElementById("goals-" + drive)?.textContent === text,
+            [drive, text],
+            { timeout: 15000 },
+          );
+        const one = await p.evaluate(() => addDrive("One"));
+        const first = await p.evaluate((d) => addSprint(d, "Launch"), one);
+        await p.evaluate((drive) => showGoals([drive]), one);
+        await shows(one, "Launch");
+        // The tables of this drive do not exist when the worker starts.
+        const two = await p.evaluate(() => addDrive("Two"));
+        await p.evaluate((d) => addSprint(d, "Rest"), two);
+        await p.evaluate((drive) => showGoals([drive]), two);
+        await shows(two, "Rest");
+        await p.evaluate((id) => setGoal(id, "Launch again"), first);
+        await shows(one, "Launch again");
+        await p.evaluate((d) => addSprint(d, "Sleep"), two);
+        await shows(two, "Rest, Sleep");
+        await shows(one, "Launch again");
+        console.log(
+          "PASS an editor with useRelationalQuery follows the tables of two drives without a list of statements",
         );
       } finally {
         await context.close();

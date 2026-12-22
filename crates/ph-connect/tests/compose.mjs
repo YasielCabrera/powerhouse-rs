@@ -7,7 +7,6 @@ import {
   rmSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { summaryQuery } from "../../../examples/field-notes/processor.ts";
 
 // A project with no models, editor, processors or dependencies of its own.
 // Only the project can select which projection queries to expose to the tab.
@@ -50,7 +49,7 @@ export function compose(ph, archive, discover) {
     );
     writeFileSync(
       join(dir, "worker.mjs"),
-      `export default ()=>({relationalQueries:[${JSON.stringify(summaryQuery)}]});`,
+      'export default ()=>({allowAdmin:(method)=>method==="db.query"});',
     );
     const app = join(dir, "app.tsx");
     writeFileSync(

@@ -5,7 +5,6 @@ import { Kysely } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { PGlite } from "@electric-sql/pglite";
 import { BrowserFiles } from "../../ph-store-browser/js/files.mjs";
-import { live } from "@electric-sql/pglite/live";
 import { createRelationalDb } from "@powerhousedao/shared/processors";
 import {
   createPortTransport,
@@ -17,6 +16,7 @@ import {
   processorSession,
 } from "../../ph-extensions/processor-session.mjs";
 import { localAttachmentService } from "./attachments.mjs";
+import { ProcessorQueries } from "./queries.mjs";
 
 const sessions = new Map();
 let next = 0;
@@ -134,14 +134,20 @@ export class ProcessorOwner {
         ? { fs: new BrowserFiles(directory.slice(6)) }
         : { dataDir: directory }),
       ...storage?.options,
-      extensions: { live },
       relaxedDurability: false,
     });
     try {
       await db.waitReady;
       this.relational = createRelationalDb(
-        new Kysely({ dialect: new PGliteDialect(db) }),
+        new Kysely({
+          dialect: new PGliteDialect(db),
+          log: ({ query }) => {
+            const { kind, with: parts } = query.query;
+            if (kind !== "SelectQueryNode" || parts) this.queries?.changed();
+          },
+        }),
       );
+      this.queries = await ProcessorQueries.open(db, this.relational);
       this.db = db;
       return db;
     } catch (error) {
@@ -264,7 +270,7 @@ export class ProcessorOwner {
       await this.relational?.destroy();
     } finally {
       const db = this.db;
-      this.db = this.relational = undefined;
+      this.db = this.relational = this.queries = undefined;
       if (db && !db.closed) await db.close();
     }
   }

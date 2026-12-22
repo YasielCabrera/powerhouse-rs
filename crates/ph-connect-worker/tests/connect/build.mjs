@@ -100,23 +100,20 @@ await build({
         builder.onLoad({ filter: /.*/, namespace: "omitted" }, () => ({
           contents: "export {};",
         }));
-        // Limit the browser barrel to the one relational hook imported by
-        // Connect. This keeps unrelated default-model registration out.
+        // Limit the browser barrel to the relational hooks. Connect imports
+        // one of them. This keeps unrelated default-model registration out.
         builder.onResolve(
           { filter: /^@powerhousedao\/reactor-browser$/ },
           () => ({ path: "relational", namespace: "binding" }),
         );
         builder.onLoad({ filter: /.*/, namespace: "binding" }, () => {
           const match = readFileSync(join(dist, "index.js"), "utf8").match(
-            /import \{ (\w+) as setPGliteDB,[^\n]+? from "(.+?)"/,
+            /import \{ (\w+ as setPGliteDB, \w+ as useRelationalQuery),[^\n]+? from "(.+?)"/,
           );
           if (!match) throw Error("Unexpected browser bindings");
           return {
             contents:
-              "export { " +
-              match[1] +
-              " as setPGliteDB } from " +
-              JSON.stringify(match[2]),
+              "export { " + match[1] + " } from " + JSON.stringify(match[2]),
             resolveDir: dist,
           };
         });

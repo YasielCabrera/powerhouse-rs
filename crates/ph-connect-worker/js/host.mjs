@@ -12,6 +12,7 @@ import { attachmentLimits } from "./transfer.mjs";
 import { ProcessorOwner } from "./processors.mjs";
 import { TypescriptStore } from "./typescript.mjs";
 import { listsReactorTables, ownControls, requireAdmin } from "./access.mjs";
+import { refusal } from "./queries.mjs";
 import {
   announceWait,
   mismatchReason,
@@ -149,15 +150,32 @@ export class ReactorHost {
       close: () => connection.close(false),
     };
   }
-  queryDatabase(sql, params) {
-    if (this.options.relationalQueries?.includes(sql) && this.processors.db)
-      return this.processors.db;
-    if (this.options.queries?.includes(sql)) return this.journal.db;
-    if (listsReactorTables(sql, params))
-      return { query: async () => ({ rows: [] }) };
-    throw new Error(
-      "QueryNotApprovedError: this site does not allow this database query. Its project can allow it in worker.mjs.",
-    );
+  // A page never reaches the journal, except with a statement that the
+  // project approved by its exact text. `follow` gets the rows after each
+  // change, and the answer is then how to stop.
+  async queryDatabase(sql, params, follow) {
+    const { queries } = this.processors;
+    const listed = this.options.relationalQueries?.includes(sql);
+    if (!(listed && queries) && this.options.queries?.includes(sql)) {
+      const { db } = this.journal;
+      if (!follow) return (await db.query(sql, params)).rows;
+      const { unsubscribe } = await db.live.query(sql, params, follow);
+      return unsubscribe;
+    }
+    if (!queries) throw refusal("this site has no processor with tables");
+    if (follow) return queries.subscribe(sql, params, listed, follow);
+    const { rows } = await queries.query(sql, params, listed);
+    // A listed statement can write.
+    if (listed) queries.changed();
+    return rows;
+  }
+  // The database tab of the inspector takes any text, so the site enables it.
+  async inspectDatabase(sql, params) {
+    if (listsReactorTables(sql, params)) return [];
+    const { queries, relationalQueries } = this.options;
+    if (!queries?.includes(sql) && !relationalQueries?.includes(sql))
+      await requireAdmin(this.options, "db.query");
+    return this.queryDatabase(sql, params);
   }
   broadcast(message) {
     for (const client of this.clients) client.post(message);
@@ -1090,20 +1108,13 @@ export class Connection {
     }
     if (k === "db-op" || k === "sub-live") {
       const [sql, params] = k === "db-op" ? args : [msg.sql, msg.params];
-      // SQL is an application-approved statement with bound values. This
-      // prevents an arbitrary client from mutating worker metadata via SQL.
-      const db = this.host.queryDatabase(sql);
       if (k === "db-op" && method === "query")
-        return (await db.query(sql, params ?? [])).rows;
+        return this.host.queryDatabase(sql, params ?? []);
       if (k === "sub-live") {
-        const subscription = await db.live.query(
-          sql,
-          params ?? [],
-          (results) => {
-            if (!signal.aborted) this.show(id, results);
-          },
-        );
-        const dispose = () => subscription.unsubscribe();
+        const show = (results) => {
+          if (!signal.aborted) this.show(id, results);
+        };
+        const dispose = await this.host.queryDatabase(sql, params ?? [], show);
         if (signal.aborted) dispose();
         else this.live.set(id, dispose);
         return;
@@ -1144,18 +1155,15 @@ export class Connection {
           access: {
             admin: !!(await options.allowAdmin?.("reactor.info")),
             sql: !!(
-              options.queries?.length || options.relationalQueries?.length
+              options.queries?.length ||
+              options.relationalQueries?.length ||
+              (await options.allowAdmin?.("db.query"))
             ),
           },
         };
       }
-      if (method === "db.query") {
-        return (
-          await this.host
-            .queryDatabase(args[0], args[1])
-            .query(args[0], args[1] ?? [])
-        ).rows;
-      }
+      if (method === "db.query")
+        return this.host.inspectDatabase(args[0], args[1] ?? []);
       const readOnly = [
         "registry.listDocumentModels",
         "registry.loadsModelsOnDemand",
