@@ -67,15 +67,8 @@ function pluginGraphService() {
   ) {
     if (packageName && packageName !== httpScope.owner)
       throw Error("Subgraph must use its owning package");
-    const services = {
-      path: "",
-      options: config,
-      readClient: read,
-      reactorClient: fullClient(),
-      ...packageServices(),
-    };
     return registerSubgraphInstance(
-      new Constructor(services),
+      new Constructor({ path: "", options: config, ...subgraphServices() }),
       supergraph,
       core,
     );
@@ -86,7 +79,10 @@ function pluginGraphService() {
     registering = false;
     pluginRegistration = undefined;
   };
-  return { registerSubgraphInstance, registerSubgraph };
+  return supported("graphqlManager", {
+    registerSubgraphInstance,
+    registerSubgraph,
+  });
 }
 
 function pluginHttpApi() {
@@ -100,27 +96,61 @@ function pluginHttpApi() {
       });
       return app;
     };
-  return { app, http: httpScope };
+  return refuseMembers({ app, http: httpScope }, "ctx.api", [
+    "httpAdapter",
+    "port",
+    "httpServer",
+    "httpRoutes",
+    "graphqlManager",
+    "packages",
+    "attachments",
+    "attachmentReferenceIndex",
+    "attachmentAccess",
+    "attachmentClientProvider",
+    "authService",
+    "requireAuthenticatedCaller",
+    "authorizationService",
+    "relationalDb",
+    "readableDocuments",
+    "readiness",
+    "inspection",
+    "dispose",
+  ]);
 }
 async function runPlugin(q) {
-  const { hook, options, contributions, server, settings } = q;
+  const { hook, contributions, server, settings } = q;
+  const options = supported("ctx.options", q.options);
   if (!pluginHooks.includes(hook)) throw Error("Unknown plugin hook");
   if (hook === "transformServerOptions") {
     const logger = {
+      level: "info",
       trace: console.debug,
+      verbose: console.debug,
       debug: console.debug,
       info: console.info,
       warn: console.warn,
       error: console.error,
+      errorHandler: console.error,
       child: () => logger,
     };
-    pluginContext = {
-      logger,
-      options,
-      contributions,
-      config: settings,
-      renown: null,
-    };
+    pluginContext = refuseMembers(
+      {
+        logger,
+        options,
+        contributions,
+        config: supported("ctx.config", settings),
+      },
+      "ctx",
+      [
+        "renown",
+        "attachmentService",
+        "privacyConfig",
+        "privacy",
+        "workflowsOrchestration",
+        "workflows",
+        "workflowsRetry",
+      ],
+    );
     const transform = component.hooks?.[hook];
     return transform ? await transform(options, pluginContext) : options;
   }
@@ -142,7 +172,11 @@ async function runPlugin(q) {
       write,
       lateSubgraphs: [],
       graphqlManager: pluginGraphService(),
-      reactorClientModule: { client, read, write },
+      reactorClientModule: supported("ctx.reactorClientModule", {
+        client,
+        read,
+        write,
+      }),
       ...packageServices(),
     });
   }

@@ -184,6 +184,52 @@ Use a receiving Connect project without a duplicate `lab/sprint` registration. R
 
 The Node host implements the shared read, write, job, drive and change-subscription operations through its scoped client. The [client comparisons](../interop/clients.mjs) call the same [cases](../interop/client-cases.mjs) through a real TypeScript Reactor, the Rust Node bridge and the browser RPC client. Check each operation a package needs, including the shape of errors and its token-bounded reads. Native JS methods cannot synchronously return Rust service objects.
 
+### What package code can use
+
+Package code runs in its own Node process, so it does not share objects with the server as in TypeScript. The host supplies the members below. If a member is not supported, its first use throws an error with its name, for example `graphqlManager is not supported by this host`. A base class can copy such a member, because only its use fails. [A test](../crates/ph-switchboard/tests/package_contract.rs) checks this.
+
+A processor has [its own table](#write-a-processor). Jobs and functions receive only their arguments.
+
+| Member | Support |
+| --- | --- |
+| **Subgraph arguments, also the fields of `BaseSubgraph`** | |
+| `reactorClient`, `readClient` | The operations of the TypeScript client, with the rights of the caller. Writes need a mutation |
+| `authorizationService`, `readableDocuments`, `documentPermissionService` | Not supported yet |
+| `relationalDb` | Only with a database. Set the name of an environment variable with a PostgreSQL URL for the package in `extensionDatabases`, or import it with the option `database: "memory"` for data that a restart loses. A default database is not supported yet |
+| `analyticsStore` | The analytics store of the host |
+| `attachments` | The attachment service, if the host has one |
+| `http` | Routes below the prefix of the package |
+| `path` | The `path` option of the package, or an empty string |
+| `graphqlManager`, `syncManager`, `syncServingGate`, `inspection`, `credentials` | Not supported |
+| **Context of a resolver** | |
+| `user`, `clients` | The caller, and the clients with its rights. `clients.write` needs a mutation |
+| `headers`, `driveId` | Not supported yet |
+| `db`, `document` | Not supported. `document` is `undefined` and gives no error, as in TypeScript, where no request sets it |
+| **Context of a host plugin** | |
+| `contributions`, `serverPort`, `logger` | As in TypeScript. See [logs](#environment-logs-and-limits) |
+| `options` | `port`, `enableDocumentModelSubgraphs`, `mcp`, `inspection`, `metrics`, `analytics` and `packages`. Other members are not supported |
+| `config` | `features` only. Other members are not supported |
+| `client`, `read`, `write`, `reactorClientModule`, `lateSubgraphs` | From `onReactorReady`. `reactorClientModule` has only `client`, `read` and `write` |
+| `relationalDb`, `analyticsStore`, `attachments`, `http` | From `onReactorReady`, as for a subgraph. TypeScript does not have them here |
+| `graphqlManager` | `registerSubgraph` and `registerSubgraphInstance` on the default graph. The graph name `"graphql"` is not supported yet. Other members are not supported |
+| `api.app`, `api.http` | Routes of the package, from `onHttpMounting` |
+| `api.authorizationService`, `api.graphqlManager`, `api.relationalDb`, `api.readableDocuments`, `api.readiness`, `renown` | Not supported yet |
+| Other members of `api` | Not supported |
+| `attachmentService`, `privacyConfig`, `privacy`, `workflows`, `workflowsOrchestration`, `workflowsRetry` | Not supported |
+
+#### Environment, logs and limits
+
+These parts differ without an error, because JavaScript gives no way to refuse them.
+
+| Part | Support |
+| --- | --- |
+| `process.env` | Not supported yet. Variables of the server are `undefined`. Use package options for settings that are not secret |
+| `console` and `ctx.logger` | Not supported yet. The server discards the output |
+| Limits | A call may take 10 seconds, a process may use 256 MB of heap, and a message may have 16 MiB. A request may call the services of the host 4,096 times. Settings for them are not supported yet |
+| Subscriptions | Each open subscription of a package subgraph runs its own process. Sharing one process is not supported yet |
+| Errors | The message. Codes and `extensions` are not supported yet |
+| Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
+
 ### Write a processor
 
 A processor receives the committed operations that match its filter. The host runs the exported factory for each drive, and each processor that it returns keeps its own position. Package code is trusted, so a processor reads every document, whatever the access policy is. Do not show its data to callers without a check of your own. The [delivery tests](../crates/ph-extensions/tests/delivery.rs) show the rules below.

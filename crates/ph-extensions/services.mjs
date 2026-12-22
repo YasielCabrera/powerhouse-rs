@@ -1,3 +1,54 @@
+// A package can use every member that docs/packages.md lists. Reading another
+// member of the TypeScript host gives an error with its name.
+const refusal = (name, hint) =>
+  new Error(
+    name +
+      " is not supported by this host." +
+      (hint ? " " + hint : "") +
+      " See the package contract in docs/packages.md",
+  );
+// JavaScript itself reads these names of an object.
+const probed = (key) =>
+  typeof key === "symbol" || key === "then" || key === "toJSON";
+/** Throw for a member that `members` does not have. */
+function supported(name, members) {
+  return new Proxy(members, {
+    get(target, key) {
+      if (key in target || probed(key)) return Reflect.get(target, key);
+      throw refusal(name + "." + key);
+    },
+  });
+}
+/** A base class copies its services, so only the use of one can fail. */
+function missing(name, hint) {
+  const refuse = () => {
+    throw refusal(name, hint);
+  };
+  return new Proxy(Object.freeze({}), {
+    get: (_, key) => (probed(key) ? undefined : refuse()),
+    set: refuse,
+  });
+}
+/** Fail as soon as one of these members is read. The host may still set it. */
+function refuseMembers(target, owner, names) {
+  for (const name of names)
+    Object.defineProperty(target, name, {
+      configurable: true,
+      get() {
+        throw refusal(owner + "." + name);
+      },
+      set(value) {
+        Object.defineProperty(target, name, {
+          value,
+          configurable: true,
+          enumerable: true,
+          writable: true,
+        });
+      },
+    });
+  return target;
+}
+
 // Optional services. The operator chooses connections, never the package.
 let database, embeddedDb;
 async function openServices(req) {
@@ -29,10 +80,30 @@ async function openServices(req) {
 }
 function packageServices() {
   return {
-    relationalDb: database,
+    relationalDb:
+      database ??
+      missing(
+        "relationalDb",
+        'Give the package a database with extensionDatabases, or a temporary one with the package option database: "memory".',
+      ),
     analyticsStore,
     attachments: { forSubject: () => attachments },
     http: httpScope,
+  };
+}
+function subgraphServices() {
+  return {
+    readClient: read,
+    reactorClient: fullClient(),
+    ...packageServices(),
+    authorizationService: missing("authorizationService"),
+    readableDocuments: missing("readableDocuments"),
+    documentPermissionService: missing("documentPermissionService"),
+    graphqlManager: missing("graphqlManager"),
+    syncManager: missing("syncManager"),
+    syncServingGate: missing("syncServingGate"),
+    inspection: missing("inspection"),
+    credentials: missing("credentials"),
   };
 }
 async function closeServices() {

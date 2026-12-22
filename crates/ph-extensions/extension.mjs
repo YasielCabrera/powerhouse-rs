@@ -392,9 +392,7 @@ async function initialize(req) {
       options: config,
       path: config.path ?? "",
       ...(config.arguments ?? {}),
-      readClient: read,
-      reactorClient: fullClient(),
-      ...packageServices(),
+      ...subgraphServices(),
     };
     if (typeof component === "function") {
       graph = /^class\s/.test(Function.prototype.toString.call(component))
@@ -511,12 +509,15 @@ async function dispatch({ request: q, user, write }) {
       const resolver = sourceGraph?.resolvers[f.parentType]?.[f.field];
       if (!resolver)
         throw new Error("Unknown field " + f.parentType + "." + f.field);
-      const ctx = {
-        user: user ?? undefined,
-        clients,
-        headers: {},
-        signal: local.getStore().controller.signal,
-      };
+      const ctx = refuseMembers(
+        {
+          user: user ?? undefined,
+          clients,
+          signal: local.getStore().controller.signal,
+        },
+        "ctx",
+        ["headers", "db", "driveId"],
+      );
       const info = {
         fieldName: f.field,
         parentType: { name: f.parentType },
