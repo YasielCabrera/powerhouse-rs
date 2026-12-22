@@ -26,7 +26,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 | `/graphql/subscriptions`, `/graphql/stream` | WebSocket and server-sent events. Named graphs have the same suffixes |
 | `/d/{drive}` | Resolve a shared drive link to its canonical ID and GraphQL endpoint |
 | `/attachments/reservations`, `/attachments/{hash}` | Reserve and upload bytes, then fetch via an authorized document reference |
-| `/metrics`, `/operations`, `/admin` | Metrics, JSON status and operator console if enabled. `omittedSubgraphs` in `/operations` lists the package subgraphs that are left out |
+| `/metrics`, `/operations`, `/admin` | [Metrics](#scrape-the-metrics), JSON status and operator console if enabled. `omittedSubgraphs` in `/operations` lists the package subgraphs that are left out |
 | `/api/{package}/…`, `/webhooks/{token}` | Registered HTTP handlers and webhook receivers |
 
 `--check` opens the store, loads configured packages and prepares the application without accepting HTTP traffic. It can initialize a new store and execute trusted package code. Use `ph-rs package verify` to check files offline. Stop a running server with Ctrl-C or SIGTERM. Allow the configured drain interval for tasks and requests to finish.
@@ -535,6 +535,40 @@ A server with sign-in that listens on a network address, including `0.0.0.0`, ac
 **Behind a proxy**, set `publicUrl` if the server has one public address. If it has several, set `trustForwardedHeaders`, and list the names in `allowedHosts` when the proxy passes the original `Host` header on. Once `allowedHosts` has names, `X-Forwarded-Host` must match them too. Without the list, the proxy must refuse the names that it does not serve. Drive links, attachment links and the `request.url` of package routes then use the address that the client used. Providers store the addresses of webhooks and OAuth callbacks, so those only come from `publicUrl`.
 
 A request with a `Drive-Id` header gets status 421 when the server does not hold that drive, also when the caller could not read it. Someone who knows a drive ID can therefore learn whether a server holds that drive, as in TypeScript.
+
+### Scrape the metrics
+
+`/metrics` has the values of the server in the text format of Prometheus. An administrator can read it, and so can everybody on a loopback `OPEN` server. A scraper has no wallet, so it uses a token of its own:
+
+| Setting | Variable | Effect |
+| --- | --- | --- |
+| `server.metricsTokenEnv` | `PH_METRICS_TOKEN` | A token of at least 32 characters that opens `/metrics` and nothing else. The setting names another variable |
+| `server.metricsAddress` | `PH_METRICS_ADDRESS` | Another listener, such as `0.0.0.0:9464`, that serves only `/metrics`, without `server.prefix`. An address that is not loopback needs the token |
+
+Create a token with `openssl rand -hex 32`, and give it to the server and to Prometheus:
+
+```yaml
+scrape_configs:
+  - job_name: switchboard
+    authorization:
+      credentials_file: /etc/prometheus/switchboard-token
+    static_configs:
+      - targets: ["switchboard:9464"]
+```
+
+`/metrics` on the main address accepts the same token. A request without it is still refused there. Use the separate address to keep the metrics off the public network. It checks host names [like the main address](#addresses-browsers-and-proxies).
+
+| Name | Value |
+| --- | --- |
+| `powerhouse_queue_depth`, `powerhouse_queue_executing` | Jobs that wait and jobs that run |
+| `powerhouse_jobs_completed_total`, `powerhouse_jobs_failed_total` | Jobs since the start. An application that embeds the server counts them, and workflow runs, with its own observer |
+| `powerhouse_executors`, `powerhouse_executors_active` | Size and use of the execution pool |
+| `powerhouse_db_pool_size`, `powerhouse_db_pool_idle`, `powerhouse_db_pool_waiting` | Database connections, and requests that wait for one |
+| `powerhouse_log_head`, `powerhouse_processor_lag` | Last stored operation, and how far the slowest processor is behind it |
+| `powerhouse_sync_holds` | Operations that a channel holds back |
+| `powerhouse_workflow_runs_total` | Runs that ended or paused, with the labels `status` and `trigger` |
+| `powerhouse_workflow_runs_in_flight`, `powerhouse_workflow_runs_waiting`, `powerhouse_workflow_runs_suspended` | Runs that work, that wait for a free place, and that wait for an answer or a time. Only with workflows |
+| `powerhouse_http_requests_total`, `powerhouse_http_server_errors_total` | Requests, and answers with status 500 or more |
 
 ### Metrics, traces and error reports
 

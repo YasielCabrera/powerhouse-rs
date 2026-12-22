@@ -358,6 +358,19 @@ async fn workflow_runs_are_measured() -> Result<()> {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    // The same runs for a scraper.
+    let request = http.get(format!("{}/metrics", sb.url()));
+    let request = request.header("authorization", &bearer);
+    let text = request.send().await?.error_for_status()?.text().await?;
+    for line in [
+        r#"powerhouse_workflow_runs_total{status="SUCCEEDED",trigger="manual"} 1"#,
+        r#"powerhouse_workflow_runs_total{status="FAILED",trigger="manual"} 1"#,
+        r#"powerhouse_workflow_runs_total{status="WAITING",trigger="manual"} 1"#,
+        "powerhouse_workflow_runs_in_flight 0",
+        "powerhouse_workflow_runs_suspended 1",
+    ] {
+        ensure!(text.contains(line), "{line} is missing: {text}");
+    }
     sb.stop().await?;
     listener.abort();
     Ok(())

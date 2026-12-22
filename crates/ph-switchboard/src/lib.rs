@@ -106,6 +106,7 @@ pub struct Builder {
     pub javascript: NodeOptions,
     /// Wait for another server that has the store.
     waits: bool,
+    metrics: Option<metrics::Counts>,
 }
 /// Open the store. While another server has it, answer health checks.
 async fn open_or_wait(
@@ -148,6 +149,7 @@ impl Builder {
             tasks: vec![],
             javascript,
             waits: false,
+            metrics: None,
         }
     }
     pub fn plugin(mut self, plugin: impl plugins::Plugin) -> Self {
@@ -240,6 +242,11 @@ impl Builder {
         };
         observers.extend(telemetry.iter().map(|t| t.observer()));
         observers.extend(reporter.iter().map(|r| Arc::new(r.clone()) as _));
+        if self.config.server.metrics {
+            let counts = metrics::Counts::default();
+            self.metrics = Some(counts.clone());
+            observers.push(Arc::new(counts));
+        }
         if !observers.is_empty() {
             self.runtime.reactor.observer = Some(Arc::new(observers));
         }
@@ -264,6 +271,7 @@ impl Builder {
                 processors: self.processors,
                 tasks: self.tasks,
                 javascript: self.javascript,
+                metrics: self.metrics,
             },
         )
     }
@@ -286,6 +294,10 @@ impl Builder {
         ensure!(
             config.telemetry.is_none() && config.error_reports.is_none(),
             "configure telemetry when creating the runtime"
+        );
+        ensure!(
+            config.server.metrics_address.is_none(),
+            "an embedded host has no metrics address of its own"
         );
         ensure!(
             config.attachments.directory.is_none() && config.attachments.bucket.is_none(),
@@ -394,6 +406,7 @@ struct Installation {
     processors: Vec<Arc<dyn Processor>>,
     tasks: Vec<Arc<dyn Task>>,
     javascript: NodeOptions,
+    metrics: Option<metrics::Counts>,
 }
 
 /// A running set of Switchboard services without a listener or a second
@@ -409,6 +422,8 @@ pub struct Embedded {
     nodes: Vec<Node>,
     tasks: Vec<Arc<dyn Task>>,
     router: Router,
+    /// Only `/metrics`, for `server.metricsAddress`.
+    scrape_router: Option<Router>,
     workers: Supervisor,
     managed: packages::Packages,
     provision: Provision,
@@ -929,16 +944,22 @@ impl Installation {
             );
         }
         managed.bind(&api, names.into_iter().map(str::to_owned).collect())?;
+        let mut scrape_router = None;
         if config.server.metrics {
-            router = metrics::mount(
-                router,
-                api.clone(),
-                runners.clone(),
-                config.server.host.is_loopback(),
-                workers.monitor(),
+            let sources = metrics::Sources {
+                api: api.clone(),
+                processors: runners.clone(),
+                local: config.server.host.is_loopback(),
+                workers: workers.monitor(),
                 runtime,
-                managed.clone(),
-            );
+                managed: managed.clone(),
+                workflows: workflow_engine.clone(),
+                token: metrics::Token::read(&config.server)?,
+                counts: self.metrics,
+            };
+            let (complete, scrape) = metrics::mount(router, sources);
+            router = complete;
+            scrape_router = Some(api.host.trust.protect(scrape));
         }
         let connect = if let Some(bundle) = site {
             let inventory = bundle.inventory.clone();
@@ -1010,6 +1031,7 @@ impl Installation {
             processors: runners,
             tasks,
             router,
+            scrape_router,
             workflow_engine,
         })
     }
@@ -1145,19 +1167,26 @@ impl App {
         }
         let starting = async {
             self.services.activate().await?;
-            if let Some(waiting) = self.waiting.take() {
-                return Ok(waiting.complete(self.router()));
-            }
-            api::serve_with(
-                self.router(),
-                self.config.address(),
-                &self.config.server.limits,
-            )
-            .await
+            let limits = &self.config.server.limits;
+            let metrics = match (self.config.server.metrics_address, &self.scrape_router) {
+                (Some(address), Some(router)) => {
+                    Some(api::serve_metrics(router.clone(), address, limits).await?)
+                }
+                _ => None,
+            };
+            let server = match self.waiting.take() {
+                Some(waiting) => waiting.complete(self.router()),
+                None => api::serve_with(self.router(), self.config.address(), limits).await?,
+            };
+            anyhow::Ok((server, metrics))
         }
         .await;
         match starting {
-            Ok(server) => Ok(Switchboard { app: self, server }),
+            Ok((server, metrics)) => Ok(Switchboard {
+                app: self,
+                server,
+                metrics,
+            }),
             Err(e) => {
                 if let Some(reporter) = &self.reporter {
                     reporter.start_failed();
@@ -1185,6 +1214,7 @@ impl App {
 pub struct Switchboard {
     pub app: App,
     server: api::Server,
+    metrics: Option<api::Server>,
 }
 impl Switchboard {
     pub async fn start(config: Config) -> Result<Self> {
@@ -1196,6 +1226,10 @@ impl Switchboard {
     pub fn url(&self) -> String {
         format!("http://{}{}", self.address(), self.app.config.server.prefix)
     }
+    /// The listener of `server.metricsAddress`.
+    pub fn metrics_address(&self) -> Option<SocketAddr> {
+        self.metrics.as_ref().map(|server| server.address)
+    }
     pub fn lost(&self) -> CancellationToken {
         self.app.runtime.lost()
     }
@@ -1205,6 +1239,10 @@ impl Switchboard {
             .await
             .context("HTTP drain timed out")
             .and_then(|v| v);
+        if let Some(metrics) = self.metrics {
+            // A scrape is short, and nobody waits for its end.
+            let _ = tokio::time::timeout(Duration::from_secs(1), metrics.stop()).await;
+        }
         server.and(self.app.close().await)
     }
 }

@@ -36,6 +36,7 @@ impl Probe {
         self.folder.path().join(name)
     }
     /// Add a package with these exports of `fixtures/probe.ts`.
+    #[allow(dead_code)]
     pub fn package(&mut self, name: &str, entries: &[(&str, &str)]) -> Result<()> {
         let folder = self.path(&name.replace(['@', '/'], "-"));
         std::fs::create_dir(&folder)?;
@@ -120,7 +121,7 @@ impl Probe {
 pub struct Server {
     child: Child,
     log: PathBuf,
-    ready: Value,
+    pub ready: Value,
 }
 impl Server {
     pub fn url(&self) -> &str {

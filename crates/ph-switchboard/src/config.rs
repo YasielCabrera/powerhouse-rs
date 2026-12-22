@@ -204,6 +204,13 @@ pub struct ServerConfig {
     /// Serve drives as paged trees at `/graphql/reactor-drive-nodes`.
     pub drive_nodes: bool,
     pub metrics: bool,
+    /// The variable with a token that can read `/metrics` and nothing else.
+    /// The default is `PH_METRICS_TOKEN`, which can be missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_token_env: Option<String>,
+    /// Another listener that only serves `/metrics`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_address: Option<SocketAddr>,
     /// Mutating inspection endpoints also require a verified listed admin.
     /// Serve the read-only integrity and progress graph.
     pub inspection: bool,
@@ -235,6 +242,8 @@ impl Default for ServerConfig {
             model_graphs: true,
             drive_nodes: false,
             metrics: true,
+            metrics_token_env: None,
+            metrics_address: None,
             inspection: true,
             inspection_admin: false,
             inspection_calls_per_minute: 6,
@@ -371,6 +380,7 @@ impl Config {
                 && self.server.prefix.is_empty()
                 && self.server.connect.is_none()
                 && self.server.public_url.is_none()
+                && self.server.metrics_address.is_none()
                 && !self.server.trust_forwarded_headers,
             "desktop services require a local listener without a proxy, prefix or site"
         );
@@ -624,6 +634,10 @@ impl Config {
                 || s.allow_public_open,
             "binding an OPEN server to a public interface requires allowPublicOpen"
         );
+        ensure!(
+            s.metrics || s.metrics_address.is_none() && s.metrics_token_env.is_none(),
+            "a metrics address or token needs server.metrics"
+        );
         if self.authorization.policy == AuthorizationPolicy::AdminOnly {
             ensure!(
                 !self.authorization.admins.is_empty(),
@@ -727,6 +741,12 @@ impl Config {
         }
         if let Some(value) = read("PH_SWITCHBOARD_HOST") {
             self.server.host = value.parse()?;
+        }
+        if let Some(value) = read("PH_METRICS_ADDRESS") {
+            let address = value.parse();
+            self.server.metrics_address = Some(address.context(
+                "PH_METRICS_ADDRESS must be an IP address and a port, such as 0.0.0.0:9464",
+            )?);
         }
         if let Some(path) = read("PH_USER_DATA_DIR") {
             self.node.data_dir = path.into();

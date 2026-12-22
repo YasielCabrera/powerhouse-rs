@@ -27,7 +27,7 @@ async fn serve(options: Options) -> Result<()> {
     };
     println!(
         "{}",
-        serde_json::json!({"url":sb.url(),"status":sb.app.status()})
+        serde_json::json!({"url":sb.url(),"metricsAddress":sb.metrics_address(),"status":sb.app.status()})
     );
     std::io::stdout().flush()?;
     let lost = sb.lost();
