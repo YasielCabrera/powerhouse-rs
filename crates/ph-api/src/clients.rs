@@ -20,7 +20,7 @@ impl RequestContext {
         self.valid()?;
         let mut doc = self.view.processor_document(key, ordinal).await?;
         if let Some(doc) = &mut doc {
-            doc.retain_children(|id| self.can_read(id));
+            doc.retain_children(self.reader());
         }
         Ok(doc)
     }
@@ -146,7 +146,7 @@ impl RequestContext {
             .await?
             .context("DOCUMENT_NOT_FOUND")?;
         ensure!(self.can_read(&doc.header.id), "DOCUMENT_NOT_FOUND");
-        doc.retain_children(|id| self.can_read(id));
+        doc.retain_children(self.reader());
         Ok(doc)
     }
     pub async fn get_many(
@@ -156,8 +156,9 @@ impl RequestContext {
     ) -> Result<Vec<ph_sdk::Document>> {
         self.valid()?;
         let mut docs = self.view.get_many(keys, scopes, None).await?;
+        let readable = self.reader();
         for doc in &mut docs {
-            doc.retain_children(|id| self.can_read(id));
+            doc.retain_children(&readable);
         }
         Ok(docs)
     }
@@ -183,6 +184,8 @@ impl RequestContext {
 
     pub async fn drive_listing(&self, key: &DocumentKey) -> Result<ph_drive::Listing> {
         let drive = self.require_bare(key).await?;
-        ph_sdk::listing_for(&self.view, &drive.key(), |id| self.can_read(id)).await
+        let listing = ph_sdk::listing_for(&self.view, &drive.key(), self.reader()).await?;
+        self.valid()?;
+        Ok(listing)
     }
 }
