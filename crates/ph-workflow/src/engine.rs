@@ -1,7 +1,10 @@
 use crate::{
-    Action, CORE, Call, Effect, Environment, Failure, Files, Outcome, Result, Run, Secrets,
-    Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
-    blocks::Core, digest, journal::Job, resolve,
+    Action, CORE, Call, Effect, Environment, Failure, Files, OnFailure, Outcome, Result, Run,
+    Secrets, Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
+    blocks::Core,
+    digest,
+    journal::{Job, Slot},
+    resolve,
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::{CancellationToken, Task, async_trait};
@@ -375,8 +378,13 @@ impl Engine {
             self.resume_due(id).await?;
             job = self.read(id).await?;
         }
-        if !self.reserve(&mut job, lease).await? {
-            return Ok(job.entry.run);
+        match self.reserve(&job, lease).await? {
+            Slot::Taken => {}
+            Slot::Busy => return Ok(job.entry.run),
+            Slot::Parked => {
+                let reason = "Skipped: this workflow is PARKED";
+                return self.stop_run(job, lease, "WorkflowParked", reason).await;
+            }
         }
         let previous = if let Some(p) = &job.entry.run.previous {
             Some(self.get(p).await?)
@@ -441,6 +449,42 @@ impl Engine {
             }
         }
     }
+    /// End a run because of its workflow's state or policy, not its work.
+    async fn stop_run(
+        &self,
+        mut job: Job,
+        lease: &Lease,
+        name: &str,
+        reason: impl Into<String>,
+    ) -> Result<Run> {
+        job.entry.run.error_name = Some(name.into());
+        self.finish(job, lease, Status::Cancelled, Some(reason.into()))
+            .await
+    }
+    /// Tell the operator about a failed run, as `onFailure` asks.
+    async fn report_failure(&self, run: &Run) -> Result<()> {
+        if run.status != Status::Failed || !run.automatic() {
+            return Ok(());
+        }
+        let error = run.error.as_deref().unwrap_or("the run failed");
+        let flow = self.pinned(run).await?;
+        match flow.map(|flow| flow.policy.on_failure) {
+            Some(OnFailure::Notify) => tracing::error!(
+                workflow = run.workflow_id,
+                run = run.id,
+                error,
+                "a workflow run failed, and its onFailure policy is NOTIFY"
+            ),
+            Some(OnFailure::Park) if self.parks(run)? => tracing::error!(
+                workflow = run.workflow_id,
+                run = run.id,
+                error,
+                "a workflow is parked after a failed run. Its trigger starts no runs until the workflow changes or unparkWorkflow is called"
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
     async fn finish(
         &self,
         mut job: Job,
@@ -481,6 +525,7 @@ impl Engine {
         job.entry.resume = None;
         self.save(&mut job, lease).await?;
         self.wake.notify_one();
+        self.report_failure(&job.entry.run).await?;
         Ok(job.entry.run)
     }
     async fn transition(
@@ -917,7 +962,7 @@ impl Engine {
         while jobs.join_next().await.is_some() {}
     }
     async fn retain(&self) -> Result<()> {
-        self.keep_definitions().await?;
+        self.tidy().await?;
         if let Some(days) = self.limits.retention_days.filter(|n| *n > 0) {
             let now = self.store.now_ms().await?;
             self.expire(now.saturating_sub(u64::from(days) * 86_400_000))

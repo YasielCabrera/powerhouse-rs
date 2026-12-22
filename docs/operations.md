@@ -583,6 +583,24 @@ A rerun uses the current definition and does not repeat a step that succeeded, u
 
 A loop goes over its items again. A step in it is not repeated if the item, the connections between the steps of the loop, and the step itself are the same.
 
+### Act on failed workflow runs
+
+`policy.onFailure` applies to runs that a trigger started. A failed manual run, rerun or step test changes nothing.
+
+| Value | After a failed run |
+| --- | --- |
+| `IGNORE` | Nothing. This is the default. |
+| `NOTIFY` | The server log has an error with the workflow, the run and the reason. There is no other notification. |
+| `PARK` | The log has the same error, and the trigger starts no more runs. Runs that it already queued end as `CANCELLED` with `WorkflowParked`. |
+
+You can still start a parked workflow by hand or rerun a run, for example to test a fix. A restart does not end the parked state. A changed definition does. To let the trigger continue without a change, for example after an outage of another service, an administrator calls `unparkWorkflow` at `/graphql/workflows`:
+
+```graphql
+mutation { unparkWorkflow(id: "WORKFLOW") }
+```
+
+`parkedWorkflows` in the same graph lists the parked workflows. TypeScript has no such call. There you disable the workflow and enable it again.
+
 ## Inspect, retry and replay processors
 
 A processor that throws stops at the failed batch and stays stopped after a restart. Only the deletion of a drive is tried again by each new start. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.

@@ -23,6 +23,7 @@ impl Subgraph for Engine {
             resumeWorkflow(id: ID!, waitpoint: String!, payload: JSONObject!): JSONObject!
             rerunWorkflow(id: ID!, delivery: String!): JSONObject!
             cancelWorkflow(id: ID!): Boolean!
+            "Let the triggers of a parked workflow start runs again."
             unparkWorkflow(id: ID!): Boolean!
         }
     "#

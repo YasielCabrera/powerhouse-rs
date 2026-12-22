@@ -45,7 +45,7 @@ impl Run {
             "id":self.id,"runId":self.id,"workflowId":self.workflow_id,"workflowName":name,
             "workflowVersion":self.workflow_version.max(1),
             "triggerKind":self.trigger_kind,"triggerPayload":self.trigger,"status":self.status,
-            "error":self.error,"errorName":failed.and_then(|s|s.error_name.as_deref()),
+            "error":self.error,"errorName":self.error_name.as_deref().or_else(||failed?.error_name.as_deref()),
             "startedAt":iso(self.fired_at)?,"endedAt":self.finished_at.map(iso).transpose()?,
             "rerunOf":self.previous,"warnings":0,"warningNotes":[],"steps":steps,"waitpoints":waits,
             "iterationsTotal":(iterations>0).then_some(iterations)

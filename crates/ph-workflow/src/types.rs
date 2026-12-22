@@ -356,6 +356,9 @@ pub struct Run {
     #[serde(default)]
     pub waitpoints: Vec<Waitpoint>,
     pub error: Option<String>,
+    /// Why the run was stopped, with the names that TypeScript uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_name: Option<String>,
     pub previous: Option<String>,
     /// What the current leg answered. Cleared when the run resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +369,9 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Parent>,
 }
+pub(crate) fn automatic(trigger_kind: &str) -> bool {
+    !matches!(trigger_kind, "manual" | "rerun" | "test")
+}
 /// The run that called this one, and the wait to end if this one fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -374,6 +380,11 @@ pub struct Parent {
     pub waitpoint_id: Option<String>,
 }
 impl Run {
+    /// Started by a trigger. An operator started the others, so they say
+    /// nothing about the workflow and `onFailure` ignores them.
+    pub(crate) fn automatic(&self) -> bool {
+        automatic(&self.trigger_kind)
+    }
     pub fn step(&self, key: &str) -> Option<&StepRecord> {
         self.steps.iter().rev().find(|s| s.key == key)
     }

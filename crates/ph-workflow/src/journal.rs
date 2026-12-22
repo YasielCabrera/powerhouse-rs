@@ -1,7 +1,7 @@
 //! Durable admission, delivery deduplication, concurrency slots and waits.
 use crate::{
     Answer, Concurrency, Engine, Journal, OnFailure, Parent, Result, Run, Status, Value, WaitKind,
-    Workflow,
+    Workflow, automatic,
     definitions::DEFINITIONS,
     digest, json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
@@ -23,6 +23,15 @@ pub(crate) struct Pool {
     active: BTreeMap<String, String>,
     pub waiting: BTreeMap<String, Option<u64>>,
     parked: BTreeSet<String>,
+    /// The revision that failed. Earlier versions did not record it.
+    #[serde(default)]
+    parked_revisions: BTreeMap<String, String>,
+}
+pub(crate) enum Slot {
+    Taken,
+    Busy,
+    /// The workflow is parked, and a trigger started this run.
+    Parked,
 }
 impl Pool {
     pub fn unfinished(&self) -> impl Iterator<Item = &String> {
@@ -33,6 +42,10 @@ impl Pool {
         self.active.remove(id);
         self.pending.retain(|(k, _)| k != id);
         self.waiting.remove(id);
+    }
+    fn unpark(&mut self, id: &str) {
+        self.parked.remove(id);
+        self.parked_revisions.remove(id);
     }
     fn busy(&self, id: &str) -> usize {
         self.active.values().filter(|s| s.as_str() == id).count()
@@ -87,7 +100,45 @@ impl Engine {
         }
         self.discard_samples(flow, document).await
     }
+    /// Without the parked state of workflows that changed since.
     pub(crate) async fn pool(&self) -> Result<(u64, Pool)> {
+        let (revision, mut pool) = self.stored_pool().await?;
+        self.unpark_changed(&mut pool)?;
+        Ok((revision, pool))
+    }
+    /// True when it changed the pool.
+    pub(crate) fn unpark_changed(&self, pool: &mut Pool) -> Result<bool> {
+        let mut changed = false;
+        for id in pool.parked.clone() {
+            let Some(flow) = self.flows.get(&id) else {
+                continue;
+            };
+            let current = digest(flow)?;
+            let failed = pool.parked_revisions.get(&id);
+            if failed.is_some_and(|failed| *failed == current) {
+                continue;
+            }
+            if failed.is_some() {
+                pool.unpark(&id);
+            } else {
+                // Parked by an earlier version. The next change clears it.
+                pool.parked_revisions.insert(id, current);
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+    /// Whether the failure of this run parks its workflow. A run of a former
+    /// definition says nothing about the current one.
+    pub(crate) fn parks(&self, run: &Run) -> Result<bool> {
+        Ok(match self.flows.get(&run.workflow_id) {
+            Some(flow) if run.status == Status::Failed && run.automatic() => {
+                flow.policy.on_failure == OnFailure::Park && digest(flow)? == run.revision
+            }
+            _ => false,
+        })
+    }
+    pub(crate) async fn stored_pool(&self) -> Result<(u64, Pool)> {
         let row = self.store.get(POOL, "slots").await?;
         Ok((
             row.revision,
@@ -193,6 +244,7 @@ impl Engine {
         let now = self.store.now_ms().await?;
         let run_id = Uuid::now_v7().to_string();
         let policy = &flow.policy;
+        let kind = trigger_kind(delivery, previous.is_some());
         let deadline = policy
             .run_timeout_seconds
             .filter(|v| *v > 0)
@@ -211,7 +263,7 @@ impl Engine {
             }
             let (revision, mut pool) = self.pool().await?;
             ensure!(
-                !pool.parked.contains(id) || previous.is_some(),
+                !pool.parked.contains(id) || !automatic(kind),
                 "workflow parked"
             );
             let queued = pool.pending.iter().filter(|(_, w)| w == id).count();
@@ -241,22 +293,7 @@ impl Engine {
                     .unwrap_or_else(|| id.to_owned()),
                 drive_id: flow.drive_id.clone(),
                 workflow_version: flow.version.unwrap_or(1),
-                trigger_kind: if previous.is_some() {
-                    "rerun"
-                } else if delivery.starts_with("webhook/") {
-                    "webhook"
-                } else if delivery.starts_with("schedule/") {
-                    "schedule"
-                } else if delivery.starts_with("test/") {
-                    "test"
-                } else if delivery.starts_with("reactor/") {
-                    delivery.split('/').nth(1).unwrap_or("document-event")
-                } else if delivery.starts_with("piece/") {
-                    "piece"
-                } else {
-                    "manual"
-                }
-                .into(),
+                trigger_kind: kind.into(),
                 revision: version.clone(),
                 status: if refused.is_some() {
                     Status::Cancelled
@@ -268,6 +305,7 @@ impl Engine {
                 finished_at: refused.map(|_| now),
                 steps: vec![],
                 error: refused.map(str::to_owned),
+                error_name: None,
                 trigger: payload.clone(),
                 test_step: test.as_ref().map(|(s, _)| s.to_string()),
                 waiting: None,
@@ -320,7 +358,7 @@ impl Engine {
     pub async fn unpark(&self, id: &str) -> Result<()> {
         self.workflow(id)?;
         let (rev, mut pool) = self.pool().await?;
-        pool.parked.remove(id);
+        pool.unpark(id);
         let mut b = Commit::default();
         b.guard(POOL, "slots", rev).put(POOL, "slots", json!(pool));
         self.store.commit(b).await?;
@@ -468,8 +506,10 @@ impl Engine {
         }
         Ok(due)
     }
-    pub(crate) async fn reserve(&self, job: &mut Job, lease: &Lease) -> Result<bool> {
+    pub(crate) async fn reserve(&self, job: &Job, lease: &Lease) -> Result<Slot> {
         let r = &job.entry.run;
+        // Not its next attempt at a step, which belongs to work that began.
+        let begins = !job.entry.started || job.entry.resume.is_some();
         let flow = self.workflow(&r.workflow_id)?;
         let name = &r.workflow_id;
         let limit = match flow.policy.concurrency {
@@ -479,7 +519,10 @@ impl Engine {
         for _ in 0..32 {
             let (rev, mut pool) = self.pool().await?;
             if pool.active.get(&r.id) == Some(name) {
-                return Ok(true);
+                return Ok(Slot::Taken);
+            }
+            if begins && r.automatic() && pool.parked.contains(name) {
+                return Ok(Slot::Parked);
             }
             let ahead = pool
                 .pending
@@ -489,9 +532,8 @@ impl Engine {
                 .count();
             if pool.busy(name).saturating_add(ahead) >= limit
                 || pool.active.len() >= self.limits.max_parallel
-                || (pool.parked.contains(name) && r.previous.is_none())
             {
-                return Ok(false);
+                return Ok(Slot::Busy);
             }
             pool.remove(&r.id);
             pool.active.insert(r.id.clone(), name.to_owned());
@@ -500,7 +542,7 @@ impl Engine {
                 .guard(POOL, "slots", rev)
                 .put(POOL, "slots", json!(pool));
             match self.store.commit(b).await {
-                Ok(_) => return Ok(true),
+                Ok(_) => return Ok(Slot::Taken),
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -590,11 +632,10 @@ impl Engine {
                         .min();
                     pool.waiting.insert(run.id.clone(), due);
                 } else {
-                    if run.status == Status::Failed
-                        && run.test_step.is_none()
-                        && self.workflow(&run.workflow_id)?.policy.on_failure == OnFailure::Park
-                    {
+                    if self.parks(run)? {
                         pool.parked.insert(run.workflow_id.clone());
+                        pool.parked_revisions
+                            .insert(run.workflow_id.clone(), run.revision.clone());
                     }
                     b.delete(CANCEL, &run.id);
                 }
@@ -646,6 +687,15 @@ impl Engine {
                 return Ok(count);
             }
         }
+    }
+}
+fn trigger_kind(delivery: &str, rerun: bool) -> &str {
+    let mut parts = delivery.split('/');
+    match (parts.next(), parts.next()) {
+        _ if rerun => "rerun",
+        (Some(kind @ ("webhook" | "schedule" | "test" | "piece")), Some(_)) => kind,
+        (Some("reactor"), Some(kind)) => kind,
+        _ => "manual",
     }
 }
 pub(crate) fn conflict(error: &anyhow::Error) -> bool {

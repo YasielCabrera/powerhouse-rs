@@ -73,11 +73,13 @@ impl Engine {
         anyhow::bail!("workflow slots busy")
     }
     /// Store the definitions that unfinished runs need, and delete the others.
-    pub(crate) async fn keep_definitions(&self) -> Result<()> {
+    /// Also forget the parked state of workflows that changed.
+    pub(crate) async fn tidy(&self) -> Result<()> {
         for _ in 0..8 {
             // Every admission changes the pool, so no run can start to need a
             // definition between this read and the commit.
-            let (revision, pool) = self.pool().await?;
+            let (revision, mut pool) = self.stored_pool().await?;
+            let unparked = self.unpark_changed(&mut pool)?;
             let mut runs = vec![];
             for id in pool.unfinished() {
                 if self.contains_run(id).await? {
@@ -115,6 +117,9 @@ impl Engine {
                         serde_json::to_value(flow)?,
                     );
                 }
+            }
+            if unparked {
+                batch.put(POOL, "slots", json!(pool));
             }
             if !batch.changes.is_empty() {
                 batch.guard(POOL, "slots", revision);
