@@ -847,7 +847,10 @@ async fn run(
                 fs::metadata(&path)?.len() <= ph_sdk::MAX_ARCHIVE_BYTES,
                 "archive too large"
             );
-            c.import_bytes(&fs::read(path)?).await?.as_ph_document()
+            let imported = c.import_bytes(&fs::read(path)?).await?;
+            let mut value = imported.document.as_ph_document();
+            value["rejectedOperations"] = json!(imported.rejected);
+            value
         }
         Command::Sync {
             url,

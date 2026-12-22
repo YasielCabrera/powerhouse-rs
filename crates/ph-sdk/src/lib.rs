@@ -26,7 +26,7 @@ pub mod rebuild;
 pub mod seed;
 mod subscriptions;
 use anyhow::{Context, Result, ensure};
-pub use archive::{Archive, MAX_ARCHIVE_BYTES};
+pub use archive::{Archive, Imported, MAX_ARCHIVE_BYTES};
 pub use changes::{
     ChangeContext, ChangeFeed, ChangeSearch, DocumentChange, document_changes, project_change,
 };

@@ -43,7 +43,11 @@ async fn main() -> Result<()> {
                 .await?;
         }
         "import" => {
-            key = client.import_bytes(&std::fs::read(&file)?).await?.key();
+            key = client
+                .import_bytes(&std::fs::read(&file)?)
+                .await?
+                .document
+                .key();
         }
         _ => bail!("invalid mode"),
     }

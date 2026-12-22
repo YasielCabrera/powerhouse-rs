@@ -180,21 +180,31 @@ async fn membership_revocation_removes_current_access_without_rewriting_the_past
 }
 
 #[tokio::test]
-async fn import_accepts_only_the_rejections_that_the_archive_holds() -> Result<()> {
+async fn a_rejected_operation_does_not_fail_the_import_of_its_document() -> Result<()> {
     let c = client()?;
     let doc = c.create_named(ph_examples::SPRINT, "Sprint").await?;
     let key = doc.key();
     let missing = Action::new("COMPLETE_TASK", json!({"id":"missing"}));
     c.execute(&key, vec![missing]).await?.readable().await?;
-    let mut archive = c.export(&key).await?;
-    let stored = client()?.import_bytes(&archive.encode()?).await?;
-    assert_eq!(stored.state, c.read().require(&key).await?.state);
-    // The exporting runtime applied this action, so the states would differ.
-    archive.operations.get_mut(GLOBAL).unwrap()[0].error = None;
-    let error = client()?
-        .import_bytes(&archive.encode()?)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("MissingTask"), "{error}");
+    let goal = Action::new("SET_GOAL", json!({"goal":"Ship"}));
+    c.execute(&key, vec![goal]).await?.readable().await?;
+    let recorded = c.export(&key).await?;
+    // Another program can leave the error out of the file.
+    let mut silent = c.export(&key).await?;
+    silent.operations.get_mut(GLOBAL).unwrap()[0].error = None;
+    for archive in [recorded, silent] {
+        let target = client()?;
+        // The second import adds nothing and reports the same.
+        for _ in 0..2 {
+            let imported = target.import_bytes(&archive.encode()?).await?;
+            assert_eq!(imported.rejected, 1);
+            assert_eq!(imported.document.state[GLOBAL]["goal"], "Ship");
+        }
+        let history = target.reactor().history(&key).await?;
+        let stored = history.stream(GLOBAL);
+        assert_eq!(stored.len(), 2);
+        let error = stored[0].error.as_deref().unwrap_or_default();
+        assert!(error.contains("MissingTask"), "{error}");
+    }
     Ok(())
 }
