@@ -584,8 +584,21 @@ impl Connection {
                             }
                         }
                         Some(ctx) => {
-                            crate::clients::service(ctx, &result["method"], &result["args"], write)
-                                .await
+                            let (method, args) = (&result["method"], &result["args"]);
+                            let value = crate::clients::service(ctx, method, args, write).await;
+                            match piece {
+                                Some(host) => {
+                                    // An error can quote the document too.
+                                    let found = value.as_ref().unwrap_or(&Value::Null);
+                                    let documents = crate::clients::documents(ctx, args, found);
+                                    let noted = match documents.await {
+                                        Ok(documents) => host.handed(documents).await,
+                                        Err(error) => Err(error),
+                                    };
+                                    noted.and(value)
+                                }
+                                None => value,
+                            }
                         }
                         None => Err(anyhow::anyhow!("no caller is active")),
                     };

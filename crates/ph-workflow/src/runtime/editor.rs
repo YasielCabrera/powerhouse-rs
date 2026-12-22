@@ -1,14 +1,22 @@
 use super::*;
-use crate::{CORE, Schedule, Workflow, blocks::iso};
+use crate::{CORE, Schedule, Step, Workflow, blocks::iso};
 use ph_store::Commit;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::oneshot;
 
-const SAMPLES: &str = "workflow.samples";
+/// The outputs of tests, each with the documents that it has data of.
+const SAMPLES: &str = "workflow.test.samples";
+/// Of earlier versions, which did not record the documents.
+const OLD_SAMPLES: &str = "workflow.samples";
+/// `documents` is `None` if they are unknown.
+pub(crate) struct Sample {
+    pub output: Value,
+    pub documents: Option<BTreeSet<String>>,
+}
 type Registrations = BTreeMap<String, (Uuid, oneshot::Sender<Value>)>;
 #[derive(Default, Clone)]
 pub(crate) struct Previews(Arc<Mutex<Registrations>>);
@@ -98,54 +106,97 @@ impl Engine {
         };
         Ok(json!({"ok":result["ok"],"detail":detail,"accountLabel":result["label"].as_str()}))
     }
-    async fn save_sample(&self, id: &str, step: Option<&str>, out: &Value) -> Result<()> {
+    async fn save_sample(
+        &self,
+        id: &str,
+        step: Option<&str>,
+        output: &Value,
+        documents: Option<BTreeSet<String>>,
+    ) -> Result<()> {
         ensure!(
-            serde_json::to_vec(out)?.len() <= self.limits.output_bytes,
+            serde_json::to_vec(output)?.len() <= self.limits.output_bytes,
             "sample too large"
         );
         let key = crate::digest(&(id, step))?;
         let mut commit = Commit::default();
-        commit.put(SAMPLES, key, out.clone());
+        commit
+            .put(
+                SAMPLES,
+                &key,
+                json!({"output":output,"documents":documents}),
+            )
+            .delete(OLD_SAMPLES, key);
         self.store.commit(commit).await?;
         Ok(())
     }
     pub(crate) async fn discard_samples(&self, flow: &str, document: &str) -> Result<()> {
-        let id = crate::digest(&(flow, None::<&str>))?;
-        let trigger = self.store.get(SAMPLES, &id).await?;
-        if trigger.value.is_some_and(|v| v["documentId"] == document) {
+        let trigger = self.sample(flow, None).await?;
+        if trigger.is_some_and(|sample| sample.output["documentId"] == document) {
             let mut batch = Commit::default();
-            batch
-                .guard(SAMPLES, &id, trigger.revision)
-                .delete(SAMPLES, id);
-            for step in &self.workflow(flow)?.definition.steps {
-                batch.delete(SAMPLES, crate::digest(&(flow, Some(&step.id)))?);
+            let steps = &self.workflow(flow)?.definition.steps;
+            for step in [None].into_iter().chain(steps.iter().map(|s| Some(&s.id))) {
+                let key = crate::digest(&(flow, step))?;
+                batch.delete(SAMPLES, &key).delete(OLD_SAMPLES, key);
             }
             self.store.commit(batch).await?;
         }
         Ok(())
     }
-    pub(crate) async fn sample(&self, id: &str, step: Option<&str>) -> Result<Option<Value>> {
-        Ok(self
-            .store
-            .get(SAMPLES, &crate::digest(&(id, step))?)
-            .await?
-            .value)
+    pub(crate) async fn sample(&self, id: &str, step: Option<&str>) -> Result<Option<Sample>> {
+        let key = crate::digest(&(id, step))?;
+        if let Some(mut row) = self.store.get(SAMPLES, &key).await?.value {
+            return Ok(Some(Sample {
+                output: row["output"].take(),
+                documents: serde_json::from_value(row["documents"].take())?,
+            }));
+        }
+        let old = self.store.get(OLD_SAMPLES, &key).await?.value;
+        Ok(old.map(|output| Sample {
+            output,
+            documents: None,
+        }))
+    }
+    /// The samples of the trigger (`None`) and of the steps.
+    async fn samples<'a>(&self, flow: &'a Workflow) -> Result<Vec<(Option<&'a Step>, Sample)>> {
+        let mut found = vec![];
+        let steps = flow.definition.steps.iter().map(Some);
+        for step in [None].into_iter().chain(steps) {
+            let id = step.map(|s| s.id.as_str());
+            if let Some(sample) = self.sample(&flow.id, id).await? {
+                found.push((step, sample));
+            }
+        }
+        Ok(found)
     }
     /// Start a run of one step, with the latest samples as its input. Use
     /// [`Self::wait`] for the result.
     pub async fn test_step(&self, flow: &str, step: &str) -> Result<Run> {
+        let samples = self.samples(self.workflow(flow)?).await?;
+        self.test_step_with(flow, step, samples).await
+    }
+    async fn test_step_with(
+        &self,
+        flow: &str,
+        step: &str,
+        samples: Vec<(Option<&Step>, Sample)>,
+    ) -> Result<Run> {
         let definition = self.workflow(flow)?;
         let selected = definition.test_definition(step)?;
         self.block(&selected.definition.steps[0])?
             .validate(flow, &selected.definition.steps[0])?;
-        let trigger = self.sample(flow, None).await?.unwrap_or(Value::Null);
+        let mut trigger = Value::Null;
         let mut outputs = json!({});
-        for s in &definition.definition.steps {
-            if let Some(out) = self.sample(flow, Some(&s.id)).await? {
-                outputs[&s.key] = json!({"output":out});
+        let mut documents = Some(BTreeSet::new());
+        for (step, sample) in samples {
+            match step {
+                None => trigger = sample.output,
+                Some(step) => outputs[&step.key] = json!({"output":sample.output}),
             }
+            documents = documents
+                .zip(sample.documents)
+                .map(|(known, more)| &known | &more);
         }
-        self.preview(flow, step, trigger, outputs).await
+        self.preview(flow, step, trigger, outputs, documents).await
     }
     /// The output of a finished test is the sample for the tests of later
     /// steps. The values that it stored were its own.
@@ -156,7 +207,8 @@ impl Engine {
             .last()
             .filter(|s| s.status == crate::StepStatus::Succeeded)
         {
-            self.save_sample(&run.workflow_id, Some(&s.step_id), &s.output)
+            let documents = self.documents_of(run).await?;
+            self.save_sample(&run.workflow_id, Some(&s.step_id), &s.output, documents)
                 .await?;
         }
         Ok(())
@@ -181,9 +233,14 @@ impl RuntimeGraph {
             Value::Null
         })
     }
+    /// The workflows whose credentials the caller may use.
+    fn executable<'a>(&'a self, ctx: &'a RequestContext) -> impl Iterator<Item = &'a Workflow> {
+        let flows = self.engine.flows.values();
+        flows.filter(|flow| executes(ctx, &flow.id))
+    }
     pub(super) async fn connections(&self, ctx: &RequestContext) -> Result<Value> {
         let mut found = BTreeMap::new();
-        for flow in self.engine.flows.values().filter(|f| self.read(ctx, &f.id)) {
+        for flow in self.executable(ctx) {
             for (id, piece) in self.bindings(flow) {
                 let oauth = self.engine.oauth.as_ref().and_then(|m| m.connection(id));
                 let stat = self
@@ -224,7 +281,7 @@ impl RuntimeGraph {
             )
     }
     pub(super) async fn check_connection(&self, ctx: &RequestContext, id: &str) -> Result<Value> {
-        for flow in self.engine.flows.values().filter(|f| self.read(ctx, &f.id)) {
+        for flow in self.executable(ctx) {
             if let Some((_, piece)) = self.bindings(flow).find(|(x, _)| *x == id) {
                 return Ok(
                     match self.engine.check_credential(&flow.id, piece, id).await {
@@ -294,6 +351,8 @@ impl RuntimeGraph {
         let flow = e.workflow(id)?;
         let trigger = flow.definition.trigger.as_ref();
         let kind = trigger.map_or("manual", |t| t.trigger_name.as_str());
+        // The address of a webhook is all that somebody needs to start a run.
+        self.write(ctx, id)?;
         if field == "webhookEndpoint" {
             if let Some((_, block)) = e.piece_trigger(id) {
                 let row = e.source(id).await?;
@@ -324,11 +383,27 @@ impl RuntimeGraph {
                 "armed":!e.parked().await?.contains(id),"createdAt":self.started}),
             );
         }
-        self.write(ctx, id)?;
         Ok(match field {
             "testStep" => {
-                let run = e.test_step(id, text(a, "stepId")?).await?;
-                let run = self.wait(&run.id).await?;
+                let mut known = runs::Known::new();
+                let mut samples = vec![];
+                for (step, sample) in e.samples(flow).await? {
+                    if self
+                        .sees_documents(ctx, sample.documents.as_ref(), &mut known)
+                        .await?
+                    {
+                        samples.push((step, sample));
+                    }
+                }
+                let run = e.test_step_with(id, text(a, "stepId")?, samples).await?;
+                let mut run = self.wait(&run.id).await?;
+                if !self.sees_data(ctx, &run, &mut known).await? {
+                    run.error = Some(runs::HIDDEN.into());
+                    for step in &mut run.steps {
+                        step.output = Value::Null;
+                        step.error_name = None;
+                    }
+                }
                 let step = run.steps.last();
                 let open = !run.status.terminal() && !run.paused();
                 let error = run.error.as_deref().or(open
@@ -353,6 +428,7 @@ impl RuntimeGraph {
                 json!(true)
             }
             "testTrigger" | "pollNow" => {
+                let mut documents = BTreeSet::new();
                 let sample = if let Some(v) = a.get("payload").filter(|v| !v.is_null()) {
                     v.clone()
                 } else {
@@ -374,7 +450,21 @@ impl RuntimeGraph {
                             && (kind == "webhook" || trigger.is_some_and(crate::events::kind)) =>
                         {
                             let timeout = a["timeoutSeconds"].as_u64().unwrap_or(30).clamp(1, 300);
-                            e.previews.receive(id, Duration::from_secs(timeout)).await?
+                            let event =
+                                e.previews.receive(id, Duration::from_secs(timeout)).await?;
+                            if trigger.is_some_and(crate::events::kind) {
+                                documents.extend(crate::events::documents(&event));
+                                ensure!(
+                                    self.sees_documents(
+                                        ctx,
+                                        Some(&documents),
+                                        &mut Default::default()
+                                    )
+                                    .await?,
+                                    "The event is about a document that you cannot read"
+                                );
+                            }
+                            event
                         }
                         _ => bail!("trigger cannot be polled"),
                     }
@@ -384,7 +474,7 @@ impl RuntimeGraph {
                         .await?;
                     json!(true)
                 } else {
-                    e.save_sample(id, None, &sample).await?;
+                    e.save_sample(id, None, &sample, Some(documents)).await?;
                     sample
                 }
             }

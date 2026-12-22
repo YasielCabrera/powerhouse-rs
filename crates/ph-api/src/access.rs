@@ -731,10 +731,12 @@ impl RequestContext {
     /// when ordinary document operations are open to everyone.
     pub fn is_operator(&self) -> Result<bool> {
         self.valid()?;
-        let authorization = self.host.authorization()?;
+        // A list asks this for each entry, so do not copy the permissions.
+        let permissions = self.host.permissions.0.read();
+        let permissions = permissions.map_err(caller::unavailable)?;
         Ok(self.user().is_some()
-            && !authorization.is_supreme_admin(None)
-            && authorization.is_supreme_admin(self.subject.address.as_deref()))
+            && !permissions.is_supreme_admin(None)
+            && permissions.is_supreme_admin(self.subject.address.as_deref()))
     }
     pub async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
         let k = self.host.reactor.resolve(key).await?;

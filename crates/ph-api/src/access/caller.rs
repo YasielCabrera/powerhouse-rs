@@ -36,7 +36,7 @@ impl Right<'_> {
     }
 }
 
-fn unavailable<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
+pub(super) fn unavailable<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
     anyhow::anyhow!("authorization unavailable")
 }
 
@@ -73,6 +73,49 @@ impl RequestContext {
     /// Whether the caller has the right on a document, by its canonical id.
     pub async fn authorize(&self, id: &str, right: Right<'_>) -> Result<bool> {
         Ok(!self.permitted(vec![id.to_owned()], right).await?.is_empty())
+    }
+    /// Whether the signed-in caller has the right on something that has an ID
+    /// but is no document, such as a workflow of the settings. Administrators
+    /// have every right. Everyone else needs a grant for this ID.
+    pub fn granted(&self, id: &str, right: Right<'_>) -> bool {
+        let Ok(auth) = self.host.permissions.0.read() else {
+            return false;
+        };
+        let user = self.subject.address.as_deref();
+        self.valid().is_ok()
+            && self.user().is_some()
+            && auth.policy() != AuthorizationPolicy::Open
+            && match right {
+                Right::Read => auth.granted(id, user, PermissionLevel::Read),
+                Right::Write => auth.granted(id, user, PermissionLevel::Write),
+                Right::Manage => auth.granted(id, user, PermissionLevel::Admin),
+                Right::Execute(operation) => auth.granted_operation(id, operation, user),
+            }
+    }
+    /// Whether [`Self::granted`] can be true for any ID.
+    pub fn granted_anything(&self) -> bool {
+        let auth = self.host.permissions.0.read();
+        let user = self.subject.address.as_deref();
+        self.valid().is_ok()
+            && self.user().is_some()
+            && auth.is_ok_and(|auth| {
+                auth.policy() != AuthorizationPolicy::Open && auth.granted_anything(user)
+            })
+    }
+    /// Whether this ID belongs to a document of this server, also to one that
+    /// was deleted or that the caller cannot read.
+    pub async fn is_document(&self, id: &str) -> Result<bool> {
+        Ok(
+            ph_wire::validate_name(id).is_ok()
+                && self.host.reactor.is_document_id_taken(id).await?,
+        )
+    }
+    /// Whether the caller can read the document with this canonical ID: by the
+    /// permissions of this server, and by the signed policy of the document.
+    pub async fn can_open(&self, id: &str) -> Result<bool> {
+        Ok(ph_wire::validate_name(id).is_ok()
+            && self.authorize(id, Right::Read).await?
+            && self.is_served(&DocumentKey::main(id), None).await?)
     }
     /// The documents that the permissions of the host let the caller read.
     /// Only the `DOCUMENT_PERMISSIONS` policy decides per document.

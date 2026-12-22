@@ -394,6 +394,10 @@ pub struct Run {
     pub leg: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Parent>,
+    /// The host records the documents that this run has data of. It did not in
+    /// earlier versions.
+    #[serde(default)]
+    pub documents_recorded: bool,
 }
 pub(crate) fn automatic(trigger_kind: &str) -> bool {
     !matches!(trigger_kind, "manual" | "rerun" | "test")
@@ -410,6 +414,13 @@ impl Run {
     /// nothing about the workflow and `onFailure` ignores them.
     pub(crate) fn automatic(&self) -> bool {
         automatic(&self.trigger_kind)
+    }
+    /// The payload did not come from an event of the Reactor.
+    pub(crate) fn fired_from_outside(&self) -> bool {
+        matches!(
+            self.trigger_kind.as_str(),
+            "manual" | "rerun" | "test" | "webhook" | "schedule" | "piece"
+        )
     }
     pub fn step(&self, key: &str) -> Option<&StepRecord> {
         self.steps.iter().rev().find(|s| s.key == key)

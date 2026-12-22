@@ -58,6 +58,11 @@ impl Engine {
         match (a["method"].as_str(), parts.as_slice()) {
             (Some("POST"), ["v1", "waitpoints", token]) => {
                 let payload = json!({"body":body,"headers":headers,"queryParams":{}});
+                if let Some((run, _)) = from.step
+                    && let Some(row) = self.link_for_token(token).await?
+                {
+                    self.share_documents(run, &row.link.run).await?;
+                }
                 let status = match self.answer(token, payload).await? {
                     Answer::Resumed { .. } => "resumed",
                     Answer::Already => "already",
