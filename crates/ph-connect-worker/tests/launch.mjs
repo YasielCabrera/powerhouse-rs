@@ -7,7 +7,7 @@ export const browserName = process.env.PH_BROWSER ?? "chromium";
 export async function launch(
   name = browserName,
   profile,
-  { loopbackOnly = false } = {},
+  { loopbackOnly = false, serviceWorkers } = {},
 ) {
   const engine = engines[name];
   if (!Object.hasOwn(engines, name))
@@ -45,6 +45,7 @@ export async function launch(
       ? await engine.launchPersistentContext(profile, {
           ...options,
           viewport: { width: 1240, height: 825 },
+          serviceWorkers,
         })
       : await engine.launch(options);
     if (sink)

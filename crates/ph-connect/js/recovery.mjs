@@ -1,0 +1,93 @@
+// What the tab does when its worker cannot continue. Connect already limits
+// the reloads for another build or a damaged store and shows its own banner.
+// Every other case must end in a message too, not in an endless reload.
+import { isFingerprintMismatchReload } from "@powerhousedao/reactor-browser/rpc";
+import { showNotice, showProblem } from "./problem.mjs";
+import { POISONED } from "../../ph-connect-worker/js/retirement.mjs";
+
+const RECORD = "ph-connect:worker-reloads";
+const LIMIT = 5;
+const QUIET_MS = 60000;
+
+function claimReload() {
+  try {
+    const { count = 0, lastAt = 0 } = JSON.parse(
+      sessionStorage.getItem(RECORD) ?? "{}",
+    );
+    const now = Date.now();
+    const next = now - lastAt >= QUIET_MS ? 1 : count + 1;
+    if (next > LIMIT) return false;
+    sessionStorage.setItem(
+      RECORD,
+      JSON.stringify({ count: next, lastAt: now }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearStorage(router) {
+  let confirmed = false;
+  return async (element) => {
+    if (!confirmed) {
+      confirmed = true;
+      element.textContent = "Delete all local documents";
+      return false;
+    }
+    await router.request((id) => ({ k: "admin", id, method: "clearStorage" }));
+  };
+}
+
+// Connects the messages of the Rust worker to the page. `rejected` handles an
+// account that the site must verify.
+export function guard(router, reload, rejected) {
+  let requested = false;
+  router.on("boot-error", ({ message, clear }) =>
+    showProblem(
+      "ph-boot-error",
+      [
+        "The local workspace did not open. Your documents are still in this browser.",
+        message,
+        ...(clear
+          ? [
+              "If this happens again after a retry, you can clear the storage. This deletes all local documents, also the edits that no server has received.",
+            ]
+          : []),
+      ],
+      {
+        Retry: undefined,
+        ...(clear ? { "Clear storage": clearStorage(router) } : {}),
+      },
+    ),
+  );
+  router.on("identity-rejected", ({ reason, guest }) => {
+    if (guest || !rejected)
+      showNotice(
+        `This site cannot use your account for local documents, so you continue as a guest (${reason}).`,
+      );
+    else rejected(reason);
+  });
+  return (reason, ...rest) => {
+    const go = () => reload(reason, ...rest);
+    if (
+      requested ||
+      reason === POISONED ||
+      isFingerprintMismatchReload(reason) ||
+      claimReload()
+    ) {
+      requested = true;
+      return go();
+    }
+    showProblem(
+      "ph-reload-limit",
+      ["The workspace reloads again and again, so it stopped.", reason],
+      {
+        Reload: () => {
+          sessionStorage.removeItem(RECORD);
+          go();
+        },
+      },
+    );
+  };
+}

@@ -4,6 +4,7 @@
 import { RenownCrypto } from "@renown/sdk";
 import { encodeDIDFromPub, getPublicKey } from "@didtools/key-webcrypto";
 import { RenownBuilder as Builder } from "@renown/sdk";
+import { showProblem } from "./problem.mjs";
 let current;
 export class RenownBuilder extends Builder {
   async build() {
@@ -30,30 +31,15 @@ export class RenownBuilder extends Builder {
 
 // Never loop between the worker and a page with stale cached credentials.
 // Rejected sessions stay closed, including when the issuer is unavailable.
-export function rejected() {
-  if (document.getElementById("ph-identity-rejected")) return;
-  const dialog = document.createElement("dialog");
-  dialog.id = "ph-identity-rejected";
-  dialog.style.cssText =
-    "margin:auto;padding:24px;border:1px solid #cbd5e1;border-radius:14px;color:#17282c;background:white;max-width:min(92vw,440px);font:16px/1.5 system-ui";
-  const text = document.createElement("p");
-  text.textContent =
-    "The workspace couldn’t open this profile. Check the connection and try again, or sign out to open the guest workspace.";
-  dialog.append(text);
-  for (const name of ["Retry", "Sign out"]) {
-    const button = document.createElement("button");
-    button.textContent = name;
-    button.style.cssText =
-      "margin:16px 8px 0 0;background:#154d45;color:white;padding:9px 16px;border-radius:8px;cursor:pointer";
-    button.onclick = async () => {
-      if (name === "Sign out") await current?.logout();
-      location.reload();
-    };
-    dialog.append(button);
-  }
-  document.body.append(dialog);
-  dialog.oncancel = (e) => e.preventDefault();
-  dialog.showModal();
+export function rejected(reason) {
+  showProblem(
+    "ph-identity-rejected",
+    [
+      "The workspace couldn’t open this profile. Check the connection and try again, or sign out to open the guest workspace.",
+      ...(reason ? [reason] : []),
+    ],
+    { Retry: undefined, "Sign out": () => current?.logout() },
+  );
 }
 
 function receive(port, send) {

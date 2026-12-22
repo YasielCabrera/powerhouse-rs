@@ -258,19 +258,6 @@ export class ProcessorOwner {
     this.active.clear();
     this.stopper = null;
   }
-  async clear() {
-    await this.stop();
-    if (!this.db && !this.specs.some((s) => s.relational !== false)) return;
-    const db = await this.database();
-    await db.transaction(async (tx) => {
-      const { rows } = await tx.query(
-        "SELECT quote_ident(nspname) AS name FROM pg_namespace WHERE left(nspname,3)<>'pg_' AND nspname<>'information_schema'",
-      );
-      for (const { name } of rows)
-        await tx.exec("DROP SCHEMA " + name + " CASCADE");
-      await tx.exec("CREATE SCHEMA public");
-    });
-  }
   async close() {
     await this.stop();
     try {

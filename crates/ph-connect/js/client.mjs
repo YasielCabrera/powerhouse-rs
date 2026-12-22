@@ -193,15 +193,12 @@ export async function buildClient({
               const identity = args.path === "ph-shell:identity";
               if (identity && profileNamespace)
                 return { path: "renown-profile", namespace: "project" };
-              if (!identity && (localAttachments || profileNamespace))
-                return { path: "local-files", namespace: "project" };
-              return b.resolve(
-                identity ? "@renown/sdk" : "@powerhousedao/reactor-browser/rpc",
-                {
-                  kind: args.kind,
-                  resolveDir: resolve("."),
-                },
-              );
+              if (!identity)
+                return { path: "worker-client", namespace: "project" };
+              return b.resolve("@renown/sdk", {
+                kind: args.kind,
+                resolveDir: resolve("."),
+              });
             });
           }
           if (profileNamespace) {
@@ -245,31 +242,35 @@ export async function buildClient({
               }),
             );
           }
-          if (localAttachments || profileNamespace) {
+          if (!capture) {
             // Use the tab's authenticated RPC session, with its existing
             // version handshake, identity, cancellation and idle handling.
             b.onResolve(
               { filter: /^@powerhousedao\/reactor-browser\/rpc$/ },
               (args) =>
                 args.importer === join(app, "src/reactor-worker-client.ts")
-                  ? { path: "local-files", namespace: "project" }
+                  ? { path: "worker-client", namespace: "project" }
                   : undefined,
             );
-            b.onLoad({ filter: /^local-files$/, namespace: "project" }, () => ({
-              resolveDir: resolve("crates/ph-connect-worker/js"),
-              contents: `
+            b.onLoad(
+              { filter: /^worker-client$/, namespace: "project" },
+              () => ({
+                resolveDir: resolve("crates/ph-connect-worker/js"),
+                contents: `
                 import {connectReactorClient as connect} from "@powerhousedao/reactor-browser/rpc";
                 ${localAttachments ? 'import {bindWorkerFiles} from "ph-worker:files";' : ""}
                 import {localAttachmentService} from "./attachments.mjs";
+                import {guard} from "../../ph-connect/js/recovery.mjs";
                 export * from "@powerhousedao/reactor-browser/rpc";
-                ${profileNamespace ? 'import {rejected} from "../../ph-connect/js/signer.mjs";' : ""}
+                ${profileNamespace ? 'import {rejected} from "../../ph-connect/js/signer.mjs";' : "const rejected=undefined;"}
                 export function connectReactorClient(router,hello,reload,...args){
-                  const client=connect(router,hello,${profileNamespace ? '(reason,...more)=>reason==="identity rejected"?rejected():reload(reason,...more)' : "reload"},...args);
+                  const client=connect(router,hello,guard(router,reload,rejected),...args);
                   ${localAttachments ? "bindWorkerFiles(localAttachmentService(router));" : ""}
                   return client;
                 }
               `,
-            }));
+              }),
+            );
           }
           b.onResolve({ filter: /^node:(crypto|worker_threads)$/ }, (args) => ({
             path: args.path,

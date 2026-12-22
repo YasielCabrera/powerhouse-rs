@@ -26,7 +26,16 @@ export async function attachProfile({
       worker.onerror = () =>
         reject(new Error("Profile worker failed to start"));
       port.onmessage = ({ data }) =>
-        data?.ok ? resolve() : reject(new Error("Profile worker refused"));
+        data?.ok
+          ? resolve()
+          : reject(
+              Object.assign(
+                new Error(data?.message ?? "Profile worker refused"),
+                {
+                  workerGen: data?.workerGen,
+                },
+              ),
+            );
       worker.postMessage({ type: "profile", namespace }, [channel.port1]);
       port.postMessage({ k: "ph-profile", namespace }, [channel.port2]);
     });

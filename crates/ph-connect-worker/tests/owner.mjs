@@ -16,6 +16,7 @@ import { loadRustModels } from "../../ph-model-wasm/js/model.mjs";
 const ready = init();
 const { searchParams } = new URL(location.href);
 const namespace = searchParams.get("namespace") ?? "test";
+const approval = Promise.withResolvers();
 const host = new ReactorHost({
   WorkerReactor,
   profiles: "onconnect" in self ? new ProfilePorts() : undefined,
@@ -53,14 +54,11 @@ const host = new ReactorHost({
       }
     : {}),
   allowAdmin: (method) =>
-    ["restart", "repair.resetChannel"].includes(method) ||
+    ["restart", "clearStorage", "repair.resetChannel"].includes(method) ||
     (namespace.startsWith("processor-") &&
-      [
-        "processors.rerun",
-        "catchUp.setPriority",
-        "catchUp.sweepNow",
-        "clearStorage",
-      ].includes(method)),
+      ["processors.rerun", "catchUp.setPriority", "catchUp.sweepNow"].includes(
+        method,
+      )),
   ...(namespace.startsWith("wallet-")
     ? {
         wallet: {
@@ -85,23 +83,23 @@ const host = new ReactorHost({
       }),
   autoSync: false,
   approve: async ({ args }) => {
+    if (args[2]?.[0]?.input?.goal === "Slow approval") await approval.promise;
     if (args[0] === "delayed") await new Promise((r) => setTimeout(r, 180));
     return args[0] !== "forbidden";
   },
 });
-// Leaves the journal as a purge received from another host would, just before
-// the worker reads it again. So this also restarts between purge and delivery.
-let pending;
-const journal = globalThis.phJournal;
-globalThis.phJournal = async (handle, method, payload) => {
-  if (method === "load" && pending) {
-    const { id, type } = pending;
-    pending = undefined;
-    await purge(id, type);
-  }
-  return journal(handle, method, payload);
-};
-async function purge(id, type) {
+// Leaves the journal as a purge received from another host would, after this
+// worker stopped its reactor and before the next worker reads the journal. So
+// this is a restart between purge and delivery.
+function purgeAtClose(id, type) {
+  const { journal } = host;
+  const close = journal.close;
+  journal.close = async () => {
+    await purge(journal, id, type);
+    await close.call(journal);
+  };
+}
+async function purge(journal, id, type) {
   const action = {
     id: "purge-" + id,
     type: "PURGE_DOCUMENT",
@@ -109,10 +107,10 @@ async function purge(id, type) {
     timestampUtcMs: "2026-03-01T00:00:00.000Z",
     input: { documentId: id, documentType: type, requestId: "test" },
   };
-  await host.journal.transaction(async (tx) => {
+  await journal.transaction(async (tx) => {
     const { rows } = await tx.query(
       "UPDATE ph_owner SET head=head+1 WHERE owner=$1 RETURNING head::int",
-      [host.journal.owner],
+      [journal.owner],
     );
     const value = {
       ordinal: rows[0].head,
@@ -145,9 +143,39 @@ async function purge(id, type) {
     await tx.query("INSERT INTO ph_purged VALUES ($1)", [id]);
   });
 }
+// Replaces one record again and again without a cleanup, as releases before
+// the cleanup did. The last value stays and must be valid.
+async function fill({ copies, size, broken }) {
+  const record = (value) =>
+    JSON.stringify({ namespace: "test", key: "fill", revision: 1, value });
+  await host.journal.transaction(async (tx) => {
+    for (let i = 0; i < copies; i++) {
+      let text = "";
+      while (text.length < size)
+        text += btoa(
+          String.fromCharCode(...crypto.getRandomValues(new Uint8Array(3072))),
+        );
+      await tx.query(
+        "INSERT INTO ph_records VALUES ('test','fill',$1) ON CONFLICT(namespace,key) DO UPDATE SET body=excluded.body",
+        [record(i === copies - 1 ? "" : text)],
+      );
+    }
+    if (broken)
+      await tx.query("INSERT INTO ph_records VALUES ('test','broken','{')");
+  });
+}
 async function open(port) {
   port.addEventListener("message", async (e) => {
-    if (e.data?.k === "test-purge") pending = e.data;
+    if (e.data?.k === "test-approve") approval.resolve();
+    if (e.data?.k === "test-fill")
+      await fill(e.data).then(
+        () => port.postMessage({ k: "test-filled" }),
+        (error) => port.postMessage({ k: "test-filled", error: String(error) }),
+      );
+    if (e.data?.k === "test-purge") {
+      purgeAtClose(e.data.id, e.data.type);
+      port.postMessage({ k: "test-purged" });
+    }
     if (e.data?.k === "test-stop") {
       await host.close();
       self.close();
