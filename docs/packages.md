@@ -197,7 +197,7 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | `authorizationService` | All members, for the [caller of the current request](#decide-who-can-read-your-data) |
 | `readableDocuments` | `filterFor`, and with it `readableFilter`, `applyReadableFilter`, `isDocumentListed` and `defineIndexSubgraph` |
 | `documentPermissionService` | Permissions, protection and operation permissions of documents, by the rules of the `auth` subgraph. As in TypeScript, only with the policy `DOCUMENT_PERMISSIONS`. Other members are not supported |
-| `relationalDb` | Only with a database. Set the name of an environment variable with a PostgreSQL URL for the package in `extensionDatabases`, or import it with the option `database: "memory"` for data that a restart loses. A default database is not supported yet |
+| `relationalDb` | [Tables of this package only](#store-tables), which all its subgraphs, processors and plugins share |
 | `analyticsStore` | The analytics store of the host |
 | `attachments` | The attachment service, if the host has one |
 | `http` | Routes below the prefix of the package |
@@ -229,6 +229,18 @@ The host decides every check for the caller of the request that asks, with the p
 - If the host cannot answer, the check throws. It never returns an empty list instead.
 
 The host computes the readable documents again for each query that uses a filter, so the cost grows with the number of documents. If the list is larger than a message to the package can be, the query fails. The [access tests](../crates/ph-switchboard/tests/package_access.rs) show these rules.
+
+#### Store tables
+
+`relationalDb` is a Kysely database, as in TypeScript, and needs no setting. A server that stores documents in PostgreSQL also has the tables there. Another server has a PGlite directory for each package. [The operator can choose a database](operations.md#store-the-tables-of-packages).
+
+- **Packages do not share tables.** In TypeScript all packages use one database, so two packages can use the same namespace to exchange data. Here each package has its own. To read the data of another package, use its subgraph.
+- Use `createNamespace` and `queryNamespace` for the names of schemas. In PostgreSQL the host adds the name of the package to them, so `hashNamespace` alone does not give the name for a raw query. A table without a namespace is also separate for each package.
+- The package needs `kysely` and `@powerhousedao/shared` among its npm modules, and `@electric-sql/pglite` or `pg` for the kind of database. All of them come with `@powerhousedao/reactor`. If one is missing, the package loads, and only the use of `relationalDb` fails.
+- PGlite and PostgreSQL differ as in TypeScript. For example, PGlite returns a `count` as a number and PostgreSQL returns a string. Write an array to a `jsonb` column with `JSON.stringify`, which works in both.
+- PGlite runs one transaction at a time. Inside a transaction use only its own handle, because a query of `relationalDb` would wait for the transaction. The host rolls back a transaction that sends nothing for a minute.
+- `streamQuery` is not supported.
+- The package option `database: "memory"` gives each export its own database, which ends with its process. It is for tests.
 
 #### Environment, logs and limits
 
@@ -278,7 +290,7 @@ The factory receives this host object:
 | `host` | `key`, `address` and `requiresPerson`. `requiresPerson` is `true` unless the policy is `OPEN` |
 | `processorApp` | `switchboard` on a server, `connect` in the browser |
 | `config` | The `config` object of the package options, as a `Map` |
-| `relationalDb` | On a server, set `PH_EXTENSION_DATABASE_URL`, or the option `database: "memory"` for data that a restart loses. Always present in the browser |
+| `relationalDb` | [Tables of this package](#store-tables) |
 | `analyticsStore` | The analytics store of the host |
 | `attachments` | The attachment service, if the host has one |
 | `http` | Routes of the package, on a server only |

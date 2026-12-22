@@ -32,9 +32,7 @@ pub use ph_analytics as analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
-use ph_extensions::{
-    Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, PackageEntry, Runner, Supervisor,
-};
+use ph_extensions::{Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, Runner, Supervisor};
 use ph_identity::Authorization;
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
@@ -104,9 +102,11 @@ pub struct Builder {
 }
 impl Builder {
     pub fn new(config: Config) -> Self {
-        // A resolver has as long as the request that needs it.
+        // A resolver has almost as long as the request that needs it. Its own
+        // limit comes first, because that one names the package.
+        let request = Duration::from_secs(config.server.request_seconds);
         let javascript = NodeOptions {
-            timeout: Duration::from_secs(config.server.request_seconds),
+            timeout: (request * 9 / 10).max(request.saturating_sub(Duration::from_secs(1))),
             ..Default::default()
         };
         Self {
@@ -167,7 +167,7 @@ impl Builder {
         let provision = Provision::new(&self.config, self.javascript.clone())?;
         let pipeline = Pipeline::prepare(&mut self.config, &provision, &self.plugins, None).await?;
         self.runtime.config = self.config.node.clone();
-        let result = self.prepare_with(pipeline.clone(), provision).await;
+        let result = Box::pin(self.prepare_with(pipeline.clone(), provision)).await;
         if result.is_err() {
             let _ = pipeline.close().await;
         }
@@ -185,7 +185,7 @@ impl Builder {
         } else {
             None
         };
-        let result = self.assemble(telemetry.clone(), pipeline, provision).await;
+        let result = Box::pin(self.assemble(telemetry.clone(), pipeline, provision)).await;
         if result.is_err()
             && let Some(exporter) = telemetry
         {
@@ -236,9 +236,14 @@ impl Builder {
         config.validate()?;
         let provision = Provision::new(&config, installation.javascript.clone())?;
         let pipeline = Pipeline::prepare(&mut config, &provision, &plugins, Some(runtime)).await?;
-        let mut embedded = match installation
-            .configure(&config, runtime, Some(cache), pipeline.clone(), provision)
-            .await
+        let mut embedded = match Box::pin(installation.configure(
+            &config,
+            runtime,
+            Some(cache),
+            pipeline.clone(),
+            provision,
+        ))
+        .await
         {
             Ok(services) => services,
             Err(error) => {
@@ -261,9 +266,14 @@ impl Builder {
     ) -> Result<App> {
         let (builder, config, installation) = self.split();
         let runtime = builder.open().await?;
-        let mut composition = match installation
-            .configure(&config, &runtime, None, pipeline.clone(), provision)
-            .await
+        let mut composition = match Box::pin(installation.configure(
+            &config,
+            &runtime,
+            None,
+            pipeline.clone(),
+            provision,
+        ))
+        .await
         {
             Ok(c) => c,
             Err(error) => {
@@ -332,6 +342,7 @@ pub struct Embedded {
     router: Router,
     workers: Supervisor,
     managed: packages::Packages,
+    provision: Provision,
     drain: Duration,
 }
 impl Installation {
@@ -491,10 +502,7 @@ impl Installation {
                             .is_some_and(|p| p.managed),
                         "workflow pieces require a fixed deployment"
                     );
-                    pieces.push((
-                        PackageEntry::approved(package.clone(), i)?,
-                        provision.options(&package.name, "piece")?,
-                    ));
+                    pieces.push(provision.entry(package, i)?);
                 }
             }
         }
@@ -660,8 +668,7 @@ impl Installation {
                 continue;
             }
             for index in 0..package.extensions.len() {
-                let entry = PackageEntry::approved(package.clone(), index)?;
-                let options = provision.options(&package.name, entry.kind())?;
+                let (entry, options) = provision.entry(package, index)?;
                 match entry.kind() {
                     "subgraph" => {
                         let graph =
@@ -719,7 +726,7 @@ impl Installation {
         let managed = packages::Packages::new(
             config,
             runtime,
-            provision,
+            provision.clone(),
             priority.clone(),
             host.clone(),
             site.as_ref().and_then(|s| s.models.clone()),
@@ -860,6 +867,7 @@ impl Installation {
             router = Router::new().nest(&config.server.prefix, router);
         }
         Ok(Embedded {
+            provision,
             plugins,
             request_timeout: Duration::from_secs(config.server.request_seconds),
             drain: config.drain(),
@@ -945,6 +953,8 @@ impl Embedded {
         Ok(())
     }
     pub async fn close(mut self) -> Result<()> {
+        // The processes of the packages need these until they end.
+        let databases = self.provision.databases();
         let mut result = self.plugins.close().await;
         self.api.host.shutdown.cancel();
         result = result.and(self.managed.stop().await);
@@ -955,7 +965,8 @@ impl Embedded {
         for node in self.nodes {
             result = result.and(node.close().await);
         }
-        result
+        let closed = futures::future::join_all(databases.iter().map(|d| d.close())).await;
+        result.and(closed.into_iter().collect())
     }
 }
 

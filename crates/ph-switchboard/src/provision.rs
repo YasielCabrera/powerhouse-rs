@@ -2,9 +2,17 @@
 //! without any variable of this server, and only the settings add to it.
 use crate::{Config, dotenv};
 use anyhow::{Context, Result, ensure};
-use ph_extensions::NodeOptions;
+use ph_extensions::{Database, Modules, NodeOptions, PackageEntry, Storage};
+use ph_packages::VerifiedPackage;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsString, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 /// The host sets these itself, or they change how it starts the process.
 const RESERVED: [&str; 3] = ["PATH", "NODE_OPTIONS", DATABASE_URL];
@@ -60,6 +68,61 @@ pub(crate) struct Provision {
     environment: BTreeMap<String, Variables>,
     databases: BTreeMap<String, String>,
     processor_time: Duration,
+    tables: Tables,
+    /// The databases in use. The processes of a package share one.
+    open: Arc<Mutex<BTreeMap<String, Weak<Database>>>>,
+}
+/// Where packages without a database of their own have their tables.
+#[derive(Clone)]
+enum Tables {
+    Memory,
+    /// One PGlite directory per package below this one.
+    Directory(PathBuf),
+    /// One schema per package in the database of this variable.
+    Postgres {
+        variable: String,
+        url: String,
+    },
+}
+impl Tables {
+    /// Follow the Reactor, unless the operator names another database.
+    fn new(config: &Config) -> Result<Self> {
+        let node = &config.node;
+        let shared = config.extension_database.as_ref();
+        if let Some(variable) = shared.or(node.postgres_env.as_ref()) {
+            let url = dotenv::variable(variable).with_context(|| {
+                format!("the tables of packages need {variable}, but it is not set")
+            })?;
+            ensure!(is_postgres(&url), "{variable} must have a PostgreSQL URL");
+            let variable = variable.clone();
+            return Ok(Self::Postgres { variable, url });
+        }
+        if node.memory {
+            return Ok(Self::Memory);
+        }
+        let folder = std::path::absolute(&node.data_dir)?;
+        Ok(Self::Directory(folder.join("package-databases")))
+    }
+    fn storage(&self, package: &str) -> Storage {
+        // Two names can have the same letters, so the hash decides.
+        let letters = package.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let mut letters = letters.trim_matches('_').to_ascii_lowercase();
+        letters.truncate(28);
+        let hash = hex::encode(Sha256::digest(package));
+        let name = format!("{letters}_{}", &hash[..8]);
+        match self {
+            Self::Memory => Storage::Memory,
+            Self::Directory(folder) => Storage::Directory(folder.join(name)),
+            Self::Postgres { variable, url } => Storage::Postgres {
+                variable: variable.clone(),
+                url: url.clone(),
+                schema: format!("package_{name}"),
+            },
+        }
+    }
+}
+pub(crate) fn is_postgres(url: &str) -> bool {
+    url.starts_with("postgres://") || url.starts_with("postgresql://")
 }
 impl Provision {
     /// Read the listed variables. A missing one stops the start, because the
@@ -98,10 +161,43 @@ impl Provision {
             environment,
             databases: config.extension_databases.clone(),
             processor_time,
+            tables: Tables::new(config)?,
+            open: Default::default(),
         })
     }
-    /// The settings of a process of one package.
-    pub fn options(&self, package: &str, kind: &str) -> Result<NodeOptions> {
+    /// One export of a package, with everything that its process gets.
+    pub fn entry(
+        &self,
+        package: &Arc<VerifiedPackage>,
+        index: usize,
+    ) -> Result<(PackageEntry, NodeOptions)> {
+        let mut entry = PackageEntry::approved(package.clone(), index)?;
+        let options = self.options(&package.name, entry.kind())?;
+        let own = options.environment.contains_key(OsStr::new(DATABASE_URL))
+            || entry.options()["database"] == "memory";
+        if !own && matches!(entry.kind(), "subgraph" | "processor" | "plugin") {
+            entry = entry.database(self.database(package));
+        }
+        Ok((entry, options))
+    }
+    fn database(&self, package: &Arc<VerifiedPackage>) -> Arc<Database> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let modules = Modules::Package(package.clone());
+        if let Some(database) = open.get(&package.name).and_then(Weak::upgrade) {
+            database.update(modules);
+            return database;
+        }
+        let storage = self.tables.storage(&package.name);
+        let database = Database::new(&package.name, modules, storage, self.base.clone());
+        open.insert(package.name.clone(), Arc::downgrade(&database));
+        database
+    }
+    /// The databases of all packages that run.
+    pub fn databases(&self) -> Vec<Arc<Database>> {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.values().filter_map(Weak::upgrade).collect()
+    }
+    fn options(&self, package: &str, kind: &str) -> Result<NodeOptions> {
         let mut options = self.base.clone();
         if kind == "processor" {
             options.timeout = self.processor_time;
@@ -113,7 +209,7 @@ impl Provision {
             let dsn = std::env::var(variable)
                 .with_context(|| format!("missing database environment for {package}"))?;
             ensure!(
-                dsn.starts_with("postgres://") || dsn.starts_with("postgresql://"),
+                is_postgres(&dsn),
                 "invalid package database URI for {package}"
             );
             options.environment.insert(DATABASE_URL.into(), dsn.into());

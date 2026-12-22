@@ -283,16 +283,38 @@ Code of a package starts without the environment of the server. List the variabl
 ```
 
 - The setting has only names. The server reads the values from its environment or its [`.env` file](#where-a-server-reads-its-settings) at startup.
-- All code of the package gets the variables: subgraphs, processors, jobs, plugins and pieces. Other packages do not.
+- Subgraphs, processors, jobs, plugins and pieces of the package get the variables. Reducers of its models and other packages do not.
 - Startup fails if a listed variable is not set or is empty. The error names the package and the variable.
 - `PATH`, `NODE_OPTIONS` and `PH_EXTENSION_DATABASE_URL` cannot be listed, because the server sets them.
-- The server replaces the values with their names, such as `[BILLING_API_KEY]`, in errors of the package. Values shorter than 6 characters are not replaced. A package can still send a value anywhere, so only list what it needs.
+- The server replaces the values with their names, such as `[BILLING_API_KEY]`, in errors and in the log. Values shorter than 6 characters are not replaced. A package can still send a value anywhere, so only list what it needs.
 
 TypeScript runs packages in the server process, where they can read every variable. When you move such a package, list the variables that it reads.
 
+### Store the tables of packages
+
+Subgraphs, processors and plugins of a package can write their own tables. The server takes the first of these places that applies:
+
+| Place | When |
+| --- | --- |
+| The PostgreSQL database that `extensionDatabases` names for the package, such as `{"@team/billing": "BILLING_DATABASE_URL"}` | You list the package. Its code gets the URL and uses the database without a schema of its own |
+| The PostgreSQL database in the variable that `extensionDatabase` names | You set it. `DATABASE_URL` with a PostgreSQL URL does the same, as in TypeScript |
+| The PostgreSQL database of the Reactor | `node.postgresEnv` is set, for example by `PH_REACTOR_DATABASE_URL` |
+| `package-databases` in `node.dataDir` | The server stores documents in SQLite. Each package has a PGlite directory |
+| Memory | The server runs with `--memory` |
+
+Both settings have names of variables, never a URL.
+
+- **In PostgreSQL** each package has one schema, such as `package_team_billing_1a2b3c4d`, and more schemas whose names start with it. The role of the server needs the right to create schemas. If the role does not have it, or the database does not answer, only the queries of packages fail, and the log has the reason. Each package opens at most 4 connections.
+- **The connection** uses the URL as the Reactor does. Without `sslmode` it uses TLS if the server has it, and does not check the certificate. `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` and `PGSSLMODE` complete the URL. Use a pooler such as PgBouncer only in session mode, because the schema is a setting of the connection.
+- **Extensions** in the schema `public` are not in the search path. Name the schema, such as `public.uuid_generate_v4()`.
+- **A schema is not a security boundary.** It stops packages from using the same table by accident. All packages connect with the same role, so code that names another schema can read it, also the documents of the Reactor. The server does not give the URL to the package, but the package brings the `pg` module that opens the connection. Install only packages that you trust with the database, or give a package its own database and role with `extensionDatabases`.
+- **PGlite** needs one more Node process for each package that uses its tables, with about 350 MB of memory, and each directory starts at 27 MB. Only one process can open a directory, so a second server on the same directory waits for 15 seconds and then fails its queries. PGlite does not force each write to the disk. After a power failure the last rows can be missing or the directory can be damaged. Then delete the directory and [replay the processors](#inspect-retry-and-replay-processors) of the package. Use PostgreSQL if this is not acceptable.
+- When you uninstall a package, its tables stay. When you change the place, the server does not move them. Replay the processors to fill the new place.
+- [A backup](#back-up-the-tables-of-packages) does not have these tables.
+
 ### Read the output of packages
 
-The log has everything that package code writes to its console, line by line:
+The log has what package code writes to its console, line by line:
 
 ```text
  WARN package: invoice 7 has no customer package="@team/billing" extension="Billing"
@@ -300,7 +322,7 @@ The log has everything that package code writes to its console, line by line:
 
 - `console.debug`, `console.warn` and `console.error` set the level of a line. `console.log`, `console.info` and `process.stdout` give `INFO`. `process.stderr` and Node itself give `ERROR`.
 - `RUST_LOG=info,package=debug` shows the debug lines of packages without those of the server. `package=off` hides all output of packages. `ph-rs` commands show package output from `INFO`.
-- An uncaught error ends the process of the package. The log has its stack and then the reason for the end. The next call starts a new process. Only the process of a host plugin does not start again.
+- An uncaught error ends the process of the package. Except for a piece, the log has its stack and then the reason for the end. The next call starts a new process. Only the process of a host plugin does not start again.
 - A line has at most 8 KiB. Colors and control characters are removed, and values from `extensionEnvironment` are replaced with their names.
 - A process can write 500 lines at once and then 100 lines per second. The log reports once that a part is missing. The package never waits for the log.
 - Output of workflow pieces is not in the log, because a piece has the credentials of a connection.
@@ -311,7 +333,7 @@ Each export of a package runs in its own Node process, and each open subscriptio
 
 | `extensionLimits` | Variable | Default | Applies to |
 | --- | --- | --- | --- |
-| `callSeconds` | `PH_EXTENSION_CALL_SECONDS` | `server.requestSeconds`, 60 | One call of a resolver, a route or a plugin hook, and one run of a job. From 1 to 3,600 |
+| `callSeconds` | `PH_EXTENSION_CALL_SECONDS` | 59. With another `server.requestSeconds`, one second less than that, or 90% of it below 10 seconds | One call of a resolver, a route or a plugin hook, and one run of a job. From 1 to 3,600 |
 | `processorSeconds` | `PH_EXTENSION_PROCESSOR_SECONDS` | 20 | One operation in a processor. A batch has this time for each of its operations, up to 5 minutes or one longer operation. After a crash of the server, a processor continues when this time and 10 seconds are over |
 | `workerMemoryMb` | `PH_EXTENSION_WORKER_MEMORY_MB` | 256 | The JavaScript heap. From 128 to 65,536 |
 | `maxMessageBytes` | `PH_EXTENSION_MAX_MESSAGE_BYTES` | 16 MiB | One message between the server and the process, such as the answer of a resolver. From 1 MiB to 256 MiB |
@@ -319,7 +341,7 @@ Each export of a package runs in its own Node process, and each open subscriptio
 An invalid value stops startup.
 
 - **A call that takes too long** gets an error with the code `TIMEOUT`, and a package route gives status 504. The log names the package. The request itself ends after `server.requestSeconds`, so also raise that setting for a slower resolver.
-- After the limit, `ctx.signal` is aborted and the call can use no service of the host. Other calls of the package continue. If the code does not let go, for example in an endless loop, the server ends the process and starts a new one for the next call. It always ends the process of a late processor, job or piece, so that the old call cannot run beside its next try.
+- After the limit, `ctx.signal` is aborted and the call can use no service of the host. Its open transaction in [the default database](#store-the-tables-of-packages) is rolled back. Other calls of the package continue. If the code does not let go, for example in an endless loop, the server ends the process and starts a new one for the next call. It always ends the process of a late processor, job or piece, so that the old call cannot run beside its next try.
 - **A process that needs too much memory** ends. The log names the package and `workerMemoryMb`, and the next call starts a new process.
 - The process of a **host plugin** never starts again on its own. Restart the server after it ended.
 - One process runs at most 128 calls at a time.
@@ -421,7 +443,7 @@ More TypeScript names map onto a Rust option:
 | `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` |
 | `LOG_LEVEL` | Log level when `RUST_LOG` is not set |
 
-A TypeScript setting with no Rust counterpart logs a warning at startup that names the setting and what to use instead. Read those warnings before moving traffic. `DATABASE_URL` is one of them: in TypeScript it selects only the read-model database. A test holds this rule for [every name that the TypeScript server reads](../crates/ph-switchboard/src/config/typescript-environment.txt).
+A TypeScript setting with no Rust counterpart logs a warning at startup that names the setting and what to use instead. Read those warnings before moving traffic. `DATABASE_URL` selects the [database for the tables of packages](#store-the-tables-of-packages) if it has a PostgreSQL URL, and logs such a warning otherwise. A test holds this rule for [every name that the TypeScript server reads](../crates/ph-switchboard/src/config/typescript-environment.txt).
 
 Some settings stop startup instead, because continuing would be unsafe:
 
@@ -558,6 +580,15 @@ ph-switchboard --config recovery.json --check
 ```
 
 Logical snapshots currently serialize the complete store in memory. Budget for the snapshot and the temporary replay. Attachments are streamed independently. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
+
+### Back up the tables of packages
+
+`ph-rs backup` does **not** include the [tables of packages](#store-the-tables-of-packages). Back them up with the same server stopped:
+
+- For PGlite, copy `package-databases` from `node.dataDir`.
+- For PostgreSQL, dump the schemas of packages, for example `pg_dump --schema='package_*' "$DATABASE_URL"`. A dump of the whole database also has them.
+
+Restore them before the first start of the recovered server. The snapshot has the positions of the processors, so a processor does not deliver old operations again by itself. Without a copy of the tables, run `processors replay` for each processor that writes tables. Data that a subgraph wrote itself exists only in your copy.
 
 ### Add a replica after a credential ended
 

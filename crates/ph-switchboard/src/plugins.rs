@@ -1,6 +1,6 @@
 //! Switchboard host plugins share one ordered startup. Only a manifest
 //! approved in the local deployment can introduce executable code.
-use super::{Config, Host, PackageEntry, Provision, Runtime, Services};
+use super::{Config, Host, Provision, Runtime, Services};
 use anyhow::{Context, Result, ensure};
 use ph_api::async_trait;
 use ph_extensions::{NodePlugin, PluginServices};
@@ -190,8 +190,7 @@ impl Pipeline {
             let (package, index) = available
                 .get(module)
                 .with_context(|| format!("missing approved plugin module {module}"))?;
-            let options = provision.options(&package.name, "plugin")?;
-            let mut entry = PackageEntry::approved(package.clone(), *index)?;
+            let (mut entry, options) = provision.entry(package, *index)?;
             if let Some(settings) = settings {
                 entry = entry.plugin_config(settings)?;
             }

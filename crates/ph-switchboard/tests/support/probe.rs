@@ -30,6 +30,7 @@ impl Probe {
             env: vec![],
         })
     }
+    #[allow(dead_code)]
     pub fn env(&mut self, name: &str, value: &str) {
         self.env.push((name.into(), value.into()));
     }
@@ -52,9 +53,14 @@ impl Probe {
             let prefix = name.replace(|c: char| !c.is_ascii_alphanumeric(), "");
             let options = match *kind {
                 "piece" => json!({"name": name, "version": "1.0.0"}),
-                _ => {
-                    json!({"name": format!("{prefix}{export}"), "prefix": prefix, "intervalMs": 200})
-                }
+                "plugin" => json!({}),
+                _ => json!({
+                    "name": format!("{prefix}{export}"),
+                    "prefix": prefix,
+                    "factory": *kind == "processor",
+                    "intervalMs": 200,
+                    "config": {"notes": !self.settings["node"]["drives"].is_null()},
+                }),
             };
             package.extensions.push(ExtensionEntry {
                 kind: (*kind).into(),
@@ -135,6 +141,7 @@ impl Server {
         Ok(request.send().await?.json().await?)
     }
     /// Run one action of the probe subgraph of `@team/<package>`.
+    #[allow(dead_code)]
     pub async fn ask(&self, package: &str, action: &str, input: &str) -> Result<Value> {
         let field = format!("team{package}");
         let input = Value::from(input);
@@ -175,6 +182,7 @@ pub fn lines(path: &Path) -> Vec<Value> {
     complete.collect()
 }
 
+#[allow(dead_code)]
 pub async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
     let started = Instant::now();
     while !done() {

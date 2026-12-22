@@ -167,8 +167,7 @@ impl Packages {
     async fn stage(&self, package: Arc<VerifiedPackage>) -> Result<Running> {
         let mut running = Running::default();
         for index in 0..package.extensions.len() {
-            let entry = PackageEntry::approved(package.clone(), index)?;
-            let options = self.0.provision.options(&package.name, entry.kind())?;
+            let (entry, options) = self.0.provision.entry(&package, index)?;
             match entry.kind() {
                 "subgraph" => running
                     .graphs

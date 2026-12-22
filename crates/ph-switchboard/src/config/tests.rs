@@ -309,6 +309,7 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
         ("BASE_PATH", "/app", vec![]),
         ("CREATE_SIGNATURE_POLICY", "v2-required", vec![]),
         ("CREDENTIAL_VERIFICATION_CACHE_TTL_MS", "5", vec![renown]),
+        ("DATABASE_URL", "postgres://db", vec![]),
         ("DEFAULT_PROTECTION", "false", vec![]),
         ("DOCUMENT_MODEL_SUBGRAPHS_ENABLED", "false", vec![]),
         ("DOCUMENT_PERMISSIONS_ENABLED", "true", vec![auth]),

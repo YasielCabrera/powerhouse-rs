@@ -55,6 +55,62 @@ async fn a_slow_call_ends_alone_and_a_stuck_process_starts_again() -> Result<()>
 }
 
 #[tokio::test]
+async fn the_default_limit_names_the_package_before_the_request_ends() -> Result<()> {
+    let mut probe = probe()?;
+    probe.settings["server"]["requestSeconds"] = json!(3);
+    let server = probe.start()?;
+    let late = refused(&server, "wait", "60000").await?;
+    ensure!(late["extensions"]["code"] == "TIMEOUT", "{late}");
+    let expected = "@team/probe did not answer in 2.7 seconds";
+    ensure!(server.log().contains(expected), "{}", server.log());
+    server.stop()
+}
+
+#[tokio::test]
+async fn a_late_transaction_does_not_block_the_next_call() -> Result<()> {
+    let mut probe = probe()?;
+    probe.settings["extensionLimits"] = json!({"callSeconds": 2});
+    let server = probe.start()?;
+    // The first call also starts the database, which can take longer.
+    until_ready(&server).await?;
+    let late = refused(&server, "hold", "").await?;
+    ensure!(late["extensions"]["code"] == "TIMEOUT", "{late}");
+    ensure!(server.ask("probe", "together", "3").await? == 3);
+    // The rest of the transaction must not run on its own.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    ensure!(server.ask("probe", "held", "").await? == false);
+    server.stop()
+}
+async fn until_ready(server: &Server) -> Result<()> {
+    for _ in 0..10 {
+        if server.ask("probe", "together", "1").await.is_ok() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no database: {}", server.log())
+}
+
+#[tokio::test]
+async fn a_message_and_a_processor_have_limits() -> Result<()> {
+    let mut probe = probe()?;
+    probe.settings["node"]["drives"] = json!([{"slug": "work", "name": "Work"}]);
+    probe.settings["extensionLimits"] =
+        json!({"processorSeconds": 1, "maxMessageBytes": 1024 * 1024});
+    probe.package("@team/slow", &[("processor", "badProcessor")])?;
+    let server = probe.start()?;
+    let text = server.ask("probe", "text", "900000").await?;
+    ensure!(text.as_str().is_some_and(|text| text.len() == 900_000));
+    let large = refused(&server, "text", "1100000").await?;
+    ensure!(!large.is_null(), "the answer is over the limit");
+    ensure!(server.ask("probe", "text", "1").await? == "x");
+    until("the processor has no limit", || {
+        server.log().contains("processor deadline of ")
+    })
+    .await?;
+    server.stop()
+}
+
+#[tokio::test]
 async fn a_plugin_survives_a_slow_route() -> Result<()> {
     let mut probe = Probe::new()?;
     probe.settings["extensionLimits"] = json!({"callSeconds": 1});
