@@ -283,14 +283,22 @@ async fn online_maintenance_obeys_auth_cancellation_priority_and_retention() -> 
             .count(),
         1
     );
-    g.query(reclaim).await?;
-    let compact = until(
-        &g,
-        "{inspectionKeyframeReclaim{state durationMs tableBytesBefore tableBytesAfter message}}",
-        "inspectionKeyframeReclaim",
-        |r| r["state"] != "running",
-    )
-    .await?;
+    // A reader that is still active makes the answer "busy", and the operator
+    // tries again.
+    let mut compact = Value::Null;
+    for _ in 0..10 {
+        g.query(reclaim).await?;
+        compact = until(
+            &g,
+            "{inspectionKeyframeReclaim{state durationMs tableBytesBefore tableBytesAfter message}}",
+            "inspectionKeyframeReclaim",
+            |r| r["state"] != "running",
+        )
+        .await?;
+        if compact["state"] != "busy" {
+            break;
+        }
+    }
     assert_eq!(compact["state"], "done", "{compact}");
     assert_eq!(r.store().feed(0, 512).await?, log);
     assert_eq!(r.verify_projections().await?, 2);
