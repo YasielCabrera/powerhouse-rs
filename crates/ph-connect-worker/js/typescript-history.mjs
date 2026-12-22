@@ -67,6 +67,8 @@ const driveTypes = ["powerhouse/document-drive", "powerhouse/reactor-drive"];
 // Why Rust cannot hold this document, or undefined.
 function refusal(type, branches, models, place) {
   const known = models.filter((model) => model.id === type);
+  if (!known.length && type === "powerhouse/document-model")
+    return "It is the design of a document model. Only the TypeScript version can open it.";
   if (!known.length) return `${place} has no document model for this type.`;
   for (const scopes of branches.values()) {
     const created = scopes.get("document")?.[0];

@@ -141,9 +141,15 @@ try {
   );
   assert.deepEqual(
     Object.keys(reasons).sort(),
-    [...[ids.memo, ids.earlier, ids.broken, ids.dependent]].sort(),
+    [...[ids.memo, ids.earlier, ids.design, ids.broken, ids.dependent]].sort(),
   );
   assert.match(reasons[ids.memo], /no document model/);
+  assert.match(reasons[ids.design], /design of a document model/);
+  const design = plan.skipped.find(({ id }) => id === ids.design);
+  assert.deepEqual(
+    [design.name, design.type],
+    ["Invoice", "powerhouse/document-model"],
+  );
   assert.match(reasons[ids.broken], /differs from the original/);
   assert.match(reasons[ids.dependent], /differs from the original/);
   assert.match(reasons[ids.earlier], /earlier document format/);

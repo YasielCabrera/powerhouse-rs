@@ -317,6 +317,7 @@ if (profiles.has("interop")) {
     "desktop-import.mjs",
     "server-import.mjs",
     "earlier-protocol.mjs",
+    "design-documents.mjs",
     "mcp.mjs",
     "import.mjs",
     "registry.mjs",
