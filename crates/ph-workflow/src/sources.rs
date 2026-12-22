@@ -3,7 +3,8 @@
 //! items a hook returns are committed together with the values it stored, so a
 //! crash neither loses an item nor starts it twice.
 use crate::{
-    CORE, Definition, Engine, Failure, Parent, Result, Run, Schedule, Secret, Services, Trigger, Value, Workflow, digest,
+    CORE, Definition, Engine, Failure, Parent, Result, Run, Schedule, Secret, Services, Trigger,
+    Value, Workflow, digest,
     engine::pause,
     json,
     links::random_token,

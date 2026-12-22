@@ -577,6 +577,12 @@ If you remove a workflow, its unfinished runs stop. An administrator still sees 
 
 Runs from versions that did not store definitions continue only while the installed definition is the one they started with. After an edit, the log names each such run at a start and every hour. Cancel it. It does not hold up the other runs of a `QUEUE` workflow.
 
+### Rerun a failed workflow run
+
+A rerun uses the current definition and does not repeat a step that succeeded, unless the step changed. A step counts as changed if its piece, version, action, `config`, connection or resolved `propertySettings` differ. A new name, timeout or retry does not count. A changed value that the `config` only refers to does not count either, such as a workflow variable or the output of an earlier step. Steps that only read run again.
+
+A loop goes over its items again. A step in it is not repeated if the item, the connections between the steps of the loop, and the step itself are the same.
+
 ## Inspect, retry and replay processors
 
 A processor that throws stops at the failed batch and stays stopped after a restart. Only the deletion of a drive is tried again by each new start. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.

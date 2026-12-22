@@ -527,7 +527,7 @@ impl Engine {
                     Err(e) => refused = Some(Failure::new("ExpressionError", e.to_string())),
                 }
             }
-            let hash = digest(&(step, &input, &state.run.revision))?;
+            let hash = crate::replay::fingerprint(d, step)?;
             let mut entry = StepRecord {
                 step_id: step.id.clone(),
                 piece_name: step.piece_name.clone(),
@@ -548,23 +548,23 @@ impl Engine {
                 config_hash: hash,
                 idempotency_key: key,
             };
+            let repeats = !skip && !step.is_core("loop") && effect != Effect::Read;
+            let old = match previous.filter(|_| repeats) {
+                Some(previous) => state.repeats(previous, step, &entry)?,
+                None => None,
+            };
             if skip {
                 entry.status = StepStatus::Skipped;
                 entry.port = active.then(|| "next".into());
+            } else if let Some(old) = old {
+                entry.status = StepStatus::Replayed;
+                entry.output = old.output.clone();
+                entry.port = old.port.clone();
             } else if let Some(failure) = refused {
                 entry.status = StepStatus::Failed;
                 entry.port = Some("error".into());
                 entry.error = Some(failure.message);
                 entry.error_name = Some(failure.name);
-            } else if !step.is_core("loop")
-                && effect != Effect::Read
-                && let Some(old) = previous.and_then(|p| p.steps.iter().find(|r| r.path == path))
-                && old.config_hash == entry.config_hash
-                && matches!(old.status, StepStatus::Succeeded | StepStatus::Replayed)
-            {
-                entry.status = StepStatus::Replayed;
-                entry.output = old.output.clone();
-                entry.port = old.port.clone();
             }
             let i = state.run.steps.len();
             let invoke = entry.status == StepStatus::Running;

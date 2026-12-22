@@ -500,9 +500,7 @@ async fn a_queue_goes_on_after_an_edit() -> Result<()> {
 async fn a_run_of_an_earlier_version_continues_and_then_keeps_its_definition() -> Result<()> {
     let store = memory();
     let first = approval("old", json!({}));
-    let run = open(&store, &[&first])?
-        .run("flow", "a", json!({}))
-        .await?;
+    let run = open(&store, &[&first])?.run("flow", "a", json!({})).await?;
     forget_definitions(&store).await?;
     let scheduler = Scheduler::start(&open(&store, &[&first])?);
     until("the definition to be stored", async || {
@@ -517,5 +515,106 @@ async fn a_run_of_an_earlier_version_continues_and_then_keeps_its_definition() -
         .await?;
     let done = engine.drive(&run.id).await?;
     assert_eq!(done.step("result").unwrap().output["value"], "old");
+    Ok(())
+}
+
+/// Step `a`, a loop over the payload's rows, then step `b`, which can fail.
+fn steps_to_rerun(a: &str, body: &str, b: &str) -> Workflow {
+    flow(
+        vec![
+            step("a", "work", json!({"value":a})),
+            step("each", "loop", json!({"items":"{{trigger.payload.rows}}"})),
+            step("item", "work", json!({"value":body})),
+            step("other", "work", json!({"value":"other"})),
+            step("b", "assert", json!({"value":b})),
+        ],
+        vec![
+            edge("a", "each", "next"),
+            edge("each", "item", "each"),
+            edge("each", "other", "each"),
+            edge("each", "b", "next"),
+        ],
+        json!({}),
+    )
+}
+/// Fail `first` at step `b`, rerun it as `second`, and count the calls of the
+/// rerun. The statuses are of steps `a`, `item` and `other`.
+async fn rerun_as(first: &Workflow, second: &Workflow) -> Result<(usize, [StepStatus; 3], Run)> {
+    let store = memory();
+    let open = |flow: &Workflow, probe: &Probe| {
+        Builder::new(store.clone())
+            .action("example", "1", "work", probe.clone())?
+            .workflow(flow.clone())?
+            .build()
+    };
+    let payload = json!({"rows":["x","y"]});
+    let probe = Probe::default();
+    let failed = open(first, &probe)?.run("flow", "first", payload).await?;
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(probe.0.load(Ordering::SeqCst), 5);
+    let probe = Probe::default();
+    let engine = open(second, &probe)?;
+    let id = engine.rerun(&failed.id, "second").await?.id;
+    let run = engine.drive(&id).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    let status = ["a", "item", "other"].map(|key| run.step(key).unwrap().status);
+    Ok((probe.0.load(Ordering::SeqCst), status, run))
+}
+
+#[tokio::test]
+async fn a_rerun_repeats_only_the_steps_that_changed() -> Result<()> {
+    use StepStatus::{Replayed, Succeeded};
+    let first = steps_to_rerun("1", "item", "");
+    let fixed = steps_to_rerun("1", "item", "fixed");
+    let (calls, status, _) = rerun_as(&first, &fixed).await?;
+    assert_eq!((calls, status), (0, [Replayed; 3]));
+
+    // What only the editor shows, and how often a step is tried.
+    let mut renamed = fixed.clone();
+    renamed.definition.name = Some("Renamed".into());
+    renamed.definition.steps[0].name = Some("Renamed".into());
+    renamed.definition.steps[0].retry = Some(Default::default());
+    let (calls, status, _) = rerun_as(&first, &renamed).await?;
+    assert_eq!((calls, status), (0, [Replayed; 3]));
+
+    let edited = steps_to_rerun("2", "item", "fixed");
+    let (calls, status, run) = rerun_as(&first, &edited).await?;
+    assert_eq!((calls, status), (1, [Succeeded, Replayed, Replayed]));
+    assert_eq!(run.step("a").unwrap().output["value"], "2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rerun_repeats_a_loop_whose_body_changed() -> Result<()> {
+    use StepStatus::{Replayed, Succeeded};
+    let first = steps_to_rerun("1", "item", "");
+    // Another step in the body has its own input, so only that step runs.
+    let edited = steps_to_rerun("1", "edited", "fixed");
+    let (calls, status, _) = rerun_as(&first, &edited).await?;
+    assert_eq!((calls, status), (2, [Replayed, Succeeded, Replayed]));
+
+    // Other edges make it another loop.
+    let mut rewired = steps_to_rerun("1", "item", "fixed");
+    rewired.definition.edges[2] = serde_json::from_value(edge("item", "other", "next"))?;
+    let (calls, status, _) = rerun_as(&first, &rewired).await?;
+    assert_eq!((calls, status), (4, [Replayed, Succeeded, Succeeded]));
+
+    // An iteration replays only for the item that it had.
+    let mut items = steps_to_rerun("1", "item", "fixed");
+    let mut before = first.clone();
+    before.definition.steps[1].config = json!({"items":"{{variables.rows}}"});
+    let rows = |rows: Value| -> Result<Vec<Variable>> {
+        Ok(vec![serde_json::from_value(
+            json!({"key":"rows","value":rows}),
+        )?])
+    };
+    before.definition.variables = rows(json!(["x", "y"]))?;
+    items.definition.steps[1].config = before.definition.steps[1].config.clone();
+    items.definition.variables = rows(json!(["x", "z"]))?;
+    let (calls, _, run) = rerun_as(&before, &items).await?;
+    let at = |path: &str| run.steps.iter().find(|s| s.path == path).unwrap().status;
+    assert_eq!(calls, 2);
+    assert_eq!(at("each[1]/item"), Replayed);
+    assert_eq!(at("each[2]/item"), Succeeded);
     Ok(())
 }
