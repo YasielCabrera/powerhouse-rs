@@ -4,6 +4,63 @@ use std::{
     path::Path,
     process::{Command, Output},
 };
+fn git(dir: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+#[test]
+fn git_ignores_the_signing_key_of_a_new_project() {
+    let root = tempfile::tempdir().unwrap();
+    for template in ["notes", "tracker"] {
+        let name = format!("team-{template}");
+        let run = |dir: &Path, args: &[&str]| {
+            let out = command(dir, args);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {error}");
+        };
+        run(root.path(), &["new", "--template", template, &name]);
+        let project = root.path().join(&name);
+        assert!(git(&project, &["init", "-q"]).status.success());
+        // The template alone protects the key, before a command creates it.
+        for key in [
+            ".powerhouse/app-key.der",
+            ".powerhouse-desktop/app-key.der",
+            ".ph/run/host.json",
+        ] {
+            let ignored = git(&project, &["check-ignore", key]).status.success();
+            assert!(ignored, "{template}: {key}");
+        }
+        run(&project, &["identity", "status"]);
+        assert!(project.join(".powerhouse/app-key.der").is_file());
+        // `cargo test` creates the lock file. A project commits it.
+        fs::write(project.join("Cargo.lock"), "").unwrap();
+        let status = git(
+            &project,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        let status = String::from_utf8(status.stdout).unwrap();
+        assert!(!status.contains(".powerhouse/"), "{status}");
+        for file in [
+            ".cargo/config.toml",
+            ".gitignore",
+            "Cargo.lock",
+            "powerhouse.config.json",
+        ] {
+            assert!(status.contains(&format!("?? {file}\n")), "{file}: {status}");
+        }
+    }
+}
+fn command(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("PH_DATA_DIR")
+        .output()
+        .unwrap()
+}
 fn invoke(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ph-rs"))
         .arg("--data-dir")
@@ -62,6 +119,7 @@ fn restart_apply_restore_and_verify() {
     fs::write(backup.join("store.json"), source).unwrap();
     let report = ph(&dest, &["restore", path]);
     assert_eq!(report["sameIdentity"], false);
+    assert_eq!(fs::read(dest.join(".gitignore")).unwrap(), b"*\n");
     assert_eq!(ph(&dest, &["doctor"])["head"], info["head"]);
     assert_eq!(ph(&dest, &["get", id])["state"], doc["state"]);
     let archive = root.path().join("sprint.phzip");

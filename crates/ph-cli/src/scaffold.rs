@@ -10,14 +10,15 @@ use std::{
 /// The generated binaries start the same servers as this workspace.
 const STACK: &str = include_str!("../../../.cargo/config.toml");
 
+/// Build output, and the data directories that a command of the project can
+/// create. Those hold signing keys.
+const IGNORED: &str = include_str!("../templates/gitignore.in");
+
 const TEMPLATES: &[(&str, &str)] = &[
     (".cargo/config.toml", STACK),
     ("Cargo.toml", include_str!("../templates/Cargo.toml.in")),
     ("README.md", include_str!("../templates/README.md.in")),
-    (
-        ".gitignore",
-        "/target/\n/dist/\n/*.tgz\n/.notes/\n/.server/\n",
-    ),
+    (".gitignore", IGNORED),
     ("cases/note.json", include_str!("../templates/note.json.in")),
     ("src/lib.rs", include_str!("../templates/lib.rs.in")),
     (
@@ -94,10 +95,7 @@ const TRACKER: &[(&str, &str)] = &[
     source!("src/bin/tracker.rs"),
     source!("src/bin/service.rs"),
     ("README.md", include_str!("../templates/tracker.md.in")),
-    (
-        ".gitignore",
-        "/target/\n/dist/\n/*.tgz\n/.tracker/\n/.server/\n/.second/\n",
-    ),
+    (".gitignore", IGNORED),
 ];
 
 const KEYWORDS: &str = "as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while abstract become box do final macro override priv try typeof unsized virtual yield";

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -228,6 +229,8 @@ impl Config {
         );
         Ok(())
     }
+    /// Create the data directory if it is missing. Git ignores a new one,
+    /// because it holds signing keys.
     pub fn directory(&self) -> Result<()> {
         if !self.memory && !self.data_dir.exists() {
             let mut dir = std::fs::DirBuilder::new();
@@ -238,6 +241,12 @@ impl Config {
                 dir.mode(0o700);
             }
             dir.create(&self.data_dir)?;
+            match std::fs::File::create_new(self.data_dir.join(".gitignore")) {
+                Ok(mut file) => file.write_all(b"*\n")?,
+                // Another process created the directory at the same time.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(())
     }
