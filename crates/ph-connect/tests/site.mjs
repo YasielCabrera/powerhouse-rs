@@ -75,6 +75,7 @@ async function start(path = authority) {
     origin ? new URL(origin).port : "0",
     "--data-dir",
     store,
+    "--examples",
   ];
   if (path) args.push("--config", path);
   if (inventory)

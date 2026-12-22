@@ -1,6 +1,6 @@
 //! Map the public Switchboard environment onto the same typed settings
 //! used by files and builders. Never serialize provider or gate credentials.
-use super::{AccessMode, AuthorizationPolicy as Policy, Config};
+use super::{AccessMode, AuthorizationPolicy as Policy, Config, check_origin, with_scheme};
 use anyhow::{Context, Result, ensure};
 
 type Read<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -22,7 +22,12 @@ const IGNORED: &[(&[&str], &str)] = &[
         "it selects the TypeScript read-model database. Rust keeps views with the Reactor. Set PH_REACTOR_DATABASE_URL or PH_SWITCHBOARD_DATABASE_URL to use PostgreSQL",
     ),
     (
-        &["DYNAMIC_MODEL_LOADING", "PH_REGISTRY_PACKAGES"],
+        &[
+            "DYNAMIC_MODEL_LOADING",
+            "PH_PACKAGES",
+            "PH_REGISTRY_PACKAGES",
+            "PH_REGISTRY_URL",
+        ],
         "models come from approved manifests. List them in node.packages or node.catalog",
     ),
     (&["PH_DEFAULT_DRIVE_TYPE"], "declare drives in node.drives"),
@@ -31,6 +36,8 @@ const IGNORED: &[(&[&str], &str)] = &[
             "GATEWAY_ADAPTER",
             "PH_HOST_VALIDATION",
             "REACTOR_LEGACY_PROCESSOR_IDS",
+            "FEATURE_PLUGIN_HOST_ENABLED",
+            "FEATURE_UNIFORM_RUNNERS_ENABLED",
         ],
         "it configures a TypeScript component",
     ),
@@ -86,16 +93,80 @@ const IGNORED: &[(&[&str], &str)] = &[
             "PH_PROCESSOR_TIMING_LOG_MS",
             "PH_PROCESSOR_SLOW_BATCH_MS",
             "PH_MEMORY_TELEMETRY",
+            "PH_MEMORY_TELEMETRY_CONSOLE",
+            "PH_MEMORY_TELEMETRY_CONSOLE_INTERVAL_MS",
+            "PH_MEMORY_TELEMETRY_FILE",
+            "PH_MEMORY_TELEMETRY_FILE_KEEP",
+            "PH_MEMORY_TELEMETRY_FILE_MAX_MB",
+            "PH_MEMORY_TELEMETRY_INTERVAL_MS",
+            "PH_MEMORY_TELEMETRY_OUTPUT",
+            "PH_MEMORY_TELEMETRY_RING",
+            "PH_MEMORY_TELEMETRY_WINDOW_MIN",
+            "PH_MEMORY_TELEMETRY_WORKERS",
             "PH_HEAP_SNAPSHOT_DIR",
         ],
         "use /metrics or PH_OTEL_ENDPOINT",
     ),
     (
         &[
+            "SENTRY_DSN",
+            "SENTRY_ENV",
+            "SENTRY_RELEASE",
+            "SENTRY_TRACES_SAMPLE_RATE",
+            "SENTRY_TRACING_ENABLED",
+        ],
+        "this server does not report errors to Sentry. Collect its log from stderr",
+    ),
+    (
+        &["ENABLE_TRACING", "TEMPO_ENDPOINT"],
+        "PH_OTEL_ENDPOINT exports traces together with metrics",
+    ),
+    (
+        &["OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG"],
+        "set telemetry.sampleRatio in the --config file",
+    ),
+    (
+        &["TENANT_ID"],
+        "telemetry has no tenant attribute. Use OTEL_SERVICE_NAME to tell servers apart",
+    ),
+    (
+        &[
+            "PYROSCOPE_APPLICATION_NAME",
+            "PYROSCOPE_HEAP_ENABLED",
+            "PYROSCOPE_PASSWORD",
+            "PYROSCOPE_SERVER_ADDRESS",
+            "PYROSCOPE_USER",
+            "PYROSCOPE_WALL_ENABLED",
+        ],
+        "this server has no Pyroscope profiler",
+    ),
+    (
+        &["SKIP_DB_MIGRATIONS"],
+        "database migrations always run at startup",
+    ),
+    (
+        &["ADMIN_USERS"],
+        "it does not make anyone an administrator. Use ADMINS",
+    ),
+    (
+        &["ALLOW_INSECURE_SKIP_CREDENTIAL_VERIFICATION"],
+        "credentials are always verified",
+    ),
+    (
+        &["PH_SECRETS_MASTER_KEY"],
+        "PH_WORKFLOWS_SECRETS_MASTER_KEY replaces it",
+    ),
+    (
+        &[
             "PH_PGLITE_IN_MEMORY",
             "PH_PGLITE_FSYNC",
             "PH_PGLITE_WORKERS",
+            "PH_PGLITE_WORKER_MEMORY_MB",
             "PH_PGLITE_VACUUM_FULL",
+            "PH_PGLITE_VACUUM_FULL_ABOVE_MB",
+            "PH_PGLITE_VACUUM_FULL_MAX_DEFER_MS",
+            "PH_PGLITE_VACUUM_FULL_QUIET_MS",
+            "PGLITE_FLUSH_INTERVAL_MS",
             "PH_MIGRATE_PGLITE",
             "PH_FORCE_PG_VERSION",
         ],
@@ -138,7 +209,7 @@ pub(super) fn renown(read: Read<'_>) -> Result<(Option<String>, Option<String>)>
             None => Ok((url("RENOWN_URL"), None)),
         },
         other => anyhow::bail!(
-            "RENOWN_SOURCE={other} is unsupported here. Set node.renownDirectory to host credentials on this server"
+            "RENOWN_SOURCE={other} is unsupported here, also as auth.renown.source in powerhouse.config.json. Set node.renownDirectory to host credentials on this server"
         ),
     }
 }
@@ -205,6 +276,13 @@ fn workflow_limits(limits: &mut ph_workflow::Limits, read: Read<'_>) -> Result<(
 }
 
 pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
+    // The name before PH_WORKFLOWS_SECRETS_MASTER_KEY. Without this check the
+    // server would encrypt secrets with a key that the operator did not choose.
+    ensure!(
+        read("PH_SECRETS_MASTER_KEY").is_none()
+            || read("PH_WORKFLOWS_SECRETS_MASTER_KEY").is_some(),
+        "PH_SECRETS_MASTER_KEY is no longer read. Rename it to PH_WORKFLOWS_SECRETS_MASTER_KEY"
+    );
     if let Some(count) = positive(read, "REACTOR_DB_POOL_SIZE_HOST")? {
         config.node.postgres_connections = Some(count.try_into()?);
     }
@@ -270,12 +348,21 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     if let Some(prefix) = read("BASE_PATH") {
         config.server.prefix = prefix.trim_end_matches('/').into();
     }
-    if let Some(path) = read("PH_SWITCHBOARD_PUBLIC_URL")
-        .or_else(|| read("PUBLIC_URL"))
-        .or_else(|| read("RENDER_EXTERNAL_URL"))
-        .or_else(|| read("HEROKU_APP_DEFAULT_DOMAIN_NAME").map(|host| format!("https://{host}")))
-    {
-        config.server.public_url = Some(path.trim_end_matches('/').into());
+    let origin = [
+        "PH_SWITCHBOARD_PUBLIC_URL",
+        "PUBLIC_URL",
+        "RENDER_EXTERNAL_URL",
+        "HEROKU_APP_DEFAULT_DOMAIN_NAME",
+    ]
+    .into_iter()
+    .find_map(|name| Some((name, read(name)?)));
+    if let Some((name, value)) = origin {
+        let origin = with_scheme(&value);
+        check_origin(name, &origin)?;
+        config.server.public_url = Some(origin);
+    }
+    if let Some(calls) = positive(read, "PH_INSPECTION_CALLS_PER_MINUTE")? {
+        config.server.inspection_calls_per_minute = calls.try_into()?;
     }
     if let Some(enabled) = boolean(read, "INSPECTION_ADMIN_ENABLED")? {
         config.server.inspection_admin = enabled;

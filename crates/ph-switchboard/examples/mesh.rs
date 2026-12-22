@@ -182,6 +182,7 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
 async fn main() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.data_dir = dir.path().to_owned();
     cfg.server.port = 0;
     cfg.node.document_drive = std::env::args().any(|v| v == "--document-drive");

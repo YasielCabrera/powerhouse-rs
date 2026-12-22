@@ -88,6 +88,9 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn project(&self) -> &Path {
+        &self.control.project
+    }
     fn load(&self) -> Result<(Export, Deployment)> {
         let root = self.control.root()?;
         let export = if self.host.ends_with(".json") {
@@ -199,15 +202,33 @@ impl Run {
             let mut cfg = config(server, &[])?;
             // The launch record owns the listening address, site and data root.
             // Apply the same policy and service settings as a standalone server.
-            cfg.apply_environment(|key| match key {
+            // The host file wins over `.env`, and both win over the project file.
+            let environment = |key: &str| match key {
                 "PORT"
                 | "PH_SWITCHBOARD_PORT"
                 | "PH_USER_DATA_DIR"
                 | "PH_SWITCHBOARD_HOST"
                 | "PH_CONNECT_BUNDLE"
                 | "PH_CONNECT_SHA256" => None,
-                _ => std::env::var(key).ok().filter(|v| !v.is_empty()),
-            })?;
+                // As in TypeScript, only PH_REACTOR_DATABASE_URL replaces the
+                // storage that a host file names.
+                "PH_SWITCHBOARD_DATABASE_URL" if server.own_variables.contains(&key) => None,
+                _ if server.own_variables.contains(&key)
+                    && options.dotenv.iter().any(|name| name == key) =>
+                {
+                    None
+                }
+                _ => ph_switchboard::dotenv::variable(key),
+            };
+            let renown = cfg.node.renown.is_some();
+            let workflows = cfg.workflow_runtime.is_some() || cfg.host_plugins.is_some();
+            let set = |pointer: &str| match pointer {
+                "/server/port" => true,
+                "/node/renown" => renown,
+                "/workflowRuntime" => workflows,
+                _ => false,
+            };
+            cfg.apply_layers(&self.control.root()?, &set, &environment)?;
             ensure!(
                 site.is_none() || cfg.node.protocol.resolve()? == server.node.protocol.resolve()?,
                 "environment protocol overrides would make the bundled Connect site and Switchboard disagree"

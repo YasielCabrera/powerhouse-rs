@@ -22,6 +22,7 @@ struct Driver {
 impl Driver {
     async fn open(req: &Value) -> Result<(Self, Value)> {
         let mut cfg = Config::default();
+        cfg.node.examples = true;
         cfg.node.data_dir = std::env::var("PH_CASE_STORE")?.into();
         cfg.server.port = 0;
         // Use a shorter real writer lease for the disposable crash test.

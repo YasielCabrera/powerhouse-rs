@@ -1,28 +1,18 @@
 use anyhow::Result;
 use clap::Parser;
-use ph_switchboard::{Builder, Options};
-use std::io::Write;
-use tracing_subscriber::EnvFilter;
+use ph_switchboard::{Builder, Options, dotenv};
+use std::{io::Write, path::Path};
 
-/// `RUST_LOG` selects levels per module. `LOG_LEVEL` is the TypeScript name.
-fn log_filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        match std::env::var("LOG_LEVEL").as_deref() {
-            Ok("verbose") => "trace",
-            Ok(level @ ("debug" | "warn" | "error")) => level,
-            _ => "info",
-        }
-        .into()
-    })
+fn main() -> Result<()> {
+    // SAFETY: the runtime below starts the first threads. The options can
+    // come from the environment, so the file must load before they are read.
+    unsafe { dotenv::load(Path::new("."))? };
+    serve(Options::parse())
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let options = Options::parse();
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(log_filter())
-        .init();
+async fn serve(options: Options) -> Result<()> {
+    ph_switchboard::log("info");
     let app = Builder::new(options.resolve()?).prepare().await?;
     if options.check {
         println!("{}", serde_json::to_string_pretty(&app.status())?);

@@ -97,6 +97,9 @@ pub(super) struct WindowLaunch {
     capture: Option<PathBuf>,
 }
 impl Dev {
+    pub fn project(&self) -> &Path {
+        self.run.project()
+    }
     pub async fn start(&self, options: &crate::Options) -> Result<()> {
         self.run.start_mode(options, Some(self)).await
     }
