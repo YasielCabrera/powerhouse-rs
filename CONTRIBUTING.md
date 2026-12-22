@@ -30,9 +30,11 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
 | Build and test on Windows x64 | The same command and `npm run verify -- rust` on Windows |
 
+A pull request that changes the container image also starts the [container workflow](.github/workflows/container.yml). It is not part of `required`. Run `node scripts/container.mjs` for the same check. It needs Docker.
+
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
-The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
+The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
 
 ## Update the toolchain
 

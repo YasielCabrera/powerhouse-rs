@@ -59,6 +59,7 @@ Add to the project later with `ph-rs generate model`, `editor`, `subgraph` or `p
 | Consume a TypeScript model through typed Rust commands | [Rust bindings](docs/packages.md#generate-rust-bindings) and [typed client](interop/typed-client/main.rs) |
 | Ship a Rust model to Node and browsers | [Export an npm package](docs/packages.md#export-an-npm-package) and [consumer test](interop/npm.mjs) |
 | Host GraphQL, replicate a drive, back up or restore | [Operations guide](docs/operations.md) and [Switchboard](crates/ph-switchboard) |
+| Run a server in a container | [Deployment guide](docs/deployment.md) and [compose file](docker/compose.yml) |
 | Add a runtime or database | [Implementation map](docs/implementation.md) and [portable contracts](contracts/README.md) |
 | Run the compatibility suite | [Qualification guide](docs/qualification.md) and [runner](scripts/verify.mjs) |
 

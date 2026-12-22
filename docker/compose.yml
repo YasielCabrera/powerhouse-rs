@@ -1,0 +1,70 @@
+# A server with PostgreSQL and Connect on one computer. docs/deployment.md
+# describes each setting.
+#   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > docker/.env
+#   docker compose -f docker/compose.yml up --detach --wait
+name: powerhouse
+
+services:
+  switchboard:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: powerhouse-switchboard
+    environment:
+      PH_REACTOR_DATABASE_URL: postgres://powerhouse:${POSTGRES_PASSWORD:?Set it in docker/.env}@postgres:5432/powerhouse
+      # Everybody who reaches the port can read and write until AUTH_ENABLED
+      # is true, so the port below is only open on this computer.
+      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      ADMINS: ${ADMINS:-}
+      PH_ALLOW_PUBLIC_OPEN: "true"
+      PH_SWITCHBOARD_ORIGINS: ${PH_SWITCHBOARD_ORIGINS:-http://localhost:3000}
+      PH_SWITCHBOARD_PUBLIC_URL: ${PH_SWITCHBOARD_PUBLIC_URL:-}
+    # Any variable that is not above. The values above come from docker/.env.
+    env_file:
+      - path: switchboard.env
+        required: false
+    ports:
+      - "127.0.0.1:${SWITCHBOARD_PORT:-4001}:4001"
+    volumes:
+      - data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    # Requests and then background work get server.drainSeconds each, 30 by
+    # default. Most stops take less than a second.
+    stop_grace_period: 75s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  connect:
+    image: cr.vetra.io/powerhouse-inc-powerhouse/connect:v6.3.0-dev.30
+    environment:
+      PH_CONNECT_CONFIG_JSON: >-
+        {"connect":{"drives":{"defaultDrives":[{"url":"${PH_SWITCHBOARD_PUBLIC_URL:-http://localhost:4001}","name":null,"icon":null}]}}}
+    ports:
+      - "127.0.0.1:${CONNECT_PORT:-3000}:3001"
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: powerhouse
+      POSTGRES_DB: powerhouse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set it in docker/.env}
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --host 127.0.0.1 --username powerhouse"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  data:
+  postgres:

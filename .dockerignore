@@ -1,0 +1,15 @@
+# The build needs only the Rust sources. A new folder stays out until it is
+# listed here, so that local data and secrets never reach an image.
+*
+!.cargo
+!Cargo.lock
+!Cargo.toml
+!LICENSE
+!crates
+!docker
+!examples
+!src
+**/node_modules
+**/target
+**/.env
+**/*.env

@@ -461,6 +461,18 @@ fn the_otlp_endpoint_of_typescript_turns_on_export() -> Result<()> {
 }
 
 #[test]
+fn an_open_server_on_a_network_address_needs_a_confirmation() {
+    let host = ("PH_SWITCHBOARD_HOST", "0.0.0.0");
+    let check = |pairs: &[(&str, &str)]| environment(pairs).map(|_| ());
+    let error = format!("{:#}", check(&[host]).unwrap_err());
+    assert!(error.contains("PH_ALLOW_PUBLIC_OPEN=true"), "{error}");
+    assert!(check(&[host, ("PH_ALLOW_PUBLIC_OPEN", "false")]).is_err());
+    check(&[host, ("PH_ALLOW_PUBLIC_OPEN", "true")]).unwrap();
+    check(&[host, ("AUTH_ENABLED", "true"), ("ADMINS", ADMIN)]).unwrap();
+    assert!(check(&[("PH_ALLOW_PUBLIC_OPEN", "yes")]).is_err());
+}
+
+#[test]
 fn the_environment_wins_over_the_model_limits_of_the_file() -> Result<()> {
     let mut config: Config = serde_json::from_value(serde_json::json!({"node": {
         "limits": {"maxActions": 90},
