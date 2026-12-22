@@ -2,6 +2,7 @@ use crate::{
     Change, Document, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, JOB, Job, JobStatus, MAX_TRIES,
     PROJECT, Reactor, VIEW,
     admission::check_signature,
+    check::{SavedRows, rebuilt_through},
     conflict,
     execution::Head,
     links::{ChangedEdges, Published, difference},
@@ -11,11 +12,13 @@ use crate::{
 };
 use ph_wire::Fault;
 
-const REBUILDS: &str = "rebuilds";
+/// The last ordinal whose saved hashes an earlier reducer could have written.
+/// Its revision counts the rebuilds.
+pub(crate) const REBUILDS: &str = "rebuilds";
 use anyhow::{Context, Result};
 use ph_store::{Commit, StoreError, Stream};
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 impl Reactor {
     /// Bring the documents up to date with the operations already written.
@@ -234,6 +237,7 @@ impl Reactor {
                 check_signature(key, &op.action, None)?;
             }
             let mut batch = Commit::default();
+            let saved = SavedRows::read(&log);
             let (p, mut head) = self.derive(key, log, &mut batch).await?;
             self.move_accounts(&old, &mut batch).await?;
             self.aliases(&mut batch, key, Some(&old), &head).await?;
@@ -241,6 +245,12 @@ impl Reactor {
                 self.purge_keyframes(key, &mut batch).await?;
             }
             head.index_references(&mut batch, false);
+            let (marked, through) = self.record::<Value>(SETTINGS, REBUILDS).await?;
+            let through = if saved.reducer_changed(&old.document, &p) {
+                self.store().head().await?
+            } else {
+                rebuilt_through(through.as_ref()).min(self.store().head().await?)
+            };
             let slot = key.storage_key();
             let (view_rev, previous) = self.published(&slot).await?;
             let mut previous = previous.map(|view| (view.document, view.links));
@@ -262,9 +272,10 @@ impl Reactor {
             batch
                 .guard(HEAD, &slot, rev)
                 .guard(VIEW, &slot, view_rev)
+                .guard(SETTINGS, REBUILDS, marked)
                 .put(HEAD, &slot, json!(head))
                 .put(VIEW, &slot, Published::value(&head.document, head.links)?)
-                .put(SETTINGS, REBUILDS, json!(true));
+                .put(SETTINGS, REBUILDS, json!(through));
             if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
                 && key.branch == "main"
             {
@@ -281,73 +292,6 @@ impl Reactor {
         }
         Err(over_limit())
     }
-    /// Offline consistency check for operators. Compare all branches and scopes
-    /// including deleted and protected documents, without exposing their data
-    /// through a filtered client view or repairing mismatches as a side effect.
-    pub async fn verify_projections(&self) -> Result<usize> {
-        let heads = self.entries(HEAD).await?;
-        let mut remaining: BTreeSet<_> = self
-            .entries(VIEW)
-            .await?
-            .into_iter()
-            .map(|e| e.key)
-            .collect();
-        let mut history_keys = BTreeSet::new();
-        let mut after = 0;
-        loop {
-            let page = self.store().feed(after, 512).await?;
-            if page.is_empty() {
-                break;
-            }
-            for event in page {
-                let row = crate::event_row(&event)?;
-                let key = row.context.key();
-                check_signature(&key, &row.operation.action, None)?;
-                history_keys.insert(key.storage_key());
-                after = event.ordinal;
-            }
-        }
-        let count = heads.len();
-        let mut links = BTreeMap::new();
-        for entry in heads {
-            let current: Head = serde_json::from_value(entry.value)?;
-            let key = current.document.key();
-            anyhow::ensure!(
-                key.storage_key() == entry.key
-                    && remaining.remove(&entry.key)
-                    && history_keys.remove(&entry.key),
-                "missing projection or history: {key:?}"
-            );
-            let mut current = current;
-            anyhow::ensure!(
-                self.link(&mut current.document, current.links).await?,
-                "missing links: {key:?}"
-            );
-            let (_, published) = self.linked_view(&entry.key).await?;
-            let replayed = self.replay(&key).await?;
-            let replay = replayed.document;
-            anyhow::ensure!(
-                self.keyframe_issues(&key).await?.is_empty(),
-                "invalid keyframes: {key:?}"
-            );
-            anyhow::ensure!(
-                replay == current.document,
-                "head differs from replay: {key:?}"
-            );
-            anyhow::ensure!(
-                published.as_ref() == Some(&replay),
-                "read view differs from replay: {key:?}"
-            );
-            links.insert(entry.key, (replay.without_links(), replayed.links));
-        }
-        self.verify_links(links).await?;
-        anyhow::ensure!(
-            remaining.is_empty() && history_keys.is_empty(),
-            "orphaned projection or history"
-        );
-        Ok(count)
-    }
-
     pub async fn rebuild_all(&self) -> Result<usize> {
         let mut keys = Vec::new();
         for entry in self.entries(HEAD).await? {

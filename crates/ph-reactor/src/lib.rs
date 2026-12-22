@@ -8,6 +8,8 @@ mod admission;
 mod catalog;
 pub use catalog::ModelUpdate;
 mod batch;
+mod check;
+pub use check::{Check, Problem};
 mod client;
 mod compaction;
 pub use compaction::Compaction;

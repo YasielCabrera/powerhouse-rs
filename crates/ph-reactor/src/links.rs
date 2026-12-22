@@ -96,7 +96,8 @@ pub(crate) struct Published {
 }
 impl Published {
     pub fn parse(mut value: Value) -> Result<Self> {
-        let links = serde_json::from_value(value["links"].take())?;
+        let links =
+            serde_json::from_value(value.get_mut("links").map(Value::take).unwrap_or_default())?;
         Ok(Self {
             document: serde_json::from_value(value)?,
             links,
@@ -605,14 +606,17 @@ impl Reactor {
         batch.delete(INCOMING, key);
     }
 
-    /// Compare the entries and both indexes with a replay of every document.
-    pub(crate) async fn verify_links(
+    /// Compare both indexes with the replay of the documents. The result names
+    /// the documents with wrong entries. `unread` are the ones without a replay,
+    /// so nothing is known about their entries.
+    pub(crate) async fn differing_links(
         &self,
-        expected: BTreeMap<String, (Document, Vec<Link>)>,
-    ) -> Result<()> {
+        replayed: &BTreeMap<String, (Document, Vec<Link>)>,
+        unread: &BTreeSet<String>,
+    ) -> Result<BTreeSet<(DocumentKey, &'static str)>> {
         let mut incoming = BTreeMap::new();
         let mut types = BTreeMap::new();
-        for (name, (document, links)) in &expected {
+        for (name, (document, links)) in replayed {
             types.insert(type_key(document), json!(name));
             let mut batch = Commit::default();
             for change in last(links).into_values() {
@@ -624,16 +628,34 @@ impl Reactor {
                 }
             }
         }
-        for (namespace, expected) in [(INCOMING, incoming), (TYPES, types)] {
-            let stored = self.entries(namespace).await?;
-            let stored: BTreeMap<_, _> = stored
-                .into_iter()
-                .filter(|row| namespace == TYPES || row.value.get("edge").is_some())
-                .map(|row| (row.key, row.value))
-                .collect();
-            ensure!(stored == expected, "{namespace} differs from replay");
+        let mut found = BTreeSet::new();
+        for (namespace, label, mut expected) in [
+            (INCOMING, "the index of relationships", incoming),
+            (TYPES, "the index of types", types),
+        ] {
+            let document = |value: &Value| match namespace {
+                TYPES => DocumentKey::from_storage_key(value.as_str().unwrap_or_default()),
+                _ => Ok(serde_json::from_value(value["source"].clone())?),
+            };
+            for row in self.entries(namespace).await? {
+                if namespace == INCOMING && row.value.get("edge").is_none() {
+                    continue;
+                }
+                let expected = expected.remove(&row.key);
+                if expected.as_ref() == Some(&row.value) {
+                    continue;
+                }
+                let owner = document(expected.as_ref().unwrap_or(&row.value))
+                    .unwrap_or_else(|_| DocumentKey::new(&row.key, "unknown"));
+                if !unread.contains(&owner.storage_key()) {
+                    found.insert((owner, label));
+                }
+            }
+            for value in expected.values() {
+                found.insert((document(value)?, label));
+            }
         }
-        Ok(())
+        Ok(found)
     }
 
     /// Convert the records of a version that kept every link inside its

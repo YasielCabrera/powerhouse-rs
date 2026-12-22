@@ -35,13 +35,15 @@ const board = join(root, "board");
 const settings = join(root, "team.json");
 const env = { ...process.env, PH_OLD_DATABASE: url ?? "" };
 const run = async (program, args) => {
-  const { stdout } = await promisify(execFile)(program, args, {
+  const { stdout, stderr } = await promisify(execFile)(program, args, {
     env,
     timeout: 60000,
     maxBuffer: 64 * 1024 * 1024,
   }).catch((error) => {
     throw Error(error.stderr || error.message);
   });
+  // `doctor` compares the hashes of the imported operations.
+  assert.doesNotMatch(stderr, /saved hash/);
   return JSON.parse(stdout);
 };
 const ph = (...args) => run("target/debug/ph-rs", args);

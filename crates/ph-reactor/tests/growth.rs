@@ -229,6 +229,9 @@ async fn earlier() -> Result<(Earlier, Arc<MemoryStore>, Reactor)> {
 async fn an_earlier_store_reads_the_same() -> Result<()> {
     let (fixture, _, r) = earlier().await?;
     assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
+    let check = r.check().await?;
+    check.passed()?;
+    assert!(check.uncertain.is_empty(), "{:?}", check.uncertain);
     Ok(())
 }
 

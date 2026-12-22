@@ -1,3 +1,4 @@
+use crate::check::SavedRows;
 use crate::{
     ACCOUNTS, ConsistencyToken, Document, DocumentKey, GROUP, GROUP_DIRTY, HEAD, History, Job,
     JobStatus, Outcome, Projection, Reactor, ResultSet, SLUG, Targets, admission::Input,
@@ -74,9 +75,12 @@ pub(crate) fn account(event: &Stored) -> Option<&str> {
 }
 
 /// A physical log and the evidence that its replay needs.
+#[derive(Default)]
 pub(crate) struct Log {
     pub history: History,
     pub accounts: SubjectBindings,
+    /// Where each row of a scope is in the log of the store.
+    pub ordinals: BTreeMap<String, Vec<u64>>,
 }
 
 /// Whether this event only repositions an operation the log already holds.
@@ -177,8 +181,7 @@ impl Reactor {
     }
     async fn read_log(&self, key: &DocumentKey, ordinal: u64) -> Result<Log> {
         self.verify_profile().await?;
-        let mut history = History::default();
-        let mut accounts = SubjectBindings::new();
+        let mut log = Log::default();
         let mut after = 0;
         loop {
             let rows = self
@@ -188,19 +191,22 @@ impl Reactor {
             let done = rows.len() < 1024;
             for event in rows {
                 if event.ordinal > ordinal {
-                    return Ok(Log { history, accounts });
+                    return Ok(log);
                 }
                 after = event.ordinal;
                 if let Some(account) = account(&event) {
-                    accounts.insert(event.operation_id.clone(), account.to_owned());
+                    log.accounts
+                        .insert(event.operation_id.clone(), account.to_owned());
                 }
-                history.push(event_row(&event)?.operation)?;
+                log.history.push(event_row(&event)?.operation)?;
+                let ordinals = log.ordinals.entry(event.stream.scope).or_default();
+                ordinals.push(event.ordinal);
                 if after == ordinal {
-                    return Ok(Log { history, accounts });
+                    return Ok(log);
                 }
             }
             if done {
-                return Ok(Log { history, accounts });
+                return Ok(log);
             }
         }
     }
@@ -210,7 +216,9 @@ impl Reactor {
         log: Log,
         batch: &mut Commit,
     ) -> Result<(Projection, Head)> {
-        let Log { history, accounts } = log;
+        let Log {
+            history, accounts, ..
+        } = log;
         let mut referenced = BTreeSet::new();
         let mut last_auth = None;
         for op in history.stream(AUTH) {
@@ -410,6 +418,7 @@ impl Reactor {
             }
         }
         let mut log = self.log(key, previous).await?;
+        let saved = SavedRows::read(&log);
         let history = &mut log.history;
         if let Some(head) = &previous
             && history.revisions() != head.document.revisions
@@ -472,6 +481,10 @@ impl Reactor {
             log.history.push(row.clone())?;
         }
         let (projection, head) = self.derive(key, log, batch).await?;
+        if let Some(previous) = previous {
+            self.note_reducer(key, previous, &saved, &projection, batch)
+                .await?;
+        }
         Ok((delta, projection, head, false))
     }
 

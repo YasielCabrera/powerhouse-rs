@@ -316,7 +316,10 @@ async fn reads_the_same(store: Arc<dyn Store>) -> Result<()> {
     let store = Watched::new(store);
     let r = open(store.clone())?;
     assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
-    assert_eq!(r.verify_projections().await?, fixture.keys.len());
+    let check = r.check().await?;
+    check.passed()?;
+    assert_eq!(check.documents, fixture.keys.len());
+    assert!(check.uncertain.is_empty(), "{:?}", check.uncertain);
     let image = store.export().await?;
     assert_eq!(json!(image.events), json!(fixture.store.events));
     for (key, value) in records(&image, &["reactor.head", "reactor.view"]) {
