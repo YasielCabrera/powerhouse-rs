@@ -1,21 +1,23 @@
 use @CRATE@::{models, processors, subgraphs};
-use ph_switchboard::{Builder, Config};
+use ph_switchboard::{Builder, Config, dotenv};
+use std::path::Path;
+
+fn main() -> anyhow::Result<()> {
+    let folder = Path::new(".");
+    // SAFETY: the runtime of `serve` starts the first threads.
+    unsafe { dotenv::load(folder)? };
+    ph_switchboard::log("warn");
+    // The environment, `.env` and `powerhouse.config.json` set access and more.
+    serve(Config::resolve(folder, None, dotenv::variable)?)
+}
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut config = Config::default();
-    config.node.data_dir = std::env::var_os("PH_DATA_DIR").unwrap_or_else(|| ".server".into()).into();
-    config.node.examples = false;
+async fn serve(mut config: Config) -> anyhow::Result<()> {
+    config.node.data_dir = dotenv::variable("PH_DATA_DIR")
+        .or_else(|| dotenv::variable("PH_USER_DATA_DIR"))
+        .unwrap_or_else(|| ".server".into())
+        .into();
     config.node.document_drive = true;
-    if let Some(bundle) = std::env::var_os("PH_CONNECT_BUNDLE") {
-        config.server.connect = Some(ph_switchboard::Connect {
-            bundle: bundle.into(),
-            sha256: std::env::var("PH_CONNECT_SHA256").ok(),
-        });
-    }
-    if let Ok(port) = std::env::var("PORT") {
-        config.server.port = port.parse()?;
-    }
     let mut builder = Builder::new(config);
     for model in models::all()? {
         builder = builder.model(model)?;
