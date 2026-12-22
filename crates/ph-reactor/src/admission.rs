@@ -9,6 +9,7 @@ use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use web_time::Instant;
 
 /// Implementations look up independent evidence, not an address asserted by
 /// the signer. Failure in strict mode blocks admission before any mutation.
@@ -132,6 +133,15 @@ fn check_created_id(key: &DocumentKey, action: &Action) -> Result<(), SignatureE
 /// signer's credential ended. Storing it again changes nothing, so the host is
 /// not asked twice.
 struct Stored(crate::execution::Log);
+/// What the trust checks of one request already used.
+#[derive(Default)]
+struct Checks {
+    stored: Option<Stored>,
+    /// The time that failed attempts and the pauses after them took.
+    lost: std::time::Duration,
+}
+const FIRST_TRUST_PAUSE: u32 = 100;
+
 impl Stored {
     fn accepted(&self, key: &DocumentKey, action: &Action) -> Option<Option<String>> {
         let id = action.operation_id(key);
@@ -202,13 +212,14 @@ impl Reactor {
     }
 
     /// Ask the host whether a key may sign as the account it names. A host that
-    /// cannot answer now is not a refusal, so the caller can try again.
+    /// cannot answer now is not a refusal. Ask it again for a short time, and
+    /// then let the caller try again. Nothing is accepted without an answer.
     async fn authorize(
         &self,
         key: &DocumentKey,
         action: &Action,
         peer: bool,
-        stored: &mut Option<Stored>,
+        checks: &mut Checks,
     ) -> Result<Option<String>> {
         let Some(trust) = &self.0.trust else {
             return Ok(None);
@@ -216,26 +227,43 @@ impl Reactor {
         let known = |stored: &Option<Stored>| stored.as_ref()?.accepted(key, action);
         // After the first signer that the host does not know, a page of old
         // operations needs no further requests.
-        if let Some(address) = known(stored) {
+        if let Some(address) = known(&checks.stored) {
             return Ok(address);
         }
-        let error = match trust.authorize(action).await {
-            Ok(address) => return Ok(address),
-            Err(error) => error,
-        };
-        if peer && stored.is_none() {
-            *stored = Some(self.stored(key).await?);
-            if let Some(address) = known(stored) {
-                return Ok(address);
+        let mut pause = FIRST_TRUST_PAUSE;
+        loop {
+            let started = Instant::now();
+            let error = match trust.authorize(action).await {
+                Ok(address) => return Ok(address),
+                Err(error) => error,
+            };
+            if peer && checks.stored.is_none() {
+                checks.stored = Some(self.stored(key).await?);
+                if let Some(address) = known(&checks.stored) {
+                    return Ok(address);
+                }
             }
-        }
-        match error.downcast_ref::<IdentityError>() {
-            None | Some(IdentityError::Unavailable) => Err(error),
-            Some(_) => {
+            if !matches!(
+                error.downcast_ref(),
+                None | Some(IdentityError::Unavailable)
+            ) {
                 let reason = "has a key that may not sign as its account";
                 let refused = unauthorized(key, action, reason);
-                Err(self.refuse_signature(key, &action.scope, peer, refused))
+                return Err(self.refuse_signature(key, &action.scope, peer, refused));
             }
+            checks.lost += started.elapsed();
+            if checks.lost >= self.config().trust_retry {
+                tracing::warn!(
+                    document = key.document_id,
+                    "the signer of a write cannot be checked: {error:#}"
+                );
+                let text = "The server cannot check the signer now. Try again later.";
+                return Err(error.context(Fault::TRUST_UNAVAILABLE.because(text)));
+            }
+            let started = Instant::now();
+            crate::wait(pause).await;
+            checks.lost += started.elapsed();
+            pause = pause.saturating_mul(2);
         }
     }
 
@@ -470,7 +498,7 @@ impl Reactor {
         } else {
             Value::Null
         };
-        let mut accepted = None;
+        let mut checks = Checks::default();
         let mut auth_stamp = stored["lastAuth"].as_i64().unwrap_or_default();
         for action in &mut actions {
             action.validate()?;
@@ -548,7 +576,7 @@ impl Reactor {
                 );
                 caller.address.clone()
             } else {
-                self.authorize(key, action, peer, &mut accepted).await?
+                self.authorize(key, action, peer, &mut checks).await?
             };
             if let Some(verified) = address {
                 bindings.insert(action.operation_id(key), verified);

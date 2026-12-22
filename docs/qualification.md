@@ -48,6 +48,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
 - Rust refuses the store of a TypeScript server, because it cannot read the format. See [move the documents](operations.md#move-the-documents-of-a-typescript-server).
 - One Rust server at a time writes to a store, and a second one waits for it. TypeScript has no lease on a PostgreSQL store. See [one writer for each store](operations.md#one-writer-for-each-store).
 - While the database is away, a Rust server answers GraphQL with status 503 and `STORE_UNAVAILABLE`, where TypeScript answers with 200 and an error. It stops when another process had its lease in the meantime.
+- Rust and TypeScript both run a job again after a failure, up to 3 times by default. TypeScript does so for every error that it does not know as final. Rust does so only when the model process ended or ran out of time, and it keeps the count after a restart. See [temporary failures](operations.md#temporary-failures).
 - Rust refuses some GraphQL requests that TypeScript accepts. It limits the size and estimated cost of a query, the subscriptions on one WebSocket, the subscriptions of packages and the connections of the server. TypeScript has only the 50 MB body limit and the timeouts of Node. The defaults leave room for the TypeScript clients. See [request limits](operations.md#request-limits).
 - Rust refuses web pages of another origin until `server.origins` lists them, and a loopback or `OPEN` server refuses host names that it does not know. TypeScript accepts both, and it always trusts forwarded headers, which Rust does only with `server.trustForwardedHeaders`. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies).
 - The answers of GraphQL differ in a few cases. See [GraphQL answers that differ](#graphql-answers-that-differ).
@@ -94,6 +95,7 @@ For invalid requests, reads of missing documents and errors that a model declare
 | The `_empty` field of an input without fields | Stored in the action | Not stored | The schema needs the field, and the model does not have it. |
 | A database or file error in a resolver | The text of the error | `Internal server error`, and the text in the log | The text can contain paths, addresses and table names. |
 | A store that does not answer | Status 200 and an error | Status 503 and `STORE_UNAVAILABLE` | A proxy and a client can see that a later try can succeed. |
+| A write whose signer cannot be checked, because the service for it does not answer | A failed job after 4 attempts | Status 503 and `TRUST_UNAVAILABLE` after 2 seconds, or after 5 when the service holds the connection | The operations are not lost. A sync client sends them again. |
 | A query that is too large or costs too much | Runs | `QUERY_TOO_COMPLEX` | One caller cannot block the server. See [request limits](operations.md#request-limits). |
 | A request with the hash of a persisted query instead of its text | `PERSISTED_QUERY_NOT_FOUND`, and the client sends the text once | `BAD_REQUEST` with status 400 | Rust does not store queries. Turn persisted queries off in the client. |
 

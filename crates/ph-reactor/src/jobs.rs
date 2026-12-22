@@ -3,6 +3,7 @@ use crate::{
     Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, over_limit, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
+use ph_model::ModelError;
 use ph_signing::SignatureError;
 use ph_store::{Commit, StoreError};
 use ph_wire::Fault;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 use web_time::Instant;
 
@@ -104,6 +106,12 @@ pub struct Job {
     pub error_name: Option<String>,
     pub consistency_token: ConsistencyToken,
     pub meta: BatchMeta,
+    /// Why earlier attempts failed. Each one was followed by a retry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_attempts: Vec<String>,
+    /// The next attempt starts at this time, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_at: Option<i64>,
 }
 impl Job {
     pub fn key(&self) -> DocumentKey {
@@ -122,6 +130,8 @@ impl Job {
             error_name: None,
             consistency_token: ConsistencyToken::default(),
             meta,
+            failed_attempts: vec![],
+            retry_at: None,
         }
     }
     pub fn missing(id: &str) -> Self {
@@ -145,9 +155,50 @@ impl Job {
         let other = first.filter(|s| s.ends_with("Error") && Fault::named(s).is_none());
         let class = Fault::of(error).map(Fault::name).or(other);
         self.error_name = Some(class.unwrap_or("JobExecutionError").into());
-        self.error = Some(message);
+        self.error = Some(self.history(message));
         self.completed_at = Some(timestamp());
         self.result = None;
+    }
+    /// The last error, after those of the earlier attempts, as in TypeScript.
+    fn history(&self, last: String) -> String {
+        if self.failed_attempts.is_empty() {
+            return last;
+        }
+        let attempts = self.failed_attempts.iter().chain([&last]);
+        let lines: Vec<_> = attempts
+            .enumerate()
+            .map(|(n, error)| format!("[Attempt {}] {error}", n + 1))
+            .collect();
+        format!(
+            "Job failed after {} attempts:\n{}",
+            lines.len(),
+            lines.join("\n")
+        )
+    }
+    /// How long the next attempt still has to wait. A longer time than any
+    /// pause comes from a clock that was changed, and does not count.
+    fn pause(&self) -> Option<Duration> {
+        let left = self.retry_at?.saturating_sub(now_ms());
+        let left = Duration::from_millis(u64::try_from(left).ok()?);
+        (!left.is_zero() && left <= MAX_RETRY_DELAY).then_some(left)
+    }
+    /// Keep the failure and put the job back, if another attempt can succeed.
+    fn retry(&mut self, error: &anyhow::Error, config: &crate::Config) -> bool {
+        let failed = self.failed_attempts.len();
+        let most = error
+            .downcast_ref::<ModelError>()
+            .map_or(0, |error| error.retries(config.max_retries));
+        if failed >= most {
+            return false;
+        }
+        let delay = config
+            .retry_delay
+            .saturating_mul(4u32.saturating_pow(failed as u32))
+            .min(MAX_RETRY_DELAY);
+        self.failed_attempts.push(format!("{error:#}"));
+        self.retry_at = Some(now_ms().saturating_add(delay.as_millis() as i64));
+        self.status = JobStatus::Pending;
+        true
     }
     pub(crate) fn notify(&self, reactor: &Reactor) {
         reactor.emit(Event::Job {
@@ -193,6 +244,24 @@ impl Job {
     }
 }
 
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+fn now_ms() -> i64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as i64)
+}
+
+/// What one turn of a queue did.
+enum Turn {
+    /// No job of this queue can run now.
+    Idle,
+    /// The first job ended.
+    Done,
+    /// The first job failed and runs again after this time.
+    Later(Duration),
+}
+
 /// A transportable job id can be reattached on a later process. The caller
 /// chooses whether to wait for database commit or for the readable snapshot.
 #[derive(Clone)]
@@ -236,9 +305,10 @@ impl WriteHandle {
             }
             ensure!(
                 start.elapsed() < self.reactor.config().read_timeout,
-                "JobTimeoutError: {}",
-                self.reactor
-                    .late(format!("job {} is not finished", self.id))
+                Fault::JOB_TIMEOUT.because(
+                    self.reactor
+                        .late(format!("job {} is not finished", self.id))
+                )
             );
             crate::wake_on(&mut events,|e|matches!(e, Event::Job{id,status,..}
                 if id==self.id&&(status==JobStatus::Failed||status==JobStatus::ReadReady||(!readable&&status.written())))).await;
@@ -258,6 +328,10 @@ pub(crate) fn unknown(id: &str) -> String {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Queue {
     pub jobs: VecDeque<String>,
+}
+
+async fn pause(time: Duration) {
+    wait(u32::try_from(time.as_millis()).unwrap_or(u32::MAX).max(1)).await;
 }
 
 impl Reactor {
@@ -409,25 +483,41 @@ impl Reactor {
     /// transition form a single compare-and-swap across processes. A second
     /// executor can safely finish work abandoned while marked RUNNING.
     pub async fn run(&self, key: &DocumentKey) -> Result<usize> {
+        let mut count = 0;
+        loop {
+            let (ended, later) = self.run_ready(key).await?;
+            count += ended;
+            let Some(delay) = later else {
+                return Ok(count);
+            };
+            // Later jobs of the document wait as well, to keep their order.
+            // Other documents go on, because this holds no permit.
+            pause(delay).await;
+        }
+    }
+
+    /// Run the queue until it is empty, blocked or waits for a retry.
+    async fn run_ready(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
         self.verify_profile().await?;
         let mut count = 0;
         let mut conflicts = 0;
         loop {
             if self.queue_paused() {
-                return Ok(count);
+                return Ok((count, None));
             }
             // One permit per turn so a hot document cannot indefinitely
             // delay a different branch, a dependency or a recovery pass.
             let result = {
                 let turn = self.0.scheduler.permits.acquire().await?;
                 if self.queue_paused() {
-                    return Ok(count);
+                    return Ok((count, None));
                 }
                 self.advance(key, turn).await
             };
             match result {
-                Ok(false) => return Ok(count),
-                Ok(true) => {
+                Ok(Turn::Idle) => return Ok((count, None)),
+                Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
+                Ok(Turn::Done) => {
                     count += 1;
                     conflicts = 0;
                 }
@@ -447,14 +537,14 @@ impl Reactor {
         &self,
         key: &DocumentKey,
         turn: tokio::sync::SemaphorePermit<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Turn> {
         let slot = key.storage_key();
         let (_, queue) = self.record::<Queue>(QUEUE, &slot).await?;
         let Some(mut queue) = queue else {
-            return Ok(false);
+            return Ok(Turn::Idle);
         };
         let Some(id) = queue.jobs.pop_front() else {
-            return Ok(false);
+            return Ok(Turn::Idle);
         };
         let raced = || StoreError::Conflict(format!("job {id} completed concurrently"));
         let (_, input) = self.record::<Input>(INPUT, &id).await?;
@@ -487,7 +577,7 @@ impl Reactor {
             let waiting = waiting.ok_or_else(raced)?;
             if waiting.jobs.front() != Some(&id) {
                 ensure!(waiting.jobs.contains(&id), raced());
-                return Ok(false);
+                return Ok(Turn::Idle);
             }
         }
         for parent in &input.parents {
@@ -499,11 +589,15 @@ impl Reactor {
                 .status
                 .finished()
             {
-                return Ok(false);
+                return Ok(Turn::Idle);
             }
+        }
+        if let Some(delay) = job.pause() {
+            return Ok(Turn::Later(delay));
         }
         if job.status == JobStatus::Pending {
             job.status = JobStatus::Running;
+            job.retry_at = None;
             let mut begin = Commit::default();
             begin
                 .guard(JOB, &id, job_revision)
@@ -531,6 +625,9 @@ impl Reactor {
                     }
                     Err(err) => err,
                 };
+                if job.retry(&err, self.config()) {
+                    return self.postpone(&id, job, job_revision, started).await;
+                }
                 job.fail(&err);
             }
         }
@@ -579,12 +676,50 @@ impl Reactor {
         if job.status.written() && self.projections_enabled() {
             self.publish_committed(&id, turn).await?;
         }
-        Ok(true)
+        Ok(Turn::Done)
     }
 
-    /// Retry all unfinished jobs in dependency order, including pending
-    /// projections from a crash between commit and publication.
+    /// Store the count of the attempts, so that it survives a restart. The job
+    /// stays the first of its queues.
+    async fn postpone(&self, id: &str, job: Job, revision: u64, started: Instant) -> Result<Turn> {
+        let mut batch = Commit::default();
+        batch.guard(JOB, id, revision).put(JOB, id, json!(job));
+        self.store().commit(batch).await?;
+        tracing::warn!(
+            job = id,
+            document = job.document_id,
+            attempts = job.failed_attempts.len(),
+            "a job failed and runs again: {}",
+            job.failed_attempts.last().map_or("", String::as_str)
+        );
+        self.observe(crate::Observation::Executed {
+            id,
+            duration: started.elapsed(),
+            operations: 0,
+            failed: true,
+        });
+        Ok(Turn::Later(job.pause().unwrap_or_default()))
+    }
+
+    /// Run all unfinished jobs in dependency order, including pending
+    /// projections from a crash between commit and publication. Jobs that wait
+    /// for another attempt go on in the background.
     pub async fn recover(&self) -> Result<usize> {
+        let (count, later) = self.run_unfinished().await?;
+        for key in later {
+            self.start(key);
+        }
+        Ok(count)
+    }
+    /// Run what can run now, and then no more. Jobs that wait for another
+    /// attempt stay in the store for the next start.
+    pub async fn finish(&self) -> Result<usize> {
+        let (count, _) = self.run_unfinished().await?;
+        self.pause_queue();
+        Ok(count)
+    }
+    async fn run_unfinished(&self) -> Result<(usize, Vec<DocumentKey>)> {
+        let mut waiting = vec![];
         self.verify_profile().await?;
         let mut count = 0;
         loop {
@@ -596,6 +731,7 @@ impl Reactor {
                 break;
             }
             let mut progress = 0;
+            waiting.clear();
             let mut before = Vec::with_capacity(entries.len());
             for entry in entries {
                 before.push((entry.key, entry.revision));
@@ -603,8 +739,14 @@ impl Reactor {
                 if let Some(first) = q.jobs.front()
                     && let Some(job) = self.record::<Job>(JOB, first).await?.1
                 {
-                    progress += self.run(&job.key()).await?;
+                    // Nothing else must wait for a retry of this document.
+                    let (ended, delay) = self.run_ready(&job.key()).await?;
+                    progress += ended;
+                    waiting.extend(delay.map(|_| job.key()));
                 }
+            }
+            if progress == 0 && !waiting.is_empty() {
+                break;
             }
             if progress == 0 && !self.queue_paused() {
                 // A competing host or a newly woken successor may have
@@ -623,6 +765,6 @@ impl Reactor {
         if self.projections_enabled() {
             self.project_pending().await?;
         }
-        Ok(count)
+        Ok((count, waiting))
     }
 }

@@ -149,7 +149,8 @@ impl Worker {
                         }
                         if n > max_frame {
                             let what = "the answer of the model is too large";
-                            return Err(broken(limit(what, "maxMessageBytes", max_frame)));
+                            let cause = limit(what, "maxMessageBytes", max_frame);
+                            return Err(Fault::Overflow(text(cause)));
                         }
                         if response.last() != Some(&b'\n') {
                             return Err(exited("worker exited before the end of its answer"));
@@ -196,7 +197,7 @@ impl Worker {
             .recv_timeout(timeout)
             .unwrap_or_else(|error| {
                 Err(match error {
-                    mpsc::RecvTimeoutError::Timeout => broken(late),
+                    mpsc::RecvTimeoutError::Timeout => Fault::TimedOut(text(late)),
                     mpsc::RecvTimeoutError::Disconnected => exited("worker disconnected"),
                 })
             })
@@ -225,7 +226,7 @@ impl Worker {
             return fault;
         }
         let megabytes = format!("{} MB", self.heap_mb);
-        Fault::Exited(limit(
+        Fault::OutOfMemory(limit(
             format!("{cause}, because it needed more memory"),
             "workerMemoryMb",
             megabytes,

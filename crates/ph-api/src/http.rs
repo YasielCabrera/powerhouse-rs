@@ -22,6 +22,7 @@ use axum::{
     routing::get,
 };
 use futures::StreamExt;
+use ph_wire::Fault;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -411,10 +412,11 @@ async fn execute(
     let request = request.data(crate::Headers::new(&headers));
     match api.execute_admitted(route, identity, request, origin).await {
         Ok(response) => {
-            let code = async_graphql::Value::from(crate::STORE_UNAVAILABLE);
+            let temporary = [crate::STORE_UNAVAILABLE, Fault::TRUST_UNAVAILABLE.name()]
+                .map(async_graphql::Value::from);
             let refused = response.errors.iter().any(|error| {
-                let fields = error.extensions.as_ref();
-                fields.is_some_and(|fields| fields.get("code") == Some(&code))
+                let code = error.extensions.as_ref().and_then(|e| e.get("code"));
+                code.is_some_and(|code| temporary.contains(code))
             });
             let status = if refused {
                 StatusCode::SERVICE_UNAVAILABLE

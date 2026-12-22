@@ -4,7 +4,7 @@
 use crate::{Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager};
 use anyhow::{Context, Result};
 use ph_store::{Commit, Entry, StoreError};
-use ph_wire::{parse_millis, timestamp};
+use ph_wire::{Fault, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -93,20 +93,16 @@ fn repairable(kind: &str) -> bool {
 }
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}");
-    if is_signature(&message) {
-        return false;
-    }
     error.is::<StoreError>()
         || [
-            "ReactorBusyError",
-            "JobTimeoutError",
-            "ConsistencyTimeoutError",
+            Fault::REACTOR_BUSY,
+            Fault::JOB_TIMEOUT,
+            Fault::CONSISTENCY_TIMEOUT,
             // The credentials of any signer, not of this document.
-            "credential store unavailable",
+            Fault::TRUST_UNAVAILABLE,
         ]
         .iter()
-        .any(|name| message.contains(name))
+        .any(|fault| fault.caused(error))
 }
 
 pub(crate) fn letter(rows: &[Row], error: &anyhow::Error) -> Result<DeadLetter> {

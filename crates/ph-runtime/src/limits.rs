@@ -16,6 +16,10 @@ pub struct Limits {
     /// Jobs that can wait for one document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_queued_jobs: Option<usize>,
+    /// Runs of a job after a failure that can go away, such as a model process
+    /// that ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<usize>,
     /// The wait for a job, or for a write that a read asks for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_seconds: Option<usize>,
@@ -35,6 +39,7 @@ impl Limits {
         check("maxActions", self.max_actions, 10..=100_000)?;
         check("maxJobBytes", self.max_job_bytes, 1 << 20..=512 << 20)?;
         check("maxQueuedJobs", self.max_queued_jobs, 1..=100_000)?;
+        check("maxRetries", self.max_retries, 0..=10)?;
         check("readSeconds", self.read_seconds, 1..=3600)
     }
     pub(crate) fn apply(&self, config: &mut ph_reactor::Config) {
@@ -42,6 +47,7 @@ impl Limits {
             (&mut config.max_actions, self.max_actions),
             (&mut config.max_job_bytes, self.max_job_bytes),
             (&mut config.queue_capacity, self.max_queued_jobs),
+            (&mut config.max_retries, self.max_retries),
         ] {
             *field = value.unwrap_or(*field);
         }

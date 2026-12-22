@@ -160,7 +160,7 @@ fn a_stopped_process_restarts_on_the_next_call() {
 
     // An action that stops the process fails. It does not stop the model.
     let error = send(&model, model.initial("global"), "EXIT", json!({})).unwrap_err();
-    assert!(matches!(error, ModelError::Host(_)), "{error}");
+    assert!(matches!(error, ModelError::Stopped(_)), "{error}");
     bump(&model).unwrap();
     log.take();
 
@@ -169,7 +169,7 @@ fn a_stopped_process_restarts_on_the_next_call() {
     kill(dir.path());
     let error = bump(&model).unwrap_err();
     // Replay would store an `Invalid` error on the operation.
-    assert!(matches!(error, ModelError::Unavailable(_)), "{error:?}");
+    assert!(matches!(error, ModelError::Restarting(_)), "{error:?}");
     let lines = log.take();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("could not restart"), "{lines:?}");
@@ -190,7 +190,7 @@ fn a_call_after_a_timeout_succeeds() {
     );
     let error = send(&model, model.initial("global"), "SPIN", json!({})).unwrap_err();
     assert!(
-        matches!(error, ModelError::Host(ref m) if m.contains("timed out. The limit node.modelLimits.callSeconds is 4 seconds")),
+        matches!(error, ModelError::TimedOut(ref m) if m.contains("timed out. The limit node.modelLimits.callSeconds is 4 seconds")),
         "{error}"
     );
     bump(&model).unwrap();
@@ -223,15 +223,13 @@ mod quickjs {
             .unwrap()
             .remove(0);
         matches_typescript(&model, false);
-        for (kind, cause) in [
-            ("SPIN", "callSeconds is 1 seconds"),
-            ("HOARD", "workerMemoryMb is 64 MB"),
+        for (kind, retries, cause) in [
+            ("SPIN", 1, "callSeconds is 1 seconds"),
+            ("HOARD", 0, "workerMemoryMb is 64 MB"),
         ] {
             let error = send(&model, model.initial("global"), kind, json!({})).unwrap_err();
-            assert!(
-                matches!(error, ModelError::Host(ref m) if m.contains(cause)),
-                "{kind}: {error:?}"
-            );
+            assert!(error.to_string().contains(cause), "{kind}: {error:?}");
+            assert_eq!(error.retries(3), retries, "{kind}: {error:?}");
             bump(&model).unwrap();
         }
     }

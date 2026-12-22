@@ -5,7 +5,16 @@ use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, ModelGraph, Request, RequestContext, Server,
     Subgraph, Value, async_trait, json, sdk::Reactor,
 };
+use ph_identity::IdentityError;
+use ph_sdk::{Action, Creation, reactor::Config};
 use ph_sync_graphql::Graphql;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
@@ -280,4 +289,47 @@ async fn words_in_a_text_select_no_code_and_internal_text_stays_in_the_log() -> 
         assert_eq!(answer, (code.into(), text.into()), "{query}");
     }
     Ok(())
+}
+
+/// A sync client only sends an operation again if the status is 503.
+#[tokio::test]
+async fn a_signer_that_nobody_can_check_now_is_a_temporary_failure() -> Result<()> {
+    let down = Arc::new(AtomicBool::new(true));
+    let away = down.clone();
+    let trust = move |_: &Action| match away.load(Ordering::SeqCst) {
+        true => Err(IdentityError::Unavailable.into()),
+        false => Ok(None),
+    };
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .trust(Arc::new(trust))
+        .config(Config {
+            trust_retry: Duration::from_millis(100),
+            ..Config::default()
+        })
+        .build()?;
+    let created = reactor.create(ph_examples::SPRINT, Creation::default());
+    let id = created.await?.document().await?.key().document_id;
+    let api = ApiBuilder::new(Host::open(reactor)).build()?;
+    let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
+    let mut action = Action::new("SET_GOAL", json!({"goal":"a"}));
+    ph_signing::Identity::ephemeral().sign_for(&id, "main", &mut action, "")?;
+    let query = "mutation($id:String!,$actions:[JSONObject!]!){
+        execute(documentIdentifier:$id,actions:$actions){id}}";
+    let request = json!({"query":query,"variables":{"id":id,"actions":[action]}});
+    let url = format!("http://{}/graphql", server.address);
+    let send = async || -> Result<(u16, Value)> {
+        let request = reqwest::Client::new().post(&url).json(&request);
+        let response = request.send().await?;
+        Ok((response.status().as_u16(), response.json().await?))
+    };
+    let (status, body) = send().await?;
+    assert_eq!(
+        (status, first(&body).0.as_str()),
+        (503, "TRUST_UNAVAILABLE")
+    );
+    assert!(first(&body).1.contains("Try again later"), "{body}");
+    down.store(false, Ordering::SeqCst);
+    let (status, body) = send().await?;
+    assert_eq!((status, &body["errors"]), (200, &Value::Null), "{body}");
+    server.stop().await
 }

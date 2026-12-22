@@ -532,7 +532,7 @@ fn context(
 /// The codes that only the server itself gives. Clients and peers decide with
 /// them, so package code cannot use them: a sync client continues after some,
 /// and others say that a request never ran.
-const SERVER_CODES: [&str; 20] = [
+const SERVER_CODES: [&str; 21] = [
     "AUTH_EVALUATION_UNSUPPORTED",
     "ActionDeniedError",
     "ChannelOwnerMismatchError",
@@ -553,6 +553,7 @@ const SERVER_CODES: [&str; 20] = [
     "TIMEOUT",
     "TOO_MANY_STREAMS",
     "TOO_MANY_SUBSCRIPTIONS",
+    "TRUST_UNAVAILABLE",
 ];
 
 const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
@@ -606,8 +607,9 @@ impl Refusal {
             (fault.name(), "Invalid input")
         } else if is(Fault::INTERNAL) {
             (INTERNAL, "Internal server error")
-        } else if is(Fault::MODEL_UNAVAILABLE) {
-            // Peers read this name in the text.
+        } else if is(Fault::MODEL_UNAVAILABLE) || is(Fault::REACTOR_BUSY) || is(Fault::JOB_TIMEOUT)
+        {
+            // Clients and peers read these names in the text.
             return Self::new(INTERNAL, fault.to_string());
         } else {
             (fault.name(), fault.name())
@@ -681,12 +683,22 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
         _ => None,
     })
 }
+/// Whether the same request can succeed soon. The answer has the status 503,
+/// which every sync client tries again.
+pub(crate) fn is_temporary(error: &anyhow::Error) -> bool {
+    store_unavailable(error).is_some() || Fault::TRUST_UNAVAILABLE.caused(error)
+}
 /// The text of an error, if this workspace wrote it. A library or a database
 /// can name paths, addresses and tables.
 fn own_text(error: &anyhow::Error) -> Option<String> {
     let model = matches!(
         error.downcast_ref(),
-        Some(ModelError::Domain(_) | ModelError::Invalid(_) | ModelError::Unavailable(_))
+        Some(
+            ModelError::Domain(_)
+                | ModelError::Invalid(_)
+                | ModelError::Unavailable(_)
+                | ModelError::Restarting(_)
+        )
     );
     let identity = error.downcast_ref::<IdentityError>();
     let identity = identity.is_some_and(|error| !matches!(error, IdentityError::Permissions(_)));

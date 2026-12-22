@@ -324,7 +324,7 @@ fn a_stopped_model_never_restarts_from_changed_files() {
     send("SET_GOAL", json!({"goal":"stop"})).unwrap_err();
     fs::write(&path, format!("{source}\n")).unwrap();
     let error = rename().unwrap_err();
-    assert!(matches!(error, ModelError::Unavailable(_)), "{error:?}");
+    assert!(matches!(error, ModelError::Restarting(_)), "{error:?}");
     assert!(model.unavailable().is_none(), "one failure is not reported");
     fs::write(&path, &source).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));

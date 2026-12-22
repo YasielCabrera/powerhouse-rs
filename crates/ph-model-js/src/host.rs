@@ -34,16 +34,38 @@ pub fn decode_reply(mut reply: Value) -> Result<Value> {
 pub(crate) enum Fault {
     /// Too large. The engine is still in step with the host.
     Refused(String),
+    /// The answer is too large, so the rest of it is still in the pipe.
+    Overflow(String),
     /// The engine ended before it answered.
     Exited(String),
-    /// The engine ran out of time or sent a frame that cannot be read.
+    OutOfMemory(String),
+    TimedOut(String),
+    /// The engine sent a frame that cannot be read.
     Broken(String),
 }
 
 impl Fault {
     pub fn cause(&self) -> &str {
         match self {
-            Self::Refused(cause) | Self::Exited(cause) | Self::Broken(cause) => cause,
+            Self::Refused(cause)
+            | Self::Overflow(cause)
+            | Self::Exited(cause)
+            | Self::OutOfMemory(cause)
+            | Self::TimedOut(cause)
+            | Self::Broken(cause) => cause,
+        }
+    }
+}
+/// The same input always reaches a size limit, and a new engine without enough
+/// memory. The other failures can go away.
+impl From<Fault> for ModelError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Refused(cause) | Fault::Overflow(cause) | Fault::OutOfMemory(cause) => {
+                Self::Host(cause)
+            }
+            Fault::TimedOut(cause) => Self::TimedOut(cause),
+            Fault::Exited(cause) | Fault::Broken(cause) => Self::Stopped(cause),
         }
     }
 }
@@ -117,16 +139,17 @@ impl<E: Engine> Host<E> {
                 Ok(reply) => return decode_reply(reply),
                 Err(fault) => fault,
             };
-            let failure = ModelError::Host(fault.cause().to_owned());
             if matches!(fault, Fault::Refused(_)) {
-                return Err(failure);
+                return Err(fault.into());
             }
             slot.engine = None;
             slot.cause = fault.cause().to_owned();
             // An engine that ended while it was idle did not see this request.
-            // One that ends right after its start ended because of it.
-            if fresh || !matches!(fault, Fault::Exited(_)) {
-                return Err(failure);
+            // One that ends right after its start ended because of it. Earlier
+            // requests can have filled the memory of an engine that is not new.
+            let again = matches!(fault, Fault::Exited(_) | Fault::OutOfMemory(_));
+            if fresh || !again {
+                return Err(fault.into());
             }
         }
     }
@@ -181,7 +204,7 @@ impl<E: Engine> Host<E> {
     /// says, so replay must not store it. Callers can be remote. The log has
     /// the cause, which can name local files.
     fn stopped(&self, wait: Duration) -> ModelError {
-        ModelError::Unavailable(format!(
+        ModelError::Restarting(format!(
             "the host of {} did not restart, next attempt in {} s",
             self.names,
             wait.as_secs_f64().ceil()
@@ -255,7 +278,7 @@ mod tests {
         // The next attempt has to wait. Only the log has the cause.
         let error = host.call(json!({})).unwrap_err();
         assert!(
-            matches!(&error, ModelError::Unavailable(m) if m.contains("lab/a") && !m.contains("no node")),
+            matches!(&error, ModelError::Restarting(m) if m.contains("lab/a") && !m.contains("no node")),
             "{error}"
         );
         assert_eq!(starts.load(Ordering::Relaxed), 1);
@@ -275,7 +298,7 @@ mod tests {
     fn a_changed_package_never_replaces_the_loaded_one() {
         let host = Host::new((Stopped, json!([1])), || Ok((Stopped, json!([2]))));
         let error = host.call(json!({})).unwrap_err();
-        assert!(matches!(error, ModelError::Unavailable(_)), "{error:?}");
+        assert!(matches!(error, ModelError::Restarting(_)), "{error:?}");
         assert_eq!(host.slot.lock().unwrap().cause, "the package changed");
     }
 }
