@@ -316,6 +316,7 @@ if (profiles.has("interop")) {
     "hypercore.mjs",
     "desktop-import.mjs",
     "server-import.mjs",
+    "earlier-protocol.mjs",
     "mcp.mjs",
     "import.mjs",
     "registry.mjs",

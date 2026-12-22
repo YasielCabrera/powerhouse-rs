@@ -908,11 +908,9 @@ async fn run(
                 .enabled
                 .then(|| attachments.service(runtime))
                 .transpose()?;
-            let result = peer
-                .session(runtime, &sync, content.as_ref())?
-                .sync(Duration::from_secs(timeout))
-                .await?;
-            json!({"channel":name,"result":result})
+            let session = peer.session(runtime, &sync, content.as_ref())?;
+            let result = session.sync(Duration::from_secs(timeout)).await?;
+            json!({"channel":name,"result":result,"heldByServer":session.held_by_server().await})
         }
         Command::Channels => json!(sync.channels().await?),
         Command::Token { seconds, audience } => {

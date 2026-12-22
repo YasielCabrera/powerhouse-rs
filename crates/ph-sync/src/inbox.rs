@@ -1,13 +1,13 @@
 use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager,
-    quarantine::{Failure, temporary},
+    quarantine::{Failure, UNSUPPORTED, temporary},
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The job of a dead letter for a stored page that cannot be read.
 const UNREADABLE: &str = "inbox";
@@ -239,6 +239,14 @@ fn compare_states(state: &mut Channel, received: &[Row], stored: &[Operation]) {
     }
 }
 
+fn check_created_protocol(row: &Row) -> Result<()> {
+    let action = &row.operation.action;
+    if action.kind == "CREATE_DOCUMENT" {
+        ph_wire::check_protocol(&action.input["protocolVersions"])?;
+    }
+    Ok(())
+}
+
 impl SyncManager {
     /// Check a page before anything of it is stored. An error refuses the whole
     /// page. A server answers it with that error, so the sender knows. What
@@ -259,6 +267,14 @@ impl SyncManager {
         let (mut signatures, mut unrequested, mut checked) = (0, 0, 0);
         let mut admitted = Vec::with_capacity(envelopes.len());
         let mut positions = BTreeMap::new();
+        // The documents of another protocol. Their signatures have another form
+        // too, so one report about the document says more than one for each row.
+        let mut foreign: BTreeSet<_> = state
+            .dead_letters
+            .iter()
+            .filter(|letter| letter.error_type == UNSUPPORTED)
+            .map(|letter| DocumentKey::new(&letter.document_id, &letter.branch))
+            .collect();
         for envelope in envelopes {
             ensure!(
                 envelope.channel_meta.id == state.transport_id(),
@@ -326,6 +342,14 @@ impl SyncManager {
                         "Forbidden: insufficient permissions to write to this document",
                     ))?;
                 high = high.max(row.context.ordinal);
+                if check_created_protocol(row).is_err() {
+                    foreign.insert(key.clone());
+                }
+                if foreign.contains(&key) {
+                    // `apply` checks the signatures again.
+                    valid.push(row.clone());
+                    continue;
+                }
                 if let Err(error) = self.reactor.verify_received(row) {
                     state.report_signature(row, &error);
                     signatures += 1;
@@ -590,6 +614,7 @@ impl SyncManager {
         for row in rows {
             let key = row.context.key();
             let action = &row.operation.action;
+            check_created_protocol(row)?;
             if !fresh {
                 ensure!(
                     state.filter.matches(&key, &row.context.scope),
@@ -602,12 +627,6 @@ impl SyncManager {
                 ensure!(
                     action.input["model"] == row.context.document_type,
                     "model mismatch"
-                );
-                ensure!(
-                    self.manifest()
-                        .held(&action.input["protocolVersions"])
-                        .is_none(),
-                    Fault::PEER_PROTOCOL_UNSUPPORTED
                 );
                 ph_wire::check_genesis(&key, action)?;
             }

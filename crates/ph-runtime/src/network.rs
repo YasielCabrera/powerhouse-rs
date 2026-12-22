@@ -4,6 +4,7 @@ use ph_attachments::{Replica, Service, TransferMode, TransferReport};
 use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Channel IDs survive restarts. A change of endpoint must allocate a fresh
@@ -161,6 +162,30 @@ impl std::ops::Deref for SyncReport {
 }
 
 impl PeerSession {
+    /// The documents that the server does not send, because this version does not
+    /// support their protocol. `None` if the server does not tell this caller.
+    pub async fn held_by_server(&self) -> Option<Vec<Value>> {
+        const QUERY: &str = "query Holds($name:String){syncHolds(remoteName:$name){documentId branch reason{protocol version peerSupports}}}";
+        let variables = json!({"name":self.remote.name});
+        let holds = self
+            .transport
+            .request::<Vec<Value>>(QUERY, variables, "syncHolds")
+            .await
+            .inspect_err(|e| tracing::debug!("the server does not list its holds: {e:#}"))
+            .ok()?;
+        let describe = |mut hold: Value| {
+            let reason = hold["reason"].take();
+            let protocol = reason["protocol"].as_str().unwrap_or_default();
+            hold["reason"] = json!(format!(
+                "the document has {protocol} {}, and this version supports {}. {}",
+                reason["version"],
+                reason["peerSupports"],
+                ph_wire::PROTOCOL_GUIDE
+            ));
+            hold
+        };
+        Some(holds.into_iter().map(describe).collect())
+    }
     pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
         let started = tokio::time::Instant::now();
         let operations = self
