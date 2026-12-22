@@ -626,7 +626,7 @@ impl RequestContext {
         let Some(mut value) = self.view.get(&k).await? else {
             return Ok(None);
         };
-        value.relationships.retain(|e| self.can_read(&e.target_id));
+        value.retain_children(|id| self.can_read(id));
         Ok(Some(value))
     }
     pub async fn require(&self, key: &DocumentKey) -> Result<Document> {

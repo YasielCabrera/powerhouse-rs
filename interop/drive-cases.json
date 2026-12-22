@@ -1,0 +1,4614 @@
+{
+  "documentDrive": {
+    "name": "Work",
+    "rows": [
+      {
+        "name": "folder",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "z",
+          "name": "Docs"
+        },
+        "expect": {
+          "error": null,
+          "hash": "DE6I3UvGLiqtAW8wsNgxkxX7LSo="
+        }
+      },
+      {
+        "name": "folder with a taken name",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "a",
+          "name": "Docs"
+        },
+        "expect": {
+          "error": null,
+          "hash": "zg7p/LEeGM0+PCR5k4t5gZlgaLA="
+        }
+      },
+      {
+        "name": "ids sort by locale, not by code unit",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "B",
+          "name": "Docs"
+        },
+        "expect": {
+          "error": null,
+          "hash": "fyE+KDhEi2LhSe/kJbtKeZw1yYY="
+        }
+      },
+      {
+        "name": "punctuation sorts first",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "_x",
+          "name": "docs"
+        },
+        "expect": {
+          "error": null,
+          "hash": "UDZN6IWaSl8SFLyTeXlWOgbWT9I="
+        }
+      },
+      {
+        "name": "digits sort before letters",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "10",
+          "name": "Docs (copy) 7"
+        },
+        "expect": {
+          "error": null,
+          "hash": "YddFBjypqFzW9G+LBek2Bh76M2Y="
+        }
+      },
+      {
+        "name": "lowercase sorts before uppercase",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "b",
+          "name": "Ünï / 📁"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ElrUCqSU7yLTR6dZX6P9s6H90CI="
+        }
+      },
+      {
+        "name": "folder with a used id",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "a",
+          "name": "Other"
+        },
+        "expect": {
+          "error": "Node with id a already exists!",
+          "hash": "ElrUCqSU7yLTR6dZX6P9s6H90CI="
+        }
+      },
+      {
+        "name": "empty name",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "n1",
+          "name": ""
+        },
+        "expect": {
+          "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+          "hash": "ElrUCqSU7yLTR6dZX6P9s6H90CI="
+        }
+      },
+      {
+        "name": "blank name",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "n2",
+          "name": "  ﻿"
+        },
+        "expect": {
+          "error": "Invalid name: '  ﻿'. Names must not be empty or contain control characters.",
+          "hash": "ElrUCqSU7yLTR6dZX6P9s6H90CI="
+        }
+      },
+      {
+        "name": "control character in a name",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "n3",
+          "name": "a\tb"
+        },
+        "expect": {
+          "error": "Invalid name: 'a\tb'. Names must not be empty or contain control characters.",
+          "hash": "ElrUCqSU7yLTR6dZX6P9s6H90CI="
+        }
+      },
+      {
+        "name": "next line is not blank",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "n4",
+          "name": ""
+        },
+        "expect": {
+          "error": null,
+          "hash": "yGwOjYiZRZD70f4PPm8VJrm8I7g="
+        }
+      },
+      {
+        "name": "unknown input keys stay on the node",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "extra",
+          "name": "Extra",
+          "color": "red",
+          "kind": "file",
+          "parentFolder": "z"
+        },
+        "expect": {
+          "error": null,
+          "hash": "Y6556NtIDIfDiGZiWdwToic6dIc="
+        }
+      },
+      {
+        "name": "parent does not exist",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "orphan",
+          "name": "Orphan",
+          "parentFolder": "nope"
+        },
+        "expect": {
+          "error": null,
+          "hash": "+36/JJJx5R+SYiZijZ83LNvbh2s="
+        }
+      },
+      {
+        "name": "empty parent",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "blank",
+          "name": "Docs",
+          "parentFolder": ""
+        },
+        "expect": {
+          "error": null,
+          "hash": "DCQ9KTWJt8CsOlw2LJFNbAntwmQ="
+        }
+      },
+      {
+        "name": "null parent",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "null",
+          "name": "Null",
+          "parentFolder": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "lD7Vgc2MeMiTvsX8dvlcag+9suo="
+        }
+      },
+      {
+        "name": "child folder",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "c1",
+          "name": "Child",
+          "parentFolder": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "BO1J1xHRyQmaiQFG9b4rYvEZCvs="
+        }
+      },
+      {
+        "name": "grandchild folder",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "c2",
+          "name": "Grandchild",
+          "parentFolder": "c1"
+        },
+        "expect": {
+          "error": null,
+          "hash": "6pLiqqVJ6z6tFq1XssTOz7/yzmc="
+        }
+      },
+      {
+        "name": "name pattern characters",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "re",
+          "name": "a.*(b) [c]$"
+        },
+        "expect": {
+          "error": null,
+          "hash": "5ZlaHoVtFLfRLv6uC+5Cn/Lq5rw="
+        }
+      },
+      {
+        "name": "name pattern characters again",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "re2",
+          "name": "a.*(b) [c]$"
+        },
+        "expect": {
+          "error": null,
+          "hash": "p6+TZ8aIXUis0n3X/9Fs4CDJl10="
+        }
+      },
+      {
+        "name": "file beside a folder of the same name",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f1",
+          "name": "Docs",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": null,
+          "hash": "1RvB21qzkeJm+Uvrzc67PhP6qEk="
+        }
+      },
+      {
+        "name": "file with a taken name",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f2",
+          "name": "Docs",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": null,
+          "hash": "uvFHjWLi+eYDrcsS9gTxg5R3Np8="
+        }
+      },
+      {
+        "name": "file in a folder",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f3",
+          "name": "Docs",
+          "documentType": "lab/sprint",
+          "parentFolder": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "J0dJa+svjJfwBchtuHcTCFmxWLY="
+        }
+      },
+      {
+        "name": "file with a used id",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "a",
+          "name": "Docs",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": "Node with id a already exists!",
+          "hash": "J0dJa+svjJfwBchtuHcTCFmxWLY="
+        }
+      },
+      {
+        "name": "file with a blank name",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f4",
+          "name": " ",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": "Invalid name: ' '. Names must not be empty or contain control characters.",
+          "hash": "J0dJa+svjJfwBchtuHcTCFmxWLY="
+        }
+      },
+      {
+        "name": "file drops unknown keys",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f4",
+          "name": "(copy)",
+          "documentType": "lab/sprint",
+          "color": "red"
+        },
+        "expect": {
+          "error": null,
+          "hash": "9StAdCPFuioEWIYF8CPECCtmD7s="
+        }
+      },
+      {
+        "name": "numbered copy without a number",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f5",
+          "name": "Docs (copy)",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": null,
+          "hash": "hGjIS21aJqJxF7+dMXhDupd8kaY="
+        }
+      },
+      {
+        "name": "large copy number",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f6",
+          "name": "Docs (copy) 123456789012345678901",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ISrYqUdGf9hpwerOXOguj5Hzs5U="
+        }
+      },
+      {
+        "name": "copy number after a large one",
+        "type": "ADD_FILE",
+        "input": {
+          "id": "f7",
+          "name": "Docs",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": null,
+          "hash": "0+/0fh0AI5PCBKWX4XiuI38pP3I="
+        }
+      },
+      {
+        "name": "rename a file",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f2",
+          "name": "Plan"
+        },
+        "expect": {
+          "error": null,
+          "hash": "5k2jze2dI/hMOAzVL9mI4Kr7aas="
+        }
+      },
+      {
+        "name": "rename a file to a taken name",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f2",
+          "name": "Docs (copy)"
+        },
+        "expect": {
+          "error": null,
+          "hash": "RRGzpeFM3llA9sxAHzgokuFyzZg="
+        }
+      },
+      {
+        "name": "rename a file to its own name",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f2",
+          "name": "Docs (copy) (copy) 1"
+        },
+        "expect": {
+          "error": null,
+          "hash": "RRGzpeFM3llA9sxAHzgokuFyzZg="
+        }
+      },
+      {
+        "name": "update file parent does not move it",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f2",
+          "name": "Docs",
+          "parentFolder": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "0+/0fh0AI5PCBKWX4XiuI38pP3I="
+        }
+      },
+      {
+        "name": "update file null parent does not move it",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f3",
+          "parentFolder": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "0+/0fh0AI5PCBKWX4XiuI38pP3I="
+        }
+      },
+      {
+        "name": "update file type",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f3",
+          "documentType": "lab/ledger"
+        },
+        "expect": {
+          "error": null,
+          "hash": "IxCQBIUwForZVZ+2IRcqSMMwGxI="
+        }
+      },
+      {
+        "name": "update file null fields",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f3",
+          "name": null,
+          "documentType": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "IxCQBIUwForZVZ+2IRcqSMMwGxI="
+        }
+      },
+      {
+        "name": "update file empty name",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f3",
+          "name": ""
+        },
+        "expect": {
+          "error": null,
+          "hash": "cTgPOpr60uvpprHOZ/drUWheoW4="
+        }
+      },
+      {
+        "name": "update file on a folder",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "c1",
+          "name": "Renamed",
+          "documentType": "lab/sprint"
+        },
+        "expect": {
+          "error": null,
+          "hash": "Q9U9DL1gklXLnj9YxrJo+wqYQyI="
+        }
+      },
+      {
+        "name": "update file on a folder without a type",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "c2",
+          "name": "Grand"
+        },
+        "expect": {
+          "error": null,
+          "hash": "DNKYPlheZiyEJuCgxCJHpqhStHs="
+        }
+      },
+      {
+        "name": "update a missing file",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "gone",
+          "name": "x"
+        },
+        "expect": {
+          "error": null,
+          "hash": "DNKYPlheZiyEJuCgxCJHpqhStHs="
+        }
+      },
+      {
+        "name": "update file invalid name",
+        "type": "UPDATE_FILE",
+        "input": {
+          "id": "f3",
+          "name": "\n"
+        },
+        "expect": {
+          "error": "Invalid name: '\n'. Names must not be empty or contain control characters.",
+          "hash": "DNKYPlheZiyEJuCgxCJHpqhStHs="
+        }
+      },
+      {
+        "name": "rename a folder",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "c1",
+          "name": "Kid"
+        },
+        "expect": {
+          "error": null,
+          "hash": "RvTSLHHtLL1xq0sQ3BtqzPton3U="
+        }
+      },
+      {
+        "name": "rename a folder to a taken name",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "blank",
+          "name": "Null"
+        },
+        "expect": {
+          "error": null,
+          "hash": "PWn0Oo24UitAtE2lJjVHoNAw3OA="
+        }
+      },
+      {
+        "name": "rename a folder to the name of a file",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "null",
+          "name": "Docs (copy)"
+        },
+        "expect": {
+          "error": null,
+          "hash": "LfJ9JOOXHI/9k2/ev/HzOcmpgHU="
+        }
+      },
+      {
+        "name": "update node parent does not move it",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "c2",
+          "parentFolder": "z"
+        },
+        "expect": {
+          "error": null,
+          "hash": "LfJ9JOOXHI/9k2/ev/HzOcmpgHU="
+        }
+      },
+      {
+        "name": "update node null parent moves to the root",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "c2",
+          "parentFolder": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "8+MvwQ/8UMdG9GGUwtCcNW1QR48="
+        }
+      },
+      {
+        "name": "update a missing node",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "gone",
+          "name": "x",
+          "parentFolder": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "8+MvwQ/8UMdG9GGUwtCcNW1QR48="
+        }
+      },
+      {
+        "name": "update node invalid name",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "c1",
+          "name": ""
+        },
+        "expect": {
+          "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+          "hash": "8+MvwQ/8UMdG9GGUwtCcNW1QR48="
+        }
+      },
+      {
+        "name": "move back into a folder",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "c2",
+          "targetParentFolder": "c1"
+        },
+        "expect": {
+          "error": null,
+          "hash": "LfJ9JOOXHI/9k2/ev/HzOcmpgHU="
+        }
+      },
+      {
+        "name": "move into itself",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "c1",
+          "targetParentFolder": "c1"
+        },
+        "expect": {
+          "error": "Circular Reference Error: Attempting to move a node to its current parent folder",
+          "hash": "LfJ9JOOXHI/9k2/ev/HzOcmpgHU="
+        }
+      },
+      {
+        "name": "move into a child",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "a",
+          "targetParentFolder": "c2"
+        },
+        "expect": {
+          "error": "Circular Reference Error: Cannot move a folder to one of its descendants",
+          "hash": "LfJ9JOOXHI/9k2/ev/HzOcmpgHU="
+        }
+      },
+      {
+        "name": "move a missing node",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "gone",
+          "targetParentFolder": "a"
+        },
+        "expect": {
+          "error": "Node with id gone not found",
+          "hash": "LfJ9JOOXHI/9k2/ev/HzOcmpgHU="
+        }
+      },
+      {
+        "name": "move to a missing parent",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "z",
+          "targetParentFolder": "missing"
+        },
+        "expect": {
+          "error": null,
+          "hash": "v9m0MLy+52sgozzIzPSNNivGxSU="
+        }
+      },
+      {
+        "name": "move to the current parent renames",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "c1",
+          "targetParentFolder": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ImNbWoEkDuQbzvzh+UjZc95Ngvo="
+        }
+      },
+      {
+        "name": "move to the root without a parent",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "z"
+        },
+        "expect": {
+          "error": null,
+          "hash": "P7HZOABBzAXXIYXm0yrdeJWczfs="
+        }
+      },
+      {
+        "name": "move to the root with an empty parent",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "extra",
+          "targetParentFolder": ""
+        },
+        "expect": {
+          "error": null,
+          "hash": "9fVECh9p3rMc4/GGJsDDGAVC2Vc="
+        }
+      },
+      {
+        "name": "move a file onto a taken name",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "f3",
+          "targetParentFolder": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "fZ/PadZ6sPeEjckNJwx8UMW1asU="
+        }
+      },
+      {
+        "name": "move a file into a file",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "f5",
+          "targetParentFolder": "f1"
+        },
+        "expect": {
+          "error": null,
+          "hash": "Qie2ONg7Vpn9vpq7PU3T4aYIH/o="
+        }
+      },
+      {
+        "name": "copy a folder",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "a",
+          "targetId": "a2"
+        },
+        "expect": {
+          "error": null,
+          "hash": "O6uPczcdy/444nbVjsN1Z1UxigU="
+        }
+      },
+      {
+        "name": "copy a folder with extra keys",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "extra",
+          "targetId": "extra2",
+          "targetName": "Copy",
+          "targetParentFolder": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "faR2C5z0Hu0d9RUcJvGdQX2/BeQ="
+        }
+      },
+      {
+        "name": "copy a file",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "f1",
+          "targetId": "f1b",
+          "targetParentFolder": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "OAMsFrkcsVCjlUBPkoPyq8xzn4o="
+        }
+      },
+      {
+        "name": "copy a copy",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "f1b",
+          "targetId": "f1c",
+          "targetName": "",
+          "targetParentFolder": ""
+        },
+        "expect": {
+          "error": null,
+          "hash": "IdLgKEJC8sb+dMqJopZCFyynZGc="
+        }
+      },
+      {
+        "name": "copy with an invalid name",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "f1",
+          "targetId": "f1d",
+          "targetName": " "
+        },
+        "expect": {
+          "error": null,
+          "hash": "FFo22fl020i3J4vHZRQ6EJBJ9nk="
+        }
+      },
+      {
+        "name": "copy a missing node",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "gone",
+          "targetId": "n9"
+        },
+        "expect": {
+          "error": "Node with id gone not found",
+          "hash": "FFo22fl020i3J4vHZRQ6EJBJ9nk="
+        }
+      },
+      {
+        "name": "copy onto a used id",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "f1",
+          "targetId": "a"
+        },
+        "expect": {
+          "error": "Node with id a already exists",
+          "hash": "FFo22fl020i3J4vHZRQ6EJBJ9nk="
+        }
+      },
+      {
+        "name": "rename a copy",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "f1b",
+          "name": "Copied"
+        },
+        "expect": {
+          "error": null,
+          "hash": "C50sWHH2M2O/8R2w2gz0XwaPvB8="
+        }
+      },
+      {
+        "name": "delete a folder with children",
+        "type": "DELETE_NODE",
+        "input": {
+          "id": "a"
+        },
+        "expect": {
+          "error": null,
+          "hash": "QAfcjzYaINtWwEP3QTI8farlneI="
+        }
+      },
+      {
+        "name": "delete a missing node",
+        "type": "DELETE_NODE",
+        "input": {
+          "id": "a"
+        },
+        "expect": {
+          "error": "Node with id a not found",
+          "hash": "QAfcjzYaINtWwEP3QTI8farlneI="
+        }
+      },
+      {
+        "name": "delete a file that holds a file",
+        "type": "DELETE_NODE",
+        "input": {
+          "id": "f1"
+        },
+        "expect": {
+          "error": null,
+          "hash": "xHEAZmchk0cpT/xyTTYUGvpL3+E="
+        }
+      },
+      {
+        "name": "folder in itself",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "self",
+          "name": "Self",
+          "parentFolder": "self"
+        },
+        "expect": {
+          "error": null,
+          "hash": "fFiRZ5HppTsWNw2cHf/m4GskK2U="
+        }
+      },
+      {
+        "name": "delete a folder in itself",
+        "type": "DELETE_NODE",
+        "input": {
+          "id": "self"
+        },
+        "expect": {
+          "error": "Maximum call stack size exceeded",
+          "hash": "fFiRZ5HppTsWNw2cHf/m4GskK2U="
+        }
+      },
+      {
+        "name": "copy a folder in itself",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "self",
+          "targetId": "self2",
+          "targetParentFolder": "self"
+        },
+        "expect": {
+          "error": null,
+          "hash": "CmCpY/NIqX+I1nm99dI/cegZ4Eg="
+        }
+      },
+      {
+        "name": "move a folder that is in itself",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "self",
+          "targetParentFolder": "z"
+        },
+        "expect": {
+          "error": "Maximum call stack size exceeded",
+          "hash": "CmCpY/NIqX+I1nm99dI/cegZ4Eg="
+        }
+      },
+      {
+        "name": "first half of a cycle",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "p",
+          "name": "P",
+          "parentFolder": "q"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ge14QZqUmIpEkdln2oSLonrwExo="
+        }
+      },
+      {
+        "name": "second half of a cycle",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "q",
+          "name": "Q",
+          "parentFolder": "p"
+        },
+        "expect": {
+          "error": null,
+          "hash": "JTUJXDjqpoWOmW/N+qF+n2k0BMo="
+        }
+      },
+      {
+        "name": "numbers that JavaScript writes in another form 1",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "big1",
+          "name": "Huge"
+        },
+        "expect": {
+          "error": null,
+          "hash": "8Fn3nVqq8E5Q3ixOfdq04H4lcIs="
+        }
+      },
+      {
+        "name": "numbers that JavaScript writes in another form 2",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "big2",
+          "name": "Huge (copy) 1000000000000000000000"
+        },
+        "expect": {
+          "error": null,
+          "hash": "KTAq5E/wVbsGVCiC9L12GsG2HIs="
+        }
+      },
+      {
+        "name": "numbers that JavaScript writes in another form 3",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "big3",
+          "name": "Huge"
+        },
+        "expect": {
+          "error": null,
+          "hash": "XkyqoDoTFR7x8/Gu6FmkuVsnzpw="
+        }
+      },
+      {
+        "name": "numbers that JavaScript writes in another form 4",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "inf1",
+          "name": "Endless"
+        },
+        "expect": {
+          "error": null,
+          "hash": "wLvjinkTxa6c5DjO8ioNP5svP+Y="
+        }
+      },
+      {
+        "name": "numbers that JavaScript writes in another form 5",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "inf2",
+          "name": "Endless (copy) 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+        },
+        "expect": {
+          "error": null,
+          "hash": "T2Ypu2+bGBmSHUlljvD0GTmTkV4="
+        }
+      },
+      {
+        "name": "numbers that JavaScript writes in another form 6",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "inf3",
+          "name": "Endless"
+        },
+        "expect": {
+          "error": null,
+          "hash": "XCs+Ac1g3KzoBFvuBNoTlpudo0Y="
+        }
+      },
+      {
+        "name": "move out of a cycle",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": "p"
+        },
+        "expect": {
+          "error": "Maximum call stack size exceeded",
+          "hash": "XCs+Ac1g3KzoBFvuBNoTlpudo0Y="
+        }
+      },
+      {
+        "name": "delete in a cycle",
+        "type": "DELETE_NODE",
+        "input": {
+          "id": "q"
+        },
+        "expect": {
+          "error": "Maximum call stack size exceeded",
+          "hash": "XCs+Ac1g3KzoBFvuBNoTlpudo0Y="
+        }
+      },
+      {
+        "name": "rename in a cycle",
+        "type": "UPDATE_NODE",
+        "input": {
+          "id": "q",
+          "name": "Q2",
+          "parentFolder": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "missing name",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "bad"
+        },
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "wrong input types",
+        "type": "ADD_FILE",
+        "input": {
+          "id": 1,
+          "name": null,
+          "documentType": ["x"],
+          "parentFolder": 3
+        },
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"documentType\"\n    ],\n    \"message\": \"Invalid input: expected string, received array\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"parentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "missing id",
+        "type": "DELETE_NODE",
+        "input": {},
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "wrong move input",
+        "type": "MOVE_NODE",
+        "input": {
+          "srcFolder": false,
+          "targetParentFolder": {}
+        },
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"srcFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received boolean\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetParentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received object\"\n  }\n]",
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "wrong copy input",
+        "type": "COPY_NODE",
+        "input": {
+          "srcId": "z",
+          "targetId": null,
+          "targetName": 1
+        },
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetId\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetName\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "unknown operation",
+        "type": "PAINT_NODE",
+        "input": {
+          "id": "z"
+        },
+        "expect": {
+          "error": null,
+          "hash": "GAfxmxP+6ovmAyRKJD6t2wEHuAI="
+        }
+      },
+      {
+        "name": "node operation in the local scope",
+        "scope": "local",
+        "type": "ADD_FOLDER",
+        "input": {
+          "id": "local",
+          "name": "Local"
+        },
+        "expect": {
+          "error": "(intermediate value)(intermediate value)(intermediate value) is not iterable",
+          "hash": "OihutisKoog21ID8Kzk19+BOOms="
+        }
+      },
+      {
+        "name": "drive name in the local scope",
+        "scope": "local",
+        "type": "SET_DRIVE_NAME",
+        "input": {
+          "name": "Misplaced"
+        },
+        "expect": {
+          "error": null,
+          "hash": "7hEFDwPbn68EMvEe3Vi7xYMAuPc="
+        }
+      },
+      {
+        "name": "drive name",
+        "type": "SET_DRIVE_NAME",
+        "input": {
+          "name": "Team"
+        },
+        "expect": {
+          "error": null,
+          "hash": "Wph72eRjNpT9XF8oBbraCSCePvc="
+        }
+      },
+      {
+        "name": "empty drive name",
+        "type": "SET_DRIVE_NAME",
+        "input": {
+          "name": ""
+        },
+        "expect": {
+          "error": null,
+          "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+        }
+      },
+      {
+        "name": "missing drive name",
+        "type": "SET_DRIVE_NAME",
+        "input": {},
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+          "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+        }
+      },
+      {
+        "name": "drive icon",
+        "type": "SET_DRIVE_ICON",
+        "input": {
+          "icon": "https://example.invalid/i.png"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ExClZLycH6hDAc9HGgQik5693kg="
+        }
+      },
+      {
+        "name": "null drive icon",
+        "type": "SET_DRIVE_ICON",
+        "input": {
+          "icon": null
+        },
+        "expect": {
+          "error": null,
+          "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+        }
+      },
+      {
+        "name": "omitted drive icon",
+        "type": "SET_DRIVE_ICON",
+        "input": {},
+        "expect": {
+          "error": null,
+          "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+        }
+      },
+      {
+        "name": "sharing type",
+        "scope": "local",
+        "type": "SET_SHARING_TYPE",
+        "input": {
+          "type": "public"
+        },
+        "expect": {
+          "error": null,
+          "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+        }
+      },
+      {
+        "name": "wrong sharing type",
+        "scope": "local",
+        "type": "SET_SHARING_TYPE",
+        "input": {
+          "sharingType": "public"
+        },
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"type\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+          "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+        }
+      },
+      {
+        "name": "available offline",
+        "scope": "local",
+        "type": "SET_AVAILABLE_OFFLINE",
+        "input": {
+          "availableOffline": true
+        },
+        "expect": {
+          "error": null,
+          "hash": "iZbIpoGRY7wSkj6R7BxXdotuYgE="
+        }
+      },
+      {
+        "name": "smallest listener",
+        "scope": "local",
+        "type": "ADD_LISTENER",
+        "input": {
+          "listener": {
+            "listenerId": "l1",
+            "block": false,
+            "system": true,
+            "filter": {}
+          }
+        },
+        "expect": {
+          "error": null,
+          "hash": "QznQLZtrwsNJfvoLaJQ8F6kIRto="
+        }
+      },
+      {
+        "name": "full listener",
+        "scope": "local",
+        "type": "ADD_LISTENER",
+        "input": {
+          "listener": {
+            "listenerId": "l2",
+            "label": "Two",
+            "block": true,
+            "system": false,
+            "filter": {
+              "documentType": ["lab/sprint"],
+              "documentId": ["*"],
+              "scope": ["global"],
+              "branch": ["main"]
+            },
+            "callInfo": {
+              "transmitterType": "PullResponder",
+              "name": "n",
+              "data": "d"
+            },
+            "color": "red"
+          }
+        },
+        "expect": {
+          "error": null,
+          "hash": "mqe0d+7/pwvzoz8cUxdnBH0VM1w="
+        }
+      },
+      {
+        "name": "empty call info",
+        "scope": "local",
+        "type": "ADD_LISTENER",
+        "input": {
+          "listener": {
+            "listenerId": "l3",
+            "block": true,
+            "system": false,
+            "filter": {
+              "documentType": []
+            },
+            "callInfo": {}
+          }
+        },
+        "expect": {
+          "error": null,
+          "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+        }
+      },
+      {
+        "name": "listener with a used id",
+        "scope": "local",
+        "type": "ADD_LISTENER",
+        "input": {
+          "listener": {
+            "listenerId": "l1",
+            "block": false,
+            "system": true,
+            "filter": {}
+          }
+        },
+        "expect": {
+          "error": "A listener with Id: l1 already exists",
+          "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+        }
+      },
+      {
+        "name": "wrong listener",
+        "scope": "local",
+        "type": "ADD_LISTENER",
+        "input": {
+          "listener": {
+            "listenerId": "l4",
+            "filter": {
+              "scope": "global"
+            },
+            "callInfo": {
+              "transmitterType": "Pigeon"
+            }
+          }
+        },
+        "expect": {
+          "error": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"block\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"Internal\",\n      \"MatrixConnect\",\n      \"PullResponder\",\n      \"RESTWebhook\",\n      \"SecureConnect\",\n      \"SwitchboardPush\"\n    ],\n    \"path\": [\n      \"listener\",\n      \"callInfo\",\n      \"transmitterType\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"Internal\\\"|\\\"MatrixConnect\\\"|\\\"PullResponder\\\"|\\\"RESTWebhook\\\"|\\\"SecureConnect\\\"|\\\"SwitchboardPush\\\"\"\n  },\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"filter\",\n      \"scope\"\n    ],\n    \"message\": \"Invalid input: expected array, received string\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"system\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  }\n]",
+          "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+        }
+      },
+      {
+        "name": "trigger",
+        "scope": "local",
+        "type": "ADD_TRIGGER",
+        "input": {
+          "trigger": {
+            "id": "t1",
+            "type": "PullResponder",
+            "data": {
+              "listenerId": "l1",
+              "url": "u",
+              "interval": "1",
+              "color": "red"
+            }
+          }
+        },
+        "expect": {
+          "error": null,
+          "hash": "T8lppWfqa+uB54EZwhXP4HCRJQ4="
+        }
+      },
+      {
+        "name": "trigger without data",
+        "scope": "local",
+        "type": "ADD_TRIGGER",
+        "input": {
+          "trigger": {
+            "id": "t2",
+            "type": "PullResponder"
+          }
+        },
+        "expect": {
+          "error": null,
+          "hash": "18y0JeiRrG5mZm6gImYUeB4/vH4="
+        }
+      },
+      {
+        "name": "trigger for a missing listener",
+        "scope": "local",
+        "type": "ADD_TRIGGER",
+        "input": {
+          "trigger": {
+            "id": "",
+            "type": "PullResponder",
+            "data": {
+              "listenerId": "none",
+              "url": "u",
+              "interval": "1"
+            }
+          }
+        },
+        "expect": {
+          "error": null,
+          "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+        }
+      },
+      {
+        "name": "trigger with a used id",
+        "scope": "local",
+        "type": "ADD_TRIGGER",
+        "input": {
+          "trigger": {
+            "id": "t1",
+            "type": "PullResponder"
+          }
+        },
+        "expect": {
+          "error": "A trigger with Id: t1 already exists",
+          "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+        }
+      },
+      {
+        "name": "remove a listener keeps its trigger",
+        "scope": "local",
+        "type": "REMOVE_LISTENER",
+        "input": {
+          "listenerId": "l1"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+        }
+      },
+      {
+        "name": "remove a missing listener",
+        "scope": "local",
+        "type": "REMOVE_LISTENER",
+        "input": {
+          "listenerId": "none"
+        },
+        "expect": {
+          "error": null,
+          "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+        }
+      },
+      {
+        "name": "remove a trigger",
+        "scope": "local",
+        "type": "REMOVE_TRIGGER",
+        "input": {
+          "triggerId": "t2"
+        },
+        "expect": {
+          "error": null,
+          "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+        }
+      },
+      {
+        "name": "remove a missing trigger",
+        "scope": "local",
+        "type": "REMOVE_TRIGGER",
+        "input": {
+          "triggerId": "none"
+        },
+        "expect": {
+          "error": null,
+          "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+        }
+      }
+    ],
+    "global": {
+      "icon": null,
+      "name": "",
+      "nodes": [
+        {
+          "id": "_x",
+          "kind": "folder",
+          "name": "docs",
+          "parentFolder": null
+        },
+        {
+          "id": "10",
+          "kind": "folder",
+          "name": "Docs (copy) 7",
+          "parentFolder": null
+        },
+        {
+          "id": "a2",
+          "kind": "folder",
+          "name": "Docs (copy) 1 (copy) 1",
+          "slug": "a2",
+          "parentFolder": null
+        },
+        {
+          "id": "b",
+          "kind": "folder",
+          "name": "Ünï / 📁",
+          "parentFolder": null
+        },
+        {
+          "id": "B",
+          "kind": "folder",
+          "name": "Docs (copy) 2",
+          "parentFolder": null
+        },
+        {
+          "id": "big1",
+          "kind": "folder",
+          "name": "Huge",
+          "parentFolder": null
+        },
+        {
+          "id": "big2",
+          "kind": "folder",
+          "name": "Huge (copy) 1000000000000000000000",
+          "parentFolder": null
+        },
+        {
+          "id": "big3",
+          "kind": "folder",
+          "name": "Huge (copy) 1e+21",
+          "parentFolder": null
+        },
+        {
+          "id": "blank",
+          "kind": "folder",
+          "name": "Null (copy) 1",
+          "parentFolder": ""
+        },
+        {
+          "id": "extra",
+          "kind": "folder",
+          "name": "Extra",
+          "color": "red",
+          "parentFolder": null
+        },
+        {
+          "id": "f1c",
+          "kind": "file",
+          "name": "Docs (copy) 123456789012345680000",
+          "slug": "f1c",
+          "documentType": "lab/sprint",
+          "parentFolder": null
+        },
+        {
+          "id": "f1d",
+          "kind": "file",
+          "name": " ",
+          "slug": "f1d",
+          "documentType": "lab/sprint",
+          "parentFolder": null
+        },
+        {
+          "id": "f2",
+          "kind": "file",
+          "name": "Docs (copy) 1",
+          "documentType": "lab/sprint",
+          "parentFolder": null
+        },
+        {
+          "id": "f3",
+          "kind": "file",
+          "name": "",
+          "documentType": "lab/ledger",
+          "parentFolder": null
+        },
+        {
+          "id": "f4",
+          "kind": "file",
+          "name": "(copy)",
+          "documentType": "lab/sprint",
+          "parentFolder": null
+        },
+        {
+          "id": "f6",
+          "kind": "file",
+          "name": "Docs (copy) 123456789012345678901",
+          "documentType": "lab/sprint",
+          "parentFolder": null
+        },
+        {
+          "id": "f7",
+          "kind": "file",
+          "name": "Docs (copy) 123456789012345680000",
+          "documentType": "lab/sprint",
+          "parentFolder": null
+        },
+        {
+          "id": "inf1",
+          "kind": "folder",
+          "name": "Endless",
+          "parentFolder": null
+        },
+        {
+          "id": "inf2",
+          "kind": "folder",
+          "name": "Endless (copy) 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+          "parentFolder": null
+        },
+        {
+          "id": "inf3",
+          "kind": "folder",
+          "name": "Endless (copy) Infinity",
+          "parentFolder": null
+        },
+        {
+          "id": "n4",
+          "kind": "folder",
+          "name": "",
+          "parentFolder": null
+        },
+        {
+          "id": "null",
+          "kind": "folder",
+          "name": "Docs (copy)",
+          "parentFolder": null
+        },
+        {
+          "id": "orphan",
+          "kind": "folder",
+          "name": "Orphan",
+          "parentFolder": "nope"
+        },
+        {
+          "id": "p",
+          "kind": "folder",
+          "name": "P",
+          "parentFolder": "q"
+        },
+        {
+          "id": "q",
+          "kind": "folder",
+          "name": "Q2",
+          "parentFolder": null
+        },
+        {
+          "id": "re",
+          "kind": "folder",
+          "name": "a.*(b) [c]$",
+          "parentFolder": null
+        },
+        {
+          "id": "re2",
+          "kind": "folder",
+          "name": "a.*(b) [c]$ (copy) 1",
+          "parentFolder": null
+        },
+        {
+          "id": "self",
+          "kind": "folder",
+          "name": "Self",
+          "parentFolder": "self"
+        },
+        {
+          "id": "self2",
+          "kind": "folder",
+          "name": "Self (copy) 1",
+          "slug": "self2",
+          "parentFolder": "self"
+        },
+        {
+          "id": "z",
+          "kind": "folder",
+          "name": "Docs",
+          "parentFolder": null
+        }
+      ]
+    },
+    "local": {
+      "name": "Misplaced",
+      "triggers": [
+        {
+          "id": "t1",
+          "data": {
+            "url": "u",
+            "color": "red",
+            "interval": "1",
+            "listenerId": "l1"
+          },
+          "type": "PullResponder"
+        },
+        {
+          "id": "",
+          "data": {
+            "url": "u",
+            "interval": "1",
+            "listenerId": "none"
+          },
+          "type": "PullResponder"
+        }
+      ],
+      "listeners": [
+        {
+          "block": true,
+          "label": "Two",
+          "filter": {
+            "scope": ["global"],
+            "branch": ["main"],
+            "documentId": ["*"],
+            "documentType": ["lab/sprint"]
+          },
+          "system": false,
+          "callInfo": {
+            "data": "d",
+            "name": "n",
+            "transmitterType": "PullResponder"
+          },
+          "listenerId": "l2"
+        },
+        {
+          "block": true,
+          "label": null,
+          "filter": {
+            "scope": null,
+            "branch": null,
+            "documentId": null,
+            "documentType": []
+          },
+          "system": false,
+          "callInfo": {
+            "data": null,
+            "name": null,
+            "transmitterType": null
+          },
+          "listenerId": "l3"
+        }
+      ],
+      "sharingType": "public",
+      "availableOffline": true
+    },
+    "ids": {
+      "added": [
+        "c",
+        "z",
+        "9",
+        "j",
+        "~",
+        "n",
+        "M",
+        "V",
+        "X",
+        "@",
+        "/",
+        "D",
+        "AB",
+        "W",
+        "folder-1",
+        "folder_1",
+        "s",
+        "J",
+        "o",
+        "P",
+        "\tq",
+        "abc",
+        "!",
+        "{",
+        "h",
+        "&",
+        "L",
+        "4",
+        "Y",
+        "i",
+        "7",
+        "[",
+        "k",
+        "g",
+        "a1",
+        "Z",
+        "a-b",
+        ":",
+        "$",
+        ",",
+        ")",
+        "v",
+        "FFFFFFFF-0000-4000-8000-000000000001",
+        "I",
+        "x",
+        "y",
+        "1",
+        "H",
+        "=",
+        "U",
+        "%",
+        "b1",
+        "B1",
+        "_",
+        "0",
+        "p",
+        ".",
+        "*",
+        "a b",
+        "^",
+        "2",
+        "e",
+        "Folder-2",
+        "T",
+        "w",
+        "a",
+        "u",
+        "t",
+        " ",
+        "ffffffff-0000-4000-8000-000000000000",
+        "a2",
+        "q",
+        "aB",
+        "\\",
+        "l",
+        "ab",
+        "?",
+        "`",
+        "Q",
+        "K",
+        "m",
+        "q\u0001",
+        "O",
+        "a10",
+        "G",
+        "5",
+        "8",
+        "B",
+        "}",
+        "r",
+        "#",
+        ";",
+        "A",
+        "00000000-0000-4000-8000-000000000000",
+        "6",
+        "C",
+        "N",
+        "d",
+        "b",
+        "<",
+        "'",
+        "Ab",
+        "ab-",
+        "E",
+        "f",
+        "S",
+        "\"",
+        "(",
+        "+",
+        "3",
+        "]",
+        "R",
+        "|",
+        "-",
+        "F",
+        ">"
+      ],
+      "sorted": [
+        "\tq",
+        " ",
+        "_",
+        "-",
+        ",",
+        ";",
+        ":",
+        "!",
+        "?",
+        ".",
+        "'",
+        "\"",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "@",
+        "*",
+        "/",
+        "\\",
+        "&",
+        "#",
+        "%",
+        "`",
+        "^",
+        "+",
+        "<",
+        "=",
+        ">",
+        "|",
+        "~",
+        "$",
+        "0",
+        "00000000-0000-4000-8000-000000000000",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "a",
+        "A",
+        "a b",
+        "a-b",
+        "a1",
+        "a10",
+        "a2",
+        "ab",
+        "aB",
+        "Ab",
+        "AB",
+        "ab-",
+        "abc",
+        "b",
+        "B",
+        "b1",
+        "B1",
+        "c",
+        "C",
+        "d",
+        "D",
+        "e",
+        "E",
+        "f",
+        "F",
+        "ffffffff-0000-4000-8000-000000000000",
+        "FFFFFFFF-0000-4000-8000-000000000001",
+        "folder_1",
+        "folder-1",
+        "Folder-2",
+        "g",
+        "G",
+        "h",
+        "H",
+        "i",
+        "I",
+        "j",
+        "J",
+        "k",
+        "K",
+        "l",
+        "L",
+        "m",
+        "M",
+        "n",
+        "N",
+        "o",
+        "O",
+        "p",
+        "P",
+        "q",
+        "q\u0001",
+        "Q",
+        "r",
+        "R",
+        "s",
+        "S",
+        "t",
+        "T",
+        "u",
+        "U",
+        "v",
+        "V",
+        "w",
+        "W",
+        "x",
+        "X",
+        "y",
+        "Y",
+        "z",
+        "Z"
+      ]
+    }
+  },
+  "reactorDrive": [
+    {
+      "name": "name collisions",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "file": "f",
+          "name": "Docs",
+          "parent": null
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "c",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "d",
+            "name": "Docs (2)",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Other"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "e",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "file": "g",
+          "name": "Docs",
+          "parent": null
+        },
+        {
+          "rename": "f",
+          "name": "Docs (2)"
+        },
+        {
+          "rename": "f",
+          "name": "docs"
+        },
+        {
+          "remove": "g"
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "e"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "c",
+            "name": "Docs"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "in",
+            "name": "Docs",
+            "parentFolderId": "b"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "in",
+            "parentFolderId": null
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "e",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "e",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Docs (5)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (2) (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "e",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Docs (5)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "e",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Docs (5)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "e",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (4)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "in",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Other",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (2) (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "in",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ]
+      ]
+    },
+    {
+      "name": "removal of the first name",
+      "steps": [
+        {
+          "file": "f",
+          "name": "Docs",
+          "parent": null
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "remove": "f"
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "a"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "a"
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a rename to the same name",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "file": "f",
+          "name": "Docs",
+          "parent": null
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "a"
+          }
+        },
+        {
+          "rename": "f",
+          "name": "Docs"
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "a"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Docs"
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (2)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs (2)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "a",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ]
+      ]
+    },
+    {
+      "name": "file moves",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "file": "f",
+          "name": "Docs",
+          "parent": null
+        },
+        {
+          "move": "f",
+          "parent": "a"
+        },
+        {
+          "file": "g",
+          "name": "Docs",
+          "parent": "a"
+        },
+        {
+          "move": "f",
+          "parent": null
+        },
+        {
+          "move": "g",
+          "parent": "missing"
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "a"
+          }
+        },
+        {
+          "rename": "g",
+          "name": "Lost"
+        },
+        {
+          "unlink": "g"
+        },
+        {
+          "unlink": "g"
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": "a"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": "a"
+          },
+          {
+            "id": "g",
+            "name": "Docs (2)",
+            "kind": "file",
+            "parentFolder": "a"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Docs (2)",
+            "kind": "file",
+            "parentFolder": "a"
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": "missing"
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Docs",
+            "kind": "file",
+            "parentFolder": "missing"
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          },
+          {
+            "id": "g",
+            "name": "Lost",
+            "kind": "file",
+            "parentFolder": "missing"
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "f",
+            "name": "Docs (3)",
+            "kind": "file",
+            "parentFolder": null
+          }
+        ]
+      ]
+    },
+    {
+      "name": "duplicate add",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "A",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "p",
+            "name": "P",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "A2",
+            "parentFolderId": "p"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "A",
+            "parentFolderId": "p"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "P",
+            "parentFolderId": null
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "p",
+            "name": "P",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A2",
+            "kind": "folder",
+            "parentFolder": "p"
+          },
+          {
+            "id": "p",
+            "name": "P",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "p"
+          },
+          {
+            "id": "p",
+            "name": "P",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "P (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "p",
+            "name": "P",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ]
+      ]
+    },
+    {
+      "name": "late update",
+      "steps": [
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "x",
+            "name": "Early"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "x",
+            "name": "X",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "x"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "x",
+            "name": "Late",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "x"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "x"
+          }
+        }
+      ],
+      "listings": [
+        [],
+        [
+          {
+            "id": "x",
+            "name": "X",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [],
+        [],
+        [],
+        []
+      ]
+    },
+    {
+      "name": "missing parent",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "A",
+            "parentFolderId": "nope"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "nope",
+            "name": "Found",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "A",
+            "parentFolderId": "nope"
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "nope"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "b",
+            "parentFolderId": "gone"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "a",
+            "parentFolderId": null
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "nope"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "nope"
+          },
+          {
+            "id": "nope",
+            "name": "Found",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "nope"
+          },
+          {
+            "id": "nope",
+            "name": "Found",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "A (2)",
+            "kind": "folder",
+            "parentFolder": "nope"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "nope"
+          },
+          {
+            "id": "b",
+            "name": "A (2)",
+            "kind": "folder",
+            "parentFolder": "nope"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "nope"
+          },
+          {
+            "id": "b",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "gone"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "gone"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "cycle",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "A",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "B",
+            "parentFolderId": "a"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "c",
+            "name": "C",
+            "parentFolderId": "b"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "a",
+            "parentFolderId": "c"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "d",
+            "name": "A",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "d",
+            "parentFolderId": "d"
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "a",
+            "parentFolderId": null
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "c"
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "c"
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "c"
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "d"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": "d"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "removal with children",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "A",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "B",
+            "parentFolderId": "a"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "c",
+            "name": "C",
+            "parentFolderId": "b"
+          }
+        },
+        {
+          "file": "f",
+          "name": "F",
+          "parent": "b"
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "b"
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "Back",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": "a"
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "B",
+            "kind": "folder",
+            "parentFolder": "a"
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "f",
+            "name": "F",
+            "kind": "file",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "f",
+            "name": "F",
+            "kind": "file",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "A",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "f",
+            "name": "F",
+            "kind": "file",
+            "parentFolder": "b"
+          },
+          {
+            "id": "b",
+            "name": "Back",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "c",
+            "name": "C",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "f",
+            "name": "F",
+            "kind": "file",
+            "parentFolder": "b"
+          },
+          {
+            "id": "b",
+            "name": "Back",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ]
+      ]
+    },
+    {
+      "name": "unusual input",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "b",
+            "name": "",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "c",
+            "name": " \t",
+            "parentFolderId": null
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "d",
+            "name": "D",
+            "parentFolderId": ""
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "d",
+            "name": ""
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "name": "x"
+          }
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {}
+        },
+        {
+          "type": "REMOVE_FOLDER",
+          "input": {
+            "folderId": ""
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "d",
+            "name": null
+          }
+        },
+        {
+          "type": "UPDATE_FOLDER",
+          "input": {
+            "folderId": "d",
+            "name": 7
+          }
+        },
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "name": "No id",
+            "parentFolderId": null
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "D",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": " (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": " \t",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "",
+            "kind": "folder",
+            "parentFolder": ""
+          }
+        ]
+      ]
+    },
+    {
+      "name": "document-drive actions on a Reactor Drive",
+      "steps": [
+        {
+          "type": "ADD_FOLDER",
+          "input": {
+            "folderId": "a",
+            "name": "Docs",
+            "parentFolderId": null
+          }
+        },
+        {
+          "scope": "global",
+          "type": "ADD_FOLDER",
+          "input": {
+            "id": "b",
+            "name": "Docs"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "ADD_FOLDER",
+          "input": {
+            "id": "c",
+            "name": "Docs",
+            "parentFolder": "a"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "UPDATE_NODE",
+          "input": {
+            "id": "c",
+            "name": "Docs",
+            "parentFolder": null
+          }
+        },
+        {
+          "scope": "global",
+          "type": "UPDATE_NODE",
+          "input": {
+            "id": "c",
+            "parentFolder": "a"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "MOVE_NODE",
+          "input": {
+            "srcFolder": "c",
+            "targetParentFolder": "b"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "MOVE_NODE",
+          "input": {
+            "srcFolder": "b",
+            "targetParentFolder": "c"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "MOVE_NODE",
+          "input": {
+            "srcFolder": "b",
+            "targetParentFolder": "b"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "COPY_NODE",
+          "input": {
+            "srcId": "c",
+            "targetId": "d"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "COPY_NODE",
+          "input": {
+            "srcId": "none",
+            "targetId": "e"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "UPDATE_FILE",
+          "input": {
+            "id": "d",
+            "name": "Docs",
+            "documentType": "lab/sprint"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "ADD_FOLDER",
+          "input": {
+            "name": "No id"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "DELETE_NODE",
+          "input": {
+            "id": "none"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "DELETE_NODE",
+          "input": {
+            "id": "b"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "ADD_FOLDER",
+          "input": {
+            "id": "a",
+            "name": "Again"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "PAINT_NODE",
+          "input": {
+            "id": "a"
+          }
+        },
+        {
+          "scope": "global",
+          "type": "SET_DRIVE_NAME",
+          "input": {
+            "name": "Drive"
+          }
+        },
+        {
+          "scope": "document",
+          "type": "ADD_FOLDER",
+          "input": {
+            "id": "x",
+            "name": "Docs"
+          }
+        }
+      ],
+      "listings": [
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "a"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "b",
+            "name": "Docs (2)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "c",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": "b"
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Again",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Again",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Again",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ],
+        [
+          {
+            "id": "a",
+            "name": "Again",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "d",
+            "name": "Docs (3)",
+            "kind": "folder",
+            "parentFolder": null
+          },
+          {
+            "id": "x",
+            "name": "Docs",
+            "kind": "folder",
+            "parentFolder": null
+          }
+        ]
+      ]
+    }
+  ]
+}

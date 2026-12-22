@@ -246,8 +246,7 @@ async fn drive(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value>
             _ => json!({"results":[],"nextCursor":null,"hasMore":false}),
         });
     }
-    let listing = ph_sdk::listing(&ctx.view, &key).await?;
-    let visible = |n: &&ph_drive::Node| n.kind == Kind::Folder || ctx.can_read(&n.id);
+    let listing = ctx.drive_listing(&key).await?;
     let adapt = |n: &ph_drive::Node| {
         let mut value = json!(n);
         value["__typename"] = if n.kind == Kind::File {
@@ -261,14 +260,12 @@ async fn drive(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value>
     match field {
         "driveNode" => Ok(listing
             .get(id(args, &["id"])?)
-            .filter(visible)
             .map(adapt)
             .unwrap_or_default()),
         "driveDescendants" => Ok(json!(
             listing
                 .descendants(id(args, &["root"])?)
                 .into_iter()
-                .filter(visible)
                 .map(adapt)
                 .collect::<Vec<_>>()
         )),
@@ -281,7 +278,6 @@ async fn drive(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value>
             let nodes: Vec<_> = listing
                 .list(args.get("parentFolder").map(Value::as_str), kind)
                 .into_iter()
-                .filter(visible)
                 .map(adapt)
                 .collect();
             let (start, end) = window(nodes.len(), &args["paging"])?;

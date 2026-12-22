@@ -2,32 +2,35 @@ use crate::{
     Action, Client, Creation, Document, DocumentKey, Relationship, View, WriteHandle, WriteSet,
 };
 use anyhow::{Context, Result, ensure};
-use ph_drive::{CHILD, Kind, Listing, Node};
+use ph_drive::{Kind, Listing, Node};
+use std::collections::BTreeMap;
 mod drafts;
 mod tree;
 pub use ph_reactor::{DriveLayout, detach_file};
 
+/// The nodes of a drive that the reader may see, named and ordered as
+/// TypeScript does. A file whose document is hidden or missing is left out.
 pub async fn listing(view: &View, key: &DocumentKey) -> Result<Listing> {
-    let parent = view.require(key).await?;
-    let records = DriveLayout::read(&parent)?;
-    let mut result = records.listing();
-    for edge in parent
-        .relationships
-        .iter()
-        .filter(|e| matches!(e.relationship_type.as_str(), CHILD | "child"))
-    {
-        if result
-            .get(&edge.target_id)
-            .is_some_and(|n| n.kind == Kind::File)
+    listing_for(view, key, |_| true).await
+}
+/// Also leave out the files that `visible` refuses. Do not filter the result
+/// instead: the number in another name would show that a hidden file exists.
+pub async fn listing_for(
+    view: &View,
+    key: &DocumentKey,
+    visible: impl Fn(&str) -> bool,
+) -> Result<Listing> {
+    let layout = DriveLayout::read(&view.require(key).await?)?;
+    let mut documents = BTreeMap::new();
+    for id in layout.files() {
+        let child = DocumentKey::new(id, &key.branch);
+        if visible(id)
+            && let Some(doc) = view.get_scopes(&child, None, true).await?
         {
-            continue;
-        }
-        let child = DocumentKey::new(&edge.target_id, &key.branch);
-        if let Some(doc) = view.get(&child).await? {
-            records.file(&mut result, &parent.header.id, &doc, &edge.metadata)?;
+            documents.insert(id.to_owned(), doc);
         }
     }
-    Ok(result)
+    layout.listing(&documents)
 }
 
 #[derive(Clone)]
@@ -94,6 +97,7 @@ impl Drive {
         parent: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
         self.parent(parent).await?;
+        ensure!(!name.trim().is_empty(), "missing folder name");
         let id = uuid::Uuid::now_v7().to_string();
         let h = self
             .commit(vec![self.records().await?.mkdir(&id, name, parent)])
@@ -213,7 +217,7 @@ impl Drive {
         let changes = self
             .records()
             .await?
-            .change(&node, Some(name), None)
+            .rename(&node, name)
             .into_iter()
             .collect::<Vec<_>>();
         let result = if node.kind == Kind::File {

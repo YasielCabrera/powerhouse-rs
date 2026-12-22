@@ -66,11 +66,13 @@ type Session = {
   modelGraphs?: boolean;
   indexDrives?: boolean;
 };
+const DOCUMENT_DRIVE = "powerhouse/document-drive";
 async function build(
   scheme: ChannelScheme,
   extra: DocumentModelSource[] = [],
   session?: Session,
   manifests: Manifests = [],
+  indexDrives = session?.indexDrives ?? false,
 ) {
   const keys =
     session?.keys ??
@@ -90,15 +92,14 @@ async function build(
     .withDriveContainerTypes([
       labDrive.definition.model.documentType,
       "powerhouse/reactor-drive",
-      "powerhouse/document-drive",
+      DOCUMENT_DRIVE,
     ])
     .withExecutorConfig({ signatureVerification: "enforce" })
     .withDocumentModelSources([
       ...(extra.some(
         (m) =>
-          "definition" in m &&
-          (m.definition as { model?: { documentType?: string } } | undefined)
-            ?.model?.documentType === "powerhouse/document-drive",
+          (m as { documentModel?: { global?: { id?: string } } }).documentModel
+            ?.global?.id === DOCUMENT_DRIVE,
       )
         ? []
         : [labDrive]),
@@ -136,7 +137,7 @@ async function build(
     .withReactorBuilder(source)
     .withSigner(signer);
   let driveNodes: DriveNodeView | undefined;
-  if (session?.indexDrives) {
+  if (indexDrives) {
     const db = new Kysely<unknown>({
       dialect: new PGliteDialect(new PGlite()),
     });
@@ -180,8 +181,15 @@ export async function startConnect(
   extra: DocumentModelSource[] = [],
   session?: Session,
   manifests: Manifests = [],
+  indexDrives?: boolean,
 ) {
-  const peer = await build(ChannelScheme.CONNECT, extra, session, manifests);
+  const peer = await build(
+    ChannelScheme.CONNECT,
+    extra,
+    session,
+    manifests,
+    indexDrives,
+  );
   try {
     await peer.reactorModule!.syncModule!.syncManager.add(
       "switchboard",
@@ -197,6 +205,7 @@ export async function startConnect(
       read: peer.read,
       write: peer.write,
       module: peer.reactorModule!,
+      driveNodes: peer.driveNodes,
       close: () => shutdown(peer),
     };
   } catch (error) {
@@ -210,6 +219,7 @@ export async function startServer(
   driveType: string = labDrive.definition.model.documentType,
   session?: Session,
   manifests: Manifests = [],
+  indexDrives?: boolean,
 ) {
   // Apollo Gateway otherwise enables environment detection and metrics export.
   process.env.APOLLO_TELEMETRY_DISABLED = "true";
@@ -222,6 +232,7 @@ export async function startServer(
     extra,
     session,
     manifests,
+    indexDrives,
   );
   const { read, write, reactor } = built;
   const syncManager = built.reactorModule!.syncModule!.syncManager;
@@ -345,6 +356,7 @@ export async function startServer(
       write,
       reactor,
       module: built.reactorModule!,
+      driveNodes: built.driveNodes,
       syncManager,
       syncServingGate,
       driveId,

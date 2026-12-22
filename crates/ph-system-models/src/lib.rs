@@ -2,7 +2,7 @@
 //! document operations, separate from the Drive model's scoped state.
 pub mod document_drive;
 pub const DRIVE: &str = "powerhouse/reactor-drive";
-use ph_model::{Model, ModelBuilder, ModelType, Registry, Result};
+use ph_model::{Model, ModelBuilder, ModelType, Registry, Result, Transition, Value};
 pub use ph_policy::GROUP_DOCUMENT_TYPE as GROUP;
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +52,7 @@ pub struct Description {
 }
 
 pub fn drive() -> Result<Model> {
-    ModelBuilder::new(DRIVE, "ReactorDrive", 1, DriveState::default())
+    let declared = ModelBuilder::new(DRIVE, "ReactorDrive", 1, DriveState::default())
         .description("A document collection with local availability settings")
         .extension("phrd")
         .author("Powerhouse")
@@ -60,23 +60,34 @@ pub fn drive() -> Result<Model> {
             sharing_type: "private".into(),
             available_offline: false,
         })
-        .global::<Name>("drive", "setDriveName", |s, i, _| {
-            s.name = i.name;
-            Ok(())
-        })
-        .global::<Icon>("drive", "setDriveIcon", |s, i, _| {
-            s.icon = i.icon;
-            Ok(())
-        })
-        .local::<Sharing>("sharing", "setSharingType", |s, i, _| {
-            s.sharing_type = i.sharing_type;
-            Ok(())
-        })
-        .local::<Availability>("sharing", "setAvailableOffline", |s, i, _| {
-            s.available_offline = i.available_offline;
-            Ok(())
-        })
-        .build()
+        .global::<Name>("drive", "setDriveName", |_, _, _| Ok(()))
+        .global::<Icon>("drive", "setDriveIcon", |_, _, _| Ok(()))
+        .local::<Sharing>("sharing", "setSharingType", |_, _, _| Ok(()))
+        .local::<Availability>("sharing", "setAvailableOffline", |_, _, _| Ok(()))
+        .build()?;
+    let definition = declared.definition().clone();
+    Ok(Model::new(definition, 1, reduce_drive)?.with_raw_dispatch())
+}
+/// TypeScript's reducer checks no input and refuses no action. `ph-drive`
+/// applies the actions that place files and folders.
+fn reduce_drive(state: &Value, action: &Value, _: &Value) -> Result<Transition> {
+    let mut next = Transition::new(state.clone());
+    let (scope, key) = match action["type"].as_str() {
+        Some("SET_DRIVE_NAME") => ("global", "name"),
+        Some("SET_DRIVE_ICON") => ("global", "icon"),
+        Some("SET_SHARING_TYPE") => ("local", "sharingType"),
+        Some("SET_AVAILABLE_OFFLINE") => ("local", "availableOffline"),
+        _ => return Ok(next),
+    };
+    if action["scope"] == scope
+        && let Some(state) = next.state.as_object_mut()
+    {
+        match action["input"].get(key) {
+            Some(value) => state.insert(key.into(), value.clone()),
+            None => state.remove(key),
+        };
+    }
+    Ok(next)
 }
 pub fn group() -> Result<Model> {
     ModelBuilder::new(GROUP, "ReactorGroup", 1, GroupState::default())

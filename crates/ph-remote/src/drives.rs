@@ -48,6 +48,7 @@ impl From<DriveNode> for drive::Node {
                 parent_folder,
                 kind: drive::Kind::Folder,
                 document_type: None,
+                created: 0,
             },
             DriveNode::File {
                 id,
@@ -62,6 +63,7 @@ impl From<DriveNode> for drive::Node {
                 parent_folder,
                 kind: drive::Kind::File,
                 document_type: Some(document_type),
+                created: 0,
             },
         }
     }

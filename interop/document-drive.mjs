@@ -45,7 +45,13 @@ try {
   let native = await node.call("state", { id: drive });
   assert.equal(native.local.sharingType, "private");
   assert.equal(native.local.availableOffline, false);
-  assert.equal(native.global.nodes[1].parentFolder, "r");
+  assert.deepEqual(
+    native.global.nodes.map((n) => [n.id, n.parentFolder]),
+    [
+      ["a", "r"],
+      ["r", null],
+    ],
+  );
   await node.apply(drive, "ADD_FILE", {
     id: "doc",
     name: "Schedule",
@@ -122,10 +128,9 @@ try {
     native.global.nodes.find((n) => n.id === "copy").parentFolder,
     null,
   );
-  assert.deepEqual(
-    (await local("REMOVE_LISTENER", { listenerId: "watch" })).triggers,
-    [],
-  );
+  const remaining = await local("REMOVE_LISTENER", { listenerId: "watch" });
+  assert.deepEqual(remaining.listeners, []);
+  assert.equal(remaining.triggers.length, 1, "TypeScript keeps the trigger");
   await node.apply(drive, "DELETE_NODE", { id: "a" });
   await sync();
   await until(compare, "recursive delete");
@@ -136,7 +141,7 @@ try {
   assert.equal((await node.get(drive)).state.nodes.length, 4);
   assert.equal((await node.call("dispatches")).length, 3);
   console.log(
-    "PASS  Partial updates, moving to root, local trigger cleanup, recursive removal and undo agree across peers without replaying child dispatches",
+    "PASS  Partial updates, moving to root, local listener removal, recursive removal and undo agree across peers without replaying child dispatches",
   );
 } finally {
   await node?.close();
