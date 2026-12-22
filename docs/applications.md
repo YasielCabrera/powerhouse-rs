@@ -143,6 +143,8 @@ The same operation works on `/graphql/notes`. The two counts start at zero in an
 
 For your own graph, implement `ph_api::Subgraph` and return its route name, schema and resolver. Register it with `ph_switchboard::Builder::graph`. Resolve through `RequestContext` so the active caller determines what can be read or changed. A server-side index alone cannot authorize a result. Restart after changing compiled native code. Dynamically mounted packages use the staged schema replacement path.
 
+On Windows the main thread has 1 MiB of stack, which is too small for a debug build of a server. A generated project raises it in `.cargo/config.toml`. Copy [that file](../.cargo/config.toml) into an existing project that starts Switchboard.
+
 ## Build a complete desktop app
 
 For a smaller application, implement `ph_desktop::Editor`, register a factory with `Desktop::editor` and provide a model through `Desktop::model`. Keep unsaved text in editor state. `ctx.dispatch_input` sends an action through the client command channel. Check for incoming edits while a draft is open. The generated note editor offers a deliberate choice before replacing a concurrent edit.

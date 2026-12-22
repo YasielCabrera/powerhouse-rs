@@ -55,6 +55,13 @@ required-features = ["desktop"]
 debug = 0
 incremental = false
 
+# Unoptimized, these interpreters are slow and can use up their stack.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+
+[profile.dev.package.wasmi]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

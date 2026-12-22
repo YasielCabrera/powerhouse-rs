@@ -91,6 +91,14 @@ opt-level = 3
 [profile.dev.package.ph-packages]
 opt-level = 2
 
+# Unoptimized MSVC builds of QuickJS need more stack per call than its limit allows.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+
+# Unoptimized, the interpreter can take over 20 seconds to apply one edit.
+[profile.dev.package.wasmi]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

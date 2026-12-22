@@ -7,7 +7,11 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// The generated binaries start the same servers as this workspace.
+const STACK: &str = include_str!("../../../.cargo/config.toml");
+
 const TEMPLATES: &[(&str, &str)] = &[
+    (".cargo/config.toml", STACK),
     ("Cargo.toml", include_str!("../templates/Cargo.toml.in")),
     ("README.md", include_str!("../templates/README.md.in")),
     (
@@ -71,6 +75,7 @@ macro_rules! source {
 }
 // Embed the application that is exercised by native and cross-host tests.
 const TRACKER: &[(&str, &str)] = &[
+    (".cargo/config.toml", STACK),
     source!("Cargo.toml"),
     source!("cases/board.json"),
     source!("web/Cargo.toml"),
@@ -161,10 +166,9 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
     let sdk = match sdk {
         Some(path) => path.to_path_buf(),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-    }
-    .join("crates")
-    .canonicalize()
-    .context("pass --sdk PATH to the Powerhouse Rust checkout")?;
+    };
+    let sdk = dunce::canonicalize(sdk.join("crates"))
+        .context("pass --sdk PATH to the Powerhouse Rust checkout")?;
     for dep in [
         "ph-model",
         "ph-runtime",
@@ -227,7 +231,7 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
                     .replace("= \"tracker\"", "= \"@PROJECT@\"")
                     .replace("= \"service\"", "= \"@PROJECT@-service\"")
                     .replace("\"../ph-", "\"@SDK@/ph-");
-                source.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"web\"]\ndefault-members = [\".\"]\n\n[profile.dev]\ndebug = 0\nincremental = false\n\n[profile.release]\nopt-level = \"s\"\nlto = \"thin\"\nstrip = \"symbols\"\n\n[profile.release.package.\"@PROJECT@-web\"]\nstrip = \"debuginfo\"\n");
+                source.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"web\"]\ndefault-members = [\".\"]\n\n[profile.dev]\ndebug = 0\nincremental = false\n\n# Unoptimized, these interpreters are slow and can use up their stack.\n[profile.dev.package.rquickjs-sys]\nopt-level = 2\n\n[profile.dev.package.wasmi]\nopt-level = 2\n\n[profile.release]\nopt-level = \"s\"\nlto = \"thin\"\nstrip = \"symbols\"\n\n[profile.release.package.\"@PROJECT@-web\"]\nstrip = \"debuginfo\"\n");
             }
         }
         let mut rendered = source

@@ -11,6 +11,7 @@ productName = "Powerhouse"
 features=["webview","embedded"]
 
 [dependencies]
+dunce = "1"
 zeroize="1"
 tempfile.workspace=true
 anyhow.workspace = true

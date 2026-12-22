@@ -23,12 +23,12 @@ pub struct Options {
 }
 impl Options {
     pub fn build(&self) -> Result<Value> {
-        let root = self
-            .sdk
-            .clone()
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .canonicalize()
-            .context("Resolve the SDK checkout with --sdk")?;
+        let root = dunce::canonicalize(
+            self.sdk
+                .clone()
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
+        )
+        .context("Resolve the SDK checkout with --sdk")?;
         let tools = root.join("crates/ph-connect-worker/js");
         ensure!(
             tools.join("package.mjs").is_file(),
@@ -39,10 +39,7 @@ impl Options {
             !self.output.try_exists()?,
             "Output must be a fresh directory"
         );
-        let entry = self
-            .entry
-            .canonicalize()
-            .context("Worker entry does not exist")?;
+        let entry = dunce::canonicalize(&self.entry).context("Worker entry does not exist")?;
         ensure!(entry.is_file(), "Expected a project module");
         let out = std::path::absolute(&self.output)?;
         if !self.no_build {

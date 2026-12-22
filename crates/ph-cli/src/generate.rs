@@ -150,10 +150,7 @@ fn calls(modules: &[String], item: impl Fn(&str) -> String) -> String {
 
 impl Generate {
     pub fn run(&self) -> Result<Value> {
-        let root = self
-            .project
-            .canonicalize()
-            .context("missing project directory")?;
+        let root = dunce::canonicalize(&self.project).context("missing project directory")?;
         let (package, _) = project::package(&root, false)?;
         let package = package["name"].as_str().context("missing package name")?;
         let target = |directory, target: &Target, source| {

@@ -44,15 +44,12 @@ impl Metadata {
             if !tauri {
                 settings.validate()?;
             }
-            let directory = path
-                .canonicalize()?
+            let directory = dunce::canonicalize(path)?
                 .parent()
                 .context("missing app.json directory")?
                 .to_owned();
-            let icon = directory
-                .join(settings.icon)
-                .canonicalize()
-                .context("desktop app icon")?;
+            let icon =
+                dunce::canonicalize(directory.join(settings.icon)).context("desktop app icon")?;
             ensure!(icon.is_file(), "expected a desktop icon file");
             out.icon = Some(icon);
             out.name = Some(settings.product_name);

@@ -219,7 +219,7 @@ impl Options {
             .spawn()?;
         let mut stdin = child.stdin.take().context("missing node input pipe")?;
         let bytes = serde_json::to_vec(&request)?;
-        let status = tokio::time::timeout(Duration::from_secs(120), async {
+        let status = tokio::time::timeout(Duration::from_secs(720), async {
             stdin.write_all(&bytes).await?;
             drop(stdin);
             child.wait().await
@@ -242,7 +242,7 @@ impl Options {
         let stage = tempfile::Builder::new()
             .prefix(".ph-build-")
             .tempdir_in(parent)?;
-        let dir = stage.path().canonicalize()?;
+        let dir = dunce::canonicalize(stage.path())?;
         let built = self.compile(&dir).await?;
         let mut files = BTreeSet::new();
         files.extend(built.models.iter().map(|item| item.path.clone()));

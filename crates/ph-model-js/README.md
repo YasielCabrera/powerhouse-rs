@@ -15,7 +15,7 @@ registry.register_all(host.load("@team/documents", "")?)?;
 
 The worker validates the structured definition using the actual TypeScript inspector, binds each family member's executable version and calls the base-reducer 3 one-row primitive. The package's input validation, transforms, signature tuple conversion, typed errors and upgrade reducers run in JavaScript. Global and local projections remain separate.
 
-Requests and responses default to 16 MiB. The default deadline is ten seconds per exchange and the V8 old-space limit is 256 MiB. Console output is separated from RPC. Only `PATH` and explicitly approved environment entries reach the worker by default. A trusted Node worker still has operating-system privileges, including file access and networking. For deployments use [digest-pinned packages](../ph-packages/README.md) and isolate credentials at the OS level.
+Requests and responses default to 16 MiB. The default deadline is two minutes for the import of a module and ten seconds for each later exchange, and the V8 old-space limit is 256 MiB. Console output is separated from RPC. Only `PATH`, `SystemRoot` on Windows, and explicitly approved environment entries reach the worker. A trusted Node worker still has operating-system privileges, including file access and networking. For deployments use [digest-pinned packages](../ph-packages/README.md) and isolate credentials at the OS level.
 
 ## Failures and restarts
 
