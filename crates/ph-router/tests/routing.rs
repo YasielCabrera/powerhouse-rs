@@ -14,7 +14,9 @@ use std::{
 };
 
 fn api() -> Result<(Client, Api)> {
-    let r = Reactor::memory(ph_examples::registry()?)?;
+    let mut models = ph_examples::registry()?;
+    ph_sdk::system_models::register(&mut models)?;
+    let r = Reactor::memory(models)?;
     Ok((
         Client::new(r.clone()),
         ApiBuilder::new(Host::open(r)).build()?,
@@ -34,7 +36,10 @@ fn goal(s: &str) -> Action {
 async fn real_http_misroute_updates_placement_and_preserves_jobs() -> Result<()> {
     let (one, a) = api()?;
     let (two, b) = api()?;
-    let parent = two.create_named("lab/drive", "drive").await?.key();
+    let parent = two
+        .create_named(ph_sdk::system_models::DRIVE, "drive")
+        .await?
+        .key();
     let key = sprint(&two, "child").await?;
     let server = serve(a, "127.0.0.1:0".parse()?).await?;
     let other = serve(b, "127.0.0.1:0".parse()?).await?;

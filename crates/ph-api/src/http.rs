@@ -347,40 +347,24 @@ async fn authenticate(
     suffix: &str,
 ) -> Result<crate::Identity, Response> {
     let identity = admission(api, headers, route, suffix).await?;
-    if let Some(drive) = headers.get("drive-id") {
-        let Ok(id) = drive.to_str() else {
-            return Err(denial(StatusCode::BAD_REQUEST, "INVALID_DRIVE_ID"));
-        };
-        if headers.get_all("drive-id").iter().count() != 1
-            || id.contains('.')
-            || ph_wire::validate_name(id).is_err()
-        {
-            return Err(denial(StatusCode::BAD_REQUEST, "INVALID_DRIVE_ID"));
-        }
-        // A 421 certifies that no resolver has run. A read failure cannot
-        // certify a misroute, so fail locally instead of inviting a retry.
-        match api
-            .host
-            .request(identity.clone())
-            .get(&ph_sdk::DocumentKey::main(id))
-            .await
-        {
-            Ok(Some(doc)) if doc.header.id == id => {}
-            Ok(_) if creating_drive(request, id) => {}
-            Ok(_) => {
-                return Err((
-                    StatusCode::MISDIRECTED_REQUEST,
-                    Json(json!({"error":"wrong-shard","driveId":id})),
-                )
-                    .into_response());
-            }
-            Err(_) => {
-                return Err(denial(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "DRIVE_LOOKUP_FAILED",
-                ));
-            }
-        }
+    // Two headers name no drive, as in TypeScript, which joins them.
+    let named = headers.get_all("drive-id").iter();
+    let named: Vec<_> = named
+        .map(|id| String::from_utf8_lossy(id.as_bytes()))
+        .collect();
+    let id = named.join(", ");
+    // Holding a drive is a fact about the storage. A caller who may not read
+    // the drive gets the ordinary answer for that, and not a wrong address.
+    // The request also goes on when the lookup fails, and then fails here.
+    if !id.is_empty()
+        && matches!(api.host.holds_drive(&id).await, Ok(false))
+        && !creating_drive(request, &id)
+    {
+        return Err((
+            StatusCode::MISDIRECTED_REQUEST,
+            Json(json!({"error":"wrong-shard","driveId":id})),
+        )
+            .into_response());
     }
     Ok(identity)
 }
@@ -445,10 +429,13 @@ fn creating_drive(request: &mut Request, id: &str) -> bool {
     }
     match field.node.name.node.as_str() {
         "createDocument" => value("document").is_some_and(|v| {
-            v["header"]["id"] == id && v["header"]["documentType"] == ph_sdk::system_models::DRIVE
+            v["header"]["id"] == id
+                && v["header"]["documentType"]
+                    .as_str()
+                    .is_some_and(crate::drives::is_drive)
         }),
         "createEmptyDocument" => {
-            value("documentType").is_some_and(|v| v == ph_sdk::system_models::DRIVE)
+            value("documentType").is_some_and(|v| v.as_str().is_some_and(crate::drives::is_drive))
         }
         _ => false,
     }
