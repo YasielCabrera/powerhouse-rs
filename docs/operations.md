@@ -2,6 +2,8 @@
 
 Start with a private profile on one machine. A Switchboard owns a Reactor, its signing key and its writer lease. A desktop app owns a second profile. They communicate over the Reactor GraphQL protocol. Running both processes against one data directory will fail the writer check.
 
+A data directory holds the signing key. When the runtime creates one, it adds a `.gitignore` file, so that Git ignores everything in it. It never changes an existing directory. If a data directory of an older project is in a Git repository, add it to the `.gitignore` of that repository.
+
 ## Serve the local example
 
 Build the tools once from the repository root. These examples use a POSIX shell.

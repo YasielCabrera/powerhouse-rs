@@ -1,0 +1,13 @@
+/target/
+/dist/
+/*.tgz
+
+# Local data with signing keys
+/.powerhouse/
+/.powerhouse-desktop/
+/.powerhouse-window/
+/.ph/
+/.notes/
+/.tracker/
+/.server/
+/.second/

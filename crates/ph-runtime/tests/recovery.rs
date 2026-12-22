@@ -121,3 +121,19 @@ async fn an_open_runtime_deletes_expired_job_receipts() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn git_ignores_only_a_data_directory_that_the_runtime_creates() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ignored = |name: &str| std::fs::read_to_string(root.path().join(name).join(".gitignore"));
+    Config::at(root.path().join("new")).identity()?;
+    assert_eq!(ignored("new")?, "*\n");
+    // The user decides about a file and a directory that exist.
+    std::fs::write(root.path().join("new/.gitignore"), "/app-key.der\n")?;
+    Config::at(root.path().join("new")).identity()?;
+    assert_eq!(ignored("new")?, "/app-key.der\n");
+    std::fs::create_dir(root.path().join("old"))?;
+    Config::at(root.path().join("old")).identity()?;
+    assert!(ignored("old").is_err());
+    Ok(())
+}
