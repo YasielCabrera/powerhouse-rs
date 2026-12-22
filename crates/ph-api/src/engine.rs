@@ -494,31 +494,66 @@ fn context(
     ))
 }
 
-/// A refusal of package code, with the code that a client branches on.
+/// The codes that only the server itself gives. Clients and peers decide with
+/// them, so package code cannot use them: a sync client continues after some,
+/// and others say that a request never ran.
+const SERVER_CODES: [&str; 19] = [
+    "AUTH_EVALUATION_UNSUPPORTED",
+    "ActionDeniedError",
+    "ChannelOwnerMismatchError",
+    "HOST_NOT_ALLOWED",
+    "InvalidSignatureError",
+    "MALFORMED_STORED_OPERATION",
+    "PAYLOAD_TOO_LARGE",
+    "PEER_PROTOCOL_UNSUPPORTED",
+    "QUERY_TOO_COMPLEX",
+    "RATE_LIMITED",
+    "REFUSAL_NOT_RECORDED",
+    "REQUEST_TIMEOUT",
+    "SERVER_SHUTDOWN",
+    "SIGNED_ACTION_REQUIRED",
+    "SUBGRAPH_NOT_FOUND",
+    "SUBGRAPH_RETIRED",
+    "TIMEOUT",
+    "TOO_MANY_STREAMS",
+    "TOO_MANY_SUBSCRIPTIONS",
+];
+
+/// An error with the code and the other fields that a client receives.
 #[derive(Debug)]
 pub struct Refusal {
-    code: &'static str,
     message: String,
+    extensions: serde_json::Map<String, Value>,
 }
 impl Refusal {
-    /// `None` for a code that does not refuse a caller.
-    pub fn new(code: &str, message: String) -> Option<Self> {
-        let code = ["FORBIDDEN", "UNAUTHENTICATED"]
-            .into_iter()
-            .find(|known| *known == code)?;
-        Some(Self { code, message })
+    fn new(code: &str, message: String) -> Self {
+        let extensions = [("code".to_owned(), json!(code))].into_iter().collect();
+        Self {
+            message,
+            extensions,
+        }
+    }
+    /// An error that package code threw. Like any error without a code, one
+    /// with a code of the server is an `INTERNAL_SERVER_ERROR`.
+    pub fn thrown(message: String, mut extensions: serde_json::Map<String, Value>) -> Self {
+        let code = extensions.entry("code").or_insert(Value::Null);
+        if code.is_null() || code.as_str().is_some_and(|c| SERVER_CODES.contains(&c)) {
+            *code = json!("INTERNAL_SERVER_ERROR");
+        }
+        Self {
+            message,
+            extensions,
+        }
     }
     /// Package code did not answer in its time.
     pub fn timeout(message: String) -> Self {
-        let code = "TIMEOUT";
-        Self { code, message }
+        Self::new("TIMEOUT", message)
     }
     pub(crate) fn too_many_subscriptions(message: String) -> Self {
-        let code = "TOO_MANY_SUBSCRIPTIONS";
-        Self { code, message }
+        Self::new("TOO_MANY_SUBSCRIPTIONS", message)
     }
-    pub fn code(&self) -> &'static str {
-        self.code
+    pub fn code(&self) -> &str {
+        self.extensions["code"].as_str().unwrap_or_default()
     }
 }
 impl std::fmt::Display for Refusal {
@@ -531,8 +566,13 @@ impl std::error::Error for Refusal {}
 pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
     let message = format!("{error:#}");
     if let Some(refusal) = error.downcast_ref::<Refusal>() {
-        let code = refusal.code;
-        return Error::new(message).extend_with(|_, e| e.set("code", code));
+        return Error::new(message).extend_with(|_, e| {
+            for (name, value) in &refusal.extensions {
+                if let Ok(value) = ConstValue::from_json(value.clone()) {
+                    e.set(name, value);
+                }
+            }
+        });
     }
     let code = [
         "BAD_USER_INPUT",

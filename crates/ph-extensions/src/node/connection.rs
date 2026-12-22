@@ -376,20 +376,56 @@ impl Connection {
         self.exchange_in(request, scope).await
     }
 
-    /// Processors and pieces answer with the error of their code as a value,
-    /// which the server then logs and stores.
-    fn redact_errors(&self, value: &mut Value, inside: bool) {
+    /// The fields that a client receives next to the message of an error.
+    fn extensions(&self, answer: &Value) -> serde_json::Map<String, Value> {
+        let fields = answer["fields"].as_str().unwrap_or_default();
+        let fields: serde_json::Map<_, _> = match serde_json::from_str(fields) {
+            Ok(fields) => fields,
+            Err(_) if fields.is_empty() => Default::default(),
+            Err(error) => {
+                let package = self.owner.as_deref().unwrap_or_default();
+                tracing::warn!(
+                    package,
+                    "the extensions of an error are left out, only the code is sent: {error}"
+                );
+                Default::default()
+            }
+        };
+        let mut clean = serde_json::Map::new();
+        for (name, mut value) in fields {
+            self.redact(&mut value);
+            clean.insert(self.secrets.redact(&name), value);
+        }
+        if let Some(code) = answer["code"].as_str() {
+            clean.insert("code".into(), json!(self.secrets.redact(code)));
+        }
+        clean
+    }
+    /// Replace the values of variables in all texts of a value.
+    fn redact(&self, value: &mut Value) {
         match value {
-            Value::String(text) if inside => *text = self.secrets.redact(text),
-            Value::Array(items) => {
-                for item in items {
-                    self.redact_errors(item, inside);
+            Value::String(text) => *text = self.secrets.redact(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.redact(item)),
+            Value::Object(fields) => {
+                for (name, mut field) in std::mem::take(fields) {
+                    self.redact(&mut field);
+                    fields.insert(self.secrets.redact(&name), field);
                 }
             }
+            _ => {}
+        }
+    }
+    /// Processors and pieces answer with the error of their code as a value,
+    /// which the server then logs and stores.
+    fn redact_errors(&self, value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(|item| self.redact_errors(item)),
             Value::Object(fields) => {
                 for (name, field) in fields {
-                    let inside = inside || name == "error" || name == "detail";
-                    self.redact_errors(field, inside);
+                    match name.as_str() {
+                        "error" | "detail" => self.redact(field),
+                        _ => self.redact_errors(field),
+                    }
                 }
             }
             _ => {}
@@ -564,17 +600,21 @@ impl Connection {
                         // Trying again would ask for the same answer.
                         return Err(HandlerFailed(e).into());
                     }
-                    let message = format!("extension error: {e}");
-                    let code = result["code"].as_str().unwrap_or_default();
-                    return Err(match ph_api::Refusal::new(code, message.clone()) {
-                        Some(refusal) => refusal.into(),
-                        None => anyhow::anyhow!(message),
-                    });
+                    if result["server"] == true {
+                        return Err(anyhow::anyhow!(e));
+                    }
+                    if !CALLER_METHODS.contains(&method) {
+                        let name = self
+                            .secrets
+                            .redact(result["name"].as_str().unwrap_or("Error"));
+                        return Err(anyhow::anyhow!("{name}: {e}"));
+                    }
+                    return Err(ph_api::Refusal::thrown(e, self.extensions(&result)).into());
                 }
                 let value = result.get_mut("value").map(Value::take);
                 let mut value = value.context("extension did not reply")?;
                 if reports {
-                    self.redact_errors(&mut value, false);
+                    self.redact_errors(&mut value);
                 }
                 return Ok(value);
             }

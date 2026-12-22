@@ -72,6 +72,43 @@ function bound(services, run) {
   ]);
   return Object.freeze(Object.fromEntries(members));
 }
+/** The most text that the extensions of one error may have. */
+const MAX_EXTENSIONS = 16384;
+/** The errors of the services of the server, and their text. */
+const fromServer = new WeakMap();
+function serverError(text, error = new Error(text)) {
+  fromServer.set(error, text);
+  return error;
+}
+/** What the server needs to know about an error that ends a request. */
+function describeError(error) {
+  // The server shortens it after it replaced the values of variables.
+  const text = String(error?.message ?? error).slice(0, 16384);
+  const { extensions } = Object(error);
+  if (!extensions && error && fromServer.get(error) === error.message)
+    return { error: text, server: true };
+  const code = extensions?.code;
+  const described = {
+    error: text,
+    name: String(error?.name ?? "Error").slice(0, 256),
+    code: typeof code === "string" ? code.slice(0, 256) : undefined,
+  };
+  if (!extensions || typeof extensions !== "object") return described;
+  let fields;
+  try {
+    fields = JSON.stringify(extensions, (_, value) =>
+      typeof value === "bigint" ? value.toString() : value,
+    );
+  } catch (cause) {
+    console.error("The extensions of an error are not JSON:", cause);
+    return described;
+  }
+  if (fields?.length <= MAX_EXTENSIONS) return { ...described, fields };
+  console.error(
+    `The extensions of an error have more than ${MAX_EXTENSIONS} characters. Only the code is sent.`,
+  );
+  return described;
+}
 let sequence = 0,
   component,
   graph,
@@ -108,7 +145,7 @@ function synchronous(method, args) {
   if (response?.id !== request.id || response.call !== call)
     throw new Error("Invalid model reply");
   if (response.cancelled) throw new RequestEnded();
-  if (response.error) throw new Error(response.error);
+  if (response.error) throw serverError(response.error);
   return response.value;
 }
 function call(method, args = {}) {
@@ -174,8 +211,11 @@ async function modules(type) {
     });
     if (error) {
       if (error.kind === "domain" && errors?.has(error.code))
-        throw new (errors.get(error.code))(error.message);
-      throw Object.assign(new Error(error.message), {
+        throw serverError(
+          error.message,
+          new (errors.get(error.code))(error.message),
+        );
+      throw Object.assign(serverError(error.message), {
         kind: error.kind,
         errorCode: error.code,
       });
@@ -318,7 +358,7 @@ async function batch(request) {
     });
     handles[key] = await handle(receipt);
     if (job.status === "FAILED") {
-      const failed = Promise.reject(new Error(job.error ?? "Failed job"));
+      const failed = Promise.reject(serverError(job.error ?? "Failed job"));
       failed.catch(() => {});
       handles[key].written = handles[key].readable = failed;
       handles[key].document = () => failed;
@@ -423,7 +463,7 @@ const write = Object.freeze({
 });
 function writeClient() {
   if (!local.getStore()?.write)
-    throw new Error("FORBIDDEN: write client requires a mutation");
+    throw serverError("FORBIDDEN: write client requires a mutation");
   return write;
 }
 /** The clients of `ctx`, with the rights of its caller only. */
@@ -701,7 +741,7 @@ input.on(parentPort ? "message" : "line", (packet) => {
       return;
     if (!pc || pc.id !== id) throw new Error("Unexpected service response");
     pending.delete(call);
-    if (envelope.error) pc.reject(new Error(envelope.error));
+    if (envelope.error) pc.reject(serverError(envelope.error));
     else pc.resolve(envelope.value);
     return;
   }
@@ -728,12 +768,7 @@ input.on(parentPort ? "message" : "line", (packet) => {
         throw new Error("Unawaited service call");
       finish(scope, { value: value ?? null });
     } catch (error) {
-      const code = error?.extensions?.code;
-      finish(scope, {
-        // The host shortens it after it replaced the values of variables.
-        error: String(error?.message ?? error).slice(0, 16384),
-        code: typeof code === "string" ? code : undefined,
-      });
+      finish(scope, describeError(error));
     }
     if (envelope.request.method === "close") input.close();
   });

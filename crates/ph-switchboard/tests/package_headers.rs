@@ -16,6 +16,9 @@ use tokio_tungstenite::{
 #[path = "support/probe.rs"]
 mod probe;
 use probe::Probe;
+#[path = "support/socket.rs"]
+#[allow(dead_code)]
+mod socket;
 
 const ADDRESS: &str = "0x000000000000000000000000000000000000bbbb";
 /// What every request sends next to the token of its caller.
@@ -56,21 +59,6 @@ fn check(transport: &str, token: &str, answer: &Value) -> Result<()> {
     ensure!(!leaked, "{transport}: {headers}");
     ensure!(!headers["host"].is_null(), "{transport}: {headers}");
     Ok(())
-}
-
-async fn events(url: &str, token: &str, query: &str) -> Result<Vec<Value>> {
-    let mut request = reqwest::Client::new()
-        .post(format!("{url}/graphql/stream"))
-        .header("accept", "text/event-stream")
-        .header("authorization", token)
-        .json(&json!({ "query": query }));
-    for (name, value) in SENT {
-        request = request.header(name, value);
-    }
-    let text = request.send().await?.text().await?;
-    let data = text.lines().filter_map(|line| line.strip_prefix("data:"));
-    let answers = data.filter_map(|line| serde_json::from_str::<Value>(line).ok());
-    Ok(answers.filter(Value::is_object).collect())
 }
 
 async fn websocket(url: &str, token: &str, query: &str) -> Result<Vec<Value>> {
@@ -123,7 +111,7 @@ async fn package_code_reads_headers_but_no_credentials() -> Result<()> {
     let sent = [&SENT[..], &[("authorization", token)]].concat();
     check("http", token, &server.post(QUERY, &sent).await?)?;
     for (query, count) in [(QUERY, 1), (SUBSCRIPTION, 2)] {
-        let sse = events(url, token, query).await?;
+        let sse = socket::events(url, &sent, query).await?;
         let ws = websocket(url, token, query).await?;
         ensure!(sse.len() == count && ws.len() == count, "{sse:?} {ws:?}");
         for answer in &sse {
