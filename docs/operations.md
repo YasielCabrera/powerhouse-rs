@@ -226,6 +226,10 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 
 The settings file is `--config` or `--switchboard-config`. Repeat `--package` on one side of the command name. Values on both sides are not combined, and the later side counts.
 
+### A port that is in use
+
+A server stops with an error when another program uses its port. The error names the port. TypeScript tries the next 20 ports unless `strictPort` is set. Rust does not, because clients, proxies and health checks would then look for the server at the wrong address. To run several servers on one computer, give each one its own `--port`, or use `--port 0` for a free port. `ph-switchboard` prints its address as JSON on the first line of its output.
+
 ### Where a server reads its settings
 
 A server combines these layers. Each layer wins over the layers above it in the table.

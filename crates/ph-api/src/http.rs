@@ -610,7 +610,7 @@ impl Waiting {
                 }
             }
         });
-        let server = listen(router, address, limits).await?;
+        let server = listen(router, address, limits, "--port 0").await?;
         tracing::info!(address = %server.address, "answering health checks during the wait");
         Ok(Self { server, complete })
     }
@@ -622,18 +622,31 @@ impl Waiting {
     }
 }
 pub async fn serve_with(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
-    let server = listen(router, address, limits).await?;
+    let server = listen(router, address, limits, "--port 0").await?;
     tracing::info!(address = %server.address, "Switchboard listening");
     Ok(server)
 }
 /// A listener for `/metrics` alone.
 pub async fn serve_metrics(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
-    let server = listen(router, address, limits).await?;
+    let any = "port 0 in PH_METRICS_ADDRESS";
+    let server = listen(router, address, limits, any).await?;
     tracing::info!(address = %server.address, "serving metrics");
     Ok(server)
 }
-async fn listen(router: Router, address: SocketAddr, limits: &Limits) -> Result<Server> {
-    let listener = TcpListener::bind(address).await?;
+/// `any` is how to ask for a free port. TypeScript tries the next ports, but
+/// the clients of a server need the address that its operator selected.
+async fn listen(router: Router, address: SocketAddr, limits: &Limits, any: &str) -> Result<Server> {
+    let listener = TcpListener::bind(address).await.map_err(|error| {
+        let busy = error.kind() == std::io::ErrorKind::AddrInUse;
+        let (ip, port) = (address.ip(), address.port());
+        anyhow::Error::from(error).context(if busy {
+            format!(
+                "port {port} on {ip} is in use. Stop the other program or select another port. Use {any} for a free one"
+            )
+        } else {
+            format!("cannot listen on port {port} of {ip}")
+        })
+    })?;
     let address = listener.local_addr()?;
     let (stop, rx) = oneshot::channel::<()>();
     let stop_streams = ph_sdk::CancellationToken::new();
