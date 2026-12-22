@@ -128,7 +128,6 @@ pub(crate) mod store {
         io::{ErrorKind, Read, Write},
         path::{Path, PathBuf},
     };
-    use tempfile::NamedTempFile;
     use zeroize::Zeroizing;
 
     /// Serialize read-modify-write cycles using a stable sibling lock. Replacing
@@ -174,7 +173,11 @@ pub(crate) mod store {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let mut tmp = NamedTempFile::new_in(parent)?;
+            #[cfg(windows)]
+            let mut tmp =
+                tempfile::Builder::new().make_in(parent, |path| crate::acl::open(path, true))?;
+            #[cfg(not(windows))]
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             tmp.persist(self.path).map_err(|e| e.error)?;
@@ -185,6 +188,10 @@ pub(crate) mod store {
     }
 
     fn open(path: &Path, create: bool) -> Result<File> {
+        #[cfg(windows)]
+        if create {
+            return checked(path, crate::acl::open(path, false)?);
+        }
         let mut options = OpenOptions::new();
         options.read(true).write(create).create(create);
         #[cfg(unix)]
@@ -201,17 +208,22 @@ pub(crate) mod store {
             // FILE_FLAG_OPEN_REPARSE_POINT prevents following Windows symlinks.
             options.custom_flags(0x00200000);
         }
-        let file = options.open(path)?;
+        checked(path, options.open(path)?)
+    }
+
+    fn checked(path: &Path, file: File) -> Result<File> {
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(IdentityError::Permissions);
+            return Err(IdentityError::Permissions(path.to_owned()));
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(IdentityError::Permissions);
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || !crate::acl::private(&file)?
+            {
+                return Err(IdentityError::Permissions(path.to_owned()));
             }
         }
         #[cfg(unix)]
@@ -221,7 +233,7 @@ pub(crate) mod store {
                 || meta.uid() != rustix::process::geteuid().as_raw()
                 || meta.nlink() != 1
             {
-                return Err(IdentityError::Permissions);
+                return Err(IdentityError::Permissions(path.to_owned()));
             }
         }
         Ok(file)

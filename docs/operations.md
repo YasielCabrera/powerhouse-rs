@@ -153,6 +153,17 @@ The server also skips a received operation that fails its own check, for example
 
 A server always enforces signatures. The TypeScript setting `signatureVerification: "log"`, which reports a bad signature and accepts the action, does not exist here.
 
+### Key files on Windows
+
+A server creates its keys and credentials, and the `.lock` file beside each of them, so that only the current user can open them. It does not start with a file that another account can open, except `SYSTEM` and `Administrators`. A file that an earlier version, a TypeScript host or a copy created has the access list of its folder. Outside your user folder, that list often includes other accounts. The error names the file. In PowerShell, remove the other accounts, and repeat the commands if the next start names another file:
+
+```powershell
+icacls FILE /reset
+icacls FILE /inheritance:r /grant:r "${env:USERNAME}:F"
+```
+
+If other people used the computer, someone could already have read the key. Replace such a key.
+
 ### Change the access settings
 
 The policy, the administrators and the default protection come from the settings of each start. Grants, owners and the protection of single documents are stored, and no settings change removes them.

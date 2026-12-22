@@ -1,9 +1,13 @@
 //! Renown transport identity, account-to-key grants and delegated signing proof.
 //! Verifying the signed carrier alone authenticates a key. Admission must also
 //! verify that a trusted account authority has granted the key its claim.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 #![doc = include_str!("../README.md")]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod acl;
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
 mod authority;
 mod authorization;
@@ -61,8 +65,8 @@ pub enum IdentityError {
     Proof,
     #[error("invalid delegated action")]
     Delegation,
-    #[error("credential file must be a regular owner-only file")]
-    Permissions,
+    #[error("{} must be a regular file that only its owner can access", .0.display())]
+    Permissions(std::path::PathBuf),
     #[error("credential store unavailable")]
     Unavailable,
     #[error("invalid or unsupported Web3 V3 keystore")]
