@@ -334,12 +334,14 @@ impl Engine {
                 serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
                 "resume payload too large"
             );
+            // The record and the output of the step show the same time.
+            let now = self.store.now_ms().await?;
             let payload = if waiting.kind == WaitKind::Approval {
-                run.approval_payload(&payload, self.store.now_ms().await?)?
+                run.approval_payload(&payload, now)?
             } else {
                 payload.clone()
             };
-            match self.requeue(job, Some(payload), None).await {
+            match self.requeue(job, Some(payload), None, now).await {
                 Err(e) if conflict(&e) => continue,
                 result => return result,
             }
@@ -352,7 +354,8 @@ impl Engine {
         link: &StoredLink,
         payload: Value,
     ) -> Result<Run> {
-        self.requeue(job, Some(payload), Some(link)).await
+        let now = self.store.now_ms().await?;
+        self.requeue(job, Some(payload), Some(link), now).await
     }
     /// Continue a run whose delay or retry pause has ended.
     pub(crate) async fn resume_due(&self, id: &str) -> Result<()> {
@@ -373,7 +376,7 @@ impl Engine {
                 .link(id, &waiting.waitpoint_id)
                 .await?
                 .filter(|row| row.link.usable());
-            match self.requeue(job, payload, link.as_ref()).await {
+            match self.requeue(job, payload, link.as_ref(), now).await {
                 Ok(_) => return Ok(()),
                 Err(e) if conflict(&e) => continue,
                 Err(e) => return Err(e),
@@ -387,8 +390,8 @@ impl Engine {
         mut job: Job,
         payload: Option<Value>,
         link: Option<&StoredLink>,
+        now: u64,
     ) -> Result<Run> {
-        let now = self.store.now_ms().await?;
         let (revision, mut pool) = self.pool().await?;
         let run = &job.entry.run;
         let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
