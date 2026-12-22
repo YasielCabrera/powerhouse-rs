@@ -580,3 +580,172 @@ async fn a_future_ack_cannot_skip_pending_work_even_during_restore() -> Result<(
     assert_eq!((resumed.pushed, resumed.pending), (0, 0));
     Ok(())
 }
+
+fn model_names(channel: &ph_sync::Channel) -> Vec<(&str, &str)> {
+    let letters = channel.dead_letters.iter();
+    letters
+        .map(|d| (d.error_type.as_str(), d.error.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_page_that_cannot_be_applied_stops_only_its_own_channel() -> Result<()> {
+    let (host, _) = app()?;
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let without_sprint = Reactor::builder(registry)
+        .store(host.reactor().store().clone())
+        .build()?;
+    let server = SyncManager::new(without_sprint.clone());
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let other = host.create_named(ph_examples::DRIVE, "Other").await?;
+    let (client, a) = app()?;
+    let (second, b) = app()?;
+    let refused = Remote::drive("refused", &hub.header.id);
+    let healthy = Remote::drive("healthy", &other.header.id);
+    a.sync(&refused, &server.peer(user()), TIME).await?;
+    b.sync(&healthy, &server.peer(user()), TIME).await?;
+    let sprint = client
+        .drive(&hub.key())
+        .create(ph_examples::SPRINT, "Unknown here", None)
+        .await?;
+    let error = a
+        .sync(&refused, &server.peer(user()), TIME)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ModelUnavailable"),
+        "{error:#}"
+    );
+
+    // The restart succeeds, and the channel reports the reason.
+    let restarted = SyncManager::new(without_sprint);
+    assert_eq!(restarted.recover().await?, 0);
+    let channel = restarted.load(Role::Serve, "refused").await?;
+    let letters = model_names(&channel);
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].0, "MODEL_UNAVAILABLE");
+    assert!(letters[0].1.contains("lab/sprint"), "{letters:?}");
+    assert_eq!(channel.dead_letters[0].document_id, sprint.header.id);
+    second.rename(&other.key(), "Still synced").await?;
+    b.sync(&healthy, &restarted.peer(user()), TIME).await?;
+    assert_eq!(
+        host.read().require(&other.key()).await?.header.name,
+        "Still synced"
+    );
+
+    // Nothing is lost: the page applies once the model is installed.
+    let complete = SyncManager::new(host.reactor().clone());
+    assert_eq!(complete.recover().await?, 1);
+    let channel = complete.load(Role::Serve, "refused").await?;
+    assert!(channel.dead_letters.is_empty());
+    assert_eq!(
+        host.read().require(&sprint.key()).await?.header.name,
+        "Unknown here"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tightened_access_reports_a_waiting_page_and_keeps_it() -> Result<()> {
+    struct Closed;
+    impl ph_sync::Access for Closed {
+        fn read(&self, _: &Subject, _: &str) -> bool {
+            true
+        }
+        fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+    let (host, _) = app()?;
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let store = host.reactor().store().clone();
+    let without_sprint = Reactor::builder(registry).store(store).build()?;
+    let server = SyncManager::new(without_sprint);
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let (client, a) = app()?;
+    let remote = Remote::drive("waiting", &hub.header.id);
+    a.sync(&remote, &server.peer(user()), TIME).await?;
+    let sprint = client
+        .drive(&hub.key())
+        .create(ph_examples::SPRINT, "Waiting", None)
+        .await?;
+    assert!(a.sync(&remote, &server.peer(user()), TIME).await.is_err());
+
+    let closed = SyncManager::new(host.reactor().clone()).with_access(Arc::new(Closed));
+    for _ in 0..2 {
+        assert_eq!(closed.recover().await?, 0);
+        let channel = closed.load(Role::Serve, "waiting").await?;
+        assert_eq!(
+            model_names(&channel).last(),
+            Some(&("FORBIDDEN", "Forbidden"))
+        );
+        assert!(host.read().get(&sprint.key()).await?.is_none());
+    }
+    let reopened = SyncManager::new(host.reactor().clone());
+    assert_eq!(reopened.recover().await?, 1);
+    let channel = reopened.load(Role::Serve, "waiting").await?;
+    assert!(
+        channel.dead_letters.is_empty(),
+        "{:?}",
+        channel.dead_letters
+    );
+    host.read().require(&sprint.key()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_only_document_refuses_incoming_operations_and_loses_none() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let sprint = host
+        .drive(&hub.key())
+        .create(ph_examples::SPRINT, "Plan", None)
+        .await?;
+    let (client, a) = app()?;
+    let remote = Remote::drive("edits", &hub.header.id);
+    a.sync(&remote, &server.peer(user()), TIME).await?;
+    client
+        .apply(
+            &sprint.key(),
+            Action::new("SET_GOAL", json!({"goal":"from the peer"})),
+        )
+        .await?;
+
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let store = host.reactor().store().clone();
+    let reduced = Reactor::builder(registry).store(store).build()?;
+    let reduced = SyncManager::new(reduced);
+    reduced.recover().await?;
+    // The stored document still reaches a new peer.
+    let (reader, b) = app()?;
+    let late = Remote::drive("late", &hub.header.id);
+    b.sync(&late, &reduced.peer(user()), TIME).await?;
+    assert_eq!(
+        reader.read().require(&sprint.key()).await?.header.name,
+        "Plan"
+    );
+    let error = a
+        .sync(&remote, &reduced.peer(user()), TIME)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ModelUnavailable"),
+        "{error:#}"
+    );
+    assert_eq!(reduced.recover().await?, 0);
+    let channel = reduced.load(Role::Serve, "edits").await?;
+    assert_eq!(channel.dead_letters[0].document_id, sprint.header.id);
+    assert_eq!(channel.dead_letters[0].error_type, "MODEL_UNAVAILABLE");
+
+    let complete = SyncManager::new(host.reactor().clone());
+    assert_eq!(complete.recover().await?, 1);
+    assert_eq!(
+        host.read().require(&sprint.key()).await?.state[GLOBAL]["goal"],
+        "from the peer"
+    );
+    a.sync(&remote, &complete.peer(user()), TIME).await?;
+    Ok(())
+}

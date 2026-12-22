@@ -1,9 +1,12 @@
 use crate::{Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager};
 use anyhow::{Context, Result, bail, ensure};
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use ph_wire::{DocumentKey, protocols};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// The job of a dead letter for a stored page that cannot be read.
+const UNREADABLE: &str = "inbox";
 
 /// Keys are scoped to a transport batch. TypeScript restarts numbering at 0
 /// on each push, so deduplication across batches uses signed operation ids.
@@ -68,6 +71,38 @@ fn group_page(envelopes: &[Envelope]) -> Result<Vec<Vec<Row>>> {
         rows.sort_by_key(|a| a.context.ordinal);
     }
     Ok(groups)
+}
+
+/// An error whose dead letter is already saved on the channel. It displays the
+/// type of that dead letter.
+#[derive(Debug)]
+struct Refused(&'static str);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn forget_refusal(state: &mut Channel, envelopes: &[Envelope]) {
+    let rows = envelopes.iter().flat_map(|e| e.rows());
+    let jobs: BTreeSet<_> = rows.map(|r| r.operation.id.as_str()).collect();
+    state
+        .dead_letters
+        .retain(|d| d.job_id != UNREADABLE && !jobs.contains(d.job_id.as_str()));
+}
+
+fn classify(message: &str) -> &'static str {
+    if message.contains("ModelUnavailable") {
+        "MODEL_UNAVAILABLE"
+    } else if message.contains("AuthTimestampNotMonotonic") {
+        "AUTH_QUARANTINED"
+    } else if message.contains("missing genesis") || message.contains("DocumentNotFound") {
+        "DEPENDENCY_MISSING"
+    } else if message.contains("Forbidden") {
+        "FORBIDDEN"
+    } else {
+        "SYNC_OPERATION_FAILED"
+    }
 }
 
 impl SyncManager {
@@ -223,14 +258,85 @@ impl SyncManager {
             .store()
             .get(INBOX, &state.storage_key())
             .await?;
-        if let Some(data) = pending.value {
-            let envelopes: Vec<Envelope> = serde_json::from_value(data)?;
-            let (_, _, refused) = self.admit_page(state, &envelopes)?;
-            ensure!(refused == 0, "corrupt signed inbox");
-            self.finish_page(state, &envelopes).await?;
-            return Ok(true);
+        let Some(data) = pending.value else {
+            return Ok(false);
+        };
+        let page = serde_json::from_value::<Vec<Envelope>>(data);
+        let envelopes = page.as_deref().unwrap_or_default();
+        let result = match &page {
+            Ok(envelopes) => self.resume_page(state, envelopes).await,
+            Err(error) => Err(anyhow::anyhow!("unreadable inbox: {error}")),
+        };
+        if let Err(error) = result {
+            if !error.is::<StoreError>() && !error.is::<Refused>() {
+                self.refuse_page(state, envelopes, &error).await?;
+            }
+            return Err(error);
         }
-        Ok(false)
+        Ok(true)
+    }
+    async fn resume_page(&self, state: &mut Channel, envelopes: &[Envelope]) -> Result<()> {
+        let (_, _, refused) = self.admit_page(state, envelopes)?;
+        ensure!(refused == 0, "corrupt signed inbox");
+        // The page is admitted now, so an earlier refusal of it is over.
+        forget_refusal(state, envelopes);
+        self.finish_page(state, envelopes).await?;
+        Ok(())
+    }
+    /// Report a staged page that is refused before its first operation, for
+    /// example because access was tightened. The page stays in the inbox.
+    async fn refuse_page(
+        &self,
+        state: &mut Channel,
+        envelopes: &[Envelope],
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let letter = self.page_letter(state, envelopes, format!("{error:#}"));
+        if state.dead_letters.contains(&letter) {
+            return Ok(());
+        }
+        state
+            .dead_letters
+            .retain(|d| d.document_id != letter.document_id || d.branch != letter.branch);
+        state.dead_letters.push(letter);
+        self.save(state, Commit::default()).await
+    }
+    /// Name the first operation that is refused on its own, or else the first
+    /// operation of the page.
+    fn page_letter(&self, state: &Channel, envelopes: &[Envelope], error: String) -> DeadLetter {
+        let mut scratch = state.clone();
+        let mut refused = |envelope: &Envelope, row: &Row| {
+            let single = Envelope {
+                kind: envelope.kind.clone(),
+                channel_meta: envelope.channel_meta.clone(),
+                operations: Some(vec![row.clone()]),
+                cursor: None,
+                key: None,
+                depends_on: None,
+            };
+            !matches!(self.admit_page(&mut scratch, &[single]), Ok((_, _, 0)))
+        };
+        let mut rows = vec![];
+        for envelope in envelopes {
+            rows.extend(envelope.rows().iter().map(|row| (envelope, row)));
+        }
+        let found = rows.iter().find(|(envelope, row)| refused(envelope, row));
+        let mut letter = DeadLetter {
+            document_id: state.drive.clone(),
+            branch: state.filter.branch.clone(),
+            scopes: vec![],
+            error_type: classify(&error).into(),
+            error,
+            job_id: UNREADABLE.into(),
+            operation_count: rows.len(),
+        };
+        if let Some((_, row)) = found.or(rows.first()) {
+            letter.document_id = row.context.document_id.clone();
+            letter.branch = row.context.branch.clone();
+            letter.scopes = vec![row.context.scope.clone()];
+            letter.job_id = row.operation.id.clone();
+        }
+        letter
     }
     async fn finish_page(
         &self,
@@ -300,17 +406,7 @@ impl SyncManager {
                     }
                     Err(error) => {
                         let message = format!("{error:#}");
-                        let classification = if message.contains("ModelUnavailable") {
-                            "MODEL_UNAVAILABLE"
-                        } else if message.contains("AuthTimestampNotMonotonic") {
-                            "AUTH_QUARANTINED"
-                        } else if message.contains("missing genesis")
-                            || message.contains("DocumentNotFound")
-                        {
-                            "DEPENDENCY_MISSING"
-                        } else {
-                            "SYNC_OPERATION_FAILED"
-                        };
+                        let classification = classify(&message);
                         let scopes: BTreeSet<_> =
                             chunk.iter().map(|r| r.context.scope.clone()).collect();
                         let dead = DeadLetter {
@@ -327,7 +423,7 @@ impl SyncManager {
                             .retain(|d| d.document_id != id || d.branch != key.branch);
                         state.dead_letters.push(dead);
                         self.save(state, Commit::default()).await?;
-                        return Err(error.context(classification));
+                        return Err(error.context(Refused(classification)));
                     }
                 }
             }
