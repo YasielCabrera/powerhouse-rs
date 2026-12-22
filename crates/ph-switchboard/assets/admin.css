@@ -109,7 +109,7 @@ footer{justify-content:space-between;margin:26px 0 20px;color:var(--muted);font-
   td,th{padding:12px}
   .actions span#clock{font-size:11px}
 }
-@media(max-width:400px){#logout{font-size:11px}.brand svg{width:25px}.bar{gap:4px}#clock{display:none}}
+@media(max-width:400px){#logout{font-size:11px}.brand svg{width:25px}.bar{gap:4px;flex-wrap:wrap;height:auto;min-height:60px;padding-block:8px}#clock{display:none}}
 
 .short{display:none}
 @media(max-width:620px){
