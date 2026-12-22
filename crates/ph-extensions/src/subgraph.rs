@@ -105,7 +105,7 @@ impl Subgraph for NodeGraph {
     async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
         let write = field.parent_type == "Mutation";
         self.worker
-            .request(json!({"method":"resolve","field":field,"pluginGraph":self.attached.then_some(&self.name)}), Some(ctx), write)
+            .request(json!({"method":"resolve","field":field,"headers":**ctx.headers(),"pluginGraph":self.attached.then_some(&self.name)}), Some(ctx), write)
             .await
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {
@@ -126,7 +126,7 @@ impl Subgraph for NodeGraph {
         };
         let feeds = crate::node::Listeners::default();
         node.subscribe(
-            json!({"method":"subscribe","stream":stream,"field":field,
+            json!({"method":"subscribe","stream":stream,"field":field,"headers":**ctx.headers(),
             "pluginGraph":self.attached.then_some(&self.name)}),
             &ctx,
             &feeds,

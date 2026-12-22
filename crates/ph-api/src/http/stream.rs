@@ -27,15 +27,18 @@ pub(super) struct Live {
     pub api: Api,
     route: String,
     client: Arc<Client>,
+    /// Of the request that opened the connection.
+    headers: crate::Headers,
     /// Places for operations on this connection.
     places: Arc<Semaphore>,
 }
 impl Live {
-    pub fn new(api: Api, route: &str, client: Client) -> Self {
+    pub fn new(api: Api, route: &str, client: Client, headers: crate::Headers) -> Self {
         Self {
             places: Arc::new(Semaphore::new(api.host.limits.max_subscriptions)),
             route: route.to_owned(),
             client: Arc::new(client),
+            headers,
             api,
         }
     }
@@ -102,6 +105,7 @@ impl Executor for Live {
         match self.api.schema(&self.route) {
             Ok(schema) => {
                 let client = Some(self.client.clone());
+                let request = request.data(self.headers.clone());
                 run(schema, &self.api, identity.clone(), request, client)
                     .map(move |event| {
                         let _held = &place;
@@ -207,6 +211,7 @@ async fn stream(
     let Ok(schema) = api.schema(route) else {
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
+    let request = request.data(crate::Headers::new(&headers));
     let lifetime = stop.map(|Extension(Stop(token))| token).unwrap_or_default();
     let mut events = run(schema, &api, identity, request, Some(Arc::new(client)))
         .take_until(lifetime.cancelled_owned())

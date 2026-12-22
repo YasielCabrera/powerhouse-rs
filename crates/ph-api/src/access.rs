@@ -319,6 +319,7 @@ impl Host {
         RequestContext {
             host: self.clone(),
             origin: None,
+            headers: Default::default(),
             indexes: None,
             models: self.reactor.registry(),
             identity,
@@ -468,6 +469,7 @@ impl Host {
 #[derive(Clone)]
 pub struct RequestContext {
     pub(crate) origin: Option<String>,
+    pub(crate) headers: crate::Headers,
     indexes: Option<(crate::WeakApi, std::collections::BTreeSet<String>)>,
     models: Arc<ph_sdk::Registry>,
     pub(crate) host: Host,
@@ -479,6 +481,11 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// What package code can read of the HTTP request, or of the one that
+    /// opened the WebSocket. Empty for a call inside the application.
+    pub fn headers(&self) -> &crate::Headers {
+        &self.headers
+    }
     /// Grant this call read-only access to explicitly named index subgraphs.
     pub fn with_indexes(
         mut self,
