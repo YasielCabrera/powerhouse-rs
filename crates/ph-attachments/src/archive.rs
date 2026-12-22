@@ -124,18 +124,19 @@ impl Service {
     }
     pub(super) async fn store_verified(&self, header: &Header, source: GetResult) -> Result<()> {
         let target = key(self, header)?;
-        let temporary = Path::from(format!("staging/{}", uuid::Uuid::new_v4()));
-        let mut writer = BufWriter::new(self.objects.clone(), temporary.clone());
+        let staged = self.stage();
+        let temporary = &staged.path;
+        let mut writer = self.writer(&staged);
         let result = async {
             stream(source, header, Some(&mut writer)).await?;
             writer.shutdown().await?;
-            self.objects.rename(&temporary, &target).await?;
+            self.objects.rename(temporary, &target).await?;
             self.verify_object(header).await
         }
         .await;
         if result.is_err() {
             let _ = writer.abort().await;
-            let _ = self.objects.delete(&temporary).await;
+            let _ = self.objects.delete(temporary).await;
         }
         result
     }
