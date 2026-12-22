@@ -150,6 +150,10 @@ In a host that brokers an actual `MessagePort`, return `allowLocalPeer(spec)` in
 
 A package with `./processors` browser exports can install a browser processor during [package discovery](packages.md#mount-a-package-with-several-roles). Use the [Field Notes projection](../examples/field-notes/processor.ts) as an example. The rules in [Write a processor](packages.md#write-a-processor) also apply to it. It runs in the owning worker, so opening two tabs does not create two independent consumers.
 
+## Size of the local store
+
+A browser keeps each database file as one value, and Chromium refuses a value above 127 MiB. The worker cleans replaced records regularly, so their file follows the size of the current documents. The file of the operations grows with the history and has the same limit, and so does the file of all attachments. If a write fails, the worker keeps the last complete copy in the browser, stops, and opens the store again. A store that an older release filled is made smaller when it opens. An attachment is refused with `AttachmentStorageFull` when it does not fit.
+
 ## Deploy or replace a site
 
 1. Record the ZIP SHA-256 independently at build time. Run `ph-rs connect inspect site.zip --sha256 EXPECTED` on the deployment machine.

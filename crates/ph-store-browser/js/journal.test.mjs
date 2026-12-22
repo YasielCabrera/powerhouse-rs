@@ -5,6 +5,7 @@ import { attachJournal, openJournal } from "./pglite.mjs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
 test("PGlite commits are atomic, fenced and durable on reopen", async () => {
   const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
   const directory = join(temp, "db");
@@ -159,5 +160,27 @@ test("the journal waits for the backing filesystem after SQL commit", async () =
     await commit.catch(() => {});
     session.detach();
     await db.close();
+  }
+});
+test("replaced copies of a record do not make its file grow", async () => {
+  const session = await openJournal({ directory: "memory://", lock: false });
+  try {
+    // Random text, because the store compresses a record.
+    const text = randomBytes(96 * 1024).toString("base64");
+    for (let i = 0; i < 400; i++)
+      await session.commit(String(i), {
+        head: String(i + 1),
+        records: [["ns", "key", JSON.stringify({ i, text })]],
+        events: [],
+        purged: [],
+        validUntil: null,
+      });
+    const { rows } = await session.db.query(
+      "SELECT pg_relation_size(reltoastrelid)::int AS size FROM pg_class WHERE relname='ph_records'",
+    );
+    // 50 MiB were written. Between two cleanups, 16 MiB of them can stay.
+    assert.ok(rows[0].size < 20 * 1024 * 1024, `${rows[0].size} bytes`);
+  } finally {
+    await session.close();
   }
 });

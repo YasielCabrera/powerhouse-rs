@@ -2,6 +2,13 @@
 // is never opened. Only this worker has a reference to the writer object.
 import { PGlite } from "@electric-sql/pglite";
 import { live } from "@electric-sql/pglite/live";
+import {
+  ProfileFiles,
+  fileLimit,
+  reclaim,
+  removeDatabase,
+  vacuum,
+} from "./files.mjs";
 const active = new Map();
 let next = 0;
 const schema = `
@@ -26,6 +33,8 @@ const schema = `
  );
 `;
 const version = 1;
+// The size of the record bodies that a session replaces before it cleans up.
+const cleanupBytes = 16 * 1024 * 1024;
 function assert(ok, message) {
   if (!ok) throw new Error(message);
 }
@@ -37,72 +46,145 @@ globalThis.phJournal = async (handle, method, payload) => {
   return session.commit(...JSON.parse(payload));
 };
 
+const profileId = (namespace) => {
+  assert(/^[A-Za-z0-9._-]{1,128}$/.test(namespace), "InvalidNamespace");
+  return "ph-rust-v1-" + namespace;
+};
+
+// Waits while another worker owns the profile. Returns the release.
+async function own(id, { signal, onWait } = {}) {
+  assert(globalThis.navigator?.locks, "A browser with Web Locks is required");
+  const held = Promise.withResolvers();
+  const acquired = Promise.withResolvers();
+  const request = (options) =>
+    navigator.locks.request(id, options, async (token) => {
+      acquired.resolve(Boolean(token));
+      if (token) await held.promise;
+      return Boolean(token);
+    });
+  let complete = request({ ifAvailable: true });
+  complete.catch(acquired.reject);
+  if (!(await acquired.promise)) {
+    const waited = Promise.withResolvers();
+    const stop = onWait?.();
+    complete = navigator.locks.request(id, { signal }, async () => {
+      waited.resolve();
+      await held.promise;
+    });
+    complete.catch(waited.reject);
+    try {
+      await waited.promise;
+    } finally {
+      stop?.();
+    }
+  }
+  return async () => {
+    held.resolve();
+    await complete;
+  };
+}
+
+// Removes a profile that no worker can open. It waits for its owner only
+// until `signal` aborts.
+export async function eraseProfile({ namespace, directories, signal }) {
+  const release = await own(profileId(namespace), { signal }).catch((cause) => {
+    throw new Error("StorageOwned: another tab still uses the storage", {
+      cause,
+    });
+  });
+  try {
+    for (const directory of directories) await removeDatabase(directory);
+  } finally {
+    await release();
+  }
+}
+
+export const profileDirectory = (namespace) => "idb://" + profileId(namespace);
+
 export async function openJournal({
   namespace = "default",
-  directory,
+  directory = profileDirectory(namespace),
   options = {},
   lock = true,
   db: provided,
+  signal,
+  onWait,
+  onFault = () => {},
 } = {}) {
-  assert(/^[A-Za-z0-9._-]{1,128}$/.test(namespace), "InvalidNamespace");
-  const id = "ph-rust-v1-" + namespace;
-  let release, lockComplete, db;
-  if (lock) {
-    assert(globalThis.navigator?.locks, "A browser with Web Locks is required");
-    const held = Promise.withResolvers();
-    const acquired = Promise.withResolvers();
-    lockComplete = navigator.locks.request(
-      id,
-      { ifAvailable: true },
-      async (token) => {
-        if (!token) {
-          acquired.reject(new Error("StorageOwned"));
-          return;
-        }
-        acquired.resolve();
-        await held.promise;
-      },
-    );
-    lockComplete.catch(acquired.reject);
-    await acquired.promise;
-    release = held.resolve;
-  }
+  const release = lock
+    ? await own(profileId(namespace), { signal, onWait })
+    : async () => {};
+  let db, files, fault;
+  const fail = (error) => {
+    if (fault) return;
+    fault = error;
+    onFault(error);
+  };
+  // PGlite writes once more when it closes. If that fails, it leaves the
+  // connection to IndexedDB open, and nobody can delete or replace the files.
+  const shut = () =>
+    db.close().catch(async (error) => {
+      await files?.closeFs().catch(() => {});
+      throw error;
+    });
   try {
+    files =
+      !provided && directory.startsWith("idb://")
+        ? new ProfileFiles(directory.slice(6), fail)
+        : undefined;
     db =
       provided ??
-      new PGlite(directory ?? "idb://" + id, {
+      new PGlite({
         ...options,
+        ...(files ? { fs: files } : { dataDir: directory }),
         extensions: { live, ...options.extensions },
         relaxedDurability: false,
       });
     await db.waitReady;
-    const session = await attachJournal(db);
+    const session = await attachJournal(db, fail);
+    await reclaim(db);
+    files?.start();
+    await db.syncToFs();
+    const close = async (erase) => {
+      active.delete(session.handle);
+      try {
+        // The host keeps the files of a database that it provided.
+        if (erase && provided)
+          await db.exec(
+            "TRUNCATE ph_events,ph_records,ph_purged,ph_settings,ph_binary",
+          );
+        await (erase ? shut().catch(() => {}) : shut());
+        await erase?.();
+      } finally {
+        await release();
+      }
+    };
     return {
       ...session,
       namespace,
-      async close() {
-        active.delete(session.handle);
-        try {
-          await db.close();
-        } finally {
-          release?.();
-          await lockComplete;
-        }
-      },
+      close: () => close(),
+      // Closes the profile and removes it, with the other databases that
+      // belong to it, before another worker can open it.
+      erase: (others = []) =>
+        close(async () => {
+          for (const item of [directory, ...others]) await removeDatabase(item);
+        }),
     };
   } catch (error) {
     try {
-      if (db && !provided) await db.close();
+      if (db && !provided) await shut();
+    } catch {
+      // Report why the profile did not open.
     } finally {
-      release?.();
-      await lockComplete;
+      await release();
     }
     throw error;
   }
 }
 
-export async function attachJournal(db) {
+export async function attachJournal(db, onFault = () => {}) {
   const owner = crypto.randomUUID();
+  let replaced = 0;
   // PGlite 0.3.15 suppresses the normal filesystem sync while its
   // transaction flag is set, including during COMMIT. A worker may be
   // terminated before the next query. Flush before publishing a receipt,
@@ -155,6 +237,17 @@ export async function attachJournal(db) {
           }
           if (method === "store") {
             check();
+            // Every attachment is in the same file. Refuse one that cannot be
+            // written, because a failed flush ends the session.
+            const { rows } = await tx.query(
+              "SELECT pg_relation_size(reltoastrelid)::float8 AS size, EXISTS (SELECT 1 FROM ph_binary WHERE hash=$1) AS held FROM pg_class WHERE oid='ph_binary'::regclass",
+              [hash],
+            );
+            assert(
+              rows[0].held ||
+                rows[0].size + content.byteLength * 1.05 < fileLimit,
+              "AttachmentStorageFull: this browser has no space for another attached file. Clear Storage removes all of them",
+            );
             await tx.query(
               "INSERT INTO ph_binary (hash,header,content) VALUES ($1,$2::jsonb,$3) ON CONFLICT DO NOTHING",
               [hash, JSON.stringify(header), content],
@@ -229,41 +322,58 @@ export async function attachJournal(db) {
       });
     },
     async commit(expected, delta) {
-      return transaction(async (tx) => {
-        const meta = (
-          await tx.query(
-            `UPDATE ph_owner SET head=$1, generation=generation+1
+      try {
+        const position = await write(expected, delta);
+        for (const [, , body] of delta.records) replaced += body.length;
+        if (replaced > cleanupBytes) {
+          replaced = 0;
+          await vacuum(db);
+        }
+        return position;
+      } catch (error) {
+        // The reactor cannot know if the commit happened, so it needs a new
+        // session. An expired account gets one in the same worker.
+        if (!(delta.validUntil && Date.now() >= Number(delta.validUntil)))
+          onFault(error);
+        throw error;
+      }
+    },
+  };
+  function write(expected, delta) {
+    return transaction(async (tx) => {
+      const meta = (
+        await tx.query(
+          `UPDATE ph_owner SET head=$1, generation=generation+1
             WHERE id AND owner=$2 AND generation=$3 AND head<=$1
             AND ($4::bigint IS NULL OR $4::bigint>floor(extract(epoch FROM clock_timestamp())*1000))
             RETURNING generation::text AS position`,
-            [delta.head, owner, expected, delta.validUntil],
-          )
-        ).rows[0];
-        assert(meta, "StorageFenceLost");
-        if (delta.records.length)
-          await tx.query(
-            `INSERT INTO ph_records
+          [delta.head, owner, expected, delta.validUntil],
+        )
+      ).rows[0];
+      assert(meta, "StorageFenceLost");
+      if (delta.records.length)
+        await tx.query(
+          `INSERT INTO ph_records
           SELECT r->>0,r->>1,r->>2 FROM json_array_elements($1::json) r
           ON CONFLICT(namespace,key) DO UPDATE SET body=excluded.body`,
-            [JSON.stringify(delta.records)],
-          );
-        if (delta.events.length)
-          await tx.query(
-            `INSERT INTO ph_events
+          [JSON.stringify(delta.records)],
+        );
+      if (delta.events.length)
+        await tx.query(
+          `INSERT INTO ph_events
           SELECT (r->>0)::bigint,r->>1,r->>2 FROM json_array_elements($1::json) r`,
-            [JSON.stringify(delta.events)],
-          );
-        for (const id of delta.purged) {
-          await tx.query("DELETE FROM ph_events WHERE document_id=$1", [id]);
-          await tx.query(
-            "INSERT INTO ph_purged VALUES ($1) ON CONFLICT DO NOTHING",
-            [id],
-          );
-        }
-        return meta.position;
-      });
-    },
-  };
+          [JSON.stringify(delta.events)],
+        );
+      for (const id of delta.purged) {
+        await tx.query("DELETE FROM ph_events WHERE document_id=$1", [id]);
+        await tx.query(
+          "INSERT INTO ph_purged VALUES ($1) ON CONFLICT DO NOTHING",
+          [id],
+        );
+      }
+      return meta.position;
+    });
+  }
   active.set(handle, session);
   return session;
 }

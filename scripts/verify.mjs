@@ -465,6 +465,14 @@ if (profiles.has("browser")) {
       );
     }
   }
+  // The limit of a stored value that this test guards exists in Chromium.
+  lane = "growth";
+  add(
+    "5,000 edits of one document",
+    node,
+    ["crates/ph-connect-worker/tests/growth.mjs"],
+    { PH_BROWSER: "chromium" },
+  );
   lane = "sites";
   play("GraphiQL", "graphiql.mjs");
   add(
