@@ -740,7 +740,7 @@ mutation {
 
 | Access | What it allows in the `workflowRuntime` graph |
 | --- | --- |
-| No token | `health`, `authEnforcement`, `reactorIdentity` and `authConditions`. |
+| No token | `health` and `authEnforcement`. `reactorIdentity` and `authConditions` are `null`. |
 | A token | The catalog of pieces and blocks, and `host`. The lists of runs and triggers are empty. |
 | `READ` | The runs, triggers and samples of the workflow, and its secrets without their values. |
 | `WRITE` | Also start, rerun, cancel and test the workflow, decide its approvals, read the address of its webhook, use its connections and add secrets. |
