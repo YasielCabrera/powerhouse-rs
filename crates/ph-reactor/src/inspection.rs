@@ -1,12 +1,15 @@
 //! Administrative snapshots. Do not pass action bodies, identity bindings,
 //! derived state or raw storage errors through these reports.
 use crate::{
-    Document, DocumentKey, INPUT, JobStatus, QUEUE, Reactor, VIEW,
+    Document, DocumentKey, Evidence, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
     admission::{Input, check_signature},
     jobs::Queue,
+    readonly::is_unavailable,
 };
 use anyhow::{Context, Result, bail};
+use ph_history::Replay;
 use ph_store::{Commit, StoreError};
+use ph_wire::{GLOBAL, LOCAL};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -180,5 +183,58 @@ impl Reactor {
             return Ok(report);
         }
         bail!("document changed during validation")
+    }
+
+    /// Refuse a file whose document would have another state here. The last
+    /// row of a scope carries the hash of the state after every row.
+    pub async fn check_hashes(
+        &self,
+        key: &DocumentKey,
+        rows: impl IntoIterator<Item = Operation>,
+    ) -> Result<()> {
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        rows.sort_by_key(|row| row.index);
+        let history = History::from_rows(rows);
+        let (key, registry, options) = (key.clone(), self.registry(), self.config().replay);
+        self.compute(move || {
+            let replay = Replay {
+                registry: &registry,
+                options,
+            };
+            let result = history.and_then(|history| {
+                let result = replay.derive(&key, &history, &Evidence::default())?;
+                Ok((history, result))
+            });
+            let (history, result) = match result {
+                // Only the import itself has the evidence to allow these rows.
+                Ok((_, result)) if result.rows.iter().any(|r| r.denied_reason.is_some()) => {
+                    tracing::warn!(document = key.document_id, "protected file is not compared");
+                    return Ok(());
+                }
+                Ok(result) => result,
+                // The import would fail for the same reason.
+                Err(error) if is_unavailable(&error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(document = key.document_id, %error, "file is not compared");
+                    return Ok(());
+                }
+            };
+            for scope in [GLOBAL, LOCAL] {
+                if let Some(last) = history.stream(scope).last()
+                    && !last.hash.is_empty()
+                    && last.hash != result.document.hash(scope)
+                {
+                    bail!(
+                        "HashMismatchError: the {scope} state after {} {} has hash {} in the file and {} here",
+                        last.action.kind,
+                        last.id,
+                        last.hash,
+                        result.document.hash(scope)
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 }

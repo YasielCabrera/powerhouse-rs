@@ -1,7 +1,7 @@
 use crate::{Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager};
 use anyhow::{Result, bail, ensure};
 use ph_store::{Commit, StoreError};
-use ph_wire::{DocumentKey, protocols};
+use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -88,9 +88,9 @@ impl std::fmt::Display for Refused {
 fn forget_refusal(state: &mut Channel, envelopes: &[Envelope]) {
     let rows = envelopes.iter().flat_map(|e| e.rows());
     let jobs: BTreeSet<_> = rows.map(|r| r.operation.id.as_str()).collect();
-    state
-        .dead_letters
-        .retain(|d| d.job_id != UNREADABLE && !jobs.contains(d.job_id.as_str()));
+    state.dead_letters.retain(|d| {
+        d.error_type == HASH_MISMATCH || d.job_id != UNREADABLE && !jobs.contains(d.job_id.as_str())
+    });
 }
 
 fn classify(message: &str) -> &'static str {
@@ -104,6 +104,91 @@ fn classify(message: &str) -> &'static str {
         "FORBIDDEN"
     } else {
         "SYNC_OPERATION_FAILED"
+    }
+}
+
+/// The type of a dead letter for a drive whose state differs at the peer.
+/// Its rows are stored here, so nothing waits for a repair.
+pub const HASH_MISMATCH: &str = "HASH_MISMATCH";
+
+/// Report a drive whose state differs at the peer. A received row carries the
+/// hash of the peer's state after it. The index of a row counts the rows before
+/// it, so while both indexes grow by the same number, both peers have the same
+/// rows, and the hashes must be equal. Concurrent edits give a row another
+/// index at the peer. Nothing is compared then until a hash is equal again.
+fn compare_states(state: &mut Channel, received: &[Row], stored: &[Operation]) {
+    let stored: BTreeMap<_, _> = stored.iter().map(|op| (op.id.as_str(), op)).collect();
+    for Row { context, operation } in received {
+        let model = context.document_type.as_str();
+        if !matches!(model, ph_drive::DRIVE | ph_drive::document_drive::ID) {
+            return;
+        }
+        let key = context.key();
+        let stream = |scope: &str| format!("{}/{scope}", key.storage_key());
+        if operation.action.kind == "UPGRADE_DOCUMENT" && operation.action.input["fromVersion"] != 0
+        {
+            // It replaces the state of both scopes.
+            state.agreed.insert(stream(GLOBAL), None);
+            state.agreed.insert(stream(LOCAL), None);
+        }
+        let scope = context.scope.as_str();
+        let Some(local) = stored.get(operation.id.as_str()) else {
+            continue;
+        };
+        if !matches!(scope, GLOBAL | LOCAL) || operation.hash.is_empty() {
+            continue;
+        }
+        let reported = |letter: &DeadLetter| {
+            letter.error_type == HASH_MISMATCH
+                && letter.document_id == key.document_id
+                && letter.branch == key.branch
+                && letter.scopes == [scope]
+        };
+        let stream = stream(scope);
+        if operation.hash == local.hash {
+            let position = (operation.index, local.index);
+            state.agreed.insert(stream, Some(position));
+            state.dead_letters.retain(|letter| !reported(letter));
+            continue;
+        }
+        // Rows that this peer wrote in between are in both streams.
+        let same_rows = match state.agreed.insert(stream, None) {
+            Some(Some((remote, here))) => {
+                operation.index.checked_sub(remote) == local.index.checked_sub(here)
+                    && operation.index > remote
+            }
+            Some(None) => false,
+            None => operation.index == local.index,
+        };
+        if !same_rows
+            || operation.skip != 0
+            || local.skip != 0
+            || operation.denied_reason.is_some()
+            || local.denied_reason.is_some()
+            || matches!(operation.action.kind.as_str(), "NOOP" | "RETRACT")
+        {
+            continue;
+        }
+        tracing::warn!(
+            document = key.document_id,
+            scope,
+            operation = operation.id,
+            action = operation.action.kind,
+            "the drive state differs from the peer"
+        );
+        state.dead_letters.retain(|letter| !reported(letter));
+        state.dead_letters.push(DeadLetter {
+            document_id: key.document_id.clone(),
+            branch: key.branch.clone(),
+            scopes: vec![scope.into()],
+            error: format!(
+                "HashMismatchError: the state after {} {} has hash {} at the peer and {} here",
+                operation.action.kind, operation.id, operation.hash, local.hash
+            ),
+            error_type: HASH_MISMATCH.into(),
+            job_id: operation.id.clone(),
+            operation_count: 1,
+        });
     }
 }
 
@@ -297,9 +382,11 @@ impl SyncManager {
         if state.dead_letters.contains(&letter) {
             return Ok(());
         }
-        state
-            .dead_letters
-            .retain(|d| d.document_id != letter.document_id || d.branch != letter.branch);
+        state.dead_letters.retain(|d| {
+            d.document_id != letter.document_id
+                || d.branch != letter.branch
+                || d.error_type == HASH_MISMATCH
+        });
         state.dead_letters.push(letter);
         self.save(state, Commit::default()).await
     }
@@ -387,6 +474,13 @@ impl SyncManager {
                 match self.reactor.ingest(&state.storage_key(), chunk).await {
                     Ok(job) => {
                         self.reactor.wait_for(&job.consistency_token).await?;
+                        // Rows that were stored earlier do not repair a
+                        // difference. Only an equal state does.
+                        state.dead_letters.retain(|d| {
+                            d.document_id != id
+                                || d.branch != key.branch
+                                || d.error_type == HASH_MISMATCH
+                        });
                         if let Some(result) = job.result {
                             receipt.duplicates += result.duplicates;
                             receipt.applied += result.operations.len() - result.duplicates;
@@ -395,10 +489,12 @@ impl SyncManager {
                                 .values()
                                 .filter(|o| !matches!(o, ph_reactor::Outcome::Applied))
                                 .count();
+                            // Without the model nothing was computed here. A
+                            // stored hash can be older than the current rules.
+                            if !result.read_only {
+                                compare_states(state, chunk, &result.operations);
+                            }
                         }
-                        state
-                            .dead_letters
-                            .retain(|d| d.document_id != id || d.branch != key.branch);
                         if chunk
                             .iter()
                             .any(|row| row.operation.action.kind == "CREATE_DOCUMENT")
@@ -420,9 +516,11 @@ impl SyncManager {
                             job_id: first.operation.id.clone(),
                             operation_count: chunk.len(),
                         };
-                        state
-                            .dead_letters
-                            .retain(|d| d.document_id != id || d.branch != key.branch);
+                        state.dead_letters.retain(|d| {
+                            d.document_id != id
+                                || d.branch != key.branch
+                                || d.error_type == HASH_MISMATCH
+                        });
                         state.dead_letters.push(dead);
                         self.save(state, Commit::default()).await?;
                         return Err(error.context(Refused(classification)));

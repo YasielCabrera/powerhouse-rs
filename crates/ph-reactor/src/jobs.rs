@@ -69,6 +69,10 @@ pub struct ResultSet {
     pub outcomes: BTreeMap<String, Outcome>,
     pub appended: usize,
     pub duplicates: usize,
+    /// The document is read only, so these are its stored rows. Nothing was
+    /// computed again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

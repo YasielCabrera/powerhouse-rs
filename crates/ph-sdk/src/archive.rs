@@ -141,6 +141,9 @@ impl Client {
             .as_str()
             .context("missing document type")?
             .to_owned();
+        self.reactor()
+            .check_hashes(&key, archive.operations.values().flatten().cloned())
+            .await?;
         let mut actions = vec![];
         for (scope, mut stream) in archive.operations {
             stream.sort_by_key(|op| op.index);

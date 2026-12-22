@@ -124,7 +124,9 @@ impl SyncManager {
             }
         }
         for letter in &channel.dead_letters {
-            if self.access.read(subject, &letter.document_id)
+            // The rows are stored. A TypeScript peer would stop the document.
+            if letter.error_type != crate::HASH_MISMATCH
+                && self.access.read(subject, &letter.document_id)
                 && (letter.error_type == "MARKER_REFUSED"
                     || !self
                         .reactor

@@ -102,6 +102,11 @@ pub struct Channel {
     pub dead_letters: Vec<DeadLetter>,
     #[serde(skip)]
     tracked_letters: std::collections::BTreeSet<String>,
+    /// The last received row of each drive stream after which both peers had
+    /// the same state: its index at the peer and here. None after that order
+    /// was lost. A stream without an entry has the same rows on both peers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) agreed: BTreeMap<String, Option<(u32, u32)>>,
     #[serde(default)]
     pub refusals: Vec<Refusal>,
     #[serde(default)]
@@ -215,6 +220,7 @@ impl Channel {
             dead_letters: vec![],
             tracked_letters: Default::default(),
             refused: BTreeSet::new(),
+            agreed: BTreeMap::new(),
             refusals: vec![],
             marker_acks: BTreeMap::new(),
             marker_refusals: BTreeSet::new(),
