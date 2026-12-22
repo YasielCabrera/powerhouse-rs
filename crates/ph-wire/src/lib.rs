@@ -325,16 +325,23 @@ impl Operation {
         }
     }
     pub fn validate(&self, key: &DocumentKey) -> Result<()> {
+        self.validate_target(key)?;
+        ensure!(self.has_action_time()?, "operation timestamp mismatch");
+        Ok(())
+    }
+    /// The operation and its action have the same time.
+    pub fn has_action_time(&self) -> Result<bool> {
+        Ok(parse_millis(&self.timestamp_utc_ms)? == parse_millis(&self.action.timestamp_utc_ms)?)
+    }
+    /// Everything of `validate` but the comparison of the times.
+    pub fn validate_target(&self, key: &DocumentKey) -> Result<()> {
         key.validate()?;
         self.action.validate()?;
         ensure!(
             self.id == self.action.operation_id(key),
             "operation id mismatch"
         );
-        ensure!(
-            parse_millis(&self.timestamp_utc_ms)? == parse_millis(&self.action.timestamp_utc_ms)?,
-            "operation timestamp mismatch"
-        );
+        parse_millis(&self.timestamp_utc_ms)?;
         Ok(())
     }
 }

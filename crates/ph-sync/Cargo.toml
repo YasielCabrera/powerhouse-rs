@@ -25,6 +25,7 @@ tokio.workspace = true
 gloo-timers = {version="0.3",features=["futures"]}
 [dev-dependencies]
 ph-examples = {path="../ph-examples"}
+ph-identity = {path="../ph-identity"}
 ph-sdk = {path="../ph-sdk"}
 ph-store-sqlite = {path="../ph-store-sqlite"}
 tempfile.workspace = true

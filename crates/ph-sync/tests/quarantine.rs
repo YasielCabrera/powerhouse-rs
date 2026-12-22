@@ -618,3 +618,63 @@ async fn the_receiver_reports_an_operation_with_a_bad_signature() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_untrusted_signer_stops_only_its_document() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let (author, writer) = app()?;
+    let remote = Remote::drive("author", &hub.document_id);
+    writer.sync(&remote, &peer(&server), TIME).await?;
+    let theirs = add(&host, &hub, ph_examples::SPRINT, "Theirs").await?;
+    let ours = add(&host, &hub, ph_examples::SPRINT, "Ours").await?;
+    writer.sync(&remote, &peer(&server), TIME).await?;
+    // The id is in the message of the refusal. It must not look like an error
+    // that passes, because the channel would wait for it.
+    let mut edit = task("untrusted");
+    edit.id = "ReactorBusyError".into();
+    author.apply(&theirs, edit).await?;
+    writer.sync(&remote, &peer(&server), TIME).await?;
+    host.apply(&theirs, task("trusted")).await?;
+    host.apply(&ours, task("other")).await?;
+
+    let unknown = author.reactor().identity().did().to_owned();
+    let active = Arc::new(AtomicBool::new(false));
+    let known = active.clone();
+    let trust = move |action: &Action| {
+        if action.signer_key() == Some(&unknown) && !known.load(Ordering::SeqCst) {
+            return Err(ph_identity::IdentityError::NotAdmitted.into());
+        }
+        Ok(None)
+    };
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .trust(Arc::new(trust))
+        .build()?;
+    let (client, sync) = (Client::from(reactor.clone()), SyncManager::new(reactor));
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(tasks(&client.read().require(&ours).await?), ["other"]);
+    let letters = sync.load(Role::Request, NAME).await?.dead_letters;
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    let letter = &letters[0];
+    assert_eq!(letter.error_type, "SIGNATURE_INVALID");
+    assert_eq!(letter.document_id, theirs.document_id);
+    assert!(letter.error.contains("[SIGNER_UNAUTHORIZED]"));
+
+    // Later edits of other documents arrive. The document itself waits.
+    host.apply(&ours, task("later")).await?;
+    host.apply(&theirs, task("waits")).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(tasks(&client.read().require(&ours).await?).len(), 2);
+    let waiting = client.read().get(&theirs).await?;
+    assert!(waiting.is_none_or(|doc| tasks(&doc).is_empty()));
+
+    // With the credential, a retry applies everything in order.
+    active.store(true, Ordering::SeqCst);
+    let retry = Repair::Retry(&letter.job_id);
+    sync.repair(Role::Request, NAME, retry).await?;
+    let expected = ["untrusted", "trusted", "waits"];
+    assert_eq!(tasks(&client.read().require(&theirs).await?), expected);
+    assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
+    Ok(())
+}

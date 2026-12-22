@@ -3,6 +3,7 @@ use crate::{
     Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, over_limit, wait_tick,
 };
 use anyhow::{Context, Result, bail, ensure};
+use ph_signing::SignatureError;
 use ph_store::{Commit, StoreError};
 use ph_wire::timestamp;
 use serde::{Deserialize, Serialize};
@@ -507,6 +508,15 @@ impl Reactor {
                 // No partial operations, aliases or derived state survive an
                 // unsuccessful decision. Only the job and FIFO move forward.
                 batch = Commit::default();
+                let err = match err.downcast::<SignatureError>() {
+                    Ok(refused) => {
+                        let action = input.actions.iter().find(|a| a.id == refused.action_id);
+                        let scope = action.map_or("", |a| a.scope.as_str());
+                        let peer = input.source_peer.is_some();
+                        self.refuse_signature(key, scope, peer, refused)
+                    }
+                    Err(err) => err,
+                };
                 job.fail(&err);
             }
         }

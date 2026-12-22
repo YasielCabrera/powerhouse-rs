@@ -161,6 +161,12 @@ pub struct Row {
 }
 impl Row {
     pub fn check(&self) -> Result<()> {
+        self.check_target()?;
+        self.operation.validate(&self.context.key())
+    }
+    /// Everything of `check` but the comparison of the times. A receiver can
+    /// refuse that operation and apply the rest of the page.
+    pub fn check_target(&self) -> Result<()> {
         let c = &self.context;
         ensure!(
             c.scope == self.operation.action.scope,
@@ -168,7 +174,7 @@ impl Row {
         );
         ensure!(c.ordinal <= i32::MAX as u64, "ordinal exceeds GraphQL Int");
         validate_name(&c.document_type)?;
-        self.operation.validate(&c.key())
+        self.operation.validate_target(&c.key())
     }
 }
 

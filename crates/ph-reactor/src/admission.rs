@@ -1,7 +1,8 @@
 use crate::{Action, Creation, DocumentKey, HEAD, Job, Reactor, Row, Subject, WriteHandle};
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
-use ph_signing::verify_for;
+use ph_identity::IdentityError;
+use ph_signing::{RefusalCode, SignatureError};
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,23 +72,61 @@ pub fn check_signature(
     key: &DocumentKey,
     action: &Action,
     environment: Option<&str>,
-) -> Result<Option<String>> {
-    verify_for(&key.document_id, &key.branch, action)?;
-    let delegation = ph_identity::verify_delegated_action(&json!(action), environment)?;
+) -> Result<Option<String>, SignatureError> {
+    ph_signing::verify_for(&key.document_id, &key.branch, action)?;
+    let delegation = ph_identity::verify_delegated_action(&json!(action), environment)
+        .map_err(|error| unauthorized(key, action, format!("cannot be delegated: {error}")))?;
     let Some(delegation) = delegation else {
         return Ok(None);
     };
-    ensure!(
-        delegation.covers(&key.document_id, action.input["workflowId"].as_str()),
-        "delegated resource mismatch"
-    );
+    if !delegation.covers(&key.document_id, action.input["workflowId"].as_str()) {
+        let reason = "has a delegation for another resource";
+        return Err(unauthorized(key, action, reason));
+    }
     Ok(Some(delegation.person))
+}
+
+fn unauthorized(
+    key: &DocumentKey,
+    action: &Action,
+    reason: impl std::fmt::Display,
+) -> SignatureError {
+    let code = RefusalCode::SignerUnauthorized;
+    SignatureError::new(&key.document_id, &action.id, code, reason)
+}
+
+/// The id of a new document is a digest of its content, so a different id
+/// could take over another document.
+fn check_created_id(key: &DocumentKey, action: &Action) -> Result<(), SignatureError> {
+    let input = &action.input;
+    if action.kind != "CREATE_DOCUMENT" || input["protocolVersions"]["signature"] != 2 {
+        return Ok(());
+    }
+    let signing = &input["signing"];
+    let derived = match (
+        input["model"].as_str(),
+        signing["createdAtUtcIso"].as_str(),
+        signing["nonce"].as_str(),
+    ) {
+        (Some(model), Some(created), Some(nonce)) => {
+            ph_wire::document_id(model, created, nonce, &input["protocolVersions"]).ok()
+        }
+        _ => None,
+    };
+    if derived.is_some_and(|id| input["documentId"] == id) {
+        return Ok(());
+    }
+    Err(SignatureError::new(
+        &key.document_id,
+        &action.id,
+        RefusalCode::IdMismatch,
+        "creates a document with an id that does not follow from its content",
+    ))
 }
 
 impl Reactor {
     /// Direct submissions fail as a unit. During a peer load, the channel
     /// drops the refused action and may still process independently valid rows.
-    /// Do not attach inputs, signature material or credentials to the event.
     pub fn verify_submission(
         &self,
         key: &DocumentKey,
@@ -95,23 +134,77 @@ impl Reactor {
         peer: bool,
     ) -> Result<Option<String>> {
         let environment = (!peer).then_some(self.identity().did());
-        check_signature(key, action, environment)
-            .inspect_err(|err| {
-                let code = match err.to_string().as_str() {
-                    "signed action hash mismatch" => "HASH_MISMATCH",
-                    "unsigned v2 action" => "UNSIGNED",
-                    "mismatched signing key" => "SIGNER_MISMATCH",
-                    _ => "INVALID_SIGNATURE",
-                };
-                self.emit(crate::Event::SignatureRefused {
-                    key: key.clone(),
-                    scope: action.scope.clone(),
-                    action_id: action.id.clone(),
-                    path: if peer { "load" } else { "mutation" },
-                    code,
-                });
-            })
-            .context("InvalidSignatureError")
+        check_created_id(key, action)
+            .and_then(|()| check_signature(key, action, environment))
+            .map_err(|error| self.refuse_signature(key, &action.scope, peer, error))
+    }
+
+    /// Check an operation that a peer sent. An error refuses only this one.
+    pub fn verify_received(&self, row: &Row) -> Result<Option<String>> {
+        self.check_time(row)?;
+        self.verify_submission(&row.context.key(), &row.operation.action, true)
+    }
+
+    fn check_time(&self, row: &Row) -> Result<()> {
+        let Row { context, operation } = row;
+        if operation.has_action_time()? {
+            return Ok(());
+        }
+        let action = &operation.action;
+        let refused = SignatureError::new(
+            &context.document_id,
+            &action.id,
+            RefusalCode::TimestampMismatch,
+            format!(
+                "is stamped {} but its operation {}",
+                action.timestamp_utc_ms, operation.timestamp_utc_ms
+            ),
+        );
+        Err(self.refuse_signature(&context.key(), &action.scope, true, refused))
+    }
+
+    /// Report a refusal and give it the class that clients match. Do not
+    /// attach inputs, signature material or credentials to the event.
+    pub(crate) fn refuse_signature(
+        &self,
+        key: &DocumentKey,
+        scope: &str,
+        peer: bool,
+        error: SignatureError,
+    ) -> anyhow::Error {
+        self.emit(crate::Event::SignatureRefused {
+            key: key.clone(),
+            scope: scope.into(),
+            action_id: error.action_id.clone(),
+            path: if peer { "load" } else { "mutation" },
+            code: error.code.as_str(),
+        });
+        anyhow::Error::new(error).context("InvalidSignatureError")
+    }
+
+    /// Ask the host whether a key may sign as the account it names. A host that
+    /// cannot answer now is not a refusal, so the caller can try again.
+    async fn authorize(
+        &self,
+        key: &DocumentKey,
+        action: &Action,
+        peer: bool,
+    ) -> Result<Option<String>> {
+        let Some(trust) = &self.0.trust else {
+            return Ok(None);
+        };
+        let error = match trust.authorize(action).await {
+            Ok(address) => return Ok(address),
+            Err(error) => error,
+        };
+        match error.downcast_ref::<IdentityError>() {
+            None | Some(IdentityError::Unavailable) => Err(error),
+            Some(_) => {
+                let reason = "has a key that may not sign as its account";
+                let refused = unauthorized(key, action, reason);
+                Err(self.refuse_signature(key, &action.scope, peer, refused))
+            }
+        }
     }
 
     pub async fn create(&self, model: &str, creation: Creation) -> Result<WriteHandle> {
@@ -265,12 +358,14 @@ impl Reactor {
         let kind = &first.context.document_type;
         let mut actions = Vec::with_capacity(rows.len());
         for r in rows {
+            let action = &r.operation.action;
+            self.check_time(r)?;
             r.check()?;
             ensure!(
                 r.context.key() == key && r.context.document_type == *kind,
                 "mixed document in ingest"
             );
-            actions.push(r.operation.action.clone());
+            actions.push(action.clone());
         }
         let handle = self
             .submit_as(
@@ -305,6 +400,7 @@ impl Reactor {
         );
         let mut bindings = SubjectBindings::new();
         let local = matches!(admission, Admission::Local);
+        let peer = matches!(admission, Admission::Peer { .. });
         if local {
             self.check_author()?;
         }
@@ -375,8 +471,7 @@ impl Reactor {
                 self.identity()
                     .sign_for(&key.document_id, &key.branch, action, previous)?;
             }
-            let delegated =
-                self.verify_submission(key, action, matches!(admission, Admission::Peer { .. }))?;
+            let delegated = self.verify_submission(key, action, peer)?;
             if action.kind == "CREATE_DOCUMENT" {
                 ph_wire::check_genesis(key, action)?;
             }
@@ -399,10 +494,8 @@ impl Reactor {
                     "account does not match action signer"
                 );
                 caller.address.clone()
-            } else if let Some(trust) = &self.0.trust {
-                trust.authorize(action).await?
             } else {
-                None
+                self.authorize(key, action, peer).await?
             };
             if let Some(verified) = address {
                 bindings.insert(action.operation_id(key), verified);

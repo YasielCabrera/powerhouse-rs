@@ -268,6 +268,7 @@ if (profiles.has("interop")) {
   for (const script of [
     "policy-contract.mjs",
     "identity-contract.mjs",
+    "signature-cases.mjs",
     "placement-contract.mjs",
     "analytics-contract.mjs",
     "priority.mjs",

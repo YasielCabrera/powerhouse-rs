@@ -1,9 +1,16 @@
 use anyhow::{Context, Result, ensure};
+use ph_signing::{RefusalCode, SignatureError};
 use ph_wire::{AUTH, Action, DOCUMENT, DocumentKey, Operation, compare_operations, parse_millis};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
 };
+
+fn duplicate(key: &DocumentKey, action: &Action) -> SignatureError {
+    let code = RefusalCode::DuplicateAction;
+    let reason = "is already in the stream";
+    SignatureError::new(&key.document_id, &action.id, code, reason)
+}
 
 /// Only the first upgrade belongs to the genesis pair.
 pub fn genesis_rank(op: &Operation) -> u8 {
@@ -144,10 +151,9 @@ impl History {
             a.validate()?;
             let id = a.operation_id(key);
             if let Some(existing) = seen.get(&id) {
-                ensure!(
-                    existing.same_signed_payload(&a),
-                    "conflicting duplicate operation {id}"
-                );
+                if !existing.same_signed_payload(&a) {
+                    return Err(duplicate(key, &a).into());
+                }
                 continue;
             }
             seen.insert(id, a.clone());
@@ -175,12 +181,10 @@ impl History {
             let stored = self.stream(&scope);
             let prior: HashMap<_, _> = stored.iter().map(|op| (&op.id, &op.action)).collect();
             for op in &incoming {
-                if let Some(previous) = prior.get(&op.id) {
-                    ensure!(
-                        previous.same_signed_payload(&op.action),
-                        "conflicting duplicate operation {}",
-                        op.id
-                    )
+                if let Some(previous) = prior.get(&op.id)
+                    && !previous.same_signed_payload(&op.action)
+                {
+                    return Err(duplicate(key, &op.action).into());
                 }
             }
             incoming.retain(|op| !prior.contains_key(&op.id));

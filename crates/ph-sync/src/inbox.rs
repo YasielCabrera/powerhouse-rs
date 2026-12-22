@@ -276,7 +276,7 @@ impl SyncManager {
                 if checked % 32 == 0 {
                     pause().await;
                 }
-                row.check()?;
+                row.check_target()?;
                 let key = row.context.key();
                 ensure!(
                     row.context.branch == state.filter.branch,
@@ -323,7 +323,7 @@ impl SyncManager {
                 }
                 self.check_access(state, row)?;
                 high = high.max(row.context.ordinal);
-                if let Err(error) = self.reactor.verify_submission(&key, action, true) {
+                if let Err(error) = self.reactor.verify_received(row) {
                     state.report_signature(row, &error);
                     signatures += 1;
                     continue;
@@ -593,7 +593,7 @@ impl SyncManager {
                     OUTSIDE_FILTER
                 );
                 self.check_access(state, row)?;
-                self.reactor.verify_submission(&key, action, true)?;
+                self.reactor.verify_received(row)?;
             }
             if action.kind == "CREATE_DOCUMENT" {
                 ensure!(

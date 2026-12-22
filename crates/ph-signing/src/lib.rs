@@ -15,6 +15,9 @@ pub use ph_wire::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod refusal;
+pub use refusal::{RefusalCode, SignatureError};
+
 /// The most signatures that one action can carry. Clients append one each time
 /// they sign an action again, and only the last one is verified.
 pub const MAX_SIGNATURES: usize = 16;
@@ -30,20 +33,20 @@ pub struct User {
     pub chain_id: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize)]
 struct App {
     key: String,
     name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize)]
 struct Signer {
     app: App,
     user: User,
     signatures: Vec<String>,
 }
 
-fn action_hash(doc: &str, branch: &str, action: &Action, signer: &Signer) -> Result<String> {
+fn action_hash(doc: &str, branch: &str, action: &Action, user: &User, key: &str) -> Result<String> {
     let preimage = json!([
         "v2",
         doc,
@@ -53,10 +56,10 @@ fn action_hash(doc: &str, branch: &str, action: &Action, signer: &Signer) -> Res
         action.id,
         action.timestamp_utc_ms,
         action.input,
-        signer.user.address,
-        signer.user.network_id,
-        signer.user.chain_id,
-        signer.app.key,
+        user.address,
+        user.network_id,
+        user.chain_id,
+        key,
     ]);
     Ok(format!("v2:{}", digest(&preimage)?))
 }
@@ -141,7 +144,7 @@ impl Identity {
             "invalid signing target"
         );
         let mut signer = self.signer.clone();
-        let hash = action_hash(doc, branch, action, &signer)?;
+        let hash = action_hash(doc, branch, action, &signer.user, &signer.app.key)?;
         let time = ((Utc::now().timestamp_millis() + 500) / 1000).to_string();
         let params = [time.as_str(), &signer.app.key, &hash, previous];
         let sig: Signature = self.key.sign(&message(params));
@@ -157,8 +160,8 @@ impl Identity {
     }
 }
 
-/// Verify one GraphQL-serialized tuple against the document and the signed action.
-pub fn verify(doc: &str, action: &Action) -> Result<()> {
+/// Verify the last signature against the document and the signed action.
+pub fn verify(doc: &str, action: &Action) -> Result<(), SignatureError> {
     verify_for(doc, "main", action)
 }
 
@@ -166,59 +169,153 @@ pub fn verify(doc: &str, action: &Action) -> Result<()> {
 /// action again appends to the list, so earlier entries prove nothing. One of
 /// them can be a delegation, and the caller must check its authority with
 /// `ph_identity::verify_delegated_action`.
-pub fn verify_for(doc: &str, branch: &str, action: &Action) -> Result<()> {
-    ensure!(
-        !doc.is_empty() && !branch.is_empty(),
-        "missing signing target"
-    );
-    action.validate()?;
-    let context = action.context.as_ref().context("unsigned v2 action")?;
-    let signer: Signer =
-        serde_json::from_value(context["signer"].clone()).context("invalid signer")?;
-    ensure!(
-        signer.signatures.len() <= MAX_SIGNATURES,
-        "too many signatures"
-    );
+pub fn verify_for(doc: &str, branch: &str, action: &Action) -> Result<(), SignatureError> {
+    check(doc, branch, action)
+        .map_err(|(code, reason)| SignatureError::new(doc, &action.id, code, reason))
+}
+
+type Checked<T> = Result<T, (RefusalCode, String)>;
+
+fn refuse<T>(code: RefusalCode, reason: impl Into<String>) -> Checked<T> {
+    Err((code, reason.into()))
+}
+
+/// The key, the claimed account and the last signature. Peers send arbitrary
+/// JSON, so nothing about its shape is assumed.
+fn signed(action: &Action) -> Checked<(&str, &Value, &str)> {
+    use RefusalCode::{MalformedTuple, UnsignedRequired};
+    let absent = |value: &Value| value.is_null();
+    let signer = action.context.as_ref().map(|c| &c["signer"]);
+    let Some(signer) = signer.filter(|s| !absent(s)) else {
+        return refuse(UnsignedRequired, "is unsigned but requires a v2 signature");
+    };
+    if !signer.is_object() {
+        return refuse(MalformedTuple, "has a signer that is not an object");
+    }
+    let app = &signer["app"];
+    if !absent(app) && !app.is_object() {
+        return refuse(MalformedTuple, "has a signer.app that is not an object");
+    }
+    let key = &app["key"];
+    if !absent(key) && !key.is_string() {
+        return refuse(MalformedTuple, "has a signer.app.key that is not a string");
+    }
+    let Some(key) = key.as_str().filter(|k| !k.is_empty()) else {
+        return refuse(UnsignedRequired, "is unsigned but requires a v2 signature");
+    };
+    // GraphQL cannot carry an app without a name.
+    if !app["name"].is_string() {
+        return refuse(MalformedTuple, "has a signer.app without a name");
+    }
+    if !signer["user"]["address"].is_string() {
+        return refuse(MalformedTuple, "has a signer without a user address");
+    }
+    let Some(signatures) = signer["signatures"].as_array() else {
+        return refuse(
+            MalformedTuple,
+            "has a signer whose signatures are not a list",
+        );
+    };
+    if signatures.len() > MAX_SIGNATURES {
+        return refuse(
+            MalformedTuple,
+            format!(
+                "carries {} signatures, more than the maximum of {MAX_SIGNATURES}",
+                signatures.len()
+            ),
+        );
+    }
+    let Some(last) = signatures.last() else {
+        return refuse(MalformedTuple, "has a signer but no signatures");
+    };
+    // A tuple without a key names another key than the signer.
+    let named = last.as_str().map(|last| last.split(", ").nth(1));
+    if named.is_some_and(|named| named != Some(key)) {
+        return refuse(
+            RefusalCode::KeyMismatch,
+            "tuple key does not match signer.app.key",
+        );
+    }
     // Readers split every entry, so none may have another shape.
-    ensure!(
-        signer
-            .signatures
-            .iter()
-            .all(|entry| entry.split(", ").count() == 5),
-        "expected five signature fields"
-    );
-    let last = signer.signatures.last().context("missing signature")?;
-    let parts: Vec<_> = last.split(", ").collect();
-    let [time, did, hash, previous, sig]: [&str; 5] = parts
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("expected five signature fields"))?;
-    ensure!(
-        !time.is_empty() && time.bytes().all(|b| b.is_ascii_digit()),
-        "invalid signing time"
-    );
-    ensure!(did == signer.app.key, "mismatched signing key");
-    ensure!(
-        hash == action_hash(doc, branch, action, &signer)?,
-        "signed action hash mismatch"
-    );
-    let public = did
-        .strip_prefix(DID_PREFIX)
-        .context("expected a base58btc did:key")?;
-    ensure!(public.len() <= 50, "invalid did:key length");
-    let bytes = bs58::decode(public).into_vec()?;
-    ensure!(
-        bytes.len() == 35 && bytes.starts_with(&P256_PREFIX),
-        "expected a P-256 key"
-    );
-    let key = VerifyingKey::from_sec1_bytes(&bytes[2..])?;
-    let raw = sig.strip_prefix("0x").context("expected 0x signature")?;
-    ensure!(
-        raw.len() == 128 && !raw.bytes().any(|b| b.is_ascii_uppercase()),
-        "invalid v2 signature"
-    );
-    let signature = Signature::from_slice(&hex::decode(raw)?)?;
-    key.verify(&message([time, did, hash, previous]), &signature)
-        .context("P-256 verification failed")
+    let complete = |entry: &Value| {
+        entry
+            .as_str()
+            .is_some_and(|entry| entry.split(", ").count() == 5)
+    };
+    match last.as_str() {
+        Some(last) if signatures.iter().all(complete) => Ok((key, &signer["user"], last)),
+        _ => refuse(MalformedTuple, "carries a malformed signature tuple"),
+    }
+}
+
+fn check(doc: &str, branch: &str, action: &Action) -> Checked<()> {
+    use RefusalCode::*;
+    let (signer, user, last) = signed(action)?;
+    let Ok::<[&str; 5], _>([time, did, hash, previous, sig]) =
+        last.split(", ").collect::<Vec<_>>().try_into()
+    else {
+        return refuse(MalformedTuple, "carries a malformed signature tuple");
+    };
+    let Some(encoded) = hash.strip_prefix("v2:") else {
+        return refuse(
+            SchemeBelowPolicy,
+            "carries a legacy tuple but requires a v2 signature",
+        );
+    };
+    if time.is_empty() || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return refuse(MalformedTuple, "signing time is not decimal seconds");
+    }
+    if URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_or(true, |digest| digest.len() != 32)
+    {
+        return refuse(
+            MalformedTuple,
+            "hash is not v2: and 43 base64url characters",
+        );
+    }
+    let raw = sig.strip_prefix("0x").filter(|raw| {
+        raw.len() == 128 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    let Some(bytes) = raw.and_then(|raw| hex::decode(raw).ok()) else {
+        return refuse(
+            MalformedTuple,
+            "signature is not 0x and 128 lowercase hex digits",
+        );
+    };
+    let expected = || -> Result<String> {
+        ensure!(
+            !doc.is_empty() && !branch.is_empty(),
+            "missing signing target"
+        );
+        action.validate()?;
+        action_hash(doc, branch, action, &User::deserialize(user)?, signer)
+    };
+    match expected() {
+        Ok(expected) if expected == hash => {}
+        Ok(_) => {
+            return refuse(HashMismatch, "does not match the hash its signature covers");
+        }
+        Err(error) => return refuse(HashMismatch, format!("has no v2 hash: {error}")),
+    }
+    let Some(key) = verifying_key(did) else {
+        return refuse(MalformedTuple, "key is not a compressed P-256 did:key");
+    };
+    let valid = Signature::from_slice(&bytes)
+        .and_then(|signature| key.verify(&message([time, did, hash, previous]), &signature));
+    match valid {
+        Ok(()) => Ok(()),
+        Err(_) => refuse(BadSignature, "signature does not verify under its key"),
+    }
+}
+
+fn verifying_key(did: &str) -> Option<VerifyingKey> {
+    let encoded = did.strip_prefix(DID_PREFIX).filter(|e| e.len() <= 50)?;
+    let bytes = bs58::decode(encoded).into_vec().ok()?;
+    if bytes.len() != 35 {
+        return None;
+    }
+    VerifyingKey::from_sec1_bytes(bytes.strip_prefix(&P256_PREFIX)?).ok()
 }
 
 #[cfg(test)]
@@ -231,20 +328,21 @@ mod tests {
         let mut action = Action::new("EDIT", json!({"text":"x"}));
         identity.sign("doc", &mut action, "")?;
         let valid = action.context.as_ref().unwrap()["signer"]["signatures"][0].clone();
-        let valid_list = |signatures: Value| {
+        let code = |signatures: Value| {
             let mut action = action.clone();
             action.context.as_mut().unwrap()["signer"]["signatures"] = signatures;
-            verify("doc", &action).is_ok()
+            verify("doc", &action).err().map(|error| error.code)
         };
         let many = |count: usize| Value::Array(vec![valid.clone(); count]);
-        assert!(valid_list(many(MAX_SIGNATURES)));
-        assert!(!valid_list(many(MAX_SIGNATURES + 1)));
-        assert!(valid_list(json!(["a, b, c, d, e", valid])));
+        assert_eq!(code(many(MAX_SIGNATURES)), None);
+        let malformed = Some(RefusalCode::MalformedTuple);
+        assert_eq!(code(many(MAX_SIGNATURES + 1)), malformed);
+        assert_eq!(code(json!(["a, b, c, d, e", valid])), None);
         for junk in [json!("junk"), json!(1), json!(null), json!(["a"])] {
-            assert!(!valid_list(json!([junk, valid])), "{junk}");
+            assert_eq!(code(json!([junk, valid])), malformed, "{junk}");
         }
-        assert!(!valid_list(json!({"0": valid})));
-        assert!(!valid_list(json!(["junk"])));
+        assert_eq!(code(json!({"0": valid})), malformed);
+        assert_eq!(code(json!(["junk"])), Some(RefusalCode::KeyMismatch));
         Ok(())
     }
 }
