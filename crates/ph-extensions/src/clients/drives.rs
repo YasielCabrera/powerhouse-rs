@@ -163,9 +163,12 @@ pub(super) async fn service(
                 model,
                 parent,
             )?;
-            let (parent, mut children) = ctx
-                .link_drafts(&key, changes, std::slice::from_ref(doc))
-                .await?;
+            let drafts = std::slice::from_ref(doc);
+            if args["accepted"] == true {
+                let (_, children) = ctx.submit_drafts(&key, changes, drafts).await?;
+                return accepted(children.first().context("missing child receipt")?).await;
+            }
+            let (parent, mut children) = ctx.link_drafts(&key, changes, drafts).await?;
             let h = children.pop().context("missing child receipt")?;
             others.push(parent);
             h

@@ -1,3 +1,21 @@
+/** The part of `IDocumentView` that a processor can use outside TypeScript. */
+export function processorReadModel(name, read) {
+  if (name !== "document" && name !== "document-view")
+    throw new Error(
+      name === "document-indexer"
+        ? 'Read model "document-indexer" is not available on this host. Read relationships with host.read.getOutgoingRelationshipEdges and host.read.getIncomingRelationshipEdges.'
+        : `Read model "${name}" is not available on this host. Use "document-view", or give the package its own table with host.relationalDb.`,
+    );
+  return Object.freeze({
+    ...read,
+    name: "document-view",
+    getByIdOrSlug: (id, view, token, signal) =>
+      read.get(id, view, signal, token),
+    findByType: (type, view, paging, token, signal) =>
+      read.find({ type }, view, paging, signal, token),
+  });
+}
+
 // Shared by the Node adapter and the Connect owner. A session never
 // outlives its trusted package or its authenticated Reactor.
 export function processorSession({ create, call }) {

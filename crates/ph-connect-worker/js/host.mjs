@@ -7,6 +7,10 @@ import { binary } from "./binary.mjs";
 import { ProcessorOwner } from "./processors.mjs";
 
 export const rpcVersion = 4;
+const dispatchDenied = () =>
+  Error(
+    "ProcessorDispatchDenied: set allowDispatch: true on the processor to write through dispatch",
+  );
 const errorInfo = (error) => {
   const message = String(error?.message ?? error);
   const first = message.split(":")[0];
@@ -658,9 +662,9 @@ class Connection {
           throw Error("UnsupportedProcessorRequest");
         if (!this.processor.allowDispatch) {
           if (k === "ph-files" && !["get", "stat"].includes(msg.method))
-            throw Error("ProcessorDispatchDenied");
+            throw dispatchDenied();
           if (k === "req") {
-            if (writing(msg.method)) throw Error("ProcessorDispatchDenied");
+            if (writing(msg.method)) throw dispatchDenied();
             if (!msg.method.startsWith("read."))
               msg.method = "read." + msg.method;
           }

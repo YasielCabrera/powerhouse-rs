@@ -182,7 +182,7 @@ const read = {
   getCreateProtocolVersions: (options) => call("protocolVersions", { options }),
   waitForJob: async (job, signal) => {
     let info = await read.getJobStatus(typeof job === "string" ? job : job.id);
-    while (["PENDING", "RUNNING", "PROCESSING"].includes(info.status)) {
+    while (!["READ_READY", "FAILED"].includes(info.status)) {
       signal?.throwIfAborted();
       await new Promise((r) => setTimeout(r, 20));
       info = await read.getJobStatus(info.id);

@@ -40,7 +40,8 @@ impl Bench {
         self.open_on(&self.reactor).await
     }
     async fn open_on(&self, reactor: &Reactor) -> Result<(Runner, Node)> {
-        self.open_with(Host::open(reactor.clone()), json!({})).await
+        self.open_with(Host::open(reactor.clone()), json!({"allowDispatch":true}))
+            .await
     }
     async fn open_with(&self, host: Host, extra: Value) -> Result<(Runner, Node)> {
         let reactor = host.reactor.clone();
@@ -53,11 +54,17 @@ impl Bench {
             max_frame_bytes: extra["frame"].as_u64().map_or(16 << 20, |n| n as usize),
             ..Default::default()
         };
+        let mut settings = json!({"name":"delivery","allowDispatch":extra["allowDispatch"],
+            "config":{"output":self.output(),"single":extra["single"]}});
+        settings["config"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, v| !v.is_null());
         let entry = PackageEntry::trusted(
             "./interop/delivery.ts",
             "processorFactory",
             "processor",
-            json!({"name":"delivery","config":{"output":self.output()}}),
+            settings,
         );
         let processor = NodeProcessor::open(entry, options)
             .await?
@@ -464,7 +471,7 @@ async fn a_document_closed_to_readers_still_reaches_the_processors() -> Result<(
         let access = Authorization::new(policy, [admin.into()], true);
         let host = Host::new(b.reactor.clone(), access, Credentials::default());
         let visitor = host.request(Default::default());
-        let (runner, node) = b.open_with(host, json!({})).await?;
+        let (runner, node) = b.open_with(host, json!({"allowDispatch":true})).await?;
         runner.catch_up().await?;
         if policy == AuthorizationPolicy::DocumentPermissions {
             let grants = json!([
@@ -485,6 +492,79 @@ async fn a_document_closed_to_readers_still_reaches_the_processors() -> Result<(
         assert_eq!(b.goals(&one, "content"), expected);
         let row = b.events().into_iter().rfind(|r| r["event"] == "SET_GOAL");
         assert_eq!(row.unwrap()["state"], true);
+        let info = b.events().into_iter().rfind(|r| r["event"] == "host");
+        assert_eq!(info.unwrap()["requiresPerson"], true);
+        node.close().await?;
+    }
+    let (runner, node) = b.open().await?;
+    b.goal(&file, "open").await?;
+    runner.catch_up().await?;
+    let info = b.events().into_iter().rfind(|r| r["event"] == "host");
+    assert_eq!(info.unwrap()["requiresPerson"], false);
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_dispatch_returns_before_its_write_is_projected() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, file) = b.drive("One").await?;
+    let host = Host::open(b.reactor.clone());
+    let (runner, node) = b
+        .open_with(host, json!({"allowDispatch":true,"single":true}))
+        .await?;
+    runner.catch_up().await?;
+    b.goal(&file, "dispatch").await?;
+    b.reactor.pause_projections();
+    let delivery = async {
+        while !b.events().iter().any(|r| r["event"] == "dispatched") {
+            runner.step().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), delivery).await??;
+    let current = b.client.read().require(&file.key()).await?;
+    assert_eq!(current.state["global"]["goal"], "dispatch");
+    b.reactor.resume_projections().await?;
+    // Accepted is not yet written, so give the write queue some time.
+    let delivery = async {
+        while b.goals(&one, "all").len() < 2 {
+            runner.catch_up().await?;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), delivery).await??;
+    assert_eq!(b.goals(&one, "all"), ["dispatch", "dispatched"]);
+    // A processor that needs its write can wait for it.
+    b.goal(&file, "dispatch and wait").await?;
+    runner.catch_up().await?;
+    let events = b.events();
+    let settled = events.iter().find(|r| r["event"] == "settled").unwrap();
+    assert_eq!(settled["status"], "READ_READY");
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_refused_member_names_what_to_use_instead() -> Result<()> {
+    let cases = [
+        ("dispatch", "allowDispatch: true"),
+        (
+            "read model document-indexer",
+            "getOutgoingRelationshipEdges",
+        ),
+        ("read model search", "host.relationalDb"),
+    ];
+    for (goal, hint) in cases {
+        let b = Bench::new()?;
+        let (one, file) = b.drive("One").await?;
+        let host = Host::open(b.reactor.clone());
+        let (runner, node) = b.open_with(host, json!({"allowDispatch":false})).await?;
+        b.goal(&file, goal).await?;
+        runner.catch_up().await?;
+        let id = format!("delivery:{}:0", one.header.id);
+        let status = b.status(&runner, &id).await?;
+        let error = status["lastError"].as_str().unwrap_or_default();
+        assert!(error.contains(hint), "{status}");
         node.close().await?;
     }
     Ok(())
@@ -539,7 +619,7 @@ async fn a_misused_service_call_does_not_stop_another_drive() -> Result<()> {
     let (one, bad) = b.drive("One").await?;
     let (two, good) = b.drive("Two").await?;
     let host = Host::open(b.reactor.clone());
-    let extra = json!({"frame":200_000});
+    let extra = json!({"allowDispatch":false,"frame":200_000});
     let (runner, node) = b.open_with(host, extra).await?;
     b.goal(&bad, "unawaited").await?;
     b.goal(&good, "first").await?;

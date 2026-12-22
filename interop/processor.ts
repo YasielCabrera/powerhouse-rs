@@ -71,8 +71,8 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
                     }),
                   ],
                 );
-                if (h.status !== "READ_READY")
-                  throw new Error("dispatch failed");
+                const { status } = await host.read.waitForJob(h.id);
+                if (status !== "READ_READY") throw new Error("dispatch failed");
               }
             }
           },
