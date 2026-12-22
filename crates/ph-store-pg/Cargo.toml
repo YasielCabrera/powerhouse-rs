@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 ph-store = { path = "../ph-store", features = ["sql"] }
+percent-encoding = "2"
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "tls-rustls-ring-webpki", "runtime-tokio"] }
 
 [dev-dependencies]

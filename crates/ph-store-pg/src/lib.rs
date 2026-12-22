@@ -4,6 +4,8 @@ use ph_store::{
     sql::{self, Backend, Dialect},
 };
 use sqlx::{PgPool, Postgres, postgres::PgPoolOptions};
+mod source;
+pub use source::{OpenError, Source};
 
 /// Connections one process may hold, and how long a caller waits for one.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +19,14 @@ impl Default for PoolLimits {
             max_connections: 8,
             acquire_timeout: std::time::Duration::from_secs(30),
         }
+    }
+}
+
+impl PoolLimits {
+    fn pool(self) -> PgPoolOptions {
+        PgPoolOptions::new()
+            .max_connections(self.max_connections)
+            .acquire_timeout(self.acquire_timeout)
     }
 }
 
@@ -34,12 +44,7 @@ impl PgStore {
     }
 
     pub async fn connect_with(url: &str, limits: PoolLimits) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(limits.max_connections)
-            .acquire_timeout(limits.acquire_timeout)
-            .connect(url)
-            .await?;
-        Self::from_pool(pool).await
+        Self::from_pool(limits.pool().connect(url).await?).await
     }
 
     /// Bind an application-provided pool and initialize the storage schema.
