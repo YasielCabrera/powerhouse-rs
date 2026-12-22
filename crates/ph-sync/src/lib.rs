@@ -12,6 +12,7 @@ pub use repair::Repair;
 mod requester;
 mod responder;
 mod state;
+mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
@@ -27,11 +28,20 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 const STATE: &str = "sync.channel";
 const INBOX: &str = "sync.inbox";
+/// The documents of a channel, apart from its state. An exchange that finds
+/// nothing new then neither reads nor writes them.
+const VISIBLE: &str = "sync.visible";
 
 /// Host ACLs are independent of document policy and signature verification.
 pub trait Access: Send + Sync {
     fn read(&self, actor: &Subject, id: &str) -> bool;
     fn write(&self, actor: &Subject, id: &str, operation: &str) -> bool;
+    /// A number that moves with each change that can affect `read`. A channel
+    /// uses it to skip the checks of documents that nothing changed. Without
+    /// one, every poll checks every document.
+    fn version(&self) -> Option<u64> {
+        None
+    }
     fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
         if inherits {
             self.write(actor, id, "ADD_RELATIONSHIP")
@@ -55,6 +65,9 @@ pub trait Access: Send + Sync {
 }
 struct Open;
 impl Access for Open {
+    fn version(&self) -> Option<u64> {
+        Some(0)
+    }
     fn read(&self, _: &Subject, _: &str) -> bool {
         true
     }
@@ -70,6 +83,7 @@ pub struct SyncManager {
     access: Arc<dyn Access>,
     purge_authorities: Arc<BTreeSet<String>>,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
+    known: Arc<std::sync::Mutex<BTreeMap<String, visible::Known>>>,
     page_size: usize,
     max_buffered: usize,
     max_push: usize,
@@ -89,6 +103,7 @@ impl SyncManager {
             access: Arc::new(Open),
             purge_authorities: Arc::default(),
             locks: Arc::default(),
+            known: Arc::default(),
             page_size: 128,
             max_buffered: 8192,
             max_push: MAX_PUSH_OPERATIONS,
@@ -105,6 +120,7 @@ impl SyncManager {
     }
     pub fn with_access(mut self, access: Arc<dyn Access>) -> Self {
         self.access = access;
+        self.known = Arc::default();
         self
     }
     pub fn with_manifest(mut self, manifest: Manifest) -> Result<Self> {

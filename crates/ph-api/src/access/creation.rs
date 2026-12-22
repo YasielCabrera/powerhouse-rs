@@ -240,19 +240,10 @@ impl RequestContext {
 
 impl Host {
     fn hide_id(&self, id: &str) -> Result<bool> {
-        let mut hidden = self
-            .permissions
-            .1
-            .write()
-            .map_err(|_| anyhow::anyhow!("unavailable policy gate"))?;
-        Ok(hidden.insert(id.into()))
+        Ok(self.permissions.hidden()?.insert(id.into()))
     }
     fn publish_id(&self, id: &str) -> Result<()> {
-        self.permissions
-            .1
-            .write()
-            .map_err(|_| anyhow::anyhow!("unavailable policy gate"))?
-            .remove(id);
+        self.permissions.hidden()?.remove(id);
         Ok(())
     }
     async fn apply_creation(&self, id: &str) -> Result<()> {

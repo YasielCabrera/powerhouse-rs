@@ -4,7 +4,10 @@ use ph_reactor::{Action, Admission, Document, DocumentKey, Reactor, Subject, Vie
 use ph_store::Commit;
 use ph_sync::{Access, SyncManager};
 use serde_json::json;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock, RwLockWriteGuard,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 mod caller;
 mod creation;
@@ -51,8 +54,24 @@ struct Permissions(
     Arc<RwLock<Authorization>>,
     Arc<RwLock<std::collections::BTreeSet<String>>>,
     Option<ph_reactor::ParentIndex>,
+    /// Moves with each change of the first two.
+    Arc<AtomicU64>,
 );
 impl Permissions {
+    /// The version moves while the lock is held. A reader that saw the new
+    /// version waits for the lock, so it also decides with the new rules.
+    fn edit(&self) -> Result<RwLockWriteGuard<'_, Authorization>> {
+        let guard = self.0.write();
+        let guard = guard.map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        self.3.fetch_add(1, Ordering::SeqCst);
+        Ok(guard)
+    }
+    fn hidden(&self) -> Result<RwLockWriteGuard<'_, std::collections::BTreeSet<String>>> {
+        let guard = self.1.write();
+        let guard = guard.map_err(|_| anyhow::anyhow!("unavailable policy gate"))?;
+        self.3.fetch_add(1, Ordering::SeqCst);
+        Ok(guard)
+    }
     fn ready(&self, id: &str) -> bool {
         self.1.read().is_ok_and(|pending| !pending.contains(id))
     }
@@ -85,6 +104,14 @@ impl Permissions {
     }
 }
 impl Access for Permissions {
+    fn version(&self) -> Option<u64> {
+        let links = match &self.2 {
+            Some(index) => index.version().ok()?,
+            None => 0,
+        };
+        // Neither part ever goes back, so their sum moves with each of them.
+        Some(self.3.load(Ordering::SeqCst) + links)
+    }
     fn read(&self, actor: &Subject, id: &str) -> bool {
         self.decide(id, |auth, parents| {
             auth.access_via(id, actor.address.as_deref(), PermissionLevel::Read, parents)
@@ -157,6 +184,7 @@ impl Host {
             Arc::new(RwLock::new(authorization)),
             Default::default(),
             links,
+            Default::default(),
         );
         let sync = SyncManager::new(reactor.clone()).with_access(Arc::new(permissions.clone()));
         Self {
@@ -397,11 +425,7 @@ impl Host {
             && settings.policy() == AuthorizationPolicy::Open
             && callers == Callers::default();
         if callers == checked && (new || previous.as_ref() == Some(&next)) {
-            *self
-                .permissions
-                .0
-                .write()
-                .map_err(|_| anyhow::anyhow!("authorization unavailable"))? = next;
+            *self.permissions.edit()? = next;
             return Ok(());
         }
         if previous.is_some() {
@@ -453,11 +477,7 @@ impl Host {
         tokio::spawn(async move {
             let _lock = lock;
             host.reactor.store().commit(batch).await?;
-            *host
-                .permissions
-                .0
-                .write()
-                .map_err(|_| anyhow::anyhow!("authorization unavailable"))? = current;
+            *host.permissions.edit()? = current;
             Ok::<_, anyhow::Error>(())
         })
         .await

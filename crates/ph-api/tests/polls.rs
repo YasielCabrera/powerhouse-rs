@@ -1,0 +1,329 @@
+//! A channel remembers which documents it exchanges. Each change that can
+//! affect them must take effect on the next poll.
+use anyhow::Result;
+use ph_api::{Host, sdk};
+use ph_identity::{Authorization, AuthorizationPolicy, Credentials, PermissionLevel};
+use ph_reactor::{PurgeOptions, Reactor, Subject};
+use ph_store::{MemoryStore, Store};
+use ph_sync::{LocalPeer, Remote, Role, SyncManager};
+use sdk::{
+    Action, Client, Creation, DocumentKey, GLOBAL, Grant, Principal, Propagation, Relationship,
+};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
+
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
+
+const BOB: &str = "0x000000000000000000000000000000000000bbbb";
+const SPRINT: &str = ph_examples::SPRINT;
+
+fn models() -> Result<ph_model::Registry> {
+    let mut models = ph_examples::registry()?;
+    ph_system_models::register(&mut models)?;
+    Ok(models)
+}
+fn bob() -> Subject {
+    Subject {
+        address: Some(BOB.into()),
+        key: None,
+    }
+}
+
+/// A server that protects every document, and a peer of Bob's.
+struct Peers {
+    host: Host,
+    server: Client,
+    source: LocalPeer,
+    peer: SyncManager,
+    drive: DocumentKey,
+}
+impl Peers {
+    async fn open(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Self> {
+        let reactor = Reactor::builder(models()?).store(store).build()?;
+        let protect = policy != AuthorizationPolicy::Open;
+        let settings = Authorization::new(policy, [], protect);
+        let host = Host::new(reactor.clone(), settings, Credentials::default());
+        host.recover().await?;
+        let server = Client::new(reactor);
+        let drive = server.create_named(ph_examples::DRIVE, "Drive").await?;
+        let peers = Self {
+            source: host.sync.peer(bob()),
+            peer: SyncManager::new(Reactor::memory(models()?)?),
+            drive: drive.key(),
+            host,
+            server,
+        };
+        if protect {
+            peers.grant(&peers.drive).await?;
+        }
+        Ok(peers)
+    }
+    async fn file(&self, name: &str) -> Result<DocumentKey> {
+        let drive = self.server.drive(&self.drive);
+        Ok(drive.create(SPRINT, name, None).await?.key())
+    }
+    async fn grant(&self, key: &DocumentKey) -> Result<()> {
+        let id = &key.document_id;
+        let update = |rules: &mut Authorization| rules.grant(id, BOB, PermissionLevel::Read);
+        self.host.edit_permissions(update).await
+    }
+    async fn revoke(&self, key: &DocumentKey) -> Result<()> {
+        let update = |rules: &mut Authorization| {
+            rules.revoke(&key.document_id, BOB);
+        };
+        self.host.edit_permissions(update).await
+    }
+    async fn poll(&self) -> Result<()> {
+        let remote = Remote::drive("open", &self.drive.document_id);
+        let limit = Duration::from_secs(20);
+        self.peer.sync(&remote, &self.source, limit).await?;
+        Ok(())
+    }
+    /// The documents of the channel after one more poll of a quiet channel.
+    async fn polled(&self) -> Result<BTreeSet<String>> {
+        self.poll().await?;
+        let channel = self.host.sync.load(Role::Serve, "open").await?;
+        Ok(channel.candidates().map(|(id, _)| id.into()).collect())
+    }
+    /// Expect exactly these documents, apart from the drive.
+    async fn expect(&self, step: &str, files: &[&DocumentKey]) -> Result<()> {
+        let mut expected: BTreeSet<_> = files.iter().map(|key| key.document_id.clone()).collect();
+        expected.insert(self.drive.document_id.clone());
+        assert_eq!(self.polled().await?, expected, "{step}");
+        // The next poll changed nothing, and it says the same.
+        assert_eq!(self.polled().await?, expected, "{step}, again");
+        Ok(())
+    }
+    /// The goal of a document at the peer, after the server set a new one.
+    async fn delivered(&self, key: &DocumentKey, goal: &str) -> Result<bool> {
+        let edit = Action::new("SET_GOAL", json!({"goal":goal}));
+        self.server.apply(key, edit).await?;
+        self.poll().await?;
+        let doc = self.peer.reactor().local().get(key).await?;
+        Ok(doc.is_some_and(|doc| doc.state[GLOBAL]["goal"] == goal))
+    }
+}
+
+#[tokio::test]
+async fn each_change_of_the_host_rules_takes_effect_on_the_next_poll() -> Result<()> {
+    let rules = AuthorizationPolicy::DocumentPermissions;
+    let peers = Peers::open(Arc::new(MemoryStore::default()), rules).await?;
+    let (a, b) = (peers.file("A").await?, peers.file("B").await?);
+    peers.expect("nothing is shared", &[]).await?;
+
+    peers.grant(&a).await?;
+    peers.expect("a new grant", &[&a]).await?;
+    assert!(peers.delivered(&a, "shared").await?);
+    assert!(!peers.delivered(&b, "secret").await?);
+
+    peers.revoke(&a).await?;
+    peers.expect("a revoked document", &[]).await?;
+    assert!(!peers.delivered(&a, "after the revocation").await?);
+
+    let protect = |key: &DocumentKey, protected| {
+        let id = key.document_id.clone();
+        let update = move |rules: &mut Authorization| rules.set_protected(&id, protected);
+        peers.host.edit_permissions(update)
+    };
+    protect(&b, false).await?;
+    peers.expect("a document without protection", &[&b]).await?;
+    protect(&b, true).await?;
+    peers.expect("a protected document", &[]).await?;
+
+    // A child of a document that Bob can read inherits the grant.
+    let link = Relationship::new(&peers.drive, &a.document_id, "child");
+    let linked = |kind: &str| peers.server.apply(&peers.drive, link.action(kind));
+    linked("ADD_RELATIONSHIP").await?;
+    peers.expect("a new parent", &[&a]).await?;
+    linked("REMOVE_RELATIONSHIP").await?;
+    peers.expect("a removed parent", &[]).await?;
+    Ok(())
+}
+
+/// The store already has the new parent, but the host has not heard of it.
+#[tokio::test]
+async fn a_poll_during_the_commit_of_a_parent_does_not_hide_it_later() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let peers = Peers::open(store.clone(), AuthorizationPolicy::DocumentPermissions).await?;
+    let file = peers.file("File").await?;
+    peers.expect("nothing is shared", &[]).await?;
+    let head = store.head().await?;
+    store.silent.store(true, SeqCst);
+    let link = Relationship::new(&peers.drive, &file.document_id, "child");
+    let linked = async {
+        let action = link.action("ADD_RELATIONSHIP");
+        peers.server.apply(&peers.drive, action).await
+    };
+    let polled = async {
+        while store.head().await? == head {
+            tokio::task::yield_now().await;
+        }
+        let early = peers.polled().await;
+        store.silent.store(false, SeqCst);
+        early
+    };
+    let (linked, early) = tokio::join!(linked, polled);
+    linked?;
+    assert!(!early?.contains(&file.document_id));
+    peers.expect("a new parent", &[&file]).await
+}
+
+#[tokio::test]
+async fn each_change_of_the_drive_takes_effect_on_the_next_poll() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let peers = Peers::open(store, AuthorizationPolicy::Open).await?;
+    let (a, b) = (peers.file("A").await?, peers.file("B").await?);
+    peers.expect("two files", &[&a, &b]).await?;
+    let c = peers.file("C").await?;
+    peers.expect("a new file", &[&a, &b, &c]).await?;
+
+    let drive = peers.server.read().require(&peers.drive).await?;
+    let kind = &drive.relationships[0].relationship_type;
+    let link = Relationship::new(&peers.drive, &c.document_id, kind);
+    let remove = link.action("REMOVE_RELATIONSHIP");
+    peers.server.apply(&peers.drive, remove).await?;
+    peers.expect("a removed file", &[&a, &b]).await?;
+    assert!(!peers.delivered(&c, "after the removal").await?);
+
+    // The channel keeps a deleted document, which has a deletion to send.
+    peers.server.delete(&b, Propagation::Orphan).await?;
+    peers.expect("a deleted file", &[&a, &b]).await?;
+    let copy = peers.peer.reactor().local().get(&b).await?;
+    assert!(copy.is_none_or(|doc| doc.deleted()));
+    let reactor = peers.server.reactor();
+    let all = PurgeOptions::default();
+    reactor.purge_with(&b.document_id, all).await?;
+    peers.expect("a purged file", &[&a]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_change_of_a_document_policy_takes_effect_on_the_next_poll() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let peers = Peers::open(store, AuthorizationPolicy::Open).await?;
+    let server = &peers.server;
+    let group = server.create_protected(ph_system_models::GROUP, Creation::default());
+    let group = group.await?.document().await?.key();
+    let file = server.drive(&peers.drive);
+    let file = file.create_protected(SPRINT, "Private", None).await?.key();
+    let shared = async || Ok::<_, anyhow::Error>(peers.polled().await?.contains(&file.document_id));
+    assert!(!shared().await?);
+
+    let policy = server.sharing(&file);
+    let member = Principal::Group(group.document_id.clone());
+    for scope in [GLOBAL, sdk::LOCAL, sdk::AUTH, "document"] {
+        policy
+            .set(Grant::read(
+                &format!("bob-{scope}"),
+                Principal::Address(BOB.into()),
+                scope,
+            ))
+            .await?;
+    }
+    assert!(shared().await?, "a new grant");
+    for scope in [GLOBAL, sdk::LOCAL, sdk::AUTH, "document"] {
+        policy.remove(&format!("bob-{scope}")).await?;
+    }
+    assert!(!shared().await?, "a removed grant");
+    for scope in [GLOBAL, sdk::LOCAL, sdk::AUTH, "document"] {
+        policy
+            .set(Grant::read(&format!("team-{scope}"), member.clone(), scope))
+            .await?;
+    }
+    assert!(!shared().await?, "Bob is no member");
+    server.roster(&group).add(BOB).await?;
+    assert!(shared().await?, "a new member");
+    server.roster(&group).remove(BOB).await?;
+    assert!(!shared().await?, "a removed member");
+    Ok(())
+}
+
+/// A changed group can change a document that refers to it, without an event.
+#[tokio::test]
+async fn a_rebuilt_document_takes_effect_on_the_next_poll() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let peers = Peers::open(store.clone(), AuthorizationPolicy::Open).await?;
+    let file = peers.file("Shared").await?;
+    let private = peers.server.create_protected(SPRINT, Creation::default());
+    let private = private.await?.document().await?.key();
+    let head = async |key: &DocumentKey| store.get("reactor.head", &key.storage_key()).await;
+    let auth = head(&private).await?.value.unwrap()["document"]["state"]["auth"].take();
+    let mut stale = head(&file).await?.value.unwrap();
+    stale["document"]["state"]["auth"] = auth;
+    let mut batch = ph_store::Commit::default();
+    batch.put("reactor.head", file.storage_key(), stale);
+    store.commit(batch).await?;
+    peers.expect("a stale record", &[]).await?;
+    peers.server.reactor().rebuild(&file).await?;
+    peers.expect("a rebuilt document", &[&file]).await?;
+    Ok(())
+}
+
+/// An earlier version kept the documents in the state of the channel.
+#[tokio::test]
+async fn a_channel_of_an_earlier_version_continues() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let peers = Peers::open(store.clone(), AuthorizationPolicy::DocumentPermissions).await?;
+    let (a, b) = (peers.file("A").await?, peers.file("B").await?);
+    peers.grant(&a).await?;
+    peers.grant(&b).await?;
+    peers.expect("two files", &[&a, &b]).await?;
+
+    let apart = store.scan("sync.visible", "", None, 10).await?;
+    assert_eq!(apart.len(), 1);
+    let entry = &apart[0];
+    let record = store.get("sync.channel", &entry.key).await?;
+    let mut state = record.value.unwrap();
+    assert!(state.get("visible").is_none());
+    state["visible"] = entry.value["documents"].clone();
+    state.as_object_mut().unwrap().remove("set");
+    let mut batch = ph_store::Commit::default();
+    batch
+        .put("sync.channel", &entry.key, state)
+        .delete("sync.visible", &entry.key);
+    store.commit(batch).await?;
+
+    let reactor = Reactor::builder(models()?).store(store.clone()).build()?;
+    let rules = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true);
+    let host = Host::new(reactor.clone(), rules, Credentials::default());
+    host.recover().await?;
+    let peers = Peers {
+        source: host.sync.peer(bob()),
+        server: Client::new(reactor),
+        host,
+        ..peers
+    };
+    peers.revoke(&b).await?;
+    peers.expect("revoked after the upgrade", &[&a]).await?;
+    assert_eq!(store.scan("sync.visible", "", None, 10).await?.len(), 1);
+    assert!(peers.delivered(&a, "after the upgrade").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_work_of_an_idle_poll_does_not_grow_with_the_drive() -> Result<()> {
+    let mut work = Vec::new();
+    for files in [5, 60] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let peers = Peers::open(store.clone(), AuthorizationPolicy::DocumentPermissions).await?;
+        for n in 0..files {
+            peers
+                .grant(&peers.file(&format!("File {n}")).await?)
+                .await?;
+        }
+        assert_eq!(peers.polled().await?.len(), files + 1);
+        peers.poll().await?;
+        store.take();
+        peers.poll().await?;
+        let idle = store.take();
+        work.push((idle.read, idle.written));
+    }
+    assert_eq!(work[0], work[1]);
+    Ok(())
+}
