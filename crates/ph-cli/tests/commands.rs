@@ -307,6 +307,61 @@ fn processors_are_listed_and_named_before_a_change() {
 }
 
 #[tokio::test]
+async fn doctor_names_every_damaged_document() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let create = |name: &str| {
+        let id = ph(&source, &["create", "lab/sprint", name])["header"]["id"].clone();
+        let id = id.as_str().unwrap().to_owned();
+        ph(&source, &["apply", &id, "SET_GOAL", r#"{"goal":"Ship"}"#]);
+        id
+    };
+    let [input, hash, sound] = ["input", "hash", "sound"].map(create);
+    let report = ph(&source, &["doctor"]);
+    let fields: Vec<_> = report.as_object().unwrap().keys().collect();
+    let expected = [
+        "address",
+        "channels",
+        "drives",
+        "featureFlags",
+        "head",
+        "held",
+        "key",
+        "models",
+        "replayFingerprint",
+        "verifiedDocuments",
+    ];
+    assert_eq!(fields, expected);
+    assert_eq!(report["verifiedDocuments"], 3);
+
+    let store = ph_runtime::Config::at(&source).database().await?;
+    let mut image = store.export().await?;
+    store.close().await?;
+    for event in &mut image.events {
+        if event.stream.scope == "global" && event.stream.document_id == input {
+            event.payload["operation"]["action"]["input"]["goal"] = "Other".into();
+        }
+        if event.stream.scope == "global" && event.stream.document_id == hash {
+            event.payload["operation"]["hash"] = "bad".into();
+        }
+    }
+    let damaged = root.path().join("damaged");
+    let store = ph_runtime::Config::at(&damaged).database().await?;
+    store.restore(image).await?;
+    store.close().await?;
+    let out = invoke(&damaged, &["doctor"]);
+    let error = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    for id in [&input, &hash] {
+        let place = format!("document {id}, branch main, operation 0 of scope global: ");
+        assert!(error.contains(&place), "{error}");
+    }
+    assert!(error.contains("found 2 problems"), "{error}");
+    assert!(!error.contains(&sound), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn compact_makes_a_store_of_an_earlier_version_smaller() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let fixture = include_str!("../../ph-reactor/tests/fixtures/earlier-store.json");

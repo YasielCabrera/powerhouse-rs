@@ -4,7 +4,7 @@ use ph_store::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 
 /// A store that counts the work of its callers. It can also stop like a
@@ -27,6 +27,10 @@ pub struct Watched {
     broken: AtomicBool,
     /// The largest page of a scan.
     pub page: AtomicU32,
+    /// The ordinal of an event that the disk lost. Zero is no event.
+    pub lost: AtomicU64,
+    /// The ordinal of an event whose text is damaged.
+    pub unreadable: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +54,8 @@ impl Watched {
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             page: AtomicU32::new(u32::MAX),
+            lost: AtomicU64::new(0),
+            unreadable: AtomicU64::new(0),
         })
     }
     /// The work since the last call.
@@ -63,6 +69,15 @@ impl Watched {
     fn rows<T>(&self, rows: Vec<T>) -> Vec<T> {
         self.read.fetch_add(rows.len(), SeqCst);
         rows
+    }
+    fn events(&self, mut rows: Vec<Event>) -> Result<Vec<Event>> {
+        let broken = self.unreadable.load(SeqCst);
+        if rows.iter().any(|event| event.ordinal == broken) {
+            return Err(StoreError::Backend("invalid stored JSON".into()));
+        }
+        let lost = self.lost.load(SeqCst);
+        rows.retain(|event| event.ordinal != lost);
+        Ok(self.rows(rows))
     }
 }
 
@@ -91,16 +106,16 @@ impl Store for Watched {
         Ok(self.rows(rows))
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
-        Ok(self.rows(self.inner.stream(stream, from, limit).await?))
+        self.events(self.inner.stream(stream, from, limit).await?)
     }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
-        Ok(self.rows(self.inner.document(id, branch, after, limit).await?))
+        self.events(self.inner.document(id, branch, after, limit).await?)
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
         self.inner.has_operations(id, branch, ids).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
-        Ok(self.rows(self.inner.feed(after, limit).await?))
+        self.events(self.inner.feed(after, limit).await?)
     }
     async fn collection(
         &self,

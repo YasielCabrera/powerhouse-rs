@@ -1,0 +1,388 @@
+//! The check of a store names every damaged document, and only those.
+use anyhow::{Context, Result};
+use ph_model::{Model, ModelBuilder, ModelType, Registry};
+use ph_reactor::{
+    Action, Check, Config, Creation, DocumentKey, MemoryStore, Problem, Reactor, Store,
+};
+use ph_store::Snapshot;
+use ph_system_models::document_drive;
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, millis_iso, parse_millis, timestamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, atomic::Ordering::SeqCst};
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
+
+const KIND: &str = "lab/mix";
+
+#[derive(Default, Serialize, Deserialize, ModelType)]
+struct Mix {
+    n: i64,
+}
+#[derive(Serialize, Deserialize, ModelType)]
+struct Fold {
+    by: i64,
+}
+
+fn mix(version: u32, factor: i64) -> Result<Model> {
+    let model = ModelBuilder::new(KIND, "Mix", version, Mix::default())
+        .global::<Fold>("m", "fold", move |s, i, _| {
+            s.n = (s.n * factor + i.by) % 1_000_003;
+            Ok(())
+        })
+        .build()?;
+    Ok(match version {
+        1 => model,
+        _ => model.with_upgrade(1, |doc, _| {
+            let mut next = doc.clone();
+            next["state"][GLOBAL]["n"] = json!(doc["state"][GLOBAL]["n"].as_i64().unwrap() + 7);
+            Ok(next)
+        }),
+    })
+}
+
+fn open_with(store: MemoryStore, factor: i64) -> Result<Reactor> {
+    open_on(Arc::new(store), factor)
+}
+fn open_on(store: Arc<dyn Store>, factor: i64) -> Result<Reactor> {
+    let mut registry = Registry::new();
+    registry.register_all([
+        mix(1, factor)?,
+        mix(2, factor + 2)?,
+        ph_system_models::group()?,
+        document_drive::model()?,
+    ])?;
+    Reactor::builder(registry)
+        .config(Config::default())
+        .store(store)
+        .build()
+}
+fn open(store: MemoryStore) -> Result<Reactor> {
+    open_with(store, 31)
+}
+
+/// Every action gets its own time, so a test can submit one late.
+struct Clock(i64);
+impl Clock {
+    fn new() -> Result<Self> {
+        Ok(Self(parse_millis(&timestamp())? + 1000))
+    }
+    fn stamp(&mut self, mut action: Action) -> Result<Action> {
+        self.0 += 10;
+        action.timestamp_utc_ms = millis_iso(self.0)?;
+        Ok(action)
+    }
+    fn fold(&mut self, by: i64) -> Result<Action> {
+        self.stamp(Action::new("FOLD", json!({"by":by})))
+    }
+}
+async fn create(r: &Reactor, kind: &str) -> Result<DocumentKey> {
+    let version = (kind == KIND).then_some(1);
+    let handle = r.create_at(kind, version, Creation::default()).await?;
+    Ok(handle.document().await?.key())
+}
+async fn send(r: &Reactor, key: &DocumentKey, actions: Vec<Action>) -> Result<()> {
+    let job = r.submit(key, actions).await?.readable().await?;
+    job.ensure_applied()
+}
+async fn folds(r: &Reactor, clock: &mut Clock, count: i64) -> Result<DocumentKey> {
+    let key = create(r, KIND).await?;
+    for by in 1..=count {
+        send(r, &key, vec![clock.fold(by)?]).await?;
+    }
+    Ok(key)
+}
+
+fn row<'a>(image: &'a mut Snapshot, key: &DocumentKey, scope: &str, index: u64) -> &'a mut Value {
+    let mut events = image.events.iter_mut();
+    let event = events.find(|e| {
+        e.stream.document_id == key.document_id && e.stream.scope == scope && e.index == index
+    });
+    &mut event.unwrap().payload["operation"]
+}
+fn record<'a>(image: &'a mut Snapshot, namespace: &str, key: &DocumentKey) -> &'a mut Value {
+    let mut records = image.records.iter_mut();
+    let record = records.find(|r| r.namespace == namespace && r.key == key.storage_key());
+    record.unwrap().value.as_mut().unwrap()
+}
+fn places(problems: &[Problem]) -> Vec<(DocumentKey, Option<(String, u64)>)> {
+    let places = problems
+        .iter()
+        .map(|p| (p.document.clone(), p.position.clone()));
+    places.collect()
+}
+fn at(key: &DocumentKey, scope: &str, index: u64) -> (DocumentKey, Option<(String, u64)>) {
+    (key.clone(), Some((scope.into(), index)))
+}
+fn assert_sound(check: &Check) {
+    assert!(check.problems.is_empty(), "{:?}", check.problems);
+    assert!(check.hashes.is_empty(), "{:?}", check.hashes);
+    assert!(check.uncertain.is_empty(), "{:?}", check.uncertain);
+    check.passed().unwrap();
+}
+/// Whether a saved hash is not the one of a complete replay.
+async fn has_older_hashes(r: &Reactor, key: &DocumentKey) -> Result<bool> {
+    let history = r.history(key).await?;
+    let rows = r.replay(key).await?.rows;
+    Ok(rows
+        .iter()
+        .any(|row| history.streams[&row.action.scope][row.index as usize].hash != row.hash))
+}
+
+#[tokio::test]
+async fn one_run_names_every_damaged_document() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let mut keys = vec![];
+    for _ in 0..7 {
+        keys.push(folds(&r, &mut clock, 3).await?);
+    }
+    let check = r.check().await?;
+    assert_eq!(check.documents, 7);
+    assert_sound(&check);
+
+    let mut image = r.store().export().await?;
+    row(&mut image, &keys[0], GLOBAL, 1)["action"]["input"]["by"] = json!(99);
+    row(&mut image, &keys[1], GLOBAL, 1)["hash"] = json!("bad");
+    row(&mut image, &keys[2], DOCUMENT, 0)["hash"] = json!("bad");
+    record(&mut image, "reactor.view", &keys[3])["state"][GLOBAL]["n"] = json!(5);
+    record(&mut image, "reactor.head", &keys[4])["document"]["state"][GLOBAL]["n"] = json!(5);
+    let gone = keys[5].storage_key();
+    image
+        .records
+        .retain(|r| r.namespace != "reactor.head" || r.key != gone);
+    let r = open(MemoryStore::resume(image)?)?;
+    let check = r.check().await?;
+    let mut found = places(&check.problems);
+    found.sort();
+    let mut expected = vec![
+        at(&keys[0], GLOBAL, 1),
+        (keys[3].clone(), None),
+        (keys[4].clone(), None),
+        (keys[5].clone(), None),
+    ];
+    expected.sort();
+    assert_eq!(found, expected, "{:?}", check.problems);
+    let mut found = places(&check.hashes);
+    found.sort();
+    let mut expected = vec![at(&keys[1], GLOBAL, 1), at(&keys[2], DOCUMENT, 0)];
+    expected.sort();
+    assert_eq!(found, expected);
+    assert!(check.uncertain.is_empty());
+    let error = check.passed().unwrap_err().to_string();
+    for key in &keys[..6] {
+        assert!(error.contains(&key.document_id), "{error}");
+    }
+    assert!(!error.contains(&keys[6].document_id), "{error}");
+    let error = r.verify_projections().await.unwrap_err().to_string();
+    assert!(error.contains(&keys[0].document_id), "{error}");
+    assert!(!error.contains(&keys[1].document_id), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_or_unreadable_operation_is_named() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let first = folds(&r, &mut clock, 3).await?;
+    let second = folds(&r, &mut clock, 3).await?;
+    let events = r.store().document(&first.document_id, "main", 0, 100);
+    let mut events = events.await?.into_iter();
+    let row = events.find(|e| e.stream.scope == GLOBAL && e.index == 1);
+    let row = row.context("no such event")?.ordinal;
+    for (damage, place) in [
+        (&store.lost, at(&first, GLOBAL, 1)),
+        (&store.unreadable, (first.clone(), None)),
+    ] {
+        damage.store(row, SeqCst);
+        let check = r.check().await?;
+        assert_eq!(places(&check.problems), [place]);
+        assert!(check.hashes.is_empty() && check.uncertain.is_empty());
+        let error = check.passed().unwrap_err().to_string();
+        assert!(!error.contains(&second.document_id), "{error}");
+        damage.store(0, SeqCst);
+    }
+    Ok(())
+}
+
+/// A record with another form is one more problem, and its value stays secret.
+#[tokio::test]
+async fn a_malformed_record_does_not_end_the_check() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let mut keys = vec![];
+    for _ in 0..5 {
+        keys.push(folds(&r, &mut clock, 2).await?);
+    }
+    let mut image = r.store().export().await?;
+    row(&mut image, &keys[0], GLOBAL, 1)["index"] = json!("secret words");
+    *record(&mut image, "reactor.view", &keys[1]) = json!(5);
+    *record(&mut image, "reactor.head", &keys[2]) = json!({"document":"secret words"});
+    let types = image.records.iter_mut();
+    let mut types = types.filter(|r| r.namespace == "reactor.type");
+    let entry = types.find(|r| r.value == Some(json!(keys[3].storage_key())));
+    entry.context("no entry")?.value = Some(json!({}));
+    // Another error text does not excuse the wrong hash.
+    let last = row(&mut image, &keys[4], GLOBAL, 1);
+    last["hash"] = json!("bad");
+    last["error"] = json!("refused");
+    let check = open(MemoryStore::resume(image)?)?.check().await?;
+    let mut found = places(&check.problems);
+    found.sort();
+    let mut expected = vec![
+        at(&keys[0], GLOBAL, 1),
+        (keys[1].clone(), None),
+        (keys[2].clone(), None),
+        (keys[3].clone(), None),
+    ];
+    expected.sort();
+    assert_eq!(found, expected, "{:?}", check.problems);
+    assert_eq!(places(&check.hashes), [at(&keys[4], GLOBAL, 1)]);
+    let error = check.passed().unwrap_err().to_string();
+    assert!(!error.contains("secret"), "{error}");
+    Ok(())
+}
+
+/// The rows of one scope keep their hashes when a late operation of another
+/// scope changes the state behind them.
+#[tokio::test]
+async fn a_late_operation_is_no_damage() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    // Each upgrade here sorts before folds that are stored already.
+    let input = json!({"fromVersion":1,"toVersion":2,"documentId":key.document_id,"model":KIND});
+    let upgrade = clock.stamp(Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input))?;
+    for by in 0..4 {
+        send(&r, &key, vec![clock.fold(by)?]).await?;
+    }
+    send(&r, &key, vec![upgrade]).await?;
+    for by in 4..6 {
+        send(&r, &key, vec![clock.fold(by)?]).await?;
+    }
+    assert!(has_older_hashes(&r, &key).await?);
+    assert_sound(&r.check().await?);
+
+    // A changed hash is still found among them, before and after the upgrade.
+    for index in [2, 5] {
+        let mut image = r.store().export().await?;
+        row(&mut image, &key, GLOBAL, index)["hash"] = json!("bad");
+        let check = open(MemoryStore::resume(image)?)?.check().await?;
+        assert_eq!(places(&check.hashes), [at(&key, GLOBAL, index)]);
+        assert!(check.uncertain.is_empty(), "{:?}", check.uncertain);
+    }
+    Ok(())
+}
+
+/// A member who left later loses earlier edits of a document that names the
+/// group, and no row of that document is written again.
+#[tokio::test]
+async fn a_changed_group_is_no_damage() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let me = r.identity().user().address.clone();
+    let group = create(&r, ph_policy::GROUP_DOCUMENT_TYPE).await?;
+    let member = |kind: &str| Action::new(kind, json!({"address":me}));
+    send(&r, &group, vec![clock.stamp(member("ADD_MEMBER"))?]).await?;
+    let key = create(&r, KIND).await?;
+    let grant = |scope: &str, can: &str| {
+        json!({"id":format!("{can}-{scope}"),"effect":"allow","description":"",
+        "principal":{"group":group.document_id},"capability":{"can":can,"scope":scope}})
+    };
+    let grants = [
+        grant(GLOBAL, "execute"),
+        grant(DOCUMENT, "read"),
+        grant(AUTH, "read"),
+    ];
+    let init = json!({"version":1,"grants":grants});
+    let init = Action::scoped(AUTH, "INITIALIZE_AUTH", init);
+    send(&r, &key, vec![clock.stamp(init)?]).await?;
+    let leave = clock.stamp(member("REMOVE_MEMBER"))?;
+    for by in 1..4 {
+        send(&r, &key, vec![clock.fold(by)?]).await?;
+    }
+    send(&r, &group, vec![leave]).await?;
+    r.recover().await?;
+    assert!(has_older_hashes(&r, &key).await?);
+    assert_sound(&r.check().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hashes_of_an_earlier_reducer_are_uncertain() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let key = folds(&r, &mut clock, 3).await?;
+    // The same version of the model computes other states now.
+    let r = open_with(MemoryStore::resume(r.store().export().await?)?, 37)?;
+    let check = r.check().await?;
+    assert!(check.hashes.is_empty(), "{:?}", check.hashes);
+    assert!(check.passed().is_err());
+    r.rebuild(&key).await?;
+    let check = r.check().await?;
+    check.passed()?;
+    assert_eq!(
+        places(&check.uncertain),
+        [at(&key, GLOBAL, 1), at(&key, GLOBAL, 2)]
+    );
+    // What this reducer wrote after the rebuild is certain.
+    send(&r, &key, vec![clock.fold(4)?]).await?;
+    let mut image = r.store().export().await?;
+    row(&mut image, &key, GLOBAL, 3)["hash"] = json!("bad");
+    let r = open_with(MemoryStore::resume(image)?, 37)?;
+    r.rebuild(&key).await?;
+    let check = r.check().await?;
+    assert_eq!(places(&check.hashes), [at(&key, GLOBAL, 3)]);
+    Ok(())
+}
+
+/// A late operation replays the document with the reducer of today, which
+/// leaves only the rows before it with the hashes of the earlier one.
+#[tokio::test]
+async fn a_late_operation_after_a_changed_reducer_is_no_damage() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    for by in 1..4 {
+        send(&r, &key, vec![clock.fold(by)?]).await?;
+    }
+    let late = clock.fold(4)?;
+    send(&r, &key, vec![clock.fold(5)?]).await?;
+    let r = open_with(MemoryStore::resume(r.store().export().await?)?, 37)?;
+    send(&r, &key, vec![late]).await?;
+    let check = r.check().await?;
+    check.passed()?;
+    assert_eq!(
+        places(&check.uncertain),
+        [at(&key, GLOBAL, 1), at(&key, GLOBAL, 2)]
+    );
+    Ok(())
+}
+
+/// Earlier versions stored other nodes in this drive, which a deletion hides.
+#[tokio::test]
+async fn a_drive_of_an_earlier_version_is_uncertain() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, document_drive::ID).await?;
+    for (kind, input) in [
+        ("ADD_FOLDER", json!({"id":"a","name":"A"})),
+        ("DELETE_NODE", json!({"id":"a"})),
+        ("ADD_FOLDER", json!({"id":"b","name":"B"})),
+        ("ADD_FOLDER", json!({"id":"c","name":"C"})),
+    ] {
+        send(&r, &key, vec![clock.stamp(Action::new(kind, input))?]).await?;
+    }
+    assert_sound(&r.check().await?);
+    let mut image = r.store().export().await?;
+    row(&mut image, &key, GLOBAL, 0)["hash"] = json!("another shape");
+    row(&mut image, &key, GLOBAL, 3)["hash"] = json!("bad");
+    let check = open(MemoryStore::resume(image)?)?.check().await?;
+    assert_eq!(places(&check.uncertain), [at(&key, GLOBAL, 0)]);
+    assert_eq!(places(&check.hashes), [at(&key, GLOBAL, 3)]);
+    let reason = &check.hashes.first().context("no problem")?.reason;
+    assert!(reason.contains("ADD_FOLDER"), "{reason}");
+    Ok(())
+}

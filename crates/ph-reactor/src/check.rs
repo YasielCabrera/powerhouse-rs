@@ -1,0 +1,562 @@
+//! The check of a stopped store. It reads every document, goes on after a
+//! problem and repairs nothing.
+use crate::{
+    DocumentKey, HEAD, Reactor, VIEW,
+    admission::check_signature,
+    execution::{Head, Log},
+    maintenance::REBUILDS,
+    protocol::SETTINGS,
+};
+use anyhow::{Result, ensure};
+use ph_drive::document_drive;
+use ph_history::{Document, Link, Projection};
+use ph_store::{Commit, Event, StoreError, Stream};
+use ph_wire::Operation;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
+};
+
+/// How many hashes of one document a report names.
+const NAMED: usize = 20;
+/// How many earlier points of one document are replayed to judge its hashes.
+const REPLAYS: usize = 32;
+
+/// What is wrong, and where. The scope and the index name an operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub document: DocumentKey,
+    pub position: Option<(String, u64)>,
+    pub reason: String,
+}
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let DocumentKey {
+            document_id,
+            branch,
+        } = &self.document;
+        write!(f, "document {document_id}, branch {branch}")?;
+        if let Some((scope, index)) = &self.position {
+            write!(f, ", operation {index} of scope {scope}")?;
+        }
+        write!(f, ": {}", self.reason)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Check {
+    pub documents: usize,
+    pub problems: Vec<Problem>,
+    /// Saved state hashes of operations that the replay does not confirm.
+    pub hashes: Vec<Problem>,
+    /// Hashes that differ, but that an earlier version could have written.
+    pub uncertain: Vec<Problem>,
+}
+impl Check {
+    /// Fail with every problem, including the wrong hashes.
+    pub fn passed(&self) -> Result<()> {
+        none(self.problems.iter().chain(&self.hashes))
+    }
+    fn add(&mut self, document: &DocumentKey, reason: impl Into<String>) {
+        self.problems.push(Problem {
+            document: document.clone(),
+            position: None,
+            reason: reason.into(),
+        });
+    }
+    fn at(&mut self, stream: &Stream, index: u64, reason: impl Into<String>) {
+        self.problems.push(Problem {
+            document: DocumentKey::new(&stream.document_id, &stream.branch),
+            position: Some((stream.scope.clone(), index)),
+            reason: reason.into(),
+        });
+    }
+}
+
+/// Fail with one line for each problem.
+fn none<'a>(problems: impl IntoIterator<Item = &'a Problem>) -> Result<()> {
+    let lines = problems.into_iter().map(|problem| format!("\n  {problem}"));
+    let lines: Vec<_> = lines.collect();
+    let count = lines.len();
+    ensure!(count == 0, "found {count} problems:{}", lines.concat());
+    Ok(())
+}
+
+/// A parser quotes the value that it refuses, and a report has no content.
+fn cause(error: &anyhow::Error) -> String {
+    if error.chain().any(|cause| cause.is::<serde_json::Error>()) {
+        return "a stored value has an unexpected form".into();
+    }
+    format!("{error:#}")
+}
+
+/// The key of a record, also if it is not a document key.
+fn named(key: &str) -> DocumentKey {
+    DocumentKey::from_storage_key(key).unwrap_or_else(|_| DocumentKey::new(key, "unknown"))
+}
+
+/// The operations of the store, as far as the check has read them.
+#[derive(Default)]
+struct Rows {
+    documents: BTreeMap<String, DocumentKey>,
+    /// The documents that cannot be replayed.
+    damaged: BTreeSet<String>,
+    lengths: HashMap<Stream, u64>,
+}
+impl Rows {
+    fn read(&mut self, event: &Event, check: &mut Check) {
+        let stream = &event.stream;
+        let key = DocumentKey::new(&stream.document_id, &stream.branch);
+        let name = key.storage_key();
+        let expected = self.lengths.entry(stream.clone()).or_default();
+        if event.index != *expected {
+            check.at(stream, *expected, "the operation is missing");
+            self.damaged.insert(name.clone());
+        }
+        *expected = event.index + 1;
+        let checked = crate::event_row(event)
+            .and_then(|row| Ok(check_signature(&key, &row.operation.action, None)?));
+        if let Err(error) = checked {
+            check.at(stream, event.index, cause(&error));
+            self.damaged.insert(name.clone());
+        }
+        self.documents.entry(name).or_insert(key);
+    }
+}
+
+/// What the log says about the result of an operation.
+pub(crate) struct Saved {
+    ordinal: u64,
+    hash: String,
+    denied: Option<String>,
+    upgrade: bool,
+}
+pub(crate) struct SavedRows(BTreeMap<String, Vec<Saved>>);
+
+impl SavedRows {
+    pub fn read(log: &Log) -> Self {
+        let scopes = log.history.streams.iter().map(|(scope, rows)| {
+            let ordinals = log.ordinals.get(scope).into_iter().flatten();
+            let rows = rows.iter().zip(ordinals).map(|(op, ordinal)| Saved {
+                ordinal: *ordinal,
+                hash: op.hash.clone(),
+                denied: op.denied_reason.clone(),
+                upgrade: op.action.kind == "UPGRADE_DOCUMENT",
+            });
+            (scope.clone(), rows.collect())
+        });
+        Self(scopes.collect())
+    }
+    fn get(&self, op: &Operation) -> Option<&Saved> {
+        self.0.get(&op.action.scope)?.get(op.index as usize)
+    }
+    /// Whether the log and the head agree about a state that the reducer of
+    /// today does not produce. Then the store has no damage. A changed group
+    /// also gives another state, but it refuses or accepts another operation.
+    pub fn reducer_changed(&self, stored: &Document, replayed: &Projection) -> bool {
+        let differs = self.0.iter().any(|(scope, rows)| {
+            rows.last().is_some_and(|last| {
+                last.hash == stored.hash(scope) && last.hash != replayed.document.hash(scope)
+            })
+        });
+        let denied = |op: &Operation| {
+            let saved = self.get(op).map(|saved| &saved.denied);
+            saved.is_some_and(|saved| *saved != op.denied_reason)
+        };
+        differs && !replayed.rows.iter().any(denied)
+    }
+    /// The rows whose hash is not the one of this replay, in its order.
+    fn differing(&self, rows: &[Operation]) -> Vec<Differing> {
+        let mut latest = 0;
+        let mut other_decision = false;
+        let mut found = vec![];
+        for op in rows {
+            let Some(saved) = self.get(op) else {
+                latest = u64::MAX;
+                continue;
+            };
+            let settled = latest <= saved.ordinal;
+            latest = latest.max(saved.ordinal);
+            other_decision |= saved.denied != op.denied_reason;
+            if saved.hash != op.hash {
+                found.push(Differing {
+                    scope: op.action.scope.clone(),
+                    index: op.index.into(),
+                    ordinal: saved.ordinal,
+                    settled,
+                    other_decision,
+                    reason: format!(
+                        "the saved hash of {} is {:?}, and the replay gives {:?}",
+                        op.action.kind, saved.hash, op.hash
+                    ),
+                });
+            }
+        }
+        found
+    }
+}
+
+struct Differing {
+    scope: String,
+    index: u64,
+    ordinal: u64,
+    /// Nothing that was written later sorts before this row, so the replay of
+    /// the complete log is also the replay at the time of the write.
+    settled: bool,
+    /// This row or one before it was refused in only one of both.
+    other_decision: bool,
+    reason: String,
+}
+impl Differing {
+    fn among<'a>(&self, rows: &'a [Differing]) -> Option<&'a Differing> {
+        let mut rows = rows.iter();
+        rows.find(|row| (&row.scope, row.index) == (&self.scope, self.index))
+    }
+}
+
+/// The last ordinal whose hashes an earlier reducer could have written.
+/// Versions before the check of the hashes stored only that a rebuild ran.
+pub(crate) fn rebuilt_through(value: Option<&Value>) -> u64 {
+    match value {
+        None => 0,
+        Some(value) => value.as_u64().unwrap_or(u64::MAX),
+    }
+}
+
+impl Reactor {
+    /// Compare all branches and scopes with a replay, including deleted and
+    /// protected documents. The report has no content of a document.
+    pub async fn check(&self) -> Result<Check> {
+        self.verify_profile().await?;
+        let mut check = Check::default();
+        let views = self.entries(VIEW).await?.into_iter().map(|e| e.key);
+        let mut views: BTreeSet<_> = views.collect();
+        let heads = self.entries(HEAD).await?;
+        let mut log = Rows::default();
+        if let Err(error) = self.check_feed(&mut log, &mut check).await {
+            let error = self.readable::<()>(Err(error)).await?;
+            // One damaged row stops the feed. Read each document apart.
+            check.problems.clear();
+            log = Rows::default();
+            for entry in &heads {
+                let key = named(&entry.key);
+                let rows = self.check_rows(&key, &mut log, &mut check).await;
+                if let Err(error) = self.readable(rows).await? {
+                    let cause = cause(&error);
+                    check.add(&key, format!("the operations cannot be read: {cause}"));
+                    log.damaged.insert(entry.key.clone());
+                    log.documents.entry(entry.key.clone()).or_insert(key);
+                }
+            }
+            if log.damaged.is_empty() {
+                error?;
+            }
+        }
+        let (mut logs, damaged) = (log.documents, log.damaged);
+        let mut links = BTreeMap::new();
+        let mut unread: BTreeSet<_> = heads.iter().map(|e| e.key.clone()).collect();
+        unread.extend(logs.keys().cloned());
+        check.documents = heads.len();
+        for entry in heads {
+            let view = views.remove(&entry.key);
+            let key = logs.remove(&entry.key);
+            let logged = key.is_some();
+            let key = match key {
+                Some(key) => key,
+                None => named(&entry.key),
+            };
+            let head = match serde_json::from_value::<Head>(entry.value) {
+                Ok(head) if head.document.key() == key => head,
+                Ok(_) => {
+                    check.add(&key, "the head is of another document");
+                    continue;
+                }
+                Err(_) => {
+                    check.add(&key, "the head cannot be read");
+                    continue;
+                }
+            };
+            if !logged {
+                check.add(&key, "the operations are missing");
+            }
+            if !view {
+                check.add(&key, "the read view is missing");
+            }
+            // The first problem of the log explains every other difference.
+            if logged
+                && !damaged.contains(&entry.key)
+                && let Some(replayed) = self.check_document(&key, head, view, &mut check).await?
+            {
+                unread.remove(&entry.key);
+                links.insert(entry.key, replayed);
+            }
+        }
+        for (document, index) in self.differing_links(&links, &unread).await? {
+            check.add(&document, format!("{index} differs from the replay"));
+        }
+        for key in logs.values() {
+            check.add(key, "the head is missing");
+        }
+        for name in views {
+            if !logs.contains_key(&name) {
+                check.add(&named(&name), "a read view has no document");
+            }
+        }
+        Ok(check)
+    }
+
+    /// A record that cannot be read is a problem of its document. A store that
+    /// does not answer ends the check.
+    async fn readable<T>(&self, result: Result<T>) -> Result<Result<T>> {
+        match result {
+            Err(e) if e.is::<StoreError>() && self.store().head().await.is_err() => Err(e),
+            result => Ok(result),
+        }
+    }
+
+    async fn check_feed(&self, log: &mut Rows, check: &mut Check) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = self.store().feed(after, 512).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = last.ordinal;
+            page.iter().for_each(|event| log.read(event, check));
+        }
+    }
+    async fn check_rows(&self, key: &DocumentKey, log: &mut Rows, check: &mut Check) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = self
+                .store()
+                .document(&key.document_id, &key.branch, after, 512);
+            let page = page.await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = last.ordinal;
+            page.iter().for_each(|event| log.read(event, check));
+        }
+    }
+
+    /// Returns what the links must be if the document can be replayed.
+    async fn check_document(
+        &self,
+        key: &DocumentKey,
+        head: Head,
+        view: bool,
+        check: &mut Check,
+    ) -> Result<Option<(Document, Vec<Link>)>> {
+        let mut document = head.document.clone();
+        match self
+            .readable(self.link(&mut document, head.links).await)
+            .await?
+        {
+            Ok(true) => (),
+            Ok(false) => check.add(key, "links are missing"),
+            Err(error) => check.add(key, format!("the links cannot be read: {}", cause(&error))),
+        }
+        match self.readable(self.keyframe_issues(key).await).await? {
+            Ok(issues) => {
+                for issue in issues {
+                    check.add(key, format!("a keyframe is damaged: {issue}"));
+                }
+            }
+            Err(error) => check.add(
+                key,
+                format!("the keyframes cannot be read: {}", cause(&error)),
+            ),
+        }
+        let log = match self.readable(self.log(key, Some(&head)).await).await? {
+            Ok(log) => log,
+            Err(error) => {
+                check.add(
+                    key,
+                    format!("the operations cannot be read: {}", cause(&error)),
+                );
+                return Ok(None);
+            }
+        };
+        let saved = SavedRows::read(&log);
+        let derived = self.derive(key, log, &mut Commit::default()).await;
+        let (replayed, next) = match self.readable(derived).await? {
+            Ok(derived) => derived,
+            Err(error) => {
+                check.add(key, format!("the replay fails: {}", cause(&error)));
+                return Ok(None);
+            }
+        };
+        if document != replayed.document {
+            check.add(key, "the head differs from the replay");
+        }
+        if view {
+            match self
+                .readable(self.linked_view(&key.storage_key()).await)
+                .await?
+            {
+                Ok((_, view)) if view.as_ref() == Some(&replayed.document) => (),
+                Ok(_) => check.add(key, "the read view differs from the replay"),
+                Err(error) => check.add(
+                    key,
+                    format!("the read view cannot be read: {}", cause(&error)),
+                ),
+            }
+        }
+        // One changed reducer can change every hash. The head reported it.
+        if !saved.reducer_changed(&document, &replayed) {
+            let grouped = !next.groups.is_empty();
+            self.compare_hashes(key, &replayed, &saved, grouped, check)
+                .await?;
+        }
+        Ok(Some((replayed.document.without_links(), replayed.links)))
+    }
+
+    /// A complete replay before a write replaces a state of an earlier reducer
+    /// as a rebuild does, and it leaves the hashes of the rows before it.
+    pub(crate) async fn note_reducer(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+        saved: &SavedRows,
+        replayed: &Projection,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let rows = saved.differing(&replayed.rows);
+        let rows = rows.iter().filter(|row| row.settled && !row.other_decision);
+        let Some(last) = rows.map(|row| row.ordinal).max() else {
+            return Ok(());
+        };
+        let (revision, through) = self.record::<Value>(SETTINGS, REBUILDS).await?;
+        if rebuilt_through(through.as_ref()) >= last {
+            return Ok(());
+        }
+        let log = self.log(key, Some(head)).await?;
+        let (before, _) = self.derive(key, log, &mut Commit::default()).await?;
+        if saved.reducer_changed(&head.document, &before) {
+            batch.guard(SETTINGS, REBUILDS, revision).put(
+                SETTINGS,
+                REBUILDS,
+                json!(self.store().head().await?),
+            );
+        }
+        Ok(())
+    }
+
+    /// A late operation can change the state after the rows that sort behind
+    /// it, also in a scope whose rows are not written again. Those rows keep
+    /// the hash of their time. So a hash that differs is compared again with
+    /// the replay of the log as it was after the write of that row.
+    async fn compare_hashes(
+        &self,
+        key: &DocumentKey,
+        replayed: &Projection,
+        saved: &SavedRows,
+        grouped: bool,
+        check: &mut Check,
+    ) -> Result<()> {
+        let rows = saved.differing(&replayed.rows);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (mut wrong, mut open): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.settled);
+        open.sort_by_key(|row| row.ordinal);
+        let upgrades = saved.0.values().flatten().filter(|row| row.upgrade);
+        let upgrades: Vec<_> = upgrades.map(|row| row.ordinal).collect();
+        let mut uncertain = vec![];
+        for _ in 0..REPLAYS {
+            let Some(row) = open.pop() else { break };
+            let mut then = self.differing_at(key, saved, row.ordinal).await?;
+            // An upgrade that was written together with this row can sort
+            // before it and come after it in the log.
+            if let Some(rows) = &then
+                && row.among(rows).is_some()
+                && let Some(upgrade) = upgrades.iter().filter(|at| **at > row.ordinal).min()
+                && let Some(later) = self.differing_at(key, saved, *upgrade).await?
+                && row.among(&later).is_none()
+            {
+                then = Some(later);
+            }
+            let Some(then) = then else {
+                uncertain.push(row);
+                continue;
+            };
+            if let Some(found) = row.among(&then) {
+                wrong.push(Differing {
+                    other_decision: found.other_decision,
+                    ..row
+                });
+            }
+            open.retain(|row| row.among(&then).is_some());
+        }
+        uncertain.append(&mut open);
+        if grouped {
+            // Later changes of a group decide again about earlier operations.
+            wrong.retain(|row| !row.other_decision);
+            uncertain.retain(|row| !row.other_decision);
+        }
+
+        let through = self.store().get(SETTINGS, REBUILDS).await?.value;
+        let through = rebuilt_through(through.as_ref());
+        // An earlier version stored other nodes in this drive. A saved hash
+        // of a new node that is right was written by the reducer of today.
+        let drive = replayed.document.header.document_type == document_drive::ID;
+        let current = replayed.rows.iter().filter_map(|op| {
+            let adds = matches!(op.action.kind.as_str(), "ADD_FILE" | "ADD_FOLDER");
+            let saved = saved.get(op)?;
+            (adds && op.error.is_none() && op.denied_reason.is_none() && saved.hash == op.hash)
+                .then_some(saved.ordinal)
+        });
+        let current = if drive { current.min() } else { Some(0) };
+        let (mut wrong, unsure): (Vec<_>, Vec<_>) = wrong.into_iter().partition(|row| {
+            row.ordinal > through && current.is_some_and(|first| first <= row.ordinal)
+        });
+        uncertain.extend(unsure);
+        wrong.sort_by_key(|row| row.ordinal);
+        uncertain.sort_by_key(|row| row.ordinal);
+        for (rows, report) in [
+            (wrong, &mut check.hashes),
+            (uncertain, &mut check.uncertain),
+        ] {
+            let more = rows.len().saturating_sub(NAMED);
+            report.extend(rows.into_iter().take(NAMED).map(|row| Problem {
+                document: key.clone(),
+                position: Some((row.scope, row.index)),
+                reason: row.reason,
+            }));
+            if more > 0 {
+                report.push(Problem {
+                    document: key.clone(),
+                    position: None,
+                    reason: format!("{more} more saved hashes differ"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare with the replay of the log up to this ordinal. `None` if that
+    /// part has no replay.
+    async fn differing_at(
+        &self,
+        key: &DocumentKey,
+        saved: &SavedRows,
+        ordinal: u64,
+    ) -> Result<Option<Vec<Differing>>> {
+        let past = self.replay_through(key, ordinal).await;
+        let past = self.readable(past).await?;
+        Ok(past.ok().map(|past| saved.differing(&past.rows)))
+    }
+
+    /// Fail with every problem. A saved hash that differs is only logged,
+    /// because no later replay reads it and it must not stop a recovery.
+    pub async fn verify_projections(&self) -> Result<usize> {
+        let check = self.check().await?;
+        none(&check.problems)?;
+        for problem in check.hashes.iter().chain(&check.uncertain) {
+            tracing::warn!("{problem}");
+        }
+        Ok(check.documents)
+    }
+}

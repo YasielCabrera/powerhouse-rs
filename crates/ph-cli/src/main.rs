@@ -660,7 +660,12 @@ async fn run(
     let drive = |id: &str| c.drive(&key(id));
     let value = match command {
         Command::Doctor => {
-            let verified = r.verify_projections().await?;
+            let check = r.check().await?;
+            for problem in &check.uncertain {
+                eprintln!("Warning: {problem}. An earlier version could have written this hash.");
+            }
+            check.passed()?;
+            let verified = check.documents;
             let channels = sync.channels().await?;
             json!({"head":r.store().head().await?,"key":runtime.key.did(),"address":runtime.account.address,"verifiedDocuments":verified,"models":r.registry().iter().count(),"channels":channels.len(),"held":channels.iter().map(|c|c.holds.len()).sum::<usize>(),"drives":runtime.drives,"replayFingerprint":r.config().replay.fingerprint(),"featureFlags":ph_sdk::FeatureFlags::from(r.config().replay)})
         }

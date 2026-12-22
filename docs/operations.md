@@ -872,6 +872,26 @@ ph-switchboard --config recovery.json --check
 
 Logical snapshots currently serialize the complete store in memory. Budget for the snapshot and the temporary replay. Attachments are streamed independently. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
 
+### Check a store
+
+Stop the server and run `ph-rs doctor` with its settings. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing. A sound store gives a JSON report and exit code 0.
+
+If something is wrong, the command checks the rest of the store too, prints one line for each problem and exits with code 1. A line names the document and its branch. If one operation is the cause, the line also names the scope and the index of that operation:
+
+```text
+Error: found 2 problems:
+  document 5b0…, branch main, operation 1 of scope global: the operation is missing
+  document 91c…, branch main, operation 4 of scope global: the saved hash of SET_GOAL is "bad", and the replay gives "Xk…="
+```
+
+* **The head, the read view, a keyframe, a link or an index differs from the replay.** The operations are sound. Run `ph-rs rebuild` and check again.
+* **An operation is missing or its signature is wrong.** The document cannot be replayed. Restore a backup of the store.
+* **The saved hash of an operation is wrong.** The replay does not use this hash, so the document is correct. The same line appears for one more cause: the reducer of an application changed without a new version of its model. A restore and an import accept such a store and only log the hash.
+
+The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation.
+
+A line that starts with `Warning:` is not a failure. The saved hash differs, but an earlier version of the reducer could have written it, for example before a `rebuild`, or in a document-drive of an early build.
+
 ### Back up the tables of packages
 
 `ph-rs backup` does **not** include the [tables of packages](#store-the-tables-of-packages). Back them up with the same server stopped:
