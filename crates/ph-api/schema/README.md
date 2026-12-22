@@ -13,3 +13,5 @@ The following companion interfaces come from the same revision and license. The 
 | `packages/schema.graphql` | `packages.graphql` | `598b719dd5eef2a3bae1354e9003f74473e900b28788b1d37c55bd9bf57db719` |
 | `inspection/schema.ts` | `inspection.graphql` | `c2b570ec2af4966351860feea87109274ae33849b63788066d238e92608683bc` |
 | `inspection/admin-schema.ts` | `inspection-admin.graphql` | `85583b8c78330d49e2f85b57f3e90090f7b3f0c5da8e4b4e6912fba7d94fe9bb` |
+
+`sync-admin.graphql` has no TypeScript source. It is an addition of the Rust service, mounted with `server.inspectionAdmin`.

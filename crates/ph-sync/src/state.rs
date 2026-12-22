@@ -1,4 +1,7 @@
-use crate::{Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch};
+use crate::{
+    Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch,
+    quarantine::{Quarantine, Rejection},
+};
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
 use ph_wire::{HoldReason, Refusal, validate_name};
@@ -98,6 +101,9 @@ pub struct Channel {
     pub last_exchange_at: Option<i64>,
     #[serde(default)]
     pub staged: usize,
+    /// Parts of a received page that are stored and not yet processed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) parts: u64,
     #[serde(default)]
     pub progress: Progress,
     #[serde(default)]
@@ -123,6 +129,12 @@ pub struct Channel {
     pub(crate) visible: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub(crate) refused: BTreeSet<String>,
+    /// Documents whose received rows wait for a retry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) quarantined: BTreeMap<String, Quarantine>,
+    /// Documents that the peer refuses.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) rejected: BTreeMap<String, Rejection>,
     #[serde(default)]
     pub(crate) catch_up: BTreeMap<String, u64>,
     #[serde(default)]
@@ -131,6 +143,10 @@ pub struct Channel {
     pub(crate) source: Option<String>,
     #[serde(skip)]
     pub(crate) revision: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -218,6 +234,7 @@ impl Channel {
             announced: None,
             last_exchange_at: None,
             staged: 0,
+            parts: 0,
             progress: Progress::default(),
             outbox: VecDeque::new(),
             visible: BTreeMap::new(),
@@ -225,6 +242,8 @@ impl Channel {
             dead_letters: vec![],
             tracked_letters: Default::default(),
             refused: BTreeSet::new(),
+            quarantined: BTreeMap::new(),
+            rejected: BTreeMap::new(),
             agreed: BTreeMap::new(),
             refusals: vec![],
             marker_acks: BTreeMap::new(),
@@ -254,6 +273,7 @@ impl Channel {
             self.refused.clear();
             self.marker_refusals.clear();
             self.holds.clear();
+            self.offer_again();
         }
         self.peer = manifest;
         self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
@@ -362,7 +382,11 @@ impl SyncManager {
     pub async fn remove(&self, role: Role, id: &str) -> Result<()> {
         let key = role.key(id);
         let _guard = self.lock(&key).await;
-        let (revision, _) = self.maybe(role, id).await?;
+        let (revision, channel) = self.maybe(role, id).await?;
+        if let Some(channel) = &channel {
+            self.discard(channel, None).await?;
+            self.clear(INBOX, &channel.inbox_prefix()).await?;
+        }
         let mut batch = Commit::default();
         batch
             .guard(STATE, &key, revision)

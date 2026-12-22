@@ -463,7 +463,7 @@ async fn inheritance_tracks_committed_links_even_before_projection_or_after_rest
 async fn synced_link_needs_target_access_and_retries_after_an_explicit_grant() -> Result<()> {
     use ph_identity::PermissionLevel;
     use ph_sdk::Relationship;
-    use ph_sync::{Remote, SyncManager};
+    use ph_sync::{Remote, Role, SyncManager};
     use std::time::Duration;
     let r = Reactor::memory(ph_examples::registry()?)?;
     let host = Host::new(
@@ -497,14 +497,17 @@ async fn synced_link_needs_target_access_and_retries_after_an_explicit_grant() -
     node.execute(&root, vec![rel.action("ADD_RELATIONSHIP")])
         .await?
         .ensure_applied()?;
-    let denied = sync.sync(&remote, &peer, limit).await.unwrap_err();
-    assert!(format!("{denied:#}").contains("Forbidden"), "{denied:#}");
+    let denied = sync.sync(&remote, &peer, limit).await?;
+    assert_eq!((denied.pushed, denied.dead_letters), (0, 1));
+    let letters = sync.load(Role::Request, "network").await?.dead_letters;
+    assert!(letters[0].error.contains("Forbidden"), "{letters:?}");
     assert!(r.local().edges(&root, false, None).await?.is_empty());
     assert!(!bob.can_change(&hidden.document_id, "SET_NAME"));
     alice
         .grant(&hidden.document_id, BOB, PermissionLevel::Write)
         .await?;
-    sync.sync(&remote, &peer, limit).await?;
+    let granted = sync.sync(&remote, &peer, limit).await?;
+    assert_eq!(granted.dead_letters, 0);
     alice.revoke(&hidden.document_id, BOB).await?;
     assert_eq!(r.local().edges(&root, false, Some("child")).await?.len(), 1);
     assert!(bob.can_change(&hidden.document_id, "SET_NAME"));

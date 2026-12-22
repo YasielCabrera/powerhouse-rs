@@ -1,0 +1,522 @@
+//! One document that a peer cannot accept never stops the other documents.
+use anyhow::Result;
+use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
+use ph_sync::{Access, LocalPeer, Remote, Repair, Role, SyncManager};
+use serde_json::json;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const TIME: Duration = Duration::from_secs(10);
+const NAME: &str = "laptop";
+
+fn app() -> Result<(Client, SyncManager)> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    Ok((reactor.clone().into(), SyncManager::new(reactor)))
+}
+/// Another process on the same store, with only the drive model.
+fn reduced(host: &Client) -> Result<(Client, SyncManager)> {
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let store = host.reactor().store().clone();
+    let reactor = Reactor::builder(registry).store(store).build()?;
+    Ok((reactor.clone().into(), SyncManager::new(reactor)))
+}
+fn peer(server: &SyncManager) -> LocalPeer {
+    server.peer(Subject::default())
+}
+fn task(id: &str) -> Action {
+    Action::new("ADD_TASK", json!({"id":id,"title":id}))
+}
+async fn add(client: &Client, drive: &DocumentKey, kind: &str, name: &str) -> Result<DocumentKey> {
+    Ok(client.drive(drive).create(kind, name, None).await?.key())
+}
+async fn named(client: &Client, key: &DocumentKey) -> Result<String> {
+    Ok(client.read().require(key).await?.header.name)
+}
+fn tasks(doc: &Document) -> Vec<&str> {
+    let tasks = doc.state[GLOBAL]["tasks"].as_array().unwrap();
+    tasks.iter().map(|t| t["id"].as_str().unwrap()).collect()
+}
+async fn errors(sync: &SyncManager, role: Role) -> Result<Vec<String>> {
+    let letters = sync.load(role, NAME).await?.dead_letters;
+    Ok(letters.into_iter().map(|d| d.error_type).collect())
+}
+
+/// A client whose drive holds a sprint that `server` cannot open, and an
+/// ordinary child drive.
+struct Drive {
+    host: Client,
+    server: SyncManager,
+    client: Client,
+    sync: SyncManager,
+    remote: Remote,
+    hub: DocumentKey,
+    child: DocumentKey,
+    sprint: DocumentKey,
+}
+async fn drive() -> Result<Drive> {
+    let (host, _) = app()?;
+    let (host_reduced, server) = reduced(&host)?;
+    let hub = host_reduced
+        .create_named(ph_examples::DRIVE, "Hub")
+        .await?
+        .key();
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    // One page holds the unknown sprint, the known child and both links.
+    let sprint = add(&client, &hub, ph_examples::SPRINT, "Sprint").await?;
+    let child = add(&client, &hub, ph_examples::DRIVE, "Child").await?;
+    let pushed = sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(pushed.pending, 0);
+    Ok(Drive {
+        host,
+        server,
+        client,
+        sync,
+        remote,
+        hub,
+        child,
+        sprint,
+    })
+}
+
+#[tokio::test]
+async fn an_unknown_model_leaves_the_other_documents_in_sync() -> Result<()> {
+    let Drive {
+        host,
+        server,
+        client,
+        sync,
+        remote,
+        hub,
+        child,
+        sprint,
+    } = drive().await?;
+    assert_eq!(named(&host, &child).await?, "Child");
+    assert!(host.read().get(&sprint).await?.is_none());
+    assert_eq!(errors(&server, Role::Serve).await?, ["MODEL_UNAVAILABLE"]);
+
+    // Later edits arrive in both directions, also next to the waiting one.
+    client.apply(&sprint, task("later")).await?;
+    client.rename(&child, "From the client").await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(named(&host, &child).await?, "From the client");
+    let (operator, _) = reduced(&host)?;
+    operator.rename(&hub, "From the server").await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(named(&client, &hub).await?, "From the server");
+    assert_eq!(errors(&server, Role::Serve).await?.len(), 1);
+    // The client sees the report once, although each poll repeats it.
+    assert_eq!(errors(&sync, Role::Request).await?.len(), 1);
+
+    // A new peer reads the server without the waiting document.
+    let (reader, joined) = app()?;
+    let join = Remote::drive("reader", &hub.document_id);
+    joined.sync(&join, &peer(&server), TIME).await?;
+    assert_eq!(named(&reader, &child).await?, "From the client");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_receiving_client_also_continues() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let sprint = add(&host, &hub, ph_examples::SPRINT, "Sprint").await?;
+    let (complete, _) = app()?;
+    let (client, sync) = reduced(&complete)?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(errors(&sync, Role::Request).await?, ["MODEL_UNAVAILABLE"]);
+    host.apply(&sprint, task("one")).await?;
+    host.rename(&hub, "Renamed").await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(named(&client, &hub).await?, "Renamed");
+    client.rename(&hub, "Answered").await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(named(&host, &hub).await?, "Answered");
+
+    let restarted = SyncManager::new(complete.reactor().clone());
+    assert_eq!(restarted.recover().await?, 1);
+    assert_eq!(tasks(&complete.read().require(&sprint).await?), ["one"]);
+    assert_eq!(errors(&restarted, Role::Request).await?, [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_applies_the_waiting_rows_in_order_before_later_ones() -> Result<()> {
+    let Drive {
+        host,
+        server,
+        client,
+        sync,
+        remote,
+        sprint,
+        ..
+    } = drive().await?;
+    for id in ["one", "two", "three"] {
+        client.apply(&sprint, task(id)).await?;
+        sync.sync(&remote, &peer(&server), TIME).await?;
+    }
+    // A client sends its rows again after a lost reply.
+    let waiting = async || {
+        let parts = host
+            .reactor()
+            .store()
+            .scan("sync.quarantine", "", None, 100);
+        let parts = parts
+            .await?
+            .into_iter()
+            .map(|p| serde_json::from_value(p.value));
+        anyhow::Ok(
+            parts
+                .collect::<Result<Vec<Vec<ph_sync::Row>>, _>>()?
+                .concat(),
+        )
+    };
+    let rows = waiting().await?;
+    let again = ph_sync::Envelope::operations(NAME, "a".into(), vec![], rows.clone());
+    server.receive(Role::Serve, NAME, &[again]).await?;
+    assert_eq!(waiting().await?, rows, "a repeated row waits once");
+    let ids: Vec<_> = rows.iter().map(|r| r.operation.id.clone()).collect();
+
+    let job = server.load(Role::Serve, NAME).await?.dead_letters[0]
+        .job_id
+        .clone();
+    let refused = server.repair(Role::Serve, NAME, Repair::Retry(&job)).await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("ModelUnavailable")
+    );
+    assert_eq!(errors(&server, Role::Serve).await?, ["MODEL_UNAVAILABLE"]);
+
+    // The same store, once the model is installed.
+    let complete = SyncManager::new(host.reactor().clone());
+    complete
+        .repair(Role::Serve, NAME, Repair::Retry(&job))
+        .await?;
+    assert_eq!(
+        tasks(&host.read().require(&sprint).await?),
+        ["one", "two", "three"]
+    );
+    let stored = host.read().operations(&sprint, &Default::default()).await?;
+    let mut stored: Vec<_> = stored.iter().map(|r| r.context.ordinal).collect();
+    let applied = stored.clone();
+    stored.sort_unstable();
+    assert_eq!(applied, stored);
+    assert_eq!(stored.len(), ids.len());
+    assert_eq!(errors(&complete, Role::Serve).await?, [""; 0]);
+    let left = host
+        .reactor()
+        .store()
+        .scan("sync.quarantine", "", None, 1)
+        .await?;
+    assert!(left.is_empty());
+
+    client.apply(&sprint, task("four")).await?;
+    sync.sync(&remote, &peer(&complete), TIME).await?;
+    assert_eq!(tasks(&host.read().require(&sprint).await?).len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cleared_dead_letter_drops_its_rows_and_continues_after_them() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let sprint = add(&host, &hub, ph_examples::SPRINT, "Sprint").await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let (_, closed) = reduced(&host)?;
+    for id in ["dropped", "kept"] {
+        client.apply(&sprint, task(id)).await?;
+        sync.sync(&remote, &peer(&closed), TIME).await?;
+    }
+    let letter = closed.load(Role::Serve, NAME).await?.dead_letters.remove(0);
+    assert_eq!(letter.operation_count, 1);
+    let clear = Repair::ClearDiagnostic(&letter.job_id);
+    server.repair(Role::Serve, NAME, clear).await?;
+    assert_eq!(tasks(&host.read().require(&sprint).await?), ["kept"]);
+    assert_eq!(errors(&server, Role::Serve).await?, [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_beginning_does_not_block_the_rows_that_bring_it() -> Result<()> {
+    let (client, _) = app()?;
+    let sprint = client
+        .create_named(ph_examples::SPRINT, "Sprint")
+        .await?
+        .key();
+    client.apply(&sprint, task("early")).await?;
+    let rows = client
+        .read()
+        .operations(&sprint, &Default::default())
+        .await?;
+    let (host, server) = app()?;
+    let remote = Remote::drive(NAME, "hub").only(vec![sprint.document_id.clone()]);
+    server.register(&remote, None).await?;
+    let page = |rows: &[ph_sync::Row]| {
+        [ph_sync::Envelope::operations(
+            NAME,
+            "a".into(),
+            vec![],
+            rows.to_vec(),
+        )]
+    };
+    let (first, last) = rows.split_at(rows.len() - 1);
+    server.receive(Role::Request, NAME, &page(last)).await?;
+    // TypeScript keeps such a document in sync, so it needs this exact type.
+    assert_eq!(
+        errors(&server, Role::Request).await?,
+        ["MISSING_OPERATIONS"]
+    );
+    server.receive(Role::Request, NAME, &page(first)).await?;
+    // They follow in the same call.
+    assert_eq!(tasks(&host.read().require(&sprint).await?), ["early"]);
+    assert_eq!(errors(&server, Role::Request).await?, [""; 0]);
+    Ok(())
+}
+
+/// Everybody reads. One document is read only until `open` is set.
+struct Protected {
+    id: String,
+    open: AtomicBool,
+}
+impl Access for Protected {
+    fn read(&self, _: &Subject, _: &str) -> bool {
+        true
+    }
+    fn write(&self, _: &Subject, id: &str, _: &str) -> bool {
+        id != self.id || self.open.load(Ordering::Relaxed)
+    }
+}
+
+#[tokio::test]
+async fn a_forbidden_document_does_not_hold_back_the_others() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let locked = add(&host, &hub, ph_examples::SPRINT, "Locked").await?;
+    let open = add(&host, &hub, ph_examples::SPRINT, "Open").await?;
+    let access = Arc::new(Protected {
+        id: locked.document_id.clone(),
+        open: AtomicBool::new(false),
+    });
+    let server = server.with_access(access.clone());
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+
+    client.apply(&locked, task("refused")).await?;
+    client.apply(&open, task("one")).await?;
+    client.apply(&locked, task("also refused")).await?;
+    let exchange = sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!((exchange.pushed, exchange.pending), (1, 0));
+    client.apply(&open, task("two")).await?;
+    client.apply(&locked, task("third")).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(tasks(&host.read().require(&open).await?), ["one", "two"]);
+    host.apply(&locked, task("by the owner")).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(tasks(&client.read().require(&locked).await?).len(), 4);
+    assert_eq!(errors(&sync, Role::Request).await?, ["FORBIDDEN"]);
+    assert_eq!(
+        tasks(&host.read().require(&locked).await?),
+        ["by the owner"]
+    );
+
+    // Nothing is lost. The whole document follows once the peer accepts it.
+    let letter = sync.load(Role::Request, NAME).await?.dead_letters.remove(0);
+    access.open.store(true, Ordering::Relaxed);
+    let retry = Repair::Retry(&letter.job_id);
+    sync.repair(Role::Request, NAME, retry).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(tasks(&host.read().require(&locked).await?).len(), 4);
+    assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erased_document_leaves_no_waiting_rows() -> Result<()> {
+    let Drive {
+        host,
+        client,
+        sync,
+        server,
+        remote,
+        sprint,
+        ..
+    } = drive().await?;
+    client.apply(&sprint, task("do not retain")).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let waiting = async || {
+        let parts = host
+            .reactor()
+            .store()
+            .scan("sync.quarantine", "", None, 100);
+        anyhow::Ok(parts.await?.len())
+    };
+    assert!(waiting().await? > 0);
+    client.delete(&sprint, ph_sdk::Propagation::Orphan).await?;
+    client.reactor().purge(&sprint.document_id).await?;
+    let authority = client.reactor().identity().did().to_owned();
+    let server = server.with_purge_authorities([authority])?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert!(
+        host.reactor()
+            .store()
+            .is_purged(&sprint.document_id)
+            .await?
+    );
+    assert_eq!(waiting().await?, 0);
+    let everything = serde_json::to_string(&host.reactor().store().export().await?)?;
+    assert!(!everything.contains("do not retain"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_document_is_sent_again_after_its_position_was_acknowledged() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let locked = add(&host, &hub, ph_examples::SPRINT, "Locked").await?;
+    let open = add(&host, &hub, ph_examples::SPRINT, "Open").await?;
+    let access = Arc::new(Protected {
+        id: locked.document_id.clone(),
+        open: AtomicBool::new(false),
+    });
+    let server = server.with_access(access.clone());
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    client.apply(&locked, task("refused")).await?;
+    client.apply(&open, task("later position")).await?;
+    // The connection ends right after the refusal.
+    let stop = Stop(peer(&server), AtomicBool::new(false));
+    assert!(sync.sync(&remote, &stop, TIME).await.is_err());
+    assert_eq!(errors(&sync, Role::Request).await?, ["FORBIDDEN"]);
+
+    access.open.store(true, Ordering::Relaxed);
+    sync.recover_channels().await?;
+    let exchange = sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(exchange.dead_letters, 0);
+    assert_eq!(tasks(&host.read().require(&locked).await?), ["refused"]);
+    Ok(())
+}
+
+/// A connection that breaks at the first poll after a refused push.
+struct Stop(LocalPeer, AtomicBool);
+#[async_trait::async_trait]
+impl ph_sync::Transport for Stop {
+    async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
+        self.0.touch(input).await
+    }
+    async fn push(&self, page: Vec<ph_sync::Envelope>, revision: Option<String>) -> Result<bool> {
+        let result = self.0.push(page, revision).await;
+        self.1.fetch_or(result.is_err(), Ordering::Relaxed);
+        result
+    }
+    async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {
+        anyhow::ensure!(!self.1.load(Ordering::Relaxed), "connection lost");
+        self.0.poll(input).await
+    }
+}
+
+#[tokio::test]
+async fn many_waiting_documents_have_a_bounded_report() -> Result<()> {
+    let (host, _) = app()?;
+    let (_, server) = reduced(&host)?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let mut sprints = vec![];
+    for n in 0..120 {
+        let name = format!("Sprint {n}");
+        sprints.push(add(&client, &hub, ph_examples::SPRINT, &name).await?);
+    }
+    let child = add(&client, &hub, ph_examples::DRIVE, "Child").await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(named(&host, &child).await?, "Child");
+    assert_eq!(errors(&server, Role::Serve).await?.len(), 100);
+
+    let complete = SyncManager::new(host.reactor().clone());
+    complete.recover_channels().await?;
+    for sprint in &sprints {
+        assert!(host.read().get(sprint).await?.is_some());
+    }
+    assert_eq!(errors(&complete, Role::Serve).await?, [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_report_about_another_problem_never_drops_waiting_rows() -> Result<()> {
+    let (source, _) = app()?;
+    let hub = source.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let sprint = add(&source, &hub, ph_examples::SPRINT, "Sprint").await?;
+    source.apply(&sprint, task("outside")).await?;
+    let rows = source
+        .read()
+        .operations(&sprint, &Default::default())
+        .await?;
+    let (host, _) = app()?;
+    let (_, closed) = reduced(&host)?;
+    let mut remote = Remote::drive(NAME, "hub").only(vec![sprint.document_id.clone()]);
+    remote.filter.scope = vec!["document".into()];
+    closed.register(&remote, None).await?;
+    let page = ph_sync::Envelope::operations(NAME, "a".into(), vec![], rows);
+    closed.receive(Role::Request, NAME, &[page]).await?;
+    let letters = closed.load(Role::Request, NAME).await?.dead_letters;
+    let other = letters.iter().find(|d| d.error_type == "OUTSIDE_FILTER");
+    let clear = Repair::ClearDiagnostic(&other.unwrap().job_id);
+    closed.repair(Role::Request, NAME, clear).await?;
+    assert_eq!(errors(&closed, Role::Request).await?, ["MODEL_UNAVAILABLE"]);
+
+    let complete = SyncManager::new(host.reactor().clone());
+    complete.recover_channels().await?;
+    assert_eq!(named(&host, &sprint).await?, "Sprint");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rows_without_a_beginning_take_one_attempt_each() -> Result<()> {
+    let (client, _) = app()?;
+    let sprint = client
+        .create_named(ph_examples::SPRINT, "Sprint")
+        .await?
+        .key();
+    for n in 0..40 {
+        client.apply(&sprint, task(&format!("t{n}"))).await?;
+    }
+    let rows = client
+        .read()
+        .operations(&sprint, &Default::default())
+        .await?;
+    let first = rows
+        .iter()
+        .position(|r| r.operation.action.kind == "ADD_TASK");
+    let (genesis, tasks_only) = rows.split_at(first.unwrap());
+    let (host, server) = app()?;
+    let remote = Remote::drive(NAME, "hub").only(vec![sprint.document_id.clone()]);
+    server.register(&remote, None).await?;
+    let receive = async |rows: &[ph_sync::Row]| {
+        let page = ph_sync::Envelope::operations(NAME, "a".into(), vec![], rows.to_vec());
+        server.receive(Role::Request, NAME, &[page]).await
+    };
+    for row in tasks_only {
+        receive(std::slice::from_ref(row)).await?;
+    }
+    let store = host.reactor().store().clone();
+    let parts = store.scan("sync.quarantine", "", None, 100).await?;
+    assert_eq!(parts.len(), 2, "newer rows share a part");
+    receive(genesis).await?;
+    assert_eq!(tasks(&host.read().require(&sprint).await?).len(), 40);
+    assert_eq!(errors(&server, Role::Request).await?, [""; 0]);
+    Ok(())
+}

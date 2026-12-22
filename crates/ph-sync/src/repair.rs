@@ -1,13 +1,17 @@
-//! Administrative actions on a single durable channel. A repair never marks
-//! an unprocessed inbox page as acknowledged or changes the channel owner.
-use crate::{ChannelInfo, INBOX, Manifest, Role, SyncManager};
-use anyhow::{Result, ensure};
+//! Administrative actions on a single durable channel. A repair never changes
+//! the channel owner.
+use crate::{ChannelInfo, Manifest, Role, SyncManager};
+use anyhow::{Context, Result, bail, ensure};
 use ph_store::Commit;
 
 #[derive(Debug, Clone)]
 pub enum Repair<'a> {
+    /// Apply the waiting operations of a dead letter, then the later ones of
+    /// its document. Or send a document again that the peer refused.
     Retry(&'a str),
+    /// Drop the waiting operations of a dead letter and continue after them.
     ClearDiagnostic(&'a str),
+    /// Retry every document and send all documents again.
     Rebuild,
 }
 
@@ -23,45 +27,48 @@ impl SyncManager {
         ch.negotiate(manifest)?;
         self.save(&mut ch, Commit::default()).await
     }
-    /// Retry only from the journal. A report received from a remote does not
-    /// contain its rejected input, and that remote owns the actual retry.
+    /// A report received from a remote does not contain its rejected input, and
+    /// that remote owns the actual retry.
     pub async fn repair(&self, role: Role, id: &str, action: Repair<'_>) -> Result<ChannelInfo> {
         let key = role.key(id);
         let _lock = self.lock(&key).await;
         let mut ch = self.load(role, id).await?;
-        if let Repair::Retry(job) | Repair::ClearDiagnostic(job) = action {
-            ensure!(
-                ch.dead_letters.iter().any(|d| d.job_id == job),
-                "DeadLetterNotFound"
-            );
-        }
+        self.resume_inbox(&mut ch).await?;
         match action {
-            Repair::Retry(job) => {
-                ensure!(self.resume_inbox(&mut ch).await?, "RemoteRepairRequired");
-                ensure!(
-                    !ch.dead_letters.iter().any(|d| d.job_id == job),
-                    "RemoteRepairRequired"
-                );
-            }
-            Repair::ClearDiagnostic(job) => {
-                let staged = self.reactor.store().get(INBOX, &key).await?;
-                ensure!(staged.value.is_none(), "UnprocessedInbox");
-                ch.dead_letters.retain(|d| d.job_id != job);
-                let mut batch = Commit::default();
-                batch.guard(INBOX, &key, staged.revision);
-                self.save(&mut ch, batch).await?;
+            Repair::Retry(job) | Repair::ClearDiagnostic(job) => {
+                let letter = ch.dead_letters.iter().find(|d| d.job_id == job);
+                let letter = letter.context("DeadLetterNotFound")?.clone();
+                let document = letter.document_id.as_str();
+                let retry = matches!(action, Repair::Retry(_));
+                if ch.rejected.get(document).is_some_and(|r| r.job == job) {
+                    ch.offer_document(document);
+                } else if ch.quarantined.get(document).is_some_and(|q| q.job == job) {
+                    if !retry {
+                        self.skip(&mut ch, document).await?;
+                    } else if !self
+                        .release(&mut ch, document, &mut Default::default())
+                        .await?
+                    {
+                        let letter = ch.dead_letters.iter().rfind(|d| d.document_id == document);
+                        let reason = letter.map_or("unknown", |d| d.error.as_str());
+                        bail!("DeadLetterRetryError: {reason}");
+                    }
+                } else {
+                    ensure!(!retry, "RemoteRepairRequired");
+                    ch.dead_letters.retain(|d| d.job_id != job);
+                }
             }
             Repair::Rebuild => {
-                self.resume_inbox(&mut ch).await?;
+                self.retry_documents(&mut ch).await?;
                 // Re-enumerate currently authorized rows. Existing unacked
                 // pointers stay durable until the replacement scan commits.
+                // Durable refusals, marker acknowledgements and previously
+                // visible tombstones stay across retries.
                 ch.catch_up
                     .extend(ch.visible.keys().map(|id| (id.clone(), 0)));
-                // Retain durable refusals, marker acknowledgements and
-                // previously visible tombstones across retries.
-                self.save(&mut ch, Commit::default()).await?;
             }
         }
+        self.save(&mut ch, Commit::default()).await?;
         Ok(ch.info())
     }
 }

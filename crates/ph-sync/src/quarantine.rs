@@ -1,0 +1,463 @@
+//! Received rows that this reactor cannot apply yet. Each document waits on
+//! its own, so the other documents of the channel continue. The rows stay in
+//! the order in which they arrived. Those of the dead letter come first.
+use crate::{Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager};
+use anyhow::{Context, Result};
+use ph_store::{Commit, Entry, StoreError};
+use ph_wire::{parse_millis, timestamp};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
+
+const QUARANTINE: &str = "sync.quarantine";
+/// The type of a dead letter for rows that the channel did not ask for.
+const UNREQUESTED: &str = "OUTSIDE_FILTER";
+/// The most dead letters of a channel, as in TypeScript. More documents can
+/// wait. A reset of the channel reports the next ones.
+const MAX_LETTERS: usize = 100;
+/// Newer rows join the last part up to this size, except for the first part,
+/// which holds the rows of the dead letter.
+const PART_ROWS: usize = 256;
+const PART_BYTES: usize = 256 * 1024;
+
+/// The waiting rows of one document are in numbered parts of the store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Quarantine {
+    /// The job of its dead letter.
+    pub job: String,
+    /// The number of the next part.
+    next: u64,
+    /// Newer rows of the document can repair the failure, so they retry it.
+    #[serde(default)]
+    retry: bool,
+}
+
+/// A document that the peer refuses. Access can be granted at any time, so an
+/// exchange tries it again now and then.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Rejection {
+    /// The job of its dead letter.
+    pub job: String,
+    /// The channel sends the document at the moment.
+    pub open: bool,
+    attempts: u32,
+    next_attempt: i64,
+}
+
+/// The rows of a document that failed, and why.
+pub(crate) struct Failure {
+    pub rows: Vec<Row>,
+    pub error: anyhow::Error,
+}
+
+/// The type of a dead letter. A TypeScript peer reads it to decide whether to
+/// stop the document as well.
+pub(crate) fn classify(message: &str) -> &'static str {
+    if message.contains("ModelUnavailable") {
+        "MODEL_UNAVAILABLE"
+    } else if message.contains("AuthTimestampNotMonotonic") {
+        "AUTH_TIMESTAMP_NOT_MONOTONIC"
+    } else if message.contains("missing genesis") || message.contains("DocumentNotFound") {
+        "MISSING_OPERATIONS"
+    } else if message.contains("PEER_PROTOCOL_UNSUPPORTED") {
+        "PEER_PROTOCOL_UNSUPPORTED"
+    } else if message.contains("Forbidden") {
+        "FORBIDDEN"
+    } else {
+        "SYNC_OPERATION_FAILED"
+    }
+}
+/// As in TypeScript, the traffic that a full stop would hold back can repair
+/// these failures.
+fn repairable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | "PEER_PROTOCOL_UNSUPPORTED"
+    )
+}
+/// The failure is not about the rows. The same page can succeed later.
+pub(crate) fn temporary(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    error.is::<StoreError>()
+        || [
+            "ReactorBusyError",
+            "JobTimeoutError",
+            "ConsistencyTimeoutError",
+            // The credentials of any signer, not of this document.
+            "credential store unavailable",
+        ]
+        .iter()
+        .any(|name| message.contains(name))
+}
+
+pub(crate) fn letter(rows: &[Row], error: &anyhow::Error) -> Result<DeadLetter> {
+    let first = rows.first().context("empty dead letter")?;
+    let error = format!("{error:#}");
+    let scopes: BTreeSet<_> = rows.iter().map(|r| r.context.scope.clone()).collect();
+    Ok(DeadLetter {
+        document_id: first.context.document_id.clone(),
+        branch: first.context.branch.clone(),
+        scopes: scopes.into_iter().collect(),
+        error_type: classify(&error).into(),
+        error,
+        job_id: first.operation.id.clone(),
+        operation_count: rows.len(),
+    })
+}
+
+impl Channel {
+    /// Names cannot contain control characters, so no prefix is ambiguous.
+    fn quarantine_prefix(&self, id: Option<&str>) -> String {
+        let key = self.storage_key();
+        id.map_or(format!("{key}\n"), |id| format!("{key}\n{id}\n"))
+    }
+    fn quarantine_key(&self, id: &str, part: u64) -> String {
+        format!("{}{part:020}", self.quarantine_prefix(Some(id)))
+    }
+    /// Remove the dead letters about received rows of a document. A drive that
+    /// differs and a document that the peer refuses are separate problems.
+    pub(crate) fn forget_letters(&mut self, id: &str) {
+        let rejected = self.rejected.get(id).map(|r| &r.job);
+        self.dead_letters.retain(|d| {
+            d.document_id != id
+                || matches!(d.error_type.as_str(), HASH_MISMATCH | UNREQUESTED)
+                || Some(&d.job_id) == rejected
+        });
+    }
+    pub(crate) fn report(&mut self, letter: DeadLetter) {
+        self.forget_letters(&letter.document_id);
+        self.add_letter(letter);
+    }
+    pub(crate) fn add_letter(&mut self, letter: DeadLetter) {
+        let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH;
+        if self.dead_letters.iter().filter(bounded).count() < MAX_LETTERS {
+            self.dead_letters.push(letter);
+        }
+    }
+}
+
+impl SyncManager {
+    async fn parts(
+        &self,
+        ch: &Channel,
+        id: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        let prefix = ch.quarantine_prefix(id);
+        let store = self.reactor.store();
+        // A part is at most one internal page.
+        Ok(store.scan(QUARANTINE, &prefix, after, 8).await?)
+    }
+    /// Keep the rows of a failure and report it. The channel continues after
+    /// the caller has saved the batch.
+    pub(crate) fn quarantine(
+        &self,
+        ch: &mut Channel,
+        failure: Failure,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let letter = letter(&failure.rows, &failure.error)?;
+        tracing::error!(
+            channel = ch.name,
+            document = letter.document_id,
+            operations = letter.operation_count,
+            "received operations wait for a retry: {}",
+            letter.error
+        );
+        let id = letter.document_id.clone();
+        let entry = Quarantine {
+            job: letter.job_id.clone(),
+            next: 1,
+            retry: repairable(&letter.error_type),
+        };
+        batch.put(QUARANTINE, ch.quarantine_key(&id, 0), json!(failure.rows));
+        ch.quarantined.insert(id, entry);
+        ch.report(letter);
+        Ok(())
+    }
+    /// Newer rows of a waiting document follow the older ones. When they can
+    /// repair the failure, they run first, and the older ones after them.
+    pub(crate) async fn park(
+        &self,
+        ch: &mut Channel,
+        id: &str,
+        mut rows: Vec<Row>,
+        receipt: &mut ProgressReceipt,
+    ) -> Result<()> {
+        // A peer sends rows again after a lost reply or a restart.
+        let (mut after, mut first) = (None, None);
+        let mut last: Option<(String, Vec<Row>)> = None;
+        loop {
+            let parts = self.parts(ch, Some(id), after.as_deref()).await?;
+            if parts.is_empty() {
+                break;
+            }
+            for part in parts {
+                let known: Vec<Row> = serde_json::from_value(part.value)?;
+                let ids: BTreeSet<_> = known.iter().map(|r| r.operation.id.as_str()).collect();
+                rows.retain(|r| !ids.contains(r.operation.id.as_str()));
+                first.get_or_insert_with(|| part.key.clone());
+                after = Some(part.key.clone());
+                last = Some((part.key, known));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let retry = ch.quarantined.get(id).is_some_and(|entry| entry.retry);
+        if retry {
+            match self.apply(ch, rows, false, receipt).await? {
+                None => {
+                    self.release(ch, id, receipt).await?;
+                    return Ok(());
+                }
+                Some(failure) => rows = failure.rows,
+            }
+        }
+        let mut key = None;
+        if let Some((name, mut known)) = last
+            && Some(&name) != first.as_ref()
+            && known.len() + rows.len() <= PART_ROWS
+        {
+            known.extend(rows.iter().cloned());
+            if serde_json::to_vec(&known)?.len() <= PART_BYTES {
+                (key, rows) = (Some(name), known);
+            }
+        }
+        let entry = ch.quarantined.get_mut(id).context("missing quarantine")?;
+        let part = entry.next;
+        entry.next += u64::from(key.is_none());
+        let key = key.unwrap_or_else(|| ch.quarantine_key(id, part));
+        let mut batch = Commit::default();
+        batch.put(QUARANTINE, key, json!(rows));
+        self.save(ch, batch).await
+    }
+    /// Apply the waiting rows of a document in their order. Without a result
+    /// some of them still wait, and the dead letter names the reason.
+    pub(crate) async fn release(
+        &self,
+        ch: &mut Channel,
+        id: &str,
+        receipt: &mut ProgressReceipt,
+    ) -> Result<bool> {
+        let mut after = None;
+        let mut failed: Option<DeadLetter> = None;
+        let mut progress = false;
+        'parts: loop {
+            let parts = self.parts(ch, Some(id), after.as_deref()).await?;
+            let Some(last) = parts.last() else {
+                // A later part can bring what an earlier one missed.
+                if failed.is_none() || !progress {
+                    break;
+                }
+                (after, failed, progress) = (None, None, false);
+                continue;
+            };
+            after = Some(last.key.clone());
+            for part in parts {
+                let rows: Vec<Row> = serde_json::from_value(part.value)?;
+                let count = rows.len();
+                let failure = self.apply(ch, rows, false, receipt).await?;
+                let mut batch = Commit::default();
+                let mut stop = false;
+                match failure {
+                    None => {
+                        batch.delete(QUARANTINE, &part.key);
+                        progress = true;
+                    }
+                    Some(failure) => {
+                        if failure.rows.len() < count {
+                            batch.put(QUARANTINE, &part.key, json!(failure.rows));
+                        }
+                        let letter = letter(&failure.rows, &failure.error)?;
+                        stop = !repairable(&letter.error_type);
+                        failed.get_or_insert(letter);
+                    }
+                }
+                self.save(ch, batch).await?;
+                if stop {
+                    break 'parts;
+                }
+            }
+        }
+        let done = failed.is_none();
+        match failed {
+            Some(letter) => {
+                if let Some(entry) = ch.quarantined.get_mut(id) {
+                    entry.retry = repairable(&letter.error_type);
+                    entry.job = letter.job_id.clone();
+                }
+                if !ch.dead_letters.contains(&letter) {
+                    ch.report(letter);
+                }
+            }
+            None => {
+                ch.quarantined.remove(id);
+                ch.forget_letters(id);
+            }
+        }
+        self.save(ch, Commit::default()).await?;
+        Ok(done)
+    }
+    /// Give each waiting document one more attempt, in both directions.
+    pub(crate) async fn retry_documents(&self, ch: &mut Channel) -> Result<usize> {
+        ch.offer_again();
+        let mut count = 0;
+        for id in ch.quarantined.keys().cloned().collect::<Vec<_>>() {
+            let done = self.release(ch, &id, &mut Default::default()).await?;
+            count += usize::from(done);
+        }
+        self.save(ch, Commit::default()).await?;
+        Ok(count)
+    }
+    /// Give up the rows of the dead letter and continue after them.
+    pub(crate) async fn skip(&self, ch: &mut Channel, id: &str) -> Result<()> {
+        let mut batch = Commit::default();
+        if let Some(part) = self.parts(ch, Some(id), None).await?.first() {
+            batch.delete(QUARANTINE, &part.key);
+        }
+        ch.forget_letters(id);
+        self.save(ch, batch).await?;
+        self.release(ch, id, &mut Default::default()).await?;
+        Ok(())
+    }
+    /// Delete the waiting rows of a purged document, or of the whole channel.
+    pub(crate) async fn discard(&self, ch: &Channel, id: Option<&str>) -> Result<()> {
+        self.clear(QUARANTINE, &ch.quarantine_prefix(id)).await
+    }
+    pub(crate) async fn clear(&self, table: &str, prefix: &str) -> Result<()> {
+        loop {
+            let entries = self.reactor.store().scan(table, prefix, None, 8).await?;
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let mut batch = Commit::default();
+            for entry in entries {
+                batch.delete(table, entry.key);
+            }
+            self.reactor.store().commit(batch).await?;
+        }
+    }
+    /// The peer refuses a local document. Stop sending it, so that the others
+    /// arrive. Its operations stay in the local history.
+    pub(crate) async fn reject(
+        &self,
+        ch: &mut Channel,
+        rows: &[Row],
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let letter = letter(rows, error)?;
+        tracing::error!(
+            channel = ch.name,
+            document = letter.document_id,
+            "the peer refuses a document: {}",
+            letter.error
+        );
+        let id = letter.document_id.clone();
+        let previous = ch.rejected.get(&id).cloned();
+        let attempts = previous.as_ref().map_or(0, |r| r.attempts) + 1;
+        // Soon at first, then after 4, 8 and at most 600 seconds.
+        let seconds = if attempts == 1 {
+            0
+        } else {
+            (1_i64 << attempts.min(10)).min(600)
+        };
+        let rejection = Rejection {
+            job: letter.job_id.clone(),
+            open: false,
+            attempts,
+            next_attempt: parse_millis(&timestamp())? + seconds * 1000,
+        };
+        if let Some(previous) = previous {
+            ch.dead_letters
+                .retain(|d| d.document_id != id || d.job_id != previous.job);
+        }
+        ch.rejected.insert(id, rejection);
+        ch.add_letter(letter);
+        self.save(ch, Commit::default()).await
+    }
+}
+
+impl Channel {
+    /// Send the whole history of a refused document again. The peer skips what
+    /// it has. The positions of its rows can already be acknowledged.
+    fn send_again(&mut self, id: &str) {
+        self.outbox.retain(|p| p.marker || p.id != id);
+        self.catch_up.insert(id.to_owned(), 0);
+    }
+    /// Try all documents that the peer refused once more.
+    pub(crate) fn offer_again(&mut self) {
+        self.offer(|_| true);
+        for rejection in self.rejected.values_mut() {
+            rejection.attempts = 0;
+        }
+    }
+    pub(crate) fn offer_due(&mut self) -> Result<()> {
+        let now = parse_millis(&timestamp())?;
+        self.offer(|r| r.next_attempt <= now);
+        Ok(())
+    }
+    fn offer(&mut self, due: impl Fn(&Rejection) -> bool) {
+        let mut offered = vec![];
+        for (id, rejection) in &mut self.rejected {
+            if !rejection.open && due(rejection) {
+                rejection.open = true;
+                offered.push(id.clone());
+            }
+        }
+        for id in offered {
+            self.send_again(&id);
+        }
+    }
+    /// An operator lets the document go again, without its dead letter.
+    pub(crate) fn offer_document(&mut self, id: &str) {
+        if let Some(rejection) = self.rejected.remove(id) {
+            self.forget_rejection(id, &rejection);
+            self.send_again(id);
+        }
+    }
+    /// Everything was sent, so the peer accepts the documents now.
+    pub(crate) fn settle_offers(&mut self) {
+        let open = |r: &&String| self.rejected[*r].open;
+        for id in self
+            .rejected
+            .keys()
+            .filter(open)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if let Some(rejection) = self.rejected.remove(&id) {
+                self.forget_rejection(&id, &rejection);
+            }
+        }
+    }
+    fn forget_rejection(&mut self, id: &str, rejection: &Rejection) {
+        self.dead_letters
+            .retain(|d| d.document_id != id || d.job_id != rejection.job);
+    }
+    /// The peer refuses the document, and no attempt runs at the moment.
+    pub(crate) fn is_rejected(&self, id: &str) -> bool {
+        self.rejected.get(id).is_some_and(|r| !r.open)
+    }
+    /// A server cannot refuse what it has received. Report rows that nobody
+    /// asked for, without keeping them.
+    pub(crate) fn report_unrequested(&mut self, row: &Row) {
+        debug_assert!(self.role == Role::Request);
+        let id = &row.context.document_id;
+        let known = |d: &DeadLetter| d.error_type == UNREQUESTED && &d.document_id == id;
+        if self.dead_letters.iter().any(known) {
+            return;
+        }
+        self.add_letter(DeadLetter {
+            document_id: id.clone(),
+            branch: row.context.branch.clone(),
+            scopes: vec![row.context.scope.clone()],
+            error: "operation outside channel filter".into(),
+            error_type: UNREQUESTED.into(),
+            job_id: row.operation.id.clone(),
+            operation_count: 1,
+        });
+    }
+}

@@ -5,6 +5,8 @@ pub const INSPECTION_SDL: &str = concat!(
     "scalar JSONObject\n",
     include_str!("../schema/inspection.graphql")
 );
+/// Repairs of a sync channel. TypeScript offers them only to its own process.
+pub const SYNC_ADMIN_SDL: &str = include_str!("../schema/sync-admin.graphql");
 pub const INSPECTION_ADMIN_SDL: &str = include_str!("../schema/inspection-admin.graphql");
 pub const PACKAGES_SDL: &str = include_str!("../schema/packages.graphql");
 

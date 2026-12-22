@@ -1,0 +1,19 @@
+type Mutation {
+  """
+  Applies the waiting operations of a dead letter, then the later ones of its
+  document. Sends a document again that the peer refused. Fails with the reason
+  when the operations are still refused. Take remoteName and id from
+  inspection.remotes and inspection.deadLetters.
+  """
+  syncRequeueDeadLetter(remoteName: String!, id: String!): Boolean!
+  """
+  Drops the waiting operations of a dead letter and continues with the later
+  ones of its document. This server never gets the dropped operations. A document
+  that the peer refused is sent again.
+  """
+  syncClearDeadLetter(remoteName: String!, id: String!): Boolean!
+  """
+  Retries every waiting document of a channel and sends all documents again.
+  """
+  syncResetChannel(remoteName: String!): Boolean!
+}
