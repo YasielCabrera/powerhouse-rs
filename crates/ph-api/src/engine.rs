@@ -1,4 +1,4 @@
-use crate::{Host, Identity, ReactorGraph, RequestContext};
+use crate::{Host, Identity, ReactorGraph, RequestContext, arguments::Inputs};
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
     Error, ErrorExtensions, Request, Response,
@@ -499,23 +499,20 @@ fn context(
     ctx: &ResolverContext<'_>,
     parent: &str,
     field: &str,
+    inputs: &Inputs,
+    declared: &[InputValueDefinition],
 ) -> async_graphql::Result<(RequestContext, FieldRequest)> {
     let mut context = ctx.data::<RequestContext>()?.clone();
     if let Some(headers) = ctx.data_opt::<crate::Headers>() {
         context.headers = headers.clone();
     }
     context.valid().map_err(graphql_error)?;
-    let arguments: serde_json::Map<_, _> = ctx
-        .args
-        .iter()
-        .map(|(n, v)| (n.to_string(), json!(v.as_value())))
-        .collect();
     Ok((
         context,
         FieldRequest {
             parent_type: parent.into(),
             field: field.into(),
-            arguments: Value::Object(arguments),
+            arguments: Value::Object(inputs.resolve(ctx, declared)?),
             parent: ctx
                 .parent_value
                 .downcast_ref::<Item>()
@@ -688,6 +685,7 @@ struct Catalog {
     objects: BTreeSet<String>,
     enums: BTreeSet<String>,
     abstracts: BTreeMap<String, Vec<Arc<dyn Subgraph>>>,
+    inputs: Inputs,
 }
 impl Catalog {
     fn field(
@@ -736,6 +734,10 @@ impl Catalog {
     }
 }
 
+fn declared(field: &FieldDefinition) -> Arc<[InputValueDefinition]> {
+    field.arguments.iter().map(|arg| arg.node.clone()).collect()
+}
+
 /// A subgraph that defines a field, and whether it has a resolver for it.
 type Owner = (Arc<dyn Subgraph>, bool);
 
@@ -755,8 +757,10 @@ fn field(
             (graph, custom)
         })
         .collect();
+    let declared = declared(def);
     let mut field = Field::new(name.clone(), ty.clone(), move |ctx| {
         let owners = owners.clone();
+        let declared = declared.clone();
         let parent = parent.clone();
         let name = name.clone();
         let ty = ty.clone();
@@ -767,7 +771,8 @@ fn field(
             let (graph, custom) = own.unwrap_or(&owners[0]);
             let (value, source) = if *custom {
                 let result = async {
-                    let (session, request) = context(&ctx, &parent, &name)?;
+                    let (session, request) =
+                        context(&ctx, &parent, &name, &catalog.inputs, &declared)?;
                     let store = session.host.reactor.store().clone();
                     let refused = || {
                         let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
@@ -824,14 +829,17 @@ fn subscription(
 ) -> gql::SubscriptionField {
     let name = def.name.node.to_string();
     let ty = type_ref(&def.ty.node);
+    let declared = declared(def);
     let mut field = gql::SubscriptionField::new(name.clone(), ty.clone(), move |ctx| {
         let graph = graph.clone();
+        let declared = declared.clone();
         let name = name.clone();
         let ty = ty.clone();
         let catalog = catalog.clone();
         let lifetime = lifetime.clone();
         SubscriptionFieldFuture::new(async move {
-            let (session, request) = context(&ctx, "Subscription", &name)?;
+            let (session, request) =
+                context(&ctx, "Subscription", &name, &catalog.inputs, &declared)?;
             // Retire only the affected package when a schema changes.
             // An already running query may finish against its old snapshot.
             let stream = tokio::select! {
@@ -1026,7 +1034,8 @@ fn compile(
                 TypeKind::Enum(_) => {
                     catalog.enums.insert(name.clone());
                 }
-                _ => (),
+                TypeKind::InputObject(object) => catalog.inputs.insert(&name, &object.fields),
+                TypeKind::Scalar => (),
             }
             let entries = definitions.entry(name).or_default();
             entries.push((def, graph.clone()));
@@ -1035,6 +1044,7 @@ fn compile(
     for (name, entries) in &mut definitions {
         reconcile(name, entries)?;
     }
+    catalog.inputs.check()?;
     let catalog = Arc::new(catalog);
     let mut schema = gql::Schema::build(
         "Query",

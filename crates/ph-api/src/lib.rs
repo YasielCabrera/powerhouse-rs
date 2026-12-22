@@ -12,6 +12,7 @@ pub const PACKAGES_SDL: &str = include_str!("../schema/packages.graphql");
 
 mod access;
 mod administration;
+mod arguments;
 mod clients;
 mod discovery;
 mod drives;

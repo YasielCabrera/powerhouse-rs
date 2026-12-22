@@ -288,6 +288,7 @@ if (profiles.has("interop")) {
     "model-schema.mjs",
     "reducer-cases.mjs",
     "reactor-api.mjs",
+    "graphql-answers.mjs",
     "document-changes.mjs",
     "clients.mjs",
     "drafts.mjs",

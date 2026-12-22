@@ -1,0 +1,386 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "lab/intake",
+    "graphQLName": "Intake",
+    "name": "Intake",
+    "description": "Defaults and empty inputs",
+    "extension": "intake",
+    "author": {
+      "name": "Powerhouse Rust Lab",
+      "website": null
+    }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "IntakeState",
+          "description": null,
+          "fields": [
+            {
+              "key": "label",
+              "name": "label",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": false
+              }
+            },
+            {
+              "key": "count",
+              "name": "count",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": false
+              }
+            },
+            {
+              "key": "tasks",
+              "name": "tasks",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": true,
+                "item": {
+                  "kind": "named",
+                  "name": "IntakeTask",
+                  "required": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "name": "IntakeTask",
+          "description": null,
+          "fields": [
+            {
+              "key": "id",
+              "name": "id",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "priority",
+              "name": "priority",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "named",
+                "name": "IntakePriority",
+                "required": false
+              }
+            },
+            {
+              "key": "limit",
+              "name": "limit",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": false
+              }
+            },
+            {
+              "key": "notes",
+              "name": "notes",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": true,
+                "item": {
+                  "kind": "scalar",
+                  "name": "String",
+                  "required": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "kind": "enum",
+          "name": "IntakePriority",
+          "description": null,
+          "values": [
+            {
+              "name": "LOW",
+              "description": null,
+              "deprecated": null
+            },
+            {
+              "name": "HIGH",
+              "description": null,
+              "deprecated": null
+            }
+          ]
+        },
+        {
+          "kind": "input",
+          "name": "IntakeDetailInput",
+          "description": null,
+          "unknownKeys": "preserve",
+          "fields": [
+            {
+              "key": "priority",
+              "name": "priority",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "named",
+                "name": "IntakePriority",
+                "required": false
+              },
+              "defaultValue": "LOW"
+            },
+            {
+              "key": "limit",
+              "name": "limit",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": false
+              },
+              "defaultValue": 10
+            }
+          ]
+        },
+        {
+          "kind": "input",
+          "name": "IntakeNoteInput",
+          "description": null,
+          "unknownKeys": "preserve",
+          "fields": [
+            {
+              "key": "text",
+              "name": "text",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              },
+              "defaultValue": "empty"
+            },
+            {
+              "key": "detail",
+              "name": "detail",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "named",
+                "name": "IntakeDetailInput",
+                "required": false
+              },
+              "defaultValue": {
+                "limit": 2
+              }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "IntakeState",
+            "required": true
+          },
+          "initialValue": {
+            "label": null,
+            "count": null,
+            "tasks": []
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type IntakeState {\n  label: String\n  count: Int\n  tasks: [IntakeTask!]!\n}\n\ntype IntakeTask {\n  id: String!\n  priority: IntakePriority\n  limit: Int\n  notes: [String!]!\n}\n\nenum IntakePriority {\n  LOW\n  HIGH\n}\n",
+            "initialValue": "{\"label\":null,\"count\":null,\"tasks\":[]}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": null,
+          "initialValue": {},
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "",
+            "initialValue": "{}",
+            "examples": []
+          }
+        }
+      },
+      "modules": [
+        {
+          "id": "425211f3-d8fd-58bb-97af-e45813ecd5c9",
+          "key": "requests",
+          "name": "requests",
+          "description": null,
+          "operations": [
+            {
+              "id": "ecc56721-022a-5a28-8310-0fde7bafaedf",
+              "key": "mark",
+              "name": "MARK",
+              "description": null,
+              "actionType": "MARK",
+              "creatorKey": "mark",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "MarkInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "n",
+                    "name": "n",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "Int",
+                      "required": false
+                    },
+                    "defaultValue": 5
+                  },
+                  {
+                    "key": "label",
+                    "name": "label",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": false
+                    },
+                    "defaultValue": "dflt"
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "f384e0bb-af2b-5df7-b072-e55883adbc26",
+              "key": "addTask",
+              "name": "ADD_TASK",
+              "description": null,
+              "actionType": "ADD_TASK",
+              "creatorKey": "addTask",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "AddTaskInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  },
+                  {
+                    "key": "detail",
+                    "name": "detail",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "named",
+                      "name": "IntakeDetailInput",
+                      "required": false
+                    }
+                  },
+                  {
+                    "key": "notes",
+                    "name": "notes",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "list",
+                      "required": false,
+                      "item": {
+                        "kind": "named",
+                        "name": "IntakeNoteInput",
+                        "required": true
+                      }
+                    }
+                  }
+                ]
+              },
+              "errors": [
+                {
+                  "id": "836e7551-ece3-5ede-99ab-1c76028f311b",
+                  "key": "DuplicateIntake",
+                  "code": "DUPLICATE_INTAKE",
+                  "name": "DuplicateIntake",
+                  "description": null,
+                  "template": null
+                }
+              ],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "58360696-3782-5525-bc83-c8b54d9ff571",
+              "key": "clear",
+              "name": "CLEAR",
+              "description": null,
+              "actionType": "CLEAR",
+              "creatorKey": "clear",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "ClearInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}
