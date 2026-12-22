@@ -1,5 +1,6 @@
 use super::*;
 use ph_sync::Repair;
+use ph_wire::Fault;
 
 /// Lets an operator repair one document of a sync channel without a restart.
 pub(crate) struct SyncAdmin(pub(crate) Host);
@@ -12,7 +13,7 @@ impl Subgraph for SyncAdmin {
         ph_api::SYNC_ADMIN_SDL
     }
     async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value> {
-        ensure!(ctx.is_operator()?, "FORBIDDEN");
+        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         let args = &request.arguments;
         let sync = &self.0.sync;
         let channels = sync.channels().await?;

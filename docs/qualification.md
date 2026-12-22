@@ -47,7 +47,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
 - While the database is away, a Rust server answers GraphQL with status 503 and `STORE_UNAVAILABLE`, where TypeScript answers with 200 and an error. It stops when another process had its lease in the meantime.
 - Rust refuses some GraphQL requests that TypeScript accepts. It limits the size and estimated cost of a query, the subscriptions on one WebSocket, the subscriptions of packages and the connections of the server. TypeScript has only the 50 MB body limit and the timeouts of Node. The defaults leave room for the TypeScript clients. See [request limits](operations.md#request-limits).
 - Rust refuses web pages of another origin until `server.origins` lists them, and a loopback or `OPEN` server refuses host names that it does not know. TypeScript accepts both, and it always trusts forwarded headers, which Rust does only with `server.trustForwardedHeaders`. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies).
-- The GraphQL queries of a client answer `NOT_FOUND` for a deleted document, also the typed ones and `get` in package code. TypeScript does this by default. With `REACTOR_DOCUMENT_DECISIONS=true` it returns the state at the deletion instead. Both keep the history in `documentOperations`, and `documentServed` is true, so that a peer can fetch the deletion.
+- The answers of GraphQL differ in a few cases. See [GraphQL answers that differ](#graphql-answers-that-differ).
 - Rust protects a document without permissions of its own by default. TypeScript opens it to every caller. A server that takes its policy from the TypeScript variables warns until `DEFAULT_PROTECTION` is set. Rust also refuses to start when `.env` or `powerhouse.config.json` cannot be read, where TypeScript continues without the file. See [server settings](operations.md#where-a-server-reads-its-settings).
 - Rust passes a JavaScript reducer the stored JSON state for every row. TypeScript keeps the live state until it reads a stored copy, so a later reducer can still see a value that JSON changes: `NaN`, an `undefined` list item, a `Date` or a `Map`. Such a reducer, for example one that adds to a `NaN` count or calls a method of a stored `Date`, can compute another state or fail in Rust. A state with an unpaired surrogate fails the job in Rust. JavaScript engines word their own errors differently, so a QuickJS or non-Chromium browser host can store another text than Node for the same engine error, as TypeScript does in those browsers.
 - Rust keeps the unfinished runs of a workflow that was removed until an administrator cancels them. TypeScript cancels such a run when it resumes. See [workflow changes](operations.md#change-a-workflow-that-has-unfinished-runs).
@@ -61,6 +61,39 @@ Use the [implementation map](implementation.md) to find a component, [the packag
 - Node is required for Node-based packages, the optional Hypercore bridge and the reference tools. A React editor or browser app needs a web engine. Code relying on undocumented host objects, custom native modules or another runtime's build hooks needs an adapter. Use [approved exports](packages.md#mount-a-package-with-several-roles), lock dependencies and test the actual package. The Node host executes trusted code.
 - The main rehearsal platform is macOS on Apple Silicon. Every pull request also builds the workspace on Linux x64, macOS arm64 and Windows x64. It runs the `core` profile on Linux x64 and the Rust tests on Windows x64. Debian 12 arm64 under X11 was exercised for the native workspace, React editor and staged Debian installs. Windows installer execution, public signing, notarization, live cloud credentials, operating-system auto-update and long-duration production load remain separate release checks. WebKit in Playwright and the macOS OS webview are distinct targets.
 - All shipped examples use development data. The security cases exercise expected authorization decisions. They do not constitute an independent security assessment, compliance certification or proof of erasure from downstream backups.
+
+### GraphQL answers that differ
+
+For invalid requests, reads of missing documents and errors that a model declares, a Rust server gives the same codes and HTTP status as TypeScript. The text of a declared error is the same too, and the text for a missing document is always `Document not found: <id>`. [The comparison](../interop/graphql-answers.mjs) sends the same requests to both servers. This table has the answers that are known to differ, and why. `INTERNAL` stands for `INTERNAL_SERVER_ERROR`.
+
+| Request | TypeScript | Rust | Reason |
+| --- | --- | --- | --- |
+| Read a deleted document, also with a typed query or with `get` in package code | `NOT_FOUND` by default. The state at the deletion with `REACTOR_DOCUMENT_DECISIONS=true` | Always `NOT_FOUND` | A client must not show a deleted document. Both keep the history in `documentOperations`, and `documentServed` is true, so that a peer can fetch the deletion. |
+| Write to a deleted document with `execute` or `executeAsync` | Stores the action | `INTERNAL`, `Failed to execute actions: Document not found: <id>` | The client cannot read the document, so it would not see the result. |
+| `evaluateActions` on a deleted document | `allAllowed` is false | `NOT_FOUND` | It answers like the other queries of a client. |
+| Rename, delete or edit a missing document, or create one below a missing parent. `evaluateActions` or a list of relationships for a missing document | `INTERNAL` | `NOT_FOUND` | The client can tell a missing document from a failure of the server. |
+| `execute` on a missing document | `INTERNAL`, `Failed to execute actions: Document <id> not found` | `INTERNAL`, `Failed to execute actions: Document not found: <id>` | One text for all missing documents. The TypeScript browser client looks for this one. |
+| `executeAsync` or `executeBatch` on a missing document | A failed job | An error, `INTERNAL` for `executeAsync` and `NOT_FOUND` for `executeBatch` | Permissions are checked before a job starts, and a missing document has none. |
+| `findDocuments` below a missing parent | An empty list | `NOT_FOUND` | An empty list would say that the parent exists. |
+| A page limit below 0 in `findDocuments`, `documentModels` or `documentOperations`. A limit of 0, a cursor of another form or a negative `sinceRevision` in `documentOperations` | A list: empty, complete or without its last items | `BAD_USER_INPUT` | The request has a mistake, and the list would hide it. |
+| An empty ID, or one that is too long | `NOT_FOUND` | `BAD_USER_INPUT` | No document can have such an ID. |
+| `addRelationship` or `removeRelationship` with a missing target | Succeeds | `NOT_FOUND` | A relationship to nothing gives a parent a child that nobody can open. |
+| `removeRelationship` from a document to itself | Succeeds | `OPERATION_REJECTED` | No such relationship can exist. |
+| `addRelationship` from a document to itself | `INTERNAL` | `OPERATION_REJECTED` | The document refuses it, not the server. |
+| An action with an unknown scope | Stored | `INTERNAL`, `Failed to execute actions: unknown scope` | No reducer and no permission rule covers such a scope. |
+| An action with an unknown type | Stored without an error | Stored with the error `undeclared operation <type>` | The history shows that the action did nothing. |
+| An action with an invalid signature | `INTERNAL`, `Failed to execute actions: Invalid signature …` | `InvalidSignatureError` with the same reason | Peers and clients can tell it from a failure of the server. |
+| `createDocument` with an unsigned document whose state has no default `auth` part | Creates the document | `SIGNED_ACTION_REQUIRED` | Only a signed action may choose the permissions of a document. |
+| `createDocument` with an operation that is not valid | Ignores it | `BAD_USER_INPUT` | A part of the import would be lost without a message. |
+| A sync call for the channel of another user | `FORBIDDEN` | `ChannelOwnerMismatchError` | A Rust peer keeps its operations and tries again. After `FORBIDDEN` it gives them up. |
+| The same action again | `INTERNAL`, with `[DUPLICATE_ACTION]` in the text | Succeeds and stores nothing | A client can repeat a request after it lost the answer. |
+| The `_empty` field of an input without fields | Stored in the action | Not stored | The schema needs the field, and the model does not have it. |
+| A database or file error in a resolver | The text of the error | `Internal server error`, and the text in the log | The text can contain paths, addresses and table names. |
+| A store that does not answer | Status 200 and an error | Status 503 and `STORE_UNAVAILABLE` | A proxy and a client can see that a later try can succeed. |
+| A query that is too large or costs too much | Runs | `QUERY_TOO_COMPLEX` | One caller cannot block the server. See [request limits](operations.md#request-limits). |
+| A request with the hash of a persisted query instead of its text | `PERSISTED_QUERY_NOT_FOUND`, and the client sends the text once | `BAD_REQUEST` with status 400 | Rust does not store queries. Turn persisted queries off in the client. |
+
+The text of a syntax or validation error comes from the GraphQL library, so its words differ. Other texts can differ in their words too, and a Rust text has no prefix such as `Failed to fetch document:`, except in `execute`, `executeAsync` and `findDocuments`.
 
 ## Reproduce the checks
 

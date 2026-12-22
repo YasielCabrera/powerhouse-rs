@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 #[cfg(not(target_arch = "wasm32"))]
 use ph_api::{PackageService, RequestContext};
+use ph_sdk::Fault;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -133,7 +134,7 @@ impl Analytics {
             "clearEmpty" if write => Ok(json!(0)),
             "dimensions" => self.dimensions_for(ctx).await,
             "matching" => self.matching(ctx, serde_json::from_value(input)?).await,
-            _ => bail!("FORBIDDEN: unavailable analytics method"),
+            _ => bail!(Fault::FORBIDDEN.because("unavailable analytics method")),
         }
     }
 }

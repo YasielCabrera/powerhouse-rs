@@ -267,10 +267,7 @@ impl ServerHandler for Tools {
         let result = match self.call(id, &request.name, args).await {
             Ok(value) => CallToolResult::structured(value),
             Err(error) => {
-                let message = match ph_api::store_unavailable(&error) {
-                    Some(reason) => reason.into(),
-                    None => error.to_string(),
-                };
+                let message = ph_api::Refusal::of(&error).to_string();
                 CallToolResult::structured_error(json!({"error":{"message":message}}))
             }
         };

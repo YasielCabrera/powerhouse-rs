@@ -3,6 +3,7 @@ use anyhow::{Result, bail, ensure};
 #[cfg(not(target_arch = "wasm32"))]
 use ph_api::RequestContext;
 use ph_processors::Projection;
+use ph_sdk::Fault;
 use ph_sdk::{DOCUMENT, DocumentKey, GLOBAL, Reactor, reactor::Header};
 use ph_store::Commit;
 use serde_json::Value;
@@ -23,7 +24,7 @@ impl Access<'_> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Request(ctx) => {
-                ensure!(ctx.is_admin()?, "FORBIDDEN");
+                ensure!(ctx.is_admin()?, Fault::FORBIDDEN);
                 Ok(())
             }
             Self::Owner(reactor) => reactor.check_author(),

@@ -9,6 +9,7 @@ use crate::{
     protocol::SETTINGS,
     readonly::is_unavailable,
 };
+use ph_wire::Fault;
 
 const REBUILDS: &str = "rebuilds";
 use anyhow::{Context, Result};
@@ -58,7 +59,7 @@ impl Reactor {
             let (head_rev, head) = self.head(&key).await?;
             let Head {
                 document, links, ..
-            } = head.context("DocumentNotFoundError")?;
+            } = head.context(Fault::DOCUMENT_NOT_FOUND)?;
             let (view_rev, previous) = self.published(&slot).await?;
             let before = previous.as_ref().map(|view| view.links);
             let edges = self.changed_edges(&slot, before.unwrap_or_default(), links);
@@ -201,7 +202,7 @@ impl Reactor {
     pub async fn rebuild(&self, key: &DocumentKey) -> Result<Document> {
         for _ in 0..MAX_TRIES {
             let (rev, old) = self.head(key).await?;
-            let old = old.context("DocumentNotFoundError")?;
+            let old = old.context(Fault::DOCUMENT_NOT_FOUND)?;
             let log = self.log(key, Some(&old)).await?;
             for op in log.history.streams.values().flatten() {
                 check_signature(key, &op.action, None)?;

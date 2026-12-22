@@ -6,6 +6,7 @@ use anyhow::{Context, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{Kind, Listing, Node};
 use ph_sdk::DocumentKey;
+use ph_wire::Fault;
 
 /// The types of TypeScript drives, which a `drive-id` header can name.
 pub(crate) fn is_drive(document_type: &str) -> bool {
@@ -23,7 +24,7 @@ fn decode(cursor: &str) -> Result<(i64, String)> {
     let bytes = URL_SAFE_NO_PAD.decode(cursor).ok();
     bytes
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .context("BAD_USER_INPUT: invalid paging cursor")
+        .context(Fault::BAD_USER_INPUT.because("invalid paging cursor"))
 }
 fn adapt(node: &Node) -> Value {
     let mut value = json!(node);
@@ -51,7 +52,7 @@ async fn page(
     let limit = paging["limit"].as_i64().unwrap_or(100);
     ensure!(
         (1..=MAX_PAGE).contains(&limit),
-        "BAD_USER_INPUT: a page holds 1 to {MAX_PAGE} nodes"
+        Fault::BAD_USER_INPUT.because(format!("a page holds 1 to {MAX_PAGE} nodes"))
     );
     let after = match paging["cursor"].as_str() {
         None | Some("") => None,

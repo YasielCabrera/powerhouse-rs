@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ph_drive::document_drive;
 use ph_model::{ModelError, Registry};
 use ph_policy::{Conditions, Groups, Request, Subject, apply_auth, evaluate};
+use ph_wire::Fault;
 use ph_wire::{
     AUTH, Action, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, compare_operations,
     parse_millis, state_hash,
@@ -143,7 +144,7 @@ impl<'a> Replay<'a> {
     ) -> Result<Projection> {
         self.options.check()?;
         let mut rows = history.effective();
-        let first = *rows.first().context("DocumentNotFoundError")?;
+        let first = *rows.first().context(Fault::DOCUMENT_NOT_FOUND)?;
         let document = Document::genesis(key, first, self.registry)?;
         let upgrades: Vec<_> = rows
             .iter()
@@ -216,7 +217,7 @@ impl<'a> Replay<'a> {
                 match scope.as_str() {
                     DOCUMENT => match kind {
                         "CREATE_DOCUMENT" => {
-                            ensure!(p.rows.is_empty(), "DocumentAlreadyExistsError")
+                            ensure!(p.rows.is_empty(), Fault::DOCUMENT_ALREADY_EXISTS)
                         }
                         "UPGRADE_DOCUMENT" => {
                             p.document.upgrade(a, self.registry)?;

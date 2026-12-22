@@ -18,7 +18,9 @@ pub(crate) fn select(root: &Value, filter: &str) -> Result<Value> {
     while let Some(at) = path.find("[(@.length-") {
         let start = at + "[(@.length-".len();
         let end = start + path[start..].find(")]").context("invalid length index")?;
-        let n = path[start..end].parse::<u32>()?;
+        let n = path[start..end]
+            .parse::<u32>()
+            .context("invalid length index")?;
         path.replace_range(at..end + 2, &format!("[-{n}]"));
     }
     let query = JsonPath::parse(&path).context("invalid JSONPath")?;

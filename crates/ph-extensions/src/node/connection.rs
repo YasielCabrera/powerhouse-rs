@@ -586,8 +586,16 @@ impl Connection {
                     match value {
                         Ok(value) => value,
                         Err(error) => {
-                            self.send(json!({"id":id,"call":call,"error":error.to_string()}))
-                                .await?;
+                            let mut answer = json!({"id":id,"call":call});
+                            if method.starts_with("piece.") {
+                                // For the author of the workflow. No client reads it.
+                                answer["error"] = json!(error.to_string());
+                            } else {
+                                let refusal = ph_api::Refusal::of(&error);
+                                answer["error"] = json!(refusal.to_string());
+                                answer["code"] = json!(refusal.code());
+                            }
+                            self.send(answer).await?;
                             continue;
                         }
                     }
@@ -602,6 +610,9 @@ impl Connection {
                     }
                     if result["server"] == true {
                         return Err(anyhow::anyhow!(e));
+                    }
+                    if let Some(code) = result["server"].as_str() {
+                        return Err(ph_api::Refusal::returned(e, code).into());
                     }
                     if !CALLER_METHODS.contains(&method) {
                         let name = self

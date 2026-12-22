@@ -84,7 +84,8 @@ async fn open_policy_refused_and_disclosure_rechecks_admin_status() -> Result<()
     ] {
         let res = api.execute("privacy", identity, query.clone()).await?;
         assert_eq!(res.errors.len(), 1);
-        assert!(res.errors[0].message.contains("FORBIDDEN"));
+        let fields = res.errors[0].extensions.as_ref().unwrap();
+        assert_eq!(fields.get("code"), Some(&"FORBIDDEN".into()));
     }
     let response = api.execute("", user(&host, ADMIN)?, query).await?;
     assert!(response.errors.is_empty(), "{:?}", response.errors);

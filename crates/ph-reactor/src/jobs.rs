@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ph_signing::SignatureError;
 use ph_store::{Commit, StoreError};
+use ph_wire::Fault;
 use ph_wire::timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -139,12 +140,11 @@ impl Job {
     fn fail(&mut self, error: &anyhow::Error) {
         self.status = JobStatus::Failed;
         let message = format!("{error:#}");
-        let class = message
-            .split([':', ' '])
-            .next()
-            .filter(|s| s.ends_with("Error"))
-            .unwrap_or("JobExecutionError");
-        self.error_name = Some(class.into());
+        // A text that only starts with the name of a fault is not one.
+        let first = message.split([':', ' ']).next();
+        let other = first.filter(|s| s.ends_with("Error") && Fault::named(s).is_none());
+        let class = Fault::of(error).map(Fault::name).or(other);
+        self.error_name = Some(class.unwrap_or("JobExecutionError").into());
         self.error = Some(message);
         self.completed_at = Some(timestamp());
         self.result = None;
@@ -158,7 +158,18 @@ impl Job {
     }
     pub fn ensure_success(&self) -> Result<()> {
         if let Some(reason) = &self.error {
-            bail!("{reason}")
+            let name = self.error_name.as_deref();
+            let Some(fault) = name.and_then(Fault::named) else {
+                bail!("{reason}")
+            };
+            let detail = reason
+                .strip_prefix(fault.name())
+                .and_then(|text| text.strip_prefix(": "));
+            return Err(match detail {
+                Some(detail) => fault.because(detail).into(),
+                None if reason == fault.name() => fault.into(),
+                None => anyhow::Error::new(fault).context(reason.clone()),
+            });
         }
         ensure!(self.status.written(), "job not written");
         Ok(())
@@ -172,9 +183,9 @@ impl Job {
         self.ensure_success()?;
         for (id, outcome) in self.result.iter().flat_map(|r| &r.outcomes) {
             match outcome {
-                Outcome::Denied { reason } => bail!("ActionDeniedError: {reason}"),
+                Outcome::Denied { reason } => bail!(Fault::ACTION_DENIED.because(reason)),
                 Outcome::ReducerError { message, .. } if !rejected(id) => {
-                    bail!("ReducerError: {message}")
+                    bail!(Fault::REDUCER.because(message))
                 }
                 _ => (),
             }
@@ -352,7 +363,7 @@ impl Reactor {
             // This fence covers a pending create on a previously unseen branch.
             // The eraser reads it before checking queues on all branches.
             for id in &affected {
-                ensure!(!self.store().is_purged(id).await?, "DocumentPurgedError");
+                ensure!(!self.store().is_purged(id).await?, Fault::purged(id));
                 batch
                     .guard(crate::PURGED, id, 0)
                     .put(crate::ADMISSIONS, id, json!(true));

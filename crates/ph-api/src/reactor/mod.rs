@@ -8,6 +8,7 @@ use crate::{Events, FieldRequest, REACTOR_SDL, RequestContext, Subgraph};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ph_reactor::{Document, DocumentKey, Filter};
+use ph_wire::Fault;
 use serde_json::{Value, json};
 
 pub struct ReactorGraph;
@@ -53,7 +54,7 @@ fn discovery_page(items: Vec<Value>, paging: &Value, models: bool) -> Result<Val
     } else {
         ensure!(
             (1..=10_000).contains(&requested),
-            "BAD_USER_INPUT: invalid page limit"
+            Fault::BAD_USER_INPUT.because("invalid page limit")
         );
         requested as usize
     };
@@ -64,7 +65,7 @@ fn discovery_page(items: Vec<Value>, paging: &Value, models: bool) -> Result<Val
     } else {
         cursor
             .parse::<usize>()
-            .context("INTERNAL_SERVER_ERROR: invalid cursor")?
+            .context(Fault::INTERNAL.because("invalid cursor"))?
     }
     .min(items.len());
     let end = start.saturating_add(limit).min(items.len());
@@ -79,13 +80,14 @@ fn window(len: usize, paging: &Value) -> Result<(usize, usize)> {
     let limit = paging["limit"].as_i64().unwrap_or(100);
     ensure!(
         offset >= 0 && (1..=10_000).contains(&limit),
-        "invalid page bounds"
+        Fault::BAD_USER_INPUT.because("invalid page bounds")
     );
     let cursor = paging["cursor"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::parse::<usize>)
-        .transpose()?
+        .transpose()
+        .context(Fault::BAD_USER_INPUT.because("invalid page cursor"))?
         .unwrap_or_default();
     let start = cursor.saturating_add(offset as usize).min(len);
     Ok((start, start.saturating_add(limit as usize).min(len)))
@@ -108,15 +110,31 @@ pub(crate) fn gql_document(doc: &Document) -> Value {
 }
 pub(crate) fn id<'a>(args: &'a Value, aliases: &[&str]) -> Result<&'a str> {
     let mut values = aliases.iter().filter_map(|k| args[k].as_str());
-    let result = values
-        .next()
-        .context("BAD_USER_INPUT: missing document identifier")?;
+    let missing = || Fault::BAD_USER_INPUT.because(format!("{} is required.", aliases[0]));
+    let result = values.next().with_context(missing)?;
     ensure!(
         values.next().is_none(),
-        "BAD_USER_INPUT: conflicting document identifiers"
+        Fault::BAD_USER_INPUT.because(format!("Pass {}, not both.", aliases.join(" or ")))
     );
-    ph_wire::validate_name(result)?;
+    ph_wire::validate_name(result).map_err(|error| {
+        Fault::BAD_USER_INPUT.because(format!("Invalid {}: {error}", aliases[0]))
+    })?;
     Ok(result)
+}
+/// The optional parent of a new document.
+pub(crate) fn parent(args: &Value) -> Result<Option<DocumentKey>> {
+    let names = ["parentIdOrSlug", "parentIdentifier"];
+    if names.iter().all(|name| args[name].is_null()) {
+        return Ok(None);
+    }
+    Ok(Some(DocumentKey::main(id(args, &names)?)))
+}
+/// An argument with rules that its GraphQL type does not show.
+pub(crate) fn input<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<T> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        let reason = format!("Invalid {name}: {error}");
+        Fault::BAD_USER_INPUT.because(reason).into()
+    })
 }
 fn branch(args: &Value) -> &str {
     args["branch"]
@@ -132,7 +150,7 @@ pub(crate) fn search(args: &Value) -> Result<Filter> {
         branch: Some(branch(args).to_owned()),
         document_type: args["search"]["type"].as_str().map(str::to_owned),
         parent_id: args["search"]["parentId"].as_str().map(str::to_owned),
-        scopes: serde_json::from_value(args["view"]["scopes"].clone())?,
+        scopes: input(&args["view"]["scopes"], "view.scopes")?,
         include_deleted: false,
     })
 }

@@ -1,4 +1,5 @@
 use super::*;
+use ph_wire::Fault;
 
 pub(crate) struct Admin(pub(crate) Inspector);
 #[async_trait]
@@ -10,7 +11,7 @@ impl Subgraph for Admin {
         ph_api::INSPECTION_ADMIN_SDL
     }
     async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value> {
-        ensure!(ctx.is_operator()?, "FORBIDDEN");
+        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         let s = &self.0;
         let args = &request.arguments;
         match request.field.as_str() {
@@ -25,7 +26,7 @@ impl Subgraph for Admin {
                     Some(
                         args["level"]
                             .as_u64()
-                            .context("BAD_USER_INPUT: invalid level")?
+                            .context(Fault::BAD_USER_INPUT.because("invalid level"))?
                             as usize,
                     )
                 };
@@ -44,10 +45,12 @@ impl Subgraph for Admin {
                 let runner = Runner::owner_of(&s.runners(), id).await?;
                 let target = s.host.reactor.store().head().await?;
                 if request.field == "inspectionRerunProcessor" {
-                    let from = args["fromOrdinal"].as_f64().context("BAD_USER_INPUT")?;
+                    let from = args["fromOrdinal"]
+                        .as_f64()
+                        .context(Fault::BAD_USER_INPUT)?;
                     ensure!(
                         (0.0..=9007199254740991.0).contains(&from) && from.fract() == 0.0,
-                        "BAD_USER_INPUT: invalid ordinal"
+                        Fault::BAD_USER_INPUT.because("invalid ordinal")
                     );
                     runner.rerun(id, from as u64, args["clear"] == true).await?;
                 } else {

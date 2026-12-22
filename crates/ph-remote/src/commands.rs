@@ -2,6 +2,7 @@
 //! Transport identity is separate. Setting a signer never creates a bearer.
 use super::*;
 use anyhow::bail;
+use ph_wire::Fault;
 use ph_wire::{DOCUMENT, validate_name};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -300,7 +301,7 @@ impl Writer {
                 return Ok(doc);
             }
             if current > u64::from(to) {
-                bail!("DowngradeNotSupportedError")
+                bail!(Fault::DOWNGRADE_NOT_SUPPORTED)
             }
             let revisions: BTreeMap<_, _> = doc
                 .revisions_list

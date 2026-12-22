@@ -2,6 +2,7 @@ use super::{Options, schema, views};
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::RequestContext;
 use ph_drive::{CHILD, DRIVE, Kind, metadata};
+use ph_sdk::Fault;
 use ph_sdk::{Action, Creation, DocumentKey, DriveLayout, Outcome, Relationship, model::Model};
 use serde_json::{Value, json};
 
@@ -16,9 +17,12 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
         ensure!(doc.header.document_type == DRIVE, "expected a drive");
         ensure!(
             ctx.can_change(&doc.header.id, "ADD_RELATIONSHIP"),
-            "FORBIDDEN"
+            Fault::FORBIDDEN
         );
-        ensure!(doc.state["auth"]["version"] == 0, "SIGNED_ACTION_REQUIRED");
+        ensure!(
+            doc.state["auth"]["version"] == 0,
+            Fault::SIGNED_ACTION_REQUIRED
+        );
         if let Some(folder) = parent {
             ensure!(
                 DriveLayout::read(&doc)?

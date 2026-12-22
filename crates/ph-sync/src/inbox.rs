@@ -2,8 +2,9 @@ use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager,
     quarantine::{Failure, temporary},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
+use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
@@ -251,10 +252,9 @@ impl SyncManager {
         let total: usize = envelopes.iter().map(|e| e.rows().len()).sum();
         ensure!(
             total.max(envelopes.len()) <= self.max_push,
-            "BAD_USER_INPUT: the push has {total} operations in {} envelopes, and the limit is {} (server.limits.maxPushOperations)",
+            Fault::BAD_USER_INPUT.because(format!("the push has {total} operations in {} envelopes, and the limit is {} (server.limits.maxPushOperations)",
             envelopes.len(),
-            self.max_push
-        );
+            self.max_push)));
         ordered(envelopes)?;
         let (mut signatures, mut unrequested, mut checked) = (0, 0, 0);
         let mut admitted = Vec::with_capacity(envelopes.len());
@@ -291,12 +291,12 @@ impl SyncManager {
                     let supported = self.manifest.supports("document-purge", 1);
                     ensure!(
                         supported || state.role == Role::Request,
-                        "PEER_PROTOCOL_UNSUPPORTED"
+                        Fault::PEER_PROTOCOL_UNSUPPORTED
                     );
                     ensure!(
                         state.role != Role::Serve
                             || self.access.read(&state.owner, &key.document_id),
-                        "Forbidden"
+                        crate::responder::hidden()
                     );
                     high = high.max(row.context.ordinal);
                     if !supported
@@ -321,7 +321,10 @@ impl SyncManager {
                     unrequested += 1;
                     continue;
                 }
-                self.check_access(state, row)?;
+                self.check_access(state, row)
+                    .context(Fault::FORBIDDEN.because(
+                        "Forbidden: insufficient permissions to write to this document",
+                    ))?;
                 high = high.max(row.context.ordinal);
                 if let Err(error) = self.reactor.verify_received(row) {
                     state.report_signature(row, &error);
@@ -582,7 +585,7 @@ impl SyncManager {
     fn check_document(&self, state: &Channel, rows: &[Row], fresh: bool) -> Result<()> {
         ensure!(
             self.manifest.held(&protocols()).is_none(),
-            "PEER_PROTOCOL_UNSUPPORTED"
+            Fault::PEER_PROTOCOL_UNSUPPORTED
         );
         for row in rows {
             let key = row.context.key();
@@ -604,7 +607,7 @@ impl SyncManager {
                     self.manifest()
                         .held(&action.input["protocolVersions"])
                         .is_none(),
-                    "PEER_PROTOCOL_UNSUPPORTED"
+                    Fault::PEER_PROTOCOL_UNSUPPORTED
                 );
                 ph_wire::check_genesis(&key, action)?;
             }

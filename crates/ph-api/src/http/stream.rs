@@ -2,7 +2,7 @@
 //! execution stream and Axum's SSE framing for data, keepalives and EOF.
 use super::*;
 use crate::Identity;
-use async_graphql::{Executor, Response as Payload, ServerError};
+use async_graphql::{Executor, Response as Payload};
 use async_graphql_parser::types::OperationType;
 use axum::{
     Extension,
@@ -44,7 +44,7 @@ impl Live {
     }
 }
 fn problem(message: &'static str) -> Payload {
-    Payload::from_errors(vec![ServerError::new(message, None)])
+    Payload::from_errors(vec![crate::weight::refusal(message, message, None)])
 }
 impl Api {
     /// Subscribe inside the application. Preserve the network host's
@@ -241,7 +241,7 @@ pub(super) async fn post(
     client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
-    Json(request): Json<Request>,
+    Asked(request): Asked,
 ) -> Response {
     stream(api, "", client, stop, headers, request).await
 }
@@ -251,7 +251,7 @@ pub(super) async fn graph_post(
     client: Client,
     stop: Option<Extension<Stop>>,
     headers: HeaderMap,
-    Json(request): Json<Request>,
+    Asked(request): Asked,
 ) -> Response {
     stream(api, &route, client, stop, headers, request).await
 }
@@ -282,16 +282,23 @@ async fn query(
             Err(_) => denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND"),
         };
     }
-    let Ok(request) = async_graphql::http::parse_query_string(&raw) else {
-        return denial(StatusCode::BAD_REQUEST, "INVALID_QUERY");
+    let Ok(mut request) = async_graphql::http::parse_query_string(&raw) else {
+        return no_query();
     };
-    let Ok(doc) = async_graphql_parser::parse_query(&request.query) else {
-        return denial(StatusCode::BAD_REQUEST, "INVALID_QUERY");
+    if request.query.is_empty() {
+        return no_query();
+    }
+    let chosen = request.operation_name.clone();
+    let doc = match crate::weight::parse(&mut request) {
+        Ok(doc) => doc,
+        Err(error) => {
+            let answer = Payload::from_errors(vec![error]);
+            return (StatusCode::BAD_REQUEST, Json(answer)).into_response();
+        }
     };
     if doc.operations.iter().any(|(name, op)| {
         op.node.ty == OperationType::Mutation
-            && request
-                .operation_name
+            && chosen
                 .as_deref()
                 .is_none_or(|n| name.is_none_or(|k| k.as_str() == n))
     }) {

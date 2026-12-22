@@ -2,6 +2,7 @@ use crate::{Privacy, scan};
 use anyhow::{Context, Result, ensure};
 use ph_sdk::reactor::PurgeOptions;
 use ph_store::{Commit, Lease};
+use ph_wire::Fault;
 use ph_wire::{millis_iso, parse_millis, validate_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,7 +94,7 @@ impl Privacy {
             validate_name(&id)?;
             ensure!(
                 inventory.contains_key(&id) || self.host.reactor.store().is_purged(&id).await?,
-                "DocumentNotFoundError"
+                Fault::DOCUMENT_NOT_FOUND
             );
             sources.insert(id, None);
         }
@@ -165,7 +166,7 @@ impl Privacy {
         let plan = self.plan(ids).await?;
         ensure!(
             !plan.items.iter().any(|i| i.live),
-            "DocumentNotDeletedError: delete live documents before requesting erasure"
+            Fault::DOCUMENT_NOT_DELETED.because("delete live documents before requesting erasure")
         );
         ensure!(
             large
@@ -233,7 +234,7 @@ impl Privacy {
                 .get(REQUESTS, id)
                 .await?
                 .value
-                .context("ErasureRequestNotFoundError")?,
+                .context(Fault::ERASURE_REQUEST_NOT_FOUND)?,
         )?)
     }
     pub async fn audit(&self, id: &str) -> Result<Vec<Value>> {

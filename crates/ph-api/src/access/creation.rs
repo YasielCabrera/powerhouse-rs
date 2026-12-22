@@ -6,6 +6,7 @@ use opentelemetry::context::FutureExt;
 use ph_reactor::{Batch, CREATED, Plan};
 use ph_store::StoreError;
 use ph_wire::DOCUMENT;
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -28,7 +29,7 @@ impl RequestContext {
         if creating {
             ensure!(
                 self.can_change(&key.document_id, "CREATE_DOCUMENT"),
-                "FORBIDDEN"
+                Fault::FORBIDDEN
             );
             if target != key {
                 ensure!(
@@ -42,14 +43,14 @@ impl RequestContext {
                             .host
                             .permissions
                             .can_link(&self.subject, &target.document_id, true),
-                    "FORBIDDEN"
+                    Fault::FORBIDDEN
                 );
             }
         } else {
             ensure!(
                 self.can_change(&key.document_id, &action.kind)
                     && (target == key || self.can_change(&target.document_id, &action.kind)),
-                "FORBIDDEN"
+                Fault::FORBIDDEN
             );
         }
         if let Some((id, inherits)) = action.link_target()
@@ -57,7 +58,7 @@ impl RequestContext {
         {
             ensure!(
                 self.host.permissions.can_link(&self.subject, id, inherits),
-                "FORBIDDEN"
+                Fault::FORBIDDEN
             );
         }
         Ok(())
@@ -175,16 +176,21 @@ impl RequestContext {
         let reactor = &self.host.reactor;
         ensure!(
             !reactor.is_document_id_taken(id).await?,
-            "DocumentAlreadyExistsError: A document with id \"{id}\" already exists"
+            Fault::DOCUMENT_ALREADY_EXISTS
+                .because(format!("A document with id \"{id}\" already exists"))
         );
         let policy = self.host.authorization()?;
         let restricted = policy.policy() == AuthorizationPolicy::DocumentPermissions;
         let receipt = if restricted {
             ensure!(
                 policy.permissions(id).is_none(),
-                "DocumentAlreadyExistsError"
+                Fault::DOCUMENT_ALREADY_EXISTS
             );
-            let creator = self.subject.address.clone().context("UNAUTHENTICATED")?;
+            let creator = self
+                .subject
+                .address
+                .clone()
+                .context(Fault::UNAUTHENTICATED)?;
             let parents = actions
                 .iter()
                 .filter(|a| {
@@ -207,7 +213,7 @@ impl RequestContext {
                 if restricted {
                     ensure!(
                         host.hide_id(&key.document_id)?,
-                        "DocumentAlreadyExistsError"
+                        Fault::DOCUMENT_ALREADY_EXISTS
                     );
                 }
                 let accepted = host

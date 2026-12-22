@@ -10,6 +10,7 @@ use ph_api::{FieldRequest, Host, RequestContext, Subgraph};
 use ph_extensions::{Runner, Task};
 use ph_sdk::{CancellationToken, Reactor};
 use ph_store::Entry;
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -97,7 +98,9 @@ impl Subgraph for Privacy {
         SCHEMA
     }
     async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
-        let user = ctx.user().context("FORBIDDEN: Admin access required")?;
+        let user = ctx
+            .user()
+            .context(Fault::FORBIDDEN.because("Admin access required"))?;
         ensure!(
             ctx.is_admin()?
                 && !self.host.authorization()?.is_supreme_admin(None)
@@ -105,7 +108,7 @@ impl Subgraph for Privacy {
                     .host
                     .authorization()?
                     .is_supreme_admin(Some(&user.address)),
-            "FORBIDDEN: Admin access required"
+            Fault::FORBIDDEN.because("Admin access required")
         );
         let args = &field.arguments;
         let ids = || serde_json::from_value::<Vec<String>>(args["ids"].clone());

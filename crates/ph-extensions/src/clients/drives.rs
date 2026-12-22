@@ -3,6 +3,7 @@
 use super::*;
 use ph_drive::{self as drive, DRIVE, Kind, Listing};
 use ph_sdk::{Creation, DriveLayout};
+use ph_wire::Fault;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -138,7 +139,7 @@ pub(super) async fn service(
                 &args["paging"],
             );
         }
-        _ => ensure!(write, "FORBIDDEN"),
+        _ => ensure!(write, Fault::FORBIDDEN),
     }
     let parent = folder(&list, args)?;
     let mut node_id = None;

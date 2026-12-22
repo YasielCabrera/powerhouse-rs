@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use ph_history::{Evidence, MemberChange, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
+use ph_wire::Fault;
 use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, Row, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -290,7 +291,7 @@ impl Reactor {
     /// Rewrites and retractions after the requested event are excluded.
     pub async fn replay_through(&self, key: &DocumentKey, ordinal: u64) -> Result<Projection> {
         let (_, head) = self.head(key).await?;
-        let head = head.context("DocumentNotFoundError")?;
+        let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
         let log = self.log_through(key, Some(&head), ordinal).await?;
         let (projection, _) = self.derive(key, log, &mut Commit::default()).await?;
         Ok(projection)
@@ -431,7 +432,7 @@ impl Reactor {
             }) {
                 let doc = &previous
                     .as_ref()
-                    .context("UpgradePreconditionFailedError")?
+                    .context(Fault::UPGRADE_PRECONDITION_FAILED)?
                     .document;
                 let from = doc.version();
                 let to = action.input["toVersion"]
@@ -440,9 +441,9 @@ impl Reactor {
                     .context("invalid upgrade target")?;
                 ensure!(
                     action.input["fromVersion"] == from,
-                    "UpgradePreconditionFailedError: model version changed"
+                    Fault::UPGRADE_PRECONDITION_FAILED.because("model version changed")
                 );
-                ensure!(to > from, "DowngradeNotSupportedError");
+                ensure!(to > from, Fault::DOWNGRADE_NOT_SUPPORTED);
                 ensure!(
                     self.registry()
                         .has_upgrade_path(&doc.header.document_type, from, to),
@@ -450,12 +451,13 @@ impl Reactor {
                 );
                 if let Some(snapshot) = action.input.get("revision") {
                     let revisions: BTreeMap<String, u32> = serde_json::from_value(snapshot.clone())
-                        .context("UpgradePreconditionFailedError: invalid revision")?;
+                        .context(Fault::UPGRADE_PRECONDITION_FAILED.because("invalid revision"))?;
                     for scope in revisions.keys().chain(doc.revisions.keys()) {
                         ensure!(
                             revisions.get(scope).copied().unwrap_or_default()
                                 == doc.revision(scope),
-                            "UpgradePreconditionFailedError: scope {scope} changed"
+                            Fault::UPGRADE_PRECONDITION_FAILED
+                                .because(format!("scope {scope} changed"))
                         );
                     }
                 }
@@ -543,7 +545,7 @@ impl Reactor {
         }
         ensure!(
             input.source_peer.is_none() && input.model_version.is_none(),
-            "InvalidSignatureError: redirected stream"
+            Fault::INVALID_SIGNATURE.because("redirected stream")
         );
         // A single ticket can create a child and add a relationship on its
         // parent. Derive all heads against their own history and ACL. Nothing
@@ -660,17 +662,19 @@ impl Reactor {
         let key = &input.key;
         ensure!(
             !self.store().is_purged(&key.document_id).await?,
-            "DocumentPurgedError"
+            Fault::purged(&key.document_id)
         );
         let (rev, previous) = self.head(key).await?;
         batch.guard(HEAD, key.storage_key(), rev);
         ensure!(
             input.creation.is_none() || previous.is_none(),
-            "DocumentAlreadyExistsError: {}",
-            key.document_id
+            Fault::DOCUMENT_ALREADY_EXISTS.because(&key.document_id)
         );
         if let Some(expected) = &input.model_version {
-            let doc = &previous.as_ref().context("DocumentNotFoundError")?.document;
+            let doc = &previous
+                .as_ref()
+                .context(Fault::DOCUMENT_NOT_FOUND)?
+                .document;
             ensure!(
                 doc.header.document_type == expected.id && doc.version() == expected.version,
                 "ModelVersionMismatchError: expected {} v{}, found {} v{}",
@@ -684,7 +688,7 @@ impl Reactor {
         if previous.is_none() {
             ensure!(
                 input.actions.iter().any(|a| a.kind == "CREATE_DOCUMENT"),
-                "DocumentNotFoundError"
+                Fault::DOCUMENT_NOT_FOUND
             );
         }
         let actions: Vec<_> = input
@@ -772,7 +776,7 @@ impl Reactor {
             {
                 ensure!(
                     !self.store().is_purged(id).await?,
-                    "DocumentPurgedError: referenced document"
+                    Fault::DOCUMENT_PURGED.because("referenced document")
                 );
                 batch
                     .guard(crate::PURGED, id, 0)

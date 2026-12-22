@@ -40,6 +40,17 @@ impl Endpoint for Graphql {
     }
 }
 
+/// The first error as a remote backend words it, with its code.
+fn accepted(response: &async_graphql::Response) -> Result<()> {
+    let Some(error) = response.errors.first() else {
+        return Ok(());
+    };
+    match error.extensions.as_ref().and_then(|e| e.get("code")) {
+        Some(async_graphql::Value::String(code)) => anyhow::bail!("{code}: {}", error.message),
+        _ => anyhow::bail!("{}", error.message),
+    }
+}
+
 /// Bind a caller once. Credentials are rechecked by the same resolvers
 /// used by the HTTP route on every operation and subscription delivery.
 struct Embedded {
@@ -65,7 +76,7 @@ impl Endpoint for Embedded {
             .api
             .execute("r", self.identity.clone(), self.request(r))
             .await?;
-        ensure!(response.errors.is_empty(), "{}", response.errors[0].message);
+        accepted(&response)?;
         response
             .data
             .into_json()?
@@ -84,7 +95,7 @@ impl Endpoint for Embedded {
             let stream=schema.execute_stream(request);
             futures::pin_mut!(stream);
             while let Some(response)=stream.next().await {
-                if let Some(e)=response.errors.first(){Err(anyhow::anyhow!("{}",e.message))?}
+                accepted(&response)?;
                 yield response.data.into_json()?[&field].clone();
             }
         }))

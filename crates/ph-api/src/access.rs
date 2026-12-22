@@ -3,6 +3,7 @@ use ph_identity::{Authorization, AuthorizationPolicy, Claims, Credentials, Permi
 use ph_reactor::{Action, Admission, Document, DocumentKey, Reactor, Subject, View, WriteHandle};
 use ph_store::Commit;
 use ph_sync::{Access, SyncManager};
+use ph_wire::Fault;
 use serde_json::json;
 use std::sync::{
     Arc, RwLock, RwLockWriteGuard,
@@ -294,13 +295,13 @@ impl Host {
     /// operator's caller requirement and the currently configured gate.
     pub async fn admit(&self, identity: &Identity) -> Result<()> {
         let Some(c) = identity.claims() else {
-            ensure!(!self.requires_identity(), "UNAUTHENTICATED");
+            ensure!(!self.requires_identity(), Fault::UNAUTHENTICATED);
             return Ok(());
         };
         if let (Some(authority), Some(grant)) = (&self.authority, &identity.remote) {
             grant.refresh(authority, c, seconds()).await?;
         }
-        ensure!(self.current(identity)?, "UNAUTHENTICATED");
+        ensure!(self.current(identity)?, Fault::UNAUTHENTICATED);
         if let Some(gate) = &self.access_gate {
             let account = c.address.to_ascii_lowercase();
             let admin = self
@@ -312,7 +313,7 @@ impl Host {
                 admin || gate.check(&account).await.allowed,
                 crate::gate::NO_LICENCE
             );
-            ensure!(self.current(identity)?, "UNAUTHENTICATED");
+            ensure!(self.current(identity)?, Fault::UNAUTHENTICATED);
         }
         Ok(())
     }
@@ -651,7 +652,8 @@ impl RequestContext {
     pub async fn consistent(&self, token: &ph_sdk::ConsistencyToken) -> Result<()> {
         self.valid()?;
         for coord in &token.coordinates {
-            ensure!(self.can_read(&coord.document_id), "DOCUMENT_NOT_FOUND");
+            let id = &coord.document_id;
+            ensure!(self.can_read(id), Fault::not_found(id));
         }
         self.host.reactor.wait_for(token).await
     }
@@ -662,7 +664,7 @@ impl RequestContext {
         Ok(self.host.subscriptions.enter(limit)?)
     }
     pub fn valid(&self) -> Result<()> {
-        ensure!(self.host.current(&self.identity)?, "UNAUTHENTICATED");
+        ensure!(self.host.current(&self.identity)?, Fault::UNAUTHENTICATED);
         Ok(())
     }
     pub fn can_read(&self, id: &str) -> bool {
@@ -720,7 +722,8 @@ impl RequestContext {
         Ok(Some(value))
     }
     pub async fn require(&self, key: &DocumentKey) -> Result<Document> {
-        self.get(key).await?.context("DOCUMENT_NOT_FOUND")
+        let doc = self.get(key).await?;
+        doc.with_context(|| Fault::not_found(&key.document_id))
     }
     /// Like `get`, without the relationships and the folders of the document.
     pub async fn get_bare(&self, key: &DocumentKey) -> Result<Option<Document>> {
@@ -731,7 +734,8 @@ impl RequestContext {
         self.view.get_bare(&k).await
     }
     pub async fn require_bare(&self, key: &DocumentKey) -> Result<Document> {
-        self.get_bare(key).await?.context("DOCUMENT_NOT_FOUND")
+        let doc = self.get_bare(key).await?;
+        doc.with_context(|| Fault::not_found(&key.document_id))
     }
     /// The readable relationships to a document, also after its deletion.
     pub async fn sources(&self, key: &DocumentKey) -> Result<Vec<ph_sdk::reactor::Edge>> {
@@ -772,10 +776,12 @@ impl RequestContext {
             self.host
                 .authorization()?
                 .can_create(self.subject.address.as_deref()),
-            "FORBIDDEN"
+            Fault::FORBIDDEN
         );
         let registry = self.host.reactor.registry();
-        let model = registry.latest(model).context("ModelUnavailable")?;
+        let model = registry
+            .latest(model)
+            .with_context(|| Fault::MODEL_UNAVAILABLE.because(model))?;
         let draft = options.prepare(model, self.host.reactor.identity())?;
         let handle = self
             .submit_creation(draft.key, draft.actions, Admission::Local)
@@ -806,8 +812,12 @@ impl RequestContext {
         self.host
             .change_permissions(|p| {
                 self.valid()?;
-                let actor = self.subject.address.as_deref().context("UNAUTHENTICATED")?;
-                ensure!(p.can_manage(id, Some(actor)), "FORBIDDEN");
+                let actor = self
+                    .subject
+                    .address
+                    .as_deref()
+                    .context(Fault::UNAUTHENTICATED)?;
+                ensure!(p.can_manage(id, Some(actor)), Fault::FORBIDDEN);
                 update(p, actor)
             })
             .await
@@ -833,7 +843,10 @@ impl RequestContext {
             let target = action.write_key(key);
             self.authorize_action(key, &target, action, creating, drafts)?;
             if signed && let Some(claims) = self.identity.claims() {
-                ensure!(claims.matches_action(&json!(action)), "UNAUTHENTICATED");
+                ensure!(
+                    claims.matches_action(&json!(action)),
+                    Fault::UNAUTHENTICATED
+                );
             }
         }
         if signed {
@@ -845,22 +858,28 @@ impl RequestContext {
                 && a.scope != "auth"
                 && a.write_key(key) == *key
                 && a.kind != "CREATE_DOCUMENT"),
-            "SIGNED_ACTION_REQUIRED"
+            Fault::SIGNED_ACTION_REQUIRED
         );
         if let Some(doc) = self.get_bare(key).await? {
-            ensure!(doc.state["auth"]["version"] == 0, "SIGNED_ACTION_REQUIRED");
+            ensure!(
+                doc.state["auth"]["version"] == 0,
+                Fault::SIGNED_ACTION_REQUIRED
+            );
         } else {
-            anyhow::bail!("DOCUMENT_NOT_FOUND")
+            anyhow::bail!(Fault::DOCUMENT_NOT_FOUND)
         }
         Ok(Admission::Local)
     }
     pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
-        let key = self.host.reactor.resolve(key).await?;
-        let admission = self.admission(&key, &actions).await?;
-        if actions.iter().any(|a| a.kind == "CREATE_DOCUMENT") {
-            return self.submit_creation(key, actions, admission).await;
-        }
-        self.host.reactor.submit_as(&key, actions, admission).await
+        let submitted = async {
+            let key = self.host.reactor.resolve(key).await?;
+            let admission = self.admission(&key, &actions).await?;
+            if actions.iter().any(|a| a.kind == "CREATE_DOCUMENT") {
+                return self.submit_creation(key, actions, admission).await;
+            }
+            self.host.reactor.submit_as(&key, actions, admission).await
+        };
+        submitted.await.map_err(|error| as_asked(error, key))
     }
     pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<Document> {
         self.require(&self.applied(key, actions).await?).await
@@ -875,7 +894,18 @@ impl RequestContext {
     }
     async fn applied(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<DocumentKey> {
         let handle = self.submit(key, actions).await?;
-        handle.readable().await?.ensure_applied()?;
+        let job = handle.readable().await?;
+        job.ensure_applied().map_err(|error| as_asked(error, key))?;
         Ok(handle.key)
+    }
+}
+/// Name a missing document as the caller did. A slug must not tell the ID of a
+/// hidden document.
+pub(crate) fn as_asked(error: anyhow::Error, key: &DocumentKey) -> anyhow::Error {
+    match Fault::of(&error) {
+        Some(fault) if *fault == Fault::DOCUMENT_NOT_FOUND => {
+            error.context(Fault::not_found(&key.document_id))
+        }
+        _ => error,
     }
 }

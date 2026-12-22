@@ -50,6 +50,9 @@ async fn packages_share_analytics_and_chunked_authorized_attachments() -> Result
     for q in ["mutation{noteMetric}", "mutation{attachReport}"] {
         let response = app.api.execute("resources", Default::default(), q).await?;
         ensure!(!response.errors.is_empty(), "must reject anonymous writes");
+        if q.contains("attachReport") {
+            assert_eq!(response.errors[0].message, "unauthenticated");
+        }
     }
     let request = |q: &'static str| app.api.execute("resources", actor.clone(), q);
     let result = request("mutation{noteMetric}").await?;

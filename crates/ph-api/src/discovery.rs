@@ -3,6 +3,7 @@
 //! traverses types reachable from executable roots in introspection. Use
 //! Apollo's introspection executor for the catalog while leaving every
 //! application field, including mixed queries, with its normal resolver.
+use crate::weight::{BAD_USER_INPUT, RESOLUTION_FAILED, VALIDATION_FAILED, refusal};
 use crate::{FieldRequest, RequestContext, Subgraph};
 use anyhow::{Result, anyhow, ensure};
 use apollo_compiler::{
@@ -10,7 +11,7 @@ use apollo_compiler::{
     request::coerce_variable_values, schema::Implementers, validation::Valid,
 };
 use async_graphql::{
-    Response, ServerError, ServerResult, Value, Variables,
+    Response, ServerResult, Value, Variables,
     extensions::{Extension, ExtensionContext, ExtensionFactory, NextExecute, NextParseQuery},
 };
 use async_trait::async_trait;
@@ -107,17 +108,23 @@ struct Inspect {
     request: OnceLock<(String, Variables)>,
 }
 impl Inspect {
-    fn execute_fields(&self, name: Option<&str>) -> Result<Option<(Response, bool)>> {
+    fn execute_fields(&self, name: Option<&str>) -> ServerResult<Option<(Response, bool)>> {
+        let refuse = |code| move |message: String| refusal(message, code, None);
+        let (invalid, unusable) = (refuse(VALIDATION_FAILED), refuse(BAD_USER_INPUT));
+        let internal = |error: serde_json::Error| {
+            tracing::warn!("introspection failed: {error}");
+            refusal("Internal server error", "INTERNAL_SERVER_ERROR", None)
+        };
         let Some((query, variables)) = self.request.get() else {
             return Ok(None);
         };
         let schema = &self.index.schema;
         let doc = ExecutableDocument::parse_and_validate(schema, query.clone(), "request.graphql")
-            .map_err(|e| anyhow!("{}", e.errors))?;
+            .map_err(|e| invalid(e.errors.to_string()))?;
         let op = doc
             .operations
             .get(name)
-            .map_err(|e| anyhow!("{}", e.message()))?;
+            .map_err(|e| refusal(e.message().to_string(), RESOLUTION_FAILED, None))?;
         if !op.operation_type.is_query()
             || !op
                 .root_fields(&doc)
@@ -125,17 +132,19 @@ impl Inspect {
         {
             return Ok(None);
         }
-        introspection::check_max_depth(&doc, op).map_err(|e| anyhow!("{}", e.message()))?;
-        let vars = serde_json::from_value(serde_json::to_value(variables)?)?;
-        let vars =
-            coerce_variable_values(schema, op, &vars).map_err(|e| anyhow!("{}", e.message()))?;
+        introspection::check_max_depth(&doc, op).map_err(|e| invalid(e.message().to_string()))?;
+        let vars = serde_json::to_value(variables)
+            .and_then(serde_json::from_value)
+            .map_err(internal)?;
+        let vars = coerce_variable_values(schema, op, &vars)
+            .map_err(|e| unusable(e.message().to_string()))?;
         let result =
             introspection::partial_execute(schema, &self.index.implementers, &doc, op, &vars)
-                .map_err(|e| anyhow!("{}", e.message()))?;
-        Ok(Some((
-            serde_json::from_value(serde_json::to_value(result)?)?,
-            op.is_introspection(&doc),
-        )))
+                .map_err(|e| unusable(e.message().to_string()))?;
+        let result = serde_json::to_value(result)
+            .and_then(serde_json::from_value)
+            .map_err(internal)?;
+        Ok(Some((result, op.is_introspection(&doc))))
     }
 }
 #[async_trait]
@@ -175,7 +184,7 @@ impl Extension for Inspect {
                 data.errors.extend(result.errors);
                 data
             }
-            Err(err) => Response::from_errors(vec![ServerError::new(err.to_string(), None)]),
+            Err(error) => Response::from_errors(vec![error]),
         }
     }
 }

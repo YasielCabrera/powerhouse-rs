@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry};
 use ph_sync::Channel;
+use ph_wire::Fault;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -64,9 +65,12 @@ pub fn page(mut rows: Vec<Value>, cursor: &Value, limit: &Value) -> Result<Value
     } else {
         limit
             .as_u64()
-            .context("BAD_USER_INPUT: invalid page limit")?
+            .context(Fault::BAD_USER_INPUT.because("invalid page limit"))?
     };
-    ensure!(count > 0, "BAD_USER_INPUT: invalid page limit");
+    ensure!(
+        count > 0,
+        Fault::BAD_USER_INPUT.because("invalid page limit")
+    );
     let end = start
         .saturating_add(count.min(100) as usize)
         .min(rows.len());
@@ -107,7 +111,7 @@ where
 {
     ensure!(
         drive.header.document_type == ph_drive::DRIVE,
-        "BAD_USER_INPUT: expected a drive"
+        Fault::BAD_USER_INPUT.because("expected a drive")
     );
     let files = file_refs(drive);
     let mut missing = Vec::new();
@@ -155,7 +159,7 @@ pub fn select<'a>(channels: &'a [Channel], id: &str) -> Result<&'a Channel> {
     let one = selected.next().context("RemoteNotFoundError")?;
     ensure!(
         selected.next().is_none(),
-        "BAD_USER_INPUT: specify role and channel ID"
+        Fault::BAD_USER_INPUT.because("specify role and channel ID")
     );
     Ok(one)
 }

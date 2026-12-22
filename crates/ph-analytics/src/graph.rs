@@ -1,6 +1,7 @@
 use crate::{Analytics, Calendar, Filter, multi_currency, query};
 use anyhow::{Result, bail, ensure};
 use ph_api::{FieldRequest, RequestContext, Subgraph, Value, async_trait, json};
+use ph_sdk::Fault;
 
 #[async_trait]
 impl Subgraph for Analytics {
@@ -15,8 +16,8 @@ impl Subgraph for Analytics {
     }
     async fn resolve(&self, ctx: &RequestContext, r: FieldRequest) -> Result<Value> {
         if !ctx.is_admin()? {
-            ensure!(ctx.user().is_some(), "UNAUTHENTICATED");
-            bail!("FORBIDDEN")
+            ensure!(ctx.user().is_some(), Fault::UNAUTHENTICATED);
+            bail!(Fault::FORBIDDEN)
         }
         match r.field.as_str() {
             "analytics" => Ok(json!({})),
@@ -43,7 +44,10 @@ impl Subgraph for Analytics {
                     return Ok(json!([]));
                 };
                 args.retain(|_, v| !v.is_null());
-                let filter = serde_json::from_value::<Filter>(Value::Object(args))?;
+                let filter: Filter =
+                    serde_json::from_value(Value::Object(args)).map_err(|error| {
+                        Fault::BAD_USER_INPUT.because(format!("Invalid filter: {error}"))
+                    })?;
                 let rows = self.load(crate::sources::Access::Request(ctx)).await?;
                 let multi = r.field == "multiCurrencySeries";
                 let data = tokio::task::spawn_blocking(move || {

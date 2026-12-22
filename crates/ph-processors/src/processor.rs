@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ph_sdk::{DocumentKey, Reactor};
 use ph_store::{Commit, Event, Lease};
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -156,7 +157,7 @@ impl Runner {
             let (mut revision, mut cursor, _) = self.load().await?;
             ensure!(
                 from <= cursor.ordinal,
-                "BAD_USER_INPUT: rewind cannot advance a checkpoint"
+                Fault::BAD_USER_INPUT.because("rewind cannot advance a checkpoint")
             );
             cursor.ordinal = from;
             // Positions that an older version left are not migrated yet.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{DOCUMENT, Plan};
+use ph_wire::Fault;
 use serde_json::Value;
 
 impl Client {
@@ -44,7 +45,7 @@ impl Drive {
         );
         ensure!(
             !self.client.is_document_id_taken(&child.document_id).await?,
-            "DocumentAlreadyExistsError"
+            Fault::DOCUMENT_ALREADY_EXISTS
         );
         self.check(&changes).await?;
         let mut plans = vec![Plan {

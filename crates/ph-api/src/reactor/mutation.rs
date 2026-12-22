@@ -2,15 +2,16 @@ use super::*;
 use anyhow::bail;
 use ph_reactor::{Action, Admission, Creation, Job, Plan};
 use ph_sdk::{Relationship, WriteHandle};
+use ph_wire::Fault;
 use ph_wire::action_from_json;
 
 fn action(value: Value) -> Result<Action> {
     if value["id"].is_string() && value["timestampUtcMs"].is_string() {
-        return action_from_json(value);
+        return stored(value);
     }
     ensure!(
         value.pointer("/context/signer").is_none(),
-        "InvalidSignatureError"
+        Fault::INVALID_SIGNATURE
     );
     let mut action = Action::scoped(
         value["scope"].as_str().unwrap_or("global"),
@@ -25,6 +26,22 @@ fn action(value: Value) -> Result<Action> {
     }
     Ok(action)
 }
+/// An action that has its ID and time, and perhaps a signature.
+fn stored(value: Value) -> Result<Action> {
+    action_from_json(value).map_err(|error| {
+        let reason = format!("Invalid action: {error}");
+        Fault::BAD_USER_INPUT.because(reason).into()
+    })
+}
+/// The generic mutation reports a write that cannot run as a failure of the
+/// server, as in TypeScript.
+fn failed(error: anyhow::Error) -> anyhow::Error {
+    if crate::store_unavailable(&error).is_some() {
+        return error;
+    }
+    let reason = crate::Refusal::of(&error).to_string();
+    error.context(Fault::INTERNAL.because(format!("Failed to execute actions: {reason}")))
+}
 pub(super) async fn resolve(
     ctx: &RequestContext,
     field: &str,
@@ -35,12 +52,11 @@ pub(super) async fn resolve(
         "touchChannel" => Ok(json!(
             ctx.host
                 .sync
-                .touch(&ctx.subject, serde_json::from_value(args["input"].clone())?)
+                .touch(&ctx.subject, input(&args["input"], "input")?)
                 .await?
         )),
         "pushSyncEnvelopes" => {
-            let envelopes: Vec<ph_wire::Envelope> =
-                serde_json::from_value(args["envelopes"].clone())?;
+            let envelopes: Vec<ph_wire::Envelope> = input(&args["envelopes"], "envelopes")?;
             Ok(json!(
                 ctx.host
                     .sync
@@ -62,13 +78,12 @@ pub(super) async fn resolve(
                 .cloned()
                 .map(action)
                 .collect::<Result<Vec<_>>>()?;
-            let handle = ctx.submit(&key, actions).await.map_err(|e| {
-                if e.to_string().contains("DOCUMENT_NOT_FOUND")
-                    || e.to_string().contains("DocumentNotFoundError")
-                {
-                    e.context("INTERNAL_SERVER_ERROR: Failed to execute actions")
+            let handle = ctx.submit(&key, actions).await.map_err(|error| {
+                let untyped = Fault::of(&error).is_none();
+                if untyped || Fault::DOCUMENT_NOT_FOUND.caused(&error) {
+                    failed(error)
                 } else {
-                    e
+                    error
                 }
             })?;
             if field == "mutateDocumentAsync" {
@@ -80,10 +95,7 @@ pub(super) async fn resolve(
             }
             // A reducer rejection is a recorded outcome. The generic
             // multi-action mutation reads back the document even then.
-            handle
-                .readable()
-                .await
-                .context("INTERNAL_SERVER_ERROR: Failed to execute actions")?;
+            handle.readable().await.map_err(failed)?;
             Ok(gql_document(&ctx.require_bare(&handle.key).await?))
         }
         "executeBatch" => batch(ctx, args, selection).await,
@@ -106,12 +118,9 @@ pub(super) async fn resolve(
             let ids = if field == "deleteDocument" {
                 vec![id(args, &["idOrSlug", "identifier"])?.to_owned()]
             } else {
-                serde_json::from_value(
-                    args.get("idsOrSlugs")
-                        .or_else(|| args.get("identifiers"))
-                        .cloned()
-                        .context("missing document ids")?,
-                )?
+                let ids = args.get("idsOrSlugs").or_else(|| args.get("identifiers"));
+                let missing = || Fault::BAD_USER_INPUT.because("idsOrSlugs is required.");
+                input(ids.with_context(missing)?, "idsOrSlugs")?
             };
             ctx.delete(ids, args["propagate"] == "CASCADE").await?;
             Ok(true.into())
@@ -121,10 +130,7 @@ pub(super) async fn resolve(
 }
 
 async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
-    let parent = args["parentIdOrSlug"]
-        .as_str()
-        .or(args["parentIdentifier"].as_str())
-        .map(DocumentKey::main);
+    let parent = parent(args)?;
     let draft = match args["documentType"].as_str() {
         Some(kind) => Some(ctx.draft(kind, None, Creation::default())?),
         None => None,
@@ -140,7 +146,7 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
     let mut actions = vec![];
     for rows in stream.into_iter().flat_map(|o| o.values()) {
         for op in rows.as_array().context("invalid operations")? {
-            actions.push(action_from_json(op["action"].clone())?);
+            actions.push(stored(op["action"].clone())?);
         }
     }
     let created = if actions.iter().any(|a| a.signer_key().is_some()) {
@@ -167,7 +173,7 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
     } else {
         ensure!(
             doc["state"]["auth"] == ph_policy::default_auth(),
-            "SIGNED_ACTION_REQUIRED"
+            Fault::SIGNED_ACTION_REQUIRED
         );
         store_draft(ctx, doc, parent.as_ref(), fresh).await?
     };
@@ -206,7 +212,7 @@ async fn placement(
         changes
             .iter()
             .all(|action| ctx.can_change(&key.document_id, &action.kind)),
-        "FORBIDDEN"
+        Fault::FORBIDDEN
     );
     Ok(Some((key, changes)))
 }
@@ -465,18 +471,14 @@ impl RequestContext {
         let ctx = self;
         let mut signed = None;
         for plan in &plans {
-            let k = ctx
-                .host
-                .reactor
-                .resolve(&DocumentKey::new(
-                    &plan.document_id_or_slug,
-                    plan.branch.as_deref().unwrap_or("main"),
-                ))
-                .await?;
-            let is_signed = matches!(
-                ctx.admission(&k, &plan.actions).await?,
-                Admission::Client(_)
+            let asked = DocumentKey::new(
+                &plan.document_id_or_slug,
+                plan.branch.as_deref().unwrap_or("main"),
             );
+            let named = |error| crate::access::as_asked(error, &asked);
+            let k = ctx.host.reactor.resolve(&asked).await.map_err(named)?;
+            let admission = ctx.admission(&k, &plan.actions).await.map_err(named)?;
+            let is_signed = matches!(admission, Admission::Client(_));
             ensure!(
                 signed.is_none_or(|s| s == is_signed),
                 "mixed client and server signers"
@@ -508,7 +510,7 @@ fn id_lists(selection: &Value) -> usize {
 }
 
 async fn batch(ctx: &RequestContext, args: &Value, selection: &Value) -> Result<Value> {
-    let plans: Vec<Plan> = serde_json::from_value(args["jobs"].clone())?;
+    let plans: Vec<Plan> = input(&args["jobs"], "jobs")?;
     // The optional list of all job IDs, repeated in every result, can
     // dwarf a small request. Budget its wire size before admitting a write.
     // UUIDs use 36 bytes plus quotes and a separator in the JSON array.
@@ -520,7 +522,7 @@ async fn batch(ctx: &RequestContext, args: &Value, selection: &Value) -> Result<
         .saturating_mul(copies);
     ensure!(
         ids_bytes <= ctx.host.reactor.config().max_job_bytes,
-        "BAD_USER_INPUT: requested batchJobIds exceeds the job byte limit, omit batchJobIds or use smaller batches"
+        Fault::BAD_USER_INPUT.because("requested batchJobIds exceeds the job byte limit, omit batchJobIds or use smaller batches")
     );
     let batch = ctx.submit_batch(plans).await?;
     let result = batch.wait().await?;

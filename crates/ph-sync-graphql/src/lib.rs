@@ -32,6 +32,12 @@ pub struct WrongBackend {
     pub drive_id: String,
 }
 
+/// Whether the body of an answer tells more than its status. A server refuses
+/// an invalid request with 400 and a wrong backend with 421.
+fn explained(status: http::StatusCode) -> bool {
+    status.is_success() || matches!(status.as_u16(), 400 | 421)
+}
+
 #[derive(Clone)]
 pub struct Graphql {
     #[cfg(not(target_arch = "wasm32"))]
@@ -112,7 +118,7 @@ impl Graphql {
         }
         let response = request.send().await?;
         let status = response.status();
-        if !status.is_success() && status.as_u16() != 421 {
+        if !explained(status) {
             return Ok((status, vec![]));
         }
         ensure!(
@@ -144,11 +150,13 @@ impl Graphql {
                 MAX_BODY,
             )
             .await?;
-        ensure!(
-            status.is_success() || status.as_u16() == 421,
-            "GraphQL HTTP {status}"
-        );
-        let mut body: Value = serde_json::from_slice(&bytes)?;
+        ensure!(explained(status), "GraphQL HTTP {status}");
+        let refused = status.as_u16() == 400;
+        let mut body: Value = match serde_json::from_slice(&bytes) {
+            // A proxy can answer this status with a page of its own.
+            Err(_) if refused => bail!("GraphQL HTTP {status}"),
+            body => body?,
+        };
         if status.as_u16() == 421 {
             if let Some(drive_id) = body["driveId"].as_str()
                 && !drive_id.is_empty()
@@ -163,14 +171,13 @@ impl Graphql {
             bail!("unrecognized GraphQL HTTP 421 refusal")
         }
         if let Some(error) = body["errors"].as_array().and_then(|v| v.first()) {
-            bail!(
-                "{}: {}",
-                error["extensions"]["code"]
-                    .as_str()
-                    .unwrap_or("GraphqlError"),
-                error["message"].as_str().unwrap_or("request failed")
-            )
+            let code = &error["extensions"]["code"];
+            let code = code.as_str().unwrap_or("GraphqlError");
+            let text = error["message"].as_str().unwrap_or("request failed");
+            ensure!(!refused, "GraphQL HTTP {status}: {code}: {text}");
+            bail!("{code}: {text}")
         }
+        ensure!(!refused, "GraphQL HTTP {status}");
         serde_json::from_value(body["data"][field].take())
             .with_context(|| format!("invalid {field} response"))
     }

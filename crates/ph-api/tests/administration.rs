@@ -222,7 +222,8 @@ async fn signed_batch_requires_each_parent_and_installs_child_rights_exactly_onc
         result
             .errors
             .iter()
-            .any(|e| e.message.contains("FORBIDDEN")),
+            .filter_map(|e| e.extensions.as_ref()?.get("code"))
+            .any(|code| *code == async_graphql::Value::from("FORBIDDEN")),
         "{:?}",
         result.errors
     );
@@ -881,7 +882,13 @@ async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Re
         let access = Authorization::new(policy, [ALICE.into()], true);
         let host = Host::new(reactor.clone(), access, Credentials::default());
         let client = ph_sdk::Client::new(reactor.clone());
-        let doc = client.create_named(ph_examples::SPRINT, "Private").await?;
+        let hidden = Creation {
+            slug: format!("private-{policy:?}").to_lowercase(),
+            ..Default::default()
+        };
+        let handle = client.create(ph_examples::SPRINT, hidden).await?;
+        handle.readable().await?.ensure_applied()?;
+        let doc = client.read().require(&handle.key).await?;
         let key = doc.key();
         let visitor = host.request(Identity::default());
         let server = host.processor_context();
@@ -902,6 +909,17 @@ async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Re
         assert!(next.get(&key).await?.is_none());
         let signed_in = host.request(login(&host, BOB)?);
         assert!(signed_in.get(&key).await?.is_none());
+        // A refusal has the name that the caller used, and not the ID.
+        let slug = ph_sdk::DocumentKey::main(&doc.header.slug);
+        ensure!(slug != key, "the document needs a slug");
+        for refusal in [
+            signed_in.require(&slug).await.err(),
+            signed_in.describe(&slug).await.err(),
+            signed_in.submit(&slug, vec![edit.clone()]).await.err(),
+        ] {
+            let refusal = format!("{:#}", refusal.expect("the document is hidden"));
+            ensure!(!refusal.contains(&key.document_id), "{refusal}");
+        }
         // Not even through a subgraph that the processor may query.
         let api = Api::new(host.clone())?;
         let server = server.with_indexes(api.downgrade(), ["r".into()].into());
@@ -911,7 +929,13 @@ async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Re
         );
         let answer = server.query_index("r", &query, &Value::Null).await?;
         assert!(answer["data"]["document"].is_null(), "{answer}");
-        assert_eq!(answer["errors"][0]["message"], "DOCUMENT_NOT_FOUND");
+        let missing = json!({
+            "message": format!("Document not found: {}", doc.header.id),
+            "code": "NOT_FOUND",
+        });
+        let error = &answer["errors"][0];
+        let error = json!({"message": error["message"], "code": error["extensions"]["code"]});
+        assert_eq!(error, missing);
     }
     Ok(())
 }

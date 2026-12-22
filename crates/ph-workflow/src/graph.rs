@@ -3,6 +3,7 @@
 use crate::{Engine, Result, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{FieldRequest, RequestContext, Subgraph};
+use ph_sdk::Fault;
 
 #[async_trait]
 impl Subgraph for Engine {
@@ -29,8 +30,8 @@ impl Subgraph for Engine {
     "#
     }
     async fn resolve(&self, ctx: &RequestContext, r: FieldRequest) -> Result<Value> {
-        ensure!(ctx.user().is_some(), "UNAUTHENTICATED");
-        ensure!(ctx.is_operator()?, "FORBIDDEN");
+        ensure!(ctx.user().is_some(), Fault::UNAUTHENTICATED);
+        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         let a = &r.arguments;
         let arg = |k: &str| a[k].as_str().context("missing argument");
         Ok(match r.field.as_str() {

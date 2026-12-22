@@ -3,6 +3,7 @@ use crate::{
     Relationship, View, WriteSet, system_models::document_drive,
 };
 use anyhow::{Context, Result, ensure};
+use ph_wire::Fault;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,7 +54,7 @@ pub async fn deletion_plan(
                 && placements.insert((source.clone(), id.clone()))
             {
                 let parent = view.get_bare(source).await?;
-                let parent = parent.context("DocumentNotFoundError")?;
+                let parent = parent.context(Fault::DOCUMENT_NOT_FOUND)?;
                 if parent.header.document_type == document_drive::ID
                     && let Some(action) = DriveLayout::read(&parent)?.remove(id)
                 {
@@ -202,7 +203,7 @@ impl Client {
             );
             ensure!(
                 self.actions_allowed(&target, &plan.actions).await?,
-                "FORBIDDEN"
+                Fault::FORBIDDEN
             );
         }
         let batch = self.execute_batch(plans).await?;

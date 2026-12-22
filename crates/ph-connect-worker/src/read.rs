@@ -1,6 +1,7 @@
 use super::*;
 use crate::jobs::job;
 use ph_sdk::{OperationFilter, Subject, View};
+use ph_wire::Fault;
 impl Service {
     /// Only the owning worker can present a reactor notification. Resolve
     /// it under the current tab's authority before anything crosses its port.
@@ -85,8 +86,10 @@ impl Service {
                         .get_by_id_or_slug(&key(&a[0], &a[1])?, scopes.as_deref())
                         .await?;
                     match name {
-                        "resolveIdOrSlug" => json!(doc.context("DocumentNotFoundError")?.header.id),
-                        _ => doc.context("DocumentNotFoundError")?.as_ph_document(),
+                        "resolveIdOrSlug" => {
+                            json!(doc.context(Fault::DOCUMENT_NOT_FOUND)?.header.id)
+                        }
+                        _ => doc.context(Fault::DOCUMENT_NOT_FOUND)?.as_ph_document(),
                     }
                 }
             }
@@ -210,7 +213,7 @@ impl Service {
                 } else {
                     registry.latest(ty)
                 }
-                .context("ModelUnavailable")?;
+                .context(Fault::MODEL_UNAVAILABLE)?;
                 json!({"definition":m.definition(),"version":m.version()})
             }
             "undoRedoTargets" | "undoRedoAvailability" => {

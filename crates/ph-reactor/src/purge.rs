@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
+use ph_wire::Fault;
 use ph_wire::{DOCUMENT, validate_name};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -102,7 +103,7 @@ pub fn validate_marker(id: &str, operation: &Operation) -> Result<()> {
         input.as_object().is_some_and(|o| o.len() == 4),
         "unexpected marker payload"
     );
-    check_signature(&key, action, None).context("InvalidSignatureError")?;
+    check_signature(&key, action, None).context(Fault::INVALID_SIGNATURE)?;
     Ok(())
 }
 
@@ -328,13 +329,16 @@ impl Reactor {
             }
             if other != id {
                 if local {
-                    ensure!(!head.groups.contains(id), "GroupInUseError: {other}");
+                    ensure!(
+                        !head.groups.contains(id),
+                        Fault::GROUP_IN_USE.because(other.to_string())
+                    );
                 }
                 continue;
             }
             ensure!(
                 !local || doc.deleted(),
-                "DocumentNotDeletedError: delete all branches before purge"
+                Fault::DOCUMENT_NOT_DELETED.because("delete all branches before purge")
             );
             applied_deletion |= doc.ready() && !doc.deleted();
             kind = Some(doc.header.document_type.clone());
@@ -383,7 +387,8 @@ impl Reactor {
                 for child in &item.children {
                     ensure!(
                         referenced.contains(child),
-                        "DocumentNotDeletedError: erase exclusive child {child} first"
+                        Fault::DOCUMENT_NOT_DELETED
+                            .because(format!("erase exclusive child {child} first"))
                     );
                 }
             }
@@ -413,7 +418,7 @@ impl Reactor {
             incoming.collections.extend(collections);
             incoming
         } else {
-            let kind = kind.context("DocumentNotFoundError")?;
+            let kind = kind.context(Fault::DOCUMENT_NOT_FOUND)?;
             let mut action = Action::scoped(
                 DOCUMENT,
                 PURGE_ACTION,

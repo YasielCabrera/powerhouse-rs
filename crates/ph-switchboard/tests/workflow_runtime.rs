@@ -163,7 +163,12 @@ async fn editor_contract_gates_secrets_samples_waitpoints_and_run_history() -> R
     let act = r#"mutation($id:String!,$reason:String){workflowRuntime{resolveWaitpoint(waitpointId:$id,approved:false,reason:$reason){id status decidedBy}}}"#;
     let decision = json!({"id":w["id"],"reason":"needs review"});
     b.deny(act, decision.clone()).await?;
-    b.deny(r#"mutation($wait:String!,$run:ID!,$body:JSONObject!){resumeWorkflow(id:$run,waitpoint:$wait,payload:$body)}"#,json!({"wait":w["id"],"run":id,"body":{"approved":true,"decidedBy":A}})).await?;
+    let combined = Endpoint {
+        url: a.url.clone(),
+        token: b.token.clone(),
+        http: http.clone(),
+    };
+    combined.deny(r#"mutation($wait:String!,$run:ID!,$body:JSONObject!){resumeWorkflow(id:$run,waitpoint:$wait,payload:$body)}"#,json!({"wait":w["id"],"run":id,"body":{"approved":true,"decidedBy":A}})).await?;
     a.deny(act, json!({"id":w["id"]})).await?;
     let resolved = a.call(act, decision.clone()).await?;
     assert_eq!(resolved["resolveWaitpoint"]["decidedBy"], A);
