@@ -34,8 +34,7 @@ impl Drive {
         if doc.document_type == drive::document_drive::ID {
             ensure!(global.is_some(), "drive global state is unavailable");
         }
-        let layout =
-            DriveLayout::from_parts(key.clone(), &doc.document_type, global, Default::default())?;
+        let layout = DriveLayout::from_parts(key.clone(), &doc.document_type, global)?;
         Ok((key, layout))
     }
 
@@ -222,10 +221,7 @@ impl Drive {
         ensure!(!name.trim().is_empty(), "missing node name");
         let (key, layout) = self.layout().await?;
         let node = self.lookup(&key, id).await?;
-        let changes = layout
-            .change(&node, Some(name), None)
-            .into_iter()
-            .collect::<Vec<_>>();
+        let changes = layout.rename(&node, name).into_iter().collect::<Vec<_>>();
         if node.kind == drive::Kind::File {
             self.writer.check(&key, &changes).await?;
             self.writer.rename(&DocumentKey::main(id), name).await?;

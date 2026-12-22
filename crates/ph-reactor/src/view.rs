@@ -431,9 +431,10 @@ impl View {
         }
         doc.revisions.retain(|scope, _| allowed.contains(scope));
         doc.hashes.retain(|scope, _| allowed.contains(scope));
-        doc.relationships
-            .retain(|edge| allowed.contains("document") && self.permitted(&edge.target_id));
-        if !allowed.contains("document") {
+        if allowed.contains("document") {
+            doc.retain_children(|id| self.permitted(id));
+        } else {
+            doc.relationships.clear();
             doc.folders = Default::default();
         }
         Ok(Some(doc))

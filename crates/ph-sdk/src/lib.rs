@@ -29,7 +29,7 @@ pub use archive::{Archive, MAX_ARCHIVE_BYTES};
 pub use changes::{
     ChangeContext, ChangeFeed, ChangeSearch, DocumentChange, document_changes, project_change,
 };
-pub use drives::{Drive, DriveLayout, detach_file, listing};
+pub use drives::{Drive, DriveLayout, detach_file, listing, listing_for};
 pub use ph_model::{self as model, DomainError, ModelBuilder, ModelType};
 pub use ph_reactor::Propagation;
 pub use ph_reactor::{

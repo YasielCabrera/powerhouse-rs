@@ -12,9 +12,9 @@ pub struct DriveGraph;
 const MAX_PAGE: i64 = 10_000;
 
 fn encode(node: &Node) -> String {
-    URL_SAFE_NO_PAD.encode(json!([node.name, node.id]).to_string())
+    URL_SAFE_NO_PAD.encode(json!([node.created, node.id]).to_string())
 }
-fn decode(cursor: &str) -> Result<(String, String)> {
+fn decode(cursor: &str) -> Result<(i64, String)> {
     let bytes = URL_SAFE_NO_PAD.decode(cursor).ok();
     bytes
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -28,16 +28,13 @@ fn adapt(node: &Node) -> Value {
     });
     value
 }
-fn visible(ctx: &RequestContext, node: &Node) -> bool {
-    node.kind == Kind::Folder || ctx.can_read(&node.id)
-}
 /// None unless the caller may read the drive, for whatever reason.
 async fn listing(ctx: &RequestContext, drive: &str) -> Result<Option<Listing>> {
     let key = DocumentKey::main(drive);
     if ctx.get(&key).await?.is_none() || !ctx.is_served(&key, None).await? {
         return Ok(None);
     }
-    Ok(Some(ph_sdk::listing(&ctx.view, &key).await?))
+    Ok(Some(ctx.drive_listing(&key).await?))
 }
 async fn page(
     ctx: &RequestContext,
@@ -61,15 +58,11 @@ async fn page(
         _ => None,
     };
     let listing = listing(ctx, drive).await?.unwrap_or_default();
-    let mut nodes = listing
-        .list(Some(folder), kind)
-        .into_iter()
-        .filter(|node| {
-            after
-                .as_ref()
-                .is_none_or(|(name, id)| (&node.name, &node.id) > (name, id))
-        })
-        .filter(|node| visible(ctx, node));
+    let mut nodes = listing.list(Some(folder), kind).into_iter().filter(|node| {
+        after
+            .as_ref()
+            .is_none_or(|(created, id)| (node.created, &node.id) > (*created, id))
+    });
     let results: Vec<_> = nodes.by_ref().take(limit as usize).collect();
     let more = nodes.next().is_some();
     let next = results.last().filter(|_| more).map(|node| encode(node));
@@ -128,16 +121,13 @@ impl Subgraph for DriveGraph {
             "reactorDriveNode" => {
                 let listing = listing(ctx, &text(args, "driveId")?).await?;
                 let node = listing.as_ref().and_then(|l| l.get(args["id"].as_str()?));
-                Ok(node
-                    .filter(|node| visible(ctx, node))
-                    .map(adapt)
-                    .unwrap_or_default())
+                Ok(node.map(adapt).unwrap_or_default())
             }
             "reactorDriveDescendants" => {
                 let listing = listing(ctx, &text(args, "driveId")?).await?;
                 let root = text(args, "root")?;
                 let nodes = listing.iter().flat_map(|l| l.descendants(&root));
-                Ok(nodes.filter(|node| visible(ctx, node)).map(adapt).collect())
+                Ok(nodes.map(adapt).collect())
             }
             other => bail!("unknown field {other}"),
         }

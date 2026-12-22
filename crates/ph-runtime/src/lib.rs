@@ -57,8 +57,8 @@ pub struct Config {
     pub memory: bool,
     pub examples: bool,
     pub system_models: bool,
-    /// Opt in to the standalone executable code-first DocumentDrive model.
-    /// Peers must explicitly install the same family.
+    /// Opt in to the drive that TypeScript's `client.drives.create` and
+    /// Connect make. It takes the GraphQL name of the example drive.
     pub document_drive: bool,
     pub packages: Vec<PathBuf>,
     /// Optional, operator-approved manifests that are available on demand.

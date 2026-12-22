@@ -2,7 +2,7 @@ use super::{Options, schema, views};
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::RequestContext;
 use ph_drive::{CHILD, DRIVE, Kind, metadata};
-use ph_sdk::{Action, Creation, DocumentKey, Outcome, Relationship, model::Model};
+use ph_sdk::{Action, Creation, DocumentKey, DriveLayout, Outcome, Relationship, model::Model};
 use serde_json::{Value, json};
 
 pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
@@ -21,8 +21,8 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
         ensure!(doc.state["auth"]["version"] == 0, "SIGNED_ACTION_REQUIRED");
         if let Some(folder) = parent {
             ensure!(
-                doc.folders
-                    .listing()
+                DriveLayout::read(&doc)?
+                    .folders()
                     .get(folder)
                     .is_some_and(|node| node.kind == Kind::Folder),
                 "folder not found"

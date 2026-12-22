@@ -1,103 +1,209 @@
-//! The code-first DocumentDrive keeps user-visible placements in global
+//! A document-drive keeps user-visible placements in global
 //! state. Only a relationship grants collection membership. A stale file
 //! record on its own must never make a child readable or deletable.
-use crate::Document;
+use crate::{Document, Edge};
 use anyhow::{Context, Result, ensure};
-use ph_drive::{self as drive, CHILD, Kind, Listing, Node, document_drive};
-use ph_wire::{Action, DocumentKey, GLOBAL, Relationship};
-use serde::Deserialize;
+use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Node, document_drive};
+use ph_wire::{Action, DOCUMENT, DocumentKey, GLOBAL, Relationship, parse_millis};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+impl Document {
+    /// Keep an accepted row that shapes the tree of a drive.
+    pub(crate) fn place(&mut self, action: &Action) -> Result<()> {
+        let input = &action.input;
+        let input = match (action.kind.as_str(), self.header.document_type.as_str()) {
+            ("ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP", model) => {
+                if !edges(model)
+                    .iter()
+                    .any(|kind| input["relationshipType"] == *kind)
+                {
+                    return Ok(());
+                }
+                json!({"targetId":input["targetId"],"relationshipType":input["relationshipType"],
+                    "metadata":input["metadata"]})
+            }
+            // The state of this model has everything except the time.
+            ("ADD_FILE" | "ADD_FOLDER", document_drive::ID) => json!({"id":input["id"]}),
+            ("COPY_NODE", document_drive::ID) => json!({"targetId":input["targetId"]}),
+            (_, document_drive::ID) => return Ok(()),
+            (kind, _) if drive::FOLDER_ACTIONS.contains(&kind) => input.clone(),
+            (kind, drive::DRIVE) if drive::NODE_ACTIONS.contains(&kind) => input.clone(),
+            _ => return Ok(()),
+        };
+        let at = parse_millis(&action.timestamp_utc_ms)?;
+        self.folders.push(at, &action.kind, input);
+        Ok(())
+    }
+
+    /// Forget the children that a reader may not know about.
+    pub fn retain_children(&mut self, keep: impl Fn(&str) -> bool) {
+        self.relationships.retain(|edge| keep(&edge.target_id));
+        self.folders.retain_files(keep);
+    }
+
+    /// The name, deletion and type that a drive listing needs.
+    fn child(&self, linked: bool) -> Result<Child> {
+        let previous = self.renames.iter().map(|(_, name)| name);
+        let mut names = previous.chain([&self.header.name]).cloned();
+        let name = names.next().unwrap_or_default();
+        let times = self.renames.iter().map(|(at, _)| *at);
+        let deleted = &self.state[DOCUMENT]["deletedAtUtcIso"];
+        Ok(Child {
+            name,
+            renames: times.zip(names).collect(),
+            deleted: deleted
+                .as_str()
+                .filter(|_| self.deleted())
+                .map(parse_millis)
+                .transpose()?,
+            document_type: self.header.document_type.clone(),
+            linked,
+        })
+    }
+}
+
+/// The relationships that place a file in a drive of this model.
+fn edges(model: &str) -> &'static [&'static str] {
+    if model == drive::DRIVE {
+        &[CHILD]
+    } else {
+        &[CHILD, "child"]
+    }
+}
 
 /// Read the drive once and plan parent operations for the selected model.
 /// The caller still validates each write under its own authorization rules.
 pub struct DriveLayout {
     key: DocumentKey,
-    folder_records: BTreeSet<String>,
-    structured: bool,
-    folders: drive::Folders,
-    files: BTreeMap<String, document_drive::FileNode>,
+    model: String,
+    links: BTreeMap<String, Edge>,
+    tree: drive::Tree,
+    /// Folders and files that the state of a document-drive declares.
+    records: BTreeMap<String, Node>,
+    folders: Listing,
 }
 
 impl DriveLayout {
     pub fn read(doc: &Document) -> Result<Self> {
-        Self::from_parts(
-            doc.key(),
-            &doc.header.document_type,
-            doc.state.get(GLOBAL),
-            doc.folders.clone(),
-        )
+        let mut layout =
+            Self::from_parts(doc.key(), &doc.header.document_type, doc.state.get(GLOBAL))?;
+        layout.tree = doc.folders.clone();
+        let placed: BTreeSet<_> = doc.folders.files();
+        for edge in &doc.relationships {
+            if edges(&layout.model).contains(&edge.relationship_type.as_str()) {
+                if !placed.contains(edge.target_id.as_str()) {
+                    // An earlier version stored only the relationship.
+                    let input = json!({"targetId":edge.target_id,
+                        "relationshipType":edge.relationship_type,"metadata":edge.metadata});
+                    let at = parse_millis(&edge.created_at)?;
+                    layout.tree.push(at, "ADD_RELATIONSHIP", input);
+                }
+                let links = layout.links.entry(edge.target_id.clone());
+                links.or_insert_with(|| edge.clone());
+            }
+        }
+        layout.folders = layout.listing(&BTreeMap::new())?;
+        Ok(layout)
     }
 
     /// The same placement commands can be planned from an authorized
     /// remote snapshot without reconstructing an embedded document.
-    pub fn from_parts(
-        key: DocumentKey,
-        model: &str,
-        global: Option<&Value>,
-        folders: drive::Folders,
-    ) -> Result<Self> {
-        let mut result = Self {
-            key,
-            folder_records: Default::default(),
-            structured: model == document_drive::ID,
-            folders,
-            files: BTreeMap::new(),
-        };
-        if result.structured {
-            let Some(global) = global else {
-                return Ok(result);
-            };
-            let nodes = document_drive::State::deserialize(global)?.nodes;
-            for n in nodes {
-                match n {
-                    document_drive::Node::FolderNode(n) => {
-                        result.folder_records.insert(n.id.clone());
-                        result.folders.0.insert(
-                            n.id.clone(),
-                            Node {
-                                id: n.id,
-                                name: n.name,
-                                kind: Kind::Folder,
-                                drive_id: result.key.document_id.clone(),
-                                parent_folder: n.parent_folder,
-                                document_type: None,
-                            },
-                        );
-                    }
-                    document_drive::Node::FileNode(n) => {
-                        result.files.insert(n.id.clone(), n);
-                    }
-                }
+    pub fn from_parts(key: DocumentKey, model: &str, global: Option<&Value>) -> Result<Self> {
+        let mut records = BTreeMap::new();
+        if model == document_drive::ID
+            && let Some(global) = global
+        {
+            for record in document_drive::records(global)? {
+                let folder = record.kind == "folder";
+                let node = Node {
+                    id: record.id.clone(),
+                    name: record.name,
+                    kind: if folder { Kind::Folder } else { Kind::File },
+                    drive_id: key.document_id.clone(),
+                    parent_folder: record.parent_folder,
+                    document_type: record.document_type.filter(|_| !folder),
+                    created: 0,
+                };
+                records.insert(record.id, node);
             }
         }
-        Ok(result)
+        Ok(Self {
+            key,
+            model: model.into(),
+            links: BTreeMap::new(),
+            tree: drive::Tree::default(),
+            folders: records
+                .values()
+                .filter(|node| node.kind == Kind::Folder)
+                .cloned()
+                .collect(),
+            records,
+        })
     }
-    pub fn listing(&self) -> Listing {
-        self.folders.listing()
+    fn structured(&self) -> bool {
+        self.model == document_drive::ID
     }
-    pub fn file(
-        &self,
-        out: &mut Listing,
-        drive: &str,
-        child: &Document,
-        edge: &Value,
-    ) -> Result<()> {
-        let header = &child.header;
-        if let Some(record) = self.files.get(&header.id) {
-            out.file(
-                drive,
-                &header.id,
-                &record.name,
-                &header.document_type,
-                &drive::metadata(&header.document_type, record.parent_folder.as_deref()),
-            )
+
+    pub fn folders(&self) -> &Listing {
+        &self.folders
+    }
+
+    /// The documents that `listing` needs. The caller passes the ones that
+    /// the reader may see, deleted documents included.
+    pub fn files(&self) -> BTreeSet<&str> {
+        if self.structured() {
+            self.links.keys().map(String::as_str).collect()
         } else {
-            out.file(drive, &header.id, &header.name, &header.document_type, edge)
+            self.tree.files()
         }
     }
+    pub fn listing(&self, documents: &BTreeMap<String, Document>) -> Result<Listing> {
+        let drive = &self.key.document_id;
+        if !self.structured() {
+            let children = documents
+                .iter()
+                .map(|(id, doc)| Ok((id.clone(), doc.child(self.links.contains_key(id))?)))
+                .collect::<Result<_>>()?;
+            return Ok(self.tree.listing(drive, edges(&self.model), &children));
+        }
+        let created = self.tree.created();
+        let mut nodes: Vec<_> = self
+            .records
+            .values()
+            .filter(|node| node.kind == Kind::Folder)
+            .cloned()
+            .collect();
+        for (id, edge) in &self.links {
+            let Some(doc) = documents.get(id).filter(|doc| !doc.deleted()) else {
+                continue;
+            };
+            let record = self.records.get(id);
+            if record.is_some_and(|node| node.kind == Kind::Folder) {
+                continue;
+            }
+            let mut node = record.cloned().unwrap_or_else(|| Node {
+                id: id.clone(),
+                name: doc.header.name.clone(),
+                kind: Kind::File,
+                drive_id: drive.clone(),
+                parent_folder: edge.metadata["parentFolderId"].as_str().map(str::to_owned),
+                document_type: None,
+                created: 0,
+            });
+            node.document_type = Some(doc.header.document_type.clone());
+            node.created = parse_millis(&edge.created_at)?;
+            nodes.push(node);
+        }
+        for node in &mut nodes {
+            if let Some(at) = created.get(node.id.as_str()) {
+                node.created = *at;
+            }
+        }
+        Ok(nodes.into_iter().collect())
+    }
     pub fn mkdir(&self, id: &str, name: &str, parent: Option<&str>) -> Action {
-        if self.structured {
+        if self.structured() {
             Action::new(
                 "ADD_FOLDER",
                 json!({"id":id,"name":name,"parentFolder":parent}),
@@ -116,14 +222,15 @@ impl DriveLayout {
         parent: Option<&str>,
     ) -> Result<Vec<Action>> {
         ensure!(
-            id != self.key.document_id && !self.folders.0.contains_key(id),
+            id != self.key.document_id && self.folders.get(id).is_none(),
             "invalid file id"
         );
         let edge = Relationship::new(&self.key, id, CHILD).metadata(drive::metadata(model, parent));
         let mut actions = vec![edge.action("ADD_RELATIONSHIP")];
-        if self.structured {
+        if self.structured() {
             ensure!(!name.trim().is_empty(), "missing node name");
-            let op = if self.files.contains_key(id) {
+            let record = self.records.get(id);
+            let op = if record.is_some() {
                 "UPDATE_FILE"
             } else {
                 "ADD_FILE"
@@ -132,34 +239,28 @@ impl DriveLayout {
                 op,
                 json!({"id":id,"name":name,"documentType":model,"parentFolder":parent}),
             ));
+            // UPDATE_FILE never moves a node.
+            actions.extend(record.and_then(|node| shift(node, parent)));
         }
         Ok(actions)
     }
-    pub fn change(
-        &self,
-        node: &Node,
-        name: Option<&str>,
-        parent: Option<Option<&str>>,
-    ) -> Option<Action> {
-        if self.folder_records.contains(&node.id) || self.files.contains_key(&node.id) {
-            let mut input = json!({"id":node.id});
-            if let Some(name) = name {
-                input["name"] = name.into();
-            }
-            if let Some(parent) = parent {
-                input["parentFolder"] = json!(parent);
-            }
-            Some(Action::new("UPDATE_NODE", input))
+    /// Rename a node that the drive itself names.
+    pub fn rename(&self, node: &Node, name: &str) -> Option<Action> {
+        if self.records.contains_key(&node.id) {
+            Some(Action::new(
+                "UPDATE_NODE",
+                json!({"id":node.id,"name":name}),
+            ))
         } else if node.kind == Kind::Folder {
-            Some(drive::update_folder(&node.id, name, parent))
+            Some(drive::update_folder(&node.id, Some(name), None))
         } else {
             None
         }
     }
     pub fn remove(&self, id: &str) -> Option<Action> {
-        if self.files.contains_key(id) || self.folder_records.contains(id) {
+        if self.records.contains_key(id) {
             Some(Action::new("DELETE_NODE", json!({"id":id})))
-        } else if self.folders.0.contains_key(id) {
+        } else if self.folders.get(id).is_some() {
             Some(drive::remove_folder(id))
         } else {
             None
@@ -176,7 +277,14 @@ impl DriveLayout {
     ) -> Result<Vec<Action>> {
         ensure!(node.drive_id == self.key.document_id, "wrong drive");
         let mut actions = Vec::new();
-        if node.kind == Kind::File {
+        if node.kind == Kind::Folder {
+            // A peer's row can still make a cycle, but no command here does.
+            let below = self.folders.descendants(&node.id);
+            ensure!(
+                parent != Some(&node.id) && !below.iter().any(|n| Some(n.id.as_str()) == parent),
+                "FolderCycleError"
+            );
+        } else {
             let meta = drive::metadata(
                 node.document_type.as_deref().context("missing model")?,
                 parent,
@@ -186,7 +294,15 @@ impl DriveLayout {
                 actions.push(link.metadata(meta.clone()).action("ADD_RELATIONSHIP"));
             }
         }
-        actions.extend(self.change(node, None, Some(parent)));
+        if let Some(record) = self.records.get(&node.id) {
+            actions.extend(shift(record, parent));
+        } else if node.kind == Kind::Folder {
+            actions.push(drive::update_folder(&node.id, None, Some(parent)));
+        }
+        if actions.is_empty() {
+            // The node is already there. Commit a row that changes nothing.
+            actions.push(Action::new("UPDATE_NODE", json!({"id":node.id})));
+        }
         Ok(actions)
     }
     fn links<'a>(
@@ -214,11 +330,21 @@ impl DriveLayout {
             .into_iter()
             .map(|link| link.action("REMOVE_RELATIONSHIP"))
             .collect::<Vec<_>>();
-        if self.files.contains_key(target) {
+        if self.records.contains_key(target) {
             actions.extend(self.remove(target));
         }
         Ok(actions)
     }
+}
+
+/// A move to the folder that already holds the node would rename the node.
+fn shift(node: &Node, parent: Option<&str>) -> Option<Action> {
+    (node.parent_folder.as_deref() != parent).then(|| {
+        Action::new(
+            "MOVE_NODE",
+            json!({"srcFolder":node.id,"targetParentFolder":parent}),
+        )
+    })
 }
 
 /// Unlink a deleted file across both membership edge kinds. The child may

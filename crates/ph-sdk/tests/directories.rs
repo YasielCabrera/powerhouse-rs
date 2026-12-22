@@ -36,9 +36,11 @@ async fn structured_and_relationship_drives_share_one_child_and_keep_independent
     assert!(root.node(id).await?.parent_folder.is_none());
     assert_eq!(team.node(id).await?.parent_folder, Some(external.id));
     let doc = c.read().require(&key).await?;
-    assert_eq!(doc.state[GLOBAL]["nodes"][0]["name"], "Review");
-    assert_eq!(doc.state[GLOBAL]["nodes"][2]["name"], "Launch");
-    assert_eq!(doc.state[GLOBAL]["nodes"][2]["parentFolder"], json!(null));
+    let nodes = doc.state[GLOBAL]["nodes"].as_array().unwrap();
+    let node = |id: &str| nodes.iter().find(|n| n["id"] == id).unwrap();
+    assert_eq!(node(&folder.id)["name"], "Review");
+    assert_eq!(node(id)["name"], "Launch");
+    assert_eq!(node(id)["parentFolder"], json!(null));
     assert_eq!(doc.relationships.len(), 1);
     assert!(root.move_node(&folder.id, Some(&nested.id)).await.is_err());
     root.move_node(id, Some(&nested.id)).await?;
@@ -184,5 +186,59 @@ async fn disabled_policy_evaluation_does_not_block_moves_or_cascades() -> Result
     assert!(c.read().get(&file).await?.is_some());
     assert_eq!(c.delete(&dst, Propagation::Cascade).await?, 2);
     assert!(c.read().get(&file).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_names_get_the_numbers_and_the_order_of_typescript() -> Result<()> {
+    let c = client()?;
+    let key = c.create_named(system_models::DRIVE, "Team").await?.key();
+    let drive = c.drive(&key);
+    let first = drive.mkdir("Docs", None).await?;
+    assert_eq!(drive.mkdir("Docs", None).await?.name, "Docs (2)");
+    let file = drive.create(ph_examples::SPRINT, "Docs", None).await?;
+    let names = async || {
+        let listing = drive.listing().await?;
+        let nodes = listing.list(Some(None), None).into_iter();
+        anyhow::Ok(nodes.map(|node| node.name.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(names().await?, ["Docs", "Docs (2)", "Docs (3)"]);
+    drive.rename(&first.id, "Other").await?;
+    assert_eq!(names().await?, ["Other", "Docs (2)", "Docs (3)"]);
+    // A rename to the same name takes the number that is free now.
+    drive.rename(&file.header.id, "Docs").await?;
+    assert_eq!(names().await?, ["Other", "Docs (2)", "Docs"]);
+    assert!(drive.move_node(&first.id, Some(&first.id)).await.is_err());
+
+    // Rows of a peer are never refused: a cycle, a second add and no parent.
+    let row = |kind: &str, id: &str, parent: &str| {
+        let input = json!({"folderId":id,"name":"Loop","parentFolderId":parent});
+        Action::scoped("document", kind, input)
+    };
+    let rows = vec![
+        row("ADD_FOLDER", "a", "b"),
+        row("ADD_FOLDER", "b", "a"),
+        row("ADD_FOLDER", "b", "a"),
+        row("UPDATE_FOLDER", "missing", "a"),
+    ];
+    let handle = c.execute(&key, rows).await?;
+    handle.readable().await?.ensure_applied()?;
+    assert_eq!(names().await?.len(), 3);
+    assert_eq!(drive.listing().await?.list(None, None).len(), 5);
+    assert_eq!(drive.remove("a", false).await?, 2);
+
+    // Earlier versions stored folders by id and files only as relationships.
+    let doc = c.read().require(&key).await?;
+    let mut stored = json!(doc);
+    let folder = json!({"id":"old","name":"Old","driveId":key.document_id,"kind":"folder",
+        "parentFolder":null});
+    stored["folders"] = json!({"old":folder});
+    let stored: ph_sdk::Document = serde_json::from_value(stored)?;
+    let layout = ph_sdk::DriveLayout::read(&stored)?;
+    let id = file.header.id.clone();
+    let documents = [(id.clone(), file.clone())].into();
+    let listing = layout.listing(&documents)?;
+    assert_eq!(listing.get("old").unwrap().name, "Old");
+    assert_eq!(listing.get(&id).unwrap().name, "Docs");
     Ok(())
 }

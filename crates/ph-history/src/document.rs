@@ -138,8 +138,13 @@ pub struct Document {
     pub revisions: BTreeMap<String, u32>,
     pub hashes: BTreeMap<String, String>,
     pub relationships: Vec<Edge>,
+    /// The rows that place files and folders, for the listing of a drive.
     #[serde(default)]
-    pub folders: ph_drive::Folders,
+    pub folders: ph_drive::Tree,
+    /// When the document was renamed and the name that it had until then.
+    /// The names in a drive depend on it. Never part of a hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renames: Vec<(i64, String)>,
     /// Local projection metadata from DELETE_DOCUMENT. Never part of the
     /// hashed document scope or the serialized PHDocument.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -263,7 +268,8 @@ impl Document {
             revisions: BTreeMap::new(),
             hashes: BTreeMap::new(),
             relationships: vec![],
-            folders: ph_drive::Folders::default(),
+            folders: ph_drive::Tree::default(),
+            renames: vec![],
             keep_slug: false,
         })
     }
@@ -368,8 +374,8 @@ impl Document {
             ("REMOVE_RELATIONSHIP", Some(index)) => {
                 self.relationships.remove(index);
             }
-            ("REMOVE_RELATIONSHIP", None) => {}
-            ("UPDATE_RELATIONSHIP", None) => bail!("relationship not found"),
+            // TypeScript accepts an update that arrives after the removal.
+            ("REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP", None) => {}
             ("ADD_RELATIONSHIP", None) => self.relationships.push(Edge {
                 source_id: self.header.id.clone(),
                 target_id: target.into(),

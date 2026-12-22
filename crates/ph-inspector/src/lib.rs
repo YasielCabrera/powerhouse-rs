@@ -1,7 +1,7 @@
 //! Portable inspector views for a code-first Reactor. Storage and authority
 //! stay with the host. Pass documents obtained through the caller's read gate.
 use anyhow::{Context, Result, ensure};
-use ph_sdk::{Document, DocumentKey, Filter, Registry};
+use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry};
 use ph_sync::Channel;
 use serde_json::{Value, json};
 use std::{
@@ -83,18 +83,18 @@ pub fn drives(mut docs: Vec<Document>, cursor: &Value, limit: &Value) -> Result<
         .map(|d| {
             let h = &d.header;
             let files = file_refs(&d).len();
-            let folders = d.folders.0.len();
+            let folders = DriveLayout::read(&d)?.folders().list(None, None).len();
             let global = &d.state["global"];
             let name = global["name"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&h.name);
-            json!({"driveId":h.id,"name":name, "branch":h.branch,
+            Ok(json!({"driveId":h.id,"name":name, "branch":h.branch,
             "collectionId":ph_drive::collection(&h.id,&h.branch),"documentType":h.document_type,
             "nodeCount":files+folders,"fileCount":files,"folderCount":folders,"otherNodeCount":0,
-            "unreadableNodeCount":0,"icon":global["icon"]})
+            "unreadableNodeCount":0,"icon":global["icon"]}))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     page(rows, cursor, limit)
 }
 

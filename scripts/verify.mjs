@@ -276,6 +276,7 @@ if (profiles.has("interop")) {
     "attachments.ts",
     "platform.mjs",
     "document-drive.mjs",
+    "drive-cases.mjs",
     "model-schema.mjs",
     "reducer-cases.mjs",
     "reactor-api.mjs",

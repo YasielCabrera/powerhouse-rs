@@ -1,5 +1,6 @@
 use crate::{Document, History, Retractions, Targets, is_header, merged_order, model_at, targets};
 use anyhow::{Context, Result, bail, ensure};
+use ph_drive::document_drive;
 use ph_model::{ModelError, Registry};
 use ph_policy::{Conditions, Groups, Request, Subject, apply_auth, evaluate};
 use ph_wire::{
@@ -228,14 +229,27 @@ impl<'a> Replay<'a> {
                             p.document.state[DOCUMENT]["deletedAtUtcIso"] =
                                 a.timestamp_utc_ms.clone().into();
                         }
-                        kind if ph_drive::FOLDER_ACTIONS.contains(&kind) => {
-                            if let Err(err) = p.document.folders.apply(&key.document_id, a) {
-                                op.error = Some(err.to_string());
-                            }
+                        kind if ph_drive::FOLDER_ACTIONS.contains(&kind)
+                            && p.document.header.document_type != document_drive::ID =>
+                        {
+                            p.document.place(a)?;
                         }
                         "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP" => {
                             if let Err(err) = p.document.change_relationship(a) {
                                 op.error = Some(err.to_string());
+                            } else {
+                                p.document.place(a)?;
+                            }
+                        }
+                        // The reducers of both drives run in any scope.
+                        _ if matches!(
+                            p.document.header.document_type.as_str(),
+                            ph_drive::DRIVE | document_drive::ID
+                        ) =>
+                        {
+                            dispatched = self.apply_row(&mut p.document, &mut op)?;
+                            if op.error.is_none() {
+                                p.document.place(&op.action)?;
                             }
                         }
                         _ => bail!("invalid document action {kind}"),
@@ -288,6 +302,7 @@ impl<'a> Replay<'a> {
                             dispatched = self.apply_row(&mut p.document, &mut op)?;
                             if op.error.is_none() {
                                 p.applied.insert(op.action.id.clone());
+                                p.document.place(&op.action)?;
                             }
                         }
                     }
@@ -413,8 +428,13 @@ impl<'a> Replay<'a> {
     fn apply_row(&self, doc: &mut Document, op: &mut Operation) -> Result<Vec<Value>> {
         let a = &op.action;
         if is_header(&a.kind) {
+            let name = doc.header.name.clone();
             if let Err(err) = doc.header.apply(a) {
                 op.error = Some(err.to_string());
+            } else if a.kind == "SET_NAME" {
+                // Also when the name is equal: the drive numbers it again.
+                let at = parse_millis(&a.timestamp_utc_ms)?;
+                doc.renames.push((at, name));
             }
             return Ok(Vec::new());
         }

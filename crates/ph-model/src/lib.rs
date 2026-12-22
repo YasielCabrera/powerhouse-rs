@@ -90,6 +90,7 @@ pub struct Model {
     contract: Arc<contract::Contract>,
     reducer: Arc<Reducer>,
     validates_input: bool,
+    raw_dispatch: bool,
     input_validator: Option<Arc<InputValidator>>,
     state_validator: Option<Arc<StateValidator>>,
     checks_replay: bool,
@@ -120,6 +121,7 @@ impl Model {
             contract: Arc::new(contract),
             reducer: Arc::new(reduce),
             validates_input: false,
+            raw_dispatch: false,
             input_validator: None,
             state_validator: None,
             checks_replay: true,
@@ -161,6 +163,14 @@ impl Model {
     /// Why the model cannot run now. This can block while its host restarts.
     pub fn unavailable(&self) -> Option<String> {
         self.health.as_ref().and_then(|health| health())
+    }
+
+    /// Pass every action to the reducer, whatever its type, scope and input,
+    /// and do not check the state that it returns. The built-in drives need
+    /// this, because TypeScript stores rows that their schemas do not allow.
+    pub fn with_raw_dispatch(mut self) -> Self {
+        self.raw_dispatch = true;
+        self
     }
 
     /// Supply the runtime's validator for explicit input checks and action
@@ -321,6 +331,9 @@ impl Model {
     pub fn reduce(&self, state: &Value, action: &Value, context: &Value) -> Result<Transition> {
         let scope = contract::field(action, "scope")?;
         let kind = contract::field(action, "type")?;
+        if self.raw_dispatch {
+            return catch_host(|| (self.reducer)(state, action, context));
+        }
         let op = self.scoped_operation(scope, kind)?;
         if !self.validates_input {
             self.contract

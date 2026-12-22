@@ -88,7 +88,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 | [ph-model-js](../crates/ph-model-js) · [ph-model-wasm](../crates/ph-model-wasm) | Trusted Node module host, optional QuickJS execution, Wasmi guest host, and the TypeScript adapter for Rust families. |
 | [ph-packages](../crates/ph-packages) · [ph-registry](../crates/ph-registry) · [ph-codegen](../crates/ph-codegen) | Artifact and definition pins, verified archives, npm assembly, registry lookup, integrity locks and generated typed Rust clients. |
 | [ph-history](../crates/ph-history) · [ph-policy](../crates/ph-policy) | Deterministic ordering, retractions, replay, authorization evidence, group membership and conditions. |
-| [ph-drive](../crates/ph-drive) · [ph-system-models](../crates/ph-system-models) | Drive nodes and placement, the code-first Reactor Drive and Group families and an opt-in structured Document Drive implementation. |
+| [ph-drive](../crates/ph-drive) · [ph-system-models](../crates/ph-system-models) | Drive nodes and placement, the code-first Reactor Drive and Group families and an opt-in implementation of TypeScript's document-drive. |
 
 ### Storage, APIs and synchronization
 

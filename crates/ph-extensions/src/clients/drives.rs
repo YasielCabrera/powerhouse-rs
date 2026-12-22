@@ -1,8 +1,8 @@
 //! Code-first drives use document operations for folders and relationships
 //! for files. Composite handles fence reads on both the child and the drive.
 use super::*;
-use ph_drive::{self as drive, CHILD, DRIVE, Kind, Listing};
-use ph_sdk::{Creation, DriveLayout, Relationship};
+use ph_drive::{self as drive, DRIVE, Kind, Listing};
+use ph_sdk::{Creation, DriveLayout};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -174,7 +174,7 @@ pub(super) async fn service(
             let n = node()?;
             let name = required(args, "name")?;
             node_id = Some(n.id.clone());
-            let change = layout.change(n, Some(name), None);
+            let change = layout.rename(n, name);
             match n.kind {
                 Kind::Folder => {
                     ctx.submit(&key, vec![change.context("missing folder")?])
@@ -204,25 +204,9 @@ pub(super) async fn service(
         }
         "drive.move" => {
             let n = node()?;
-            let mut changes = vec![];
-            if n.kind == Kind::File {
-                let edge = drive
-                    .relationships
-                    .iter()
-                    .find(|e| {
-                        e.target_id == n.id
-                            && matches!(e.relationship_type.as_str(), CHILD | "child")
-                    })
-                    .context("missing relationship")?;
-                let metadata = drive::metadata(
-                    n.document_type.as_deref().context("missing file type")?,
-                    parent,
-                );
-                let link = Relationship::new(&key, &n.id, &edge.relationship_type);
-                changes.push(link.action("REMOVE_RELATIONSHIP"));
-                changes.push(link.metadata(metadata).action("ADD_RELATIONSHIP"));
-            }
-            changes.extend(layout.change(n, None, Some(parent)));
+            let edges = drive.relationships.iter().filter(|e| e.target_id == n.id);
+            let edges = edges.map(|e| e.relationship_type.as_str());
+            let changes = layout.relocate(n, parent, edges)?;
             ctx.submit(&key, changes).await?
         }
         "drive.copy" => {
