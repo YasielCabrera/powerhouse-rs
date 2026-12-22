@@ -426,6 +426,7 @@ pub struct Builder {
     pub loader: ph_packages::PackageLoader,
     pub backend: Option<Arc<dyn Store>>,
     pub reactor: ph_reactor::Config,
+    trust: Option<Arc<dyn ph_sdk::reactor::SignerTrust>>,
     wait: owner::Wait,
 }
 impl Builder {
@@ -440,8 +441,16 @@ impl Builder {
             loader,
             backend: None,
             reactor: Default::default(),
+            trust: None,
             wait: Default::default(),
         }
+    }
+    /// Decide here which account a key signs for, not with the credentials and
+    /// the Renown authority of this runtime. An import uses it to keep the
+    /// accounts that the earlier server accepted.
+    pub fn trust(mut self, trust: impl ph_sdk::reactor::SignerTrust + 'static) -> Self {
+        self.trust = Some(Arc::new(trust));
+        self
     }
     /// Wait this long for another process that has the store. `started` runs
     /// once, when the wait begins. The default is not to wait.
@@ -523,16 +532,18 @@ impl Builder {
             settings.job_retention = (cfg.job_retention_days > 0)
                 .then(|| Duration::from_secs(u64::from(cfg.job_retention_days) * 24 * 60 * 60));
             settings.withhold_uninitialized |= cfg.withhold_uninitialized;
-            let trust = authority::Trust {
-                local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
-                strict,
-                historical,
-                remote: authority.clone(),
-            };
+            let trust: Arc<dyn ph_sdk::reactor::SignerTrust> = self.trust.unwrap_or_else(|| {
+                Arc::new(authority::Trust {
+                    local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
+                    strict,
+                    historical,
+                    remote: authority.clone(),
+                })
+            });
             let reactor = Reactor::builder(catalog.registry)
                 .identity(cfg.signing_identity(&key, &account))
                 .config(settings)
-                .trust(Arc::new(trust))
+                .trust(trust)
                 .store(owner.store())
                 .build()?;
             let reactor = cfg.session(&reactor, &key, &account, &session);

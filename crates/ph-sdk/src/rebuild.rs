@@ -29,14 +29,20 @@ pub struct EarlierNode {
     pub parent_folder: Option<String>,
 }
 
+const NS: &str = "earlier.drives";
+
 impl EarlierDrive {
+    /// Whether `rebuild` ran to its end before.
+    pub async fn is_rebuilt(&self, client: &Client) -> Result<bool> {
+        let receipt = client.reactor().store().get(NS, &self.id).await?;
+        Ok(receipt.value.is_some())
+    }
     /// Make a drive with the same address, name and folders, and add the
     /// documents that this store has. Returns the id of the new drive.
     ///
     /// A second call adds only what the first one did not have. It does not
     /// bring back a node that a user removed since then.
     pub async fn rebuild(&self, client: &Client) -> Result<String> {
-        const NS: &str = "earlier.drives";
         let store = client.reactor().store();
         let receipt = store.get(NS, &self.id).await?;
         let mut done: BTreeSet<String> = match receipt.value {

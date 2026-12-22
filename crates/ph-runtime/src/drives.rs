@@ -105,6 +105,16 @@ impl ResolveDrive for DriveDeclaration {
     }
 }
 impl Config {
+    /// Leave the configured drives to the server. An import uses this, because
+    /// the server finds its drives among the imported ones.
+    pub fn forget_drives(&mut self) -> Result<()> {
+        let drives = self.resolve_drives()?;
+        self.document_drive |= drives
+            .iter()
+            .any(|drive| drive.model() == ph_system_models::document_drive::ID);
+        self.drives.clear();
+        Ok(())
+    }
     pub fn resolve_drives(&self) -> Result<Vec<DriveDeclaration>> {
         let mut seen = BTreeSet::new();
         let root = self

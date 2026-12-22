@@ -31,7 +31,7 @@ mod trust;
 mod unions;
 mod variables;
 mod weight;
-pub use access::{Host, Identity, PackageService, RequestContext, Right};
+pub use access::{Host, Identity, PackageService, RequestContext, Right, edit_stored_permissions};
 pub use administration::{AuthGraph, SystemGraph};
 pub use anyhow::Result;
 pub use async_graphql::{Request, Response};

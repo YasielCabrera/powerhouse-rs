@@ -5482,6 +5482,7 @@ dependencies = [
  "ph-connect",
  "ph-extensions",
  "ph-host",
+ "ph-identity",
  "ph-model",
  "ph-model-js",
  "ph-model-wasm",

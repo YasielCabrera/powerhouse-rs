@@ -215,6 +215,24 @@ impl Reactor {
         )
         .await
     }
+    /// Take a marker from a store that the operator moves here. The operator
+    /// trusts that store, so no authority is pinned. `drives` are the ones that
+    /// listed the document, and their peers receive the marker.
+    pub async fn import_marker(
+        &self,
+        id: &str,
+        operation: &Operation,
+        drives: BTreeSet<String>,
+    ) -> Result<PurgeRecord> {
+        validate_marker(id, operation)?;
+        let record = PurgeRecord {
+            ordinal: 0,
+            marker: operation.clone(),
+            source_peer: None,
+            collections: drives,
+        };
+        self.erase(id, &PurgeOptions::default(), Some(record)).await
+    }
     async fn erase(
         &self,
         id: &str,

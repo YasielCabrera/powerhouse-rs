@@ -170,6 +170,7 @@ mod tests {
             ("csdmp--en--", "hypercore check x"),
             ("csd-pghen--", "hypercore import x"),
             ("csd-pghen--", "restore x"),
+            ("csd-pghen--", "import-server --from x"),
             ("csdmpghen--", "doctor"),
             ("csdmpghen--", "import x"),
             ("csdmpghen--", "backup x"),
