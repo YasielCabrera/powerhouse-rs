@@ -1,7 +1,7 @@
 //! What is stored for one processor factory in one drive. A row changes only
 //! in the commit that also changes the factory's checkpoint, so the fence
 //! and the revision of that checkpoint protect it.
-use crate::Result;
+use crate::{Result, Value, json};
 use ph_sdk::{
     DocumentKey,
     reactor::{Operation, PurgeRecord, Row},
@@ -84,20 +84,25 @@ impl Record {
 pub(crate) struct Drive {
     pub id: String,
     pub branch: String,
+    pub document_type: String,
     pub positions: Positions,
     /// Where new records start, until the factory first returned some.
     pub joined: Option<Cursor>,
     /// The factory itself threw for this drive.
     pub failure: Option<Failure>,
+    /// The deletion or purge of the drive. The row stays until every record
+    /// received it as its last delivery.
+    pub removal: Option<u64>,
     /// Purges for the records of a factory that has not returned any yet.
     pub owed: BTreeMap<u64, String>,
     pub records: BTreeMap<String, Record>,
 }
 impl Drive {
-    pub fn new(key: &DocumentKey, joined: Cursor) -> Self {
+    pub fn new(key: &DocumentKey, document_type: &str, joined: Cursor) -> Self {
         Self {
             id: key.document_id.clone(),
             branch: key.branch.clone(),
+            document_type: document_type.to_owned(),
             positions: joined.positions.clone(),
             joined: Some(joined),
             ..Default::default()
@@ -129,6 +134,7 @@ impl Drive {
         (!owed.is_empty()).then(|| Self {
             id: self.id,
             branch: self.branch,
+            document_type: self.document_type,
             joined: Some(Cursor::default()),
             owed,
             ..Default::default()
@@ -154,6 +160,15 @@ impl Drive {
             for marker in markers.iter().filter(|m| m.ordinal > from) {
                 self.owed
                     .insert(marker.ordinal, marker.document_id().to_owned());
+            }
+        }
+    }
+    /// The deletion also reaches a record that is parked. A purge after a
+    /// deletion that a record refused leaves it parked.
+    pub fn remove_at(&mut self, ordinal: u64) {
+        if self.removal.replace(ordinal).is_none() {
+            for record in self.records.values_mut() {
+                record.error = None;
             }
         }
     }
@@ -229,6 +244,26 @@ impl Selection {
     }
 }
 
+/// A marker as the `PURGE_DOCUMENT` operation that TypeScript delivers.
+pub(crate) fn marker_row(record: &PurgeRecord) -> Row {
+    Row {
+        context: Coordinates {
+            document_id: record.document_id().to_owned(),
+            document_type: record.document_type().to_owned(),
+            branch: "main".into(),
+            scope: ph_sdk::DOCUMENT.into(),
+            ordinal: record.ordinal,
+        },
+        operation: record.marker.clone(),
+    }
+}
+/// The drive of a purged row has no header left to pass to the factory.
+pub(crate) fn erased_header(drive: &Drive) -> Value {
+    let at = ph_wire::timestamp();
+    json!({"id":drive.id,"documentType":drive.document_type,"branch":drive.branch,
+        "slug":"","name":"","createdAtUtcIso":at,"lastModifiedAtUtcIso":at,"revision":{},
+        "sig":{"publicKey":{},"nonce":""}})
+}
 pub(crate) fn applied(operation: &Operation) -> bool {
     operation.error.is_none() && operation.denied_reason.is_none()
 }

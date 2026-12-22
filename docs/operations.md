@@ -377,7 +377,7 @@ A workflow webhook needs a signature or token scheme. For a sender that supports
 
 ## Inspect, retry and replay processors
 
-A processor that throws stops at the failed batch and stays stopped after a restart. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.
+A processor that throws stops at the failed batch and stays stopped after a restart. Only the deletion of a drive is tried again by each new start. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.
 
 With the server stopped, use its own settings file:
 

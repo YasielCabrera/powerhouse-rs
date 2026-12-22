@@ -189,10 +189,11 @@ The Node host implements the shared read, write, job, drive and change-subscript
 A processor receives the committed operations that match its filter. The host runs the exported factory for each drive, and each processor that it returns keeps its own position. The [delivery tests](../crates/ph-extensions/tests/delivery.rs) show the rules below.
 
 - **Batches.** `onOperations` receives the waiting operations in order, up to 500 at a time. The same operations can arrive again after a crash, so write by document ID or operation ID.
-- **Errors.** A processor that throws stops with the status `errored`. Its later operations wait, and all other processors and drives continue. A restart does not retry it. [Retry it](operations.md#inspect-retry-and-replay-processors) after you fix the cause. If the server cannot run the processor at the moment, for example because the database of the Reactor is not reachable, the server tries again itself.
+- **Errors.** A processor that throws stops with the status `errored`. Its later operations wait, and all other processors and drives continue. A restart retries only the deletion of a drive. [Retry it](operations.md#inspect-retry-and-replay-processors) after you fix the cause. If the server cannot run the processor at the moment, for example because the database of the Reactor is not reachable, the server tries again itself.
 - **Missing models.** An operation of a document whose model is not installed arrives without `resultingState`.
+- **Deletions.** A processor receives the `DELETE_DOCUMENT` operation of a document if its filter includes the `document` scope. The deletion of its own drive always arrives, as the last operation before `onDisconnect`. A purge arrives as a `PURGE_DOCUMENT` operation in the same way, at the matching processors of every drive. Call `deletedDocumentId(operation)` from `@powerhousedao/shared/processors` to recognize both and to remove your rows. If the processor throws, the server keeps the deletion until a retry delivers it.
 
-A processor can also define `onPurge(documentId)`, which only Rust hosts call.
+A processor can also define `onPurge(documentId)`. Only Rust hosts call it, so prefer `deletedDocumentId`.
 
 ### Use a published workflow piece
 

@@ -2,7 +2,10 @@
 // processor is mounted twice, with separate dispatch capabilities.
 import type { IReactorProcessorHostModuleBase } from "@powerhousedao/reactor";
 import type { ProcessorRecord } from "@powerhousedao/shared/processors";
-import { hashNamespace } from "@powerhousedao/shared/processors";
+import {
+  deletedDocumentId,
+  hashNamespace,
+} from "@powerhousedao/shared/processors";
 import type { PHDocumentHeader } from "document-model";
 import { Sprint } from "./sprint.ts";
 import { AnalyticsPath } from "@powerhousedao/analytics-engine-core";
@@ -62,7 +65,7 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
       id: source,
       replayState: "exact",
       filter: {
-        scope: ["global"],
+        scope: ["global", "document"],
         branch: ["main"],
         documentType: ["lab/sprint"],
       },
@@ -86,6 +89,13 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
         },
         async onOperations(rows) {
           for (const { context, operation } of rows) {
+            const removed = deletedDocumentId({ context, operation });
+            if (removed)
+              await db
+                .deleteFrom("updates")
+                .where("item", "=", removed)
+                .where("source", "=", source)
+                .execute();
             if (operation.action.type !== "SET_GOAL") continue;
             const { goal } = JSON.parse(context.resultingState!).global;
             const current = await host.read.get(context.documentId);

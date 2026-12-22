@@ -2,6 +2,7 @@
 // after shutdown, so update by document key instead of adding a delta.
 import type { IReactorProcessorHostModuleBase } from "@powerhousedao/reactor";
 import {
+  deletedDocumentId,
   hashNamespace,
   type ProcessorRecord,
 } from "@powerhousedao/shared/processors";
@@ -30,9 +31,7 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
     .addPrimaryKeyConstraint("summary_key", ["drive_id", "document_id"])
     .execute();
   return async (drive: PHDocumentHeader): Promise<ProcessorRecord[]> => {
-    const processor: ProcessorRecord["processor"] & {
-      onPurge(id: string): Promise<void>;
-    } = {
+    const processor: ProcessorRecord["processor"] = {
       async onDisconnect() {},
       async clear() {
         await db
@@ -40,24 +39,23 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
           .where("drive_id", "=", drive.id)
           .execute();
       },
-      async onPurge(id) {
-        await db
-          .deleteFrom("summaries")
-          .where((eb) =>
-            eb.or([eb("document_id", "=", id), eb("drive_id", "=", id)]),
-          )
-          .execute();
-      },
       async onOperations(operations) {
         for (const { context, operation } of operations) {
-          const id = context.documentId;
-          if (operation.action.type === "DELETE_DOCUMENT") {
+          // A deleted or purged document, or this drive itself.
+          const removed = deletedDocumentId({ context, operation });
+          if (removed) {
             await db
               .deleteFrom("summaries")
-              .where("document_id", "=", id)
+              .where((eb) =>
+                eb.or([
+                  eb("document_id", "=", removed),
+                  eb("drive_id", "=", removed),
+                ]),
+              )
               .execute();
             continue;
           }
+          const id = context.documentId;
           if (!context.resultingState) continue;
           const tasks: { done: boolean }[] | undefined = JSON.parse(
             context.resultingState,
