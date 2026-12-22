@@ -756,6 +756,16 @@ A step always has the [access of the workflow](packages.md#use-a-published-workf
 
 The graph replaces the token in the address of a webhook or a waiting run with `[REDACTED]`. Only `webhookEndpoint` shows the address of a webhook.
 
+### Decide who approves
+
+An `approval` step waits for a decision with `resolveWaitpoint`. Everyone with `WRITE` for the workflow can decide, unless the step has `approvers`. This is a list of addresses, or text with commas or spaces between them. An expression can give either one:
+
+```json
+{ "title": "Release", "approvers": "{{trigger.payload.reviewers}}", "reasonRequiredOn": "reject" }
+```
+
+An approver also needs `WRITE`. If the setting has a value but gives no address, for example because the expression is empty, the step fails. If such a step waits since an earlier version, nobody can decide it, so cancel the run. `reasonRequiredOn` is `none`, `reject` or `both`, and any other value counts as `none`.
+
 ### Workflow limits and addresses
 
 `workflowLimits` in the Switchboard settings holds the limits. The TypeScript names set the same values:
