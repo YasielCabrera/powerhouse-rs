@@ -164,7 +164,7 @@ export default function configure() {
 }
 ```
 
-Everyone who can open the page can then use these controls on their own local store. The callback does not change permissions on a server.
+Everyone who can open the page can then use these controls on their own local store. The callback does not change permissions on a server. The database tab of the inspector shows no tables, because the Rust store does not have the schema of the TypeScript Reactor.
 
 ### When the workspace does not open
 

@@ -68,6 +68,7 @@ try {
   const old = await tab();
   await boot(old, "releases", "one");
   const info = await old.evaluate(() => session.admin("info"));
+  assert.equal(typeof info.featureFlags, "string");
   const id = await create(old);
   // The worker accepted this write and still waits for its approval.
   await old.evaluate((id) => {
