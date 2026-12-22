@@ -26,6 +26,7 @@ const NO_CONNECTION: Gets = Error("no connection with this identifier");
 /// Without a token, without a grant, with READ, with WRITE, administrator.
 type Row = (&'static str, &'static str, [Gets; 5]);
 const PUBLIC: [Gets; 5] = [Data; 5];
+const IDENTITY: [Gets; 5] = [Nothing, Data, Data, Data, Data];
 const SIGNED_IN: [Gets; 5] = [ANONYMOUS, Data, Data, Data, Data];
 const LIST: [Gets; 5] = [ANONYMOUS, Nothing, Data, Data, Data];
 const READ: [Gets; 5] = [ANONYMOUS, NO_FLOW, Data, Data, Data];
@@ -36,8 +37,8 @@ const RUN: [Gets; 5] = [ANONYMOUS, NO_RUN, FORBIDDEN, Data, Data];
 const QUERIES: &[Row] = &[
     ("health", "health", PUBLIC),
     ("authEnforcement", "authEnforcement", PUBLIC),
-    ("reactorIdentity", "reactorIdentity{key address}", PUBLIC),
-    ("authConditions", "authConditions", PUBLIC),
+    ("reactorIdentity", "reactorIdentity{key address}", IDENTITY),
+    ("authConditions", "authConditions", IDENTITY),
     ("host", "host{id label}", SIGNED_IN),
     ("pieceCatalog", "pieceCatalog", SIGNED_IN),
     ("pieceActions", "pieceActions(packageName:$core)", SIGNED_IN),
