@@ -24,7 +24,7 @@ const sb = await load("clis/ph-run/dist/runners/switchboard.mjs");
 const web = await load("clis/ph-run/dist/runners/connect.mjs");
 const root = mkdtempSync(join(tmpdir(), "ph-record-"));
 const data = join(root, "profile");
-const bin = resolve("target/debug/ph");
+const bin = resolve("target/debug/ph-rs");
 const env = { ...process.env, PH_USER_DATA_DIR: data };
 delete env.PH_DATA_DIR;
 const args = { cwd: root, env, encoding: "utf8", timeout: 30000 };
@@ -62,7 +62,7 @@ async function launch(host, ...extra) {
   const output = await Promise.race([
     once(lines, "line", { signal: timer }).then(([s]) => JSON.parse(s)),
     exited.then((exit) => {
-      throw Error("ph run exited " + JSON.stringify(exit) + " " + errors);
+      throw Error("ph-rs run exited " + JSON.stringify(exit) + " " + errors);
     }),
   ]);
   const { record, url } = output;

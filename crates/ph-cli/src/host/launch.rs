@@ -171,7 +171,7 @@ impl Run {
     async fn start_mode(&self, options: &crate::Options, dev: Option<&Dev>) -> Result<()> {
         ensure!(
             options.config.is_none() && options.switchboard_config.is_none(),
-            "ph run uses the selected host configuration"
+            "ph-rs run uses the selected host configuration"
         );
         let (export, deployment) = self.load()?;
         let root = self.control.base()?;

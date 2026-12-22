@@ -19,7 +19,7 @@ const target = resolve("target"),
 const env = { ...process.env, CARGO_TARGET_DIR: target };
 const ph = (...args) =>
   JSON.parse(
-    execFileSync(join(target, "debug/ph"), args, {
+    execFileSync(join(target, "debug/ph-rs"), args, {
       env,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "inherit"],

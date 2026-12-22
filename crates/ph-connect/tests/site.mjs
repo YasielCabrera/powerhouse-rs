@@ -35,7 +35,7 @@ for (const key of Object.keys(env)) {
 }
 const cli = (root, ...args) =>
   JSON.parse(
-    execFileSync("target/debug/ph", ["--data-dir", root, ...args], {
+    execFileSync("target/debug/ph-rs", ["--data-dir", root, ...args], {
       env: shellEnv(args),
       stdio: ["pipe", "pipe", "pipe"],
       input: args.includes("--password-stdin")
@@ -50,10 +50,14 @@ function shellEnv(args) {
   const shell = process.argv[process.argv.indexOf("--shell") + 1];
   const { PH_TS_SOURCE: _, ...isolated } = env;
   const info = JSON.parse(
-    execFileSync("target/debug/ph", ["connect", "inspect", "--shell", shell], {
-      env: isolated,
-      encoding: "utf8",
-    }),
+    execFileSync(
+      "target/debug/ph-rs",
+      ["connect", "inspect", "--shell", shell],
+      {
+        env: isolated,
+        encoding: "utf8",
+      },
+    ),
   );
   return {
     ...isolated,

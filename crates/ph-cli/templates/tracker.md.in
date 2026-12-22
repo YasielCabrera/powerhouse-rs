@@ -32,14 +32,14 @@ query Work {
 ## Open the board in Connect
 
 This project includes a Rust browser editor in `web/`. Run the next commands
-from this project with the SDK's `ph` on your path. The SDK needs its locked
+from this project with the SDK's `ph-rs` on your path. The SDK needs its locked
 npm dependencies, `wasm32-unknown-unknown` and the matching `wasm-bindgen` CLI.
 Set `PH_CONNECT_SHELL` and `PH_CONNECT_SHELL_SHA256` to a trusted Connect shell
 archive and its digest, or set `PH_TS_SOURCE` to a prepared TypeScript checkout.
 Stop the previous server before opening the same data directory.
 
 ```sh
-ph connect build . -o target/site.zip
+ph-rs connect build . -o target/site.zip
 cargo run --bin service -- --data-dir .server --starter --connect target/site.zip
 ```
 
@@ -66,11 +66,11 @@ The output `target/wasm32-unknown-unknown/release/@CRATE@.wasm` loads through
 `loadRustModel` in the SDK's `crates/ph-model-wasm/js/model.mjs`. TypeScript
 and Rust peers must both register the model before synchronizing a drive.
 
-Use the SDK's `ph` binary to prepare an installable package with typed
+Use the SDK's `ph-rs` binary to prepare an installable package with typed
 actions and the checked board behavior. This command writes a new directory.
 
 ```sh
-ph package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
+ph-rs package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
   dist/board --name @PROJECT@ --version 0.1.0 --case cases/board.json
 npm pack ./dist/board
 ```

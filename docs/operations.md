@@ -27,7 +27,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 | `/metrics`, `/operations`, `/admin` | Metrics, JSON status and operator console if enabled |
 | `/api/{package}/…`, `/webhooks/{token}` | Registered HTTP handlers and webhook receivers |
 
-`--check` opens the store, loads configured packages and prepares the application without accepting HTTP traffic. It can initialize a new store and execute trusted package code. Use `ph package verify` to check files offline. Stop a running server with Ctrl-C or SIGTERM. Allow the configured drain interval for tasks and requests to finish.
+`--check` opens the store, loads configured packages and prepares the application without accepting HTTP traffic. It can initialize a new store and execute trusted package code. Use `ph-rs package verify` to check files offline. Stop a running server with Ctrl-C or SIGTERM. Allow the configured drain interval for tasks and requests to finish.
 
 ## Run a host
 
@@ -36,43 +36,43 @@ Use a `ph-host-export` version 1 JSON file to transfer a host definition without
 ```sh
 export PROJECT=/absolute/path/to/my-project
 export PH_TS_SOURCE=/absolute/path/to/prepared/powerhouse-cf
-ph host export desktop --project "$PROJECT" -o desktop.json
-ph host inspect desktop.json --project-root "$PROJECT"
-ph host import desktop.json --project-root "$PROJECT" \
+ph-rs host export desktop --project "$PROJECT" -o desktop.json
+ph-rs host inspect desktop.json --project-root "$PROJECT"
+ph-rs host import desktop.json --project-root "$PROJECT" \
   --user-data "$PWD/profiles" -o deployment
 ```
 
-Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--variables settings.json` for explicit token values and `--outputs producers.json` for consumer inputs. Treat values included in a browser configuration as public. `ph host resolve expression.json` resolves a token template independently. Imported declarations do not install packages. Bind approved code-first versions with `--package`.
+Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--variables settings.json` for explicit token values and `--outputs producers.json` for consumer inputs. Treat values included in a browser configuration as public. `ph-rs host resolve expression.json` resolves a token template independently. Imported declarations do not install packages. Bind approved code-first versions with `--package`.
 
 To start the host directly, provide the JSON export or substitute the host name in its trusted project. Use `--connect site.zip --connect-sha256 HEX` for a prebuilt site or `--app PATH` to compile the host's Connect member. The [reusable shell](connect.md#reuse-the-connect-shell) also works here. Leave both options off for a server without a site. A compound host shares one HTTP origin.
 
 ```sh
-ph run desktop.json --project "$PROJECT" --user-data "$PWD/profiles" --check
-ph run desktop.json --project "$PROJECT" --user-data "$PWD/profiles" --port 6411
+ph-rs run desktop.json --project "$PROJECT" --user-data "$PWD/profiles" --check
+ph-rs run desktop.json --project "$PROJECT" --user-data "$PWD/profiles" --port 6411
 ```
 
 In a second terminal with the same variables and working directory run the next two commands. The host name in the stop request is the name inside the export.
 
 ```sh
-ph ps --project "$PROJECT" --user-data "$PWD/profiles"
-ph stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
+ph-rs ps --project "$PROJECT" --user-data "$PWD/profiles"
+ph-rs stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
 ```
 
-The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. Use [`ph dev` and `ph build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
+The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph-rs ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. Use [`ph-rs dev` and `ph-rs build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
 
 ## Enroll a client and synchronize a private drive
 
-Run this rehearsal in an empty directory with `ph` and `ph-switchboard` on your path. Use a fresh development wallet. The server remains local and only this wallet is an administrator. Read [the executable scenario](../interop/deployment.mjs) for a version with dynamic ports, denial cases and a large attachment.
+Run this rehearsal in an empty directory with `ph-rs` and `ph-switchboard` on your path. Use a fresh development wallet. The server remains local and only this wallet is an administrator. Read [the executable scenario](../interop/deployment.mjs) for a version with dynamic ports, denial cases and a large attachment.
 
 ```sh
 umask 077
-ph --data-dir client identity create
-ph --data-dir client identity credential > client.json
-ph --data-dir server identity grant client.json
-ph --data-dir server drive create Workspace
+ph-rs --data-dir client identity create
+ph-rs --data-dir client identity credential > client.json
+ph-rs --data-dir server identity grant client.json
+ph-rs --data-dir server drive create Workspace
 ```
 
-`identity create` prompts for a new keystore password. Record `account.address` and `account.appKey` from the first command and `header.id` from the last one. Never send the wallet file or password to the server. To use an existing wallet, run `ph --data-dir client identity login --wallet /private/path/wallet.json`. To accept a delegation signed elsewhere for this application DID, use `identity bind credential.json`.
+`identity create` prompts for a new keystore password. Record `account.address` and `account.appKey` from the first command and `header.id` from the last one. Never send the wallet file or password to the server. To use an existing wallet, run `ph-rs --data-dir client identity login --wallet /private/path/wallet.json`. To accept a delegation signed elsewhere for this application DID, use `identity bind credential.json`.
 
 Save the following as `team.json`. Replace the placeholder address with the wallet address, including `0x`.
 
@@ -99,18 +99,18 @@ In a second terminal, select the drive ID recorded above. Use absolute paths for
 
 ```sh
 export DRIVE='<drive ID>'
-ph --data-dir client sync --channel team --authenticated --audience team-server \
+ph-rs --data-dir client sync --channel team --authenticated --audience team-server \
   "http://127.0.0.1:4001/team/d/$DRIVE"
-ph --data-dir client create lab/sprint "Release" --drive "$DRIVE"
-ph --data-dir client sync --channel team --authenticated --audience team-server \
+ph-rs --data-dir client create lab/sprint "Release" --drive "$DRIVE"
+ph-rs --data-dir client sync --channel team --authenticated --audience team-server \
   "http://127.0.0.1:4001/team/d/$DRIVE"
-ph --data-dir client channels
-ph --data-dir client doctor
+ph-rs --data-dir client channels
+ph-rs --data-dir client doctor
 ```
 
 The two syncs surround a local write. The client can close between calls. Reuse the channel for the same identity, endpoint and collection. Use a new ID when changing the endpoint. To automate ongoing replication, add a `peers` array to a **separate** Switchboard with its own profile, trusted key and grants. A peer takes `id`, `url`, `drive`, `branch`, `authenticated`, `audience`, `intervalMs` and optional `documents` and `scopes` filters. Use the full `/graphql/r` URL with a canonical drive ID. Empty filters include all authorized documents or scopes in the collection.
 
-Run `ph --data-dir client token --audience team-server` for a short-lived GraphiQL credential. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
+Run `ph-rs --data-dir client token --audience team-server` for a short-lived GraphiQL credential. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
 
 ### Choose the trust boundary
 
@@ -124,7 +124,7 @@ For a self-hosted development authority, set `node.renownDirectory` to an object
 
 ## Match peer behavior
 
-Use `ph host protocol protocol.json` with the contents of `node.protocol` to validate a host's declaration and print its fingerprint. A fleet enabling all document features can start with this file.
+Use `ph-rs host protocol protocol.json` with the contents of `node.protocol` to validate a host's declaration and print its fingerprint. A fleet enabling all document features can start with this file.
 
 ```json
 {
@@ -142,18 +142,18 @@ Use `ph host protocol protocol.json` with the contents of `node.protocol` to val
 
 A Rust profile with `featureFlags` omitted enables the four document features. Explicit `featureFlags: {}` uses the TypeScript defaults of false for the four features. This port requires v2 signatures and base reducer 3 with undo V3. Set all the values intentionally. Compare with the peer's protocol, model inventory and replay cases before accepting traffic. Stored profiles pin the selected behavior. A mismatched fingerprint needs an explicit migration or an isolated replacement, never a silent change during restart. See [protocol validation](../crates/ph-reactor/src/protocol.rs).
 
-A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` seeds a drive once. The runtime keeps its receipt across restarts. The configured slug, ID and model selection determine whether a declaration can join an existing collection. Use `ph access --help` for scope grants and group controls. With `ph delete ID`, `--cascade` follows the `child` relationship. `--cascade-files` also follows drive membership. Other incoming references, including unreadable parents, prevent an apparent orphan from being deleted by cascade. Review the deletion plan through the SDK before choosing propagation. `--keep-slug` preserves the document's slug. Soft deletion and a signed privacy purge have different recovery properties.
+A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` seeds a drive once. The runtime keeps its receipt across restarts. The configured slug, ID and model selection determine whether a declaration can join an existing collection. Use `ph-rs access --help` for scope grants and group controls. With `ph-rs delete ID`, `--cascade` follows the `child` relationship. `--cascade-files` also follows drive membership. Other incoming references, including unreadable parents, prevent an apparent orphan from being deleted by cascade. Review the deletion plan through the SDK before choosing propagation. `--keep-slug` preserves the document's slug. Soft deletion and a signed privacy purge have different recovery properties.
 
 ## Configuration and services
 
-`ph --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file. Environment settings override file settings, then command-line options win. Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
+`ph-rs --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file. Environment settings override file settings, then command-line options win. Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
 
 * Default persistent storage is SQLite. For PostgreSQL set `node.postgresEnv` to the **name** of an environment variable holding the connection URL. Switchboard also recognizes `PH_REACTOR_DATABASE_URL` and `PH_SWITCHBOARD_DATABASE_URL`. Keep `node.dataDir` private and durable on both backends. The data directory still contains identity and other deployment state.
 * `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer.
 * `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. Disable `node.examples` for non-demo profiles. `node.systemModels` enables the code-first Reactor drive and group. The separate `node.documentDrive` family is opt-in. Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. Set `server.origins` to explicit browser origins without paths. Only enable `trustForwardedHeaders` behind a trusted proxy that replaces incoming headers.
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
-* The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+* The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
 ### Execution and service settings
 
@@ -259,8 +259,8 @@ A workflow webhook needs a signature or token scheme. For a sender that supports
 Stop the profile's writer. Keep all configuration, model packages and credentials needed to replay its history available. Use a private directory outside version control. With `team.json` from above, create a new snapshot directory.
 
 ```sh
-ph --switchboard-config team.json doctor
-ph --switchboard-config team.json backup ./snapshot
+ph-rs --switchboard-config team.json doctor
+ph-rs --switchboard-config team.json backup ./snapshot
 ```
 
 The snapshot holds `manifest.json`, the logical store in `store.json` and all available attachment objects. The command streams and verifies bytes even for configured S3 or external file directories. A missing or corrupt object fails the operation. Treat the entire snapshot as sensitive. Checksums detect accidental corruption. Authenticate and protect the archive independently.
@@ -271,8 +271,8 @@ The snapshot holds `manifest.json`, the logical store in `store.json` and all av
 4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. Old backups may contain data since purged. Apply current erasure records before restoring access.
 
 ```sh
-ph --switchboard-config recovery.json restore ./snapshot
-ph --switchboard-config recovery.json doctor
+ph-rs --switchboard-config recovery.json restore ./snapshot
+ph-rs --switchboard-config recovery.json doctor
 ph-switchboard --config recovery.json --check
 ```
 

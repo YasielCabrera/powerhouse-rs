@@ -126,7 +126,7 @@ pub fn prepare(manifests: &[PathBuf], wasm: &[PathBuf], dir: &Path) -> Result<Ap
                     models.push(json!({"wasm":true,"path":target}));
                 }
                 Binding::Node { export, args, .. } => {
-                    let file=browser.remove(&i).with_context(||format!("import {} with ph package import --connect to include its browser models",pkg.name))?;
+                    let file=browser.remove(&i).with_context(||format!("import {} with ph-rs package import --connect to include its browser models",pkg.name))?;
                     models.push(json!({"path":file,"export":export,"args":args}));
                 }
                 _ => bail!(

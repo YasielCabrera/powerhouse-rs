@@ -55,7 +55,7 @@ const run = (program, args, input) =>
   );
 const ph = (profile, ...args) =>
   run(
-    "ph",
+    "ph-rs",
     ["--data-dir", file(profile), ...args],
     args.includes("--password-stdin") ? pass : undefined,
   );
@@ -209,7 +209,7 @@ try {
   assert.equal(server("get", child).header.name, "Release");
   assert(server("drive", "list", drive).some((item) => item.id === child));
   const admin = (...args) =>
-    run("ph", ["--switchboard-config", config, ...args]);
+    run("ph-rs", ["--switchboard-config", config, ...args]);
   const snapshot = admin("backup", file("backup"));
   assert.equal(snapshot.includesApplicationKey, false);
   assert.equal(snapshot.attachments, 1);

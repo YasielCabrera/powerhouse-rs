@@ -9,14 +9,14 @@ From the SDK checkout, build the CLI once. Keep it on the current shell's path.
 ```sh
 cargo build --locked -p ph-cli
 export PATH="$PWD/target/debug:$PATH"
-ph new ../team-notes
+ph-rs new ../team-notes
 cd ../team-notes
 cargo test --all-features
 cargo run -- "Design review"
 cargo run --features desktop --bin desktop
 ```
 
-Choose a new lowercase project name. Use `ph new ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest pins paths to the SDK. Keep the SDK revision alongside your application's lockfile and adjust the paths when moving machines.
+Choose a new lowercase project name. Use `ph-rs new ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest pins paths to the SDK. Keep the SDK revision alongside your application's lockfile and adjust the paths when moving machines.
 
 The first command-line edit creates a note. Later runs edit the same note. The desktop opens the same SQLite profile in `.notes`, so quit the command-line app before launching it. Open the note, change the text, pin it, then undo and redo. The server has its own `.server` profile. To synchronize notes, create a drive and work inside it. An unlinked document stays outside the drive collection.
 
@@ -33,14 +33,14 @@ The first command-line edit creates a note. Later runs edit the same note. The d
 
 ### Add to an existing project
 
-`ph generate` adds one module to the project in the current directory. Pass `--project PATH` to work elsewhere.
+`ph-rs generate` adds one module to the project in the current directory. Pass `--project PATH` to work elsewhere.
 
 ```sh
-ph generate model task
-ph generate editor task --model task
-ph generate web-editor task --model task
-ph generate subgraph task-stats --model task
-ph generate processor task-index --model task
+ph-rs generate model task
+ph-rs generate editor task --model task
+ph-rs generate web-editor task --model task
+ph-rs generate subgraph task-stats --model task
+ph-rs generate processor task-index --model task
 cargo test --all-features
 ```
 
@@ -52,9 +52,9 @@ cargo test --all-features
 | `subgraph` | A count of the documents the caller can read, with a server test |
 | `processor` | One stored row per document, with a test that runs it in a server |
 
-Every kind has its own directory in `src`, except `web-editor`, which writes to the `web` crate. The `mod.rs` there is an index of the files beside it, and the binaries install the whole index. The command never overwrites a module. It also refuses to change an index without its first-line marker, so a hand-written index stays yours. Run `ph generate index` after you delete or rename a module.
+Every kind has its own directory in `src`, except `web-editor`, which writes to the `web` crate. The `mod.rs` there is an index of the files beside it, and the binaries install the whole index. The command never overwrites a module. It also refuses to change an index without its first-line marker, so a hand-written index stays yours. Run `ph-rs generate index` after you delete or rename a module.
 
-`--model` can be left out while the project has one model. The `editor` kind covers the native desktop app and `web-editor` covers Connect. A model needs one of each to open in both. The index in `web/src/editors` calls `export_editors!`. If your `web/src/lib.rs` already calls it, the command refuses to add a second call. A tracker project starts without these directories. The first `ph generate` there creates one and prints the line to add to `src/lib.rs`.
+`--model` can be left out while the project has one model. The `editor` kind covers the native desktop app and `web-editor` covers Connect. A model needs one of each to open in both. The index in `web/src/editors` calls `export_editors!`. If your `web/src/lib.rs` already calls it, the command refuses to add a second call. A tracker project starts without these directories. The first `ph-rs generate` there creates one and prints the line to add to `src/lib.rs`.
 
 ## Model an edit
 
@@ -149,7 +149,7 @@ For a smaller application, implement `ph_desktop::Editor`, register a factory wi
 For a custom window, create a tracker project from the SDK checkout.
 
 ```sh
-ph new --template tracker ../team-planner
+ph-rs new --template tracker ../team-planner
 cd ../team-planner
 cargo test --all-features
 cargo run --bin team-planner-service -- --data-dir .server --starter

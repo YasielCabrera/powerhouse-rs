@@ -11,14 +11,14 @@ For the server run `cargo run --features server --bin switchboard`. It listens o
 ## Add a module
 
 ```sh
-ph generate model task
-ph generate editor task --model task
-ph generate subgraph task-stats --model task
-ph generate processor task-index --model task
+ph-rs generate model task
+ph-rs generate editor task --model task
+ph-rs generate subgraph task-stats --model task
+ph-rs generate processor task-index --model task
 cargo test --all-features
 ```
 
-Each command adds working code to the matching directory in `src` and refreshes the `mod.rs` index there. The binaries install every indexed module, so the desktop app and the server include it in the next build. Existing files are never overwritten. After you delete or rename a module by hand, run `ph generate index`.
+Each command adds working code to the matching directory in `src` and refreshes the `mod.rs` index there. The binaries install every indexed module, so the desktop app and the server include it in the next build. Existing files are never overwritten. After you delete or rename a module by hand, run `ph-rs generate index`.
 
 ## Change the application
 
@@ -37,7 +37,7 @@ In the native editor, **Count notes** queries `NoteStats` on the open local data
 Install the SDK’s Node dependencies, the `wasm32-unknown-unknown` target and the matching `wasm-bindgen-cli`. Set `PH_TS_SOURCE` to the prepared TypeScript checkout containing Connect. Run these commands from this project after `cargo test` has created the lockfile.
 
 ```sh
-ph connect build . -o site.zip
+ph-rs connect build . -o site.zip
 PH_CONNECT_BUNDLE=site.zip cargo run --features server --bin switchboard
 ```
 
@@ -45,10 +45,10 @@ Open the root URL to create a local drive and note. To share an existing drive o
 
 ## Distribute the model
 
-With the SDK's `ph` executable on your path, run this after the Wasm build.
+With the SDK's `ph-rs` executable on your path, run this after the Wasm build.
 
 ```sh
-ph package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
+ph-rs package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
   dist/notes --name @PROJECT@ --version 0.1.0 --case cases/note.json
 npm pack ./dist/notes
 ```

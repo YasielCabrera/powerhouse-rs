@@ -37,7 +37,7 @@ const invoke = (bin, args, other = {}) =>
     stdio: ["ignore", "pipe", "inherit"],
     ...other,
   });
-const ph = (...args) => JSON.parse(invoke(resolve("target/debug/ph"), args));
+const ph = (...args) => JSON.parse(invoke(resolve("target/debug/ph-rs"), args));
 const run = (bin, ...args) =>
   invoke(bin, args, {
     cwd: root,

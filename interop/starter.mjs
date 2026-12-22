@@ -22,9 +22,9 @@ const exe = (name) =>
 let server, closed;
 try {
   if (!process.env.PH_STARTER_BUILT) {
-    execFileSync(exe("ph"), ["new", project], { stdio: "inherit" });
+    execFileSync(exe("ph-rs"), ["new", project], { stdio: "inherit" });
     const generate = (...args) =>
-      execFileSync(exe("ph"), ["generate", ...args, "--project", project], {
+      execFileSync(exe("ph-rs"), ["generate", ...args, "--project", project], {
         stdio: ["ignore", "ignore", "inherit"],
       });
     generate("model", "sprint-report");
@@ -156,7 +156,7 @@ try {
         count: 1,
       });
     console.log(
-      "PASS ph generate model, native and web editor, subgraph and processor in an existing project",
+      "PASS ph-rs generate model, native and web editor, subgraph and processor in an existing project",
     );
   }
   console.log(

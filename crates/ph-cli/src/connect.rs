@@ -291,7 +291,7 @@ fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
         .join("wasm32-unknown-unknown/release")
         .join(format!("{name}.wasm"))
         .canonicalize()
-        .with_context(|| format!("missing {name}.wasm, run ph connect build without --no-build"))
+        .with_context(|| format!("missing {name}.wasm, run ph-rs connect build without --no-build"))
 }
 
 #[cfg(test)]

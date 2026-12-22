@@ -1,6 +1,6 @@
 //! Add modules to an existing Rust project. Each kind has one directory.
 //! Its `mod.rs` is an index derived from the files beside it, so adding,
-//! removing or renaming a module needs only `ph generate index`.
+//! removing or renaming a module needs only `ph-rs generate index`.
 use crate::{project, scaffold};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MARKER: &str = "// Index of this directory. Maintained by `ph generate`.\n";
+const MARKER: &str = "// Index of this directory. Maintained by `ph-rs generate`.\n";
 
 #[derive(clap::Args)]
 pub struct Generate {
@@ -227,7 +227,7 @@ impl Generate {
                 let library = directory.library(&root);
                 let shown = library.strip_prefix(&root).unwrap_or(&library).display();
                 let source = fs::read_to_string(&library)
-                    .with_context(|| format!("ph generate needs a library in {shown}"))?;
+                    .with_context(|| format!("ph-rs generate needs a library in {shown}"))?;
                 // A crate can export its editors only once.
                 ensure!(
                     !source.contains("export_editors!"),
@@ -332,7 +332,7 @@ fn select(root: &Path, requested: Option<&str>) -> Result<String> {
     match (requested, models.as_slice()) {
         (Some(name), _) if models.contains(&name) => Ok(name),
         (None, [only]) => Ok(only.clone()),
-        (_, []) => bail!("add a model first with `ph generate model NAME`"),
+        (_, []) => bail!("add a model first with `ph-rs generate model NAME`"),
         _ => bail!("choose --model from {}", models.join(", ")),
     }
 }
@@ -342,7 +342,7 @@ fn check(path: &Path) -> Result<()> {
     if path.try_exists()? {
         ensure!(
             fs::read_to_string(path)?.starts_with(MARKER),
-            "{} has no ph generate marker. Register the module there yourself",
+            "{} has no ph-rs generate marker. Register the module there yourself",
             path.display()
         );
     }

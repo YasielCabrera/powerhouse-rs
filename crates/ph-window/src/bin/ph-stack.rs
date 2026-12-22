@@ -16,7 +16,7 @@ use std::{
 
 fn staged() -> Result<(Application, PathBuf, u16, bool)> {
     let app: Application = serde_json::from_str(
-        option_env!("PH_DESKTOP_BUNDLE").context("ph-stack requires ph build --tauri")?,
+        option_env!("PH_DESKTOP_BUNDLE").context("ph-stack requires ph-rs build --tauri")?,
     )?;
     app.validate()?;
     let root = env::current_dir()?.canonicalize()?;

@@ -41,7 +41,7 @@ const env = Object.fromEntries(
       k === "PH_TS_SOURCE",
   ),
 );
-const bin = resolve("target/debug/ph");
+const bin = resolve("target/debug/ph-rs");
 const ph = (...args) =>
   JSON.parse(
     execFileSync(bin, args, { encoding: "utf8", env, timeout: 30000 }),

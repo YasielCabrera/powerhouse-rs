@@ -1,5 +1,5 @@
 //! One library for the desktop app, the server and the Wasm package.
-//! `ph generate` adds modules and keeps the index in each directory current.
+//! `ph-rs generate` adds modules and keeps the index in each directory current.
 pub mod models;
 
 #[cfg(feature = "desktop")]

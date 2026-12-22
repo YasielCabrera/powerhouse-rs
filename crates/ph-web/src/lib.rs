@@ -186,7 +186,7 @@ pub fn render<C: BaseComponent<Properties = EditorProps> + 'static>(
 /// Export one or more Yew components from a `cdylib` using wasm-bindgen.
 /// Each tuple is `(component, document_type, editor_id, display_name)`.
 /// Everything after the component is a constant string.
-/// `ph connect build` checks the document types against the app's model inventory.
+/// `ph-rs connect build` checks the document types against the app's model inventory.
 #[macro_export]
 macro_rules! export_editors {
     ($(($view:ty, $kind:expr, $id:expr, $name:expr)),+ $(,)?) => {

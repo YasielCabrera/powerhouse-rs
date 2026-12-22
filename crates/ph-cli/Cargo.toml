@@ -37,5 +37,5 @@ resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["ico","png"] }
 
 [[bin]]
-name = "ph"
+name = "ph-rs"
 path = "src/main.rs"

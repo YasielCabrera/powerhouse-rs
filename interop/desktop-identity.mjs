@@ -9,7 +9,7 @@ import { verifyCredentialSignature } from "@renown/sdk";
 const root = process.env.PH_TS_SOURCE;
 assert(root, "set PH_TS_SOURCE to a Powerhouse TypeScript checkout");
 const dir = await mkdtemp(resolve("target/desktop-identity-"));
-const ph = resolve("target/debug/ph");
+const ph = resolve("target/debug/ph-rs");
 const secret = randomUUID() + " Æ";
 function command(data, ...args) {
   const password = args.at(-1) === "--password-stdin";

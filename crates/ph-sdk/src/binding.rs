@@ -1,5 +1,5 @@
 //! Versioned bindings for code-first applications. These interfaces can be
-//! implemented by hand or generated from an approved model with ph bindings.
+//! implemented by hand or generated from an approved model with ph-rs bindings.
 use crate::{
     Action, Client, Creation, DispatchOutcome, Document, DocumentKey, GLOBAL, LOCAL, WriteHandle,
 };

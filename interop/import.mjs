@@ -25,7 +25,7 @@ const source = await mkdtemp(resolve("target/import-"));
 let cwd = source;
 const standalone = process.argv.includes("--standalone");
 const discover = process.argv.includes("--discover");
-const ph = resolve("target/debug/ph");
+const ph = resolve("target/debug/ph-rs");
 const root = join(cwd, "node_modules/@sample/studio");
 const exec = (...args) =>
   run(ph, ["package", ...args], {
