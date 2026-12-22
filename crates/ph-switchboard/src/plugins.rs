@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -40,6 +41,9 @@ pub struct Options {
     pub metrics: bool,
     pub analytics: bool,
     pub packages: Vec<String>,
+    /// The project file, which need not exist. A plugin finds the project by
+    /// it, because its own process runs in the folder of its package.
+    pub config_file: PathBuf,
 }
 
 pub struct ContextView<'a> {
@@ -213,6 +217,7 @@ impl Pipeline {
             metrics: config.server.metrics,
             analytics: config.analytics,
             packages: digests.keys().cloned().collect(),
+            config_file: std::env::current_dir()?.join(super::config::PROJECT_FILE),
         };
         let mut pipeline = Self {
             entries,
@@ -244,7 +249,7 @@ impl Pipeline {
         self.composition.order.iter().map(|i| &self.entries[*i])
     }
     async fn transform(&mut self, config: &mut Config, embedded: Option<&Runtime>) -> Result<()> {
-        let packages = self.options.packages.clone();
+        let before = self.options.clone();
         for index in &self.composition.order {
             let entry = &self.entries[*index];
             entry.initialized.store(true, Ordering::Release);
@@ -274,8 +279,12 @@ impl Pipeline {
             }
         }
         ensure!(
-            self.options.packages == packages,
+            self.options.packages == before.packages,
             "plugins may only use previously approved packages"
+        );
+        ensure!(
+            self.options.config_file == before.config_file,
+            "plugins cannot change the project file"
         );
         self.server["port"] = json!(self.options.port);
         config.server.port = self.options.port;
@@ -359,10 +368,11 @@ impl Pipeline {
         Ok(())
     }
     pub async fn ready(&self, host: &Host) -> Result<Vec<PluginServices>> {
-        self.observe(Hook::OnHttpMounting).await?;
+        // The hooks from here on can read the authorization settings.
         self.host
             .set(host.clone())
             .map_err(|_| anyhow::anyhow!("plugin host already running"))?;
+        self.observe(Hook::OnHttpMounting).await?;
         self.observe(Hook::OnReactorReady).await?;
         self.observe(Hook::OnSubgraphsRegistering).await?;
         let mut services = Vec::new();
@@ -390,7 +400,12 @@ impl Pipeline {
                 let context = host.map(|h| h.request(Default::default()));
                 plugin
                     .hook(
-                        json!({"hook":hook,"options":self.options,"server":self.server}),
+                        json!({
+                            "hook":hook,
+                            "options":self.options,
+                            "server":self.server,
+                            "requireAuthenticatedCaller":host.map(Host::requires_identity)
+                        }),
                         context.as_ref(),
                     )
                     .await

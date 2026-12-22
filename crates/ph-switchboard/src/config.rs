@@ -13,6 +13,7 @@
 use anyhow::{Context, Result, ensure};
 mod environment;
 mod project;
+pub(crate) use project::FILE as PROJECT_FILE;
 #[cfg(test)]
 mod tests;
 use clap::Parser;

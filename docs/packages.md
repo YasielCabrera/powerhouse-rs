@@ -210,14 +210,19 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | `db`, `document` | Not supported. `document` is `undefined` and gives no error, as in TypeScript, where no request sets it |
 | **Context of a host plugin** | |
 | `contributions`, `serverPort`, `logger` | As in TypeScript. See [logs](#environment-logs-and-limits) |
-| `options` | `port`, `enableDocumentModelSubgraphs`, `mcp`, `inspection`, `metrics`, `analytics` and `packages`. Other members are not supported |
+| `options` | `port`, `enableDocumentModelSubgraphs`, `mcp`, `inspection`, `metrics`, `analytics`, `packages` and `configFile`. A plugin cannot change the last two. Other members are not supported |
 | `config` | `features` only. Other members are not supported |
 | `client`, `read`, `write`, `reactorClientModule`, `lateSubgraphs` | From `onReactorReady`. `reactorClientModule` has only `client`, `read` and `write` |
 | `relationalDb`, `analyticsStore`, `attachments`, `http` | From `onReactorReady`, as for a subgraph. TypeScript does not have them here |
-| `graphqlManager` | `registerSubgraph` and `registerSubgraphInstance` on the default graph. The graph name `"graphql"` is not supported yet. Other members are not supported |
-| `api.app`, `api.http` | Routes of the package, from `onHttpMounting` |
-| `api.authorizationService`, `api.graphqlManager`, `api.relationalDb`, `api.readableDocuments`, `api.readiness`, `renown` | Not supported yet |
-| Other members of `api` | Not supported |
+| `graphqlManager` | `registerSubgraph` and `registerSubgraphInstance`, until the end of `onSubgraphsRegistering`. The server has one graph: omit the graph name or use `"graphql"`. Another name and a core subgraph are errors. Other members are not supported |
+| `api` | From `onHttpMounting`, with the members below. Other members are not supported |
+| `api.app`, `api.http` | Routes of the package |
+| `api.graphqlManager`, `api.relationalDb` | As `graphqlManager` and `relationalDb` above |
+| `api.requireAuthenticatedCaller` | `true` if the server refuses a request without a verified caller |
+| `api.authorizationService`, `api.readableDocuments` | As for a subgraph. In a hook, only `authorizationService.config` works, because a hook has no caller |
+| `api.authService` | Always set, because the server verifies every bearer. The use of a member is an error. Read `user` in the context of a resolver |
+| `api.readiness` | `isReady()`, which is `true` when the `onDrivesReady` hook of the plugin has ended. Other members are not supported |
+| `renown` | Not supported |
 | `attachmentService`, `privacyConfig`, `privacy`, `workflows`, `workflowsOrchestration`, `workflowsRetry` | Not supported |
 
 #### Decide who can read your data
@@ -340,6 +345,8 @@ Start Switchboard with `--package target/http-piece/powerhouse.json`. A step sel
 Some actions have fields that depend on other fields, such as the body of an HTTP request. Put the resolved fields in the step's `propertySettings`. The engine uses them to refuse a missing required field and to open the files of a form upload. The [engine tests](../crates/ph-workflow/tests/activepieces.rs) and [server test](../crates/ph-switchboard/tests/workflow_pieces.rs) run five published packages. [Workflow limits and addresses](operations.md#workflow-limits-and-addresses) covers network access.
 
 ### Mount a lifecycle plugin
+
+A plugin runs in the folder of its package. `ctx.options.configFile` is the path of `powerhouse.config.json` in the working directory of the server, also if the file does not exist. Use its folder to find the project. The [plugin tests](../crates/ph-switchboard/tests/package_plugin.rs) register a subgraph and read the authorization settings, and a [check with the official Portle plugin](../interop/portle.mjs) does so with the published source.
 
 For a trusted plugin with a `default` export, use `ph-rs package import SOURCE OUTPUT --no-models --plugin default` or choose a named export and configuration in a recipe. Use `hostPlugins` in Switchboard settings to select registered modules and override their configuration. An empty list disables package plugins. If the list is absent, the host activates the statically approved plugin exports.
 

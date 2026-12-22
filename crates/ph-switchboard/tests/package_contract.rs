@@ -79,10 +79,16 @@ async fn an_unsupported_member_is_named() -> Result<()> {
         ),
         (
             "plugin",
-            "ctx.api.authorizationService",
-            "ctx.api.authorizationService",
+            "ctx.api.authService.verifyBearer",
+            "ctx.api.authService",
+        ),
+        (
+            "plugin",
+            "ctx.api.readiness.markReady",
+            "ctx.api.readiness.markReady",
         ),
         ("plugin", "ctx.api.httpServer", "ctx.api.httpServer"),
+        ("plugin", "ctx.api.attachments", "ctx.api.attachments"),
         ("plugin", "ctx.config.auth", "ctx.config.auth"),
         ("plugin", "ctx.options.dbPath", "ctx.options.dbPath"),
         (
@@ -105,6 +111,18 @@ async fn an_unsupported_member_is_named() -> Result<()> {
         ("plugin", "ctx.read.get", "function"),
         ("plugin", "ctx.logger.verbose", "function"),
         ("plugin", "ctx.options.port", "number"),
+        ("plugin", "ctx.options.configFile", "string"),
+        ("plugin", "ctx.api.authService", "object"),
+        ("plugin", "ctx.api.authorizationService.canRead", "function"),
+        (
+            "plugin",
+            "ctx.api.graphqlManager.registerSubgraph",
+            "function",
+        ),
+        ("plugin", "ctx.api.readableDocuments.filterFor", "function"),
+        ("plugin", "ctx.api.readiness.isReady", "function"),
+        ("plugin", "ctx.api.relationalDb", "object"),
+        ("plugin", "ctx.api.requireAuthenticatedCaller", "boolean"),
     ] {
         assert_eq!(ask(field, path).await?, kind, "{path}");
     }
