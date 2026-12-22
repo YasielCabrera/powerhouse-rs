@@ -54,9 +54,14 @@ async fn every_role_of_a_package_reads_only_its_listed_variables() -> Result<()>
             "PROBE_SECRET"
         };
         let names = line["names"].as_array().context("names")?;
-        let expected = ["PATH", "PROBE_JOURNAL", secret];
+        let mut expected = vec!["PATH", "PROBE_JOURNAL", secret];
+        if cfg!(windows) {
+            expected.push("SystemRoot");
+        }
+        // macOS adds this variable to every process.
+        let given = names.iter().filter(|n| **n != "__CF_USER_TEXT_ENCODING");
         let listed = expected.iter().all(|name| names.contains(&json!(name)));
-        ensure!(listed && names.len() == expected.len(), "{line}");
+        ensure!(listed && given.count() == expected.len(), "{line}");
     }
     server.stop()
 }
