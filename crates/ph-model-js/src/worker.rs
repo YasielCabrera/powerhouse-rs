@@ -51,7 +51,7 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub fn start(options: &NodeOptions) -> Result<Self> {
+    pub fn start(options: &NodeOptions, module: Option<&str>) -> Result<Self> {
         let max_frame = options.max_frame_bytes;
         if !(1024..=512 * 1024 * 1024).contains(&max_frame)
             || options.timeout.is_zero()
@@ -60,7 +60,7 @@ impl Worker {
         {
             return Err(ModelError::Invalid("invalid Node resource limits".into()));
         }
-        let child = Command::new(&options.node)
+        let mut child = Command::new(&options.node)
             .arg(format!("--max-old-space-size={}", options.heap_mb))
             .args([
                 "--experimental-import-meta-resolve",
@@ -75,13 +75,23 @@ impl Worker {
             .envs(&options.environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if options.inherit_stderr {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
+            .stderr(options.stderr())
             .spawn()
             .map_err(failure)?;
+        if let Some(mut stderr) = child.stderr.take() {
+            let package = options.package.as_deref().or(module).unwrap_or_default();
+            let mut log = options.forwarder(package, "models");
+            std::thread::Builder::new()
+                .name("ph-model-log".into())
+                .spawn(move || {
+                    let mut bytes = [0; 16 * 1024];
+                    while let Ok(length @ 1..) = stderr.read(&mut bytes) {
+                        log.push(&bytes[..length]);
+                    }
+                    log.finish();
+                })
+                .map_err(failure)?;
+        }
         let (sender, receiver) = mpsc::channel::<Packet>();
         let mut session = Self {
             child,

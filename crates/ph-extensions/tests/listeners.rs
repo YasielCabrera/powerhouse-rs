@@ -69,7 +69,7 @@ async fn package_read_client_receives_scoped_live_changes_in_order() -> Result<(
         entry,
         NodeOptions {
             project_root: root,
-            inherit_stderr: true,
+            output: ph_extensions::Output::Print,
             ..Default::default()
         },
     )

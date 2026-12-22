@@ -41,7 +41,7 @@ fn package(db: Value, processor: bool) -> Result<(tempfile::TempDir, Config)> {
 async fn standalone_package_can_create_a_namespaced_table_at_setup() -> Result<()> {
     let (_tmp, cfg) = package(json!({"database":"memory"}), false)?;
     let mut builder = Builder::new(cfg);
-    builder.javascript.inherit_stderr = true;
+    builder.javascript.output = ph_extensions::Output::Print;
     let app = builder.prepare().await?;
     ensure!(app.api.routes().iter().any(|r| r.ends_with("goals")));
     app.close().await
@@ -104,7 +104,7 @@ async fn check_policy(pg: &support::Cluster, policy: AuthorizationPolicy) -> Res
     }
     let start = || {
         let mut builder = Builder::new(cfg.clone());
-        builder.javascript.inherit_stderr = true;
+        builder.javascript.output = ph_extensions::Output::Print;
         builder
             .javascript
             .environment

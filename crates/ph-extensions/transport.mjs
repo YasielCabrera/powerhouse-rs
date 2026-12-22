@@ -2,6 +2,12 @@
 // wait on its own reply without blocking the pipes or consuming other replies.
 import { Worker, MessageChannel } from "node:worker_threads";
 import { createInterface } from "node:readline";
+import { writeSync } from "node:fs";
+import { inspect } from "node:util";
+// Opening the stream makes writes to it fail instead of wait. The code of the
+// package writes to the same file.
+void process.stderr;
+if (process.report) process.report.excludeEnv = true;
 function run(source) {
   const { port1, port2 } = new MessageChannel();
   const shared = new SharedArrayBuffer(4);
@@ -30,6 +36,12 @@ function run(source) {
     } else worker.postMessage(packet);
   });
   input.on("close", () => worker.terminate());
+  worker.on("error", (error) => {
+    const text = "\n" + inspect(error).slice(0, 65536).replaceAll("\x01", "");
+    try {
+      writeSync(2, text.replaceAll("\n", "\n\x01e") + "\n");
+    } catch {}
+  });
   worker.on("exit", (code) => {
     port1.close();
     input.close();

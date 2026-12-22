@@ -55,7 +55,7 @@ async fn start(cfg: Config) -> Result<Switchboard> {
         ),
     );
     let mut builder = Builder::new(cfg).scope(Scope::new("@sample/native", native));
-    builder.javascript.inherit_stderr = true;
+    builder.javascript.output = ph_extensions::Output::Print;
     builder.start().await
 }
 fn scratch() -> Result<tempfile::TempDir> {

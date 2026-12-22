@@ -2,14 +2,14 @@
 //! A cancelled resolver cannot leave a partial line on the pipe or consume
 //! somebody else's service response. The worker owns no Rust service handles.
 use super::*;
-use ph_model_js::Secrets;
+use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, Secrets};
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
 use std::{
     collections::HashMap,
     sync::{
-        Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        Mutex as StdMutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -37,6 +37,9 @@ pub(super) struct Connection {
     writer: mpsc::Sender<Vec<u8>>,
     stop: CancellationToken,
     ended: CancellationToken,
+    closing: AtomicBool,
+    /// Why the process ended, unless the host closed it.
+    reason: Arc<OnceLock<String>>,
 }
 struct Reply<'a> {
     transport: &'a Connection,
@@ -58,9 +61,14 @@ impl Drop for Reply<'_> {
         // the package to abort its request. Retire unresponsive JS on timeout.
         let id = self.id;
         let message = format!("{{\"id\":{id},\"cancel\":true}}\n").into_bytes();
+        let reason = connection.reason.clone();
+        let stop = connection.stop.clone();
+        let retire = move || {
+            let _ = reason.set("it did not stop a call that the host ended".into());
+            stop.cancel();
+        };
         if connection.writer.try_send(message).is_err() {
-            connection.stop.cancel();
-            return;
+            return retire();
         }
         let routes = connection.routes.clone();
         let stop = connection.stop.clone();
@@ -69,12 +77,12 @@ impl Drop for Reply<'_> {
                 tokio::select! {
                     _=stop.cancelled()=>{},
                     _=tokio::time::sleep(Duration::from_millis(750))=>{
-                        if lock(&routes).contains_key(&id){stop.cancel()}
+                        if lock(&routes).contains_key(&id){retire()}
                     }
                 }
             });
         } else {
-            stop.cancel()
+            retire()
         }
     }
 }
@@ -127,46 +135,94 @@ async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) -> Res
     stdin.shutdown().await?;
     Ok(())
 }
+/// Read all output, so that a full pipe never stops the package.
+async fn forward(mut stderr: ChildStderr, mut log: Forwarder) {
+    let mut bytes = vec![0; 16 * 1024];
+    while let Ok(length @ 1..) = stderr.read(&mut bytes).await {
+        log.push(&bytes[..length]);
+    }
+    log.finish();
+}
+fn describe(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("signal {signal}");
+    }
+    format!("exit code {}", status.code().unwrap_or_default())
+}
+
 impl Connection {
     pub(super) fn spawn(
-        owner: Option<String>,
+        entry: &PackageEntry,
+        options: &NodeOptions,
         mut child: Child,
         stdin: ChildStdin,
         stdout: ChildStdout,
-        limit: usize,
-        secrets: Secrets,
     ) -> Arc<Self> {
+        let owner = entry.package.as_ref().map(|p| p.name.clone());
+        let limit = options.max_frame_bytes;
+        let package = owner.clone().unwrap_or_else(|| entry.specifier.clone());
+        let extension = entry.export.clone();
+        let log = options.forwarder(&package, &extension);
+        let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
         let (writer, rx) = mpsc::channel(32);
         let routes = Routes::default();
         let stop = CancellationToken::new();
         let ended = CancellationToken::new();
-        let data = Self {
+        let reason = Arc::new(OnceLock::new());
+        let data = Arc::new(Self {
             owner,
             limit,
-            secrets,
+            secrets: Secrets::new(&options.environment),
             sequence: AtomicU64::new(0),
             routes: routes.clone(),
             writer,
             stop: stop.clone(),
             ended: ended.clone(),
-        };
+            closing: AtomicBool::new(false),
+            reason: reason.clone(),
+        });
+        let session = Arc::downgrade(&data);
         tokio::spawn(async move {
-            tokio::select! {
-                _=stop.cancelled()=>{},
-                _=child.wait()=>{},
-                result=read(stdout,limit,routes.clone())=>if let Err(error)=result{tracing::debug!(%error,"extension response reader stopped");},
-                result=write(stdin,rx)=>if let Err(error)=result{tracing::debug!(%error,"extension request writer stopped");},
-            }
+            let failure = tokio::select! {
+                _=stop.cancelled()=>None,
+                status=child.wait()=>status.ok().map(describe),
+                result=read(stdout,limit,routes.clone())=>result.err().map(|e|e.to_string()),
+                result=write(stdin,rx)=>result.err().map(|e|e.to_string()),
+            };
             stop.cancel();
+            let closing = session
+                .upgrade()
+                .is_none_or(|s| s.closing.load(Ordering::Relaxed));
+            if let Some(failure) = failure.filter(|_| !closing) {
+                // The pipes of a process close a moment before it ends.
+                let status = tokio::time::timeout(LAST_OUTPUT, child.wait()).await;
+                let _ = reason.set(match status {
+                    Ok(Ok(status)) => describe(status),
+                    _ => failure,
+                });
+            }
             lock(&routes).clear();
             let _ = child.kill().await;
             ended.cancel();
+            if let Some(reason) = reason.get() {
+                // Its last words explain the reason.
+                if let Some(output) = output {
+                    let _ = tokio::time::timeout(LAST_OUTPUT, output).await;
+                }
+                tracing::error!(target: LOG_TARGET, package, extension,
+                    "the process of the package ended: {reason}");
+            }
         });
-        Arc::new(data)
+        data
     }
 
     pub(super) fn alive(&self) -> bool {
         !self.stop.is_cancelled() && !self.writer.is_closed()
+    }
+    /// The end of the process is no fault from now on.
+    pub(super) fn closing(&self) {
+        self.closing.store(true, Ordering::Relaxed);
     }
     pub(super) async fn finish(&self) {
         self.stop.cancel();
@@ -380,6 +436,9 @@ impl Connection {
                     .context("extension did not reply");
             }
         }
-        bail!("extension worker closed or exceeded protocol limits")
+        match self.reason.get() {
+            Some(reason) => bail!("the process of the package ended: {reason}"),
+            None => bail!("extension worker closed"),
+        }
     }
 }

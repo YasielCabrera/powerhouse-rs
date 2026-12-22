@@ -7,11 +7,81 @@ import {
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isAbsolute, join, sep, relative } from "node:path";
-import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  statSync,
+  realpathSync,
+  writeSync,
+} from "node:fs";
 
 const output = process.stdout.write.bind(process.stdout);
-process.stdout.write = process.stderr.write.bind(process.stderr);
-console.log = console.info = console.debug = console.error;
+// The host reads other output from stderr for its log. Each line starts with a
+// mark for its level. A package that writes too much loses a part of its output,
+// so it never waits for the log and never fills its memory.
+if (process.report) process.report.excludeEnv = true;
+const outputSize = 64 * 1024;
+const outputBurst = 1024 * 1024;
+const outputLog = {
+  level: undefined,
+  allowance: outputBurst,
+  refilled: performance.now(),
+  newLine: true,
+  lost: false,
+};
+function writeLog(level, chunk) {
+  const log = outputLog;
+  const now = performance.now();
+  const refill = (now - log.refilled) * 512;
+  log.allowance = Math.min(outputBurst, log.allowance + refill);
+  log.refilled = now;
+  if (log.allowance <= 0) {
+    log.lost = true;
+    return;
+  }
+  // End at a line, so that no part of a secret stays without its rest.
+  const cut = chunk.length > outputSize && chunk.lastIndexOf("\n", outputSize);
+  const part = chunk.slice(0, cut > 0 ? cut : outputSize);
+  const text = (typeof part === "string" ? part : Buffer.from(part).toString())
+    .replaceAll("\x01", "")
+    .replace(/\n(?=[^])/g, "\n\x01" + level);
+  const lost = log.lost ? "\n\x01x\n" : "";
+  const mark = lost || log.newLine ? "\x01" + level : "";
+  const bytes = Buffer.from(lost + mark + text);
+  log.allowance -= bytes.length;
+  log.newLine = text.endsWith("\n");
+  log.lost = chunk.length > outputSize;
+  try {
+    for (let sent = 0; sent < bytes.length;) sent += writeSync(2, bytes, sent);
+  } catch {
+    log.lost = true;
+  }
+}
+for (const [stream, level] of [
+  [process.stdout, "i"],
+  [process.stderr, "e"],
+])
+  stream.write = (chunk, encoding, done) => {
+    writeLog(outputLog.level ?? level, chunk);
+    const callback = typeof encoding === "function" ? encoding : done;
+    if (callback) process.nextTick(callback);
+    return true;
+  };
+for (const [name, level] of [
+  ["debug", "d"],
+  ["warn", "w"],
+]) {
+  const method = console[name];
+  console[name] = (...args) => {
+    const before = outputLog.level;
+    outputLog.level = level;
+    try {
+      method(...args);
+    } finally {
+      outputLog.level = before;
+    }
+  };
+}
 const barePackage = /^(?:@[^/:]+\/)?[^/:]+$/;
 
 function directoryEntry(path, models) {

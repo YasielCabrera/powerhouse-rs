@@ -4,11 +4,13 @@
 //! the RPC channel and V8 heap; they do not sandbox a package's filesystem,
 //! network, subprocesses or environment.
 mod host;
+mod output;
 #[cfg(feature = "quickjs")]
 mod quickjs;
 mod secrets;
 mod worker;
 pub use host::decode_reply;
+pub use output::{Forwarder, LAST_OUTPUT, LOG_TARGET, Output};
 #[cfg(feature = "quickjs")]
 pub use quickjs::{QuickJsOptions, load_bundle};
 pub use secrets::Secrets;
@@ -38,7 +40,10 @@ pub struct NodeOptions {
     pub timeout: Duration,
     pub max_frame_bytes: usize,
     pub heap_mb: u32,
-    pub inherit_stderr: bool,
+    /// Where the console of the package goes.
+    pub output: Output,
+    /// The package that the log names. The default is the module.
+    pub package: Option<String>,
     /// Explicit application-approved environment in addition to PATH.
     /// On Windows a worker also receives SystemRoot.
     pub environment: BTreeMap<OsString, OsString>,
@@ -89,7 +94,8 @@ impl Default for NodeOptions {
             timeout: Duration::from_secs(10),
             max_frame_bytes: 16 * 1024 * 1024,
             heap_mb: 256,
-            inherit_stderr: false,
+            output: Output::Log,
+            package: None,
             environment: BTreeMap::new(),
             approved_sources: None,
             recheck: None,
@@ -133,7 +139,7 @@ impl NodeOptions {
     }
 
     pub fn inspect(&self, specifier: &str) -> Result<Vec<Export>> {
-        let mut worker = Worker::start(self)?;
+        let mut worker = Worker::start(self, Some(specifier))?;
         let response = worker.open(json!({
             "method":"inspect", "specifier":specifier,
             "approvedSources":self.sources()
@@ -164,7 +170,7 @@ impl NodeOptions {
         });
         let options = self.clone();
         let start = move || {
-            let mut worker = Worker::start(&options)?;
+            let mut worker = Worker::start(&options, request["specifier"].as_str())?;
             let models = worker.open(request.clone())?;
             Ok((worker, models))
         };

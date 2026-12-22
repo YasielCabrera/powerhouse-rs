@@ -19,6 +19,29 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
   fail: (name) => {
     throw new Error("The service refused the key " + process.env[name]);
   },
+  log(text) {
+    console.debug("debug " + text);
+    console.info("info " + text);
+    console.warn("warn " + text);
+    console.error("error " + text);
+    process.stdout.write("raw " + text + "\n");
+  },
+  flood(text) {
+    const line = text.repeat(50);
+    const { heapUsed } = process.memoryUsage();
+    const started = performance.now();
+    for (let i = 0; i < 100_000; i++) console.log(line);
+    return {
+      milliseconds: performance.now() - started,
+      grownMb: (process.memoryUsage().heapUsed - heapUsed) / 2 ** 20,
+    };
+  },
+  crash(text) {
+    setTimeout(function crashOfTheProbe() {
+      throw new Error(text);
+    });
+    return new Promise(() => {});
+  },
 };
 
 export class Probe extends BaseSubgraph {

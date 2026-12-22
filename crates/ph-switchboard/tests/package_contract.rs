@@ -34,7 +34,7 @@ async fn an_unsupported_member_is_named() -> Result<()> {
     config.node.packages = vec![manifest];
     config.server.port = 0;
     let mut builder = Builder::new(config);
-    builder.javascript.inherit_stderr = true;
+    builder.javascript.output = ph_extensions::Output::Print;
     let server = builder.start().await?;
 
     let ask = async |field: &str, path: &str| -> Result<String> {

@@ -41,6 +41,10 @@ impl Secrets {
         }
         text
     }
+    /// The bytes that a text may need after its end to complete a value.
+    pub(crate) fn longest(&self) -> usize {
+        self.0.first().map_or(0, |(value, _)| value.len())
+    }
 }
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

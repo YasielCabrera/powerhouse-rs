@@ -44,7 +44,7 @@ async fn packages_share_analytics_and_chunked_authorized_attachments() -> Result
     let token = key.bearer(address, "eip155", 1, now(), 180, Some("resources"))?;
     cfg.node.credentials()?.grant(&claims, None)?;
     let mut builder = Builder::new(cfg);
-    builder.javascript.inherit_stderr = true;
+    builder.javascript.output = ph_extensions::Output::Print;
     let app = builder.prepare().await?;
     let actor = app.api.host.authenticate(Some(&token))?;
     for q in ["mutation{noteMetric}", "mutation{attachReport}"] {
