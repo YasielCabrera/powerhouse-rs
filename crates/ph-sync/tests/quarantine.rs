@@ -520,3 +520,101 @@ async fn rows_without_a_beginning_take_one_attempt_each() -> Result<()> {
     assert_eq!(errors(&server, Role::Request).await?, [""; 0]);
     Ok(())
 }
+
+/// A connection that changes the title of one task and not its signature.
+struct Tamper(LocalPeer, &'static str);
+impl Tamper {
+    fn change(&self, page: &mut [ph_sync::Envelope]) {
+        let rows = page.iter_mut().flat_map(|e| e.operations.iter_mut());
+        for row in rows.flatten() {
+            let input = &mut row.operation.action.input;
+            if input["id"] == self.1 && row.operation.action.kind == "ADD_TASK" {
+                input["title"] = "changed".into();
+            }
+        }
+    }
+}
+#[async_trait::async_trait]
+impl ph_sync::Transport for Tamper {
+    async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
+        self.0.touch(input).await
+    }
+    async fn push(
+        &self,
+        mut page: Vec<ph_sync::Envelope>,
+        revision: Option<String>,
+    ) -> Result<bool> {
+        self.change(&mut page);
+        self.0.push(page, revision).await
+    }
+    async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {
+        let mut page = self.0.poll(input).await?;
+        self.change(&mut page.envelopes);
+        Ok(page)
+    }
+}
+
+#[tokio::test]
+async fn the_receiver_reports_an_operation_with_a_bad_signature() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let damaged = add(&host, &hub, ph_examples::SPRINT, "Damaged").await?;
+    let intact = add(&host, &hub, ph_examples::SPRINT, "Intact").await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+
+    client.apply(&damaged, task("bad")).await?;
+    client.apply(&damaged, task("good")).await?;
+    client.apply(&intact, task("other")).await?;
+    let network = Tamper(peer(&server), "bad");
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(tasks(&host.read().require(&intact).await?), ["other"]);
+    assert_eq!(tasks(&host.read().require(&damaged).await?), ["good"]);
+    let rows = client
+        .read()
+        .operations(&damaged, &Default::default())
+        .await?;
+    let bad = rows
+        .iter()
+        .find(|r| r.operation.action.input["id"] == "bad")
+        .unwrap();
+    let letters = server.load(Role::Serve, NAME).await?.dead_letters;
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    let letter = &letters[0];
+    assert_eq!(letter.error_type, "SIGNATURE_INVALID");
+    assert_eq!(letter.document_id, damaged.document_id);
+    assert_eq!(letter.scopes, [GLOBAL]);
+    assert_eq!(letter.job_id, bad.operation.id);
+    assert!(letter.error.contains(&bad.operation.id), "{}", letter.error);
+    // It would stop the document at a TypeScript client.
+    assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
+    // Later edits do not hide the report. The valid operation removes it.
+    client.apply(&damaged, task("later")).await?;
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(
+        errors(&server, Role::Serve).await?,
+        ["SIGNATURE_INVALID"],
+        "one report for each operation"
+    );
+    let mut row = bad.clone();
+    row.context.ordinal = 1;
+    let page = ph_sync::Envelope::operations(NAME, "a".into(), vec![], vec![row]);
+    server.receive(Role::Serve, NAME, &[page]).await?;
+    assert_eq!(errors(&server, Role::Serve).await?, [""; 0]);
+    assert_eq!(tasks(&host.read().require(&damaged).await?).len(), 3);
+
+    // The receiving client reports one as well.
+    host.apply(&damaged, task("from the server")).await?;
+    host.apply(&intact, task("next")).await?;
+    let network = Tamper(peer(&server), "from the server");
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(tasks(&client.read().require(&intact).await?).len(), 2);
+    let letters = sync.load(Role::Request, NAME).await?.dead_letters;
+    assert!(
+        letters
+            .iter()
+            .any(|d| d.error_type == "SIGNATURE_INVALID" && d.job_id != bad.operation.id)
+    );
+    Ok(())
+}

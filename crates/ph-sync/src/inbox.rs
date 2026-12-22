@@ -323,10 +323,12 @@ impl SyncManager {
                 }
                 self.check_access(state, row)?;
                 high = high.max(row.context.ordinal);
-                if self.reactor.verify_submission(&key, action, true).is_err() {
+                if let Err(error) = self.reactor.verify_submission(&key, action, true) {
+                    state.report_signature(row, &error);
                     signatures += 1;
                     continue;
                 }
+                state.forget_signature(&row.operation.id);
                 valid.push(row.clone());
             }
             // Preserve dependency keys even if every row in a batch was refused.

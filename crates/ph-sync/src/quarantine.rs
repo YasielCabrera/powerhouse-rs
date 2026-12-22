@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 const QUARANTINE: &str = "sync.quarantine";
 /// The type of a dead letter for rows that the channel did not ask for.
 const UNREQUESTED: &str = "OUTSIDE_FILTER";
+/// The type of a dead letter for a row that was dropped, because its signature
+/// does not verify. It stays until the row arrives with a valid one.
+pub(crate) const SIGNATURE: &str = "SIGNATURE_INVALID";
 /// The most dead letters of a channel, as in TypeScript. More documents can
 /// wait. A reset of the channel reports the next ones.
 const MAX_LETTERS: usize = 100;
@@ -63,6 +66,8 @@ pub(crate) fn classify(message: &str) -> &'static str {
         "MISSING_OPERATIONS"
     } else if message.contains("PEER_PROTOCOL_UNSUPPORTED") {
         "PEER_PROTOCOL_UNSUPPORTED"
+    } else if message.contains("InvalidSignatureError") {
+        SIGNATURE
     } else if message.contains("Forbidden") {
         "FORBIDDEN"
     } else {
@@ -120,11 +125,20 @@ impl Channel {
     /// differs and a document that the peer refuses are separate problems.
     pub(crate) fn forget_letters(&mut self, id: &str) {
         let rejected = self.rejected.get(id).map(|r| &r.job);
+        let waiting = self.quarantined.get(id).map(|q| &q.job);
         self.dead_letters.retain(|d| {
             d.document_id != id
                 || matches!(d.error_type.as_str(), HASH_MISMATCH | UNREQUESTED)
+                || d.error_type == SIGNATURE && Some(&d.job_id) != waiting
                 || Some(&d.job_id) == rejected
         });
+    }
+    /// No operation waits for a repair here. A TypeScript client would stop the
+    /// document, so only the operator of this side sees the report.
+    pub(crate) fn is_local_report(&self, letter: &DeadLetter) -> bool {
+        let waiting = self.quarantined.get(&letter.document_id).map(|q| &q.job);
+        letter.error_type == HASH_MISMATCH
+            || letter.error_type == SIGNATURE && Some(&letter.job_id) != waiting
     }
     pub(crate) fn report(&mut self, letter: DeadLetter) {
         self.forget_letters(&letter.document_id);
@@ -132,9 +146,43 @@ impl Channel {
     }
     pub(crate) fn add_letter(&mut self, letter: DeadLetter) {
         let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH;
-        if self.dead_letters.iter().filter(bounded).count() < MAX_LETTERS {
-            self.dead_letters.push(letter);
+        if self.dead_letters.iter().filter(bounded).count() >= MAX_LETTERS {
+            // A report about a dropped row makes place for a newer one.
+            let waiting = |d: &DeadLetter| {
+                let job = self.quarantined.get(&d.document_id).map(|q| &q.job);
+                job == Some(&d.job_id)
+            };
+            let dropped = |d: &DeadLetter| {
+                matches!(d.error_type.as_str(), SIGNATURE | UNREQUESTED) && !waiting(d)
+            };
+            let Some(oldest) = self.dead_letters.iter().position(dropped) else {
+                return;
+            };
+            self.dead_letters.remove(oldest);
         }
+        self.dead_letters.push(letter);
+    }
+    /// Tell the operator about a row that was dropped.
+    pub(crate) fn report_signature(&mut self, row: &Row, error: &anyhow::Error) {
+        let Row { context, operation } = row;
+        self.forget_signature(&operation.id);
+        self.add_letter(DeadLetter {
+            document_id: context.document_id.clone(),
+            branch: context.branch.clone(),
+            scopes: vec![context.scope.clone()],
+            error: format!(
+                "{error:#} (operation {}, {} in {})",
+                operation.id, operation.action.kind, context.scope
+            ),
+            error_type: SIGNATURE.into(),
+            job_id: operation.id.clone(),
+            operation_count: 1,
+        });
+    }
+    /// The row is valid now, or a newer report replaces this one.
+    pub(crate) fn forget_signature(&mut self, operation: &str) {
+        self.dead_letters
+            .retain(|d| d.error_type != SIGNATURE || d.job_id != operation);
     }
 }
 
@@ -285,17 +333,18 @@ impl SyncManager {
         let done = failed.is_none();
         match failed {
             Some(letter) => {
+                if !ch.dead_letters.contains(&letter) {
+                    ch.forget_letters(id);
+                    ch.add_letter(letter.clone());
+                }
                 if let Some(entry) = ch.quarantined.get_mut(id) {
                     entry.retry = repairable(&letter.error_type);
-                    entry.job = letter.job_id.clone();
-                }
-                if !ch.dead_letters.contains(&letter) {
-                    ch.report(letter);
+                    entry.job = letter.job_id;
                 }
             }
             None => {
-                ch.quarantined.remove(id);
                 ch.forget_letters(id);
+                ch.quarantined.remove(id);
             }
         }
         self.save(ch, Commit::default()).await?;

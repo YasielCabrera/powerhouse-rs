@@ -259,6 +259,8 @@ Set `node.strictModels` to true to refuse a start with a missing model or with s
 
 A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation.
 
+An operation whose signature does not verify is dropped, and the other operations of the page are applied. Its dead letter has the type `SIGNATURE_INVALID` and names the document, the scope and the operation. Only the peer that received the operation has this report. The report stays until the valid operation arrives or someone clears it.
+
 `ph-rs channels` lists the dead letters of a stopped server. On a running server an administrator can list and repair them over GraphQL. Set `server.inspectionAdmin` to `true` first, which requires administrators and a restricted policy.
 
 ```graphql

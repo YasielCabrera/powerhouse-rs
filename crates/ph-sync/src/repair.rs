@@ -54,6 +54,10 @@ impl SyncManager {
                         bail!("DeadLetterRetryError: {reason}");
                     }
                 } else {
+                    ensure!(
+                        !retry || letter.error_type != crate::quarantine::SIGNATURE,
+                        "DeadLetterRetryError: the operation was dropped, and its author must send it again"
+                    );
                     ensure!(!retry, "RemoteRepairRequired");
                     ch.dead_letters.retain(|d| d.job_id != job);
                 }
