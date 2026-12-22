@@ -172,7 +172,7 @@ impl Runner {
                 let store = self.reactor.store();
                 for (key, mut drive) in load(store.as_ref(), self.name()).await? {
                     drive.rewind(from, &markers);
-                    if drive.failure.is_some() {
+                    if drive.removal.is_some() || drive.failure.is_some() {
                         self.reopen(&key);
                     }
                     batch.put(DRIVES, format!("{prefix}{key}"), json!(drive));
@@ -251,6 +251,10 @@ impl Runner {
                 let store = self.reactor.store();
                 for (key, drive) in load(store.as_ref(), self.name()).await? {
                     self.reopen(&key);
+                    // A deletion that is still owed survives the rebuild.
+                    if drive.removal.is_some() {
+                        continue;
+                    }
                     let key = format!("{prefix}{key}");
                     match drive.rebuilt() {
                         Some(owing) => batch.put(DRIVES, key, json!(owing)),

@@ -173,6 +173,18 @@ try {
   console.log(
     "PASS disconnect hooks · durable cursors · analytics series · pause, clear and replay · catch-up inspection",
   );
+  // The marker can arrive without the deletion, so only it may do this.
+  await page.evaluate(async (id) => {
+    port.postMessage({ k: "test-purge", id, type: "lab/sprint" });
+    await session.admin("restart");
+  }, id);
+  await pause();
+  assert.deepEqual(
+    (await rows()).filter((row) => row.item === id),
+    [],
+  );
+  assert.ok((await rows()).length > 0);
+  console.log("PASS a purged document leaves no projected rows");
   await page.evaluate(() => session.admin("clearStorage"));
   await pause();
   assert.deepEqual(await rows(), []);

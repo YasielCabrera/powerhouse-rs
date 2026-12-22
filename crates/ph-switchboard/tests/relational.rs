@@ -1,9 +1,9 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
-use ph_sdk::{Action, system_models};
-use ph_switchboard::{Builder, Config};
+use ph_sdk::{Action, Propagation, system_models};
+use ph_switchboard::{Builder, Config, runtime::Runtime};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 #[allow(dead_code)]
 #[path = "../../ph-store-pg/tests/support/mod.rs"]
 mod support;
@@ -46,48 +46,88 @@ async fn standalone_package_can_create_a_namespaced_table_at_setup() -> Result<(
     ensure!(app.api.routes().iter().any(|r| r.ends_with("goals")));
     app.close().await
 }
+/// The projected goals, read as the operator.
+fn goals(pg: &support::Cluster) -> Result<BTreeMap<String, String>> {
+    let query = |sql: &str| -> Result<String> {
+        let out = support::command("psql")
+            .args(["--no-psqlrc", "-AtF", "\t", "-c", sql, &pg.url()])
+            .output()?;
+        let error = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "psql: {error}");
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    let found =
+        query("SELECT table_schema FROM information_schema.tables WHERE table_name='goals'")?;
+    let schema = found.trim();
+    if schema.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = query(&format!(r#"SELECT id,goal FROM "{schema}".goals"#))?;
+    let split = |line: &str| line.split_once('\t').map(|(a, b)| (a.into(), b.into()));
+    Ok(rows.lines().filter_map(split).collect())
+}
+async fn projected(pg: &support::Cluster, id: &str, goal: Option<&str>) -> Result<()> {
+    let wait = async {
+        while goals(pg)?.get(id).map(String::as_str) != goal {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    };
+    let limit = tokio::time::timeout(Duration::from_secs(12), wait).await;
+    limit.with_context(|| format!("expected {goal:?} for {id}"))?
+}
+
 #[tokio::test]
 #[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
 async fn processor_and_subgraph_use_a_shared_operator_database() -> Result<()> {
     let pg = support::Cluster::start();
-    let (_tmp, cfg) = package(json!({}), true)?;
-    let mut builder = Builder::new(cfg);
-    builder.javascript.inherit_stderr = true;
-    builder
-        .javascript
-        .environment
-        .insert("PH_EXTENSION_DATABASE_URL".into(), pg.url().into());
-    let sb = builder.start().await?;
+    let (tmp, mut cfg) = package(json!({}), true)?;
+    cfg.node.memory = false;
+    cfg.node.data_dir = tmp.path().join("data");
+    let start = || {
+        let mut builder = Builder::new(cfg.clone());
+        builder.javascript.inherit_stderr = true;
+        builder
+            .javascript
+            .environment
+            .insert("PH_EXTENSION_DATABASE_URL".into(), pg.url().into());
+        builder.start()
+    };
+    let sb = start().await?;
     let client = &sb.app.runtime.client;
     let drive = client.create_named(system_models::DRIVE, "Studio").await?;
     let doc = client
         .drive(&drive.key())
         .create(ph_examples::SPRINT, "Board", None)
         .await?;
+    let id = &doc.header.id;
     for goal in ["First", "Revised"] {
         client
             .apply(&doc.key(), Action::new("SET_GOAL", json!({"goal":goal})))
             .await?;
-        let query = format!(r#"{{projectedGoal(id:"{}")}}"#, doc.header.id);
-        tokio::time::timeout(Duration::from_secs(12), async {
-            loop {
-                let result = reqwest::Client::new()
-                    .post(format!("{}/graphql/goals", sb.url()))
-                    .json(&json!({"query":query}))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<Value>()
-                    .await?;
-                ensure!(result["errors"].is_null(), "{result}");
-                if result["data"]["projectedGoal"] == goal {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
+        projected(&pg, id, Some(goal)).await?;
+        let query = format!(r#"{{projectedGoal(id:"{id}")}}"#);
+        let result = reqwest::Client::new()
+            .post(format!("{}/graphql/goals", sb.url()))
+            .json(&json!({"query":query}))
+            .send()
+            .await?
+            .json::<Value>()
+            .await?;
+        ensure!(result["data"]["projectedGoal"] == goal, "{result}");
     }
+    sb.stop().await?;
+
+    // Purge while no processor runs. The next start owes the delivery.
+    let runtime = Runtime::open(cfg.node.clone()).await?;
+    runtime
+        .client
+        .delete(&doc.key(), Propagation::Orphan)
+        .await?;
+    runtime.reactor().purge(id).await?;
+    runtime.close().await?;
+    projected(&pg, id, Some("Revised")).await?;
+    let sb = start().await?;
+    projected(&pg, id, None).await?;
     sb.stop().await
 }

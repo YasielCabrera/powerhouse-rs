@@ -101,7 +101,7 @@ export function processorSession({ create, call }) {
       const { documentId: id, ordinal, branch, scope } = context;
       const mode = replay ? (record.replayState ?? "latest") : "exact";
       const entry = { operation, context: { ...context } };
-      if (mode !== "operations") {
+      if (mode !== "operations" && operation.action.type !== "PURGE_DOCUMENT") {
         const document = await (mode === "exact"
           ? stateOf(ordinal, { id, branch, ordinal })
           : stateOf(JSON.stringify([id, branch]), { id, branch }));

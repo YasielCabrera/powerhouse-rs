@@ -1,7 +1,10 @@
 // A package using standard TypeScript processor and subgraph contracts. The
 // two exports run in separate workers and share a PostgreSQL read model.
 import type { IReactorProcessorHostModuleBase } from "@powerhousedao/reactor";
-import type { ProcessorRecord } from "@powerhousedao/shared/processors";
+import {
+  deletedDocumentId,
+  type ProcessorRecord,
+} from "@powerhousedao/shared/processors";
 import { Subgraph, type SchemaBuilder } from "@powerhousedao/reactor-api";
 import { ph, type PHDocumentHeader } from "document-model";
 
@@ -45,11 +48,17 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
     {
       id: "goals",
       replayState: "collapse",
-      filter: { documentType: ["lab/sprint"], scope: ["global"] },
+      filter: { documentType: ["lab/sprint"], scope: ["global", "document"] },
       processor: {
         async onDisconnect() {},
         async onOperations(rows) {
-          for (const { context } of rows) {
+          for (const { operation, context } of rows) {
+            const removed = deletedDocumentId({ operation, context });
+            if (removed) {
+              await db.deleteFrom("goals").where("id", "=", removed).execute();
+              continue;
+            }
+            if (operation.action.scope !== "global") continue;
             const { goal } = JSON.parse(context.resultingState!).global;
             await db
               .insertInto("goals")

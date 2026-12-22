@@ -1,7 +1,10 @@
 // Records every delivery, and fails while a switch file exists. The two
 // processors differ only in their filter.
 import type { IReactorProcessorHostModuleBase } from "@powerhousedao/reactor";
-import type { ProcessorRecord } from "@powerhousedao/shared/processors";
+import {
+  deletedDocumentId,
+  type ProcessorRecord,
+} from "@powerhousedao/shared/processors";
 import type { PHDocumentHeader } from "document-model";
 import { appendFileSync, existsSync } from "node:fs";
 
@@ -35,8 +38,11 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
           for (const { operation, context } of operations) {
             const { type, input } = operation.action;
             const goal = (input as { goal?: string }).goal;
+            const removed = deletedDocumentId({ operation, context });
             if (goal === "poison" && existsSync(path + ".poison"))
               throw new Error("poisoned by " + id);
+            if (removed && existsSync(path + ".keep"))
+              throw new Error("could not erase " + removed);
             emit({
               event: type,
               drive: drive.id,
@@ -44,6 +50,7 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
               document: context.documentId,
               ordinal: context.ordinal,
               goal,
+              removed,
               state: context.resultingState !== undefined,
             });
             // Finishes after the handler has already returned.

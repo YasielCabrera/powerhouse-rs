@@ -1,5 +1,5 @@
-//! What a package processor is promised: its own position per drive, and
-//! batches in order.
+//! What a package processor is promised: its own position per drive, the
+//! deletion as its last delivery, and batches in order.
 use anyhow::Result;
 use ph_api::Host;
 use ph_extensions::{
@@ -73,6 +73,13 @@ impl Bench {
             .iter()
             .filter(|r| r["event"] == "SET_GOAL" && r["drive"] == drive.header.id && r["id"] == id)
             .map(|r| r["goal"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn seen(&self, drive: &Document, id: &str) -> Vec<String> {
+        self.events()
+            .iter()
+            .filter(|r| r["drive"] == drive.header.id && r["id"] == id && r["event"] != "batch")
+            .map(|r| r["event"].as_str().unwrap().to_owned())
             .collect()
     }
     async fn drive(&self, name: &str) -> Result<(Document, Document)> {
@@ -150,6 +157,37 @@ async fn a_failing_record_does_not_stop_another_drive() -> Result<()> {
     let _ = runner.step().await;
     assert_eq!(b.goals(&two, "all"), ["steady"]);
     assert!(b.goals(&one, "all").is_empty());
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_drive_deletion_is_the_last_delivery_whatever_the_filter() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, file) = b.drive("One").await?;
+    let (runner, node) = b.open().await?;
+    b.goal(&file, "kept").await?;
+    runner.catch_up().await?;
+    b.client.delete(&one.key(), Propagation::Orphan).await?;
+    runner.catch_up().await?;
+    for id in ["content", "all"] {
+        let seen = b.seen(&one, id);
+        assert_eq!(seen[seen.len() - 2..], ["DELETE_DOCUMENT", "close"], "{id}");
+    }
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_purged_document_reaches_the_processors_that_follow_its_document_scope() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, file) = b.drive("One").await?;
+    let (runner, node) = b.open().await?;
+    b.goal(&file, "personal").await?;
+    runner.catch_up().await?;
+    b.client.delete(&file.key(), Propagation::Orphan).await?;
+    b.reactor.purge(&file.header.id).await?;
+    runner.catch_up().await?;
+    assert_eq!(b.seen(&one, "all").last().unwrap(), "PURGE_DOCUMENT");
+    assert!(!b.seen(&one, "content").contains(&"PURGE_DOCUMENT".into()));
     node.close().await
 }
 
@@ -324,6 +362,90 @@ async fn positions_of_the_previous_layout_neither_replay_nor_skip() -> Result<()
         .map(|r| r["goal"].clone())
         .collect();
     assert_eq!(goals, ["offline", "history"]);
+    // The previous version did not deliver this deletion to every filter.
+    let ends: Vec<_> = events[before..]
+        .iter()
+        .filter(|r| r["drive"] == gone.header.id && r["event"] == "DELETE_DOCUMENT")
+        .map(|r| r["id"].clone())
+        .collect();
+    assert_eq!(ends, ["content", "all"]);
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_failed_deletion_stays_listed_until_a_retry_delivers_it() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, _) = b.drive("One").await?;
+    let (runner, node) = b.open().await?;
+    runner.catch_up().await?;
+    b.fail("keep");
+    b.client.delete(&one.key(), Propagation::Orphan).await?;
+    runner.catch_up().await?;
+    let id = format!("delivery:{}:0", one.header.id);
+    let status = b.status(&runner, &id).await?;
+    assert_eq!(status["status"], "errored", "{status}");
+    assert_eq!(
+        status["lastError"],
+        format!("could not erase {}", one.header.id)
+    );
+    // The drive can also be purged before anyone looks at the error.
+    b.reactor.purge(&one.header.id).await?;
+    runner.catch_up().await?;
+    assert_eq!(b.status(&runner, &id).await?["status"], "errored");
+    b.heal("keep");
+    runner.retry("delivery").await?;
+    runner.catch_up().await?;
+    for id in ["content", "all"] {
+        let seen = b.seen(&one, id);
+        assert_eq!(seen[seen.len() - 2..], ["PURGE_DOCUMENT", "close"], "{id}");
+    }
+    assert!(b.status(&runner, &id).await?.is_null());
+    node.close().await
+}
+
+#[tokio::test]
+async fn deletions_and_purges_survive_a_restart_before_their_delivery() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, _) = b.drive("One").await?;
+    let (two, file) = b.drive("Two").await?;
+    let (three, _) = b.drive("Three").await?;
+    let (runner, node) = b.open().await?;
+    runner.catch_up().await?;
+    node.close().await?;
+    b.client.delete(&one.key(), Propagation::Orphan).await?;
+    b.client.delete(&file.key(), Propagation::Orphan).await?;
+    b.reactor.purge(&file.header.id).await?;
+    b.client.delete(&three.key(), Propagation::Orphan).await?;
+    b.reactor.purge(&three.header.id).await?;
+
+    // The first process after the purge fails, and the next one owes it.
+    b.fail("keep");
+    let (runner, node) = b.open().await?;
+    runner.catch_up().await?;
+    let id = format!("delivery:{}:1", two.header.id);
+    let status = b.status(&runner, &id).await?;
+    assert_eq!(status["status"], "errored", "{status}");
+    node.close().await?;
+    b.heal("keep");
+    let (runner, node) = b.open().await?;
+    runner.catch_up().await?;
+    // A deletion of a drive is tried again by a new process, like upstream.
+    for id in ["content", "all"] {
+        let seen = b.seen(&one, id);
+        assert_eq!(seen[seen.len() - 2..], ["DELETE_DOCUMENT", "close"], "{id}");
+        let seen = b.seen(&three, id);
+        assert_eq!(seen[seen.len() - 2..], ["PURGE_DOCUMENT", "close"], "{id}");
+    }
+    assert_eq!(b.status(&runner, &id).await?["status"], "errored");
+    runner.retry(&id).await?;
+    runner.catch_up().await?;
+    assert_eq!(b.status(&runner, &id).await?["status"], "active");
+    let removed = b
+        .events()
+        .iter()
+        .filter(|r| r["drive"] == two.header.id && r["removed"] == file.header.id)
+        .count();
+    assert_eq!(removed, 1);
     node.close().await
 }
 
@@ -396,6 +518,92 @@ async fn a_misused_service_call_does_not_stop_another_drive() -> Result<()> {
     let status = b.status(&runner, &id).await?;
     let error = status["lastError"].as_str().unwrap_or_default();
     assert!(error.contains("answer too large"), "{status}");
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_drive_deleted_while_its_factory_fails_still_gets_its_deletion() -> Result<()> {
+    for switch in ["refuse", "invalid"] {
+        let b = Bench::new()?;
+        let (one, _) = b.drive("One").await?;
+        let (two, file) = b.drive("Two").await?;
+        b.fail(switch);
+        let (runner, node) = b.open().await?;
+        runner.catch_up().await?;
+        b.client.delete(&one.key(), Propagation::Orphan).await?;
+        b.goal(&file, "steady").await?;
+        runner.catch_up().await?;
+        assert_eq!(b.goals(&two, "all"), ["steady"]);
+        let id = format!("delivery:{}:0", one.header.id);
+        assert_eq!(b.status(&runner, &id).await?["status"], "errored");
+        b.heal(switch);
+        runner.retry("delivery").await?;
+        runner.catch_up().await?;
+        for record in ["content", "all"] {
+            assert_eq!(b.seen(&one, record), ["DELETE_DOCUMENT", "close"]);
+        }
+        assert!(b.status(&runner, &id).await?.is_null());
+        node.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_keeps_every_deletion_that_is_owed() -> Result<()> {
+    for single in [true, false] {
+        let b = Bench::new()?;
+        let (one, file) = b.drive("One").await?;
+        let (two, _) = b.drive("Two").await?;
+        let (runner, node) = b.open().await?;
+        runner.catch_up().await?;
+        // The processors stopped before a document left its drive.
+        b.fail("poison");
+        b.fail("keep");
+        b.goal(&file, "poison").await?;
+        runner.catch_up().await?;
+        b.client.delete(&file.key(), Propagation::Orphan).await?;
+        b.client.delete(&two.key(), Propagation::Orphan).await?;
+        runner.catch_up().await?;
+        b.heal("poison");
+        b.heal("keep");
+        if single {
+            for drive in [&one, &two] {
+                let id = format!("delivery:{}:1", drive.header.id);
+                runner.rerun(&id, 0, false).await?;
+            }
+        } else {
+            runner.rerun("delivery", 0, false).await?;
+        }
+        runner.catch_up().await?;
+        let events = b.events();
+        let mut own = events.iter().filter(|r| r["drive"] == one.header.id);
+        assert!(own.any(|r| r["id"] == "all" && r["removed"] == file.header.id));
+        let seen = b.seen(&two, "all");
+        assert_eq!(seen[seen.len() - 2..], ["DELETE_DOCUMENT", "close"]);
+        let id = format!("delivery:{}:1", two.header.id);
+        assert!(b.status(&runner, &id).await?.is_null());
+        node.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_factory_without_clear_is_not_cleared_and_keeps_what_it_owes() -> Result<()> {
+    let b = Bench::new()?;
+    let (one, file) = b.drive("One").await?;
+    let (runner, node) = b.open().await?;
+    runner.catch_up().await?;
+    b.client.delete(&file.key(), Propagation::Orphan).await?;
+    runner.catch_up().await?;
+    b.fail("keep");
+    b.reactor.purge(&file.header.id).await?;
+    runner.catch_up().await?;
+    let error = runner.rerun("delivery", 0, true).await.unwrap_err();
+    assert!(error.to_string().contains("has no clear()"), "{error}");
+    b.heal("keep");
+    runner.retry("delivery").await?;
+    runner.catch_up().await?;
+    assert_eq!(b.seen(&one, "all").last().unwrap(), "PURGE_DOCUMENT");
     node.close().await
 }
 

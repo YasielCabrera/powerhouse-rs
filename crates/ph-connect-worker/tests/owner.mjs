@@ -89,8 +89,65 @@ const host = new ReactorHost({
     return args[0] !== "forbidden";
   },
 });
+// Leaves the journal as a purge received from another host would, just before
+// the worker reads it again. So this also restarts between purge and delivery.
+let pending;
+const journal = globalThis.phJournal;
+globalThis.phJournal = async (handle, method, payload) => {
+  if (method === "load" && pending) {
+    const { id, type } = pending;
+    pending = undefined;
+    await purge(id, type);
+  }
+  return journal(handle, method, payload);
+};
+async function purge(id, type) {
+  const action = {
+    id: "purge-" + id,
+    type: "PURGE_DOCUMENT",
+    scope: "document",
+    timestampUtcMs: "2026-03-01T00:00:00.000Z",
+    input: { documentId: id, documentType: type, requestId: "test" },
+  };
+  await host.journal.transaction(async (tx) => {
+    const { rows } = await tx.query(
+      "UPDATE ph_owner SET head=head+1 WHERE owner=$1 RETURNING head::int",
+      [host.journal.owner],
+    );
+    const value = {
+      ordinal: rows[0].head,
+      marker: {
+        id: action.id,
+        index: 0,
+        skip: 0,
+        hash: "",
+        timestampUtcMs: action.timestampUtcMs,
+        action,
+      },
+      sourcePeer: "another-host",
+      collections: [id],
+    };
+    const record = { namespace: "reactor.purged", key: id, revision: 1, value };
+    const key =
+      btoa("main").replace(/=+$/, "") +
+      ":" +
+      btoa(id).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    await tx.query(
+      "DELETE FROM ph_records WHERE namespace IN ('reactor.head','reactor.view') AND key=$1",
+      [key],
+    );
+    await tx.query("INSERT INTO ph_records VALUES ($1,$2,$3)", [
+      record.namespace,
+      id,
+      JSON.stringify(record),
+    ]);
+    await tx.query("DELETE FROM ph_events WHERE document_id=$1", [id]);
+    await tx.query("INSERT INTO ph_purged VALUES ($1)", [id]);
+  });
+}
 async function open(port) {
   port.addEventListener("message", async (e) => {
+    if (e.data?.k === "test-purge") pending = e.data;
     if (e.data?.k === "test-stop") {
       await host.close();
       self.close();
