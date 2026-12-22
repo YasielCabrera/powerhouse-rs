@@ -329,6 +329,48 @@ export class Probe extends BaseSubgraph {
   }
 }
 
+/** A subgraph whose setup fails when the variable is set. */
+export class Fragile extends Probe {
+  override async onSetup() {
+    const { PROBE_SECRET } = process.env;
+    if (PROBE_SECRET)
+      throw new Error("cannot reach the vendor\nwith " + PROBE_SECRET);
+  }
+}
+/** A subgraph with a route that takes more than the server allows. */
+export class LargeRoute extends Probe {
+  override async onSetup() {
+    const options = { auth: "public", maxBodyBytes: 200 * 2 ** 20 } as const;
+    this.http.post("large", options, () => new Response());
+  }
+}
+/** Packages with this subgraph share the type `Money`. */
+export class Ledger extends BaseSubgraph {
+  name: string;
+  typeDefs: BaseSubgraph["typeDefs"];
+  resolvers: BaseSubgraph["resolvers"];
+  constructor(args: any, amount = "Int") {
+    super(args);
+    const { name, prefix } = args.options;
+    this.name = name;
+    this.typeDefs = parse(`
+      type Query { ${prefix}: Money! }
+      type Money { amount: ${amount}, owner: String! }
+    `);
+    const owner = (money: { amount: number }) => `${prefix} ${money.amount}`;
+    this.resolvers = {
+      Query: { [prefix]: () => ({ amount: 5 }) },
+      Money: { owner },
+    } as BaseSubgraph["resolvers"];
+  }
+}
+/** Another `Money` than that of `Ledger`. */
+export class OtherLedger extends Ledger {
+  constructor(args: any) {
+    super(args, "String");
+  }
+}
+
 export async function processorFactory(host: any) {
   report("processor");
   if (!host.config.get("notes")) return () => [];

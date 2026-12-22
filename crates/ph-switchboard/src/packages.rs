@@ -71,6 +71,7 @@ struct State {
     api: OnceLock<WeakApi>,
     running: AtomicBool,
     models: bool,
+    failures: Failures,
     timeout: Duration,
     reactor: sdk::Reactor,
     changes: Arc<tokio::sync::Mutex<()>>,
@@ -86,6 +87,7 @@ impl Packages {
         priority: extensions::Priority,
         host: Host,
         site: Option<Arc<ph_connect::Catalog>>,
+        failures: Failures,
     ) -> Self {
         Self(Arc::new(State {
             site,
@@ -97,6 +99,7 @@ impl Packages {
             permanent: Default::default(),
             timeout: config.drain(),
             models: config.server.model_graphs,
+            failures,
             provision,
             priority,
             api: Default::default(),
@@ -164,21 +167,28 @@ impl Packages {
         }
         result
     }
-    async fn stage(&self, package: Arc<VerifiedPackage>) -> Result<Running> {
+    async fn stage(&self, package: Arc<VerifiedPackage>, failures: &Failures) -> Result<Running> {
         let mut running = Running::default();
-        for index in 0..package.extensions.len() {
+        let host = &self.0.host;
+        for (index, extension) in package.extensions.iter().enumerate() {
             let (entry, options) = self.0.provision.entry(&package, index)?;
+            let part = failures::part(&package.name, extension);
             match entry.kind() {
-                "subgraph" => running
-                    .graphs
-                    .push(NodeGraph::open_with(entry, options, Some(self.0.host.clone())).await?),
+                "subgraph" => {
+                    match NodeGraph::open_with(entry, options, Some(host.clone())).await {
+                        Ok(graph) => running.graphs.push(graph),
+                        Err(e) => failures.leave_out(&package.name, &extension.export, e)?,
+                    }
+                }
                 "processor" => {
                     let timeout = options.timeout;
-                    let processor =
-                        NodeProcessor::open_with(entry, options, Some(self.0.host.clone()))
+                    let processor = async {
+                        NodeProcessor::open_with(entry, options, Some(host.clone()))
                             .await?
-                            .with_host(self.0.host.clone())
-                            .await?;
+                            .with_host(host.clone())
+                            .await
+                    };
+                    let processor = processor.await.context(part)?;
                     running.nodes.push(processor.node());
                     let mut runner = Runner::new(self.0.reactor.clone(), processor)?
                         .controlled_by(self.0.priority.clone());
@@ -187,7 +197,10 @@ impl Packages {
                     running.add(Arc::new(runner.clone()))?;
                     running.runners.push(runner);
                 }
-                "job" => running.add(Arc::new(NodeTask::open(entry, options).await?))?,
+                "job" => {
+                    let task = NodeTask::open(entry, options).await.context(part)?;
+                    running.add(Arc::new(task))?;
+                }
                 "editor" | "app" | "function" => {}
                 _ => anyhow::bail!("unsupported extension"),
             }
@@ -203,11 +216,13 @@ impl Packages {
                     .is_none_or(|p| p.is_disjoint(&running.names)),
             "duplicate package worker"
         );
-        running.http = Arc::new(package_http::Catalog::from_nodes(
-            &running.nodes,
-            &running.graphs,
-            self.0.host.limits.max_body_bytes,
-        )?);
+        let graphs = std::mem::take(&mut running.graphs);
+        let max_body = host.limits.max_body_bytes;
+        let (graphs, http) = failures
+            .routes(&running.nodes, graphs, &[], max_body)
+            .await?;
+        running.graphs = graphs;
+        running.http = Arc::new(http);
         ensure!(
             self.0
                 .reserved_http
@@ -217,16 +232,34 @@ impl Packages {
         );
         Ok(running)
     }
-    pub async fn restore(&self, builder: &mut api::ApiBuilder) -> Result<()> {
+    /// Start the packages that an operator installed. The caller decides which
+    /// of the returned graphs fit into the schema.
+    pub async fn restore(&self) -> Result<Vec<NodeGraph>> {
+        let mut graphs = vec![];
         for p in self.manager().packages() {
             if !self.manager().get(&p.name).is_some_and(|v| v.managed) {
                 continue;
             }
-            let running = self.stage(p.clone()).await?;
-            for graph in &running.graphs {
-                builder.mount(Arc::new(graph.clone()))?;
-            }
+            let mut running = self.stage(p.clone(), &self.0.failures).await?;
+            graphs.append(&mut running.graphs);
             self.active().insert(p.name.clone(), running);
+        }
+        Ok(graphs)
+    }
+    /// Serve these of the restored graphs and their routes, and no others.
+    pub fn serve(&self, graphs: Vec<NodeGraph>) -> Result<()> {
+        let mut active = self.active();
+        for graph in graphs {
+            let package = graph.package().and_then(|name| active.get_mut(name));
+            package.context("inactive package")?.graphs.push(graph);
+        }
+        for running in active.values_mut() {
+            running.http = Arc::new(package_http::Catalog::with_plugins(
+                &running.nodes,
+                &running.graphs,
+                &[],
+                self.0.host.limits.max_body_bytes,
+            )?);
         }
         Ok(())
     }
@@ -318,7 +351,10 @@ impl Packages {
             site.check(&change.registry)?;
         }
         let next = if install {
-            Some(self.stage(change.package.clone()).await?)
+            Some(
+                self.stage(change.package.clone(), &self.0.failures.strict())
+                    .await?,
+            )
         } else {
             None
         };
@@ -338,6 +374,7 @@ impl Packages {
             })
             .await?;
         if let Some(old) = stopped {
+            self.0.host.omitted.forget(name);
             if let Err(e) = old.stop(self.0.timeout).await {
                 tracing::warn!(package=name,%e,"removed package required forced stop");
             }

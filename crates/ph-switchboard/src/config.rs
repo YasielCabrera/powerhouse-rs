@@ -51,6 +51,9 @@ pub struct Config {
     /// Package name to the variables of this server that its code can read.
     /// This holds names, never values.
     pub extension_environment: std::collections::BTreeMap<String, Vec<String>>,
+    /// Stop the start when a package subgraph fails. Without it the server
+    /// leaves such a subgraph out.
+    pub strict_extensions: bool,
     /// Limits of each process of package code.
     pub extension_limits: crate::ExtensionLimits,
     pub workflows: Vec<ph_workflow::Workflow>,
@@ -82,6 +85,7 @@ impl Default for Config {
             extension_databases: Default::default(),
             extension_database: None,
             extension_environment: Default::default(),
+            strict_extensions: false,
             extension_limits: Default::default(),
             workflows: vec![],
             workflow_runtime: None,

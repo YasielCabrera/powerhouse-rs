@@ -263,7 +263,7 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | Limits | A call, the heap of a process and the size of a message have [limits that the operator can set](operations.md#limit-the-code-of-packages). A request may call the services of the host 4,096 times, where authorization checks do not count |
 | Subscriptions | All subscriptions of a subgraph run in its one process, as in TypeScript. The operator [limits their number](operations.md#request-limits). [See below](#write-a-subscription) |
 | Errors | The message and the `extensions` of the error that a resolver throws, on every transport. [See below](#throw-an-error-from-a-resolver) |
-| Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
+| Failures at startup | A subgraph that fails is [left out by name](operations.md#packages-that-fail-at-startup), and the others run. A model, processor, job or plugin that fails stops the server |
 
 #### Write a subscription
 
@@ -291,9 +291,9 @@ A package schema can name the types that TypeScript adds to every subgraph, with
 - `IDocument`, `GqlDocument`, `DriveDocument`, `Operation` and the types of its signer
 - for each installed model, the document type and the state types, for example `Sprint` and `Sprint_SprintState`
 
-The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. The value of an interface or union needs a `__typename`. The server does not check the values of a scalar, so a `JSONObject` argument can be a number, which TypeScript refuses. A scalar that another package exports is not shared. Declare it in the schema.
+The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. The value of an interface or union needs a `__typename`. The server does not check the values of a scalar, so a `JSONObject` argument can be a number, which TypeScript refuses. A scalar that another package exports is not shared. Declare it in the schema. Two packages may define the same type [if the definitions are equal](operations.md#packages-that-fail-at-startup).
 
-The server refuses these packages, and the error names the subgraph and the type:
+The server refuses these subgraphs, and the error names the subgraph and the type:
 
 - The schema names a type that neither the package nor an installed model defines. For the same reason, a model package cannot be uninstalled while another package uses its types.
 - The schema defines one of these types itself. It may repeat a scalar.

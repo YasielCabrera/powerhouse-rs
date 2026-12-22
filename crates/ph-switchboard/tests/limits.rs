@@ -226,6 +226,8 @@ async fn a_package_route_gets_the_body_limit_it_declares() -> Result<()> {
     let dir = scratch()?;
     let mut config = package(dir.path(), 20 * MIB)?;
     config.server.limits.max_body_bytes = MIB;
+    // Without this setting the server starts and leaves out the subgraph.
+    config.strict_extensions = true;
     let error = Builder::new(config).prepare().await.err();
     let error = error.context("started above the server limit")?;
     ensure!(

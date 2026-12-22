@@ -200,7 +200,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     let mut workers = m.workers.status();
     workers.extend(m.managed.workers());
     Ok(
-        json!({"head":head,"subgraphs":m.api.routes(),"processors":processors,"channels":channels,"platform":platform,
+        json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,"platform":platform,
         "workers":workers,"execution":m.api.host.reactor.worker_stats(),"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
         "policy":m.api.host.authorization()?.policy(),"observedAt":ph_runtime::now()}),
     )

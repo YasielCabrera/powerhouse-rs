@@ -66,14 +66,20 @@ fn scratch() -> Result<tempfile::TempDir> {
 #[tokio::test]
 async fn conflicting_routes_do_not_bind() -> Result<()> {
     let tmp = scratch()?;
-    let (cfg, _) = configure(tmp.path(), "Conflicting")?;
+    let (mut cfg, _) = configure(tmp.path(), "Conflicting")?;
+    // The server leaves out the subgraph with all of its routes.
+    let app = Builder::new(cfg.clone()).prepare().await?;
+    let omitted = app.status()["omittedSubgraphs"].to_string();
+    app.close().await?;
+    ensure!(omitted.contains("conflicting package routes"), "{omitted}");
+    cfg.strict_extensions = true;
     let err = Builder::new(cfg)
         .prepare()
         .await
         .err()
         .context("unexpectedly started")?;
     ensure!(
-        err.to_string().contains("conflicting package routes"),
+        format!("{err:#}").contains("conflicting package routes"),
         "{err:#}"
     );
     let mut cfg = Config::default();

@@ -422,6 +422,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     }
     workflow_limits(&mut config.workflow_limits, read)?;
     extension_limits(&mut config.extension_limits, read)?;
+    if let Some(strict) = boolean(read, "PH_STRICT_EXTENSIONS")? {
+        config.strict_extensions = strict;
+    }
     if read(PACKAGE_DATABASE).is_some_and(|url| is_postgres(&url)) {
         config.extension_database = Some(PACKAGE_DATABASE.into());
     }
