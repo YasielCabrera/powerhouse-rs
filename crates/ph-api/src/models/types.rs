@@ -8,12 +8,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CATALOG: &str = "Unknown DateTime Address AttachmentRef Amount_Tokens EthereumAddress EmailAddress Amount_Percentage Date URL Amount_Money OLabel Currency PHID OID Amount_Fiat Amount_Currency Amount_Crypto Amount Upload JSONObject";
 
+/// The only field of an input type that declares none.
+pub(super) const PLACEHOLDER: &str = "_empty";
+
+/// What a generated mutation submits.
+pub(super) struct Operation {
+    pub scope: String,
+    pub action: String,
+    pub input: Value,
+    pub is_async: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
     pub scalars: BTreeSet<String>,
     pub declarations: String,
     pub mutations: String,
-    pub actions: BTreeMap<String, (String, String, bool)>,
+    pub operations: BTreeMap<String, Operation>,
     pub abstracts: BTreeMap<String, Vec<Member>>,
 }
 
@@ -122,6 +133,9 @@ impl Types<'_> {
                 (comment(field), deprecated(field))
             };
             result.push_str(&format!(" {doc}{name}: {ty}{value}{directive}\n"));
+        }
+        if input && result.is_empty() {
+            result = format!(" {PLACEHOLDER}: Boolean\n");
         }
         Ok(result)
     }
@@ -260,8 +274,9 @@ fn project_for(prefix: &str, spec: &Value, actions: bool) -> Result<Projection> 
         let scope = text(op, "scope")?;
         let input = &op["input"];
         // The code-first GraphQL adapter only exposes operations with an input
-        // object. Inputless actions remain executable on the Reactor endpoint.
-        if fields(&input["fields"]).next().is_none() {
+        // type, which can be empty. Actions without one remain executable on
+        // the Reactor endpoint.
+        if input.is_null() {
             continue;
         }
         let name = text(input, "name")?;
@@ -276,10 +291,14 @@ fn project_for(prefix: &str, spec: &Value, actions: bool) -> Result<Projection> 
             (field.clone(), format!("{prefix}MutationResult!"), false),
             (format!("{field}Async"), "String!".into(), true),
         ] {
+            let operation = Operation {
+                scope: scope.into(),
+                action: action.into(),
+                input: input.clone(),
+                is_async,
+            };
             ensure!(
-                p.actions
-                    .insert(op_name.clone(), (scope.into(), action.into(), is_async))
-                    .is_none(),
+                p.operations.insert(op_name.clone(), operation).is_none(),
                 "conflicting GraphQL mutation {op_name}"
             );
             p.mutations
@@ -288,10 +307,8 @@ fn project_for(prefix: &str, spec: &Value, actions: bool) -> Result<Projection> 
     }
     partials.extend(inputs);
     for (name, (doc, body)) in partials {
-        if !body.is_empty() {
-            p.declarations
-                .push_str(&format!("{doc}input {prefix}_{name} {{ {body} }}\n"));
-        }
+        p.declarations
+            .push_str(&format!("{doc}input {prefix}_{name} {{ {body} }}\n"));
     }
     if actions {
         for scalar in types.scalars {
