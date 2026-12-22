@@ -348,7 +348,10 @@ async fn route(
             .into_response();
     };
     let write = !matches!(method, Method::GET | Method::HEAD);
-    let headers = plain_headers(&parts.headers, spec.auth == Auth::Custom);
+    let headers = match spec.auth {
+        Auth::Custom => ph_api::Headers::with_credentials(&parts.headers),
+        _ => ph_api::Headers::new(&parts.headers),
+    };
     let mut upload: Option<ph_extensions::ByteStream> = None;
     let body = if write && spec.body == "stream" {
         upload = Some(Box::pin(
@@ -375,7 +378,7 @@ async fn route(
     let mount = &web.host.prefix;
     let full = original.path_and_query().map_or("/", |v| v.as_str());
     let input = json!({"index":spec.index,"params":params,"verb":method.as_str(),"url":format!("{outside}{full}"),
-        "path":full,"headers":headers,"body":body,"authEnabled":enabled,"transport":{"host":address.authority,"proto":address.scheme,
+        "path":full,"headers":*headers,"body":body,"authEnabled":enabled,"transport":{"host":address.authority,"proto":address.scheme,
             "prefix":format!("{}{mount}", address.prefix),"baseUrl":format!("{outside}{mount}")}});
     match endpoint
         .node
@@ -408,23 +411,6 @@ async fn route(
 fn too_large() -> Response {
     let body = json!({"error":"Payload too large","code":"PAYLOAD_TOO_LARGE"});
     (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response()
-}
-fn plain_headers(headers: &HeaderMap, custom: bool) -> Value {
-    let mut values = json!({});
-    for (name, v) in headers {
-        if !custom
-            && matches!(
-                name.as_str(),
-                "authorization" | "cookie" | "proxy-authorization"
-            )
-        {
-            continue;
-        }
-        if let Ok(value) = v.to_str() {
-            values[name.as_str()] = json!(value);
-        }
-    }
-    values
 }
 fn response_head(v: &Value, head: bool) -> Result<(axum::http::response::Builder, bool)> {
     let status = StatusCode::from_u16(u16::try_from(

@@ -205,7 +205,8 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | `graphqlManager`, `syncManager`, `syncServingGate`, `inspection`, `credentials` | Not supported |
 | **Context of a resolver** | |
 | `user`, `clients` | The caller, and the clients with its rights. `clients.write` needs a mutation |
-| `headers`, `driveId` | Not supported yet |
+| `headers` | [The headers of the request](#read-the-headers-of-a-request), without the credentials of the caller |
+| `driveId` | Not supported yet |
 | `db`, `document` | Not supported. `document` is `undefined` and gives no error, as in TypeScript, where no request sets it |
 | **Context of a host plugin** | |
 | `contributions`, `serverPort`, `logger` | As in TypeScript. See [logs](#environment-logs-and-limits) |
@@ -229,6 +230,15 @@ The host decides every check for the caller of the request that asks, with the p
 - If the host cannot answer, the check throws. It never returns an empty list instead.
 
 The host computes the readable documents again for each query that uses a filter, so the cost grows with the number of documents. If the list is larger than a message to the package can be, the query fails. The [access tests](../crates/ph-switchboard/tests/package_access.rs) show these rules.
+
+#### Read the headers of a request
+
+`ctx.headers` has the headers of an HTTP request or an event stream, such as `ctx.headers["x-tenant"]`. Names are in lower case, and the values of a repeated header are joined with a comma.
+
+- **For a WebSocket** these are the headers of the request that opened the connection. TypeScript gives the `connectionParams` of the client here instead. A browser cannot set headers for a WebSocket, so send such a value as an argument.
+- **`authorization` and `cookie` are never there**, nor other headers with these words in their names. The same applies to the tokens that identity proxies add, such as `x-forwarded-access-token` and `x-amzn-oidc-data`, and to every name with `jwt`, `assertion`, `access-token` or `id-token`. If your proxy adds a secret with another name, remove it there. TypeScript passes all headers. Use `ctx.user` for the caller.
+- Routes of a package get the same headers. Only a route with `auth: "custom"` and a webhook also get `authorization`, `cookie` and other credentials of the caller, because they authenticate the caller themselves. They do not get the tokens of known identity proxies.
+- A client can send any value. Do not decide rights by a header, unless a proxy in front of the server sets it.
 
 #### Store tables
 

@@ -468,7 +468,10 @@ fn context(
     parent: &str,
     field: &str,
 ) -> async_graphql::Result<(RequestContext, FieldRequest)> {
-    let context = ctx.data::<RequestContext>()?.clone();
+    let mut context = ctx.data::<RequestContext>()?.clone();
+    if let Some(headers) = ctx.data_opt::<crate::Headers>() {
+        context.headers = headers.clone();
+    }
     context.valid().map_err(graphql_error)?;
     let arguments: serde_json::Map<_, _> = ctx
         .args

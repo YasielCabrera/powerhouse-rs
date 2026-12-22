@@ -515,10 +515,11 @@ async function dispatch({ request: q, user, write }) {
         {
           user: user ?? undefined,
           clients,
+          headers: q.headers,
           signal: local.getStore().controller.signal,
         },
         "ctx",
-        ["headers", "db", "driveId"],
+        ["db", "driveId"],
       );
       const info = {
         fieldName: f.field,

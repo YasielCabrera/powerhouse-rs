@@ -138,6 +138,7 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
     return tables.some((table: any) => table.name === "held");
   },
   text: (length) => "x".repeat(+length),
+  headers: (_, { ctx }) => ctx.headers,
   process: () => process.pid,
   async wait(milliseconds) {
     await new Promise((resolve) => setTimeout(resolve, +milliseconds));

@@ -365,7 +365,7 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
         }
     }
     let query = params(uri.query().unwrap_or_default().as_bytes());
-    let mut sent = plain_headers(headers, true);
+    let mut sent = json!(*ph_api::Headers::with_credentials(headers));
     let body = parse_body(&raw, headers);
     let read = |spec: &Value| field(spec, &query, &sent, body.as_ref().unwrap_or(&Value::Null));
     if let Some(challenge) = read(&policy["challengeField"]) {

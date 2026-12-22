@@ -384,6 +384,7 @@ async fn execute(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let _running = client.enter(&api.host, &identity).await;
+    let request = request.data(crate::Headers::new(&headers));
     match api.execute_admitted(route, identity, request, origin).await {
         Ok(response) => Json(response).into_response(),
         Err(_) => denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND"),
@@ -494,7 +495,7 @@ async fn upgrade(
         return denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
     };
     let largest = api.host.limits.max_message_bytes;
-    let schema = stream::Live::new(api, route, client);
+    let schema = stream::Live::new(api, route, client, crate::Headers::new(&headers));
     ws.protocols(ALL_WEBSOCKET_PROTOCOLS)
         .max_message_size(largest)
         .max_frame_size(largest)
