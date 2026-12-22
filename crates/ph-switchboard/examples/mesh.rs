@@ -209,6 +209,7 @@ async fn main() -> Result<()> {
                 && v != "--document-drive"
                 && v != "--lab"
                 && v != "--board"
+                && v != "--intake"
                 && !v.starts_with("--bindings=")
         })
         .collect();
@@ -251,6 +252,11 @@ async fn main() -> Result<()> {
             builder = builder.model(model)?;
         }
         builder.start().await?
+    } else if std::env::args().any(|v| v == "--intake") {
+        ph_switchboard::Builder::new(cfg)
+            .model(ph_examples::intake()?)?
+            .start()
+            .await?
     } else if std::env::args().any(|v| v == "--lab") {
         cfg.node.examples = false;
         cfg.node.system_models = false;
