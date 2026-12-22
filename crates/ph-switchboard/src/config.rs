@@ -632,7 +632,7 @@ impl Config {
             s.host.is_loopback()
                 || self.authorization.policy != AuthorizationPolicy::Open
                 || s.allow_public_open,
-            "binding an OPEN server to a public interface requires allowPublicOpen"
+            "an OPEN server on a network address lets everybody read and write. Turn on sign-in with AUTH_ENABLED=true, or accept this with PH_ALLOW_PUBLIC_OPEN=true or server.allowPublicOpen"
         );
         ensure!(
             s.metrics || s.metrics_address.is_none() && s.metrics_token_env.is_none(),
@@ -741,6 +741,11 @@ impl Config {
         }
         if let Some(value) = read("PH_SWITCHBOARD_HOST") {
             self.server.host = value.parse()?;
+        }
+        if let Some(value) = read("PH_ALLOW_PUBLIC_OPEN") {
+            self.server.allow_public_open = value
+                .parse()
+                .context("PH_ALLOW_PUBLIC_OPEN must be true or false")?;
         }
         if let Some(value) = read("PH_METRICS_ADDRESS") {
             let address = value.parse();
