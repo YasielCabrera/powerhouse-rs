@@ -11,6 +11,12 @@ const empty = () => ({
   receivingPages: false,
   requiresAuth: false,
 });
+// The event number and the shape are those of TypeScript.
+const statusEvent = (documentId, status) => ({
+  k: "bus-event",
+  eventType: 90001,
+  event: { documentId, status },
+});
 const parseCollection = (key) => {
   const match = /^drive\.(.+)\.([^.]+)$/.exec(key);
   if (!match) throw new Error("Invalid collection");
@@ -25,6 +31,7 @@ export class Network {
     this.queued = new Set();
     this.retiring = new WeakSet();
     this.reopened = new WeakSet();
+    this.statuses = new Map();
     this.ports = new LocalPorts(this);
     this.files = new Transfers(this);
   }
@@ -44,6 +51,8 @@ export class Network {
   schedule() {
     this.files.resume();
     this.ports.resume();
+    this.opened = true;
+    this.track();
     if (this.timer || this.host.locked || this.host.options.autoSync === false)
       return;
     this.timer = setInterval(
@@ -87,11 +96,58 @@ export class Network {
   }
   changed() {
     if (this.host.locked) return;
+    this.track();
     this.host.broadcast({
       k: "bus-event",
       eventType: 90002,
       event: { remotes: this.list() },
     });
+  }
+  // Something can have changed the status of a document. All changes that come
+  // during a check share the next one.
+  track() {
+    this.stale = true;
+    // Before all remotes are here, an edit that waits for one seems synced.
+    if (this.opened && !this.checking) this.check();
+  }
+  async check() {
+    const { host } = this;
+    this.checking = true;
+    while (this.stale && host.instance && !host.closed && !host.locked) {
+      this.stale = false;
+      const started = performance.now();
+      try {
+        const ids = Array.from(this.entries.values(), (entry) => entry.id);
+        const found = ids.length
+          ? await host.call("network", "sync.statuses", [ids])
+          : {};
+        if (host.locked) break;
+        for (const [documentId, status] of Object.entries(found)) {
+          if (this.statuses.get(documentId) === status) continue;
+          this.statuses.set(documentId, status);
+          host.broadcast(statusEvent(documentId, status));
+        }
+        // As in TypeScript, nothing waits for a remote that is gone.
+        for (const documentId of this.statuses.keys()) {
+          if (Object.hasOwn(found, documentId)) continue;
+          this.statuses.delete(documentId);
+          host.broadcast(statusEvent(documentId, "SYNCED"));
+        }
+      } catch (error) {
+        // The next exchange checks again.
+        if (!host.updating && !host.closed)
+          console.error("The sync status is not known", error);
+      }
+      // A check reads each document of the drives, so edits come first.
+      const pause = Math.max(50, 4 * (performance.now() - started));
+      await new Promise((resolve) => setTimeout(resolve, pause));
+    }
+    this.checking = false;
+  }
+  // A tab asks for the remotes as soon as it listens.
+  introduce(connection) {
+    for (const [documentId, status] of this.statuses)
+      connection.post(statusEvent(documentId, status));
   }
   list() {
     return Array.from(

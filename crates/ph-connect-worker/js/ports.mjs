@@ -156,6 +156,7 @@ export class LocalPorts {
               link.serves = arg.attachments === PORT_FILES;
             }
             if (changed) this.network.changed();
+            else this.network.track();
           }
         } catch {
           entry.state.failureCount++;

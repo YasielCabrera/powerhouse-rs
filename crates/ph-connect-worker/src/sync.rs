@@ -152,6 +152,10 @@ impl Service {
                     })
                     .collect::<Vec<_>>()
             ),
+            "statuses" => {
+                let ids: Vec<String> = serde_json::from_value(config.clone())?;
+                json!(self.sync.statuses(&ids).await?)
+            }
             "agreement" => self.sync.agreement(text(config)?).await?,
             "basis" => self.sync.agreement_basis(),
             "setPeerManifest" => {

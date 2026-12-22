@@ -1,0 +1,140 @@
+//! A document is synced only when each peer confirmed each edit.
+use SyncStatus::{Error, Outgoing, Synced};
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
+use ph_sync::{
+    Access, Envelope, LocalPeer, Page, Poll, Remote, Role, SyncManager, SyncStatus, Touch, Touched,
+    Transport,
+};
+use serde_json::json;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+
+const TIME: Duration = Duration::from_secs(10);
+const NAME: &str = "laptop";
+
+fn app() -> Result<(Client, SyncManager)> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    Ok((reactor.clone().into(), SyncManager::new(reactor)))
+}
+async fn drive(host: &Client) -> Result<(DocumentKey, DocumentKey)> {
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let hub = host.drive(&drive);
+    let sprint = hub.create(ph_examples::SPRINT, "Sprint", None).await?.key();
+    Ok((drive, sprint))
+}
+async fn goal(client: &Client, key: &DocumentKey, goal: &str) -> Result<()> {
+    let action = Action::new("SET_GOAL", json!({ "goal": goal }));
+    client.apply(key, action).await?;
+    Ok(())
+}
+async fn status(sync: &SyncManager, key: &DocumentKey) -> Result<Option<SyncStatus>> {
+    let all = sync.statuses(&[NAME.into()]).await?;
+    Ok(all.get(&key.document_id).copied())
+}
+
+/// The peer receives a push, and the connection ends before it confirms.
+struct Unconfirmed(LocalPeer, AtomicBool);
+#[async_trait]
+impl Transport for Unconfirmed {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.0.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        if self.1.load(SeqCst) {
+            bail!("connection lost");
+        }
+        self.0.poll(input).await
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+        self.1.store(true, SeqCst);
+        self.0.push(envelopes, revision).await
+    }
+}
+
+#[tokio::test]
+async fn an_edit_is_outgoing_until_the_peer_confirmed_it() -> Result<()> {
+    let (_host, server) = app()?;
+    let peer = server.peer(Subject::default());
+    let (client, sync) = app()?;
+    let (drive, sprint) = drive(&client).await?;
+    let remote = Remote::drive(NAME, &drive.document_id);
+    assert_eq!(status(&sync, &sprint).await?, None);
+
+    // The client never reached the peer.
+    sync.register(&remote, None).await?;
+    assert_eq!(status(&sync, &sprint).await?, Some(Outgoing));
+    sync.sync(&remote, &peer, TIME).await?;
+    assert_eq!(status(&sync, &sprint).await?, Some(Synced));
+    assert_eq!(status(&sync, &drive).await?, Some(Synced));
+
+    goal(&client, &sprint, "Offline").await?;
+    let before = json!(sync.load(Role::Request, NAME).await?);
+    assert_eq!(status(&sync, &sprint).await?, Some(Outgoing));
+    assert_eq!(status(&sync, &drive).await?, Some(Synced));
+    assert_eq!(json!(sync.load(Role::Request, NAME).await?), before);
+    let added = client.drive(&drive);
+    let added = added.create(ph_examples::SPRINT, "New", None).await?.key();
+    // As after a restart of the process.
+    let restarted = SyncManager::new(client.reactor().clone());
+    assert_eq!(status(&restarted, &sprint).await?, Some(Outgoing));
+    assert_eq!(status(&restarted, &added).await?, Some(Outgoing));
+
+    let lossy = Unconfirmed(peer.clone(), AtomicBool::new(false));
+    assert!(restarted.sync(&remote, &lossy, TIME).await.is_err());
+    assert_eq!(status(&restarted, &sprint).await?, Some(Outgoing));
+    restarted.sync(&remote, &peer, TIME).await?;
+    for key in [&drive, &sprint, &added] {
+        assert_eq!(status(&restarted, key).await?, Some(Synced));
+    }
+
+    // Edits of the peer that arrived are not outgoing.
+    let host: Client = server.reactor().clone().into();
+    goal(&host, &sprint, "From the peer").await?;
+    restarted.sync(&remote, &peer, TIME).await?;
+    assert_eq!(status(&restarted, &sprint).await?, Some(Synced));
+    Ok(())
+}
+
+struct Writable(AtomicBool, String);
+impl Access for Writable {
+    fn read(&self, _: &Subject, _: &str) -> bool {
+        true
+    }
+    fn write(&self, _: &Subject, id: &str, _: &str) -> bool {
+        id != self.1 || self.0.load(SeqCst)
+    }
+}
+#[tokio::test]
+async fn a_refused_edit_is_an_error_until_the_peer_accepts_it() -> Result<()> {
+    let (host, server) = app()?;
+    let (drive, sprint) = drive(&host).await?;
+    let access = Arc::new(Writable(AtomicBool::new(false), sprint.document_id.clone()));
+    let server = server.with_access(access.clone());
+    let peer = server.peer(Subject::default());
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &drive.document_id);
+    sync.sync(&remote, &peer, TIME).await?;
+    assert_eq!(status(&sync, &sprint).await?, Some(Synced));
+
+    goal(&client, &sprint, "Refused").await?;
+    sync.sync(&remote, &peer, TIME).await?;
+    assert_eq!(status(&sync, &sprint).await?, Some(Error));
+    assert_eq!(status(&sync, &drive).await?, Some(Synced));
+
+    access.0.store(true, SeqCst);
+    let job = sync.load(Role::Request, NAME).await?.dead_letters[0]
+        .job_id
+        .clone();
+    let retry = ph_sync::Repair::Retry(&job);
+    sync.repair(Role::Request, NAME, retry).await?;
+    sync.sync(&remote, &peer, TIME).await?;
+    assert_eq!(status(&sync, &sprint).await?, Some(Synced));
+    Ok(())
+}
