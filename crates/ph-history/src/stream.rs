@@ -110,6 +110,23 @@ impl History {
             .collect()
     }
 
+    /// Leave out the actions that repeat an id with other content or other
+    /// signatures. A peer load skips them silently, as TypeScript does.
+    /// Otherwise one action that two peers hold with different signatures
+    /// would stop every later edit of the document.
+    pub fn without_repeats(&self, key: &DocumentKey, actions: &[Action]) -> Vec<Action> {
+        let stored = self.streams.values().flatten();
+        let mut known: HashMap<_, _> = stored.map(|op| (op.id.clone(), &op.action)).collect();
+        let mut kept = vec![];
+        for action in actions {
+            let first = known.entry(action.operation_id(key)).or_insert(action);
+            if first.same_signed_payload(action) {
+                kept.push(action.clone());
+            }
+        }
+        kept
+    }
+
     /// Produce a minimal append-only change to each affected stream.
     /// Verify signatures before calling. Inputs from another replica are
     /// reduced against this replica's prefix, even if their hashes differ.

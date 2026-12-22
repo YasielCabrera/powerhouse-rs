@@ -65,38 +65,23 @@ impl Input {
     }
 }
 
+/// Verify the last signature and any delegation that the action carries. The
+/// result is the person that a valid delegation lets the key sign for.
 pub fn check_signature(
     key: &DocumentKey,
     action: &Action,
     environment: Option<&str>,
 ) -> Result<Option<String>> {
-    let count = action
-        .context
-        .as_ref()
-        .and_then(|v| v["signer"]["signatures"].as_array())
-        .map(Vec::len);
-    if count == Some(2) {
-        ph_signing::verify_delegated_tuple(&key.document_id, &key.branch, action)?;
-        let delegation = ph_identity::verify_delegated_action(&json!(action), environment)?
-            .context("missing delegation")?;
-        ensure!(
-            delegation.resource == key.document_id
-                || delegation
-                    .resource
-                    .strip_prefix(&key.document_id)
-                    .and_then(|s| s.strip_prefix("/workflow:"))
-                    .is_some_and(|id| !id.is_empty()
-                        && !id.contains('/')
-                        && action.input["workflowId"]
-                            .as_str()
-                            .is_none_or(|target| target == id)),
-            "delegated resource mismatch"
-        );
-        return Ok(Some(delegation.person));
-    }
     verify_for(&key.document_id, &key.branch, action)?;
-    ph_identity::verify_delegated_action(&json!(action), None)?;
-    Ok(None)
+    let delegation = ph_identity::verify_delegated_action(&json!(action), environment)?;
+    let Some(delegation) = delegation else {
+        return Ok(None);
+    };
+    ensure!(
+        delegation.covers(&key.document_id, action.input["workflowId"].as_str()),
+        "delegated resource mismatch"
+    );
+    Ok(Some(delegation.person))
 }
 
 impl Reactor {
