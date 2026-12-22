@@ -4,10 +4,15 @@ use crate::{Engine, Result, Run, StepRecord, Value, WaitKind, async_trait, diges
 use anyhow::{Context, bail, ensure};
 use ph_extensions::PieceHost;
 use ph_store::Commit;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 pub(crate) const VALUES: &str = "workflow.piece.values";
 const FILES: &str = "workflow.piece.files";
+/// The documents that a run has data of. `null` stands for unknown ones.
+const DOCUMENTS: &str = "workflow.run.documents";
 const KEY_LENGTH: usize = 128;
 /// Never resolvable. Calls between workflows stay inside the host.
 pub(crate) const HOST_ORIGIN: &str = "http://reactor.invalid";
@@ -37,6 +42,8 @@ pub struct Services<'a> {
     pub(crate) pending: Option<Pending>,
     pub(crate) secret: Option<&'a crate::Secret>,
     pub(crate) access: Option<&'a crate::pieces::Access>,
+    /// Already recorded for this step.
+    pub(crate) handed: Mutex<BTreeSet<String>>,
 }
 fn partition(flow: &str, sandbox: Option<&str>, project: bool) -> Result<String> {
     Ok(match (sandbox, project) {
@@ -74,8 +81,65 @@ impl Engine {
             self.store.commit(batch).await?;
         }
     }
-    pub(crate) async fn clear_files(&self, run: &str) -> Result<()> {
-        self.clear(FILES, &format!("{run}/")).await
+    /// What is kept next to the record of a run.
+    pub(crate) async fn clear_run(&self, run: &str) -> Result<()> {
+        self.clear(FILES, &format!("{run}/")).await?;
+        self.clear(DOCUMENTS, &format!("{run}/")).await
+    }
+    /// The documents that a run has data of. `None` if nobody knows them all.
+    pub(crate) async fn documents_of(&self, run: &Run) -> Result<Option<BTreeSet<String>>> {
+        // Only pieces read documents, and only a piece calls a workflow.
+        let plain = run.parent.is_none()
+            && run.test_step.is_none()
+            && run.steps.iter().all(|step| step.piece_name == crate::CORE);
+        if !run.documents_recorded && !plain {
+            return Ok(None);
+        }
+        let prefix = format!("{}/", run.id);
+        let mut found = BTreeSet::new();
+        if !run.fired_from_outside() {
+            found.extend(crate::events::documents(&run.trigger));
+        }
+        let mut after = None;
+        loop {
+            let after_key = after.as_deref();
+            let rows = self.store.scan(DOCUMENTS, &prefix, after_key, 256).await?;
+            let last = rows.len() < 256;
+            after = rows.last().map(|row| row.key.clone());
+            for row in rows {
+                let Value::String(id) = row.value else {
+                    return Ok(None);
+                };
+                found.insert(id);
+            }
+            if last {
+                return Ok(Some(found));
+            }
+        }
+    }
+    pub(crate) fn note_documents(
+        batch: &mut Commit,
+        run: &str,
+        documents: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
+        let Some(documents) = documents else {
+            batch.put(DOCUMENTS, format!("{run}/unknown"), Value::Null);
+            return Ok(());
+        };
+        for id in documents {
+            batch.put(DOCUMENTS, format!("{run}/{}", digest(id)?), json!(id));
+        }
+        Ok(())
+    }
+    /// The first run passes data on to the second one.
+    pub(crate) async fn share_documents(&self, from: &Run, to: &str) -> Result<()> {
+        let documents = self.documents_of(from).await?;
+        let mut batch = Commit::default();
+        Self::note_documents(&mut batch, to, documents.as_ref())?;
+        if !batch.changes.is_empty() {
+            self.store.commit(batch).await?;
+        }
+        Ok(())
     }
     /// A value that a step or trigger of this workflow stored.
     pub async fn stored_value(&self, flow: &str, key: &str) -> Result<Option<Value>> {
@@ -214,6 +278,7 @@ impl Services<'_> {
                 else {
                     continue;
                 };
+                self.handed([document].into()).await?;
                 return self.download(&ctx, input, &header).await;
             }
         }
@@ -361,5 +426,27 @@ impl PieceHost for Services<'_> {
             "request" => self.engine.host_request(self, &a).await?,
             _ => bail!("unknown workflow service {method}"),
         })
+    }
+    async fn handed(&self, documents: BTreeSet<String>) -> Result<()> {
+        let Some((run, _)) = self.step else {
+            return Ok(());
+        };
+        let known = self
+            .handed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let new = &documents - &known;
+        if new.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Commit::default();
+        Engine::note_documents(&mut batch, &run.id, Some(&new))?;
+        self.engine.store.commit(batch).await?;
+        self.handed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(new);
+        Ok(())
     }
 }

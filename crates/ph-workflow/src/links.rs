@@ -336,6 +336,13 @@ impl Engine {
     pub(crate) async fn callbacks(&self) -> Result<()> {
         for row in self.store.scan(CALLBACKS, "", None, 128).await? {
             let text = |name: &str| row.value[name].as_str().context("invalid callback");
+            // The message can have data of the failed run.
+            let failed = &row.value["payload"]["body"]["data"]["runId"];
+            if let Some(failed) = failed.as_str()
+                && let Some(failed) = self.find(failed).await?
+            {
+                self.share_documents(&failed, text("run")?).await?;
+            }
             let answer = self
                 .answer_waitpoint(
                     text("run")?,

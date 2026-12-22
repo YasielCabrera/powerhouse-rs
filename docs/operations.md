@@ -827,11 +827,39 @@ The service issues a short-lived upload destination for a staging object. It che
 | Analytics and inspection | `analytics: true` enables the analytics graph. Administrative inspection requires an administrator and a restricted policy. See [graph tests](../crates/ph-switchboard/tests). |
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
 | Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. |
-| Workflow execution | Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
+| Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
 | MCP | Configure `mcp`. The `/mcp` endpoint authenticates each request and follows the [host and origin rules](#addresses-browsers-and-proxies) of the server. If `mcp.allowedHosts` is set, `/mcp` answers only to those names, not even to `localhost`. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
 
 Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections.
+
+### Who may use a workflow
+
+An administrator can use every workflow. Give other people access to one workflow with its ID, in `/graphql/auth`. This needs the policy `DOCUMENT_PERMISSIONS`.
+
+```graphql
+mutation {
+  grantDocumentPermission(documentId: "hello", userAddress: "0x...", permission: READ) { permission }
+}
+```
+
+| Access | What it allows in the `workflowRuntime` graph |
+| --- | --- |
+| No token | `health`, `authEnforcement`, `reactorIdentity` and `authConditions`. |
+| A token | The catalog of pieces and blocks, and `host`. The lists of runs and triggers are empty. |
+| `READ` | The runs, triggers and samples of the workflow, and its secrets without their values. |
+| `WRITE` | Also start, rerun, cancel and test the workflow, decide its approvals, read the address of its webhook, use its connections and add secrets. |
+| Administrator | Also OAuth sign-in, options that a piece reads from the Reactor, and the `/graphql/workflows` graph. |
+
+A grant for the operation `EXECUTE_WORKFLOW` replaces the `WRITE` grants for the actions of the second last row, and `UPDATE_SECRET` does so for secrets. Such a user also needs `READ`.
+
+Only a grant for the ID of the workflow counts. A grant for its drive, `protectedByDefault: false` and the protection setting of the ID give no access. Do not transfer the ownership of a workflow ID: an ID with an owner belongs to a document, and then only administrators can use the workflow.
+
+A run can have data of documents. People see it only if they can also read every document that its trigger names or that a step read. The server records these documents with the run, and passes them on to a rerun, to a called workflow and to the caller that gets its answer. The runs, samples and lists show nothing of a hidden run. If you start a workflow that uses such a document, you get only the status of the run. This rule does not cover the results of index queries, values that a piece stored, and data from outside. Runs with pieces from versions that did not record the documents are visible only to administrators.
+
+A step always has the [access of the workflow](packages.md#use-a-published-workflow-piece) and not the access of the person who started it. A person with `WRITE` can therefore change documents through a workflow that they cannot change directly.
+
+The graph replaces the token in the address of a webhook or a waiting run with `[REDACTED]`. Only `webhookEndpoint` shows the address of a webhook.
 
 ### Workflow limits and addresses
 
@@ -851,7 +879,7 @@ Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORK
 
 Pieces cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
 
-A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph. It stays the same across restarts.
+A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
 
 ### Wait for a workflow run
 
@@ -863,7 +891,7 @@ A synchronous webhook waits up to `webhookTimeoutMs`. When the server stops, the
 
 A run keeps the definition that it started with, also after you edit the workflow and restart the server. An approval therefore finishes the steps that the approver saw. New runs use the new definition. The server stores a definition while an unfinished run needs it, and deletes it at a start or within an hour after that. Changed access and connections apply at once, also to earlier runs.
 
-If you remove a workflow, its unfinished runs stop. An administrator still sees them in `runs`, `run` and `waitingRuns` of the `workflowRuntime` graph, and ends one with `cancelRun`. An answer to such a run is refused. If you install the workflow again, its runs continue within a minute.
+If you remove a workflow, its unfinished runs stop. An administrator, and everyone who still has a grant for its ID, sees them in `runs`, `run` and `waitingRuns` of the `workflowRuntime` graph. End one with `cancelRun`, which needs `WRITE`. An answer to such a run is refused. If you install the workflow again, its runs continue within a minute.
 
 Runs from versions that did not store definitions continue only while the installed definition is the one they started with. After an edit, the log names each such run at a start and every hour. Cancel it. It does not hold up the other runs of a `QUEUE` workflow.
 

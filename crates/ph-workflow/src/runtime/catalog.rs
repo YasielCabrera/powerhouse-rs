@@ -182,12 +182,27 @@ impl RuntimeGraph {
             .context("block not available")?;
         Ok(entry(piece, version, kind, name, action.descriptor()))
     }
-    pub(super) async fn catalog(&self, field: &str, a: &Value) -> Result<Value> {
+    /// The options of a piece come from its code, which can use a credential.
+    /// Options that it reads from the Reactor have the access of this host.
+    fn may_run_options(&self, ctx: &RequestContext, desc: &Value, a: &Value) -> Result<()> {
+        if a["block"]["pieceName"] == CORE || ctx.is_operator()? {
+            return Ok(());
+        }
+        ensure!(desc["requireReactor"].is_null(), Fault::FORBIDDEN);
+        self.write(ctx, a["workflowId"].as_str().context(Fault::FORBIDDEN)?)
+    }
+    pub(super) async fn catalog(
+        &self,
+        ctx: &RequestContext,
+        field: &str,
+        a: &Value,
+    ) -> Result<Value> {
         let block = &a["block"];
         Ok(match field {
             "blockDescriptor" => self.descriptor(block)?,
             "blockOptions" => {
                 let desc = self.descriptor(block)?;
+                self.may_run_options(ctx, &desc, a)?;
                 let prop = text(a, "propName")?;
                 let reference = (
                     text(block, "pieceName")?.to_owned(),
@@ -268,10 +283,15 @@ impl RuntimeGraph {
                     Some(step)
                 };
                 match self.engine.sample(id, which).await? {
-                    Some(sample) => {
-                        json!({"source":"test","nodes":nodes(&sample,0),"sample":sample})
+                    Some(sample)
+                        if self
+                            .sees_documents(ctx, sample.documents.as_ref(), &mut Default::default())
+                            .await? =>
+                    {
+                        let output = sample.output;
+                        json!({"source":"test","nodes":nodes(&output,0),"sample":output})
                     }
-                    None => json!({"source":"none","nodes":[]}),
+                    _ => json!({"source":"none","nodes":[]}),
                 }
             }
             "blockResolutions" => {

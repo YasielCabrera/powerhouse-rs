@@ -1,0 +1,357 @@
+//! What a caller learns about documents through the runs of a workflow.
+use anyhow::{Context, Result, ensure};
+use ph_api::{Api, ApiBuilder, Host, Identity};
+use ph_extensions::{CancellationToken, NodeOptions, PackageEntry, Task};
+use ph_identity::{
+    AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
+};
+use ph_sdk::{Action as Edit, Client, Creation, Reactor};
+use ph_secrets::{MasterKey, Vault};
+use ph_store::{Commit, MemoryStore, Store};
+use ph_workflow::{
+    pieces::{Access, Grant},
+    *,
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[allow(dead_code)]
+mod support;
+use support::{ended, flow, until};
+
+const PIECE: &str = "@activepieces/piece-subflows";
+const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
+const READER: &str = "0x000000000000000000000000000000000000bbbb";
+const GOAL: &str = "only for some";
+
+fn step(id: &str, action: &str, config: Value) -> Value {
+    json!({"id":id,"key":id,"actionName":action,"pieceName":PIECE,"pieceVersion":"1","config":config})
+}
+struct Setup {
+    api: Api,
+    engine: Engine,
+    store: Arc<dyn Store>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<Result<()>>,
+    admin: Identity,
+    reader: Identity,
+    document: String,
+}
+impl Setup {
+    /// The reader may start each workflow, and read no document.
+    async fn start() -> Result<Self> {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let policy = AuthorizationPolicy::DocumentPermissions;
+        let mut permissions = Authorization::new(policy, [ADMIN.into()], true);
+        let credentials = Credentials::default();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let bearer = |address: &str| -> Result<String> {
+            let key = AppKey::generate();
+            credentials.grant(
+                &Claims {
+                    address: address.into(),
+                    app_key: key.did().into(),
+                    chain_id: 1,
+                    network_id: "eip155".into(),
+                    expires_at: None,
+                },
+                None,
+            )?;
+            Ok(key.bearer(address, "eip155", 1, now, 600, None)?)
+        };
+        let (admin, reader) = (bearer(ADMIN)?, bearer(READER)?);
+
+        let token = admin.clone();
+        let workflows = ["read", "child"];
+        let grants = workflows.map(|id| (id.to_owned(), Grant::default()));
+        let access = Access::new(BTreeMap::from(grants), move || Ok(token.clone()));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let options = NodeOptions {
+            project_root: root.join("../..").canonicalize()?,
+            ..Default::default()
+        };
+        let path = root.join("tests/fixtures/documents.mjs");
+        let package = json!({"name":PIECE,"version":"1"});
+        let path = path.to_str().context("path")?;
+        let entry = PackageEntry::trusted(path, "piece", "piece", package);
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+        let mut builder = Builder::new(store.clone())
+            .piece(entry, options, access.clone())
+            .await?;
+
+        let read = || step("get", "read", json!({"id":"{{trigger.payload.id}}"}));
+        // The child reads a document that its caller does not name.
+        let callable =
+            json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":"callableFlow"});
+        // This ID also belongs to a document of the reader, who owns it.
+        permissions.initialize("owned", READER, None);
+        let host = Host::new(reactor, permissions, credentials.clone());
+        let owner = host.request(host.authenticate(Some(&admin))?);
+        let document = owner.create("lab/sprint", Creation::default()).await?;
+        owner
+            .execute(
+                &document.key(),
+                vec![Edit::new("SET_GOAL", json!({"goal":GOAL}))],
+            )
+            .await?;
+        let document = document.header.id;
+        let answer = step(
+            "answer",
+            "reply",
+            json!({"url":"{{trigger.payload.callbackUrl}}","value":"{{steps.get.output.goal}}"}),
+        );
+        let after = json!({"id":"after","key":"after","pieceName":CORE,"pieceVersion":"1","actionName":"assert",
+            "config":{"value":"{{steps.get.output.goal}}"}});
+        for workflow in [
+            flow("read", Value::Null, vec![read(), after])?,
+            flow(
+                "child",
+                callable,
+                vec![step("get", "read", json!({"id":document})), answer],
+            )?,
+            flow(
+                "parent",
+                Value::Null,
+                vec![step("call", "call", json!({"flow":"child"}))],
+            )?,
+            flow("owned", Value::Null, vec![])?,
+            flow("plain", Value::Null, vec![])?,
+        ] {
+            builder = builder.workflow(workflow)?;
+        }
+        for id in ["read", "child", "parent", "plain"] {
+            owner.grant(id, READER, PermissionLevel::Write).await?;
+        }
+        // Nothing here comes from outside, so the workflows need no routes.
+        let engine = builder.build()?;
+        let stop = CancellationToken::new();
+        let task = tokio::spawn({
+            let (engine, stop) = (engine.clone(), stop.clone());
+            async move { Task::run(&engine, stop).await }
+        });
+        let vault = Vault::open(store.clone(), MasterKey::generate()).await?;
+        let graph = RuntimeGraph::new(engine.clone(), vault, RuntimeOptions::default());
+        let identities = (
+            host.authenticate(Some(&admin))?,
+            host.authenticate(Some(&reader))?,
+        );
+        let api = ApiBuilder::new(host).graph(graph)?.build()?;
+        access.attach(&api)?;
+        Ok(Self {
+            api,
+            engine,
+            store,
+            stop,
+            task,
+            admin: identities.0,
+            reader: identities.1,
+            document,
+        })
+    }
+    async fn call(&self, caller: &Identity, query: &str) -> Result<Value> {
+        let reply = self
+            .api
+            .execute("workflow-runtime", caller.clone(), query)
+            .await?;
+        ensure!(reply.errors.is_empty(), "{:?}", reply.errors);
+        Ok(reply.data.into_json()?["workflowRuntime"].take())
+    }
+    async fn visible(&self, caller: &Identity) -> Result<Vec<String>> {
+        let query = "{workflowRuntime{runs{workflowId triggerKind}}}";
+        let found = self.call(caller, query).await?;
+        let mut names = vec![];
+        for run in found["runs"].as_array().context("runs")? {
+            let name = |field: &str| run[field].as_str().unwrap_or_default().to_owned();
+            names.push(format!("{} {}", name("workflowId"), name("triggerKind")));
+        }
+        names.sort();
+        Ok(names)
+    }
+    async fn stop(self) -> Result<()> {
+        self.stop.cancel();
+        self.task.await?
+    }
+    async fn share(&self) -> Result<()> {
+        let owner = self.api.host.request(self.admin.clone());
+        let level = PermissionLevel::Read;
+        owner.grant(&self.document, READER, level).await
+    }
+}
+
+#[tokio::test]
+async fn a_run_is_hidden_from_who_cannot_read_its_documents() -> Result<()> {
+    let s = Setup::start().await?;
+    let fire = format!(
+        r#"mutation{{workflowRuntime{{fire(workflowId:"read",payload:{{id:"{}"}}){{runId status error steps{{output}}}}}}}}"#,
+        s.document
+    );
+    let blind = s.call(&s.reader, &fire).await?;
+    assert_eq!(blind["fire"]["status"], "SUCCEEDED", "{blind}");
+    assert!(!blind.to_string().contains(GOAL), "{blind}");
+    let full = s.call(&s.admin, &fire).await?;
+    assert!(full.to_string().contains(GOAL), "{full}");
+
+    // A rerun starts with what the first run knew.
+    let id = full["fire"]["runId"].as_str().context("run")?;
+    let rerun = format!(r#"{{rerun(runId:"{id}"){{status steps{{status output}}}}}}"#);
+    let again = s
+        .call(&s.admin, &format!("mutation{{workflowRuntime{rerun}}}"))
+        .await?;
+    assert_eq!(again["rerun"]["status"], "SUCCEEDED", "{again}");
+    assert_eq!(s.visible(&s.admin).await?.len(), 3);
+    assert!(s.visible(&s.reader).await?.is_empty());
+
+    s.share().await?;
+    assert_eq!(s.visible(&s.reader).await?.len(), 3);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn the_signed_policy_of_a_document_also_hides_its_runs() -> Result<()> {
+    let s = Setup::start().await?;
+    let client = Client::new(s.api.host.reactor.clone());
+    let private = client
+        .create_protected("lab/sprint", Creation::default())
+        .await?;
+    let private = private.document().await?.header.id;
+    let owner = s.api.host.request(s.admin.clone());
+    for id in [&private, &s.document] {
+        owner.grant(id, READER, PermissionLevel::Read).await?;
+    }
+    for (n, id) in [&private, &s.document].into_iter().enumerate() {
+        let delivery = format!("reactor/document-event/{n}");
+        let run = s
+            .engine
+            .fire("plain", &delivery, json!({"documentId":id}))
+            .await?;
+        ended(&s.engine, &run.id).await?;
+    }
+    assert_eq!(s.visible(&s.admin).await?.len(), 2);
+    assert_eq!(s.visible(&s.reader).await?, ["plain document-event"]);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn the_answer_of_a_called_workflow_stays_with_its_documents() -> Result<()> {
+    let s = Setup::start().await?;
+    // The callable trigger must be on before anybody can call it.
+    until("the trigger", async || {
+        let states = "{workflowRuntime{triggerStates{workflowId status}}}";
+        let found = s.call(&s.admin, states).await?.to_string();
+        Ok(found.contains("ENABLED").then_some(()))
+    })
+    .await?;
+    let run = s.engine.fire("parent", "1", json!({})).await?;
+    let run = ended(&s.engine, &run.id).await?;
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
+    assert!(run.steps[0].output.to_string().contains(GOAL), "{run:?}");
+    let all = ["child webhook", "parent manual"];
+    until("the called run", async || {
+        Ok((s.visible(&s.admin).await?.len() == all.len()).then_some(()))
+    })
+    .await?;
+    assert!(s.visible(&s.reader).await?.is_empty());
+    s.share().await?;
+    assert_eq!(s.visible(&s.reader).await?.len(), all.len());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn samples_and_step_tests_keep_the_documents_they_came_from() -> Result<()> {
+    let s = Setup::start().await?;
+    let sample = format!(
+        r#"mutation{{workflowRuntime{{testTrigger(workflowId:"read",payload:{{id:"{}"}})}}}}"#,
+        s.document
+    );
+    s.call(&s.reader, &sample).await?;
+    let test = |step: &str| {
+        format!(
+            r#"mutation{{workflowRuntime{{testStep(workflowId:"read",stepId:"{step}"){{status output error}}}}}}"#
+        )
+    };
+    let tree = r#"{workflowRuntime{stepOutputTree(workflowId:"read",stepId:"get")}}"#;
+    let blind = s.call(&s.reader, &test("get")).await?;
+    assert_eq!(blind["testStep"]["status"], "SUCCEEDED", "{blind}");
+    assert_eq!(blind["testStep"]["output"], Value::Null);
+    let hidden = s.call(&s.reader, tree).await?;
+    assert_eq!(hidden["stepOutputTree"]["source"], "none", "{hidden}");
+    // The next step must not get the sample either.
+    let next = s.call(&s.reader, &test("after")).await?;
+    assert_ne!(next["testStep"]["status"], "SUCCEEDED", "{next}");
+
+    let seen = s.call(&s.admin, &test("after")).await?;
+    assert!(seen.to_string().contains(GOAL), "{seen}");
+    assert!(s.call(&s.admin, tree).await?.to_string().contains(GOAL));
+    // The output of the second step has the same data.
+    let after = r#"{workflowRuntime{stepOutputTree(workflowId:"read",stepId:"after")}}"#;
+    assert!(!s.call(&s.reader, after).await?.to_string().contains(GOAL));
+    s.share().await?;
+    for query in [tree, after] {
+        assert!(s.call(&s.reader, query).await?.to_string().contains(GOAL));
+    }
+    s.stop().await
+}
+
+#[tokio::test]
+async fn options_of_a_piece_need_a_workflow_that_the_caller_may_start() -> Result<()> {
+    let s = Setup::start().await?;
+    let options = |name: &str, workflow: &str| {
+        format!(
+            r#"{{workflowRuntime{{blockOptions(block:{{pieceName:"{PIECE}",pieceVersion:"1",name:"{name}",kind:"action"}},propName:"id"{workflow})}}}}"#
+        )
+    };
+    let own = r#",workflowId:"read""#;
+    assert!(s.call(&s.reader, &options("choose", own)).await.is_ok());
+    for (name, workflow) in [
+        ("choose", ""),
+        ("choose", r#",workflowId:"missing""#),
+        // It reads documents with the access of the workflow.
+        ("pick", own),
+    ] {
+        let reply = s.call(&s.reader, &options(name, workflow)).await;
+        assert!(reply.is_err(), "{name} {workflow}: {reply:?}");
+    }
+    assert!(s.call(&s.admin, &options("choose", "")).await.is_ok());
+    assert!(s.call(&s.admin, &options("pick", own)).await.is_ok());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn runs_of_earlier_versions_with_pieces_stay_with_administrators() -> Result<()> {
+    let s = Setup::start().await?;
+    s.share().await?;
+    let payload = json!({"id":s.document});
+    let run = s.engine.fire("read", "1", payload).await?;
+    ended(&s.engine, &run.id).await?;
+    assert_eq!(s.visible(&s.reader).await?.len(), 1);
+
+    let namespace = "workflow.runs";
+    let row = s.store.get(namespace, &run.id).await?;
+    let mut old = row.value.context("run")?;
+    let known = old["run"].as_object_mut().context("run")?;
+    known.remove("documentsRecorded").context("mark")?;
+    let mut change = Commit::default();
+    change
+        .guard(namespace, &run.id, row.revision)
+        .put(namespace, &run.id, old);
+    s.store.commit(change).await?;
+    assert!(s.visible(&s.reader).await?.is_empty());
+    assert_eq!(s.visible(&s.admin).await?.len(), 1);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_document_with_the_id_of_a_workflow_gives_its_owner_nothing() -> Result<()> {
+    let s = Setup::start().await?;
+    let fire = r#"mutation{workflowRuntime{fire(workflowId:"owned",payload:{}){status}}}"#;
+    assert!(s.call(&s.reader, fire).await.is_err());
+    s.call(&s.admin, fire).await?;
+    assert!(s.visible(&s.reader).await?.is_empty());
+    let secret = r#"mutation{workflowRuntime{createSecret(value:"x",documentId:"owned"){ref}}}"#;
+    assert!(s.call(&s.reader, secret).await.is_err());
+    s.call(&s.admin, secret).await?;
+    s.stop().await
+}

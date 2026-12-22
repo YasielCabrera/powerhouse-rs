@@ -9,7 +9,7 @@ pub use http::{ByteStream, HttpReply};
 use ph_api::RequestContext;
 pub use ph_model_js::{NodeOptions, Output};
 use ph_packages::VerifiedPackage;
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
@@ -21,6 +21,10 @@ use tokio::{
 #[async_trait::async_trait]
 pub trait PieceHost: Send + Sync {
     async fn call(&self, method: &str, arguments: Value) -> Result<Value>;
+    /// The call is about to get data of these documents from the Reactor.
+    async fn handed(&self, _documents: BTreeSet<String>) -> Result<()> {
+        Ok(())
+    }
 }
 #[derive(Default)]
 pub struct PieceCall<'a> {

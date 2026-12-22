@@ -19,6 +19,12 @@ pub(crate) fn kind(t: &Trigger) -> bool {
             "document-event" | "document-created" | "document-deleted"
         )
 }
+/// The documents that the payload of a trigger names.
+pub(crate) fn documents(payload: &Value) -> impl Iterator<Item = String> {
+    ["documentId", "driveId"]
+        .into_iter()
+        .filter_map(|name| Some(payload[name].as_str()?.to_owned()))
+}
 fn accepts(filter: &Value, name: Option<&str>) -> bool {
     if let Some(single) = filter.as_str() {
         return single.is_empty() || Some(single) == name;

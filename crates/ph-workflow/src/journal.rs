@@ -88,7 +88,7 @@ impl Engine {
                 if job.run.workflow_id == flow && job.run.trigger["documentId"] == document {
                     pool.remove(&row.key);
                     self.remove_links(&row.key, &mut batch).await?;
-                    self.clear_files(&row.key).await?;
+                    self.clear_run(&row.key).await?;
                     batch
                         .guard(RUNS, &row.key, row.revision)
                         .delete(RUNS, &row.key)
@@ -169,6 +169,11 @@ impl Engine {
     pub(crate) async fn contains_run(&self, id: &str) -> Result<bool> {
         Ok(self.store.get(RUNS, id).await?.value.is_some())
     }
+    pub(crate) async fn find(&self, id: &str) -> Result<Option<Run>> {
+        let row = self.store.get(RUNS, id).await?.value;
+        let entry = row.map(serde_json::from_value::<Journal>).transpose()?;
+        Ok(entry.map(|entry| entry.run))
+    }
     pub async fn waiting_for(&self, waitpoint: &str) -> Result<Option<Run>> {
         for id in self.pool().await?.1.waiting.keys() {
             let run = self.get(id).await?;
@@ -203,10 +208,11 @@ impl Engine {
         step: &str,
         payload: Value,
         outputs: Value,
+        documents: Option<BTreeSet<String>>,
     ) -> Result<Run> {
         let delivery = format!("test/{}", Uuid::new_v4());
-        self.admit(id, &delivery, payload, None, Some((step, outputs)), None)
-            .await
+        let test = Some((step, outputs, documents));
+        self.admit(id, &delivery, payload, None, test, None).await
     }
     pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
         self.start_again(prior, delivery, false).await
@@ -244,7 +250,7 @@ impl Engine {
         delivery: &str,
         payload: Value,
         previous: Option<String>,
-        test: Option<(&str, Value)>,
+        test: Option<(&str, Value, Option<BTreeSet<String>>)>,
         parent: Option<Parent>,
     ) -> Result<Run> {
         ensure!(
@@ -263,6 +269,13 @@ impl Engine {
         let policy = &flow.policy;
         let kind = trigger_kind(delivery, previous.is_some());
         let deadline = policy.deadline(now);
+        // The new run starts with data of these documents.
+        let source = previous.as_ref().or(parent.as_ref().map(|p| &p.run_id));
+        let inherited = match (&test, source) {
+            (Some((_, _, documents)), _) => documents.clone(),
+            (None, Some(source)) => self.documents_of(&self.get(source).await?).await?,
+            (None, None) => Some(BTreeSet::new()),
+        };
         for _ in 0..32 {
             let prior = self.store.get(CLAIMS, &claim).await?;
             if let Some(v) = prior.value {
@@ -321,15 +334,16 @@ impl Engine {
                 error: refused.map(str::to_owned),
                 error_name: None,
                 trigger: payload.clone(),
-                test_step: test.as_ref().map(|(s, _)| s.to_string()),
+                test_step: test.as_ref().map(|(s, ..)| s.to_string()),
                 waiting: None,
                 waitpoints: vec![],
                 previous: previous.clone(),
                 response: None,
                 leg: 0,
                 parent: parent.clone(),
+                documents_recorded: true,
             };
-            let journal = if let Some((step, outputs)) = &test {
+            let journal = if let Some((step, outputs, _)) = &test {
                 let one = flow.test_definition(step)?;
                 let mut journal = Journal::new(run.clone(), claim.clone(), &one.definition)?;
                 journal.frames[0].scope["steps"] = outputs.clone();
@@ -345,6 +359,7 @@ impl Engine {
                     b.put(DEFINITIONS, &version, serde_json::to_value(flow)?);
                 }
             }
+            Self::note_documents(&mut b, &run_id, inherited.as_ref())?;
             b.guard(POOL, "slots", revision)
                 .guard(CLAIMS, &claim, prior.revision)
                 .guard(RUNS, &run_id, 0)
@@ -698,7 +713,7 @@ impl Engine {
                 let job: Journal = serde_json::from_value(row.value)?;
                 if job.run.finished_at.is_some_and(|t| t < before) && job.run.status.terminal() {
                     self.remove_links(&row.key, &mut batch).await?;
-                    self.clear_files(&row.key).await?;
+                    self.clear_run(&row.key).await?;
                     batch
                         .guard(RUNS, &row.key, row.revision)
                         .delete(CLAIMS, &job.claim)

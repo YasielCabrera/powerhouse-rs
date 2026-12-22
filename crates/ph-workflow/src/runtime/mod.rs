@@ -1,11 +1,12 @@
 //! Application-facing workflowRuntime schema shared by native and web clients.
 mod catalog;
+mod conceal;
 mod editor;
 mod runs;
 use crate::{Engine, Result, Run, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;
-use ph_api::{FieldRequest, RequestContext, Subgraph};
+use ph_api::{FieldRequest, RequestContext, Right, Subgraph};
 use ph_extensions::CancellationToken;
 use ph_sdk::Fault;
 use ph_secrets::{SecretStat, Vault};
@@ -71,49 +72,58 @@ impl RuntimeGraph {
         self.engine.wait(id, self.limit()).await
     }
     fn read(&self, ctx: &RequestContext, id: &str) -> bool {
-        self.engine.flows.contains_key(id) && ctx.can_read(id)
+        self.engine.flows.contains_key(id) && ctx.granted(id, Right::Read)
     }
     fn write(&self, ctx: &RequestContext, id: &str) -> Result<()> {
-        ensure!(self.engine.flows.contains_key(id), Fault::FORBIDDEN);
-        self.write_run(ctx, id)
-    }
-    /// For the runs of a workflow, which outlive it.
-    fn write_run(&self, ctx: &RequestContext, workflow: &str) -> Result<()> {
         ensure!(
-            ctx.can_read(workflow) && ctx.can_change(workflow, "EXECUTE_WORKFLOW"),
+            self.engine.flows.contains_key(id) && executes(ctx, id),
             Fault::FORBIDDEN
         );
         Ok(())
     }
-    fn secret_record(&self, ctx: &RequestContext, stat: &SecretStat) -> Value {
-        let Some(owner) = stat.owner_id.as_deref() else {
-            return Value::Null;
+    /// Whether the caller may see and may change the secrets of this owner. A
+    /// workflow of the settings is no document, also after its removal. So
+    /// only a grant counts.
+    async fn secret_access(&self, ctx: &RequestContext, owner: &str) -> Result<(bool, bool)> {
+        let change = Right::Execute("UPDATE_SECRET");
+        let document = !self.engine.flows.contains_key(owner) && ctx.is_document(owner).await?;
+        let (read, write) = if document {
+            (ctx.can_read(owner), ctx.can_change(owner, "UPDATE_SECRET"))
+        } else {
+            (ctx.granted(owner, Right::Read), ctx.granted(owner, change))
         };
-        if !ctx.can_read(owner) {
-            return Value::Null;
+        Ok((read, read && write))
+    }
+    async fn secret_record(&self, ctx: &RequestContext, stat: &SecretStat) -> Result<Value> {
+        let Some(owner) = stat.owner_id.as_deref() else {
+            return Ok(Value::Null);
+        };
+        let (read, change) = self.secret_access(ctx, owner).await?;
+        if !read {
+            return Ok(Value::Null);
         }
-        let manageable = stat.can_change(ctx.subject.address.as_deref())
-            && ctx.can_change(owner, "UPDATE_SECRET");
-        json!({"ref":stat.reference,"ownerId":owner,"label":stat.label,"version":stat.version,
-            "status":stat.status,"createdAt":stat.created_at,"updatedAt":stat.updated_at,"manageable":manageable})
+        let manageable = change && stat.can_change(ctx.subject.address.as_deref());
+        Ok(
+            json!({"ref":stat.reference,"ownerId":owner,"label":stat.label,"version":stat.version,
+            "status":stat.status,"createdAt":stat.created_at,"updatedAt":stat.updated_at,"manageable":manageable}),
+        )
     }
     async fn secrets(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
         let actor = ctx.subject.address.as_deref();
         match field {
-            "secrets" => Ok(json!(
-                self.vault
-                    .for_documents(|id| ctx.can_read(id))
-                    .await?
-                    .iter()
-                    .map(|stat| self.secret_record(ctx, stat))
-                    .collect::<Vec<_>>()
-            )),
+            "secrets" => {
+                let mut found = vec![];
+                // A first choice. The record decides.
+                let possible = |id: &str| ctx.can_read(id) || ctx.granted(id, Right::Read);
+                for stat in self.vault.for_documents(possible).await? {
+                    found.push(self.secret_record(ctx, &stat).await?);
+                }
+                found.retain(|record| !record.is_null());
+                Ok(json!(found))
+            }
             "createSecret" => {
                 let owner = text(a, "documentId")?;
-                ensure!(
-                    ctx.can_read(owner) && ctx.can_change(owner, "UPDATE_SECRET"),
-                    Fault::FORBIDDEN
-                );
+                ensure!(self.secret_access(ctx, owner).await?.1, Fault::FORBIDDEN);
                 ensure!(
                     self.engine.flows.contains_key(owner)
                         || ctx.get(&ph_sdk::DocumentKey::main(owner)).await?.is_some(),
@@ -123,12 +133,12 @@ impl RuntimeGraph {
                     .vault
                     .create(Some(owner), a["label"].as_str(), actor, text(a, "value")?)
                     .await?;
-                Ok(self.secret_record(ctx, &s))
+                self.secret_record(ctx, &s).await
             }
             "secret" | "rotateSecret" | "deleteSecret" => {
                 let reference = text(a, "ref")?;
                 let stat = self.vault.stat(reference).await?;
-                let record = self.secret_record(ctx, &stat);
+                let record = self.secret_record(ctx, &stat).await?;
                 if field == "secret" {
                     return Ok(record);
                 }
@@ -143,7 +153,7 @@ impl RuntimeGraph {
                     .update(reference, stat.owner_id.as_deref(), stat.version, value)
                     .await?;
                 Ok(if value.is_some() {
-                    self.secret_record(ctx, &changed)
+                    self.secret_record(ctx, &changed).await?
                 } else {
                     json!(true)
                 })
@@ -151,23 +161,7 @@ impl RuntimeGraph {
             _ => bail!("unknown secret field"),
         }
     }
-}
-
-#[async_trait]
-impl Subgraph for RuntimeGraph {
-    fn name(&self) -> &str {
-        "workflow-runtime"
-    }
-    fn sdl(&self) -> &str {
-        include_str!("../../schema/workflow-runtime.graphql")
-    }
-    fn custom_field(&self, ty: &str, _: &str) -> bool {
-        matches!(ty, "WorkflowRuntimeQueries" | "WorkflowRuntimeMutations")
-    }
-    async fn resolve(&self, ctx: &RequestContext, req: FieldRequest) -> Result<Value> {
-        ctx.valid()?;
-        let field = req.field.as_str();
-        let a = &req.arguments;
+    async fn answer(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
         match field {
             "workflowRuntime" => return Ok(json!({})),
             "health" => return Ok(json!("ok")),
@@ -190,11 +184,7 @@ impl Subgraph for RuntimeGraph {
         ) {
             return self.secrets(ctx, field, a).await;
         }
-        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         if matches!(field, "runs" | "runsPage" | "run" | "waitingRuns") {
-            if let Some(id) = a["workflowId"].as_str() {
-                ensure!(ctx.can_read(id), "workflow not available");
-            }
             return self.runs(ctx, field, a).await;
         }
         if let Some(id) = a["workflowId"].as_str() {
@@ -206,7 +196,6 @@ impl Subgraph for RuntimeGraph {
                 );
             }
         }
-        let run = || text(a, "runId");
         let workflow = || text(a, "workflowId");
         Ok(match field {
             "host" => json!({"label":self.hostname,"id":format!("switchboard@{}",self.hostname)}),
@@ -218,69 +207,91 @@ impl Subgraph for RuntimeGraph {
                     .engine
                     .fire(id, &Uuid::new_v4().to_string(), a["payload"].clone())
                     .await?;
-                self.wait(&result.id).await?.runtime_record()?
+                self.result(ctx, &result.id).await?
             }
             "rerun" => {
-                let id = run()?;
-                self.write(ctx, &self.engine.get(id).await?.workflow_id)?;
-                let result = self.engine.rerun(id, &Uuid::new_v4().to_string()).await?;
-                self.wait(&result.id).await?.runtime_record()?
+                let prior = self.run_to_change(ctx, text(a, "runId")?).await?;
+                let delivery = Uuid::new_v4().to_string();
+                let result = self.engine.rerun(&prior.id, &delivery).await?;
+                self.result(ctx, &result.id).await?
             }
             "resolveWaitpoint" => self.resolve_waitpoint(ctx, a).await?,
             "cancelRun" => {
-                let id = run()?;
-                let state = self.engine.get(id).await?;
-                self.write_run(ctx, &state.workflow_id)?;
-                if state.status.terminal() {
+                let run = self.run_to_change(ctx, text(a, "runId")?).await?;
+                if run.status.terminal() {
                     return Ok(Value::Null);
                 }
-                self.engine.cancel(id).await?;
+                self.engine.cancel(&run.id).await?;
                 // A step that runs now ends first, which can take long.
                 let seen = |run: &Run| run.status.terminal() || run.status == Status::Running;
-                let state = self.engine.watch(id, self.limit(), seen).await?;
-                state.unwrap_or_else(|run| run).runtime_record()?
+                let state = self.engine.watch(&run.id, self.limit(), seen).await?;
+                self.shown(ctx, state.unwrap_or_else(|run| run)).await?
             }
             "triggerStates" | "webhookEndpoint" | "pollNow" | "testTrigger"
             | "cancelTriggerTest" | "testStep" => self.editor(ctx, field, a).await?,
             "blockDescriptor" | "blockOptions" | "pieceCatalog" | "pieceActions"
             | "pieceTriggers" | "pieceDetail" | "searchPieces" | "blockOutputTree"
-            | "stepOutputTree" | "blockResolutions" => self.catalog(field, a).await?,
+            | "stepOutputTree" | "blockResolutions" => self.catalog(ctx, field, a).await?,
             "connections" => self.connections(ctx).await?,
             "checkConnection" => self.check_connection(ctx, text(a, "connectionId")?).await?,
-            "oauthSignIn" => json!(self.engine.oauth.as_ref().map_or("NONE", |o| o.mode(
+            "oauthSignIn" | "oauthRedirectUri" | "oauthAttempt" | "startOAuth" => {
+                ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
+                self.oauth(ctx, field, a).await?
+            }
+            _ => bail!("unknown workflow runtime field"),
+        })
+    }
+    async fn oauth(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
+        let user = &ctx.user().context(Fault::UNAUTHENTICATED)?.address;
+        let oauth = self.engine.oauth.as_ref();
+        Ok(match field {
+            "oauthSignIn" => json!(oauth.map_or("NONE", |o| o.mode(
                 a["appId"].as_str().unwrap_or_default(),
                 a["redirectUri"].as_str()
             ))),
-            "oauthRedirectUri" => json!(self.engine.oauth.as_ref().map(|o| o.callback_url())),
-            "oauthAttempt" => match &self.engine.oauth {
-                Some(o) => {
-                    o.view(
-                        text(a, "state")?,
-                        &ctx.user().context(Fault::UNAUTHENTICATED)?.address,
-                    )
-                    .await?
-                }
+            "oauthRedirectUri" => json!(oauth.map(|o| o.callback_url())),
+            "oauthAttempt" => match oauth {
+                Some(o) => o.view(text(a, "state")?, user).await?,
                 None => Value::Null,
             },
-            "startOAuth" => {
-                let o = self
-                    .engine
-                    .oauth
-                    .as_ref()
-                    .context("This host serves no OAuth2 callback")?;
+            _ => {
+                let o = oauth.context("This host serves no OAuth2 callback")?;
                 let c = o
                     .connection(text(a, "connectionId")?)
                     .context("no OAuth connection with this identifier")?;
                 self.write(ctx, &c.workflow_id)?;
-                o.start(
-                    c,
-                    &ctx.user().context(Fault::UNAUTHENTICATED)?.address,
-                    ctx.origin(),
-                    a,
-                )
-                .await?
+                o.start(c, user, ctx.origin(), a).await?
             }
-            _ => bail!("unknown workflow runtime field"),
         })
+    }
+}
+/// The caller may see the workflow and also start it. It can be one that the
+/// settings no longer have.
+fn executes(ctx: &RequestContext, workflow: &str) -> bool {
+    ctx.granted(workflow, Right::Read) && ctx.granted(workflow, Right::Execute("EXECUTE_WORKFLOW"))
+}
+
+#[async_trait]
+impl Subgraph for RuntimeGraph {
+    fn name(&self) -> &str {
+        "workflow-runtime"
+    }
+    fn sdl(&self) -> &str {
+        include_str!("../../schema/workflow-runtime.graphql")
+    }
+    fn custom_field(&self, ty: &str, _: &str) -> bool {
+        matches!(ty, "WorkflowRuntimeQueries" | "WorkflowRuntimeMutations")
+    }
+    async fn resolve(&self, ctx: &RequestContext, req: FieldRequest) -> Result<Value> {
+        ctx.valid()?;
+        let field = req.field.as_str();
+        let mut value = self.answer(ctx, field, &req.arguments).await?;
+        // The access of the caller can have changed in the meantime.
+        ctx.valid()?;
+        // These two exist to hand out an address with a token.
+        if !matches!(field, "webhookEndpoint" | "startOAuth") {
+            conceal::conceal(&mut value);
+        }
+        Ok(value)
     }
 }
