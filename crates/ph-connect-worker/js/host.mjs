@@ -9,7 +9,7 @@ import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { binary } from "./binary.mjs";
 import { ProcessorOwner } from "./processors.mjs";
-import { ownControls, requireAdmin } from "./access.mjs";
+import { listsReactorTables, ownControls, requireAdmin } from "./access.mjs";
 import {
   announceWait,
   mismatchReason,
@@ -137,10 +137,12 @@ export class ReactorHost {
       close: () => connection.close(false),
     };
   }
-  queryDatabase(sql) {
+  queryDatabase(sql, params) {
     if (this.options.relationalQueries?.includes(sql) && this.processors.db)
       return this.processors.db;
     if (this.options.queries?.includes(sql)) return this.journal.db;
+    if (listsReactorTables(sql, params))
+      return { query: async () => ({ rows: [] }) };
     throw new Error(
       "QueryNotApprovedError: this site does not allow this database query. Its project can allow it in worker.mjs.",
     );
@@ -555,8 +557,9 @@ export class ReactorHost {
         connectedClients: this.clients.size,
         appBuildId: this.version?.appBuildId ?? "",
         rpcProtocolVersion: rpcVersion,
-        featureFlags: this.version?.featureFlags,
         ...this.info,
+        // The inspector prints the flags of the build, not the replay flags.
+        featureFlags: this.version?.featureFlags ?? "",
         packages: [...this.names],
       };
     if (method === "migrate") {
@@ -976,7 +979,9 @@ class Connection {
       }
       if (method === "db.query") {
         return (
-          await this.host.queryDatabase(args[0]).query(args[0], args[1] ?? [])
+          await this.host
+            .queryDatabase(args[0], args[1])
+            .query(args[0], args[1] ?? [])
         ).rows;
       }
       const readOnly = [

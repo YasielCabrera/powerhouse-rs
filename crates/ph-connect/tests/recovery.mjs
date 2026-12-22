@@ -273,7 +273,19 @@ async function controls() {
       .first()
       .waitFor();
   };
+  await show("Database", "Select a table to view data");
+  await show("Remotes", "No remotes configured");
+  await show("Processors", "No processors registered");
+  await show("Integrity", "Enter a document ID and run an action");
+  await show("Catch-up", "No catch-up consumers");
+  await show(
+    "Worker",
+    "authConditions,authEnforcement,authGroups,documentDecisions",
+  );
   await show("Queue", "Running");
+  assert.equal(await notice.count(), 0);
+  assert.deepEqual(page.faults, []);
+  console.log("PASS every inspector tab opens without a page error");
   await button(page, "Pause").click();
   await notice.getByText("queue.pause").waitFor();
   console.log("PASS a control that needs an administrator says why it failed");
