@@ -12,6 +12,7 @@ mod replica;
 mod s3;
 pub use replica::{Replica, TransferMode, TransferReport};
 pub use s3::S3Config;
+mod staging;
 mod transfer;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -19,8 +20,7 @@ use futures::{Stream, StreamExt};
 pub use http::{Routes, router};
 pub use object_store;
 use object_store::{
-    ObjectStore, ObjectStoreExt, buffered::BufWriter, local::LocalFileSystem, memory::InMemory,
-    path::Path,
+    ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
 };
 use ph_sdk::{Reactor, Subject};
 use ph_store::Commit;
@@ -53,6 +53,9 @@ struct Pending {
 pub struct Service {
     reactor: Reactor,
     objects: Arc<dyn ObjectStore>,
+    /// The folder of `objects`, if they are files.
+    root: Option<std::path::PathBuf>,
+    staging_failed: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "s3")]
     direct: Option<s3::direct::Direct>,
     replication: Arc<std::sync::Mutex<std::collections::BTreeMap<String, TransferReport>>>,
@@ -79,6 +82,8 @@ impl Service {
         Self {
             reactor,
             objects,
+            root: None,
+            staging_failed: Default::default(),
             #[cfg(feature = "s3")]
             direct: None,
             replication: Default::default(),
@@ -99,10 +104,10 @@ impl Service {
         } else {
             create_private(directory)?;
         }
-        Ok(Self::new(
-            reactor,
-            Arc::new(LocalFileSystem::new_with_prefix(directory)?),
-        ))
+        let objects = Arc::new(LocalFileSystem::new_with_prefix(directory)?);
+        let mut service = Self::new(reactor, objects);
+        service.root = Some(directory.to_owned());
+        Ok(service)
     }
     #[cfg(feature = "s3")]
     pub fn s3(reactor: Reactor, bucket: &str) -> Result<Self> {
@@ -241,6 +246,7 @@ impl Service {
                 if self.direct.is_some() {
                     self.cleanup_incoming(now).await?;
                 }
+                self.sweep_staging().await;
                 return Ok(count);
             }
         }
@@ -265,8 +271,9 @@ impl Service {
         created: Option<String>,
     ) -> Result<Upload> {
         let (rev, r) = self.pending(user, id).await?;
-        let staging = Path::from(format!("staging/{}", uuid::Uuid::new_v4()));
-        let mut writer = BufWriter::new(self.objects.clone(), staging.clone());
+        let mut staged = self.stage();
+        let staging = staged.path.clone();
+        let mut writer = self.writer(&staged);
         let mut total = 0u64;
         let mut digest = Sha256::new();
         futures::pin_mut!(body);
@@ -279,6 +286,7 @@ impl Service {
                 ensure!(total <= self.max_bytes, Error::TooLarge);
                 digest.update(&chunk);
                 writer.put(chunk).await?;
+                staged.touch().await;
             }
             let hash = hex::encode(digest.finalize());
             if let Some(size) = r.options.size_bytes
