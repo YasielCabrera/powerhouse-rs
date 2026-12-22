@@ -142,16 +142,15 @@ impl Services<'_> {
         let flow = self.engine.pinned(run).await?;
         let flow = flow.context("the definition of this run is missing")?;
         let now = self.engine.store.now_ms().await?;
-        let limit = flow
-            .policy
-            .max_suspension_days
-            .map(|days| now.saturating_add(days.saturating_mul(86_400_000)));
+        let mut limit = flow.policy.wait_limit(now);
         if wait.kind == WaitKind::Delay {
             let at = wait.resume_at.context("a delay needs a resume time")?;
             ensure!(
                 limit.is_none_or(|end| at <= end),
                 "the delay is longer than this workflow's maxSuspensionDays"
             );
+            // A delay ends by itself, also when the server was down meanwhile.
+            limit = None;
         }
         let token = wait.token.unwrap_or_else(random_token);
         ensure!((32..=256).contains(&token.len()), "invalid resume token");
@@ -358,6 +357,11 @@ impl Run {
         self.waiting
             .as_ref()
             .is_some_and(|w| w.kind != WaitKind::Retry)
+    }
+    /// Out of time. A pause is not run time and has its own limit. Earlier
+    /// versions left the deadline of a paused run in place.
+    pub(crate) fn overdue(&self, now: u64) -> bool {
+        !self.paused() && self.deadline.is_some_and(|at| at <= now)
     }
     /// The answer this leg gave: its own response, else what its waitpoint
     /// sends while the run is paused.

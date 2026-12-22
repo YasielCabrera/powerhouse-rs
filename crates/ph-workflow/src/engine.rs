@@ -18,6 +18,15 @@ use std::{
 use tokio::{sync::Notify, task::JoinSet, time::Instant};
 use uuid::Uuid;
 
+/// The names that TypeScript gives to runs that were stopped.
+const DEADLINE: &str = "RunDeadlineExceeded";
+const EXPIRED: &str = "WaitpointExpired";
+const TIMEOUT: &str = "TimeoutError";
+const OVERDUE: &str = "Run exceeded its runTimeoutSeconds and was cancelled";
+fn cancelled() -> Option<String> {
+    Some("Cancelled".into())
+}
+
 type Blocks = BTreeMap<(String, String, String), Arc<dyn Action>>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -346,23 +355,25 @@ impl Engine {
                     .await;
             }
         }
-        if self.cancelled(id).await? || job.entry.run.deadline.is_some_and(|d| d <= now) {
+        if self.cancelled(id).await? {
             return self
-                .finish(
-                    job,
-                    lease,
-                    Status::Cancelled,
-                    Some("cancelled or deadline passed".into()),
-                )
+                .finish(job, lease, Status::Cancelled, cancelled())
                 .await;
+        }
+        if job.entry.run.overdue(now) {
+            return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
         }
         if let Some(wait) = &job.entry.run.waiting {
             if wait.expires_at.is_some_and(|d| d <= now) {
-                return self
-                    .finish(job, lease, Status::Failed, Some("waitpoint expired".into()))
-                    .await;
+                let reason = wait.expiry_reason(&job.entry.run)?;
+                return self.stop_run(job, lease, EXPIRED, reason).await;
             }
-            if !wait.resume_at.is_some_and(|t| t <= now) {
+            let due = wait.resume_at.is_some_and(|t| t <= now);
+            if job.entry.run.paused() && job.entry.run.deadline.take().is_some() {
+                // From an earlier version. The scheduler looks for it no more.
+                self.save(&mut job, lease).await?;
+            }
+            if !due {
                 return Ok(job.entry.run);
             }
         }
@@ -406,15 +417,17 @@ impl Engine {
             }
             self.renew(lease).await?;
             let now = self.store.now_ms().await?;
-            if self.cancelled(id).await? || job.entry.run.deadline.is_some_and(|d| d <= now) {
+            if self.cancelled(id).await? {
                 return self
-                    .finish(
-                        job,
-                        lease,
-                        Status::Cancelled,
-                        Some("cancelled or deadline passed".into()),
-                    )
+                    .finish(job, lease, Status::Cancelled, cancelled())
                     .await;
+            }
+            if job.entry.run.overdue(now) {
+                return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
+            }
+            if job.entry.run.deadline.is_none() {
+                // The first step after a pause.
+                job.entry.run.deadline = flow.policy.deadline(now);
             }
             let transition = self
                 .transition(&mut job, &flow, previous.as_ref(), now, lease)
@@ -424,6 +437,14 @@ impl Engine {
                 Ok(false) => {}
                 Err(e) if e.downcast_ref::<ph_store::StoreError>().is_some() => return Err(e),
                 Err(e) => {
+                    // The run's deadline cuts a step short, too.
+                    let cut = job.entry.run.steps.last().is_some_and(|step| {
+                        step.status == StepStatus::Failed
+                            && step.error_name.as_deref() == Some(TIMEOUT)
+                    });
+                    if cut && job.entry.run.overdue(self.store.now_ms().await?) {
+                        return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
+                    }
                     return self
                         .finish(job, lease, Status::Failed, Some(e.to_string()))
                         .await;
@@ -440,6 +461,7 @@ impl Engine {
                     .await;
             }
             if job.entry.run.paused() {
+                job.entry.run.deadline = None;
                 self.suspend(&mut job, lease).await?;
             } else {
                 self.save(&mut job, lease).await?;
@@ -495,31 +517,30 @@ impl Engine {
         let now = self.store.now_ms().await?;
         let r = &mut job.entry.run;
         for step in &mut r.steps {
-            if matches!(step.status, StepStatus::Running | StepStatus::Waiting) {
-                step.status = if status == Status::Cancelled {
-                    StepStatus::Skipped
-                } else {
-                    StepStatus::Failed
-                };
-                step.ended_at = Some(now);
+            match step.status {
+                StepStatus::Running if status == Status::Cancelled => {
+                    step.status = StepStatus::Skipped;
+                }
+                // The step did its part, so its record says why the wait ended.
+                StepStatus::Running | StepStatus::Waiting => {
+                    step.status = StepStatus::Failed;
+                    if step.error.is_none() {
+                        step.error.clone_from(&error);
+                        step.error_name.clone_from(&r.error_name);
+                    }
+                }
+                _ => continue,
             }
+            step.ended_at = Some(now);
         }
         r.status = status;
         r.error = error;
         r.finished_at = Some(now);
-        if let Some(wait) = r.waiting.as_ref() {
-            let expired =
-                wait.expires_at.is_some_and(|t| t <= now) || r.deadline.is_some_and(|t| t <= now);
-            r.resolve_wait(
-                if expired {
-                    crate::Resolution::Expired
-                } else {
-                    crate::Resolution::Cancelled
-                },
-                now,
-                None,
-            );
-        }
+        let resolution = match r.error_name.as_deref() {
+            Some(EXPIRED | DEADLINE) => crate::Resolution::Expired,
+            _ => crate::Resolution::Cancelled,
+        };
+        r.resolve_wait(resolution, now, None);
         job.entry.working = None;
         job.entry.frames.clear();
         job.entry.resume = None;
@@ -669,6 +690,13 @@ impl Engine {
                     "the step waits for a waitpoint this run doesn't have",
                 )),
             },
+            Ok(Outcome::Wait {
+                kind: WaitKind::Delay,
+                resume_at,
+            }) if resume_at > flow.policy.wait_limit(now).or(resume_at) => Err(Failure::new(
+                "Error",
+                "the delay is longer than this workflow's maxSuspensionDays",
+            )),
             outcome => outcome,
         };
         let record = &mut job.entry.run.steps[i];
@@ -687,7 +715,7 @@ impl Engine {
                     kind,
                     resume_at,
                     now,
-                    flow.policy.max_suspension_days,
+                    flow.policy.wait_limit(now),
                 )?);
                 return Ok(false);
             }
@@ -880,7 +908,7 @@ impl Engine {
             Err(if record.effect == Effect::External {
                 Failure::indeterminate("external action deadline passed")
             } else {
-                Failure::new("TimeoutError", "action deadline passed")
+                Failure::new(TIMEOUT, "action deadline passed")
             })
         }))
     }

@@ -245,10 +245,7 @@ impl Engine {
         let run_id = Uuid::now_v7().to_string();
         let policy = &flow.policy;
         let kind = trigger_kind(delivery, previous.is_some());
-        let deadline = policy
-            .run_timeout_seconds
-            .filter(|v| *v > 0)
-            .map(|n| now.saturating_add(n.saturating_mul(1000)));
+        let deadline = policy.deadline(now);
         for _ in 0..32 {
             let prior = self.store.get(CLAIMS, &claim).await?;
             if let Some(v) = prior.value {
@@ -451,10 +448,7 @@ impl Engine {
         let (revision, mut pool) = self.pool().await?;
         let run = &job.entry.run;
         let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
-        ensure!(
-            run.deadline.is_none_or(|d| d > now),
-            "workflow deadline passed"
-        );
+        ensure!(!run.overdue(now), "workflow deadline passed");
         ensure!(
             waiting.expires_at.is_none_or(|t| now < t),
             "waitpoint expired"
@@ -722,6 +716,8 @@ impl Journal {
         run.status = Status::Pending;
         if kind != Some(WaitKind::Retry) {
             run.leg += 1;
+            // The next leg gets a new one when it has a slot.
+            run.deadline = None;
             run.response = None;
         }
         run.resolve_wait(crate::Resolution::Consumed, now, actor);

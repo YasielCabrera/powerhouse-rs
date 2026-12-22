@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ph_store::{MemoryStore, Store};
 use ph_store_sqlite::SqliteStore;
 use ph_workflow::*;
@@ -314,7 +314,9 @@ async fn wait_history_restricts_approvers_reason_and_expiry() -> Result<()> {
     );
     engine.tick().await?;
     let expired = engine.get(&short.id).await?;
-    assert_eq!(expired.status, Status::Failed);
+    assert_eq!(expired.status, Status::Cancelled);
+    assert_eq!(expired.error_name.as_deref(), Some("WaitpointExpired"));
+    assert_eq!(expired.runtime_record()?["errorName"], "WaitpointExpired");
     assert_eq!(expired.waitpoints[0].record(&expired)?["status"], "EXPIRED");
     Ok(())
 }
@@ -762,5 +764,153 @@ async fn notify_logs_the_failed_run_of_a_trigger() -> Result<()> {
     let text = log.0.lock().unwrap().join(" ");
     assert!(text.contains(&run.id) && text.contains("NOTIFY"), "{text}");
     assert!(engine.parked().await?.is_empty());
+    Ok(())
+}
+
+async fn passed(store: &Arc<dyn Store>, at: u64) -> Result<()> {
+    until("the time to pass", async || {
+        Ok((store.now_ms().await? > at).then_some(()))
+    })
+    .await
+}
+#[tokio::test]
+async fn the_run_timeout_does_not_count_the_time_of_an_approval() -> Result<()> {
+    let store = memory();
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let steps = vec![
+        step("approve", "approval", json!({})),
+        step("hang", "work", json!({})),
+    ];
+    let hanging = flow(
+        steps,
+        vec![edge("approve", "hang", "next")],
+        json!({"runTimeoutSeconds":3,"onFailure":"PARK"}),
+    );
+    let mut finishing = approval("done", json!({"runTimeoutSeconds":3}));
+    finishing.id = "finishing".into();
+    let engine = Builder::new(store.clone())
+        .action(
+            "example",
+            "1",
+            "work",
+            Hold(signal.clone(), Effect::Idempotent),
+        )?
+        .workflow(hanging)?
+        .workflow(finishing)?
+        .build()?;
+    let scheduler = Scheduler::start(&engine);
+    let mut runs = vec![];
+    for flow in ["finishing", "flow"] {
+        let id = engine.fire(flow, "webhook/a", json!({})).await?.id;
+        let run = until("the approval", async || {
+            Ok(Some(engine.get(&id).await?).filter(|run| run.waiting.is_some()))
+        });
+        let run = run.await?;
+        assert_eq!(run.deadline, None);
+        runs.push(run);
+    }
+    // As an earlier version left it, with the deadline of the whole run.
+    let old = runs[0].fired_at + 3000;
+    let row = store.get("workflow.runs", &runs[0].id).await?;
+    let mut entry = row.value.unwrap();
+    entry["run"]["deadline"] = json!(old);
+    let mut batch = ph_store::Commit::default();
+    batch.put("workflow.runs", &runs[0].id, entry);
+    store.commit(batch).await?;
+
+    passed(&store, runs[1].fired_at + 3000).await?;
+    for run in &runs {
+        let wait = &run.waiting.as_ref().unwrap().waitpoint_id;
+        engine
+            .resume(&run.id, wait, json!({"approved":true}))
+            .await?;
+    }
+    let done = ended(&engine, &runs[0].id).await?;
+    assert_eq!(done.status, Status::Succeeded, "{:?}", done.error);
+
+    tokio::time::timeout(Duration::from_secs(12), signal.notified()).await?;
+    let resumed = engine.get(&runs[1].id).await?;
+    let started = resumed.step("hang").unwrap().started_at;
+    let deadline = resumed.deadline.unwrap();
+    assert!(deadline > runs[1].fired_at + 6000 && deadline <= started + 3000);
+    let stopped = ended(&engine, &resumed.id).await?;
+    assert_eq!(stopped.status, Status::Cancelled, "{:?}", stopped.error);
+    assert_eq!(stopped.error_name.as_deref(), Some("RunDeadlineExceeded"));
+    assert_eq!(stopped.step("hang").unwrap().status, StepStatus::Failed);
+    assert!(engine.parked().await?.is_empty());
+    assert!(stopped.finished_at.unwrap() >= deadline);
+    scheduler.stop().await
+}
+
+#[tokio::test]
+async fn a_paused_run_of_an_earlier_version_loses_its_old_deadline() -> Result<()> {
+    let store = memory();
+    let flow = approval("done", json!({"runTimeoutSeconds":600}));
+    let engine = open(&store, &[&flow])?;
+    let run = engine.run("flow", "a", json!({})).await?;
+    assert_eq!(run.status, Status::Waiting, "{:?}", run.error);
+    let mut batch = ph_store::Commit::default();
+    for (space, key, path, value) in [
+        ("workflow.runs", run.id.as_str(), "/run/deadline", json!(1)),
+        (
+            "workflow.scheduler",
+            "slots",
+            "/waiting",
+            json!({&run.id:1}),
+        ),
+    ] {
+        let mut row = store.get(space, key).await?.value.unwrap();
+        *row.pointer_mut(path).unwrap() = value;
+        batch.put(space, key, row);
+    }
+    store.commit(batch).await?;
+    assert_eq!(engine.tick().await?, 1);
+    let waiting = engine.get(&run.id).await?;
+    assert_eq!((waiting.status, waiting.deadline), (Status::Waiting, None));
+    // Nothing is due any more, so the scheduler does not come back to it.
+    assert_eq!(engine.tick().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_approval_does_not_park_the_workflow() -> Result<()> {
+    let steps = vec![step(
+        "approve",
+        "approval",
+        json!({"expiresAfter":0.01,"expiresUnit":"seconds"}),
+    )];
+    let store = memory();
+    let engine = open(&store, &[&flow(steps, vec![], json!({"onFailure":"PARK"}))])?;
+    let run = engine.run("flow", "webhook/1", json!({})).await?;
+    let wait = run.waiting.context("the approval did not wait")?;
+    passed(&store, wait.expires_at.unwrap()).await?;
+    engine.tick().await?;
+    let run = engine.get(&run.id).await?;
+    assert_eq!(run.status, Status::Cancelled);
+    assert_eq!(run.error_name.as_deref(), Some("WaitpointExpired"));
+    let step = run.step("approve").unwrap();
+    assert_eq!(step.status, StepStatus::Failed);
+    assert_eq!(step.error_name.as_deref(), Some("WaitpointExpired"));
+    assert!(run.error.unwrap().contains("approval at step \"approve\""));
+    assert!(engine.parked().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delay_longer_than_the_limit_fails_at_once() -> Result<()> {
+    let delay = |days: u32| {
+        let steps = vec![step("a", "delay", json!({"amount":days,"unit":"days"}))];
+        flow(steps, vec![], json!({"maxSuspensionDays":2}))
+    };
+    let run = open(&memory(), &[&delay(3)])?
+        .run("flow", "a", json!({}))
+        .await?;
+    assert_eq!(run.status, Status::Failed);
+    assert!(run.error.unwrap().contains("maxSuspensionDays"));
+    let run = open(&memory(), &[&delay(1)])?
+        .run("flow", "a", json!({}))
+        .await?;
+    // It ends by itself, so it cannot expire.
+    assert_eq!(run.waiting.unwrap().expires_at, None);
     Ok(())
 }
