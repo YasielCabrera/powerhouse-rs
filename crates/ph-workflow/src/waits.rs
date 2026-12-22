@@ -26,12 +26,12 @@ impl Waitpoint {
         kind: WaitKind,
         resume_at: Option<u64>,
         now: u64,
-        days: Option<u64>,
+        limit: Option<u64>,
     ) -> Result<Self> {
         let input = &step.input;
-        let mut expiry = days.map(|days| now.saturating_add(days.saturating_mul(86_400_000)));
+        let mut expiry = None;
         if matches!(kind, WaitKind::Approval | WaitKind::Webhook) {
-            expiry = self::expiry(input, now)?.into_iter().chain(expiry).min();
+            expiry = self::expiry(input, now)?.into_iter().chain(limit).min();
             if kind == WaitKind::Approval {
                 if let Some(approvers) = input.get("approvers").filter(|v| !v.is_null()) {
                     ensure!(
@@ -64,6 +64,18 @@ impl Waitpoint {
             response: None,
         })
     }
+    /// What a run says that this wait ended without an answer.
+    pub(crate) fn expiry_reason(&self, run: &Run) -> Result<String> {
+        let what = match self.kind {
+            WaitKind::Approval => "approval",
+            _ => "wait for a resume",
+        };
+        let at = self.expires_at.map(iso).transpose()?.unwrap_or_default();
+        let key = &self.step(run)?.key;
+        Ok(format!(
+            "The {what} at step \"{key}\" expired at {at} without being resolved"
+        ))
+    }
     pub fn step<'a>(&self, run: &'a Run) -> Result<&'a StepRecord> {
         run.steps
             .iter()
@@ -90,14 +102,13 @@ impl Waitpoint {
             WaitKind::Webhook => "webhook",
             WaitKind::Approval => "approval",
         };
-        let expiry = self.expires_at.into_iter().chain(run.deadline).min();
         Ok(
             json!({"id":self.waitpoint_id,"runId":run.id,"workflowId":run.workflow_id,
             "stepId":s.step_id,"stepKey":s.key,"stepPath":s.path,"pieceName":s.piece_name,"blockName":s.block_name,
             "type":if kind=="delay"{"DELAY"}else{"WEBHOOK"},"kind":kind,
             "status":self.resolution.map(|v|json!(v)).unwrap_or(json!("PENDING")),
             "createdAt":iso(self.created_at.max(s.started_at))?,"resumeAt":self.resume_at.map(iso).transpose()?,
-            "expiresAt":expiry.map(iso).transpose()?,"resolvedAt":self.resolved_at.map(iso).transpose()?,
+            "expiresAt":self.expires_at.map(iso).transpose()?,"resolvedAt":self.resolved_at.map(iso).transpose()?,
             "decidedBy":self.decided_by,"approval":approval}),
         )
     }

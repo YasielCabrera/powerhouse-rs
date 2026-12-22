@@ -601,6 +601,12 @@ mutation { unparkWorkflow(id: "WORKFLOW") }
 
 `parkedWorkflows` in the same graph lists the parked workflows. TypeScript has no such call. There you disable the workflow and enable it again.
 
+### Workflow time limits
+
+`policy.runTimeoutSeconds` limits the time that a run is in the queue or works. While a run waits for an approval, a webhook or a delay, the clock stops. After the wait, the run gets the full time again. The pause before the next attempt of a failed step does count. A run that is out of time ends as `CANCELLED` with `RunDeadlineExceeded`.
+
+`policy.maxSuspensionDays` and the `expiresAfter` of a step limit a wait for an approval or a webhook. If nobody answers in time, the run ends as `CANCELLED` with `WaitpointExpired`. That is not a failure, so it does not park the workflow. A delay longer than `maxSuspensionDays` fails its step at once.
+
 ## Inspect, retry and replay processors
 
 A processor that throws stops at the failed batch and stays stopped after a restart. Only the deletion of a drive is tried again by each new start. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.

@@ -115,6 +115,19 @@ pub struct Policy {
     pub default_retry: Option<Retry>,
     pub on_failure: OnFailure,
 }
+impl Policy {
+    /// When a run that starts or resumes at `now` has to be over.
+    pub(crate) fn deadline(&self, now: u64) -> Option<u64> {
+        self.run_timeout_seconds
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| now.saturating_add(seconds.saturating_mul(1000)))
+    }
+    /// The latest end of a wait that starts at `now`.
+    pub(crate) fn wait_limit(&self, now: u64) -> Option<u64> {
+        self.max_suspension_days
+            .map(|days| now.saturating_add(days.saturating_mul(86_400_000)))
+    }
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Concurrency {
@@ -348,6 +361,7 @@ pub struct Run {
     pub revision: String,
     pub status: Status,
     pub fired_at: u64,
+    /// None while the run waits for something other than its next attempt.
     pub deadline: Option<u64>,
     pub finished_at: Option<u64>,
     pub trigger: Value,
