@@ -105,6 +105,14 @@ impl Access for Permissions {
     }
 }
 
+/// What the last start required of callers before any document permission.
+#[derive(Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Callers {
+    identified: bool,
+    licensed: bool,
+}
+const CALLERS: &str = "callers";
+
 /// Common state for request, subscription and attachment authorization.
 #[derive(Clone)]
 pub struct Host {
@@ -118,6 +126,9 @@ pub struct Host {
     /// Exact HTTP GraphQL paths, including any mount prefix.
     pub auth_exempt_paths: std::collections::BTreeSet<String>,
     pub access_gate: Option<Arc<dyn crate::gate::AccessGate>>,
+    /// Accept settings that open documents which the stored settings protect.
+    /// Only an operator's explicit choice for this start may set it.
+    pub confirm_open: bool,
     pub shutdown: ph_sdk::CancellationToken,
     pub origins: Vec<String>,
     pub prefix: String,
@@ -159,6 +170,7 @@ impl Host {
             require_authenticated: false,
             auth_exempt_paths: Default::default(),
             access_gate: None,
+            confirm_open: false,
             shutdown: ph_sdk::CancellationToken::new(),
             origins: vec![],
             prefix: String::new(),
@@ -309,27 +321,79 @@ impl Host {
         }
     }
     pub async fn recover(&self) -> Result<()> {
-        let record = self.reactor.store().get(POLICY, "current").await?;
-        if let Some(value) = record.value {
-            let conf = self.authorization()?;
-            let previous: Authorization = serde_json::from_value(value)?;
-            ensure!(
-                conf.policy() == previous.policy()
-                    && conf.admins() == previous.admins()
-                    && conf.default_protection() == previous.default_protection(),
-                "stored host policy differs from configuration, migrate permissions explicitly"
-            );
-            *self
-                .permissions
-                .0
-                .write()
-                .map_err(|_| anyhow::anyhow!("authorization unavailable"))? = previous;
-        }
+        self.restore_permissions().await?;
         self.reactor.load_parents().await?;
         self.reactor.recover().await?;
         self.recover_creations().await?;
         self.sync.recover_channels().await?;
         Ok(())
+    }
+    /// Combine the stored grants with the settings of this start. The settings
+    /// are stored too, so that the next start can tell whether it opens
+    /// documents because a settings file or a variable is missing.
+    async fn restore_permissions(&self) -> Result<()> {
+        let settings = self.permissions.snapshot()?;
+        let store = self.reactor.store();
+        let record = store.get(POLICY, "current").await?;
+        let previous: Option<Authorization> =
+            record.value.map(serde_json::from_value).transpose()?;
+        let checks = store.get(POLICY, CALLERS).await?;
+        let checked: Callers = checks
+            .value
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let callers = Callers {
+            identified: self.requires_identity(),
+            licensed: self.access_gate.is_some(),
+        };
+        // The next settings on top of the stored grants.
+        let mut next = previous.clone().unwrap_or_else(|| settings.clone());
+        next.configure(&settings);
+
+        let describe = |auth: &Authorization, callers: &Callers| {
+            format!(
+                "policy {}, default protection {}, callers must identify themselves {}, licence required {}",
+                json!(auth.policy()),
+                auth.default_protection(),
+                callers.identified,
+                callers.licensed
+            )
+        };
+        let now = describe(&next, &callers);
+        let before = previous
+            .as_ref()
+            .map_or_else(|| describe(&next, &checked), |p| describe(p, &checked));
+        // Only administrators pass the strictest policy, whoever may call.
+        let unchecked = settings.policy() != AuthorizationPolicy::AdminOnly
+            && (checked.identified && !callers.identified || checked.licensed && !callers.licensed);
+        if unchecked || previous.as_ref().is_some_and(|p| settings.opens(p)) {
+            ensure!(
+                self.confirm_open,
+                "these settings give everyone access to documents that were protected (stored: {before}. Now: {now}). If a settings file or a variable is missing, restore it. To open the documents, start once with --confirm-open"
+            );
+            tracing::warn!("documents are now open to more callers: {now}");
+        }
+        let new = previous.is_none()
+            && settings.policy() == AuthorizationPolicy::Open
+            && callers == Callers::default();
+        if callers == checked && (new || previous.as_ref() == Some(&next)) {
+            *self
+                .permissions
+                .0
+                .write()
+                .map_err(|_| anyhow::anyhow!("authorization unavailable"))? = next;
+            return Ok(());
+        }
+        if previous.is_some() {
+            let admins = settings.admins().len();
+            tracing::info!(admins, "access settings changed: {now}");
+        }
+        let mut batch = Commit::default();
+        batch
+            .guard(POLICY, CALLERS, checks.revision)
+            .put(POLICY, CALLERS, json!(callers));
+        self.commit_permissions(batch, |_| Ok(())).await
     }
     pub async fn edit_permissions(&self, update: impl FnOnce(&mut Authorization)) -> Result<()> {
         self.change_permissions(|auth| {
@@ -351,10 +415,14 @@ impl Host {
     ) -> Result<T> {
         let lock = self.policy_lock.clone().lock_owned().await;
         let record = self.reactor.store().get(POLICY, "current").await?;
-        let mut current = if let Some(value) = record.value {
-            serde_json::from_value(value)?
-        } else {
-            self.permissions.snapshot()?
+        let settings = self.permissions.snapshot()?;
+        let mut current = match record.value {
+            Some(value) => {
+                let mut stored: Authorization = serde_json::from_value(value)?;
+                stored.configure(&settings);
+                stored
+            }
+            None => settings,
         };
         let result = update(&mut current)?;
         batch

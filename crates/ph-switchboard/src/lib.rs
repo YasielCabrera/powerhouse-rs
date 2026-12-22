@@ -398,6 +398,7 @@ impl Installation {
             settings.protected_by_default,
         );
         let mut host = Host::new(reactor.clone(), auth, runtime.credentials.clone());
+        host.confirm_open = settings.confirm_open;
         host.authority = runtime.authority.clone();
         host.sync = host
             .sync

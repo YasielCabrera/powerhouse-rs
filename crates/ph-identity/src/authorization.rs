@@ -102,6 +102,30 @@ impl Authorization {
         &self.admins
     }
 
+    /// Take the policy, the administrators and the default protection from the
+    /// host's settings. Owners, grants and per-document protection stay.
+    pub fn configure(&mut self, settings: &Self) {
+        self.policy = settings.policy;
+        self.admins.clone_from(&settings.admins);
+        self.default_protection = settings.default_protection;
+    }
+
+    /// Whether these settings give everyone access to a document that
+    /// `previous` refused. `previous` holds the stored permissions.
+    pub fn opens(&self, previous: &Self) -> bool {
+        // Documents with a protection of their own, without one, and those
+        // that their owner opened.
+        let public = |auth: &Self| match auth.policy {
+            AuthorizationPolicy::Open => [true; 3],
+            AuthorizationPolicy::DocumentPermissions => [false, !auth.default_protection, true],
+            AuthorizationPolicy::AdminOnly => [false; 3],
+        };
+        let mut rows = previous.documents.values();
+        let exists = [true, true, rows.any(|row| row.protected == Some(false))];
+        let (now, before) = (public(self), public(previous));
+        (0..3).any(|i| exists[i] && now[i] && !before[i])
+    }
+
     /// Only enable this on a private, local host. The caller supplies the real
     /// bound socket IP and an independently authenticated, current account.
     /// An explicitly configured admin list always takes precedence.

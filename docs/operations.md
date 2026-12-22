@@ -128,6 +128,21 @@ Run `ph-rs --data-dir client token --audience team-server` for a short-lived Gra
 
 For a self-hosted development authority, set `node.renownDirectory` to an object such as `{"chainId":1,"accounts":["<wallet address>"]}`. Choose a concrete list of accounts allowed to enroll with wallet proofs. A remote Renown authority and this local mode are mutually exclusive. When requiring a caller for all other routes, an enrollment client without an existing credential needs the exact exemption `authorization.requireAuthenticatedCallerExemptPaths: ["/graphql/renown"]`. Issuance and revocation still require proof. Inspect [the directory](../crates/ph-identity/src/directory.rs) and [the SDK rehearsal](../interop/renown-directory.mjs) before deploying. Never use a development seed or example wallet for a live account.
 
+### Change the access settings
+
+The policy, the administrators and the default protection come from the settings of each start. Grants, owners and the protection of single documents are stored, and no settings change removes them.
+
+| Change | Effect at the next start |
+| --- | --- |
+| `authorization.admins` or `ADMINS` | Only the new list has administrator rights. A removed administrator keeps the grants that they have on single documents |
+| `authorization.protectedByDefault` or `DEFAULT_PROTECTION` | Documents without a protection of their own follow the new value. A document that a user created under `DOCUMENT_PERMISSIONS` keeps the value that applied when it was created |
+| `authorization.policy` to a stricter one | Applies at once. Under `DOCUMENT_PERMISSIONS` the stored grants count again |
+| `authorization.policy` to `OPEN`, or default protection from true to false | The start is refused until you confirm it, because it gives everyone access to documents that were protected |
+| `ADMIN_ONLY` to `DOCUMENT_PERMISSIONS` | The start is refused until you confirm it if default protection is off, or if an owner opened a document. Grants apply again in any case |
+| `authorization.requireAuthenticatedCaller` or the licence check (`authorization.access`) removed | The start is refused until you confirm it, unless the policy is `ADMIN_ONLY` |
+
+To confirm, add `--confirm-open` to one start of `ph-switchboard`, `ph-rs serve`, `ph-rs run` or `ph-rs dev`. The server then stores the new settings, and later starts do not need the option. No settings file or variable can confirm, so a missing `.env` does not open a protected server. The server compares with the settings of its last start, so start it once with the protected settings after an update from a release without this check.
+
 ## Match peer behavior
 
 Use `ph-rs host protocol protocol.json` with the contents of `node.protocol` to validate a host's declaration and print its fingerprint. A fleet enabling all document features can start with this file.
@@ -244,7 +259,7 @@ Some settings stop startup instead, because continuing would be unsafe:
 - `RESOLVE_CALLER_IDENTITY=false` when the server needs to know its callers, which is every case except an `OPEN` policy.
 - `PH_SECRETS_MASTER_KEY` without its new name `PH_WORKFLOWS_SECRETS_MASTER_KEY`.
 
-**Set `DEFAULT_PROTECTION` when you move a server.** It decides who can use a document that has no permissions of its own. In TypeScript the default is `false`: every caller can read and write such a document. In Rust the default is `true`: only its creator, administrators and callers with a grant can. If `DOCUMENT_PERMISSIONS_ENABLED` or `AUTH_ENABLED` selects the document policy and `DEFAULT_PROTECTION` is not set, startup logs a warning. The first stored permission makes the choice permanent for the store.
+**Set `DEFAULT_PROTECTION` when you move a server.** It decides who can use a document that has no permissions of its own. In TypeScript the default is `false`: every caller can read and write such a document. In Rust the default is `true`: only its creator, administrators and callers with a grant can. If `DOCUMENT_PERMISSIONS_ENABLED` or `AUTH_ENABLED` selects the document policy and `DEFAULT_PROTECTION` is not set, startup logs a warning. A later start can [change it](#change-the-access-settings).
 
 **Match the reorder limit in a mixed fleet.** TypeScript refuses a late edit that would reorder more than 1,000 operations. Rust accepts up to 50,000 by default. Set `node.maxRewind` to the TypeScript peers' limit, or raise theirs. Otherwise Rust can accept an edit that those peers refuse.
 

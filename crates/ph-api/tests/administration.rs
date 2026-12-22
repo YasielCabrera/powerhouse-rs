@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const ALICE: &str = "0x000000000000000000000000000000000000aaaa";
 const BOB: &str = "0x000000000000000000000000000000000000bbbb";
+const CAROL: &str = "0x000000000000000000000000000000000000cccc";
+const DAVE: &str = "0x000000000000000000000000000000000000dddd";
 
 fn login(host: &Host, address: &str) -> Result<Identity> {
     let app = AppKey::generate();
@@ -627,6 +629,239 @@ async fn batch_id_lists_respect_selection_and_are_budgeted_before_writing() -> R
     let ids = jobs.iter().map(|v| &v["job"]["id"]).collect::<Vec<_>>();
     for j in jobs {
         assert_eq!(j["job"]["meta"]["ids"], json!(ids));
+    }
+    Ok(())
+}
+
+/// A store with a document that Alice owns and Bob reads, one that Alice
+/// opened, and one without permissions of its own.
+struct Stored {
+    reactor: Reactor,
+    owned: ph_sdk::DocumentKey,
+    opened: ph_sdk::DocumentKey,
+    unmarked: ph_sdk::DocumentKey,
+}
+impl Stored {
+    async fn new() -> Result<Self> {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let first = Host::new(
+            reactor.clone(),
+            Authorization::new(
+                AuthorizationPolicy::DocumentPermissions,
+                [CAROL.into()],
+                true,
+            ),
+            Credentials::default(),
+        );
+        first.recover().await?;
+        let alice = first.request(login(&first, ALICE)?);
+        let create = || alice.create(ph_examples::SPRINT, Creation::default());
+        let (owned, opened) = (create().await?.key(), create().await?.key());
+        alice
+            .grant(&owned.document_id, BOB, ph_identity::PermissionLevel::Read)
+            .await?;
+        first
+            .edit_permissions(|auth| {
+                auth.set_protected(&opened.document_id, false);
+                auth.grant_operation(&owned.document_id, "SET_GOAL", BOB);
+            })
+            .await?;
+        let client = ph_sdk::Client::new(reactor.clone());
+        let unmarked = client.create_named(ph_examples::SPRINT, "Unmarked").await?;
+        Ok(Self {
+            reactor,
+            owned,
+            opened,
+            unmarked: unmarked.key(),
+        })
+    }
+    fn host(&self, policy: AuthorizationPolicy, admins: &[&str], protected: bool) -> Host {
+        let admins = admins.iter().map(|a| a.to_string());
+        Host::new(
+            self.reactor.clone(),
+            Authorization::new(policy, admins, protected),
+            Credentials::default(),
+        )
+    }
+    fn rows(&self, host: &Host) -> Result<Value> {
+        let auth = host.authorization()?;
+        Ok(json!(auth.permission_rows().collect::<Vec<_>>()))
+    }
+}
+async fn readable(host: &Host, user: Option<&str>, key: &ph_sdk::DocumentKey) -> Result<bool> {
+    let identity = match user {
+        Some(address) => login(host, address)?,
+        None => Identity::default(),
+    };
+    Ok(host.request(identity).get(key).await?.is_some())
+}
+
+#[tokio::test]
+async fn administrators_come_from_the_settings_of_each_start() -> Result<()> {
+    use AuthorizationPolicy::DocumentPermissions;
+    let stored = Stored::new().await?;
+    let before = stored.host(DocumentPermissions, &[CAROL], true);
+    before.recover().await?;
+    assert!(readable(&before, Some(CAROL), &stored.owned).await?);
+    assert!(!readable(&before, Some(DAVE), &stored.owned).await?);
+
+    let after = stored.host(DocumentPermissions, &[DAVE], true);
+    after.recover().await?;
+    assert!(!readable(&after, Some(CAROL), &stored.owned).await?);
+    assert!(readable(&after, Some(DAVE), &stored.owned).await?);
+    assert!(after.request(login(&after, DAVE)?).is_admin()?);
+    assert!(!after.request(login(&after, CAROL)?).is_admin()?);
+    assert_eq!(stored.rows(&after)?, stored.rows(&before)?);
+    assert!(readable(&after, Some(BOB), &stored.owned).await?);
+
+    // A later permission change does not bring the old list back.
+    let alice = after.request(login(&after, ALICE)?);
+    alice.revoke(&stored.owned.document_id, BOB).await?;
+    let again = stored.host(DocumentPermissions, &[DAVE], true);
+    again.recover().await?;
+    assert_eq!(
+        again.authorization()?.admins().iter().collect::<Vec<_>>(),
+        [DAVE]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmarked_documents_follow_the_default_protection_of_each_start() -> Result<()> {
+    use AuthorizationPolicy::DocumentPermissions;
+    let stored = Stored::new().await?;
+    let before = stored.host(DocumentPermissions, &[CAROL], true);
+    before.recover().await?;
+    assert!(!readable(&before, None, &stored.unmarked).await?);
+
+    let mut open = stored.host(DocumentPermissions, &[CAROL], false);
+    let error = open.recover().await.unwrap_err().to_string();
+    assert!(error.contains("--confirm-open"), "{error}");
+    open.confirm_open = true;
+    open.recover().await?;
+    assert!(readable(&open, None, &stored.unmarked).await?);
+    assert!(!readable(&open, None, &stored.owned).await?);
+    assert_eq!(stored.rows(&open)?, stored.rows(&before)?);
+    // The choice is stored, so the next start does not ask again.
+    stored
+        .host(DocumentPermissions, &[CAROL], false)
+        .recover()
+        .await?;
+
+    let closed = stored.host(DocumentPermissions, &[CAROL], true);
+    closed.recover().await?;
+    assert!(!readable(&closed, None, &stored.unmarked).await?);
+    assert!(readable(&closed, None, &stored.opened).await?);
+    assert_eq!(stored.rows(&closed)?, stored.rows(&before)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_policy_change_keeps_grants_and_opens_only_when_confirmed() -> Result<()> {
+    use AuthorizationPolicy::{AdminOnly, DocumentPermissions, Open};
+    let stored = Stored::new().await?;
+    let start = async |policy, confirm| {
+        let admins: &[&str] = if policy == Open { &[] } else { &[CAROL] };
+        let mut host = stored.host(policy, admins, true);
+        host.confirm_open = confirm;
+        host.recover().await.map(|()| host)
+    };
+    let first = start(DocumentPermissions, false).await?;
+    let rows = stored.rows(&first)?;
+
+    let admin = start(AdminOnly, false).await?;
+    assert!(!readable(&admin, Some(BOB), &stored.owned).await?);
+    assert!(readable(&admin, Some(CAROL), &stored.owned).await?);
+    assert_eq!(stored.rows(&admin)?, rows);
+    // A refused start changes nothing.
+    let refused = start(Open, false).await.err().expect("refusal").to_string();
+    assert!(refused.contains("--confirm-open"), "{refused}");
+    // One document was opened by its owner, and this change publishes it again.
+    assert!(start(DocumentPermissions, false).await.is_err());
+    let back = start(DocumentPermissions, true).await?;
+    assert!(readable(&back, None, &stored.opened).await?);
+    assert!(readable(&back, Some(BOB), &stored.owned).await?);
+    assert!(!readable(&back, None, &stored.owned).await?);
+    assert_eq!(stored.rows(&back)?, rows);
+
+    let open = start(Open, true).await?;
+    assert!(readable(&open, None, &stored.owned).await?);
+    start(Open, false).await?;
+    let closed = start(DocumentPermissions, false).await?;
+    assert!(!readable(&closed, None, &stored.owned).await?);
+    assert!(readable(&closed, Some(BOB), &stored.owned).await?);
+    assert_eq!(stored.rows(&closed)?, rows);
+    assert!(start(Open, false).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_protected_store_without_permissions_is_not_opened_by_missing_settings() -> Result<()> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let protected = Host::new(
+        reactor.clone(),
+        Authorization::new(AuthorizationPolicy::AdminOnly, [CAROL.into()], true),
+        Credentials::default(),
+    );
+    protected.recover().await?;
+    let mut open = Host::open(reactor);
+    let error = open.recover().await.unwrap_err().to_string();
+    assert!(error.contains("ADMIN_ONLY"), "{error}");
+    open.confirm_open = true;
+    open.recover().await
+}
+
+#[tokio::test]
+async fn an_interrupted_creation_keeps_its_owner_under_an_open_policy() -> Result<()> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let draft = Creation::default().prepare(&ph_examples::sprint()?, reactor.identity())?;
+    reactor
+        .accept_creation(
+            &draft.key,
+            draft.actions.clone(),
+            ph_reactor::Admission::Local,
+            Some(json!({"creator":ALICE,"parents":[]})),
+        )
+        .await?;
+    let open = Host::open(reactor.clone());
+    open.recover().await?;
+    assert!(readable(&open, None, &draft.key).await?);
+    let closed = Host::new(
+        reactor,
+        Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
+        Credentials::default(),
+    );
+    closed.recover().await?;
+    assert!(readable(&closed, Some(ALICE), &draft.key).await?);
+    assert!(!readable(&closed, Some(BOB), &draft.key).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_caller_requirement_does_not_open_the_server() -> Result<()> {
+    struct Licence;
+    #[async_trait::async_trait]
+    impl ph_api::gate::AccessGate for Licence {
+        async fn check(&self, _: &str) -> ph_api::gate::Verdict {
+            unreachable!("only the setting is tested")
+        }
+    }
+    type Setup = fn(&mut Host);
+    let required: Setup = |host| host.require_authenticated = true;
+    let licensed: Setup = |host| host.access_gate = Some(std::sync::Arc::new(Licence));
+    for setup in [required, licensed] {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let mut closed = Host::open(reactor.clone());
+        setup(&mut closed);
+        closed.recover().await?;
+        let mut open = Host::open(reactor.clone());
+        let error = open.recover().await.unwrap_err().to_string();
+        assert!(error.contains("--confirm-open"), "{error}");
+        // The refused start stored nothing, so the first settings still work.
+        closed.recover().await?;
+        open.confirm_open = true;
+        open.recover().await?;
+        Host::open(reactor).recover().await?;
     }
     Ok(())
 }

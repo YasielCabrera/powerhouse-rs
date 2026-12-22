@@ -59,6 +59,10 @@ struct Options {
     examples: bool,
     #[arg(long, global = true)]
     no_examples: bool,
+    /// Accept, for this start of a server, access settings that open documents
+    /// which were protected before. Later starts do not need it.
+    #[arg(long, global = true)]
+    confirm_open: bool,
     #[arg(long, default_value = "main", global = true)]
     branch: String,
     #[command(subcommand)]
@@ -415,6 +419,7 @@ impl Options {
         Ok(settings)
     }
     fn override_config(&self, settings: &mut ph_switchboard::Config) -> Result<()> {
+        settings.authorization.confirm_open |= self.confirm_open;
         let cfg = &mut settings.node;
         if let Some(dir) = &self.data_dir {
             cfg.data_dir = dir.clone();
