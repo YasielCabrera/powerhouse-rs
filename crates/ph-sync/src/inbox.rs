@@ -79,12 +79,62 @@ fn group_page(envelopes: &[Envelope]) -> Result<Vec<Vec<Row>>> {
     Ok(groups)
 }
 
-/// A part of a received page as it is stored.
+/// One internal page is one durable step. A larger push takes several, so that
+/// no step holds a long write transaction.
+const PAGE_ROWS: usize = 512;
+const PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The stored form of a step.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Part {
     pub envelopes: Vec<Envelope>,
-    /// Every row up to this position is in this part or an earlier one.
+    /// Every row up to this position is in this step or an earlier one.
     processed: u64,
+}
+
+/// Cut the documents of a page into steps. The order stays the same as when
+/// the whole page is processed at once.
+fn steps(channel: &str, groups: Vec<Vec<Row>>, high: u64) -> Result<Vec<Part>> {
+    let mut steps = vec![];
+    let mut envelopes = Vec::<Envelope>::new();
+    let (mut count, mut bytes) = (0, 0);
+    for rows in groups {
+        let mut part = vec![];
+        for row in rows {
+            let size = serde_json::to_vec(&row)?.len();
+            if count == PAGE_ROWS || count > 0 && bytes + size > PAGE_BYTES {
+                push_part(channel, &mut envelopes, std::mem::take(&mut part));
+                steps.push(std::mem::take(&mut envelopes));
+                (count, bytes) = (0, 0);
+            }
+            count += 1;
+            bytes += size;
+            part.push(row);
+        }
+        push_part(channel, &mut envelopes, part);
+    }
+    steps.push(envelopes);
+    // A later step can hold an earlier position, because one document follows
+    // another. The peer must not take such a row as processed.
+    let mut limit = high;
+    let mut result = Vec::with_capacity(steps.len());
+    for envelopes in steps.into_iter().rev() {
+        let positions = envelopes.iter().flat_map(Envelope::rows);
+        let first = positions.map(|r| r.context.ordinal).min();
+        result.push(Part {
+            envelopes,
+            processed: limit,
+        });
+        limit = first.map_or(limit, |first| limit.min(first - 1));
+    }
+    result.reverse();
+    Ok(result)
+}
+fn push_part(channel: &str, envelopes: &mut Vec<Envelope>, rows: Vec<Row>) {
+    if !rows.is_empty() {
+        let key = envelopes.len().to_string();
+        envelopes.push(Envelope::operations(channel, key, vec![], rows));
+    }
 }
 
 impl Channel {
@@ -95,6 +145,12 @@ impl Channel {
     fn inbox_key(&self, part: u64) -> String {
         format!("{}{part:020}", self.inbox_prefix())
     }
+}
+
+/// Signature checks take long. Let other tasks run between them.
+async fn pause() {
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::task::yield_now().await;
 }
 
 /// The type of a dead letter for a drive whose state differs at the peer.
@@ -186,7 +242,7 @@ impl SyncManager {
     /// Check a page before anything of it is stored. An error refuses the whole
     /// page. A server answers it with that error, so the sender knows. What
     /// fails later concerns one document.
-    fn admit_page(
+    async fn admit_page(
         &self,
         state: &mut Channel,
         envelopes: &[Envelope],
@@ -194,11 +250,13 @@ impl SyncManager {
         let mut high = state.progress.processed;
         let total: usize = envelopes.iter().map(|e| e.rows().len()).sum();
         ensure!(
-            total.max(envelopes.len()) <= self.max_buffered,
-            "BAD_USER_INPUT: incoming page too large"
+            total.max(envelopes.len()) <= self.max_push,
+            "BAD_USER_INPUT: the push has {total} operations in {} envelopes, and the limit is {} (server.limits.maxPushOperations)",
+            envelopes.len(),
+            self.max_push
         );
         ordered(envelopes)?;
-        let (mut signatures, mut unrequested) = (0, 0);
+        let (mut signatures, mut unrequested, mut checked) = (0, 0, 0);
         let mut admitted = Vec::with_capacity(envelopes.len());
         let mut positions = BTreeMap::new();
         for envelope in envelopes {
@@ -214,6 +272,10 @@ impl SyncManager {
             ensure!(!envelope.rows().is_empty(), "empty operation envelope");
             let mut valid = Vec::with_capacity(envelope.rows().len());
             for row in envelope.rows() {
+                checked += 1;
+                if checked % 32 == 0 {
+                    pause().await;
+                }
                 row.check()?;
                 let key = row.context.key();
                 ensure!(
@@ -331,11 +393,10 @@ impl SyncManager {
         if envelopes.is_empty() {
             return Ok((vec![], 0));
         }
-        let (high, admitted, refused) = self.admit_page(state, envelopes)?;
-        let parts = vec![Part {
-            envelopes: admitted,
-            processed: high,
-        }];
+        let (high, admitted, refused) = self.admit_page(state, envelopes).await?;
+        let groups = group_page(&admitted)?;
+        drop(admitted);
+        let parts = steps(state.transport_id(), groups, high)?;
         self.clear(INBOX, &state.inbox_prefix()).await?;
         let mut batch = Commit::default();
         for (n, part) in parts.iter().enumerate() {
@@ -602,4 +663,44 @@ pub struct ProgressReceipt {
     pub rejected: usize,
     pub duplicates: usize,
     pub refused: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_step_acknowledges_a_position_of_a_later_one() -> Result<()> {
+        let page: ph_wire::Page =
+            serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
+        let sample = page.envelopes[0].rows()[0].clone();
+        let row = |ordinal: usize| {
+            let mut row = sample.clone();
+            row.context.ordinal = ordinal as u64;
+            row
+        };
+        // Two documents take turns in the positions 1 to 3000.
+        let odd: Vec<_> = (1..3000).step_by(2).map(row).collect();
+        let even: Vec<_> = (2..=3000).step_by(2).map(row).collect();
+        let order: Vec<_> = odd.iter().chain(&even).cloned().collect();
+        let steps = steps("p1", vec![odd, even], 3000)?;
+        assert_eq!(steps.len(), 3000usize.div_ceil(PAGE_ROWS));
+        let rows = |step: &Part| {
+            step.envelopes
+                .iter()
+                .flat_map(Envelope::rows)
+                .cloned()
+                .collect()
+        };
+        let parts: Vec<Vec<Row>> = steps.iter().map(rows).collect();
+        assert!(parts.iter().all(|part| part.len() <= PAGE_ROWS));
+        assert_eq!(parts.concat(), order);
+        for (n, step) in steps.iter().enumerate() {
+            let mut later = parts[n + 1..].iter().flatten();
+            assert!(later.all(|row| row.context.ordinal > step.processed));
+        }
+        assert_eq!(steps[0].processed, 1);
+        assert_eq!(steps.last().map(|step| step.processed), Some(3000));
+        Ok(())
+    }
 }

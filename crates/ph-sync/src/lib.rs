@@ -72,7 +72,11 @@ pub struct SyncManager {
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     page_size: usize,
     max_buffered: usize,
+    max_push: usize,
 }
+/// A 50 MiB request, the default limit of a server, holds fewer operations.
+pub const MAX_PUSH_OPERATIONS: usize = 100_000;
+
 impl SyncManager {
     pub fn new(reactor: Reactor) -> Self {
         // A later start announces a later manifest, as in TypeScript. So peers
@@ -87,7 +91,13 @@ impl SyncManager {
             locks: Arc::default(),
             page_size: 128,
             max_buffered: 8192,
+            max_push: MAX_PUSH_OPERATIONS,
         }
+    }
+    /// The most operations that one received page can hold.
+    pub fn with_max_push(mut self, operations: usize) -> Self {
+        self.max_push = operations;
+        self
     }
     pub fn with_page_size(mut self, size: usize) -> Self {
         self.page_size = size.clamp(1, 1024);

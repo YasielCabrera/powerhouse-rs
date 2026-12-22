@@ -48,6 +48,7 @@ fn limits_have_checked_settings() -> Result<()> {
         json!({"maxBodyBytes":0}),
         json!({"maxBodyBytes":1024 * MIB}),
         json!({"maxConnections":0}),
+        json!({"maxPushOperations":0}),
         json!({"headerSeconds":0}),
         json!({"maxSubscriptions":0}),
         json!({"maxRunningQueries":0}),

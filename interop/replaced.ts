@@ -1,6 +1,6 @@
 // TypeScript clients keep their channel while the server behind the address is
 // replaced: with an older copy of its data, a new Rust server or a Rust server
-// after a TypeScript one.
+// after a TypeScript one. Also a long offline backlog in one push.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -244,7 +244,44 @@ async function afterTypeScript() {
   await server.close();
 }
 
-const parts = { restoredAndNew, afterTypeScript };
+async function backlog() {
+  const port = await freePort();
+  const data = join(dir, "backlog");
+  let server = await startRust(data, port);
+  const drive = await server.create("lab/drive");
+  const ids: string[] = [];
+  for (let n = 0; n < 10; n++)
+    ids.push(await server.create("lab/sprint", drive));
+  const client = track(await startConnect(server.url, drive));
+  await until(
+    () => Promise.all(ids.map((id) => client.read.get(id))),
+    "the first download",
+  );
+  await server.close();
+  for (let part = 0; part < 10; part++) {
+    const edits = ids.map(async (id) => {
+      const actions = Array.from({ length: 100 }, (_, n) =>
+        goal(`${part}-${n}`),
+      );
+      await (
+        await client.write.execute(id, "main", actions)
+      ).readable;
+    });
+    await Promise.all(edits);
+  }
+  const waiting = client.channel().outbox.items.flatMap((s) => s.operations);
+  assert.equal(waiting.length, 10_000);
+  server = await startRust(data, port);
+  const channel = client.channel();
+  await until(() => channel.outbox.items.length === 0, "the backlog", 90_000);
+  assert.deepEqual(channel.deadLetter.items, []);
+  for (const id of ids) assert.equal(await server.goal(id), "9-99");
+  console.log("PASS  A TypeScript client with 10,000 offline operations");
+  await client.close();
+  await server.close();
+}
+
+const parts = { restoredAndNew, afterTypeScript, backlog };
 try {
   const only = process.argv[2];
   for (const [name, part] of Object.entries(parts))

@@ -332,6 +332,7 @@ Some settings stop startup instead, because continuing would be unsafe:
 | --- | --- | --- |
 | `maxBodyBytes` | 50 MiB, as in TypeScript | GraphQL and MCP requests. It is also the most that a package route or webhook can declare as its own `maxBodyBytes`. A route that asks for more stops startup with an error that names this setting. The highest value is 256 MiB |
 | `routeBodyBytes` | None | Another body limit for one GraphQL path without the mount prefix, such as `{"/graphql/r": 104857600}` for sync pushes |
+| `maxPushOperations` | 100,000 | Operations in one sync push. A TypeScript client sends everything that it wrote offline in one push. The server stores a push in parts of at most 512 operations or 4 MiB, so that other writes can run in between. A larger push gets an error that names this setting, and the client keeps it as a dead letter |
 | `maxMessageBytes` | 50 MiB | One WebSocket message |
 | `maxConnections` | 1,024 | Open connections. When all are taken, the server closes the connection that has waited longest without a request. Requests, event streams and WebSockets in progress are never closed for this. Event streams and WebSockets can take seven eighths of the places. The next one gets status 503 with the code `TOO_MANY_STREAMS` |
 | `headerSeconds` | 60, as in Node | The time to send a complete request header, and the time an idle connection stays open |
