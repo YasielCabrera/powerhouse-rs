@@ -211,7 +211,12 @@ impl Connection {
             stdout,
             options.max_frame_bytes,
         );
-        let setup = host.map(|h| h.request(Default::default()));
+        // The setup of a processor reads like its deliveries. Everything else
+        // starts without rights and gets the context of each caller.
+        let setup = host.map(|h| match entry.kind() {
+            "processor" => h.processor_context(),
+            _ => h.request(Default::default()),
+        });
         let description = session
             .exchange(
                 json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,

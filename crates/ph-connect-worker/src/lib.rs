@@ -214,7 +214,7 @@ impl Service {
         if method == "internal.processorState" {
             let request = &args[0];
             let key = key(&request["id"], &request["branch"])?;
-            let read = self.client.read();
+            let read = self.client.read().unrestricted();
             return ph_processors::resulting_state(
                 read.processor_document(&key, request["ordinal"].as_u64())
                     .await,

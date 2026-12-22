@@ -1,7 +1,7 @@
 //! Native adapter for the shared per-drive processor runtime.
 use crate::{Node, RequestContext, Result, Value, async_trait, json};
 use anyhow::{Context, ensure};
-use ph_api::{Host, Identity};
+use ph_api::Host;
 use ph_processors::{DriveFactory, FactoryHost, HandlerFailed};
 use ph_sdk::{Document, DocumentKey, Filter, OperationFilter, reactor::Row};
 use std::time::Duration;
@@ -83,7 +83,7 @@ impl Factory {
             .host
             .as_ref()
             .context("processor factory needs a host")?;
-        let ctx = host.request(Identity::default());
+        let ctx = host.processor_context();
         ctx.valid()?;
         Ok(Native {
             ctx,

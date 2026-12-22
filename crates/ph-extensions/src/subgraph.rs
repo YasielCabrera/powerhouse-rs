@@ -218,7 +218,8 @@ impl NodeProcessor {
     pub fn node(&self) -> Node {
         self.worker.clone()
     }
-    /// Deliver the operations of this host.
+    /// Deliver the operations of this host. The processors read every
+    /// document, whoever may see it.
     pub async fn with_host(mut self, host: ph_api::Host) -> Result<Self> {
         if let Some(factory) = &mut self.factory {
             factory.attach(host).await?;

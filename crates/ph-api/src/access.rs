@@ -322,7 +322,19 @@ impl Host {
             identity,
             subject,
             view,
+            server: false,
         }
+    }
+    /// The server's own reads for an approved package processor. Package code
+    /// already runs with the server's trust, so a processor sees every
+    /// document, as in TypeScript. The context has no identity: a write still
+    /// needs what an anonymous caller may do, and it administers nothing.
+    /// Never hand it to a request, a subgraph or another caller.
+    pub fn processor_context(&self) -> RequestContext {
+        let mut ctx = self.request(Identity::default());
+        ctx.view = self.reactor.view(Subject::default()).unrestricted();
+        ctx.server = true;
+        ctx
     }
     pub async fn recover(&self) -> Result<()> {
         self.restore_permissions().await?;
@@ -460,6 +472,8 @@ pub struct RequestContext {
     pub(crate) identity: Identity,
     pub subject: Subject,
     pub(crate) view: View,
+    /// Reads as the server. Only `Host::processor_context` sets it.
+    server: bool,
 }
 
 impl RequestContext {
@@ -587,7 +601,7 @@ impl RequestContext {
         Ok(())
     }
     pub fn can_read(&self, id: &str) -> bool {
-        self.valid().is_ok() && self.host.permissions.read(&self.subject, id)
+        self.valid().is_ok() && (self.server || self.host.permissions.read(&self.subject, id))
     }
     pub fn can_change(&self, id: &str, operation: &str) -> bool {
         self.valid().is_ok()

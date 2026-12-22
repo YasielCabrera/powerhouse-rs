@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use ph_identity::AuthorizationPolicy;
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
 use ph_sdk::{Action, Propagation, system_models};
 use ph_switchboard::{Builder, Config, runtime::Runtime};
@@ -46,7 +47,8 @@ async fn standalone_package_can_create_a_namespaced_table_at_setup() -> Result<(
     ensure!(app.api.routes().iter().any(|r| r.ends_with("goals")));
     app.close().await
 }
-/// The projected goals, read as the operator.
+/// The projected goals, read as the operator. An anonymous caller of the
+/// subgraph cannot see protected documents.
 fn goals(pg: &support::Cluster) -> Result<BTreeMap<String, String>> {
     let query = |sql: &str| -> Result<String> {
         let out = support::command("psql")
@@ -81,9 +83,26 @@ async fn projected(pg: &support::Cluster, id: &str, goal: Option<&str>) -> Resul
 #[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
 async fn processor_and_subgraph_use_a_shared_operator_database() -> Result<()> {
     let pg = support::Cluster::start();
+    for policy in [
+        AuthorizationPolicy::Open,
+        AuthorizationPolicy::AdminOnly,
+        AuthorizationPolicy::DocumentPermissions,
+    ] {
+        check_policy(&pg, policy)
+            .await
+            .with_context(|| format!("{policy:?}"))?;
+    }
+    Ok(())
+}
+async fn check_policy(pg: &support::Cluster, policy: AuthorizationPolicy) -> Result<()> {
     let (tmp, mut cfg) = package(json!({}), true)?;
     cfg.node.memory = false;
     cfg.node.data_dir = tmp.path().join("data");
+    cfg.authorization.policy = policy;
+    cfg.authorization.protected_by_default = true;
+    if policy != AuthorizationPolicy::Open {
+        cfg.authorization.admins = vec!["0x000000000000000000000000000000000000aaaa".into()];
+    }
     let start = || {
         let mut builder = Builder::new(cfg.clone());
         builder.javascript.inherit_stderr = true;
@@ -105,7 +124,7 @@ async fn processor_and_subgraph_use_a_shared_operator_database() -> Result<()> {
         client
             .apply(&doc.key(), Action::new("SET_GOAL", json!({"goal":goal})))
             .await?;
-        projected(&pg, id, Some(goal)).await?;
+        projected(pg, id, Some(goal)).await?;
         let query = format!(r#"{{projectedGoal(id:"{id}")}}"#);
         let result = reqwest::Client::new()
             .post(format!("{}/graphql/goals", sb.url()))
@@ -114,7 +133,13 @@ async fn processor_and_subgraph_use_a_shared_operator_database() -> Result<()> {
             .await?
             .json::<Value>()
             .await?;
-        ensure!(result["data"]["projectedGoal"] == goal, "{result}");
+        if policy == AuthorizationPolicy::Open {
+            ensure!(result["data"]["projectedGoal"] == goal, "{result}");
+        } else {
+            // The processor reads everything. A caller of the subgraph does not.
+            ensure!(result["errors"].is_array(), "{result}");
+            ensure!(!result.to_string().contains(goal), "{result}");
+        }
     }
     sb.stop().await?;
 
@@ -126,8 +151,8 @@ async fn processor_and_subgraph_use_a_shared_operator_database() -> Result<()> {
         .await?;
     runtime.reactor().purge(id).await?;
     runtime.close().await?;
-    projected(&pg, id, Some("Revised")).await?;
+    projected(pg, id, Some("Revised")).await?;
     let sb = start().await?;
-    projected(&pg, id, None).await?;
+    projected(pg, id, None).await?;
     sb.stop().await
 }
