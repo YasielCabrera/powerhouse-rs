@@ -126,19 +126,30 @@ impl Runtime {
         let account = self.account.clone();
         move || {
             guard.check_author()?;
-            let now = now();
-            let lifetime = account.expires_at.map_or(lifetime, |expiry| {
-                lifetime.min(expiry.saturating_sub(now).max(0) as u64)
-            });
-            ensure!(lifetime > 0, "credential expired");
-            Ok(key.bearer(
-                &account.address,
-                &account.network_id,
-                account.chain_id,
-                now,
-                lifetime,
-                audience.as_deref(),
-            )?)
+            bearer(&key, &account, lifetime, audience.as_deref())
         }
     }
+}
+impl Config {
+    /// A token of the identity in the data directory. It does not open the
+    /// store, so it also works while a server uses this directory.
+    pub fn bearer(&self, lifetime: u64, audience: Option<&str>) -> Result<String> {
+        let (key, account) = self.identity()?;
+        bearer(&key, &account, lifetime, audience)
+    }
+}
+fn bearer(key: &AppKey, account: &Claims, lifetime: u64, audience: Option<&str>) -> Result<String> {
+    let now = now();
+    let lifetime = account.expires_at.map_or(lifetime, |expiry| {
+        lifetime.min(expiry.saturating_sub(now).max(0) as u64)
+    });
+    ensure!(lifetime > 0, "credential expired");
+    Ok(key.bearer(
+        &account.address,
+        &account.network_id,
+        account.chain_id,
+        now,
+        lifetime,
+        audience,
+    )?)
 }

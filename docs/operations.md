@@ -118,7 +118,7 @@ ph-rs --data-dir client doctor
 
 The two syncs surround a local write. The client can close between calls. Reuse the channel for the same identity, endpoint and collection. Use a new ID when changing the endpoint. To automate ongoing replication, add a `peers` array to a **separate** Switchboard with its own profile, trusted key and grants. A peer takes `id`, `url`, `drive`, `branch`, `authenticated`, `audience`, `intervalMs` and optional `documents` and `scopes` filters. Use the full `/graphql/r` URL with a canonical drive ID. Empty filters include all authorized documents or scopes in the collection.
 
-Run `ph-rs --data-dir client token --audience team-server` for a short-lived GraphiQL credential. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
+Run `ph-rs --data-dir client token --audience team-server` for a short-lived GraphiQL credential. This also works while a server uses the data directory. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
 
 ### Choose the trust boundary
 
@@ -827,11 +827,66 @@ The service issues a short-lived upload destination for a staging object. It che
 | Analytics and inspection | `analytics: true` enables the analytics graph. Administrative inspection requires an administrator and a restricted policy. See [graph tests](../crates/ph-switchboard/tests). |
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
 | Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. |
-| Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
+| Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [run the first workflow](#run-the-first-workflow) and [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
 | MCP | Configure `mcp`. The `/mcp` endpoint authenticates each request and follows the [host and origin rules](#addresses-browsers-and-proxies) of the server. If `mcp.allowedHosts` is set, `/mcp` answers only to those names, not even to `localhost`. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
 
 Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections.
+
+### Run the first workflow
+
+A server with the `OPEN` policy checks nobody, so every local page and program could start its workflows. The server therefore refuses to start with `workflows` until it has an administrator and another policy, also on a loopback address. A TypeScript server runs them without a sign-in. The error message lists these steps:
+
+1. Create an identity in the data directory of the server. The first command asks for a new password and prints `account.address`. The second one lets the server accept this identity.
+
+   ```sh
+   ph-rs --data-dir data identity create
+   ph-rs --data-dir data identity grant
+   ```
+
+2. Save this as `server.json`. Replace the address with your own.
+
+   ```json
+   {
+     "node": { "dataDir": "data" },
+     "authorization": {
+       "policy": "DOCUMENT_PERMISSIONS",
+       "admins": ["<account.address>"]
+     },
+     "workflows": [
+       {
+         "id": "hello",
+         "definition": {
+           "trigger": {
+             "id": "start",
+             "pieceName": "@powerhousedao/piece-core",
+             "pieceVersion": "1",
+             "triggerName": "manual"
+           },
+           "steps": [],
+           "edges": []
+         }
+       }
+     ]
+   }
+   ```
+
+   The variables `PH_SWITCHBOARD_AUTH_POLICY` and `ADMINS` set the policy and the administrators without a file.
+
+3. Start the server. Then get a token in a second terminal.
+
+   ```sh
+   ph-rs --switchboard-config server.json serve
+   ph-rs --data-dir data token --seconds 3600
+   ```
+
+4. Send the value of `token` in the `Authorization` header of a request to `/graphql`. The value includes `Bearer`.
+
+   ```graphql
+   mutation { workflowRuntime { fire(workflowId: "hello") { status error } } }
+   ```
+
+A server with `--memory` does not know the identity of the data directory. To let the identity of another machine administer the server, follow [the enrollment](#enroll-a-client-and-synchronize-a-private-drive).
 
 ### Who may use a workflow
 

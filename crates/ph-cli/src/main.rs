@@ -558,6 +558,9 @@ async fn execute(options: Options) -> Result<()> {
             return print(&json!(results));
         }
         Command::Identity(command) => return print(&command.run(&config)?),
+        Command::Token { seconds, audience } => {
+            return print(&json!({"token":config.bearer(*seconds, audience.as_deref())?}));
+        }
         Command::Serve {
             port,
             connect,
@@ -918,9 +921,6 @@ async fn run(
             json!({"channel":name,"result":result,"heldByServer":session.held_by_server().await})
         }
         Command::Channels => json!(sync.channels().await?),
-        Command::Token { seconds, audience } => {
-            json!({"token":runtime.bearer(seconds,audience.as_deref())?})
-        }
         Command::Backup { path } => backup::save(runtime, attachments, &path).await?,
         Command::Processors(command) => command.run(r).await?,
         Command::Rebuild => json!({"rebuilt":r.rebuild_all().await?}),
