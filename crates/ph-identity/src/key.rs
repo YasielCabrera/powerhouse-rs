@@ -30,6 +30,34 @@ impl AppKey {
         Self { key, did }
     }
 
+    /// Read the key pair that the TypeScript host takes from
+    /// `PH_RENOWN_PRIVATE_KEY`: JSON Web Keys, alone or under `keyPair`.
+    /// The error never repeats the text, because the text is a secret.
+    pub fn from_key_pair(json: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(json).map_err(|_| IdentityError::Key)?;
+        let pair = value.get("keyPair").unwrap_or(&value);
+        let private = &pair["privateKey"];
+        let field = |name: &str| private[name].as_str().ok_or(IdentityError::Key);
+        if field("kty")? != "EC" || field("crv")? != "P-256" {
+            return Err(IdentityError::Key);
+        }
+        let secret = zeroize::Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(field("d")?)
+                .map_err(|_| IdentityError::Key)?,
+        );
+        let key = SigningKey::from_slice(&secret).map_err(|_| IdentityError::Key)?;
+        let key = Self::from_signing_key(key);
+        let public = key.public_jwk();
+        if ["x", "y"]
+            .iter()
+            .any(|name| pair["publicKey"][name] != public[name])
+        {
+            return Err(IdentityError::Key);
+        }
+        Ok(key)
+    }
+
     pub fn did(&self) -> &str {
         &self.did
     }

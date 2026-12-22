@@ -29,6 +29,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// The key pair that signs for this process, in place of the stored key.
+const KEY_ENV: &str = "PH_RENOWN_PRIVATE_KEY";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -233,10 +236,12 @@ impl Config {
     pub fn identity(&self) -> Result<(AppKey, Claims)> {
         self.validate()?;
         self.directory()?;
-        let key = if self.memory {
-            AppKey::generate()
-        } else {
-            AppKey::open_or_create(self.data_dir.join("app-key.der"))?
+        let provided = std::env::var(KEY_ENV).ok().filter(|v| !v.is_empty());
+        let key = match provided {
+            Some(json) => AppKey::from_key_pair(&json)
+                .with_context(|| format!("{KEY_ENV} must hold a P-256 key pair as JSON"))?,
+            None if self.memory => AppKey::generate(),
+            None => AppKey::open_or_create(self.data_dir.join("app-key.der"))?,
         };
         let claims = self.account(&key)?;
         Ok((key, claims))
