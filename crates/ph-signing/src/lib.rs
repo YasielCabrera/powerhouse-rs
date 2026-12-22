@@ -174,6 +174,22 @@ pub fn verify_for(doc: &str, branch: &str, action: &Action) -> Result<(), Signat
         .map_err(|(code, reason)| SignatureError::new(doc, &action.id, code, reason))
 }
 
+/// The form of the last signature of an action, with the names that TypeScript
+/// reports. Every form but `v2` is refused.
+pub fn scheme(action: &Action) -> &'static str {
+    let last = match signed(action) {
+        Ok((_, _, last)) => last,
+        Err((RefusalCode::UnsignedRequired, _)) => return "unsigned",
+        Err(_) => return "legacy-unknown",
+    };
+    match last.split(", ").nth(2) {
+        Some(hash) if hash.starts_with("v2:") => "v2",
+        Some(hash) if hash.len() == 44 => "legacy-renown",
+        Some(hash) if hash.len() == 28 => "legacy-shared",
+        _ => "legacy-unknown",
+    }
+}
+
 type Checked<T> = Result<T, (RefusalCode, String)>;
 
 fn refuse<T>(code: RefusalCode, reason: impl Into<String>) -> Checked<T> {
@@ -343,6 +359,11 @@ mod tests {
         }
         assert_eq!(code(json!({"0": valid})), malformed);
         assert_eq!(code(json!(["junk"])), Some(RefusalCode::KeyMismatch));
+        // A signer with another form has no scheme, also with a v2 signature.
+        assert_eq!(scheme(&action), "v2");
+        let user = &mut action.context.as_mut().unwrap()["signer"]["user"];
+        user.as_object_mut().unwrap().remove("address");
+        assert_eq!(scheme(&action), "legacy-unknown");
         Ok(())
     }
 }

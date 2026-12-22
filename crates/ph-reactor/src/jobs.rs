@@ -606,6 +606,7 @@ impl Reactor {
             job.notify(self);
         }
         let started = Instant::now();
+        let worker = self.0.scheduler.worker();
         let mut batch = Commit::default();
         match self.execute_input(&input, &mut job, &mut batch).await {
             Ok(()) => {
@@ -618,15 +619,19 @@ impl Reactor {
                 batch = Commit::default();
                 let err = match err.downcast::<SignatureError>() {
                     Ok(refused) => {
-                        let action = input.actions.iter().find(|a| a.id == refused.action_id);
-                        let scope = action.map_or("", |a| a.scope.as_str());
+                        let mut actions = input.actions.iter();
                         let peer = input.source_peer.is_some();
-                        self.refuse_signature(key, scope, peer, refused)
+                        match actions.find(|action| action.id == refused.action_id) {
+                            Some(action) => self.refuse_signature(key, action, peer, refused),
+                            None => refused.into(),
+                        }
                     }
                     Err(err) => err,
                 };
                 if job.retry(&err, self.config()) {
-                    return self.postpone(&id, job, job_revision, started).await;
+                    return self
+                        .postpone(&id, job, job_revision, started, worker.0)
+                        .await;
                 }
                 job.fail(&err);
             }
@@ -668,10 +673,12 @@ impl Reactor {
         }
         self.observe(crate::Observation::Executed {
             id: &id,
+            worker: worker.0,
             duration: started.elapsed(),
             operations: job.result.as_ref().map_or(0, |r| r.appended),
             failed: job.status == JobStatus::Failed,
         });
+        drop(worker);
         job.notify(self);
         if job.status.written() && self.projections_enabled() {
             self.publish_committed(&id, turn).await?;
@@ -681,7 +688,14 @@ impl Reactor {
 
     /// Store the count of the attempts, so that it survives a restart. The job
     /// stays the first of its queues.
-    async fn postpone(&self, id: &str, job: Job, revision: u64, started: Instant) -> Result<Turn> {
+    async fn postpone(
+        &self,
+        id: &str,
+        job: Job,
+        revision: u64,
+        started: Instant,
+        worker: usize,
+    ) -> Result<Turn> {
         let mut batch = Commit::default();
         batch.guard(JOB, id, revision).put(JOB, id, json!(job));
         self.store().commit(batch).await?;
@@ -694,6 +708,7 @@ impl Reactor {
         );
         self.observe(crate::Observation::Executed {
             id,
+            worker,
             duration: started.elapsed(),
             operations: 0,
             failed: true,

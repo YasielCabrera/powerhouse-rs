@@ -1,0 +1,224 @@
+{
+  "meter": "@powerhousedao/reactor",
+  "metrics": {
+    "reactor.queue.jobs.enqueued": {
+      "unit": "{job}",
+      "labels": {}
+    },
+    "reactor.queue.jobs.dequeued": {
+      "unit": "{job}",
+      "labels": {}
+    },
+    "reactor.queue.jobs.completed": {
+      "unit": "{job}",
+      "labels": {}
+    },
+    "reactor.queue.jobs.failed": {
+      "unit": "{job}",
+      "labels": {}
+    },
+    "reactor.queue.depth": {
+      "unit": "{job}",
+      "labels": {}
+    },
+    "reactor.executor.job.duration": {
+      "unit": "ms",
+      "labels": {
+        "job.success": [
+          "false",
+          "true"
+        ],
+        "worker.id": [
+          "in-process-0"
+        ]
+      }
+    },
+    "reactor.executor.active_jobs": {
+      "unit": "{job}",
+      "labels": {}
+    },
+    "reactor.executor.processed": {
+      "unit": "{job}",
+      "labels": {
+        "job.success": [
+          "false",
+          "true"
+        ],
+        "worker.id": [
+          "in-process-0"
+        ]
+      }
+    },
+    "reactor.executor.operations_generated": {
+      "unit": "{operation}",
+      "labels": {}
+    },
+    "reactor.job.total.duration": {
+      "unit": "ms",
+      "labels": {
+        "job.success": [
+          "false",
+          "true"
+        ]
+      }
+    },
+    "reactor.readmodel.index.duration": {
+      "unit": "ms",
+      "labels": {}
+    },
+    "reactor.readmodel.coordinator.chain_depth": {
+      "unit": "{chain}",
+      "labels": {}
+    },
+    "reactor.readmodel.coordinator.stage.duration": {
+      "unit": "ms",
+      "labels": {
+        "stage": [
+          "emit",
+          "post_ready",
+          "pre_ready"
+        ]
+      }
+    },
+    "reactor.readmodel.indexing.duration": {
+      "unit": "ms",
+      "labels": {
+        "read_model.name": [
+          "document-view",
+          "processor-manager"
+        ],
+        "stage": [
+          "post_ready",
+          "pre_ready"
+        ],
+        "indexing.success": [
+          "false",
+          "true"
+        ]
+      }
+    },
+    "reactor.readmodel.coordinator.batch.size": {
+      "unit": "{operation}",
+      "labels": {}
+    },
+    "reactor.readmodel.coordinator.chain.wait_duration": {
+      "unit": "ms",
+      "labels": {}
+    },
+    "reactor.db.pool.acquire.wait_duration": {
+      "unit": "ms",
+      "labels": {
+        "pool": []
+      }
+    },
+    "reactor.db.pool.size": {
+      "unit": "{connection}",
+      "labels": {
+        "pool": []
+      }
+    },
+    "reactor.db.pool.idle": {
+      "unit": "{connection}",
+      "labels": {
+        "pool": []
+      }
+    },
+    "reactor.db.pool.waiting": {
+      "unit": "{request}",
+      "labels": {
+        "pool": []
+      }
+    },
+    "reactor.eventbus.events.emitted": {
+      "unit": "{event}",
+      "labels": {
+        "event.type": [
+          "CATCHUP_SWEPT",
+          "DEAD_LETTER_ADDED",
+          "EXECUTOR_JOB_COMPLETED",
+          "EXECUTOR_JOB_FAILED",
+          "JOB_FAILED",
+          "JOB_PENDING",
+          "JOB_READ_READY",
+          "JOB_RUNNING",
+          "JOB_WRITE_READY",
+          "READMODEL_BATCH_COMPLETED",
+          "READMODEL_INDEXED",
+          "SIGNATURE_REFUSED"
+        ]
+      }
+    },
+    "reactor.sync.remotes": {
+      "unit": "{remote}",
+      "labels": {}
+    },
+    "reactor.sync.dead_letters.added": {
+      "unit": "{operation}",
+      "labels": {
+        "remote.name": []
+      }
+    },
+    "reactor.catchup.sequence_head": {
+      "unit": "{ordinal}",
+      "labels": {}
+    },
+    "reactor.catchup.settled_through": {
+      "unit": "{ordinal}",
+      "labels": {}
+    },
+    "reactor.catchup.settle_lag": {
+      "unit": "{ordinal}",
+      "labels": {}
+    },
+    "reactor.catchup.consumer_lag": {
+      "unit": "{ordinal}",
+      "labels": {
+        "consumer": [],
+        "thread": [
+          "host"
+        ]
+      }
+    },
+    "reactor.catchup.sweep.duration": {
+      "unit": "ms",
+      "labels": {
+        "consumer": [],
+        "thread": [
+          "host"
+        ]
+      }
+    },
+    "reactor.catchup.sweep.replayed": {
+      "unit": "{operation}",
+      "labels": {
+        "consumer": [],
+        "thread": [
+          "host"
+        ]
+      }
+    },
+    "reactor.catchup.sweep.failures": {
+      "unit": "{sweep}",
+      "labels": {
+        "consumer": [],
+        "thread": [
+          "host"
+        ]
+      }
+    },
+    "reactor.signature.refusals": {
+      "unit": "{operation}",
+      "labels": {
+        "scheme": [
+          "v2"
+        ],
+        "path": [
+          "mutation"
+        ],
+        "code": [
+          "HASH_MISMATCH"
+        ]
+      }
+    }
+  }
+}

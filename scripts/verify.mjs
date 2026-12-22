@@ -348,6 +348,7 @@ if (profiles.has("interop")) {
 lane = "peers";
 if (source) {
   add("Host export and replay flags", node, ["interop/host.mjs"]);
+  add("Metric names and labels", node, ["interop/metric-labels.mjs"]);
   add("Live host launch and stop", node, ["interop/host-run.mjs"]);
   add("Switchboard lifecycle plugins", node, ["interop/plugins.mjs"]);
   add("Portle plugin", node, ["interop/portle.mjs"]);

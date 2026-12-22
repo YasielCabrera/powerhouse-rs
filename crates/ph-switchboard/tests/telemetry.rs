@@ -5,14 +5,21 @@ use axum::{
     extract::{Path, State},
     routing::post,
 };
-use opentelemetry_proto::tonic::collector::{
-    metrics::v1::ExportMetricsServiceRequest, trace::v1::ExportTraceServiceRequest,
+use opentelemetry_proto::tonic::{
+    collector::{metrics::v1::ExportMetricsServiceRequest, trace::v1::ExportTraceServiceRequest},
+    common::v1::any_value,
+    metrics::v1::{Gauge, NumberDataPoint, Sum, metric::Data, number_data_point::Value},
 };
+use ph_processors::{Delivery, Processor};
+use ph_sdk::reactor::{JobStatus, Observation};
+use ph_store::Commit;
 use ph_switchboard::{Config, Switchboard};
 use prost::Message;
+use serde_json::Value as Json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 type Payloads = Arc<Mutex<Vec<(String, Bytes)>>>;
@@ -231,8 +238,192 @@ async fn a_refused_signature_has_its_code_in_the_answer_and_in_the_metric() -> R
         .map(|(_, bytes)| String::from_utf8_lossy(bytes))
         .find(|payload| payload.contains("reactor.signature.refusals"))
         .context("missing refusal metric")?;
-    for label in ["HASH_MISMATCH", "MALFORMED_TUPLE", "mutation"] {
+    for label in [
+        "HASH_MISMATCH",
+        "MALFORMED_TUPLE",
+        "mutation",
+        "scheme",
+        "v2",
+    ] {
         ensure!(metric.contains(label), "missing {label}");
     }
+    Ok(())
+}
+
+struct Exported {
+    unit: String,
+    labels: BTreeMap<String, BTreeSet<String>>,
+    /// The value of a gauge without labels.
+    value: Option<i64>,
+}
+/// The metrics of the last export, without those of another meter.
+fn exported(log: &Payloads) -> Result<BTreeMap<String, Exported>> {
+    let mut found = BTreeMap::new();
+    let payloads = log.lock().unwrap();
+    let last = payloads.iter().rev().find(|(kind, _)| kind == "metrics");
+    let (_, bytes) = last.context("no metrics")?;
+    let export = ExportMetricsServiceRequest::decode(bytes.clone())?;
+    let scopes = export.resource_metrics.into_iter();
+    for scope in scopes.flat_map(|resource| resource.scope_metrics) {
+        let meter = scope.scope.context("no meter")?.name;
+        assert_eq!(meter, "@powerhousedao/reactor");
+        for metric in scope.metrics {
+            let mut value = None;
+            let points: Vec<_> = match metric.data.context("no data")? {
+                Data::Gauge(Gauge { data_points }) | Data::Sum(Sum { data_points, .. }) => {
+                    if let Some(NumberDataPoint {
+                        value: Some(Value::AsInt(number)),
+                        ..
+                    }) = data_points.first()
+                    {
+                        value = Some(*number);
+                    }
+                    data_points.into_iter().map(|p| p.attributes).collect()
+                }
+                Data::Histogram(h) => h.data_points.into_iter().map(|p| p.attributes).collect(),
+                other => anyhow::bail!("{other:?}"),
+            };
+            let mut labels = BTreeMap::<_, BTreeSet<_>>::new();
+            for label in points.into_iter().flatten() {
+                let any = label.value.and_then(|any| any.value);
+                let Some(any_value::Value::StringValue(text)) = any else {
+                    anyhow::bail!("{} of {} is not a text", label.key, metric.name);
+                };
+                labels.entry(label.key).or_default().insert(text);
+            }
+            let unit = metric.unit;
+            found.insert(
+                metric.name,
+                Exported {
+                    unit,
+                    labels,
+                    value,
+                },
+            );
+        }
+    }
+    Ok(found)
+}
+
+struct Reader;
+#[async_trait::async_trait]
+impl Processor for Reader {
+    fn name(&self) -> &str {
+        "reader"
+    }
+    async fn process(&self, _: &Delivery, _: &mut Json, _: &mut Commit) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// `interop/metric-labels.mjs` records the names and labels of TypeScript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_dashboard_for_typescript_finds_the_same_metrics_and_labels() -> Result<()> {
+    let log = Payloads::default();
+    let collector = Router::new()
+        .route("/v1/{signal}", post(accept))
+        .with_state(log.clone());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/", socket.local_addr()?);
+    let listener = tokio::spawn(async move { axum::serve(socket, collector).await });
+    let data = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.examples = true;
+    config.node.data_dir = data.path().to_owned();
+    config.server.port = 0;
+    config.telemetry = Some(ph_telemetry::Options {
+        endpoint,
+        interval_ms: 60000,
+        ..Default::default()
+    });
+    let builder = ph_switchboard::Builder::new(config).processor(Reader);
+    let sb = builder.start().await?;
+    let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
+    let reactor = sb.app.runtime.reactor();
+    let sample = async || -> Result<_> {
+        telemetry.sample(reactor, &sb.app.processors).await?;
+        telemetry.flush().await?;
+        exported(&log)
+    };
+    let value = |found: &BTreeMap<String, Exported>, name: &str| found[name].value;
+
+    // Readers do not see this write yet.
+    reactor.pause_projections();
+    let sprint = ph_sdk::Creation::default();
+    let write = reactor.create(ph_examples::SPRINT, sprint).await?;
+    write.written().await?;
+    let found = sample().await?;
+    ensure!(value(&found, "reactor.catchup.settle_lag") > Some(0));
+    ensure!(!found.contains_key("reactor.queue.jobs.completed"));
+
+    reactor.resume_projections().await?;
+    write.readable().await?;
+    let reader = &sb.app.processors[0];
+    let caught_up = async {
+        while reader.lowest().await? < reactor.store().head().await? {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), caught_up).await??;
+    // What did not happen during this write.
+    let observer = telemetry.observer();
+    let duration = Duration::from_millis(1);
+    observer.record(Observation::Executed {
+        id: "a",
+        worker: 0,
+        duration,
+        operations: 0,
+        failed: true,
+    });
+    for status in [JobStatus::Pending, JobStatus::Failed] {
+        observer.record(Observation::Job { id: "a", status });
+    }
+    for (success, replay) in [(true, true), (false, true), (true, false), (false, false)] {
+        observer.record(Observation::Processor {
+            name: "reader",
+            duration,
+            operations: 1,
+            success,
+            replay,
+        });
+    }
+    observer.record(Observation::DeadLetter { remote: "peer" });
+    observer.record(Observation::SignatureRefused {
+        path: "mutation",
+        code: "HASH_MISMATCH",
+        scheme: "v2",
+    });
+
+    let found = sample().await?;
+    assert_eq!(value(&found, "reactor.catchup.settle_lag"), Some(0));
+    assert_eq!(value(&found, "reactor.queue.jobs.completed"), Some(1));
+    let recorded: Json = serde_json::from_str(include_str!("fixtures/metrics.json"))?;
+    let expected = recorded["metrics"].as_object().context("metrics")?;
+    let names: BTreeSet<_> = expected.keys().map(String::as_str).collect();
+    assert_eq!(
+        found.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        names
+    );
+    for (name, metric) in &found {
+        let expected = &expected[name];
+        assert_eq!(metric.unit, expected["unit"], "{name}");
+        let labels = expected["labels"].as_object().context("labels")?;
+        let keys: BTreeSet<_> = labels.keys().collect();
+        assert_eq!(
+            metric.labels.keys().collect::<BTreeSet<_>>(),
+            keys,
+            "{name}"
+        );
+        for (key, values) in &metric.labels {
+            let typescript: BTreeSet<String> = serde_json::from_value(labels[key].clone())?;
+            // Without values, each host chooses its own.
+            if !typescript.is_empty() {
+                assert_eq!(*values, typescript, "{key} of {name}");
+            }
+        }
+    }
+    sb.stop().await?;
+    listener.abort();
     Ok(())
 }

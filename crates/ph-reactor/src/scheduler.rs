@@ -28,6 +28,8 @@ pub(crate) struct Scheduler {
     reductions: Arc<Semaphore>,
     projection: Arc<Semaphore>,
     pending: Mutex<BTreeMap<DocumentKey, bool>>,
+    /// The numbers of the executors that work now.
+    busy: Mutex<BTreeSet<usize>>,
     queues: [Gate<()>; STRIPES],
     jobs: [Gate<()>; STRIPES],
     merged: AtomicUsize,
@@ -69,12 +71,20 @@ impl Scheduler {
             #[cfg(not(target_arch = "wasm32"))]
             reductions: Arc::new(Semaphore::new(limit)),
             pending: Mutex::default(),
+            busy: Mutex::default(),
             projection: Arc::new(Semaphore::new(1)),
             queues: std::array::from_fn(|_| Gate::new(())),
             jobs: std::array::from_fn(|_| Gate::new(())),
             merged: AtomicUsize::new(0),
             conflicts: AtomicUsize::new(0),
         })
+    }
+    /// The lowest free number, which metrics use as the name of the executor.
+    pub fn worker(&self) -> Worker<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let number = (0..).find(|n| !busy.contains(n)).unwrap_or_default();
+        busy.insert(number);
+        Worker(number, self)
     }
     pub fn conflict(&self) {
         self.conflicts.fetch_add(1, Relaxed);
@@ -107,6 +117,14 @@ impl Scheduler {
             key: key.clone(),
             retired: false,
         })
+    }
+}
+
+pub(crate) struct Worker<'a>(pub usize, &'a Scheduler);
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.1.busy.lock().unwrap_or_else(|e| e.into_inner());
+        busy.remove(&self.0);
     }
 }
 

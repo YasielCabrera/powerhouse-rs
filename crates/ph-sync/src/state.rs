@@ -376,15 +376,12 @@ impl SyncManager {
             .put(STATE, &key, value);
         let receipt = self.reactor.store().commit(batch).await?;
         if self.reactor.config().observer.is_some() {
-            let count = state
-                .dead_letters
-                .iter()
-                .filter(|d| !state.tracked_letters.contains(&d.job_id))
-                .map(|d| d.operation_count)
-                .sum();
-            if count > 0 {
-                self.reactor
-                    .observe(ph_reactor::Observation::DeadLetters(count));
+            for letter in &state.dead_letters {
+                if !state.tracked_letters.contains(&letter.job_id) {
+                    let remote = &state.name;
+                    self.reactor
+                        .observe(ph_reactor::Observation::DeadLetter { remote });
+                }
             }
             state.track_letters();
         }
