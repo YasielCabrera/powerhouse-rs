@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 dunce = "1"
 ph-host={path="../ph-host"}
+ph-identity={path="../ph-identity"}
 ph-registry = { path = "../ph-registry" }
 ph-connect={path="../ph-connect"}
 rpassword = "7.5"

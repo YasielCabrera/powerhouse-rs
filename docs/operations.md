@@ -215,7 +215,7 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `run`, `dev` | As `serve`, without `--config` and `--switchboard-config`. The host file has these settings |
 | `doctor`, `import`, `backup`, `channels`, `rebuild`, `compact`, `processors`, `token` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
 | `create`, `get`, `list`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename`, `duplicate`, `delete`, `drive`, `access`, `export`, `sync` | The same options and `--branch` |
-| `restore`, `hypercore import` | The options of `doctor` without `--memory` |
+| `restore`, `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
 | `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
 | `models`, `inspect`, `bindings`, `cases` | The settings file and the model options |
 | `identity` | The settings file and `--data-dir` |
@@ -296,7 +296,47 @@ Both servers read the same variables for the database, but they store documents 
 - a PostgreSQL database that has the table `"Operation"` in the schema `reactor` and no tables of this server,
 - a folder with the file `PG_VERSION`. This is a PGlite folder, such as `.ph/reactor-storage`.
 
-Move the documents through sync while the TypeScript server runs:
+There are two ways to move the documents:
+
+- **Import the store.** The TypeScript server must stop, and its store needs one command. The import also takes the documents outside every drive, the erased documents, the attachments and the grants.
+- **Synchronize.** The TypeScript server keeps running. Each drive needs a command, and you copy the rest yourself.
+
+#### Import the store
+
+The command needs Node and an SDK checkout with its npm dependencies, because it reads the store with the TypeScript database packages. It never writes to the old store.
+
+1. Prepare the settings of the new server. Give it a new data directory and, for PostgreSQL, a new empty database. Install the document models that your documents use. Set `node.documentDrive` if you have [drives from TypeScript](#drives-from-typescript). Set `node.protocol.featureFlags` to the [values of the old server](#match-peer-behavior), because the import fixes them for this store.
+2. Look at the result first. `--check` replays all documents in a temporary store and writes nothing else:
+
+   ```sh
+   ph-rs --switchboard-config team.json import-server --from /srv/old/.ph --check
+   ph-rs --switchboard-config team.json import-server --from-env OLD_DATABASE_URL --check
+   ```
+
+   `skipped` lists each document that cannot move, with its reason. Install a missing model with `--package` or in the settings. The check does not know packages that you installed in the running server.
+
+3. Stop the TypeScript server and run the same command without `--check`. If it stops before the end, run it again. A second run adds only what is missing.
+4. Read the result, do the work that `manual` lists, and start the new server.
+
+| Source | Options |
+| --- | --- |
+| PGlite | `--from` takes the folder `.ph` or its folder `reactor-storage`. The import finds `read-storage` and `attachments` beside it. The command refuses a store that a running process has open. |
+| PostgreSQL | `--from-env` takes the name of an environment variable with the URL, so that no password is in the list of processes. Without `--check`, the command refuses a database that other programs use, and it names them. For programs other than the TypeScript server, such as a monitor, add `--ignore-connections`. |
+| Two stores | The old server can keep its documents and its read models apart, and the read models have the list of attachments. Add `--from-read-env` if `DATABASE_URL` was another database than `PH_REACTOR_DATABASE_URL`. If only the documents were in PostgreSQL, add `--from-read` with the folder `read-storage`. If only the read models were, use `--from` with `--from-read-env`. |
+| Attachment files | `--attachments` names their folder. For PostgreSQL, the default of the TypeScript server is `reactor-attachments` in the folder for temporary files. For S3, first download everything below the prefix to a folder and name that folder. |
+
+The import compares the state hash of every operation with the original. It does not store a document that would differ. These rules apply to the rest:
+
+- A drive with a chosen ID, such as `office`, has an earlier format. It gets a new drive with the same name, folders and documents, and `newDrives` has its new ID. It keeps its slug. Without a slug, the old ID becomes the slug. Clients must connect to the new drive.
+- The accounts of the signers stay as the old server accepted them. This server does not ask its own Renown authority about old operations.
+- The peers of a drive receive the markers of its erased documents. They accept them only if they trust the key of the old server for erasures.
+- Only attachments that a moved document names are copied. `attachments.missing` lists those without a file, or with a file that has other contents.
+- Owners, protection and grants move for the documents that have none here, before the documents themselves. The policy, the administrators and the default protection come from the settings of this server.
+- Positions of processors, connections to other servers and the tables of packages do not move. `manual` lists them.
+
+Keep the old store until you have checked the result.
+
+#### Synchronize with a server that keeps running
 
 1. Give the new server a new data directory and, for PostgreSQL, a new empty database. Set `node.documentDrive` if you have [drives from TypeScript](#drives-from-typescript). Install the document models that your documents use.
 2. Stop the edits of your users. Before you start the new server, copy each drive:

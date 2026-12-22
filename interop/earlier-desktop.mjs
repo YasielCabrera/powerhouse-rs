@@ -37,7 +37,7 @@ const editing = memo.module("editing", {
     }),
   }),
 });
-const Memo = materialize(memo.version({ modules: [editing] }));
+export const Memo = materialize(memo.version({ modules: [editing] }));
 
 // One operation in the form that both ports print.
 export const signed = ({ id, index, hash, action }) => ({

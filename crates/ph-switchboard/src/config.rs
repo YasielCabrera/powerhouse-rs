@@ -17,7 +17,7 @@ pub(crate) use project::FILE as PROJECT_FILE;
 #[cfg(test)]
 mod tests;
 use clap::Parser;
-use ph_identity::AuthorizationPolicy;
+use ph_identity::{Authorization, AuthorizationPolicy};
 use ph_runtime::{Config as NodeConfig, Peer};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
@@ -317,6 +317,16 @@ impl Default for Access {
         }
     }
 }
+impl Access {
+    /// The permissions of a store without grants.
+    pub fn permissions(&self) -> Authorization {
+        Authorization::new(
+            self.policy,
+            self.admins.iter().cloned(),
+            self.protected_by_default,
+        )
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attachments {
@@ -344,7 +354,8 @@ impl Default for Attachments {
     }
 }
 impl Config {
-    pub(crate) fn lease_wait(&self) -> std::time::Duration {
+    /// How long a start waits for another process that has the store.
+    pub fn lease_wait(&self) -> std::time::Duration {
         let default = self.node.lease_ms.saturating_add(5_000);
         std::time::Duration::from_millis(self.server.lease_wait_ms.unwrap_or(default))
     }

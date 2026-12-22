@@ -18,7 +18,9 @@ mod processors;
 mod project;
 mod registry;
 mod scaffold;
+mod server_import;
 mod shared;
+mod typescript_store;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -120,6 +122,9 @@ enum Command {
     /// Move the documents of a TypeScript desktop app to its Rust version.
     #[command(args = uses(shared::REPLACE))]
     ImportDesktop(desktop_import::Options),
+    /// Move the documents of a stopped TypeScript server to the store of this one.
+    #[command(args = uses(shared::PERSISTENT))]
+    ImportServer(server_import::Options),
     /// Open, migrate, recover and verify projections against a fresh replay.
     #[command(args = uses(shared::RUNTIME))]
     Doctor,
@@ -402,7 +407,7 @@ impl Options {
         match &self.command {
             Command::Run(run) => Some(run.project()),
             Command::Dev(dev) => Some(dev.project()),
-            Command::Serve { .. } => Some(Path::new(".")),
+            Command::Serve { .. } | Command::ImportServer(_) => Some(Path::new(".")),
             _ => self
                 .shared
                 .switchboard_config
@@ -414,8 +419,10 @@ impl Options {
         use ph_switchboard::ConfigFile;
         let mut settings = if let Some(folder) = self.server_folder() {
             // The variable names the same file for `ph-switchboard`.
-            let named =
-                matches!(self.command, Command::Serve { .. }) && self.shared.config.is_none();
+            let named = matches!(
+                self.command,
+                Command::Serve { .. } | Command::ImportServer(_)
+            ) && self.shared.config.is_none();
             let named = named
                 .then(|| ph_switchboard::dotenv::variable("PH_SWITCHBOARD_CONFIG"))
                 .flatten()
@@ -606,6 +613,7 @@ async fn execute(options: Options) -> Result<()> {
             let settings = shared.config.is_some() || shared.switchboard_config.is_some();
             return print(&import.run(settings, config).await?);
         }
+        Command::ImportServer(import) => return print(&import.run(&settings).await?),
         _ => {}
     }
     let runtime = Runtime::open(config).await?;

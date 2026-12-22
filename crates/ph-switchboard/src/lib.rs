@@ -35,7 +35,6 @@ pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
 use ph_extensions::{Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, Runner, Supervisor};
-use ph_identity::Authorization;
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
 pub use ph_runtime::{self as runtime, Runtime};
@@ -422,12 +421,11 @@ impl Installation {
         } = self;
         let settings = &config.authorization;
         let reactor = runtime.reactor().clone();
-        let auth = Authorization::new(
-            settings.policy,
-            settings.admins.iter().cloned(),
-            settings.protected_by_default,
+        let mut host = Host::new(
+            reactor.clone(),
+            settings.permissions(),
+            runtime.credentials.clone(),
         );
-        let mut host = Host::new(reactor.clone(), auth, runtime.credentials.clone());
         host.confirm_open = settings.confirm_open;
         host.authority = runtime.authority.clone();
         host.sync = host

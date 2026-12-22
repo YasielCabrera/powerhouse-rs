@@ -267,6 +267,16 @@ if (pg && !ignored) {
     "--",
     "--include-ignored",
   );
+  cargo(
+    "TypeScript server in PostgreSQL",
+    "test",
+    "-p",
+    "ph-cli",
+    "--test",
+    "server_import",
+    "--",
+    "--include-ignored",
+  );
 }
 lane = "peers";
 if (profiles.has("interop")) {
@@ -305,6 +315,7 @@ if (profiles.has("interop")) {
     "cutover.mjs",
     "hypercore.mjs",
     "desktop-import.mjs",
+    "server-import.mjs",
     "mcp.mjs",
     "import.mjs",
     "registry.mjs",

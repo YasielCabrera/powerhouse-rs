@@ -143,6 +143,32 @@ struct Callers {
 }
 const CALLERS: &str = "callers";
 
+/// Change the stored grants of a server that does not run. The settings of its
+/// last start stay, so that the next start notices when it opens documents.
+/// `settings` are for a store that no server has used yet. `update` tells
+/// whether it changed anything.
+pub async fn edit_stored_permissions(
+    reactor: &Reactor,
+    settings: Authorization,
+    update: impl FnOnce(&mut Authorization) -> bool,
+) -> Result<()> {
+    let store = reactor.store();
+    let record = store.get(POLICY, "current").await?;
+    let mut current = match record.value {
+        Some(value) => serde_json::from_value(value)?,
+        None => settings,
+    };
+    if !update(&mut current) {
+        return Ok(());
+    }
+    let mut commit = Commit::default();
+    commit
+        .guard(POLICY, "current", record.revision)
+        .put(POLICY, "current", json!(current));
+    store.commit(commit).await?;
+    Ok(())
+}
+
 /// Common state for request, subscription and attachment authorization.
 #[derive(Clone)]
 pub struct Host {

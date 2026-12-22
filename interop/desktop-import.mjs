@@ -116,12 +116,12 @@ try {
   // The configured drive of the app is the one with the earlier documents.
   const drive = data.drive.document;
   assert.equal(drive.id, report.newDrives[0].id);
+  // Nodes of the same millisecond come in the order of their random ids.
+  const { nodes } = drive.state.global;
   assert.deepEqual(
-    drive.state.global.nodes.map(({ id, name, parentFolder }) => [
-      id,
-      name,
-      parentFolder,
-    ]),
+    nodes
+      .map(({ id, name, parentFolder }) => [id, name, parentFolder])
+      .sort((a, b) => (a[1] < b[1] ? -1 : 1)),
     [
       [original.folder, "Plans", null],
       [original.id, "Release plan", original.folder],

@@ -1,6 +1,7 @@
 //! Switchboard attachment reservations, integrity-checked streaming writes
 //! and content-addressed storage. A hash identifies bytes, never a read grant.
 mod archive;
+pub use archive::is_unusable;
 mod http;
 mod packages;
 pub use packages::{PackageAttachments, Streams};

@@ -1,12 +1,12 @@
 // Reads documents from the tables of the TypeScript Reactor and turns them into
-// jobs for `loadBatch`. The browser copy and the desktop import share it.
+// jobs for `loadBatch`. The browser copy and the imports of the CLI share it.
 
 // `query` returns no rows for a table that an older release did not have.
-export function tables(db) {
+export function tables(db, schema = "reactor") {
   const query = async (table, sql, params) => {
     const [{ found }] = (
       await db.query("SELECT to_regclass($1) IS NOT NULL AS found", [
-        `reactor."${table}"`,
+        `${schema}."${table}"`,
       ])
     ).rows;
     return found ? (await db.query(sql, params)).rows : [];
@@ -50,10 +50,10 @@ export async function branchesOf(store, id) {
 const oldFormat = "It has an earlier document format.";
 const driveTypes = ["powerhouse/document-drive", "powerhouse/reactor-drive"];
 
-// Why the Rust worker cannot hold this document, or undefined.
-function refusal(type, branches, models) {
+// Why Rust cannot hold this document, or undefined.
+function refusal(type, branches, models, place) {
   const known = models.filter((model) => model.id === type);
-  if (!known.length) return "This site has no document model for this type.";
+  if (!known.length) return `${place} has no document model for this type.`;
   for (const scopes of branches.values()) {
     const created = scopes.get("document")?.[0];
     if (created?.action.type !== "CREATE_DOCUMENT")
@@ -73,7 +73,7 @@ function refusal(type, branches, models) {
         const version =
           action.type === "UPGRADE_DOCUMENT" && action.input.toVersion;
         if (version && !known.some((model) => model.version === version))
-          return `This site has no version ${version} of its document model.`;
+          return `${place} has no version ${version} of its document model.`;
       }
     }
   }
@@ -105,11 +105,13 @@ async function earlierDrive(store, drive, { slug, global, header }) {
   };
 }
 
-export async function documentsOf(store, models) {
+// `place` names the program that asks, for the reasons.
+export async function documentsOf(store, models, place = "This site") {
+  // An erased document has only the row that says so.
   const rows = await store.query(
     "Operation",
     `SELECT "documentId" AS id, "documentType" AS type FROM reactor."Operation"
-     GROUP BY 1,2 ORDER BY min("Operation".id)`,
+     WHERE action->>'type'<>'PURGE_DOCUMENT' GROUP BY 1,2 ORDER BY min("Operation".id)`,
   );
   const views = new Map(
     (
@@ -138,7 +140,7 @@ export async function documentsOf(store, models) {
     const branches = await branchesOf(store, id);
     const view = views.get(id) ?? {};
     const name = view.name || id;
-    let reason = refusal(type, branches, models);
+    let reason = refusal(type, branches, models, place);
     let drive;
     // TypeScript gives this format to each drive with a chosen id, but its
     // documents can have the current one. They need a drive that lists them.
@@ -167,11 +169,19 @@ export async function documentsOf(store, models) {
       ),
     });
   }
+  // A new drive is of no use when all its documents stay behind.
+  const copied = new Set(result.filter((d) => !d.reason).map((d) => d.id));
+  for (const document of result) {
+    const files = document.drive?.nodes.filter(({ kind }) => kind === "file");
+    if (!files?.length || files.some(({ id }) => copied.has(id))) continue;
+    document.reason = oldFormat;
+    document.drive = undefined;
+  }
   return result;
 }
 
 const iso = (value) => (value instanceof Date ? value.toISOString() : value);
-const operation = (row) => ({
+export const operation = (row) => ({
   id: row.opId,
   index: row.index,
   skip: row.skip,
@@ -181,6 +191,21 @@ const operation = (row) => ({
 });
 
 const pageSize = 500;
+const pageBytes = 8 * 1024 * 1024;
+function* pages(rows) {
+  let [page, bytes] = [[], 0];
+  for (const row of rows.map(operation)) {
+    const size = JSON.stringify(row).length;
+    if (page.length === pageSize || (page.length && bytes + size > pageBytes)) {
+      yield page;
+      [page, bytes] = [[], 0];
+    }
+    page.push(row);
+    bytes += size;
+  }
+  if (page.length) yield page;
+}
+
 // The jobs that add what the new store does not know yet.
 export function plan({ id, type }, branch, scopes, known) {
   const jobs = [];
@@ -188,14 +213,14 @@ export function plan({ id, type }, branch, scopes, known) {
     ([a], [b]) => rank(a) - rank(b),
   )) {
     const missing = effective(rows).filter((row) => !known.has(row.opId));
-    for (let i = 0; i < missing.length; i += pageSize)
+    for (const operations of pages(missing))
       jobs.push({
         key: "copy-" + jobs.length,
         documentId: id,
         documentType: type,
         branch,
         scope,
-        operations: missing.slice(i, i + pageSize).map(operation),
+        operations,
         dependsOn: jobs.length ? ["copy-" + (jobs.length - 1)] : [],
         externalDeps: [],
       });
