@@ -80,7 +80,7 @@ The [Field Notes project](../examples/field-notes) combines the TypeScript Sprin
 
 ```sh
 ph-rs connect build examples/field-notes -o target/field-notes.zip
-ph-switchboard --data-dir target/field-notes-db --connect target/field-notes.zip
+ph-switchboard --examples --data-dir target/field-notes-db --connect target/field-notes.zip
 ```
 
 Open the site, create a drive, add **Sprint** or **Files**, and try an attachment. In `worker` mode the file editor uses the local binary store even when a drive has a remote. The limit is 32 MiB per file. When the document syncs, the worker checks applied typed references, authorizes the transfer and verifies the stored digest. Remote reads can populate the cache. Uploads also need the matching account, chain, network and app signing key. Keep the original profile until the receiving peer has confirmed both the reference and the bytes.

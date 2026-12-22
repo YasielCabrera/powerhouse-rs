@@ -55,6 +55,7 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     let listener = tokio::spawn(async move { axum::serve(socket, collector).await });
     let tmp = tempfile::tempdir()?;
     let mut config = Config::default();
+    config.node.examples = true;
     config.server.port = 0;
     config.node.data_dir = tmp.path().to_owned();
     config.telemetry = Some(ph_telemetry::Options {

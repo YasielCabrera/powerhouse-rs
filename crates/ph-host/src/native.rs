@@ -10,6 +10,10 @@ pub struct Server {
     // actual drive link includes a hash of the project path.
     #[serde(skip)]
     declared: BTreeMap<String, String>,
+    /// Environment variables that the host file replaces when only a `.env`
+    /// file sets them. A variable of the shell still wins.
+    #[serde(skip)]
+    pub own_variables: Vec<&'static str>,
     pub port: u16,
     pub host: IpAddr,
     pub mcp: bool,
@@ -227,6 +231,7 @@ impl Server {
         Ok(Self {
             node,
             declared,
+            own_variables: own_variables(host),
             port,
             host: address,
             mcp,
@@ -289,4 +294,40 @@ impl Server {
         }
         Ok(json!({"origin":origin,"endpoints":endpoints,"drives":drives}))
     }
+}
+
+fn own_variables(host: &Host) -> Vec<&'static str> {
+    let reactor = &host.reactor;
+    let storage = reactor["backends"]
+        .as_object()
+        .and_then(|all| Some(&all.values().next()?["storage"]["kind"]));
+    let local = storage.is_some_and(|kind| kind == "path" || kind == "memory");
+    let database = ["PH_REACTOR_DATABASE_URL", "PH_SWITCHBOARD_DATABASE_URL"];
+    [
+        (
+            "/protocol/featureFlags/documentDecisions",
+            "REACTOR_DOCUMENT_DECISIONS",
+        ),
+        (
+            "/protocol/featureFlags/authEnforcement",
+            "REACTOR_AUTH_ENFORCEMENT",
+        ),
+        ("/protocol/featureFlags/authGroups", "REACTOR_AUTH_GROUPS"),
+        (
+            "/protocol/featureFlags/authConditions",
+            "REACTOR_AUTH_CONDITIONS",
+        ),
+        ("/protocol/featureFlags/undoV3", "REACTOR_UNDO_V3"),
+        ("/protocol/createSignaturePolicy", "CREATE_SIGNATURE_POLICY"),
+        (
+            "/protocol/unsupportedStoredDocuments",
+            "REACTOR_UNSUPPORTED_STORED_DOCUMENTS",
+        ),
+        ("/workflows", "PH_WORKFLOWS_ENABLED"),
+    ]
+    .into_iter()
+    .filter(|(pointer, _)| reactor.pointer(pointer).is_some_and(|v| !v.is_null()))
+    .map(|(_, name)| name)
+    .chain(database.into_iter().filter(|_| local))
+    .collect()
 }

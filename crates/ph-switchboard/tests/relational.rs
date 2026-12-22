@@ -30,6 +30,7 @@ fn package(db: Value, processor: bool) -> Result<(tempfile::TempDir, Config)> {
     let manifest = tmp.path().join("powerhouse.json");
     std::fs::write(&manifest, serde_json::to_vec(&pkg)?)?;
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.memory = true;
     cfg.node.packages = vec![manifest];
     cfg.server.port = 0;

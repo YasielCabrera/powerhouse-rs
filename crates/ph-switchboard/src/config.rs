@@ -1,9 +1,25 @@
+//! Settings of a server. [`Config::resolve`] combines the layers, and each
+//! one wins over the layers before it:
+//!
+//! 1. the defaults in this file,
+//! 2. `powerhouse.config.json` in the working directory,
+//! 3. the `--config` file,
+//! 4. `.env` in the working directory,
+//! 5. the variables of the shell,
+//! 6. the command-line options.
+//!
+//! TypeScript uses the same order for the layers that it has. Conflicting
+//! access policies are refused instead of combined.
 use anyhow::{Context, Result, ensure};
 mod environment;
+mod project;
+#[cfg(test)]
+mod tests;
 use clap::Parser;
 use ph_identity::AuthorizationPolicy;
 use ph_runtime::{Config as NodeConfig, Peer};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde_json::Value;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -13,6 +29,7 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    #[serde(deserialize_with = "server_node")]
     pub node: NodeConfig,
     pub server: ServerConfig,
     pub authorization: Access,
@@ -42,6 +59,7 @@ impl Default for Config {
         Self {
             node: NodeConfig {
                 app_name: "Switchboard".into(),
+                examples: false,
                 ..Default::default()
             },
             server: Default::default(),
@@ -63,6 +81,92 @@ impl Default for Config {
         }
     }
 }
+/// The example models are for tutorials. A server offers them only on request,
+/// so an absent key does not take the default of the local tools.
+fn server_node<'de, D: Deserializer<'de>>(input: D) -> Result<NodeConfig, D::Error> {
+    let mut node = serde_json::Map::deserialize(input)?;
+    node.entry("examples").or_insert(false.into());
+    serde_json::from_value(node.into()).map_err(D::Error::custom)
+}
+
+/// Accept a bare domain, as hosting platforms provide it.
+fn with_scheme(origin: &str) -> String {
+    let origin = origin.trim_end_matches('/');
+    if origin.starts_with("http://") || origin.starts_with("https://") {
+        origin.into()
+    } else {
+        format!("https://{origin}")
+    }
+}
+
+fn check_origin(setting: &str, origin: &str) -> Result<()> {
+    let url = url::Url::parse(origin)
+        .with_context(|| format!("{setting} must be a domain or an HTTP origin"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "{setting} must be an HTTP origin without a path. Set the path with BASE_PATH or server.prefix"
+    );
+    Ok(())
+}
+
+/// A `--config` file. It keeps the JSON next to the typed settings, because a
+/// lower layer must know which settings this file decides.
+pub struct ConfigFile {
+    config: Config,
+    json: Value,
+}
+impl ConfigFile {
+    /// Read server settings. Relative paths resolve from the file.
+    pub fn read(path: &Path) -> Result<Self> {
+        let raw = std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
+        let config = serde_json::from_slice(&raw).context("invalid Switchboard configuration")?;
+        Self::at(path, config, serde_json::from_slice(&raw)?)
+    }
+    /// Read runtime settings, which are the `node` part of server settings.
+    pub fn read_node(path: &Path) -> Result<Self> {
+        let raw = std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
+        let mut node: NodeConfig =
+            serde_json::from_slice(&raw).context("invalid runtime configuration")?;
+        let json: Value = serde_json::from_slice(&raw)?;
+        node.examples &= json.get("examples").is_some();
+        let config = Config {
+            node,
+            ..Default::default()
+        };
+        Self::at(path, config, serde_json::json!({ "node": json }))
+    }
+    fn at(path: &Path, mut config: Config, json: Value) -> Result<Self> {
+        let base = path
+            .canonicalize()?
+            .parent()
+            .context("missing config parent")?
+            .to_owned();
+        config.node.resolve_paths(&base);
+        if let Some(site) = &mut config.server.connect {
+            site.bundle = base.join(&site.bundle);
+        }
+        if let Some(oauth) = &mut config.workflow_oauth {
+            oauth.resolve_paths(&base);
+        }
+        if let Some(path) = config.ai.as_mut().and_then(|ai| ai.demo_key_file.as_mut()) {
+            *path = base.join(&*path);
+        }
+        if let Some(path) = &mut config.attachments.directory {
+            *path = base.join(&*path)
+        }
+        if let Some(origin) = &mut config.server.public_url {
+            *origin = with_scheme(origin);
+        }
+        Ok(Self { config, json })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerConfig {
@@ -82,6 +186,9 @@ pub struct ServerConfig {
     /// Serve the read-only integrity and progress graph.
     pub inspection: bool,
     pub inspection_admin: bool,
+    /// Integrity checks that one caller may start in a minute. Operators have
+    /// no limit.
+    pub inspection_calls_per_minute: u32,
     pub drain_seconds: u64,
     pub request_seconds: u64,
     pub limits: ph_api::Limits,
@@ -102,6 +209,7 @@ impl Default for ServerConfig {
             metrics: true,
             inspection: true,
             inspection_admin: false,
+            inspection_calls_per_minute: 6,
             drain_seconds: 30,
             request_seconds: 60,
             limits: Default::default(),
@@ -235,29 +343,66 @@ impl Config {
         Ok(self)
     }
 
+    /// Read a settings file alone, without the other layers.
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
-        let mut config: Self =
-            serde_json::from_slice(&raw).context("invalid Switchboard configuration")?;
-        let base = path
-            .canonicalize()?
-            .parent()
-            .context("missing config parent")?
-            .to_owned();
-        config.node.resolve_paths(&base);
-        if let Some(site) = &mut config.server.connect {
-            site.bundle = base.join(&site.bundle);
-        }
-        if let Some(oauth) = &mut config.workflow_oauth {
-            oauth.resolve_paths(&base);
-        }
-        if let Some(path) = config.ai.as_mut().and_then(|ai| ai.demo_key_file.as_mut()) {
-            *path = base.join(&*path);
-        }
-        if let Some(path) = &mut config.attachments.directory {
-            *path = base.join(&*path)
-        }
+        Ok(ConfigFile::read(path)?.config)
+    }
+    /// Combine every layer below the command-line options. `folder` is the
+    /// project folder, and `environment` already holds its `.env` file: see
+    /// [`crate::dotenv::load`].
+    pub fn resolve(
+        folder: &Path,
+        file: Option<ConfigFile>,
+        environment: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let (mut config, json) = file.map_or_else(Default::default, |f| (f.config, f.json));
+        let set = |pointer: &str| json.pointer(pointer).is_some_and(|v| !v.is_null());
+        config.apply_layers(folder, &set, &environment)?;
         Ok(config)
+    }
+    /// Apply the project file and the environment to settings from another
+    /// source, such as a host export. `set` tells which settings, named by a
+    /// JSON pointer, that source decides against the project file.
+    pub fn apply_layers(
+        &mut self,
+        folder: &Path,
+        set: &dyn Fn(&str) -> bool,
+        environment: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<()> {
+        for notice in self.layers(folder, set, environment)? {
+            tracing::warn!("{notice}");
+        }
+        Ok(())
+    }
+    fn layers(
+        &mut self,
+        folder: &Path,
+        set: &dyn Fn(&str) -> bool,
+        environment: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<String>> {
+        let project = project::Project::read(folder)?;
+        let read = |name: &str| {
+            environment(name).or_else(|| project.as_ref()?.variable(name, set, environment))
+        };
+        let mut notices = self.environment(&read)?;
+        if let Some(project) = &project {
+            project.apply(self);
+            notices.extend(project.unused(self));
+            notices.extend(project.opened(self));
+        }
+        let typescript = ["AUTH_ENABLED", "DOCUMENT_PERMISSIONS_ENABLED"]
+            .iter()
+            .any(|name| read(name).as_deref() == Some("true"));
+        if typescript
+            && self.authorization.policy == AuthorizationPolicy::DocumentPermissions
+            && !set("/authorization/protectedByDefault")
+            && read("DEFAULT_PROTECTION").is_none()
+        {
+            notices.push(
+                "DEFAULT_PROTECTION is not set, so this server refuses callers without a grant on documents that have no permissions of their own. The TypeScript server lets them read and write these documents. Set DEFAULT_PROTECTION to true or false. The first stored permission makes the choice permanent".into(),
+            );
+        }
+        Ok(notices)
     }
     pub fn address(&self) -> SocketAddr {
         SocketAddr::new(self.server.host, self.server.port)
@@ -356,6 +501,10 @@ impl Config {
             (1..=3600).contains(&s.drain_seconds) && (1..=3600).contains(&s.request_seconds),
             "invalid deadline"
         );
+        ensure!(
+            s.inspection_calls_per_minute > 0,
+            "inspectionCallsPerMinute must be at least 1"
+        );
         s.limits.validate()?;
         ensure!(
             s.prefix.is_empty()
@@ -375,7 +524,7 @@ impl Config {
         if self.authorization.policy == AuthorizationPolicy::AdminOnly {
             ensure!(
                 !self.authorization.admins.is_empty(),
-                "ADMIN_ONLY needs at least one administrator"
+                "ADMIN_ONLY needs at least one administrator. Set ADMINS, authorization.admins or auth.admins in powerhouse.config.json"
             )
         }
         for id in &self.authorization.admins {
@@ -394,17 +543,7 @@ impl Config {
             "empty audience"
         );
         if let Some(base) = &s.public_url {
-            let url = url::Url::parse(base)?;
-            ensure!(
-                matches!(url.scheme(), "http" | "https")
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && url.path() == "/",
-                "publicUrl must be an HTTP origin, use prefix for the path"
-            );
+            check_origin("server.publicUrl", base)?;
         }
         for origin in &s.origins {
             let url = origin.parse::<axum::http::Uri>()?;
@@ -463,8 +602,17 @@ impl Config {
         }
         Ok(())
     }
+    /// Apply the environment alone. A program that owns its settings uses
+    /// this. A server in a project folder uses [`Config::resolve`].
     pub fn apply_environment(&mut self, read: impl Fn(&str) -> Option<String>) -> Result<()> {
-        self.node.protocol = self.node.protocol.with_environment(&read)?;
+        for notice in self.environment(&read)? {
+            tracing::warn!("{notice}");
+        }
+        Ok(())
+    }
+    /// Returns a notice for each variable that has no effect here.
+    fn environment(&mut self, read: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>> {
+        self.node.protocol = self.node.protocol.with_environment(read)?;
         if let Some(workers) = read("REACTOR_WORKERS") {
             self.node.workers = match workers.trim() {
                 "auto" => None,
@@ -481,7 +629,13 @@ impl Config {
                 _ => anyhow::bail!("invalid REACTOR_PROJECTION_WORKER"),
             };
         }
-        if let Some(endpoint) = read("PH_OTEL_ENDPOINT") {
+        // The TypeScript name may already include the metrics path.
+        let endpoint = read("PH_OTEL_ENDPOINT").or_else(|| {
+            let url = read("OTEL_EXPORTER_OTLP_ENDPOINT")?;
+            let base = url.trim_end_matches('/');
+            Some(base.strip_suffix("/v1/metrics").unwrap_or(base).to_owned())
+        });
+        if let Some(endpoint) = endpoint {
             self.telemetry.get_or_insert_default().endpoint = endpoint;
         }
         if let Some(options) = &mut self.telemetry {
@@ -489,7 +643,9 @@ impl Config {
                 options.service_name = name;
             }
             if let Some(ms) = read("OTEL_METRIC_EXPORT_INTERVAL") {
-                options.interval_ms = ms.parse()?;
+                options.interval_ms = ms
+                    .parse()
+                    .context("OTEL_METRIC_EXPORT_INTERVAL must be a number of milliseconds")?;
             }
         }
         if read("OTEL_SDK_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
@@ -534,7 +690,9 @@ impl Config {
             auth.access.grace_ms = grace.parse()?;
         }
         if let Some(value) = read("REQUIRE_AUTHENTICATED_CALLER") {
-            auth.require_authenticated_caller = value.parse()?;
+            auth.require_authenticated_caller = value
+                .parse()
+                .context("REQUIRE_AUTHENTICATED_CALLER must be true or false")?;
         }
         if let Some(value) = read("REQUIRE_AUTHENTICATED_CALLER_EXEMPT_PATHS") {
             auth.require_authenticated_caller_exempt_paths = value
@@ -552,7 +710,7 @@ impl Config {
         );
         // The TypeScript names select a source separately from its address.
         let (rest, graphql) = if rest.is_none() && graphql.is_none() {
-            environment::renown(&read)?
+            environment::renown(read)?
         } else {
             (rest, graphql)
         };
@@ -572,11 +730,11 @@ impl Config {
         {
             options.cache_ttl_ms = value.parse()?;
         }
-        environment::apply(self, &read)?;
-        for (name, advice) in environment::ignored(&read) {
-            tracing::warn!("{name} has no effect on this server: {advice}");
-        }
-        Ok(())
+        environment::apply(self, read)?;
+        Ok(environment::ignored(read)
+            .into_iter()
+            .map(|(name, advice)| format!("{name} has no effect on this server: {advice}"))
+            .collect())
     }
 }
 
@@ -597,7 +755,11 @@ pub struct Options {
     pub data_dir: Option<PathBuf>,
     #[arg(long)]
     pub memory: bool,
+    /// Serve the example models of the tutorials.
     #[arg(long)]
+    pub examples: bool,
+    /// Remove the example models that the settings file enables.
+    #[arg(long, conflicts_with = "examples")]
     pub no_examples: bool,
     #[arg(long)]
     pub no_attachments: bool,
@@ -624,13 +786,8 @@ pub struct Options {
 }
 impl Options {
     pub fn resolve(&self) -> Result<Config> {
-        let mut cfg = self
-            .config
-            .as_deref()
-            .map(Config::load)
-            .transpose()?
-            .unwrap_or_default();
-        cfg.apply_environment(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))?;
+        let file = self.config.as_deref().map(ConfigFile::read).transpose()?;
+        let mut cfg = Config::resolve(Path::new("."), file, crate::dotenv::variable)?;
         if let Some(host) = self.host {
             cfg.server.host = host
         }
@@ -650,9 +807,7 @@ impl Options {
             cfg.node.memory = true;
             cfg.node.postgres_env = None;
         }
-        if self.no_examples {
-            cfg.node.examples = false;
-        }
+        cfg.node.examples = (cfg.node.examples || self.examples) && !self.no_examples;
         if self.no_attachments {
             cfg.attachments.enabled = false;
         }

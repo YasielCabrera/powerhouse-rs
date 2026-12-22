@@ -159,7 +159,15 @@ fn configs(deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Result<
         .collect::<std::io::Result<Vec<_>>>()?;
     if let Some(s) = deployment.switchboard {
         let server = config(&s, &manifests)?;
-        put("switchboard.json", json!(server))?;
+        // An export carries no access policy and no keyframe rules. Leave both
+        // out, so that the project file and the environment still decide them.
+        let mut settings = json!(server);
+        settings.as_object_mut().unwrap().remove("authorization");
+        settings["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("keyframes");
+        put("switchboard.json", settings)?;
     }
     if let Some(mut desktop) = deployment.desktop {
         desktop.packages = manifests;

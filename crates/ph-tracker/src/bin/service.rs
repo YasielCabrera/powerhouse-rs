@@ -11,9 +11,15 @@ struct Args {
     starter: bool,
 }
 
+fn main() -> Result<()> {
+    // SAFETY: the runtime below starts the first threads.
+    unsafe { ph_switchboard::dotenv::load(std::path::Path::new("."))? };
+    ph_switchboard::log("warn");
+    serve(Args::parse())
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+async fn serve(args: Args) -> Result<()> {
     let options = args.server;
     let config = options.resolve()?;
     let builder = service(config)?;

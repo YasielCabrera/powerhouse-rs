@@ -54,12 +54,18 @@ struct Options {
     /// Persist the Reactor in a private, append-only Hypercore directory.
     #[arg(long, global = true)]
     hypercore: Option<PathBuf>,
+    /// Load the example models. The local commands do so by default.
+    #[arg(long, global = true, conflicts_with = "no_examples")]
+    examples: bool,
     #[arg(long, global = true)]
     no_examples: bool,
     #[arg(long, default_value = "main", global = true)]
     branch: String,
     #[command(subcommand)]
     command: Command,
+    /// The variables that the project's `.env` file set.
+    #[arg(skip)]
+    dotenv: Vec<String>,
 }
 #[derive(Subcommand)]
 enum Command {
@@ -367,26 +373,44 @@ fn document_arg(value: &str) -> std::result::Result<String, String> {
     Ok(value.to_owned())
 }
 impl Options {
+    /// The project folder of a command that uses the settings of a server.
+    fn server_folder(&self) -> Option<&Path> {
+        match &self.command {
+            Command::Run(run) => Some(run.project()),
+            Command::Dev(dev) => Some(dev.project()),
+            Command::Serve { .. } => Some(Path::new(".")),
+            _ => self.switchboard_config.as_ref().map(|_| Path::new(".")),
+        }
+    }
     fn config(&self) -> Result<ph_switchboard::Config> {
-        let mut settings = if let Some(path) = &self.switchboard_config {
-            ph_switchboard::Config::load(path)?
-        } else if let Some(path) = &self.config {
-            let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
-            cfg.resolve_paths(path.parent().unwrap_or(Path::new(".")));
-            ph_switchboard::Config {
-                node: cfg,
-                ..Default::default()
-            }
+        use ph_switchboard::ConfigFile;
+        let mut settings = if let Some(folder) = self.server_folder() {
+            // The variable names the same file for `ph-switchboard`.
+            let named = matches!(self.command, Command::Serve { .. }) && self.config.is_none();
+            let named = named
+                .then(|| ph_switchboard::dotenv::variable("PH_SWITCHBOARD_CONFIG"))
+                .flatten()
+                .map(PathBuf::from);
+            let file = match (
+                self.switchboard_config.as_ref().or(named.as_ref()),
+                &self.config,
+            ) {
+                (Some(path), _) => Some(ConfigFile::read(path)?),
+                (None, Some(path)) => Some(ConfigFile::read_node(path)?),
+                (None, None) => None,
+            };
+            ph_switchboard::Config::resolve(folder, file, ph_switchboard::dotenv::variable)?
         } else {
+            let mut node = Config::default();
+            if let Some(path) = &self.config {
+                node = serde_json::from_slice(&fs::read(path)?)?;
+                node.resolve_paths(path.parent().unwrap_or(Path::new(".")));
+            }
             ph_switchboard::Config {
-                node: Config::default(),
+                node,
                 ..Default::default()
             }
         };
-        if self.switchboard_config.is_some() || matches!(&self.command, Command::Serve { .. }) {
-            settings
-                .apply_environment(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))?;
-        }
         self.override_config(&mut settings)?;
         Ok(settings)
     }
@@ -401,9 +425,7 @@ impl Options {
         if let Some(path) = &self.hypercore {
             cfg.hypercore = Some(path.clone());
         }
-        if self.no_examples {
-            cfg.examples = false;
-        }
+        cfg.examples = (cfg.examples || self.examples) && !self.no_examples;
         if self.memory {
             cfg.memory = true;
             cfg.postgres_env = None;
@@ -419,9 +441,25 @@ fn print(value: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn main() -> Result<()> {
+    let mut options = Options::parse();
+    if let Some(folder) = options.server_folder().map(Path::to_owned) {
+        // SAFETY: the runtime below starts the first threads.
+        let names = unsafe { ph_switchboard::dotenv::load(&folder)? };
+        // Options such as PH_DATA_DIR can come from the file.
+        let data_dir = options.data_dir.take();
+        options = Options::parse();
+        if matches!(options.command, Command::Run(_) | Command::Dev(_)) {
+            // A host file names its own storage. Only a flag or the shell moves it.
+            options.data_dir = data_dir;
+        }
+        options.dotenv = names;
+        ph_switchboard::log("warn");
+    }
+    execute(options)
+}
 #[tokio::main]
-async fn main() -> Result<()> {
-    let options = Options::parse();
+async fn execute(options: Options) -> Result<()> {
     match &options.command {
         Command::New {
             path,

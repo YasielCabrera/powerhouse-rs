@@ -246,6 +246,26 @@ impl Config {
         let claims = self.account(&key)?;
         Ok((key, claims))
     }
+    /// A store with example documents needs the example models to replay.
+    fn explain_missing_example(&self, error: anyhow::Error) -> anyhow::Error {
+        let text = error.to_string();
+        let example = [
+            ph_examples::DRIVE,
+            ph_examples::SPRINT,
+            ph_examples::LEDGER,
+            ph_examples::files::ID,
+        ]
+        .into_iter()
+        .find(|id| text.contains(id));
+        match example {
+            Some(id) if !self.examples && text.starts_with("ModelUnavailable") => {
+                anyhow::anyhow!(
+                    "{text}. {id} is an example model. Start the server with --examples, or set node.examples to true"
+                )
+            }
+            _ => error,
+        }
+    }
     fn account(&self, key: &AppKey) -> Result<Claims> {
         if !self.memory
             && let Some(proof) = self.profile().read()?
@@ -462,7 +482,9 @@ impl Builder {
                 .build()?;
             let reactor = cfg.session(&reactor, &key, &account, &session);
             reactor.verify_profile().await?;
-            ph_sdk::validate_history(reactor.store().as_ref(), &reactor.registry()).await?;
+            ph_sdk::validate_history(reactor.store().as_ref(), &reactor.registry())
+                .await
+                .map_err(|error| cfg.explain_missing_example(error))?;
             reactor.recover().await?;
             if cfg.rebuild {
                 reactor.rebuild_all().await?;

@@ -2,6 +2,7 @@
 //! with the bundled binary. Use the same runtime for server and desktop.
 mod background;
 mod config;
+pub mod dotenv;
 mod inspection;
 mod metrics;
 mod package_http;
@@ -19,7 +20,8 @@ use axum::{
     response::IntoResponse,
 };
 pub use config::{
-    Access, AccessControl, AccessMode, Attachments, Config, Connect, Options, ServerConfig,
+    Access, AccessControl, AccessMode, Attachments, Config, ConfigFile, Connect, Options,
+    ServerConfig,
 };
 pub use package_http::Scope;
 pub use ph_ai as ai;
@@ -41,6 +43,24 @@ pub use ph_workflow as workflow;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tower_http::cors::CorsLayer;
+
+/// Write the log to stderr. `RUST_LOG` selects levels per module, `LOG_LEVEL`
+/// is the TypeScript name, and `default` applies when neither is set.
+pub fn log(default: &str) {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        match std::env::var("LOG_LEVEL").as_deref() {
+            Ok("verbose") => "trace",
+            Ok(level @ ("debug" | "info" | "warn" | "error")) => level,
+            _ => default,
+        }
+        .into()
+    });
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
+}
 
 type WorkflowSetup =
     Box<dyn FnOnce(workflow::Builder, &Runtime) -> Result<workflow::Builder> + Send>;

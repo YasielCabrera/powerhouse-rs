@@ -23,6 +23,7 @@ async fn packages_share_analytics_and_chunked_authorized_attachments() -> Result
     let file = tmp.path().join("package.json");
     std::fs::write(&file, serde_json::to_vec(&package)?)?;
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.data_dir = tmp.path().join("state");
     cfg.server.port = 0;
     cfg.server.public_url = Some("https://switchboard.test".into());

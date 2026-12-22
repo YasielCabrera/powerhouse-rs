@@ -75,6 +75,7 @@ fn import(dir: &Path, cfg: &mut Config, source: &Path, args: &[&str]) -> Result<
 fn server() -> Result<(tempfile::TempDir, Config)> {
     let tmp = tempfile::tempdir_in(root()?.join("target"))?;
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.data_dir = tmp.path().join("node");
     cfg.server.port = 0;
     cfg.authorization.policy = AuthorizationPolicy::AdminOnly;

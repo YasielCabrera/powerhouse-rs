@@ -46,6 +46,7 @@ getrandom = "0.3"
 chrono.workspace = true
 hex.workspace = true
 url = "2"
+regex = "1"
 [features]
 default = ["s3"]
 s3 = ["ph-attachments/s3"]

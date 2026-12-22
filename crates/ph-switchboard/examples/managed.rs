@@ -9,6 +9,7 @@ use std::io::{BufRead, Write};
 async fn main() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut config = Config::default();
+    config.node.examples = true;
     let samples = std::env::args().any(|v| v == "--sample-ops");
     config.analytics = samples;
     if samples {

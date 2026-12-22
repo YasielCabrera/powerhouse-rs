@@ -33,6 +33,7 @@ impl Graph {
 async fn inspection_http_access_load_feedback_live_telemetry_and_replay() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut config = Config::default();
+    config.node.examples = true;
     config.node.data_dir = temp.path().into();
     config.server.port = 0;
     config.analytics = true;
@@ -172,6 +173,7 @@ async fn online_maintenance_obeys_auth_cancellation_priority_and_retention() -> 
     use std::time::Duration;
     let temp = tempfile::tempdir()?;
     let mut config = Config::default();
+    config.node.examples = true;
     config.server.port = 0;
     config.server.inspection_admin = true;
     config.node.data_dir = temp.path().into();

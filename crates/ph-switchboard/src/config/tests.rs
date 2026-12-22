@@ -1,0 +1,418 @@
+use super::*;
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const ADMIN: &str = "0x1111111111111111111111111111111111111111";
+
+struct Folder(tempfile::TempDir);
+impl Folder {
+    fn new(project: Value) -> Self {
+        let folder = Self(tempfile::tempdir().unwrap());
+        folder.write(project::FILE, project);
+        folder
+    }
+    fn write(&self, name: &str, value: Value) -> PathBuf {
+        let path = self.0.path().join(name);
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    }
+    fn load(&self, file: Option<Value>, pairs: &[(&str, &str)]) -> Result<(Config, Vec<String>)> {
+        let file = file
+            .map(|value| ConfigFile::read(&self.write("team.json", value)))
+            .transpose()?;
+        let (mut config, json) = file.map_or_else(Default::default, |f| (f.config, f.json));
+        let set = |pointer: &str| json.pointer(pointer).is_some_and(|v| !v.is_null());
+        let notices = config.layers(self.0.path(), &set, &|name| lookup(pairs, name))?;
+        config.validate()?;
+        Ok((config, notices))
+    }
+}
+fn lookup(pairs: &[(&str, &str)], name: &str) -> Option<String> {
+    pairs.iter().find(|p| p.0 == name).map(|p| p.1.to_owned())
+}
+fn environment(pairs: &[(&str, &str)]) -> Result<(Config, Vec<String>)> {
+    let mut config = Config::default();
+    let notices = config.environment(&|name| lookup(pairs, name))?;
+    config.validate()?;
+    Ok((config, notices))
+}
+
+#[test]
+fn the_project_file_is_the_lowest_layer() -> Result<()> {
+    let folder = Folder::new(json!({
+        "auth": {"enabled": true, "admins": [ADMIN.to_uppercase().replace("0X", "0x")],
+                 "renown": {"url": "https://renown.example.test"}},
+        "reactor": {"keyframes": {"default": {"interval": 7}}},
+        "switchboard": {"port": 5001},
+        "workflows": {"enabled": true},
+    }));
+    let (config, notices) = folder.load(None, &[])?;
+    assert_eq!(config.authorization.policy, AuthorizationPolicy::AdminOnly);
+    assert_eq!(config.authorization.admins, [ADMIN]);
+    assert_eq!(config.server.port, 5001);
+    assert_eq!(config.workflow_runtime, Some(true));
+    assert_eq!(config.node.keyframes.rule("any/type").interval, 7);
+    assert_eq!(
+        config.node.renown.unwrap().url,
+        "https://renown.example.test"
+    );
+    assert_eq!(notices, [""; 0]);
+
+    // Each setting of the --config file and of the environment wins alone.
+    let other = ADMIN.replace('1', "2");
+    let team = json!({
+        "server": {"port": 5002},
+        "authorization": {"admins": [other]},
+        "node": {"keyframes": {"default": {"interval": 8}},
+                 "renown": {"source": "rest", "url": "https://team.example.test", "cacheTtlMs": 1}},
+        "workflowRuntime": false,
+    });
+    let (config, _) = folder.load(Some(team.clone()), &[])?;
+    assert_eq!(config.authorization.policy, AuthorizationPolicy::AdminOnly);
+    assert_eq!(config.authorization.admins, [other]);
+    assert_eq!(config.server.port, 5002);
+    assert_eq!(config.workflow_runtime, Some(false));
+    assert_eq!(config.node.keyframes.rule("any/type").interval, 8);
+    assert_eq!(config.node.renown.unwrap().url, "https://team.example.test");
+    let (config, _) = folder.load(Some(team), &[("ADMINS", ADMIN), ("PORT", "5003")])?;
+    assert_eq!(config.authorization.admins, [ADMIN]);
+    assert_eq!(config.server.port, 5003);
+
+    // TypeScript merges the Renown keys with their variables one by one.
+    let hub = ("SWITCHBOARD_URL", "https://hub.example.test/graphql");
+    let (config, _) = folder.load(None, &[hub])?;
+    assert_eq!(config.node.renown.unwrap().url, hub.1);
+
+    // An explicit choice of an open server is respected, in every layer.
+    let open = json!({"authorization": {"policy": "OPEN"}});
+    for (file, pairs) in [
+        (Some(open), vec![]),
+        (None, vec![("AUTH_ENABLED", "false")]),
+        (None, vec![("PH_SWITCHBOARD_AUTH_POLICY", "OPEN")]),
+    ] {
+        let (config, notices) = folder.load(file, &pairs)?;
+        assert_eq!(config.authorization.policy, AuthorizationPolicy::Open);
+        assert!(notices.iter().any(|n| n.contains("auth.enabled")));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_project_policy_that_cannot_apply_stops_the_server() {
+    let admins = json!([ADMIN]);
+    for (value, expected) in [
+        (json!({"auth": {"enabled": true}}), "auth.admins"),
+        (json!({"auth": {"enabled": "true"}}), "auth.enabled"),
+        (json!({"auth": {"admins": ADMIN}}), "auth.admins"),
+        (json!({"auth": []}), "auth"),
+        (
+            json!({"auth": {"enabled": true, "admins": admins, "renown": {"source": "self"}}}),
+            "auth.renown.source",
+        ),
+        (
+            json!({"reactor": {"keyframes": {"default": {"interval": 0}}}}),
+            "reactor.keyframes",
+        ),
+        (json!([]), project::FILE),
+    ] {
+        let error = format!("{:#}", Folder::new(value).load(None, &[]).err().unwrap());
+        assert!(
+            error.contains(expected) && error.contains(project::FILE),
+            "{error}"
+        );
+    }
+    let folder = Folder::new(json!({}));
+    let text = r#"{"auth": {"enabled": true, "token": "private" oops}"#;
+    std::fs::write(folder.0.path().join(project::FILE), text).unwrap();
+    let error = format!("{:#}", folder.load(None, &[]).err().unwrap());
+    assert!(error.contains(project::FILE) && !error.contains("private"));
+}
+
+#[test]
+fn unused_project_keys_share_one_warning_without_values() -> Result<()> {
+    let folder = Folder::new(json!({
+        "documentModelsDir": "./document-models",
+        "studio": {"port": 3000},
+        "packages": [{"packageName": "@example/private"}],
+        "packageRegistryUrl": "https://registry.example.test",
+        "auth": {"enabled": false, "admins": []},
+        "switchboard": {"database": {"url": "postgres://secret"}},
+        "workflows": {"oauthApps": []},
+        "ai": {"demoKeyFile": "demo.key"},
+    }));
+    let (_, notices) = folder.load(None, &[])?;
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    assert!(
+        notice.contains(
+            "ai.demoKeyFile, switchboard.database, workflows.oauthApps, packageRegistryUrl, packages."
+        ),
+        "{notice}"
+    );
+    assert!(!notice.contains("secret") && !notice.contains("studio"));
+    let gateway = json!({"ai": {"defaultModel": "example/model"}});
+    let (config, _) = folder.load(Some(gateway), &[])?;
+    assert_eq!(
+        config.ai.unwrap().demo_key_file,
+        Some(folder.0.path().join("demo.key"))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unset_default_protection_is_reported() -> Result<()> {
+    let folder = Folder::new(json!({}));
+    let docs = [
+        ("AUTH_ENABLED", "true"),
+        ("DOCUMENT_PERMISSIONS_ENABLED", "true"),
+        ("DEFAULT_PROTECTION", "false"),
+    ];
+    let warned = |file: Option<Value>, pairs: &[(&str, &str)]| -> Result<bool> {
+        let (_, notices) = folder.load(file, pairs)?;
+        Ok(notices.iter().any(|n| n.starts_with("DEFAULT_PROTECTION")))
+    };
+    assert!(warned(None, &docs[..2])?);
+    assert!(!warned(None, &docs)?);
+    assert!(!warned(
+        None,
+        &[("DEFAULT_PROTECTION", "true"), docs[0], docs[1]]
+    )?);
+    let policy = json!({"authorization": {"policy": "DOCUMENT_PERMISSIONS"}});
+    assert!(warned(Some(policy), &docs[..1])?);
+    let chosen = json!({"authorization": {"protectedByDefault": true}});
+    assert!(!warned(Some(chosen), &docs[..2])?);
+    assert!(!warned(None, &[docs[0], ("ADMINS", ADMIN)])?);
+    Ok(())
+}
+
+#[test]
+fn a_public_url_needs_no_scheme() -> Result<()> {
+    for (name, value, expected) in [
+        ("PUBLIC_URL", "app.example.org", "https://app.example.org"),
+        (
+            "PUBLIC_URL",
+            "app.example.org:8443/",
+            "https://app.example.org:8443",
+        ),
+        (
+            "PUBLIC_URL",
+            "http://localhost:4001",
+            "http://localhost:4001",
+        ),
+        (
+            "HEROKU_APP_DEFAULT_DOMAIN_NAME",
+            "app.example.org",
+            "https://app.example.org",
+        ),
+    ] {
+        let (config, _) = environment(&[(name, value)])?;
+        assert_eq!(config.server.public_url.as_deref(), Some(expected));
+    }
+    for value in ["not a domain", "https://user:private@host", "host/path"] {
+        let error = format!("{:#}", environment(&[("PUBLIC_URL", value)]).err().unwrap());
+        assert!(
+            error.contains("PUBLIC_URL") && !error.contains("private"),
+            "{error}"
+        );
+    }
+    let folder = Folder::new(json!({}));
+    let file = json!({"server": {"publicUrl": "app.example.org"}});
+    let (config, _) = folder.load(Some(file), &[])?;
+    assert_eq!(
+        config.server.public_url.as_deref(),
+        Some("https://app.example.org")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_server_offers_examples_only_on_request() -> Result<()> {
+    assert!(!Config::default().node.examples);
+    let parse = |value: Value| serde_json::from_value::<Config>(value);
+    assert!(!parse(json!({"node": {"memory": true}}))?.node.examples);
+    assert!(parse(json!({"node": {"examples": true}}))?.node.examples);
+    let folder = Folder::new(json!({}));
+    let runtime = |value| ConfigFile::read_node(&folder.write("runtime.json", value));
+    assert!(!runtime(json!({"memory": true}))?.config.node.examples);
+    assert!(runtime(json!({"examples": true}))?.config.node.examples);
+    let options = |flags: &[&str]| Options::try_parse_from([&["server"], flags].concat());
+    assert!(options(&["--examples"])?.resolve()?.node.examples);
+    assert!(options(&["--examples", "--no-examples"]).is_err());
+    Ok(())
+}
+
+/// A value for a variable, and the variables that it needs beside it.
+type Example = (&'static str, Vec<(&'static str, &'static str)>);
+
+/// `typescript-environment.txt` lists every variable that the TypeScript
+/// server reads. Each one must change this server's settings, stop it, or
+/// produce a warning, so that a moved deployment never loses a choice.
+#[test]
+fn every_typescript_variable_is_mapped_refused_or_reported() {
+    // A name without a line here must be reported with any value.
+    let base = [("PH_SWITCHBOARD_ADMINS", ADMIN)];
+    let auth = ("AUTH_ENABLED", "true");
+    let otel = ("PH_OTEL_ENDPOINT", "http://127.0.0.1:4318");
+    let gate = ("VETRA_GATE_URL", "https://gate.example.test");
+    let renown = ("RENOWN_URL", "https://renown.example.test");
+    let privacy = vec![auth, ("PH_PRIVACY_ENABLED", "true")];
+    let mut s3 = vec![
+        ("PH_ATTACHMENT_STORAGE", "s3"),
+        ("PH_ATTACHMENT_S3_BUCKET", "docs"),
+        ("PH_ATTACHMENT_S3_ENDPOINT", "https://s3.example.test"),
+        ("PH_ATTACHMENT_S3_ACCESS_KEY_ID", "id"),
+        ("PH_ATTACHMENT_S3_SECRET_ACCESS_KEY", "key"),
+        ("PH_ATTACHMENT_S3_REGION", "eu-west-1"),
+    ];
+    let mapped: BTreeMap<&str, Example> = [
+        ("ACCESS", "licensed", vec![gate]),
+        ("ACCESS_GATE_GRACE_MS", "5", vec![]),
+        ("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS", "5", vec![]),
+        ("AUTH_ENABLED", "true", vec![]),
+        ("BASE_PATH", "/app", vec![]),
+        ("CREATE_SIGNATURE_POLICY", "v2-required", vec![]),
+        ("CREDENTIAL_VERIFICATION_CACHE_TTL_MS", "5", vec![renown]),
+        ("DEFAULT_PROTECTION", "false", vec![]),
+        ("DOCUMENT_MODEL_SUBGRAPHS_ENABLED", "false", vec![]),
+        ("DOCUMENT_PERMISSIONS_ENABLED", "true", vec![auth]),
+        ("HEROKU_APP_DEFAULT_DOMAIN_NAME", "a.example.test", vec![]),
+        ("INSPECTION_ADMIN_ENABLED", "true", vec![auth]),
+        ("INSPECTION_ENABLED", "false", vec![]),
+        ("MAX_SKIP_THRESHOLD", "5", vec![]),
+        ("MCP_ENABLED", "true", vec![]),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", otel.1, vec![]),
+        ("OTEL_METRIC_EXPORT_INTERVAL", "500", vec![otel]),
+        ("OTEL_SERVICE_NAME", "team", vec![otel]),
+        ("PH_INSPECTION_CALLS_PER_MINUTE", "5", vec![]),
+        ("PH_KEYFRAMES", r#"{"default":{"interval":5}}"#, vec![]),
+        ("PH_PRIVACY_DEADLINE_DAYS", "5", privacy.clone()),
+        ("PH_PRIVACY_ENABLED", "true", vec![auth]),
+        ("PH_PRIVACY_INTERVAL_MS", "5", privacy.clone()),
+        ("PH_PRIVACY_MARKER_GRACE_DAYS", "5", privacy.clone()),
+        ("PH_PRIVACY_PURGE_TIMEOUT_MINUTES", "5", privacy.clone()),
+        ("PH_REACTOR_DATABASE_URL", "postgres://db", vec![]),
+        ("PH_SWITCHBOARD_DATABASE_URL", "postgres://db", vec![]),
+        ("PH_SWITCHBOARD_PORT", "5", vec![]),
+        ("PH_SWITCHBOARD_PUBLIC_URL", "a.example.test", vec![]),
+        ("PH_USER_DATA_DIR", "data", vec![]),
+        ("PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES", "10.0.0.1", vec![]),
+        ("PH_WORKFLOWS_ENABLED", "1", vec![]),
+        ("PH_WORKFLOWS_MAX_QUEUED_FIRINGS", "5", vec![]),
+        ("PH_WORKFLOWS_PIECE_MAX_FILE_BYTES", "4096", vec![]),
+        ("PH_WORKFLOWS_POLL_INTERVAL_MS", "5000", vec![]),
+        ("PH_WORKFLOWS_RUNS_IN_FLIGHT", "5", vec![]),
+        ("PH_WORKFLOWS_RUN_RETENTION_DAYS", "5", vec![]),
+        ("PH_WORKFLOWS_WEBHOOK_RECONCILE_MS", "5000", vec![]),
+        ("PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS", "5000", vec![]),
+        ("PH_WORKFLOWS_WORKER_MEMORY_MB", "500", vec![]),
+        ("PORT", "5", vec![]),
+        ("PUBLIC_URL", "a.example.test", vec![]),
+        ("REACTOR_AUTH_CONDITIONS", "false", vec![]),
+        ("REACTOR_AUTH_ENFORCEMENT", "false", vec![]),
+        ("REACTOR_AUTH_GROUPS", "false", vec![]),
+        ("REACTOR_DB_ACQUIRE_TIMEOUT_MS", "5", vec![]),
+        ("REACTOR_DB_POOL_SIZE_HOST", "5", vec![]),
+        ("REACTOR_DOCUMENT_DECISIONS", "true", vec![]),
+        ("REACTOR_PROJECTION_WORKER", "true", vec![]),
+        ("REACTOR_UNDO_V3", "true", vec![]),
+        ("REACTOR_UNSUPPORTED_STORED_DOCUMENTS", "refuse", vec![]),
+        ("REACTOR_WORKERS", "5", vec![]),
+        ("RENDER_EXTERNAL_URL", "https://a.example.test", vec![]),
+        ("RENOWN_URL", renown.1, vec![]),
+        ("REQUIRE_AUTHENTICATED_CALLER", "true", vec![]),
+        (
+            "REQUIRE_AUTHENTICATED_CALLER_EXEMPT_PATHS",
+            "/graphql/open",
+            vec![("REQUIRE_AUTHENTICATED_CALLER", "true")],
+        ),
+        ("SWITCHBOARD_URL", "https://a.example.test/graphql", vec![]),
+        ("VETRA_APP_ID", "team", vec![]),
+        ("VETRA_GATE_URL", gate.1, vec![]),
+    ]
+    .into_iter()
+    .map(|(name, value, needs)| (name, (value, needs)))
+    .collect();
+    let refused = BTreeMap::from([
+        ("PH_SECRETS_MASTER_KEY", "private-value"),
+        ("RENOWN_SOURCE", "self"),
+        ("RESOLVE_CALLER_IDENTITY", "false"),
+        ("SKIP_CREDENTIAL_VERIFICATION", "true"),
+    ]);
+    // Secrets stay out of the settings. The component that needs one reads it.
+    let direct = [
+        "LOG_LEVEL",
+        "PH_ATTACHMENT_URL_SIGNING_SECRET",
+        "PH_NO_DOTENV",
+        "PH_PRIVACY_DEPLOYMENT_SECRET",
+        "PH_RENOWN_PRIVATE_KEY",
+        "PH_WORKFLOWS_SECRETS_MASTER_KEY",
+        "VETRA_GATE_TOKEN",
+    ];
+
+    let view = |config: &Config| serde_json::to_value(config).unwrap();
+    let names: Vec<&str> = include_str!("typescript-environment.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert!(names.len() > 150);
+    for name in &names {
+        if direct.contains(name) {
+            continue;
+        }
+        if name.starts_with("PH_ATTACHMENT_S") || *name == "S3_ATTACHMENT_PREFIX" {
+            // One group, which needs most of its names together.
+            if s3.iter().all(|pair| pair.0 != *name) {
+                s3.push((name, if name.contains("STYLE") { "true" } else { "77" }));
+            }
+            continue;
+        }
+        if *name == "OTEL_SDK_DISABLED" {
+            let (config, _) = environment(&[otel, (name, "true")]).unwrap();
+            assert!(config.telemetry.is_none());
+            continue;
+        }
+        if *name == "ADMINS" {
+            let (config, _) = environment(&[(name, ADMIN)]).unwrap();
+            assert_eq!(config.authorization.admins, [ADMIN]);
+            continue;
+        }
+        if let Some(value) = refused.get(name) {
+            let error = environment(&[base[0], auth, (name, value)]).err();
+            let error = format!("{:#}", error.expect(name));
+            assert!(error.contains(name) || error.contains("caller identity"));
+            assert!(!error.contains("private-value"));
+        } else if let Some((value, needs)) = mapped.get(name) {
+            let mut pairs = [&base[..], &needs[..]].concat();
+            let (before, _) = environment(&pairs).unwrap();
+            pairs.push((name, value));
+            let (after, notices) = environment(&pairs).unwrap();
+            assert_ne!(view(&before), view(&after), "{name}");
+            assert!(notices.is_empty(), "{notices:?}");
+        } else {
+            let (_, notices) = environment(&[(name, "private-value")]).unwrap();
+            let [notice] = &notices[..] else {
+                panic!("{name} is silently ignored")
+            };
+            assert!(notice.starts_with(name) && !notice.contains("private-value"));
+        }
+    }
+    let (config, _) = environment(&s3).unwrap();
+    let text = view(&config).to_string();
+    assert_eq!(config.attachments.reservation_ttl_seconds, 77);
+    assert_eq!(config.attachments.download_ttl_seconds, 77);
+    assert!(config.attachments.s3.unwrap().force_path_style);
+    assert!(text.contains(r#""prefix":"77""#) && !text.contains("\"key\""));
+    for name in mapped.keys().chain(refused.keys()).chain(&direct) {
+        assert!(names.contains(name), "{name} is not in the list");
+    }
+}
+
+#[test]
+fn the_otlp_endpoint_of_typescript_turns_on_export() -> Result<()> {
+    for value in ["http://127.0.0.1:4318", "http://127.0.0.1:4318/v1/metrics/"] {
+        let (config, _) = environment(&[("OTEL_EXPORTER_OTLP_ENDPOINT", value)])?;
+        assert_eq!(config.telemetry.unwrap().endpoint, "http://127.0.0.1:4318");
+    }
+    Ok(())
+}

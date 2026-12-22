@@ -117,7 +117,11 @@ try {
     header: { id },
   } = server("create", "lab/sprint", "Private plan", "--drive", drive);
   const settings = {
-    node: { dataDir: "server", issuedCredentials: ["client.json"] },
+    node: {
+      dataDir: "server",
+      examples: true,
+      issuedCredentials: ["client.json"],
+    },
     server: { port: 0, prefix: "/team" },
     attachments: s3 ? { bucket: "ph-original" } : { directory: "assets" },
     authorization: {

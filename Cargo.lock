@@ -6277,6 +6277,7 @@ dependencies = [
  "ph-workflow",
  "prometheus-client",
  "prost",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

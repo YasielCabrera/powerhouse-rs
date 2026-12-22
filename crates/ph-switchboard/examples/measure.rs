@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
     ensure!((2..=100_000).contains(&args.edits), "invalid sample count");
     let dir = tempfile::tempdir()?;
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.data_dir = dir.path().join("source");
     cfg.server.port = 0;
     let src = Runtime::open(cfg.node.clone()).await?;

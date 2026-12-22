@@ -12,6 +12,7 @@ const MIB: usize = 1024 * 1024;
 
 fn memory() -> Config {
     let mut config = Config::default();
+    config.node.examples = true;
     config.node.memory = true;
     config.server.port = 0;
     config

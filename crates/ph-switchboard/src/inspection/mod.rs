@@ -29,6 +29,7 @@ pub(super) struct Inspector {
     kind: &'static str,
     facts: Value,
     limits: Arc<Mutex<BTreeMap<String, (Instant, u32)>>>,
+    calls_per_minute: u32,
     slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -92,6 +93,7 @@ impl Inspector {
             kind,
             peers,
             limits: Default::default(),
+            calls_per_minute: config.server.inspection_calls_per_minute,
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
@@ -101,6 +103,9 @@ impl Inspector {
             .slots
             .try_acquire()
             .context("RATE_LIMITED: busy checking integrity")?;
+        if ctx.is_operator()? {
+            return Ok(permit);
+        }
         let user = ctx
             .subject
             .address
@@ -114,7 +119,10 @@ impl Inspector {
             "RATE_LIMITED"
         );
         let (_, count) = limits.entry(user).or_insert((Instant::now(), 0));
-        ensure!(*count < 20, "RATE_LIMITED: too many integrity checks");
+        ensure!(
+            *count < self.calls_per_minute,
+            "RATE_LIMITED: too many integrity checks"
+        );
         *count += 1;
         Ok(permit)
     }

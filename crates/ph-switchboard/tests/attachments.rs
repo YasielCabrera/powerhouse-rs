@@ -29,6 +29,7 @@ fn add(name: &str, item: &str) -> Action {
 #[tokio::test]
 async fn offline_upload_authenticated_download_restart_and_no_cache_oracle() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.memory = true;
     cfg.server.port = 0;
     cfg.server.prefix = "/collection".into();
@@ -138,6 +139,7 @@ async fn offline_upload_authenticated_download_restart_and_no_cache_oracle() -> 
 #[tokio::test]
 async fn pending_transfer_resumes_after_process_restart_without_new_edits() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.memory = true;
     cfg.server.port = 0;
     let sb = Switchboard::start(cfg).await?;

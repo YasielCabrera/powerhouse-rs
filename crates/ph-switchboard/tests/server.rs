@@ -243,6 +243,7 @@ async fn serve_explorer_metrics_persist_permissions_recheck_credentials_and_rele
 -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut cfg = Config::default();
+    cfg.node.examples = true;
     cfg.node.data_dir = tmp.path().into();
     cfg.server.port = 0;
     cfg.server.prefix = "/project".into();

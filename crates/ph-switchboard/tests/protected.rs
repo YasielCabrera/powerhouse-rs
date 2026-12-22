@@ -27,6 +27,7 @@ async fn protect(c: &sdk::Client, k: &DocumentKey, grants: Vec<Value>) -> Result
 #[tokio::test]
 async fn authorized_http_replication_membership_backfill_and_revoke() -> Result<()> {
     let mut config = Config::default();
+    config.node.examples = true;
     config.node.memory = true;
     config.server.port = 0;
     let server = Switchboard::start(config).await?;

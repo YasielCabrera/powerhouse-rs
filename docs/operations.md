@@ -78,7 +78,11 @@ Save the following as `team.json`. Replace the placeholder address with the wall
 
 ```json
 {
-  "node": { "dataDir": "server", "issuedCredentials": ["client.json"] },
+  "node": {
+    "dataDir": "server",
+    "examples": true,
+    "issuedCredentials": ["client.json"]
+  },
   "server": { "host": "127.0.0.1", "port": 4001, "prefix": "/team" },
   "authorization": {
     "policy": "ADMIN_ONLY",
@@ -94,6 +98,8 @@ Save the following as `team.json`. Replace the placeholder address with the wall
 ph-switchboard --config team.json --check
 ph-switchboard --config team.json
 ```
+
+`node.examples` is for this rehearsal only. It adds the `lab/*` example models, such as the `lab/sprint` document below. A server offers them only on request.
 
 In a second terminal, select the drive ID recorded above. Use absolute paths for the data directories if the terminals start in different directories.
 
@@ -146,20 +152,61 @@ A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` se
 
 ## Configuration and services
 
-`ph-rs --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file. Environment settings override file settings, then command-line options win. Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
+`ph-rs --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file.
+
+### Where a server reads its settings
+
+A server combines these layers. Each layer wins over the layers above it in the table.
+
+| Layer | Contents |
+| --- | --- |
+| Defaults | The values in this guide |
+| `powerhouse.config.json` in the working directory | The [keys that a server shares](#the-project-file) with TypeScript |
+| `--config` file | Every setting |
+| `.env` in the working directory | Environment variables |
+| Shell | Environment variables |
+| Command-line options | See `ph-switchboard --help` |
+
+This applies to `ph-switchboard`, and to `ph-rs serve`, `run`, `dev` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the values that a host file sets itself, such as the protocol and the storage, it also wins over `.env`, as in TypeScript. `ph-switchboard` and `ph-rs serve` also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
+
+Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
+
+**The `.env` file** has the format of the `dotenv` package. The server reads it once at startup, and a variable that the shell sets keeps its value. To ignore the file, set `PH_NO_DOTENV=1` in the shell. The server does not read `.env.local` or the `.env` of a parent directory. A `.env` file that cannot be read, or a `.env` link without a target, stops startup, because the file can hold the access policy.
+
+#### The project file
+
+A server reads these keys of `powerhouse.config.json`. Each key acts as the variable next to it, but only when neither the environment nor the `--config` file sets that value.
+
+| Key | Same as |
+| --- | --- |
+| `auth.enabled` | `AUTH_ENABLED` |
+| `auth.admins` | `ADMINS` |
+| `auth.renown.source`, `auth.renown.url`, `auth.renown.switchboardUrl` | `RENOWN_SOURCE`, `RENOWN_URL`, `SWITCHBOARD_URL` |
+| `workflows.enabled` | `PH_WORKFLOWS_ENABLED` |
+| `reactor.keyframes` | `PH_KEYFRAMES` |
+| `switchboard.port` | `PORT` |
+| `ai.demoKeyFile` | `ai.demoKeyFile` of the `--config` file. It applies when that file configures `ai` |
+
+Startup logs one warning that lists the other server keys of the file, such as `packages`. They have no effect here. The keys for Connect, Studio and the code generators are not listed. A file that is not valid JSON, or that has a wrong type in one of the keys above, stops startup.
+
+An explicit `OPEN` policy in the `--config` file or the environment wins over `auth.enabled`, and startup warns about it. Files that an earlier `ph-rs host import` wrote contain that policy. Remove their `authorization` section, or import the host again.
+
+A project that `ph-rs new` generates has its own server. It reads the same environment and project file.
+
+### Storage, network and packages
 
 * Default persistent storage is SQLite. For PostgreSQL set `node.postgresEnv` to the **name** of an environment variable holding the connection URL. Switchboard also recognizes `PH_REACTOR_DATABASE_URL` and `PH_SWITCHBOARD_DATABASE_URL`. Keep `node.dataDir` private and durable on both backends. The data directory still contains identity and other deployment state.
 * `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer.
-* `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. Disable `node.examples` for non-demo profiles. `node.systemModels` enables the code-first Reactor drive and group. The separate `node.documentDrive` family is opt-in. Install matching definitions on each peer before admitting writes.
+* `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. The separate `node.documentDrive` family is opt-in. Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. Set `server.origins` to explicit browser origins without paths. Only enable `trustForwardedHeaders` behind a trusted proxy that replaces incoming headers.
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
-* The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+* The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
 ### Execution and service settings
 
 Set `node.workers`, `--workers` or `REACTOR_WORKERS` to size the execution pool. An omitted native limit uses available parallelism minus two, clamped to 1–8. Zero serializes execution. A positive explicit value can be at most 256. Jobs targeting the same document wait for their predecessors. `node.projectionWorker`, `--projection-worker` or `REACTOR_PROJECTION_WORKER` moves publication onto a separate task and releases the executor permit before publishing. The originating job still waits for visibility. Watch active workers, pending keys, retries and projection progress in `/operations`. Measure capacity with your real reducers and database before changing limits.
 
-The [environment adapter](../crates/ph-switchboard/src/config/environment.rs) accepts `BASE_PATH`, `PUBLIC_URL`, `AUTH_ENABLED`, `ADMINS`, `DOCUMENT_PERMISSIONS_ENABLED`, `DEFAULT_PROTECTION`, `INSPECTION_ADMIN_ENABLED`, `PH_WORKFLOWS_ENABLED` and `PH_PRIVACY_ENABLED`. Use `true` or `false` for booleans, and a comma-separated list for admins. Conflicting policy selectors fail startup. Skipping credential verification is unsupported. Privacy timings are `PH_PRIVACY_INTERVAL_MS`, `PH_PRIVACY_DEADLINE_DAYS`, `PH_PRIVACY_MARKER_GRACE_DAYS` and `PH_PRIVACY_PURGE_TIMEOUT_MINUTES`. Validation with `--check` is particularly important when reusing a TypeScript deployment environment.
+The [environment adapter](../crates/ph-switchboard/src/config/environment.rs) accepts `BASE_PATH`, `PUBLIC_URL`, `AUTH_ENABLED`, `ADMINS`, `DOCUMENT_PERMISSIONS_ENABLED`, `DEFAULT_PROTECTION`, `INSPECTION_ADMIN_ENABLED`, `PH_WORKFLOWS_ENABLED` and `PH_PRIVACY_ENABLED`. Use `true` or `false` for booleans, and a comma-separated list for admins. Conflicting policy selectors fail startup. Skipping credential verification is unsupported. `PUBLIC_URL` can be a bare domain, which then gets `https://`. Privacy timings are `PH_PRIVACY_INTERVAL_MS`, `PH_PRIVACY_DEADLINE_DAYS`, `PH_PRIVACY_MARKER_GRACE_DAYS` and `PH_PRIVACY_PURGE_TIMEOUT_MINUTES`. Validation with `--check` is particularly important when reusing a TypeScript deployment environment.
 
 More TypeScript names map onto a Rust option:
 
@@ -171,11 +218,22 @@ More TypeScript names map onto a Rust option:
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
 | `PH_WORKFLOWS_*` | [`workflowLimits`](#workflow-limits-and-addresses) |
 | `MCP_ENABLED` | Turns on `mcp`. The tools stay read-only until `mcp.allowWrites` is set |
+| `PH_INSPECTION_CALLS_PER_MINUTE` | `server.inspectionCallsPerMinute` (default 6). Operators have no limit |
 | `RENOWN_URL`, `SWITCHBOARD_URL` | `node.renown`. `SWITCHBOARD_URL` wins when both are set |
+| `PH_RENOWN_PRIVATE_KEY` | The application key, as a JSON Web Key pair. It replaces the key file in `node.dataDir` |
 | `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` |
 | `LOG_LEVEL` | Log level when `RUST_LOG` is not set |
 
-A TypeScript setting with no Rust counterpart logs a warning at startup that names the setting and what to use instead. Read those warnings before moving traffic. `DATABASE_URL` is one of them: in TypeScript it selects only the read-model database.
+A TypeScript setting with no Rust counterpart logs a warning at startup that names the setting and what to use instead. Read those warnings before moving traffic. `DATABASE_URL` is one of them: in TypeScript it selects only the read-model database. A test holds this rule for [every name that the TypeScript server reads](../crates/ph-switchboard/src/config/typescript-environment.txt).
+
+Some settings stop startup instead, because continuing would be unsafe:
+
+- `RENOWN_SOURCE` with a value other than `remote`.
+- `SKIP_CREDENTIAL_VERIFICATION=true`.
+- `RESOLVE_CALLER_IDENTITY=false` when the server needs to know its callers, which is every case except an `OPEN` policy.
+- `PH_SECRETS_MASTER_KEY` without its new name `PH_WORKFLOWS_SECRETS_MASTER_KEY`.
+
+**Set `DEFAULT_PROTECTION` when you move a server.** It decides who can use a document that has no permissions of its own. In TypeScript the default is `false`: every caller can read and write such a document. In Rust the default is `true`: only its creator, administrators and callers with a grant can. If `DOCUMENT_PERMISSIONS_ENABLED` or `AUTH_ENABLED` selects the document policy and `DEFAULT_PROTECTION` is not set, startup logs a warning. The first stored permission makes the choice permanent for the store.
 
 **Match the reorder limit in a mixed fleet.** TypeScript refuses a late edit that would reorder more than 1,000 operations. Rust accepts up to 50,000 by default. Set `node.maxRewind` to the TypeScript peers' limit, or raise theirs. Otherwise Rust can accept an edit that those peers refuse.
 
@@ -265,7 +323,7 @@ ph-rs --switchboard-config team.json backup ./snapshot
 
 The snapshot holds `manifest.json`, the logical store in `store.json` and all available attachment objects. The command streams and verifies bytes even for configured S3 or external file directories. A missing or corrupt object fails the operation. Treat the entire snapshot as sensitive. Checksums detect accidental corruption. Authenticate and protect the archive independently.
 
-1. Prepare a new server configuration named `recovery.json`. Set a **different, empty** data directory and attachment destination. When using PostgreSQL, also point to a separate empty database and check for URL overrides in the environment. Leave peer connections and external effects off.
+1. Prepare a new server configuration named `recovery.json`. Set a **different, empty** data directory and attachment destination. Keep the model settings, including `node.examples` if the store has example documents. When using PostgreSQL, also point to a separate empty database and check for URL overrides in the environment. Leave peer connections and external effects off.
 2. To recover the original application identity, restore its private `app-key.der` using the deployment's key recovery procedure **before the first start**. Restore applicable `member.json`, `credentials.json`, keystore, historical proofs, approved packages, external databases and secret keys separately. Never start two independent writers using a cloned application identity. A rehearsal can use a new key.
 3. Run the recovery commands below. The CLI verifies snapshot integrity, all file digests and a replay on a temporary store before importing the database. It refuses an occupied store. During a retry it revalidates any existing attachment before using it. `sameIdentity: false` means a different signing DID. Re-enroll a replacement identity before reconnecting.
 4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. Old backups may contain data since purged. Apply current erasure records before restoring access.
