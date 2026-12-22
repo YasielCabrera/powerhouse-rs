@@ -1,0 +1,11 @@
+# HTTPS for compose.https.yml. Caddy gets and renews the certificates itself.
+# For a name that ends in .localhost it makes a certificate of its own.
+
+{$SWITCHBOARD_DOMAIN} {
+	# WebSockets and event streams need no other setting.
+	reverse_proxy switchboard:4001
+}
+
+{$CONNECT_DOMAIN} {
+	reverse_proxy connect:3001
+}

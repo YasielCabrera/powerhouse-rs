@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { request } from "node:https";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,6 +63,8 @@ const project = "ph-check-" + randomBytes(4).toString("hex");
 const token = randomBytes(32).toString("hex");
 const port = await freePort();
 const connectPort = await freePort();
+const httpPort = await freePort();
+const httpsPort = await freePort();
 const connect = `http://localhost:${connectPort}`;
 const url = `http://localhost:${port}`;
 const write = (name, value) =>
@@ -139,7 +142,11 @@ write("check.yml", {
 write("check.env", "");
 
 const compose = (...args) => {
-  const files = ["docker/compose.yml", join(root, "check.yml")];
+  const files = [
+    "docker/compose.yml",
+    ...(https ? ["docker/compose.https.yml"] : []),
+    join(root, "check.yml"),
+  ];
   const options = [
     "--project-name",
     project,
@@ -154,8 +161,20 @@ const compose = (...args) => {
       POSTGRES_PASSWORD: randomPassword,
       SWITCHBOARD_PORT: port,
       CONNECT_PORT: connectPort,
-      PH_SWITCHBOARD_ORIGINS: connect,
-      PH_SWITCHBOARD_PUBLIC_URL: url,
+      ...(https
+        ? {
+            SWITCHBOARD_DOMAIN: domain,
+            CONNECT_DOMAIN: connectDomain,
+            PH_ALLOW_PUBLIC_OPEN: "true",
+            HTTP_PORT: httpPort,
+            HTTPS_PORT: httpsPort,
+            PH_SWITCHBOARD_ORIGINS: `https://${connectDomain}:${httpsPort}`,
+            PH_SWITCHBOARD_PUBLIC_URL: `https://${domain}:${httpsPort}`,
+          }
+        : {
+            PH_SWITCHBOARD_ORIGINS: connect,
+            PH_SWITCHBOARD_PUBLIC_URL: url,
+          }),
     },
   });
   assert.equal(run.status, 0, `compose ${args[0]}: ${run.stderr}`);
@@ -171,6 +190,32 @@ async function graphql(query, headers = {}) {
   const { data, errors } = await response.json();
   assert(!errors, JSON.stringify(errors));
   return { data, headers: response.headers };
+}
+// Caddy makes its own certificate for these names. Not every system finds them.
+const domain = "switchboard.localhost";
+const connectDomain = "connect.localhost";
+let https = null;
+/** A request to Caddy, which checks its certificate. */
+function secure(host, path, headers = {}, body) {
+  const { port, ca } = https;
+  return new Promise((resolve, reject) => {
+    const sent = request({
+      ...{ host: "127.0.0.1", port, path, ca, servername: host },
+      method: body ? "POST" : "GET",
+      headers: { host: `${host}:${port}`, ...headers },
+    });
+    sent.on("error", reject);
+    sent.on("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve({ status: response.statusCode, headers: response.headers });
+    });
+    sent.on("response", async (response) => {
+      let text = "";
+      for await (const part of response) text += part;
+      resolve({ status: response.statusCode, headers: response.headers, text });
+    });
+    sent.end(body);
+  });
 }
 const passed = (text) => console.log("ok " + text);
 
@@ -236,6 +281,43 @@ try {
   compose("up", "--detach", "--wait", "--no-build", "--force-recreate");
   await until("the document is lost", stored);
   passed("a document is present after the container was replaced");
+
+  https = { port: httpsPort };
+  compose("up", "--detach", "--wait", "--no-build");
+  const authority = "/data/caddy/pki/authorities/local/root.crt";
+  await until("Caddy has no certificate", () => {
+    https.ca = compose("exec", "-T", "caddy", "cat", authority);
+    return https.ca.includes("BEGIN CERTIFICATE");
+  });
+  const origin = `https://${connectDomain}:${httpsPort}`;
+  const publicUrl = `https://${domain}:${httpsPort}`;
+  await until("no answer over HTTPS", async () => {
+    return (await secure(domain, "/ready")).status === 200;
+  });
+  const answer = await secure(
+    domain,
+    "/graphql",
+    { "content-type": "application/json", origin },
+    JSON.stringify({ query: '{hello(name:"proxy")}' }),
+  );
+  assert.match(JSON.parse(answer.text).data.hello, /^Hello proxy/);
+  assert.equal(answer.headers["access-control-allow-origin"], origin);
+  const upgraded = await secure(domain, "/graphql/subscriptions", {
+    connection: "Upgrade",
+    upgrade: "websocket",
+    origin,
+    "sec-websocket-version": "13",
+    "sec-websocket-key": randomBytes(16).toString("base64"),
+    "sec-websocket-protocol": "graphql-transport-ws",
+  });
+  assert.equal(upgraded.status, 101);
+  // A drive link has the address that the browser used.
+  const drive = JSON.parse((await secure(domain, "/d/" + id)).text);
+  assert(drive.graphqlEndpoint.startsWith(publicUrl), JSON.stringify(drive));
+  const site = await secure(connectDomain, "/powerhouse.config.json");
+  const drives = JSON.parse(site.text).connect.drives;
+  assert.equal(drives.defaultDrives[0].url, publicUrl);
+  passed("Caddy serves the server, its WebSocket and Connect over HTTPS");
 } catch (error) {
   try {
     console.error(compose("logs", "--no-color", "--tail", "50"));

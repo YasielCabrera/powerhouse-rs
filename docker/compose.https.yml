@@ -1,0 +1,35 @@
+# Adds HTTPS to compose.yml. Both names must point to this computer, and
+# ports 80 and 443 must be open to the internet for the certificates.
+#   docker compose -f docker/compose.yml -f docker/compose.https.yml up -d --wait
+services:
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      SWITCHBOARD_DOMAIN: ${SWITCHBOARD_DOMAIN:?Set it in docker/.env}
+      CONNECT_DOMAIN: ${CONNECT_DOMAIN:?Set it in docker/.env}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The certificates and their keys.
+      - caddy:/data
+    depends_on:
+      - switchboard
+      - connect
+    restart: unless-stopped
+
+  switchboard:
+    environment:
+      # The internet can reach this server, so it starts only with sign-in.
+      PH_ALLOW_PUBLIC_OPEN: ${PH_ALLOW_PUBLIC_OPEN:-false}
+      PH_SWITCHBOARD_ORIGINS: ${PH_SWITCHBOARD_ORIGINS:-https://${CONNECT_DOMAIN}}
+      PH_SWITCHBOARD_PUBLIC_URL: ${PH_SWITCHBOARD_PUBLIC_URL:-https://${SWITCHBOARD_DOMAIN}}
+
+  connect:
+    environment:
+      PH_CONNECT_CONFIG_JSON: >-
+        {"connect":{"drives":{"defaultDrives":[{"url":"${PH_SWITCHBOARD_PUBLIC_URL:-https://${SWITCHBOARD_DOMAIN}}","name":null,"icon":null}]}}}
+
+volumes:
+  caddy:

@@ -99,6 +99,35 @@ spec:
 
 This part is an example. The checks of this repository do not run Kubernetes.
 
+## Serve HTTPS
+
+The server speaks HTTP only. A proxy in front of it has the certificate. TypeScript can also serve HTTPS itself with `server.https`, and a host with this setting stops [an import](operations.md#run-a-host) with an error that points here.
+
+[compose.https.yml](../docker/compose.https.yml) adds [Caddy](https://caddyserver.com), which gets and renews the certificates. Two names must point to the computer, and ports 80 and 443 must be open to the internet. This makes the server public, so it does not start [without sign-in](#start-the-server-with-postgresql-and-connect). Turn that on, and add the names to `docker/.env`:
+
+```sh
+SWITCHBOARD_DOMAIN=switchboard.example.org
+CONNECT_DOMAIN=connect.example.org
+```
+
+```sh
+docker compose -f docker/compose.yml -f docker/compose.https.yml up --detach --wait
+curl https://switchboard.example.org/ready
+```
+
+[The Caddyfile](../docker/Caddyfile) has one short block for each name:
+
+```caddyfile
+switchboard.example.org {
+	reverse_proxy switchboard:4001
+}
+```
+
+- `PH_SWITCHBOARD_PUBLIC_URL` must be the HTTPS address. The server uses it for drive links, attachment links, webhooks and sign-in, and the request headers of a proxy cannot change it. The compose file sets it.
+- WebSockets, event streams and uploads work without another setting. For another proxy, turn on WebSocket upgrades, do not buffer responses, and allow bodies as large as [the limits of the server](operations.md#request-limits).
+- Do not publish port 4001 on a public address, so that nobody goes around the proxy.
+- To try it without a public name, use `switchboard.localhost` and `connect.localhost`. Caddy then makes a certificate that your browser does not know.
+
 ## Connect on another address
 
 The compose file sets both sides of the connection. If you change one address, change its pair:
