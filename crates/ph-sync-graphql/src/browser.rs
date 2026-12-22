@@ -51,7 +51,7 @@ impl Graphql {
             .map_err(failure)?;
         let status = http::StatusCode::from_u16(response.status())?;
         let mut bytes = Vec::new();
-        if !status.is_success() && status.as_u16() != 421 {
+        if !super::explained(status) {
             return Ok((status, bytes));
         }
         if let Some(raw) = response.body() {

@@ -29,6 +29,7 @@ mod reactor;
 mod shared;
 mod trust;
 mod unions;
+mod variables;
 mod weight;
 pub use access::{Host, Identity, PackageService, RequestContext, Right};
 pub use administration::{AuthGraph, SystemGraph};

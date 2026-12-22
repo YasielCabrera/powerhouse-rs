@@ -3,6 +3,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
+use ph_wire::Fault;
 use std::collections::BTreeMap;
 mod drafts;
 mod tree;
@@ -77,7 +78,7 @@ impl Drive {
     async fn check(&self, actions: &[Action]) -> Result<()> {
         ensure!(
             self.client.actions_allowed(&self.key, actions).await?,
-            "ActionDeniedError: cannot change drive placement"
+            Fault::ACTION_DENIED.because("cannot change drive placement")
         );
         Ok(())
     }
@@ -182,7 +183,7 @@ impl Drive {
             Some(v) => registry.get(model, v),
             None => registry.latest(model),
         }
-        .context("ModelUnavailable")?;
+        .context(Fault::MODEL_UNAVAILABLE)?;
         let options = if protected {
             self.client
                 .protected_options(descriptor, options, vec![self.client.owner_grant()])?

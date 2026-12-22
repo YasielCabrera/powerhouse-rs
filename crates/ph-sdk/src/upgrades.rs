@@ -2,6 +2,7 @@
 //! signed. On a conflict, derive a new operation from the latest revision.
 use crate::{Action, Client, DOCUMENT, Document, DocumentKey, Registry, WriteHandle};
 use anyhow::{Context, Result, ensure};
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -56,13 +57,13 @@ where
             Some(to) => to,
             None => registry
                 .latest(model)
-                .context("ModelUnavailable")?
+                .context(Fault::MODEL_UNAVAILABLE)?
                 .version(),
         };
         if current == to {
             return Ok(Upgrade::Unchanged(key));
         }
-        ensure!(to > current, "DowngradeNotSupportedError");
+        ensure!(to > current, Fault::DOWNGRADE_NOT_SUPPORTED);
         ensure!(
             registry.has_upgrade_path(model, current, to),
             "missing upgrade path"

@@ -158,7 +158,7 @@ impl PackageService for WebhookStore {
         input: Value,
         write: bool,
     ) -> Result<Value> {
-        ensure!(ctx.is_admin()?, "FORBIDDEN");
+        ensure!(ctx.is_admin()?, ph_sdk::Fault::FORBIDDEN);
         let owner = required(&input, "owner")?;
         let name = required(&input, "name")?;
         ensure!(

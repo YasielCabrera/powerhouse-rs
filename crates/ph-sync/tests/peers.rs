@@ -707,6 +707,52 @@ async fn a_document_without_its_model_waits_for_a_restart() -> Result<()> {
 }
 
 #[tokio::test]
+async fn refused_calls_tell_a_peer_that_access_is_missing() -> Result<()> {
+    struct Only {
+        read: bool,
+    }
+    impl ph_sync::Access for Only {
+        fn read(&self, _: &Subject, _: &str) -> bool {
+            self.read
+        }
+        fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+    let (host, _) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let server =
+        |read| SyncManager::new(host.reactor().clone()).with_access(Arc::new(Only { read }));
+    let (client, a) = app()?;
+    let remote = Remote::drive("closed", &hub.header.id);
+    let error = a.sync(&remote, &server(false).peer(user()), TIME).await;
+    let error = error.expect_err("the drive is hidden");
+    let fault = ph_sdk::Fault::of(&error).expect("a typed error");
+    assert_eq!(fault.name(), "FORBIDDEN");
+    let text = "Forbidden: insufficient permissions to read this document";
+    assert_eq!(fault.detail(), Some(text));
+
+    let open = server(true);
+    a.sync(&remote, &open.peer(user()), TIME).await?;
+    let drive = client.drive(&hub.key());
+    drive.create(ph_examples::SPRINT, "Mine", None).await?;
+    a.sync(&remote, &open.peer(user()), TIME).await?;
+    let channel = a.load(Role::Request, "closed").await?;
+    let letters = model_names(&channel);
+    assert!(!letters.is_empty());
+    let text = "insufficient permissions to write to this document";
+    assert!(
+        letters
+            .iter()
+            .all(|(kind, error)| *kind == "FORBIDDEN" && error.contains(text)),
+        "{letters:?}"
+    );
+    // As in TypeScript, there is nothing to refuse.
+    assert!(open.push(&user(), &[], None).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn tightened_access_reports_a_waiting_document_and_keeps_it() -> Result<()> {
     struct Closed;
     impl ph_sync::Access for Closed {

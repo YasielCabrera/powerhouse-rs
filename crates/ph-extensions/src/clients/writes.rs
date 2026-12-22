@@ -1,5 +1,6 @@
 use super::*;
 use ph_sdk::Plan;
+use ph_wire::Fault;
 use std::collections::BTreeMap;
 
 fn other(args: &Value, name: &str) -> Result<DocumentKey> {
@@ -79,7 +80,7 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
         let d = ctx.require(&DocumentKey::new(id, branch)).await?;
         ensure!(
             ctx.can_change(&d.header.id, "ADD_RELATIONSHIP"),
-            "FORBIDDEN"
+            Fault::FORBIDDEN
         );
         Some(d.key())
     } else {
@@ -222,7 +223,7 @@ pub(super) async fn service(ctx: &RequestContext, op: &str, args: &Value) -> Res
             }
             return Ok(json!(result));
         }
-        _ => bail!("FORBIDDEN: unsupported service {op}"),
+        _ => bail!(Fault::FORBIDDEN.because(format!("unsupported service {op}"))),
     };
     receipt(ctx, handle).await
 }

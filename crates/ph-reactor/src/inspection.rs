@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use ph_history::Replay;
 use ph_store::{Commit, StoreError};
+use ph_wire::Fault;
 use ph_wire::{GLOBAL, LOCAL};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -117,7 +118,7 @@ impl Reactor {
         let key = self.resolve(key).await?;
         for _ in 0..4 {
             let (revision, head) = self.linked_head(&key).await?;
-            let head = head.context("DocumentNotFoundError")?;
+            let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
             let (view_revision, view) = self.linked_view(&key.storage_key()).await?;
             let mut report = Validation {
                 document_id: key.document_id.clone(),

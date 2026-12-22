@@ -2,6 +2,7 @@ use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use ph_store::Commit;
+use ph_wire::Fault;
 use ph_wire::protocols;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -356,7 +357,7 @@ impl SyncManager {
                                 m.held(&protocols()).is_none()
                             }
                         })),
-                    "PEER_PROTOCOL_UNSUPPORTED"
+                    Fault::PEER_PROTOCOL_UNSUPPORTED
                 );
                 let rows = |list: &[Envelope]| list.iter().map(|e| e.rows().len()).sum::<usize>();
                 let pushed = rows(&envelopes);

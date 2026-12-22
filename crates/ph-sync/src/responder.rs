@@ -2,10 +2,11 @@ use crate::{
     Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport,
     quarantine::temporary,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use ph_reactor::Subject;
 use ph_store::Commit;
+use ph_wire::Fault;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -28,6 +29,10 @@ impl Transport for LocalPeer {
         self.manager.poll(&self.subject, input).await
     }
 }
+/// A TypeScript peer finds a refused login by this text.
+pub(crate) fn hidden() -> Fault {
+    Fault::FORBIDDEN.because("Forbidden: insufficient permissions to read this document")
+}
 impl SyncManager {
     pub fn peer(&self, subject: Subject) -> LocalPeer {
         LocalPeer {
@@ -36,14 +41,14 @@ impl SyncManager {
         }
     }
     fn authorize(&self, ch: &Channel, subject: &Subject) -> Result<()> {
-        ensure!(self.access.read(subject, &ch.drive), "Forbidden");
-        ensure!(ch.owner == *subject, "ChannelOwnerMismatchError");
+        ensure!(self.access.read(subject, &ch.drive), hidden());
+        ensure!(ch.owner == *subject, Fault::CHANNEL_OWNER_MISMATCH);
         Ok(())
     }
     pub async fn touch(&self, subject: &Subject, input: Touch) -> Result<Touched> {
         let _guard = self.lock(&Role::Serve.key(&input.id)).await;
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
-        ensure!(self.access.read(subject, &requested.drive), "Forbidden");
+        ensure!(self.access.read(subject, &requested.drive), hidden());
         let (revision, existing) = self.maybe(Role::Serve, &input.id).await?;
         if let Some(ch) = &existing {
             self.authorize(ch, subject)?;
@@ -71,11 +76,10 @@ impl SyncManager {
         // Every operation is checked on its own.
         _peer_manifest_revision: Option<&str>,
     ) -> Result<bool> {
-        let id = &envelopes
-            .first()
-            .context("EmptyEnvelopesError")?
-            .channel_meta
-            .id;
+        let Some(first) = envelopes.first() else {
+            return Ok(true);
+        };
+        let id = &first.channel_meta.id;
         let _guard = self.lock(&Role::Serve.key(id)).await;
         let mut channel = self.load(Role::Serve, id).await?;
         self.authorize(&channel, subject)?;

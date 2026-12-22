@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
 use ph_identity::IdentityError;
 use ph_signing::{RefusalCode, SignatureError};
+use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,7 +196,7 @@ impl Reactor {
             path: if peer { "load" } else { "mutation" },
             code: error.code.as_str(),
         });
-        anyhow::Error::new(error).context("InvalidSignatureError")
+        anyhow::Error::new(error).context(Fault::INVALID_SIGNATURE)
     }
 
     /// Ask the host whether a key may sign as the account it names. A host that
@@ -255,10 +256,10 @@ impl Reactor {
         let descriptor = match version {
             Some(v) => registry
                 .get(model, v)
-                .with_context(|| format!("ModelUnavailable: {model} v{v}"))?,
+                .with_context(|| Fault::MODEL_UNAVAILABLE.because(format!("{model} v{v}")))?,
             None => registry
                 .latest(model)
-                .with_context(|| format!("ModelUnavailable: {model}"))?,
+                .with_context(|| Fault::MODEL_UNAVAILABLE.because(model))?,
         };
         let created = creation.prepare(descriptor, self.identity())?;
         self.submit(&created.key, created.actions).await
@@ -280,7 +281,7 @@ impl Reactor {
     ) -> Result<WriteHandle> {
         ensure!(
             !self.is_document_id_taken(&key.document_id).await?,
-            "DocumentAlreadyExistsError"
+            Fault::DOCUMENT_ALREADY_EXISTS
         );
         let handle = self
             .accept_creation(key, actions, Admission::Local, None)
@@ -430,7 +431,7 @@ impl Reactor {
         );
         ensure!(
             !self.store().is_purged(&key.document_id).await?,
-            "DocumentPurgedError"
+            Fault::purged(&key.document_id)
         );
         let mut bindings = SubjectBindings::new();
         let local = matches!(admission, Admission::Local);
@@ -461,7 +462,7 @@ impl Reactor {
             let redirected = target != *key;
             ensure!(
                 target == *key || !matches!(admission, Admission::Peer { .. }),
-                "InvalidSignatureError: peer operation target mismatch"
+                Fault::INVALID_SIGNATURE.because("peer operation target mismatch")
             );
             let key = &target;
             ensure!(

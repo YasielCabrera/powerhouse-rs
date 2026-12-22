@@ -41,7 +41,7 @@ pub use ph_reactor::{
     WriteTargetDescription,
 };
 pub use ph_system_models as system_models;
-pub use ph_wire::{AUTH, DOCUMENT, GLOBAL, HEADER, LOCAL, state_hash};
+pub use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, HEADER, LOCAL, state_hash};
 pub use relationships::Relationship;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -198,7 +198,7 @@ impl Client {
         let registry = self.reactor.registry();
         let current = registry
             .get(&doc.header.document_type, doc.version())
-            .context("ModelUnavailable")?;
+            .context(Fault::MODEL_UNAVAILABLE)?;
         ensure!(
             [GLOBAL, LOCAL, AUTH, DOCUMENT]
                 .iter()

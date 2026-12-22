@@ -7,6 +7,7 @@ use ph_sdk::{
     reactor::keyframes::{Frame, Rule, Target},
 };
 use ph_store::Reclaim;
+use ph_wire::Fault;
 use serde::Serialize;
 use tokio::sync::Notify;
 
@@ -228,7 +229,7 @@ impl Service {
                 let cancel = CancellationToken::new();
                 state.cancel = Some(cancel.clone());
                 state.report = Some(Run::new(
-                    args["dryRun"].as_bool().context("BAD_USER_INPUT")?,
+                    args["dryRun"].as_bool().context(Fault::BAD_USER_INPUT)?,
                 ));
                 state.work = Some(Work::Clean(cancel));
                 self.wake.notify_one();

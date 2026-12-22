@@ -155,6 +155,188 @@ try {
     ],
   );
   console.log("PASS  empty inputs and drive folders store the same actions");
+
+  /** The status, and the text and code of each error. */
+  const failure = async (peer, route, query, variables) => {
+    const reply = await send(peer, route, query, variables);
+    const { status, errors = [] } = reply;
+    const answers = errors.map((e) => [e.extensions?.code, e.message]);
+    return { status, errors: answers };
+  };
+  const same = async (query, variables = {}, route = "r") => {
+    const [expected, actual] = await both((peer) =>
+      failure(peer, route, query, variables),
+    );
+    assert.deepEqual(actual, expected, query);
+    return actual;
+  };
+  /** The two parsers and validators use words of their own. */
+  const sameCode = async (query, code) => {
+    for (const peer of servers) {
+      const { status, errors } = await failure(peer, "r", query);
+      assert.deepEqual([status, errors[0][0]], [400, code], query);
+      const url = new URL("r", peer.url);
+      url.searchParams.set("query", query);
+      const headers = { "apollo-require-preflight": "true" };
+      const reply = await fetch(url, { headers });
+      const body = await reply.json();
+      assert.equal(reply.status, 400, query);
+      assert.equal(body.errors[0].extensions.code, code, query);
+    }
+  };
+  await sameCode("{ document(", "GRAPHQL_PARSE_FAILED");
+  await sameCode("{ nowhere }", "GRAPHQL_VALIDATION_FAILED");
+  await sameCode(
+    "{ document(idOrSlug: 5) { document { id } } }",
+    "GRAPHQL_VALIDATION_FAILED",
+  );
+  await sameCode(
+    "query($id: String!) { document(idOrSlug: $id) { document { id } } }",
+    "BAD_USER_INPUT",
+  );
+  const read =
+    "query($id: String!) { document(idOrSlug: $id) { document { id } } }";
+  const find =
+    "query($paging: PagingInput, $view: ViewFilterInput) { findDocuments(search: {}, paging: $paging, view: $view) { cursor } }";
+  const run =
+    "mutation($id: String!, $actions: [ActionInput!]!) { execute(documentIdOrSlug: $id, actions: $actions) { id } }";
+  for (const [query, variables] of [
+    [read, {}],
+    [read, { id: null }],
+    [read, { id: 5 }],
+    [read, { id: ["a", { b: { c: {} } }] }],
+    [find, { paging: 5 }],
+    [find, { paging: { limit: "many", offset: 1.5 } }],
+    [find, { paging: { limit: 2 ** 40 } }],
+    [find, { view: { scopes: ["global", null] } }],
+    [run, { id: "a", actions: [{ type: "X" }] }],
+    [run, { id: "a" }],
+  ]) {
+    const { status, errors } = await same(query, variables);
+    assert.equal(status, 400);
+    assert(errors.every(([code]) => code === "BAD_USER_INPUT"));
+  }
+  const named = async (operationName) =>
+    both(async (peer) => {
+      const reply = await fetch(new URL("r", peer.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          query: "query A { __typename } query B { __typename }",
+          operationName,
+        }),
+      });
+      const [error] = (await reply.json()).errors;
+      return [reply.status, error.extensions.code, error.message];
+    });
+  for (const name of ["C", undefined]) {
+    const [expected, actual] = await named(name);
+    assert.deepEqual(actual, expected);
+    assert.equal(actual[1], "OPERATION_RESOLUTION_FAILURE");
+  }
+  for (const body of [
+    {},
+    { query: null },
+    { query: "" },
+    [{ query: "{ __typename }" }],
+    { query: "{ __typename }", variables: "x" },
+  ]) {
+    for (const peer of servers) {
+      const reply = await fetch(new URL("r", peer.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const [error] = (await reply.json()).errors;
+      assert.deepEqual(
+        [reply.status, error.extensions.code],
+        [400, "BAD_REQUEST"],
+        JSON.stringify(body),
+      );
+    }
+  }
+  console.log("PASS  invalid requests have status 400 and the standard codes");
+
+  const document = '{ document(idOrSlug: "no-such") { document { id } } }';
+  for (const peer of servers) {
+    const { status, errors } = await failure(peer, "r", run, {
+      id: "no-such",
+      actions: [Intake.actions.mark({})],
+    });
+    // TypeScript writes "Document no-such not found" here.
+    assert.deepEqual([status, errors[0][0]], [200, "INTERNAL_SERVER_ERROR"]);
+    assert.match(
+      errors[0][1],
+      /^Failed to execute actions: Document .*no-such/,
+    );
+  }
+  const bothNames =
+    'mutation { deleteDocument(idOrSlug: "a", identifier: "b") }';
+  assert.deepEqual((await same(bothNames)).errors, [
+    ["BAD_USER_INPUT", "Pass idOrSlug or identifier, not both."],
+  ]);
+  await same("mutation { deleteDocument }");
+  await same(
+    'mutation { createEmptyDocument(documentType: "a/b", parentIdOrSlug: "a", parentIdentifier: "b") { id } }',
+  );
+  await same(
+    'query($at: ConsistencyTokenInput) { document(idOrSlug: "a", consistency: $at) { document { id } } }',
+    { at: { version: 2, createdAtUtcIso: "", coordinates: [] } },
+  );
+  await same("{ document { document { id } } }");
+  for (const peer of servers) {
+    const [[code, message]] = (await failure(peer, "r", document)).errors;
+    assert.equal(code, "NOT_FOUND");
+    assert.match(message, /Document not found: no-such$/);
+  }
+  // The author's own text decides nothing.
+  const again = 'addTask(documentIdOrSlug: $id, input: { id: "same" })';
+  const twice = await both(async (peer, i) => {
+    const query = `mutation($id: String!) { Intake { ${again} { id } } }`;
+    await ask(peer, "intake", query, { id: intake[i] });
+    const { status, errors } = await failure(peer, "intake", query, {
+      id: intake[i],
+    });
+    return [status, ...errors];
+  });
+  assert.deepEqual(twice[1], twice[0]);
+  assert.deepEqual(twice[1], [
+    200,
+    ["OPERATION_REJECTED", "FORBIDDEN: a second same"],
+  ]);
+  console.log("PASS  failed requests have the codes and texts of TypeScript");
+
+  // The browser client recognizes a deleted document by the text of the error.
+  // The TypeScript server would still answer with the state at the deletion.
+  globalThis.window = new EventTarget();
+  const browser = await import("@powerhousedao/reactor-browser");
+  const { createElement } = await import("react");
+  const { renderToString } = await import("react-dom/server");
+  const store = browser.ensurePHStore();
+  browser.setGraphQLReactorClient(
+    browser.createClient(new URL("r", rs.url).href),
+  );
+  const cache = new browser.GraphQLClientDocumentCache();
+  browser.setDocumentCache(cache);
+  const [, id] = intake;
+  const Screen = () => {
+    const { status, data } = browser.useDocumentSafe(id);
+    return createElement("p", null, data ? data.header.id : status);
+  };
+  const screen = () =>
+    renderToString(
+      createElement(browser.PHStoreProvider, { store }, createElement(Screen)),
+    );
+  let changes = 0;
+  cache.subscribe(id, () => changes++);
+  await cache.get(id);
+  assert.equal(screen(), `<p>${id}</p>`);
+  const remove = "mutation($id: String!) { deleteDocument(idOrSlug: $id) }";
+  await ask(rs, "r", remove, { id });
+  await assert.rejects(cache.get(id, true), /Document not found/);
+  assert.equal(screen(), "<p>error</p>");
+  assert(changes > 0);
+  console.log("PASS  a deleted document leaves the TypeScript browser client");
 } finally {
   for (const peer of active) await peer.close();
 }

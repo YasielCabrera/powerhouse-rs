@@ -2,6 +2,7 @@
 //! its own latency samples or run this controller as a supervised task.
 use crate::{CancellationToken, Task, Value, async_trait, json};
 use anyhow::{Result, ensure};
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -38,7 +39,7 @@ impl Settings {
             5 => (4, 500, 0, "yield"),
             6 => (6, 1000, 0, "yield"),
             7 => (8, 2000, 0, "none"),
-            _ => anyhow::bail!("BAD_USER_INPUT: priority must be between 0 and 7"),
+            _ => anyhow::bail!(Fault::BAD_USER_INPUT.because("priority must be between 0 and 7")),
         };
         Ok(Self {
             slots,
@@ -152,7 +153,7 @@ impl Priority {
         let fixed = mode == "fixed";
         ensure!(
             matches!((mode, level), ("fixed", Some(0..=7)) | ("dynamic", None)),
-            "BAD_USER_INPUT: invalid catch-up priority"
+            Fault::BAD_USER_INPUT.because("invalid catch-up priority")
         );
         let mut state = self.state();
         *state = State {

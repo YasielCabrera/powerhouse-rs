@@ -224,6 +224,10 @@ impl ModelGraph {
     }
 }
 
+fn mismatch(id: &str, kind: &str) -> String {
+    format!("Document with id {id} is not of type {kind}")
+}
+
 #[async_trait]
 impl Subgraph for ModelGraph {
     fn name(&self) -> &str {
@@ -256,9 +260,10 @@ impl Subgraph for ModelGraph {
             }
             "document" => {
                 let output = query::resolve(ctx, "document", args).await?;
+                let asked = id(args, &["idOrSlug", "identifier"])?;
                 ensure!(
                     output["document"]["documentType"] == kind,
-                    "document type mismatch"
+                    mismatch(asked, kind)
                 );
                 Ok(output)
             }
@@ -272,10 +277,7 @@ impl Subgraph for ModelGraph {
                 Ok(output)
             }
             "createEmptyDocument" | "createDocument" => {
-                let parent = (!args["parentIdOrSlug"].is_null()
-                    || !args["parentIdentifier"].is_null())
-                .then(|| id(args, &["parentIdOrSlug", "parentIdentifier"]).map(DocumentKey::main))
-                .transpose()?;
+                let parent = crate::reactor::parent(args)?;
                 let options = Creation {
                     name: args["name"].as_str().unwrap_or_default().into(),
                     slug: args["slug"].as_str().unwrap_or_default().into(),
@@ -293,7 +295,7 @@ impl Subgraph for ModelGraph {
                 let operation = self.operations.get(other).context("unknown operation")?;
                 let doc_id = id(args, &["documentIdOrSlug", "docId"])?;
                 let doc = ctx.require_bare(&DocumentKey::main(doc_id)).await?;
-                ensure!(doc.header.document_type == kind, "document type mismatch");
+                ensure!(doc.header.document_type == kind, mismatch(doc_id, kind));
                 let mut input = args.get("input").cloned().unwrap_or_else(|| json!({}));
                 self.without_placeholders(&operation.input, &mut input);
                 let command = Action::scoped(&operation.scope, &operation.action, input);

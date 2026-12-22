@@ -1,6 +1,7 @@
 //! A replayable index read through the same authorization gate as the board.
 use crate::{Board, TYPE, model};
 use anyhow::{Result, ensure};
+use ph_api::sdk::Fault;
 use ph_api::{FieldRequest, RequestContext, Subgraph, Value, async_trait, json};
 use ph_switchboard::{
     Builder, Config,
@@ -63,7 +64,7 @@ impl Subgraph for Search {
         let limit = args["limit"].as_i64().unwrap_or(50);
         ensure!(
             (1..=250).contains(&limit) && query.chars().count() < 513,
-            "BAD_USER_INPUT"
+            Fault::BAD_USER_INPUT
         );
         let docs = ctx
             .find(&Filter {

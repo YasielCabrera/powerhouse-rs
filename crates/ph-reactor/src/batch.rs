@@ -1,5 +1,6 @@
 use crate::{Action, Admission, DocumentKey, Job, Reactor, WriteHandle};
 use anyhow::{Context, Result, ensure};
+use ph_wire::Fault;
 use ph_wire::validate_name;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -46,7 +47,10 @@ impl LoadPlan {
         for op in &self.operations {
             op.validate(&key)?;
             ensure!(op.action.scope == self.scope, "load scope mismatch");
-            ensure!(op.action.signer_key().is_some(), "SIGNED_ACTION_REQUIRED");
+            ensure!(
+                op.action.signer_key().is_some(),
+                Fault::SIGNED_ACTION_REQUIRED
+            );
         }
         Ok(Plan {
             key: self.key.clone(),

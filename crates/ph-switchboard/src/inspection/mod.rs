@@ -11,6 +11,7 @@ use ph_attachments::{Service, TransferMode};
 use ph_extensions::{Monitor, Runner};
 use ph_inspector as report;
 use ph_sdk::DocumentKey;
+use ph_wire::Fault;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -38,7 +39,7 @@ pub(super) struct Inspector {
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     let v = args[key]
         .as_str()
-        .context("BAD_USER_INPUT: missing argument")?;
+        .context(Fault::BAD_USER_INPUT.because("missing argument"))?;
     ph_wire::validate_name(v)?;
     Ok(v)
 }
@@ -193,7 +194,7 @@ impl Subgraph for Inspector {
                 )
                 .await;
             }
-            _ => ensure!(ctx.is_operator()?, "FORBIDDEN"),
+            _ => ensure!(ctx.is_operator()?, Fault::FORBIDDEN),
         }
         match field {
             "queueState" => Ok(json!(r.queue_state().await?)),

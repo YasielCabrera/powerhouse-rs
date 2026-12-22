@@ -1,5 +1,6 @@
 use crate::{Action, Client, Creation, DocumentKey, WriteHandle};
 use anyhow::{Context, Result, ensure};
+use ph_wire::Fault;
 use serde_json::Value;
 
 impl Client {
@@ -10,7 +11,7 @@ impl Client {
             Some(n) => registry.get(ty, n),
             None => registry.latest(ty),
         }
-        .context("ModelUnavailable")?;
+        .with_context(|| Fault::MODEL_UNAVAILABLE.because(ty))?;
         options.draft(model, self.reactor.identity().public_jwk())
     }
     /// Admit the previously minted draft. Existing history must be imported
@@ -35,7 +36,7 @@ impl Client {
                 .registry()
                 .get(ty, u32::try_from(version)?)
                 .is_some(),
-            "ModelUnavailable"
+            Fault::MODEL_UNAVAILABLE
         );
         Ok((created.key, created.actions))
     }

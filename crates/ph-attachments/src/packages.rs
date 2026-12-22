@@ -71,6 +71,24 @@ impl PackageAttachments {
             json!({"kind":"presigned-get","method":"GET","url":url.as_str(),"headers":{},"expiresAtUtc":millis_iso((expires*1000)as i64)?}),
         )
     }
+    async fn answer(
+        &self,
+        ctx: &RequestContext,
+        method: &str,
+        input: Value,
+        write: bool,
+    ) -> Result<Value> {
+        match method {
+            "stat" | "download" | "target" => self.read(ctx, method, &input).await,
+            "reserve" | "begin" | "chunk" | "finish" | "abort" if write => {
+                ensure!(ctx.user().is_some(), Error::Unauthenticated);
+                self.streams
+                    .write(&self.routes.service, &ctx.subject, method, input)
+                    .await
+            }
+            _ => Err(Error::Forbidden.into()),
+        }
+    }
 }
 #[async_trait]
 impl PackageService for PackageAttachments {
@@ -82,16 +100,15 @@ impl PackageService for PackageAttachments {
         write: bool,
     ) -> Result<Value> {
         ctx.valid()?;
-        match method {
-            "stat" | "download" | "target" => self.read(ctx, method, &input).await,
-            "reserve" | "begin" | "chunk" | "finish" | "abort" if write => {
-                ensure!(ctx.user().is_some(), Error::Unauthenticated);
-                self.streams
-                    .write(&self.routes.service, &ctx.subject, method, input)
-                    .await
+        let answer = self.answer(ctx, method, input, write).await;
+        // Package code and its clients may read why, as in TypeScript.
+        answer.map_err(|error| match error.downcast_ref::<Error>() {
+            Some(reason) => {
+                let reason = reason.to_string();
+                error.context(reason)
             }
-            _ => Err(Error::Forbidden.into()),
-        }
+            None => error,
+        })
     }
 }
 

@@ -17,7 +17,13 @@ use async_graphql_parser::{
 use async_graphql_value::{ConstValue, Name};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use ph_identity::IdentityError;
+use ph_model::{DomainError, ModelError};
+use ph_policy::PolicyError;
+use ph_reactor::ModelUnavailable;
+use ph_signing::SignatureError;
 use ph_store::StoreError;
+use ph_wire::Fault;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -258,7 +264,7 @@ impl Api {
     ) -> Result<Response> {
         if let Err(err) = self.host.admit_graphql(&identity, route, "").await {
             return Ok(Response::from_errors(vec![
-                async_graphql::ServerError::new(err.to_string(), None),
+                graphql_error(err).into_server_error(Default::default()),
             ]));
         }
         self.execute_admitted(route, identity, request.into(), None)
@@ -549,14 +555,15 @@ const SERVER_CODES: [&str; 20] = [
     "TOO_MANY_SUBSCRIPTIONS",
 ];
 
+const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
 /// The server cannot write now. HTTP answers have the status 503.
 pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 /// Why a write is refused while the server has no lease on its store.
 pub const NOT_WRITABLE: &str =
     "The server cannot write now, because it lost the connection to its store. Try again later.";
 
-/// An error with the code and the other fields that a client receives.
-#[derive(Debug)]
+/// An error with the text, the code and the other fields that a client receives.
+#[derive(Clone, Debug)]
 pub struct Refusal {
     message: String,
     extensions: serde_json::Map<String, Value>,
@@ -569,17 +576,81 @@ impl Refusal {
             extensions,
         }
     }
+    /// What a client may know about an error. The rest is for the log.
+    pub fn of(error: &anyhow::Error) -> Self {
+        if let Some(refusal) = error.downcast_ref::<Self>() {
+            return refusal.clone();
+        }
+        if let Some(reason) = store_unavailable(error) {
+            tracing::warn!("a request failed, because the store is not available: {error:#}");
+            return Self::new(STORE_UNAVAILABLE, reason.into());
+        }
+        let Some(fault) = Fault::of(error) else {
+            let message = own_text(error).unwrap_or_else(|| "Internal server error".into());
+            let full = format!("{error:#}");
+            if full != message {
+                tracing::warn!("a request failed: {full}");
+            }
+            return Self::new(INTERNAL, message);
+        };
+        let is = |kind: Fault| kind.name() == fault.name();
+        let (code, default) = if is(Fault::DOCUMENT_NOT_FOUND) {
+            ("NOT_FOUND", "Document not found")
+        } else if is(Fault::REDUCER) {
+            ("OPERATION_REJECTED", "Operation rejected")
+        } else if is(Fault::ACTION_DENIED) || is(Fault::FORBIDDEN) {
+            ("FORBIDDEN", "Forbidden: insufficient permissions")
+        } else if is(Fault::UNAUTHENTICATED) {
+            (fault.name(), "Forbidden: authentication required")
+        } else if is(Fault::BAD_USER_INPUT) {
+            (fault.name(), "Invalid input")
+        } else if is(Fault::INTERNAL) {
+            (INTERNAL, "Internal server error")
+        } else if is(Fault::MODEL_UNAVAILABLE) {
+            // Peers read this name in the text.
+            return Self::new(INTERNAL, fault.to_string());
+        } else {
+            (fault.name(), fault.name())
+        };
+        let signature = || {
+            error
+                .chain()
+                .find_map(|e| e.downcast_ref::<SignatureError>())
+        };
+        let message = match (fault.detail(), signature()) {
+            (Some(detail), _) => detail.into(),
+            (None, Some(cause)) => cause.to_string(),
+            (None, None) => default.into(),
+        };
+        Self::new(code, message)
+    }
     /// An error that package code threw. Like any error without a code, one
     /// with a code of the server is an `INTERNAL_SERVER_ERROR`.
     pub fn thrown(message: String, mut extensions: serde_json::Map<String, Value>) -> Self {
         let code = extensions.entry("code").or_insert(Value::Null);
         if code.is_null() || code.as_str().is_some_and(|c| SERVER_CODES.contains(&c)) {
-            *code = json!("INTERNAL_SERVER_ERROR");
+            *code = json!(INTERNAL);
         }
         Self {
             message,
             extensions,
         }
+    }
+    /// An error of this server that comes back through package code. A failed
+    /// job has the name of its fault instead of a code.
+    pub fn returned(message: String, code: &str) -> Self {
+        if let Some(fault) = Fault::named(code) {
+            let named = message.strip_prefix(code);
+            let detail = named.and_then(|text| text.strip_prefix(": "));
+            return Self::of(&fault.because(detail.unwrap_or(&message)).into());
+        }
+        let known = ["NOT_FOUND", "OPERATION_REJECTED"].contains(&code);
+        let code = if known || SERVER_CODES.contains(&code) {
+            code
+        } else {
+            INTERNAL
+        };
+        Self::new(code, message)
     }
     /// Package code did not answer in its time.
     pub fn timeout(message: String) -> Self {
@@ -610,56 +681,34 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
         _ => None,
     })
 }
+/// The text of an error, if this workspace wrote it. A library or a database
+/// can name paths, addresses and tables.
+fn own_text(error: &anyhow::Error) -> Option<String> {
+    let model = matches!(
+        error.downcast_ref(),
+        Some(ModelError::Domain(_) | ModelError::Invalid(_) | ModelError::Unavailable(_))
+    );
+    let identity = error.downcast_ref::<IdentityError>();
+    let identity = identity.is_some_and(|error| !matches!(error, IdentityError::Permissions(_)));
+    let own = error.is::<&'static str>()
+        || error.is::<String>()
+        || error.is::<ModelUnavailable>()
+        || error.is::<PolicyError>()
+        || error.is::<SignatureError>()
+        || error.is::<DomainError>()
+        || model
+        || identity;
+    own.then(|| error.to_string())
+}
 pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
-    let message = format!("{error:#}");
-    if let Some(refusal) = error.downcast_ref::<Refusal>() {
-        return Error::new(message).extend_with(|_, e| {
-            for (name, value) in &refusal.extensions {
-                if let Ok(value) = ConstValue::from_json(value.clone()) {
-                    e.set(name, value);
-                }
+    let refusal = Refusal::of(&error);
+    Error::new(refusal.message).extend_with(|_, e| {
+        for (name, value) in refusal.extensions {
+            if let Ok(value) = ConstValue::from_json(value) {
+                e.set(name, value);
             }
-        });
-    }
-    if let Some(reason) = store_unavailable(&error) {
-        tracing::warn!("a request failed, because the store is not available: {message}");
-        return Error::new(reason).extend_with(|_, e| e.set("code", STORE_UNAVAILABLE));
-    }
-    let code = [
-        "BAD_USER_INPUT",
-        "PEER_PROTOCOL_UNSUPPORTED",
-        "AUTH_EVALUATION_UNSUPPORTED",
-        "INTERNAL_SERVER_ERROR",
-        "DOCUMENT_NOT_FOUND",
-        "UNAUTHENTICATED",
-        "FORBIDDEN",
-        "SIGNED_ACTION_REQUIRED",
-        "MALFORMED_STORED_OPERATION",
-        "ChannelOwnerMismatchError",
-        "DocumentNotFoundError",
-        "InvalidSignatureError",
-        "UpgradePreconditionFailedError",
-        "DowngradeNotSupportedError",
-        "DocumentPurgedError",
-        "DocumentNotDeletedError",
-        "GroupInUseError",
-        "ErasureRequestNotFoundError",
-        "ConsistencyTimeoutError",
-        "DocumentAlreadyExistsError",
-        "ModelUnavailable",
-        "ActionDeniedError",
-        "ReducerError",
-    ]
-    .into_iter()
-    .find(|s| message.contains(s))
-    .unwrap_or("INTERNAL_SERVER_ERROR");
-    let code = match code {
-        "DOCUMENT_NOT_FOUND" | "DocumentNotFoundError" => "NOT_FOUND",
-        "ModelUnavailable" => "INTERNAL_SERVER_ERROR",
-        "ReducerError" => "OPERATION_REJECTED",
-        other => other,
-    };
-    Error::new(message).extend_with(|_, e| e.set("code", code))
+        }
+    })
 }
 
 /// The name of a subgraph in an error.
@@ -821,6 +870,10 @@ fn field(
     field
 }
 
+/// Why the server ends a subscription.
+fn ended(code: &str) -> Error {
+    graphql_error(Refusal::new(code, code.into()).into())
+}
 fn subscription(
     def: &FieldDefinition,
     graph: Arc<dyn Subgraph>,
@@ -844,8 +897,8 @@ fn subscription(
             // An already running query may finish against its old snapshot.
             let stream = tokio::select! {
                 biased;
-                _=session.host.shutdown.cancelled()=>return Err(Error::new("SERVER_SHUTDOWN")),
-                _=lifetime.cancelled()=>return Err(Error::new("SUBGRAPH_RETIRED")),
+                _=session.host.shutdown.cancelled()=>return Err(ended("SERVER_SHUTDOWN")),
+                _=lifetime.cancelled()=>return Err(ended("SUBGRAPH_RETIRED")),
                 result=graph.subscribe(session.clone(),request)=>result.map_err(graphql_error)?,
             };
             let stream = stream

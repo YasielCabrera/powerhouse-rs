@@ -4,6 +4,7 @@ use crate::{FieldRequest, RequestContext, Subgraph, Value, async_trait, json};
 use anyhow::{Context, Result, bail, ensure};
 use ph_identity::{Authorization, DocumentPermissions, GrantRecord, PermissionLevel};
 use ph_reactor::DocumentKey;
+use ph_wire::Fault;
 
 pub struct SystemGraph;
 #[async_trait]
@@ -54,7 +55,7 @@ fn protection(id: &str, policy: &Authorization) -> Value {
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     let value = args[key]
         .as_str()
-        .context("BAD_USER_INPUT: missing field")?;
+        .context(Fault::BAD_USER_INPUT.because("missing field"))?;
     ph_wire::validate_name(value)?;
     Ok(value)
 }
@@ -71,7 +72,10 @@ fn change(
     let op = || required(args, "operationType");
     Ok(match field {
         "setDocumentProtection" => {
-            policy.set_protected(id, args["protected"].as_bool().context("BAD_USER_INPUT")?);
+            policy.set_protected(
+                id,
+                args["protected"].as_bool().context(Fault::BAD_USER_INPUT)?,
+            );
             protection(id, policy)
         }
         "transferDocumentOwnership" => {
@@ -84,7 +88,7 @@ fn change(
             protection(id, policy)
         }
         "grantDocumentPermission" => {
-            let level = serde_json::from_value(args["permission"].clone())?;
+            let level = crate::reactor::input(&args["permission"], "permission")?;
             let user = user()?;
             policy.grant_by(id, &user, level, actor, &now);
             document(
@@ -151,18 +155,22 @@ impl Subgraph for AuthGraph {
         if field == "canExecuteOperation" {
             return Ok(json!(ctx.can_change(id, required(args, "operationType")?)));
         }
-        let actor = ctx.subject.address.as_deref().context("UNAUTHENTICATED")?;
+        let actor = ctx
+            .subject
+            .address
+            .as_deref()
+            .context(Fault::UNAUTHENTICATED)?;
         if req.parent_type == "Mutation" {
             ensure!(
                 !ctx.host.reactor.store().is_purged(id).await?,
-                "DocumentPurgedError"
+                Fault::purged(id)
             );
             return ctx
                 .manage(id, |policy, who| change(policy, who, id, field, args))
                 .await;
         }
         let policy = ctx.host.authorization()?;
-        ensure!(policy.can_manage(id, Some(actor)), "FORBIDDEN");
+        ensure!(policy.can_manage(id, Some(actor)), Fault::FORBIDDEN);
         let empty = DocumentPermissions::default();
         let row = policy.permissions(id).unwrap_or(&empty);
         match field {

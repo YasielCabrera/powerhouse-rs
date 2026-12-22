@@ -96,7 +96,7 @@ async fn the_code_of_an_error_has_one_source() -> Result<()> {
     }
     // The error of a server service keeps the code of the server.
     let (message, extensions) = ask("missing").await?;
-    assert_eq!(message, "DOCUMENT_NOT_FOUND");
+    assert_eq!(message, "Document not found: no-such-document");
     assert_eq!(extensions["code"], "NOT_FOUND");
     assert_eq!(ask("write").await?.1["code"], "FORBIDDEN");
     server.stop()

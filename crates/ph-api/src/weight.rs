@@ -2,10 +2,11 @@
 //! follows every copy of a fragment when it checks its own limits, so a
 //! short query can ask for 2^30 visits. Measure each fragment once instead.
 use async_graphql::{
-    ErrorExtensionValues, Pos, Positioned, Request, ServerError, ServerResult, ValidationResult,
-    Value, Variables,
+    ErrorExtensionValues, Pos, Positioned, Request, Response, ServerError, ServerResult,
+    ValidationResult, Value, Variables,
     extensions::{
-        Extension, ExtensionContext, ExtensionFactory, NextPrepareRequest, NextValidation,
+        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextParseQuery,
+        NextPrepareRequest, NextValidation,
     },
     registry::{MetaField, Registry},
 };
@@ -16,7 +17,7 @@ use async_graphql_value::{Name, Value as Input};
 use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Fields, fragments and spreads in one request after expansion.
@@ -39,17 +40,31 @@ const PAGE: u64 = 100;
 /// The largest page that a resolver returns.
 const MAX_PAGE: u64 = 10_000;
 
-#[derive(Clone, Copy)]
+/// The standard codes for a request that never runs.
+pub(crate) const PARSE_FAILED: &str = "GRAPHQL_PARSE_FAILED";
+pub(crate) const VALIDATION_FAILED: &str = "GRAPHQL_VALIDATION_FAILED";
+pub(crate) const BAD_USER_INPUT: &str = "BAD_USER_INPUT";
+pub(crate) const RESOLUTION_FAILED: &str = "OPERATION_RESOLUTION_FAILURE";
+
 pub(crate) struct QueryWeight {
     pub max_cost: u64,
 }
 impl ExtensionFactory for QueryWeight {
     fn create(&self) -> Arc<dyn Extension> {
-        Arc::new(*self)
+        Arc::new(Admission {
+            max_cost: self.max_cost,
+            unusable: OnceLock::new(),
+        })
     }
 }
+struct Admission {
+    max_cost: u64,
+    /// Why a valid document cannot run: it has no operation of the requested
+    /// name, or the variables do not fit.
+    unusable: OnceLock<Vec<ServerError>>,
+}
 #[async_trait]
-impl Extension for QueryWeight {
+impl Extension for Admission {
     async fn prepare_request(
         &self,
         ctx: &ExtensionContext<'_>,
@@ -61,19 +76,110 @@ impl Extension for QueryWeight {
         aside(|| {
             let variables = std::mem::take(&mut request.variables);
             let registry = &ctx.schema_env.registry;
-            let result = check(request.parsed_query()?, registry, &variables, self.max_cost);
+            let name = request.operation_name.clone();
+            let doc = request.parsed_query()?;
+            let result = check(doc, registry, &variables, self.max_cost);
+            let _ = self.unusable.set(match operation(doc, name.as_deref()) {
+                Ok(operation) => crate::variables::check(operation, &variables, registry),
+                Err(error) => vec![error],
+            });
             request.variables = variables;
             result
         })?;
         Ok(request)
+    }
+    async fn parse_query(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        query: &str,
+        variables: &Variables,
+        next: NextParseQuery<'_>,
+    ) -> ServerResult<ExecutableDocument> {
+        // The text is already parsed. What fails here is a limit.
+        let parsed = next.run(ctx, query, variables).await;
+        parsed.map_err(|error| coded(error, "QUERY_TOO_COMPLEX"))
     }
     async fn validation(
         &self,
         ctx: &ExtensionContext<'_>,
         next: NextValidation<'_>,
     ) -> Result<ValidationResult, Vec<ServerError>> {
-        aside(|| futures::executor::block_on(next.run(ctx)))
+        let unusable = self.unusable.get().cloned().unwrap_or_default();
+        match aside(|| futures::executor::block_on(next.run(ctx))) {
+            Ok(_) if !unusable.is_empty() => Err(unusable),
+            Ok(result) => Ok(result),
+            // The library reports the value of a variable here, at the
+            // argument that uses it.
+            Err(errors)
+                if !unusable.is_empty()
+                    && errors
+                        .iter()
+                        .all(|e| e.message.starts_with("Invalid value for argument")) =>
+            {
+                Err(unusable)
+            }
+            Err(errors) => Err(errors
+                .into_iter()
+                .map(|error| coded(error, VALIDATION_FAILED))
+                .collect()),
+        }
     }
+    async fn execute(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        name: Option<&str>,
+        next: NextExecute<'_>,
+    ) -> Response {
+        let mut response = next.run(ctx, name).await;
+        let errors = std::mem::take(&mut response.errors).into_iter();
+        response.errors = errors.map(|e| coded(e, "INTERNAL_SERVER_ERROR")).collect();
+        response
+    }
+}
+
+/// Whether a request was refused before a resolver ran. A resolver can give
+/// the same code, but its error has a path.
+pub(crate) fn invalid(response: &Response) -> bool {
+    let codes = [
+        PARSE_FAILED,
+        VALIDATION_FAILED,
+        BAD_USER_INPUT,
+        RESOLUTION_FAILED,
+    ];
+    let mut errors = response.errors.iter();
+    response.data == Value::Null
+        && errors.any(|error| {
+            let code = error.extensions.as_ref().and_then(|e| e.get("code"));
+            error.path.is_empty()
+                && matches!(code, Some(Value::String(code)) if codes.contains(&code.as_str()))
+        })
+}
+
+fn operation<'a>(
+    doc: &'a ExecutableDocument,
+    name: Option<&str>,
+) -> ServerResult<&'a OperationDefinition> {
+    let unknown = match name {
+        Some(name) => format!("Unknown operation named \"{name}\"."),
+        None => "Must provide operation name if query contains multiple operations.".into(),
+    };
+    let mut named = doc
+        .operations
+        .iter()
+        .filter(|(key, _)| name.is_none_or(|name| key.is_some_and(|key| key.as_str() == name)));
+    match (named.next(), named.next()) {
+        (Some((_, operation)), None) => Ok(&operation.node),
+        _ => Err(refusal(unknown, RESOLUTION_FAILED, None)),
+    }
+}
+
+/// Give an error of the library a code. Keep the one that it has.
+fn coded(mut error: ServerError, code: &str) -> ServerError {
+    let fields = error.extensions.get_or_insert_default();
+    if fields.get("code").is_none() {
+        fields.set("code", code);
+    }
+    error
 }
 
 /// Parse a query once for all its readers.
@@ -88,7 +194,7 @@ pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> 
             None,
         ));
     }
-    aside(|| request.parsed_query())
+    aside(|| request.parsed_query()).map_err(|error| coded(error, PARSE_FAILED))
 }
 fn crowded(query: &str) -> bool {
     if query.len() <= MAX_TOKENS {
@@ -218,7 +324,7 @@ fn check(
                 };
                 return Err(refusal(
                     format!("{subject} must select only one top level field."),
-                    "GRAPHQL_VALIDATION_FAILED",
+                    VALIDATION_FAILED,
                     Some(pos),
                 ));
             }

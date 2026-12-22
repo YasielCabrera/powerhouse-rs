@@ -2,6 +2,7 @@ use crate::{Result, Value, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::RequestContext;
 use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
+use ph_wire::Fault;
 mod drives;
 mod writes;
 
@@ -200,7 +201,7 @@ pub(crate) async fn service(
                 .filter(|m| m.id() == id)
                 .cloned()
                 .collect::<Vec<_>>();
-            ensure!(!models.is_empty(), "ModelUnavailable: {id}");
+            ensure!(!models.is_empty(), Fault::MODEL_UNAVAILABLE.because(id));
             let metadata: Value = serde_json::from_slice(&ph_sdk::model::wasm::exchange(
                 Ok(&models),
                 br#"{"method":"describe"}"#,
@@ -215,7 +216,10 @@ pub(crate) async fn service(
         "invokeModel" => {
             let id = required(args, "type")?;
             let version = serde_json::from_value(args["version"].clone())?;
-            let model = ctx.models().get(id, version).context("ModelUnavailable")?;
+            let model = ctx
+                .models()
+                .get(id, version)
+                .context(Fault::MODEL_UNAVAILABLE)?;
             let mut payload = args["payload"].clone();
             ensure!(
                 matches!(
@@ -363,6 +367,6 @@ pub(crate) async fn service(
         "taken" if write => Ok(json!(ctx.is_taken(&key(args)?).await?)),
         method if method.starts_with("drive.") => drives::service(ctx, method, args, write).await,
         other if write => writes::service(ctx, other, args).await,
-        _ => bail!("FORBIDDEN: unsupported service or operation outside a mutation"),
+        _ => bail!(Fault::FORBIDDEN.because("unsupported service or operation outside a mutation")),
     }
 }

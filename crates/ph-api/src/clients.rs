@@ -2,6 +2,7 @@
 use crate::RequestContext;
 use anyhow::{Result, ensure};
 use ph_sdk::{Client, Creation, DocumentKey, WriteHandle};
+use ph_wire::Fault;
 use serde_json::Value;
 
 impl RequestContext {
@@ -40,7 +41,7 @@ impl RequestContext {
             self.host
                 .authorization()?
                 .can_create(self.subject.address.as_deref()),
-            "FORBIDDEN"
+            Fault::FORBIDDEN
         );
         let prepared = Client::new(self.host.reactor.clone()).prepare_document(draft)?;
         let creator = &draft["header"]["sig"]["publicKey"];
@@ -146,8 +147,11 @@ impl RequestContext {
             .view
             .get_scopes(key, scopes, false)
             .await?
-            .context("DOCUMENT_NOT_FOUND")?;
-        ensure!(self.can_read(&doc.header.id), "DOCUMENT_NOT_FOUND");
+            .with_context(|| Fault::not_found(&key.document_id))?;
+        ensure!(
+            self.can_read(&doc.header.id),
+            Fault::not_found(&key.document_id)
+        );
         doc.retain_children(self.reader());
         Ok(doc)
     }

@@ -3,10 +3,11 @@ use anyhow::bail;
 use ph_drive::Kind;
 use ph_reactor::{Job, OperationFilter};
 use ph_sync::{Poll, Role};
+use ph_wire::Fault;
 
 pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
     if !args["consistency"].is_null() {
-        ctx.consistent(&serde_json::from_value(args["consistency"].clone())?)
+        ctx.consistent(&input(&args["consistency"], "consistency")?)
             .await?;
     }
     let paging = &args["paging"];
@@ -48,7 +49,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                         .document_type
                         .as_deref()
                         .is_some_and(|ty| !ty.is_empty()),
-                "INTERNAL_SERVER_ERROR: Failed to find documents: No search criteria provided"
+                Fault::INTERNAL.because("Failed to find documents: No search criteria provided")
             );
             let mut docs = ctx.find(&filter).await?;
             if filter.parent_id.is_none() && filter.document_type.is_some() {
@@ -142,7 +143,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         "evaluateActions" => {
             let k = key(args, &["documentIdOrSlug", "documentIdentifier"])?;
             let candidates: Vec<ph_sdk::ActionCandidate> =
-                serde_json::from_value(args["candidates"].clone())?;
+                input(&args["candidates"], "candidates")?;
             let mut answer = json!(ctx.evaluate_actions(&k, &candidates).await?);
             for e in answer["evaluations"]
                 .as_array_mut()
@@ -158,7 +159,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             Ok(answer)
         }
         "pollSyncEnvelopes" => {
-            let poll: Poll = serde_json::from_value(args.clone())?;
+            let poll: Poll = input(args, "poll")?;
             Ok(json!(ctx.host.sync.poll(&ctx.subject, poll).await?))
         }
         "syncHolds" => {
@@ -192,7 +193,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         "peerAgreement" => {
             let collection = id(args, &["collectionId"])?;
             let (drive, _) = ph_drive::parse_collection(collection)?;
-            ensure!(ctx.can_read(drive), "FORBIDDEN");
+            ensure!(ctx.can_read(drive), Fault::FORBIDDEN);
             ctx.host.sync.agreement(collection).await
         }
         "driveNodes" | "driveNode" | "driveDescendants" => drive(ctx, field, args).await,
@@ -217,21 +218,30 @@ pub(super) async fn operations(
     } else {
         key(filter, &["documentIdOrSlug", "documentId"])?
     };
+    let asked = key.document_id.clone();
     let key = ctx.host.reactor.resolve(&key).await?;
-    ensure!(ctx.can_read(&key.document_id), "DOCUMENT_NOT_FOUND");
+    ensure!(ctx.can_read(&key.document_id), Fault::not_found(&asked));
     let opts = if filter.is_null() {
         OperationFilter::default()
     } else {
-        serde_json::from_value(filter.clone())?
+        input(filter, "filter")?
     };
     let paging = &args["paging"];
     let cursor = paging["cursor"].as_str().unwrap_or_default();
     let limit = match paging["limit"].as_i64() {
-        Some(value) => Some(u32::try_from(value).context("BAD_USER_INPUT: invalid page size")?),
+        Some(value) => {
+            Some(u32::try_from(value).context(Fault::BAD_USER_INPUT.because("invalid page size"))?)
+        }
         None if !cursor.is_empty() => Some(100),
         _ => None,
     };
     let page = ctx.view.operation_page(&key, &opts, cursor, limit).await?;
+    // A deleted document keeps its history. The answer for one that never
+    // existed is the same as for a hidden one.
+    ensure!(
+        !page.items.is_empty() || ctx.is_taken(&key).await?,
+        Fault::not_found(&asked)
+    );
     let items = page
         .items
         .iter()

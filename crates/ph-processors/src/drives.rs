@@ -18,6 +18,7 @@ use ph_sdk::{
     reactor::{PurgeRecord, Row, event_row},
 };
 use ph_store::{Commit, Event, Lease};
+use ph_wire::Fault;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
@@ -1250,9 +1251,11 @@ impl Runner {
             let all = records.iter().flat_map(|r| r.iter()).all(|r| r.clearable);
             anyhow::ensure!(
                 records.is_some() && all,
-                "BAD_USER_INPUT: cannot clear {}: a processor of drive {} has no clear() or is not running",
-                self.name(),
-                DocumentKey::from_storage_key(key)?.document_id
+                Fault::BAD_USER_INPUT.because(format!(
+                    "cannot clear {}: a processor of drive {} has no clear() or is not running",
+                    self.name(),
+                    DocumentKey::from_storage_key(key)?.document_id
+                ))
             );
         }
         Ok(())
@@ -1338,8 +1341,10 @@ impl Runner {
             let last = record.ordinal(cp.ordinal);
             anyhow::ensure!(
                 (record.floor..=last).contains(&from),
-                "BAD_USER_INPUT: processor can replay from ordinal {} to {last}, not {from}",
-                record.floor
+                Fault::BAD_USER_INPUT.because(format!(
+                    "processor can replay from ordinal {} to {last}, not {from}",
+                    record.floor
+                ))
             );
             record.rewind(from, base, &markers);
             if owing {
@@ -1365,7 +1370,9 @@ impl Runner {
             .context("the processor is not running")?;
         anyhow::ensure!(
             bound.clearable,
-            "BAD_USER_INPUT: cannot clear processor {processor_id}: it has no clear()"
+            Fault::BAD_USER_INPUT.because(format!(
+                "cannot clear processor {processor_id}: it has no clear()"
+            ))
         );
         let drive = &drives[&key];
         let request = json!({"method":"clearProcessor","slots":bound.shares,

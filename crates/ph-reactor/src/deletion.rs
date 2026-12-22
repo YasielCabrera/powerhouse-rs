@@ -3,6 +3,7 @@
 //! apparent orphan. Only authorized endpoints leave this module.
 use crate::{DocumentKey, HEAD, MAX_TRIES, Reactor, View, execution::Head, over_limit};
 use anyhow::{Context, Result, ensure};
+use ph_wire::Fault;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +132,7 @@ impl View {
                     "one deletion batch requires one branch"
                 );
                 let key = self.get_bare(key).await?;
-                let key = key.context("DocumentNotFoundError")?.key();
+                let key = key.context(Fault::DOCUMENT_NOT_FOUND)?.key();
                 if !ids.contains(&key) {
                     ids.push(key)
                 }
@@ -145,7 +146,7 @@ impl View {
             let mut result = vec![];
             let mut checked = BTreeSet::new();
             for key in topology.expand(ids).await? {
-                ensure!(topology.live[&key], "DocumentNotFoundError");
+                ensure!(topology.live[&key], Fault::DOCUMENT_NOT_FOUND);
                 let mut incoming = topology.incoming(&key).await?.clone();
                 let sources = incoming.iter().map(|(source, _)| source.clone());
                 topology.check(sources.collect::<Vec<_>>()).await?;
@@ -155,7 +156,7 @@ impl View {
                         self.get_bare(k)
                             .await?
                             .filter(|d| d.state.get(ph_wire::DOCUMENT).is_some())
-                            .context("DocumentNotFoundError")?;
+                            .context(Fault::DOCUMENT_NOT_FOUND)?;
                     }
                 }
                 result.push(DeleteTarget { key, incoming });

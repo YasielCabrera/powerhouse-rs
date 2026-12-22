@@ -3,8 +3,9 @@ use crate::{
     Result, Task, Value, async_trait, json,
 };
 use anyhow::{Context, ensure};
-use ph_api::{Events, FieldRequest, Subgraph};
-use ph_processors::FactoryHost;
+use futures::StreamExt;
+use ph_api::{Events, FieldRequest, Refusal, Subgraph};
+use ph_processors::{FactoryHost, HandlerFailed};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Duration};
 use tracing::Instrument;
@@ -87,13 +88,24 @@ impl Subgraph for NodeGraph {
         call.spawn(
             async move { worker.request(request, Some(&ctx), write).await }.in_current_span(),
         );
-        call.join_next().await.context("the call stopped")??
+        let answer = call.join_next().await.context("the call stopped")?;
+        answer?.map_err(shown)
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {
         let place = ctx.package_subscription()?;
         let request = json!({"field":field,"headers":**ctx.headers(),
             "pluginGraph":self.attached.then_some(&self.name)});
-        self.worker.subscribe(request, ctx, place).await
+        let events = self.worker.subscribe(request, ctx, place).await;
+        let events = events.map_err(shown)?;
+        Ok(events.map(|event| event.map_err(shown)).boxed())
+    }
+}
+/// The client reads why the package could not answer, such as an answer that
+/// is too large.
+fn shown(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<HandlerFailed>() {
+        Ok(HandlerFailed(reason)) => Refusal::thrown(reason, Default::default()).into(),
+        Err(error) => error,
     }
 }
 pub struct NodeProcessor {

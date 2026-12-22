@@ -418,6 +418,8 @@ async fn execute(
             });
             let status = if refused {
                 StatusCode::SERVICE_UNAVAILABLE
+            } else if crate::weight::invalid(&response) {
+                StatusCode::BAD_REQUEST
             } else {
                 StatusCode::OK
             };
@@ -477,11 +479,32 @@ fn creating_drive(request: &mut Request, id: &str) -> bool {
         _ => false,
     }
 }
+/// The body of a POST request. A mistake in it has the answer of Apollo
+/// Server, not the plain text of axum.
+struct Asked(Request);
+impl<S: Send + Sync> axum::extract::FromRequest<S> for Asked {
+    type Rejection = Response;
+    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
+        use axum::extract::rejection::JsonRejection;
+        match Json::<Request>::from_request(request, state).await {
+            Ok(Json(request)) if request.query.is_empty() => Err(no_query()),
+            Ok(Json(request)) => Ok(Self(request)),
+            Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => {
+                Err(no_query())
+            }
+            Err(other) => Err(other.into_response()),
+        }
+    }
+}
+fn no_query() -> Response {
+    let text = "The request must be a JSON object with a non-empty `query`. A list of requests is not supported.";
+    failure(StatusCode::BAD_REQUEST, "BAD_REQUEST", text)
+}
 async fn post(
     State(api): State<Api>,
     client: Client,
     headers: HeaderMap,
-    Json(request): Json<Request>,
+    Asked(request): Asked,
 ) -> Response {
     execute(api, "", client, headers, request).await
 }
@@ -490,7 +513,7 @@ async fn graph_post(
     Path(route): Path<String>,
     client: Client,
     headers: HeaderMap,
-    Json(request): Json<Request>,
+    Asked(request): Asked,
 ) -> Response {
     execute(api, &route, client, headers, request).await
 }

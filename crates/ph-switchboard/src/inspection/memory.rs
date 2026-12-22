@@ -1,6 +1,7 @@
 //! Native RSS sampling. We deliberately do not report OS memory as a V8 heap.
 use super::*;
 use ph_extensions::{CancellationToken, Task};
+use ph_wire::Fault;
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 use tokio::sync::Notify;
 
@@ -79,16 +80,16 @@ impl Memory {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn configure(&self, args: &Value) -> Result<()> {
-        let enabled = args["enabled"].as_bool().context("BAD_USER_INPUT")?;
+        let enabled = args["enabled"].as_bool().context(Fault::BAD_USER_INPUT)?;
         let mut s = self.state();
         let interval = if args["intervalMs"].is_null() {
             s.interval
         } else {
-            args["intervalMs"].as_u64().context("BAD_USER_INPUT")?
+            args["intervalMs"].as_u64().context(Fault::BAD_USER_INPUT)?
         };
         ensure!(
             (100..=3_600_000).contains(&interval),
-            "BAD_USER_INPUT: telemetry interval is out of range"
+            Fault::BAD_USER_INPUT.because("telemetry interval is out of range")
         );
         let outputs: Vec<String> = if args["outputs"].is_null() {
             s.outputs.clone()
@@ -100,7 +101,7 @@ impl Memory {
                 && outputs
                     .iter()
                     .all(|v| matches!(v.as_str(), "memory" | "file" | "console")),
-            "BAD_USER_INPUT: invalid telemetry output"
+            Fault::BAD_USER_INPUT.because("invalid telemetry output")
         );
         if outputs.iter().any(|v| v == "file") && enabled && s.sink.is_none() {
             s.sink = Some(Sink::open(self.directory.as_ref())?);
@@ -127,7 +128,7 @@ impl Memory {
         let limit = if args["limit"].is_null() {
             100
         } else {
-            args["limit"].as_u64().context("BAD_USER_INPUT")?
+            args["limit"].as_u64().context(Fault::BAD_USER_INPUT)?
         };
         let mut samples = s
             .samples

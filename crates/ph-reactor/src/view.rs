@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ph_history::{MemberChange, grouped_targets};
 use ph_policy::{Groups, ReadGate, referenced_group_ids};
+use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,7 +99,13 @@ impl Reactor {
     /// A token is a set of physical stream positions. Ordinals and logical
     /// action counts cannot substitute for those positions after a rewind.
     pub async fn consistent(&self, token: &ConsistencyToken) -> Result<bool> {
-        ensure!(token.version == 1, "invalid consistency token");
+        ensure!(
+            token.version == 1,
+            Fault::BAD_USER_INPUT.because(format!(
+                "Unsupported consistency token version {}",
+                token.version
+            ))
+        );
         // Rewinds can write many physical occurrences for one input. A
         // single projection read covers all coordinates for that key.
         let mut required = BTreeMap::<DocumentKey, BTreeMap<&str, u32>>::new();
@@ -120,7 +127,7 @@ impl Reactor {
         for (key, positions) in required {
             ensure!(
                 !self.store().is_purged(&key.document_id).await?,
-                "DocumentPurgedError"
+                Fault::purged(&key.document_id)
             );
             let (_, view) = self.published(&key.storage_key()).await?;
             if view.is_none_or(|v| {
@@ -139,7 +146,7 @@ impl Reactor {
         while !self.consistent(token).await? {
             ensure!(
                 start.elapsed() < self.config().read_timeout,
-                "ConsistencyTimeoutError"
+                Fault::CONSISTENCY_TIMEOUT
             );
             crate::wake_on(&mut events,|event|matches!(event,crate::Event::Job{key,status:crate::JobStatus::ReadReady,..}
                 if token.coordinates.iter().any(|c|c.document_id==key.document_id&&c.branch==key.branch))).await;
@@ -400,7 +407,8 @@ impl View {
         self.get_scopes(key, None, false).await
     }
     pub async fn require(&self, key: &DocumentKey) -> Result<Document> {
-        self.get(key).await?.context("DocumentNotFoundError")
+        let doc = self.get(key).await?;
+        doc.with_context(|| Fault::not_found(&key.document_id))
     }
     pub async fn at(
         &self,
@@ -752,14 +760,14 @@ impl View {
         let key = self.reactor.resolve(key).await?;
         ensure!(
             self.access(&key).await?.contains(scope),
-            "DocumentNotFoundError"
+            Fault::DOCUMENT_NOT_FOUND
         );
         let head = self
             .reactor
             .head(&key)
             .await?
             .1
-            .context("DocumentNotFoundError")?;
+            .context(Fault::DOCUMENT_NOT_FOUND)?;
         Ok(head.targets.get(scope).cloned().unwrap_or_default())
     }
 
@@ -772,7 +780,7 @@ impl View {
         let key = self.reactor.resolve(key).await?;
         ensure!(
             self.access(&key).await?.contains(scope),
-            "DocumentNotFoundError"
+            Fault::DOCUMENT_NOT_FOUND
         );
         let p = self.reactor.replay(&key).await?;
         let rows = p
@@ -798,7 +806,7 @@ impl View {
         let mut total = 0;
         for action in actions {
             let scope = &action.scope;
-            ensure!(permitted.contains(scope), "DocumentNotFoundError");
+            ensure!(permitted.contains(scope), Fault::DOCUMENT_NOT_FOUND);
             let mut group = vec![];
             if matches!(action.kind.as_str(), "UNDO" | "REDO") {
                 ensure!(

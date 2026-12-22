@@ -3,6 +3,7 @@
 use super::*;
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
 use ph_packages::VerifiedPackage;
+use ph_wire::Fault;
 use runtime::{PackageChange, PackageManager};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -309,7 +310,7 @@ impl Packages {
         url: Option<&str>,
         install: bool,
     ) -> Result<Value> {
-        ensure!(ctx.is_operator()?, "FORBIDDEN");
+        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         let serial = self.0.changes.clone().lock_owned().await;
         let (packages, ctx, name, url) = (
             self.clone(),
@@ -327,6 +328,14 @@ impl Packages {
         })
         .await
         .context("package activation stopped")?
+        .map_err(|error| {
+            if Fault::of(&error).is_some() || ph_api::store_unavailable(&error).is_some() {
+                error
+            } else {
+                // The operator needs the reason and not only the last step.
+                anyhow::anyhow!("{error:#}")
+            }
+        })
     }
     async fn change_locked(
         &self,
@@ -337,7 +346,7 @@ impl Packages {
     ) -> Result<Value> {
         let authorize = || -> Result<()> {
             ensure!(self.0.running.load(Ordering::Acquire), "server closing");
-            ensure!(ctx.is_operator()?, "FORBIDDEN");
+            ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
             Ok(())
         };
         authorize()?;
@@ -397,7 +406,7 @@ impl Subgraph for Packages {
     async fn resolve(&self, ctx: &RequestContext, req: FieldRequest) -> Result<Value> {
         ctx.valid()?;
         let args = &req.arguments;
-        let name = || args["name"].as_str().context("BAD_USER_INPUT");
+        let name = || args["name"].as_str().context(Fault::BAD_USER_INPUT);
         match req.field.as_str() {
             "Packages" => Ok(json!({})),
             "installedPackages" => Ok(json!(self.manager().installed())),

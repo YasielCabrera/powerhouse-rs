@@ -2,6 +2,7 @@
 use crate::{ConsistencyToken, Document, DocumentKey, Job, Reactor, View};
 use anyhow::{Context, Result, ensure};
 use ph_policy::{Conditions, Decision, Request, evaluate};
+use ph_wire::Fault;
 use ph_wire::{AUTH, validate_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -104,16 +105,14 @@ impl View {
     /// Resolve against the committed write head. The serving projection
     /// may still be behind this description.
     pub async fn describe(&self, key: &DocumentKey) -> Result<WriteTargetDescription> {
+        let missing = Fault::not_found(&key.document_id);
         let key = self.reactor.resolve(key).await?;
         let Some(head) = self.reactor.head(&key).await?.1 else {
-            anyhow::bail!("DocumentNotFoundError")
+            anyhow::bail!(missing)
         };
         let d = head.document;
         let scopes = self.access(&key).await?;
-        ensure!(
-            d.ready() && !d.deleted() && !scopes.is_empty(),
-            "DocumentNotFoundError"
-        );
+        ensure!(d.ready() && !d.deleted() && !scopes.is_empty(), missing);
         let mut revision = d.revisions;
         revision.retain(|s, _| scopes.contains(s));
         Ok(WriteTargetDescription {
@@ -129,7 +128,7 @@ impl View {
         Ok(self
             .get_by_id_or_slug(key, None)
             .await?
-            .context("DocumentNotFoundError")?
+            .with_context(|| Fault::not_found(&key.document_id))?
             .header
             .id)
     }
@@ -168,7 +167,7 @@ impl View {
                 .get_scopes(key, scopes, false)
                 .await?
                 .filter(|d| d.header.id == key.document_id)
-                .context("DocumentNotFoundError")?;
+                .with_context(|| Fault::not_found(&key.document_id))?;
             docs.push(doc);
         }
         Ok(docs)
@@ -204,17 +203,17 @@ impl View {
         candidates: &[ActionCandidate],
     ) -> Result<Vec<Decision>> {
         let options = self.reactor.config().replay;
-        ensure!(options.auth_enforcement, "AUTH_EVALUATION_UNSUPPORTED");
+        ensure!(options.auth_enforcement, Fault::AUTH_EVALUATION_UNSUPPORTED);
         let key = self.reactor.resolve(key).await?;
-        ensure!(self.permitted(&key.document_id), "DocumentNotFoundError");
+        ensure!(self.permitted(&key.document_id), Fault::DOCUMENT_NOT_FOUND);
         let doc = self
             .reactor
             .head(&key)
             .await?
             .1
-            .context("DocumentNotFoundError")?
+            .context(Fault::DOCUMENT_NOT_FOUND)?
             .document;
-        ensure!(!doc.deleted() && doc.ready(), "DocumentNotFoundError");
+        ensure!(!doc.deleted() && doc.ready(), Fault::DOCUMENT_NOT_FOUND);
         let state = &doc.state;
         let groups = self.reactor.groups(state).await?;
         candidates

@@ -2,6 +2,7 @@
 //! processor uses the same fenced cursor and retry rules as Switchboard.
 use super::*;
 use ph_processors::{Priority, Runner};
+use ph_wire::Fault;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -54,7 +55,7 @@ impl Processors {
                 if method == "processors.rerun" {
                     let from = args[1]["fromOrdinal"]
                         .as_u64()
-                        .context("BAD_USER_INPUT: invalid ordinal")?;
+                        .context(Fault::BAD_USER_INPUT.because("invalid ordinal"))?;
                     runner.rerun(id, from, args[1]["clear"] == true).await?;
                 } else {
                     runner.retry(id).await?;

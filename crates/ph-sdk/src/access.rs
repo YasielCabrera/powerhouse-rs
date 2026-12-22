@@ -5,6 +5,7 @@
 use crate::{AUTH, Action, Client, Creation, Document, DocumentKey, GLOBAL, Job, WriteHandle};
 use anyhow::{Context, Result, ensure};
 use ph_policy::{GROUP_DOCUMENT_TYPE, validate_grant, validate_initial_grants};
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -174,7 +175,7 @@ impl Client {
             Some(v) => registry.get(model, v),
             None => registry.latest(model),
         }
-        .with_context(|| format!("ModelUnavailable: {model}"))?;
+        .with_context(|| Fault::MODEL_UNAVAILABLE.because(model))?;
         let options = self.protected_options(descriptor, options, grants)?;
         self.create_at(model, Some(descriptor.version()), options)
             .await
@@ -242,8 +243,7 @@ impl Sharing {
             .await?;
         ensure!(
             decision.allowed(),
-            "ActionDeniedError: {}",
-            decision.denied_reason().unwrap_or_default()
+            Fault::ACTION_DENIED.because(decision.denied_reason().unwrap_or_default())
         );
         let job = self
             .client

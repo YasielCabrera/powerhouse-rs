@@ -2,6 +2,7 @@
 //! placement and validate the parent before signing an edit.
 use super::*;
 use ph_history::DriveLayout;
+use ph_wire::Fault;
 use ph_wire::{DOCUMENT, GLOBAL, validate_name};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,7 +97,7 @@ impl Writer {
         let verdict = self.client.evaluate(key, &candidates).await?;
         ensure!(
             verdict.all_allowed,
-            "ActionDeniedError: cannot change drive placement"
+            Fault::ACTION_DENIED.because("cannot change drive placement")
         );
         Ok(())
     }

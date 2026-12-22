@@ -74,10 +74,10 @@ function bound(services, run) {
 }
 /** The most text that the extensions of one error may have. */
 const MAX_EXTENSIONS = 16384;
-/** The errors of the services of the server, and their text. */
+/** The errors of the services of the server, with their text and code. */
 const fromServer = new WeakMap();
-function serverError(text, error = new Error(text)) {
-  fromServer.set(error, text);
+function serverError(text, code, error = new Error(text)) {
+  fromServer.set(error, { text, code });
   return error;
 }
 /** What the server needs to know about an error that ends a request. */
@@ -85,8 +85,9 @@ function describeError(error) {
   // The server shortens it after it replaced the values of variables.
   const text = String(error?.message ?? error).slice(0, 16384);
   const { extensions } = Object(error);
-  if (!extensions && error && fromServer.get(error) === error.message)
-    return { error: text, server: true };
+  const own = extensions ? undefined : fromServer.get(Object(error));
+  if (own && own.text === error.message)
+    return { error: text, server: own.code ?? true };
   const code = extensions?.code;
   const described = {
     error: text,
@@ -145,7 +146,7 @@ function synchronous(method, args) {
   if (response?.id !== request.id || response.call !== call)
     throw new Error("Invalid model reply");
   if (response.cancelled) throw new RequestEnded();
-  if (response.error) throw serverError(response.error);
+  if (response.error) throw serverError(response.error, response.code);
   return response.value;
 }
 function call(method, args = {}) {
@@ -213,6 +214,7 @@ async function modules(type) {
       if (error.kind === "domain" && errors?.has(error.code))
         throw serverError(
           error.message,
+          undefined,
           new (errors.get(error.code))(error.message),
         );
       throw Object.assign(serverError(error.message), {
@@ -358,7 +360,9 @@ async function batch(request) {
     });
     handles[key] = await handle(receipt);
     if (job.status === "FAILED") {
-      const failed = Promise.reject(serverError(job.error ?? "Failed job"));
+      const failed = Promise.reject(
+        serverError(job.error ?? "Failed job", job.errorName),
+      );
       failed.catch(() => {});
       handles[key].written = handles[key].readable = failed;
       handles[key].document = () => failed;
@@ -463,7 +467,7 @@ const write = Object.freeze({
 });
 function writeClient() {
   if (!local.getStore()?.write)
-    throw serverError("FORBIDDEN: write client requires a mutation");
+    throw serverError("write client requires a mutation", "FORBIDDEN");
   return write;
 }
 /** The clients of `ctx`, with the rights of its caller only. */
@@ -741,7 +745,7 @@ input.on(parentPort ? "message" : "line", (packet) => {
       return;
     if (!pc || pc.id !== id) throw new Error("Unexpected service response");
     pending.delete(call);
-    if (envelope.error) pc.reject(serverError(envelope.error));
+    if (envelope.error) pc.reject(serverError(envelope.error, envelope.code));
     else pc.resolve(envelope.value);
     return;
   }

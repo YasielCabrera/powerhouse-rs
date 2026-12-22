@@ -6,6 +6,7 @@ use crate::{Engine, Result, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;
 use ph_api::{FieldRequest, RequestContext, Subgraph};
+use ph_sdk::Fault;
 use ph_secrets::{SecretStat, Vault};
 use std::time::Duration;
 use uuid::Uuid;
@@ -50,14 +51,14 @@ impl RuntimeGraph {
         self.engine.flows.contains_key(id) && ctx.can_read(id)
     }
     fn write(&self, ctx: &RequestContext, id: &str) -> Result<()> {
-        ensure!(self.engine.flows.contains_key(id), "FORBIDDEN");
+        ensure!(self.engine.flows.contains_key(id), Fault::FORBIDDEN);
         self.write_run(ctx, id)
     }
     /// For the runs of a workflow, which outlive it.
     fn write_run(&self, ctx: &RequestContext, workflow: &str) -> Result<()> {
         ensure!(
             ctx.can_read(workflow) && ctx.can_change(workflow, "EXECUTE_WORKFLOW"),
-            "FORBIDDEN"
+            Fault::FORBIDDEN
         );
         Ok(())
     }
@@ -88,7 +89,7 @@ impl RuntimeGraph {
                 let owner = text(a, "documentId")?;
                 ensure!(
                     ctx.can_read(owner) && ctx.can_change(owner, "UPDATE_SECRET"),
-                    "FORBIDDEN"
+                    Fault::FORBIDDEN
                 );
                 ensure!(
                     self.engine.flows.contains_key(owner)
@@ -108,7 +109,7 @@ impl RuntimeGraph {
                 if field == "secret" {
                     return Ok(record);
                 }
-                ensure!(record["manageable"] == true, "FORBIDDEN");
+                ensure!(record["manageable"] == true, Fault::FORBIDDEN);
                 let value = if field == "rotateSecret" {
                     Some(text(a, "value")?)
                 } else {
@@ -159,14 +160,14 @@ impl Subgraph for RuntimeGraph {
             }
             _ => {}
         }
-        ensure!(ctx.user().is_some(), "UNAUTHENTICATED");
+        ensure!(ctx.user().is_some(), Fault::UNAUTHENTICATED);
         if matches!(
             field,
             "createSecret" | "rotateSecret" | "deleteSecret" | "secret" | "secrets"
         ) {
             return self.secrets(ctx, field, a).await;
         }
-        ensure!(ctx.is_operator()?, "FORBIDDEN");
+        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         if matches!(field, "runs" | "runsPage" | "run" | "waitingRuns") {
             if let Some(id) = a["workflowId"].as_str() {
                 ensure!(ctx.can_read(id), "workflow not available");
@@ -238,7 +239,7 @@ impl Subgraph for RuntimeGraph {
                 Some(o) => {
                     o.view(
                         text(a, "state")?,
-                        &ctx.user().context("UNAUTHENTICATED")?.address,
+                        &ctx.user().context(Fault::UNAUTHENTICATED)?.address,
                     )
                     .await?
                 }
@@ -256,7 +257,7 @@ impl Subgraph for RuntimeGraph {
                 self.write(ctx, &c.workflow_id)?;
                 o.start(
                     c,
-                    &ctx.user().context("UNAUTHENTICATED")?.address,
+                    &ctx.user().context(Fault::UNAUTHENTICATED)?.address,
                     ctx.origin(),
                     a,
                 )

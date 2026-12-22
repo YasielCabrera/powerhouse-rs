@@ -283,7 +283,7 @@ The subscriptions and queries of all callers share the process and the memory of
 
 Throw a `GraphQLError` to give the client a code and more fields. The client receives its message and its `extensions` unchanged, as in TypeScript, with these limits:
 
-- An error without a code gets `INTERNAL_SERVER_ERROR`. Words in its message change nothing. An error of a service of the server, such as `ctx.clients`, keeps the code of the server.
+- An error without a code gets `INTERNAL_SERVER_ERROR`. Words in its message change nothing. A subgraph in Rust returns a `ph_sdk::Fault`, such as `Fault::FORBIDDEN.because("…")`, to select a code. An error of a service of the server, such as `ctx.clients`, keeps the code of the server.
 - Codes with which the server itself reports something become `INTERNAL_SERVER_ERROR`, because clients and peers decide with them. Examples are `TIMEOUT`, `TOO_MANY_SUBSCRIPTIONS`, `SUBGRAPH_RETIRED` and `MALFORMED_STORED_OPERATION`. `FORBIDDEN` and `UNAUTHENTICATED` are allowed.
 - `extensions` with more than 16,384 characters of JSON, or that are not JSON, are left out except for the code. The log of the package has the reason. A message is cut after 2,048 characters.
 - The values of the variables of the package are replaced by their names, also in `extensions`.

@@ -1,5 +1,6 @@
 use crate::{Client, Document, DocumentKey, WriteHandle};
 use anyhow::{Context, Result, ensure};
+use ph_wire::Fault;
 
 pub use ph_wire::Relationship;
 
@@ -71,7 +72,7 @@ impl Client {
             ensure!(
                 self.actions_allowed(target, std::slice::from_ref(action))
                     .await?,
-                "FORBIDDEN"
+                Fault::FORBIDDEN
             );
         }
         let added = self.execute(&dest, vec![add]).await?;

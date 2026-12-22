@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::Stream;
+use ph_wire::Fault;
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
@@ -21,7 +22,7 @@ fn offset(value: &str) -> Result<u32> {
     }
     value
         .parse()
-        .context("BAD_USER_INPUT: invalid operation cursor")
+        .context(Fault::BAD_USER_INPUT.because("invalid operation cursor"))
 }
 
 impl View {
@@ -34,16 +35,19 @@ impl View {
         cursor: &str,
         limit: Option<u32>,
     ) -> Result<OperationPage> {
-        ensure!(cursor.len() <= 4096, "BAD_USER_INPUT: oversized cursor");
+        ensure!(
+            cursor.len() <= 4096,
+            Fault::BAD_USER_INPUT.because("oversized cursor")
+        );
         ensure!(
             limit.is_none_or(|n| (1..=10000).contains(&n)),
-            "BAD_USER_INPUT: invalid page size"
+            Fault::BAD_USER_INPUT.because("invalid page size")
         );
         let composite = cursor
             .strip_prefix("c:")
             .map(serde_json::from_str::<BTreeMap<String, String>>)
             .transpose()
-            .context("BAD_USER_INPUT: invalid composite cursor")?;
+            .context(Fault::BAD_USER_INPUT.because("invalid composite cursor"))?;
         let start = if composite.is_some() {
             0
         } else {

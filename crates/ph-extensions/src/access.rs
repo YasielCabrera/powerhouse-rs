@@ -4,6 +4,7 @@
 use crate::{Result, Value, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{AuthGraph, FieldRequest, RequestContext, Right, Subgraph};
+use ph_wire::Fault;
 
 pub(crate) const NO_CALLER: &str = "authorization needs the request of a caller. Setup, processors and code that outlives its request have no rights";
 
@@ -52,7 +53,7 @@ pub(crate) async fn service(
             let changes = args["changes"] == true;
             ensure!(
                 write || !changes,
-                "FORBIDDEN: changing permissions requires a mutation"
+                Fault::FORBIDDEN.because("changing permissions requires a mutation")
             );
             let request = FieldRequest {
                 parent_type: if changes { "Mutation" } else { "Query" }.into(),
