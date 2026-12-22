@@ -76,6 +76,15 @@ async function drainCalls() {
   while (mine().length)
     await Promise.allSettled(mine().map((item) => item.settled));
 }
+// A processor may start a host call without awaiting it, or fail before one
+// ends. Its own answer counts.
+async function settled(answer) {
+  try {
+    return await answer;
+  } finally {
+    await drainCalls();
+  }
+}
 async function paged(method, args) {
   const result = await call(method, args);
   if (result.nextCursor)
@@ -411,7 +420,7 @@ async function initialize(req) {
   ) {
     await prepareFactory({
       app: config.processorApp ?? "switchboard",
-      key: req.key,
+      host: req.host,
     });
   }
   return {
@@ -459,13 +468,13 @@ async function dispatch({ request: q, user, write }) {
       if (typeof component !== "function") return component;
       return await component(...args);
     case "deliver":
-      return deliver(q);
+      return settled(deliver(q));
     case "openDrive":
-      return openDrive(q);
-    case "purgeProcessor":
-      return processorLifecycle("onPurge", q.id);
+      return settled(openDrive(q));
+    case "closeDrive":
+      return settled(closeDrive(q));
     case "clearProcessor":
-      return processorLifecycle("clear");
+      return settled(clearProcessors(q));
     case "process": {
       const fn =
         typeof component === "function" ? component : component.process;

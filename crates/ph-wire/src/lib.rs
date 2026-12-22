@@ -178,6 +178,12 @@ impl DocumentKey {
         )
     }
 
+    pub fn from_storage_key(key: &str) -> Result<Self> {
+        let part = |s: &str| Ok::<_, anyhow::Error>(String::from_utf8(URL_SAFE_NO_PAD.decode(s)?)?);
+        let (branch, id) = key.split_once(':').context("invalid document key")?;
+        Ok(Self::new(part(id)?, part(branch)?))
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.branch)?;
         validate_name(&self.document_id)

@@ -5484,6 +5484,7 @@ dependencies = [
  "ph-model-js",
  "ph-model-wasm",
  "ph-packages",
+ "ph-processors",
  "ph-registry",
  "ph-runtime",
  "ph-sdk",
@@ -5961,6 +5962,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tracing",
  "uuid",
  "web-time",
 ]

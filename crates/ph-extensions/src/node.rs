@@ -130,6 +130,11 @@ pub async fn invoke(entry: PackageEntry, args: Vec<Value>, options: NodeOptions)
     Ok(value)
 }
 
+/// The `host` of a processor module.
+pub(crate) fn describe_host(host: &ph_api::Host) -> Result<Value> {
+    Ok(json!({"key":host.reactor.identity().did(),"address":null,"requiresPerson":false}))
+}
+
 impl Connection {
     async fn start(
         entry: &PackageEntry,
@@ -212,7 +217,7 @@ impl Connection {
                 json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,
             "export":entry.export,"options":entry.options,"approvedSources":approved,
             "package":entry.package.as_ref().map(|p|&p.name),"prefix":host.map(|h|&h.prefix),
-            "key":host.map(|h|h.reactor.identity().did()),"publicOrigin":host.and_then(|h|h.trust.public())}),
+            "key":host.map(|h|h.reactor.identity().did()),"host":host.map(describe_host).transpose()?,"publicOrigin":host.and_then(|h|h.trust.public())}),
                 setup.as_ref(),
                 false,None,
             )
@@ -342,6 +347,39 @@ impl Node {
         ensure!(desc == self.0.description, "extension changed on restart");
         *live = Some(connection.clone());
         Ok(connection)
+    }
+    /// Start the process if it does not run.
+    pub(crate) async fn start(&self) -> Result<()> {
+        tokio::time::timeout(self.0.options.timeout, self.connection())
+            .await
+            .context("extension startup deadline")??;
+        Ok(())
+    }
+    pub(crate) fn timeout(&self) -> Duration {
+        self.0.options.timeout
+    }
+    pub(crate) fn max_frame_bytes(&self) -> usize {
+        self.0.options.max_frame_bytes
+    }
+    /// Whether the process ended although nobody closed it.
+    pub(crate) async fn lost(&self) -> bool {
+        !self.0.closing.is_cancelled()
+            && self.0.live.lock().await.as_ref().is_none_or(|c| !c.alive())
+    }
+    /// Run a processor handler with the time that its batch needs.
+    pub(crate) async fn run(
+        &self,
+        request: Value,
+        ctx: &RequestContext,
+        write: bool,
+        limit: Duration,
+    ) -> Result<Value> {
+        let scope = Scope {
+            context: Some(ctx),
+            write,
+            ..Default::default()
+        };
+        self.request_in(request, scope, limit).await
     }
     pub(crate) async fn request(
         &self,

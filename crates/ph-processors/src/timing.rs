@@ -1,6 +1,6 @@
 //! Reader-visible processor timing. The 60 second window stores aggregate
 //! counters, never effects, document identifiers or input payloads.
-use crate::{Value, json};
+use crate::{Value, json, records::Failure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -8,7 +8,7 @@ use std::{
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -95,16 +95,19 @@ impl Measurement {
         self.c.ops_scanned += count as u64;
         self.c.read_ms += start.elapsed().as_secs_f64() * 1000.0;
     }
-    pub fn processed(&mut self, ty: &str, start: Instant, ok: bool) {
+    /// One handler call with the document type of each operation in it.
+    pub fn processed(&mut self, types: &[impl AsRef<str>], start: Instant, ok: bool) {
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         self.c.batches += 1;
-        self.c.ops_matched += 1;
-        self.c.ops_delivered += u64::from(ok);
+        self.c.ops_matched += types.len() as u64;
+        self.c.ops_delivered += if ok { types.len() as u64 } else { 0 };
         self.c.handler_ms += elapsed;
         self.c.max_batch_ms = self.c.max_batch_ms.max(elapsed);
-        let totals = self.types.entry(ty.to_owned()).or_default();
-        totals.0 += 1;
-        totals.1 += elapsed;
+        for ty in types {
+            let totals = self.types.entry(ty.as_ref().to_owned()).or_default();
+            totals.0 += 1;
+            totals.1 += elapsed / types.len() as f64;
+        }
     }
 }
 
@@ -115,7 +118,7 @@ struct State {
     recent: VecDeque<(u64, Horizon)>,
     types: BTreeMap<String, (usize, f64)>,
     last_batch: Option<Value>,
-    last_error: Option<u64>,
+    last_error: Option<Failure>,
     run_from: u64,
 }
 #[derive(Default, Clone)]
@@ -129,6 +132,23 @@ impl Timing {
         s.run_from = from;
         s.last_error = None;
     }
+    pub fn failure(&self) -> Option<Failure> {
+        self.state().last_error.clone()
+    }
+    pub fn run_from(&self) -> u64 {
+        self.state().run_from
+    }
+    /// Returns true if this error is not the one already known, so that a
+    /// retry loop reports it once.
+    pub fn fail(&self, message: String) -> bool {
+        let mut s = self.state();
+        let new = s.last_error.as_ref().is_none_or(|e| e.message != message);
+        s.last_error = Some(Failure {
+            message,
+            at_ms: now(),
+        });
+        new
+    }
     pub fn record(&self, mut m: Measurement, ok: bool) {
         let mut s = self.state();
         let at = now();
@@ -137,7 +157,6 @@ impl Timing {
         }
         if !ok {
             m.c.errors += 1;
-            s.last_error = Some(at)
         } else {
             s.last_error = None
         }
@@ -191,7 +210,7 @@ impl Timing {
         let ops = (w.live.ops_delivered + w.replay.ops_delivered) as f64 / secs;
         let rate = w.ordinals_advanced as f64 / secs;
         let lag = head.saturating_sub(ordinal);
-        let phase = if lag == 0 { "live" } else { "replay" };
+        let phase = if lag == 0 { "live" } else { "catching-up" };
         let types = state
             .types
             .iter()
@@ -202,6 +221,6 @@ impl Timing {
             "opsPerSecond":ops,"ordinalsPerSecond":rate,"etaMs":(rate>0.0).then(||lag as f64*1000.0/rate),
             "sinceUtcMs":(state.since>0).then_some(state.since),"total":state.total,"window":w,"windowMs":60000,
             "lastBatch":state.last_batch,"byDocumentType":types,"runFrom":state.run_from,
-            "lastErrorTimestampUtcMs":state.last_error})
+            "lastErrorTimestampUtcMs":state.last_error.as_ref().map(|e| e.at_ms)})
     }
 }

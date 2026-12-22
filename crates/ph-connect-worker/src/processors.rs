@@ -12,6 +12,7 @@ pub(crate) struct Processors {
     pub runners: Mutex<BTreeMap<String, Runner>>,
 }
 impl Processors {
+    #[cfg(target_arch = "wasm32")]
     pub fn runner(&self, id: &str) -> Result<Runner> {
         self.runners
             .lock()
@@ -48,19 +49,17 @@ impl Processors {
                 Ok(Value::Null)
             }
             "processors.retry" | "processors.rerun" => {
-                let runner = self.runner(text(&args[0])?)?;
+                let id = text(&args[0])?;
+                let runner = Runner::owner_of(&runners, id).await?;
                 if method == "processors.rerun" {
                     let from = args[1]["fromOrdinal"]
                         .as_u64()
                         .context("BAD_USER_INPUT: invalid ordinal")?;
-                    if args[1]["clear"] == true {
-                        runner.reset().await?;
-                    } else {
-                        runner.rewind(from).await?;
-                    }
+                    runner.rerun(id, from, args[1]["clear"] == true).await?;
+                } else {
+                    runner.retry(id).await?;
                 }
-                runner.wake();
-                runner.wait_through(head, Duration::from_secs(2)).await?;
+                runner.wait_for(id, head, Duration::from_secs(2)).await?;
                 Ok(Value::Null)
             }
             "catchUp.sweepNow" => {
@@ -104,20 +103,16 @@ mod guest {
         factory: DriveFactory,
     }
     #[async_trait(?Send)]
-    impl FactoryHost for Package {
-        fn app_key(&self) -> &str {
-            self.reactor.identity().did()
+    impl FactoryHost for &Package {
+        fn factory(&self) -> &DriveFactory {
+            &self.factory
+        }
+        fn describe(&self) -> Result<Value> {
+            // The owner built the module, and it has no server policy.
+            Ok(Value::Null)
         }
         async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
             self.reactor.local().find(filter).await
-        }
-        async fn may_deliver(&self, row: &Row) -> Result<bool> {
-            self.reactor.check_author()?;
-            let scopes = self.reactor.local().access(&row.context.key()).await?;
-            Ok(ph_reactor::may_send(&scopes, &row.operation))
-        }
-        async fn snapshot(&self, key: &DocumentKey) -> Result<Option<Document>> {
-            self.reactor.local().processor_document(key, None).await
         }
         async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
             self.reactor.local().get(key).await
@@ -129,7 +124,7 @@ mod guest {
         ) -> Result<Vec<Row>> {
             self.reactor.local().operations(key, filter).await
         }
-        async fn request(&self, payload: Value) -> Result<Value> {
+        async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
             self.reactor.check_author()?;
             let result = invoke(self.host, payload.to_string())
                 .await
@@ -150,19 +145,21 @@ mod guest {
         fn initial(&self) -> Value {
             self.factory.initial()
         }
-        async fn prepare(&self) -> Result<()> {
-            self.factory.prepare(self).await
+        fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
+            Ok(Some(Box::new(self)))
         }
-        async fn process(
-            &self,
-            delivery: &Delivery,
-            state: &mut Value,
-            _batch: &mut Commit,
-        ) -> Result<()> {
-            self.factory.process(self, delivery, state).await
+        async fn process(&self, _: &Delivery, _: &mut Value, _: &mut Commit) -> Result<()> {
+            anyhow::bail!("a processor factory receives operations per drive")
         }
         async fn clear(&self, _batch: &mut Commit) -> Result<()> {
-            self.request(json!({"method":"clearProcessor"})).await?;
+            let answer = self
+                .request(json!({"method":"clearProcessor"}), Duration::MAX)
+                .await?;
+            ensure!(
+                answer["error"].is_null(),
+                "processor clear failed: {}",
+                answer["error"]
+            );
             Ok(())
         }
     }

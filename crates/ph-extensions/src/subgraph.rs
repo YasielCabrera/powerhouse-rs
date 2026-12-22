@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use ph_api::{Events, FieldRequest, Subgraph};
+use ph_processors::FactoryHost;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -217,13 +218,10 @@ impl NodeProcessor {
     pub fn node(&self) -> Node {
         self.worker.clone()
     }
-    pub async fn with_host(
-        mut self,
-        host: ph_api::Host,
-        principal: ph_api::Identity,
-    ) -> Result<Self> {
+    /// Deliver the operations of this host.
+    pub async fn with_host(mut self, host: ph_api::Host) -> Result<Self> {
         if let Some(factory) = &mut self.factory {
-            factory.attach(host, principal).await?;
+            factory.attach(host).await?;
         }
         Ok(self)
     }
@@ -246,11 +244,11 @@ impl Processor for NodeProcessor {
         (self.types.is_empty() || self.types.contains(ty))
             && (self.scopes.is_empty() || self.scopes.contains(scope))
     }
-    async fn prepare(&self) -> Result<()> {
-        if let Some(factory) = &self.factory {
-            factory.prepare(&self.worker).await?;
-        }
-        Ok(())
+    fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
+        let Some(factory) = &self.factory else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(factory.context(&self.worker)?)))
     }
     async fn process(
         &self,
@@ -258,9 +256,10 @@ impl Processor for NodeProcessor {
         state: &mut Value,
         _: &mut ph_store::Commit,
     ) -> Result<()> {
-        if let Some(f) = &self.factory {
-            return f.process(&self.worker, delivery, state).await;
-        }
+        ensure!(
+            self.factory.is_none(),
+            "a processor factory receives operations per drive"
+        );
         *state = self
             .worker
             .request(

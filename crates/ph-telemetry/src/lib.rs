@@ -246,7 +246,7 @@ impl Telemetry {
         // the same fenced transaction. No reserved uncommitted ordinals
         // can create a hole. Consumer lag is a separate measurement.
         for r in runners {
-            let n = r.checkpoint().await?.ordinal;
+            let n = r.lowest().await?;
             m.consumer.record(
                 head.saturating_sub(n),
                 &[KeyValue::new("consumer", r.name().to_owned())],

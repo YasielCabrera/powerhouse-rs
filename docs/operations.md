@@ -375,6 +375,29 @@ Pieces cannot connect to private or loopback addresses. List the ones they need,
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph. It stays the same across restarts.
 
+## Inspect, retry and replay processors
+
+A processor that throws stops at the failed batch and stays stopped after a restart. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.
+
+With the server stopped, use its own settings file:
+
+```sh
+ph-rs --switchboard-config team.json processors list
+ph-rs --switchboard-config team.json processors retry PROCESSOR
+ph-rs --switchboard-config team.json processors replay PROCESSOR --from 0
+```
+
+`PROCESSOR` is a `processorId` from the list, or a `factoryId` for all processors of that factory. The work starts when the server starts again. `replay` delivers operations that the processor already had, so use it only if the processor writes by document ID or operation ID. Without `--from`, it starts at the first operation.
+
+On a running server with a restricted policy and `server.inspectionAdmin`, an administrator can send the same requests to `/graphql/inspection-admin`:
+
+```graphql
+mutation { inspectionRetryProcessor(processorId: "PROCESSOR") }
+mutation { inspectionRerunProcessor(processorId: "PROCESSOR", fromOrdinal: 0, clear: true) }
+```
+
+`clear: true` first calls the `clear()` of the processor. It is refused if a selected processor has no `clear()`.
+
 ## Backup and recovery drill
 
 Stop the profile's writer. Keep all configuration, model packages and credentials needed to replay its history available. Use a private directory outside version control. With `team.json` from above, create a new snapshot directory.

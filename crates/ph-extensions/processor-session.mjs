@@ -12,7 +12,7 @@ export function processorSession({ create, call }) {
   async function recordsFor(request) {
     const header = request.drive;
     if (!processorFactory) await prepare(request);
-    const key = JSON.stringify([header.id, header.branch]);
+    const key = keyOf(header);
     let records = driveRecords.get(key);
     if (!records) {
       records = await processorFactory(header, request.app);
@@ -28,6 +28,9 @@ export function processorSession({ create, call }) {
         if (record.id && ids.has(record.id))
           throw new Error("Duplicate processor id " + record.id);
         if (record.id) ids.add(record.id);
+        for (const label of [record.id, record.name])
+          if (label != null && typeof label !== "string")
+            throw new TypeError("Invalid processor name");
         if (
           record.replayState &&
           !["latest", "collapse", "operations", "exact"].includes(
@@ -42,7 +45,10 @@ export function processorSession({ create, call }) {
           throw new Error("Unknown processor start position");
         for (const key of ["documentId", "documentType", "branch", "scope"]) {
           const value = record.filter?.[key];
-          if (value !== undefined && !Array.isArray(value))
+          if (
+            value !== undefined &&
+            !(Array.isArray(value) && value.every((v) => typeof v === "string"))
+          )
             throw new Error("Invalid " + key + " filter");
         }
       }
@@ -50,59 +56,134 @@ export function processorSession({ create, call }) {
     }
     return records;
   }
-  function matches(filter = {}, ctx) {
-    for (const key of ["documentId", "documentType", "branch", "scope"]) {
-      const values = filter[key];
-      if (!values?.length || (key === "documentId" && values.includes("*")))
-        continue;
-      if (!values.includes(ctx[key])) return false;
-    }
-    return true;
+  const failure = (error) => ({
+    error:
+      (error instanceof Error ? error.message : String(error)) ||
+      "unknown error",
+  });
+  const slotOf = (records, slot) => records.find((_, n) => String(n) === slot);
+  // The record as TypeScript describes it. Rust keeps its position, selects
+  // its operations and decides when it runs.
+  function describe(records) {
+    return records.map((record, index) => {
+      const { processor } = record;
+      const scope = processor.clearScope;
+      const shares = records.flatMap((other, n) =>
+        other.processor === processor ||
+        (scope != null && other.processor.clearScope === scope)
+          ? [String(n)]
+          : [],
+      );
+      return {
+        slot: String(index),
+        index,
+        name: record.name ?? record.id ?? null,
+        filter: record.filter ?? {},
+        current: record.startFrom === "current",
+        clearable: shares.every(
+          (n) => typeof slotOf(records, n).processor.clear === "function",
+        ),
+        onPurge: typeof processor.onPurge === "function",
+        shares,
+      };
+    });
   }
-  async function deliver(request) {
-    const row = request.row;
-    const { documentId: id, ordinal, branch, scope } = row.context;
-    const records = await recordsFor(request);
-    let latest,
-      exact,
-      sent = 0;
-    for (const record of records) {
-      if (!matches(record.filter, row.context)) continue;
-      if (record.startFrom === "current" && ordinal <= request.installedAt)
-        continue;
-      const mode = request.replay ? (record.replayState ?? "latest") : "exact";
-      const entry = structuredClone(row);
+  // A state that cannot be read now rejects the request, and the host tries
+  // it again. Only an error of the handler itself is an answer.
+  async function materialize(record, rows) {
+    const states = new Map();
+    const stateOf = (key, input) => {
+      if (!states.has(key)) states.set(key, call("processorState", input));
+      return states.get(key);
+    };
+    const operations = [];
+    for (const { operation, context, replay } of rows) {
+      const { documentId: id, ordinal, branch, scope } = context;
+      const mode = replay ? (record.replayState ?? "latest") : "exact";
+      const entry = { operation, context: { ...context } };
       if (mode !== "operations") {
-        let document;
-        if (mode === "exact")
-          document = exact ??= await call("processorState", {
-            id,
-            branch,
-            ordinal,
-          });
-        else document = latest ??= await call("processorState", { id, branch });
+        const document = await (mode === "exact"
+          ? stateOf(ordinal, { id, branch, ordinal })
+          : stateOf(JSON.stringify([id, branch]), { id, branch }));
         if (
           mode === "collapse" &&
-          document?.indexes?.[scope] > row.operation.index + 1
+          document?.indexes?.[scope] > operation.index + 1
         )
           continue;
         if (document)
           entry.context.resultingState = JSON.stringify(document.state);
       }
-      // Acknowledgement and cursor persistence follow the awaited call. A
-      // processor may receive this same operation again after a crash.
-      await record.processor.onOperations([entry]);
-      sent++;
+      operations.push(entry);
     }
-    return sent;
+    return operations;
   }
-  async function processorLifecycle(method, id) {
-    const handled = new Set();
-    for (const [key, records] of driveRecords) {
+  const busy = new WeakSet();
+  async function deliver(request) {
+    let record;
+    try {
+      record = slotOf(await recordsFor(request), request.slot);
+    } catch (error) {
+      return failure(error);
+    }
+    if (!record) return failure("The factory no longer makes this processor");
+    // A deadline ends the wait, but the handler may still be running. Never
+    // run it a second time meanwhile.
+    if (busy.has(record.processor))
+      return failure("ProcessorBusy: an earlier delivery is still running");
+    const operations = await materialize(record, request.rows);
+    busy.add(record.processor);
+    try {
+      // Acknowledgement and cursor persistence follow the awaited call. A
+      // processor may receive these same operations again after a crash.
+      if (operations.length) await record.processor.onOperations(operations);
+      if (request.purged !== undefined)
+        await record.processor.onPurge?.(request.purged);
+      return { delivered: operations.length };
+    } catch (error) {
+      return failure(error);
+    } finally {
+      busy.delete(record.processor);
+    }
+  }
+  const keyOf = ({ id, branch }) => JSON.stringify([id, branch]);
+  async function closeDrive({ drive }) {
+    const records = driveRecords.get(keyOf(drive)) ?? [];
+    driveRecords.delete(keyOf(drive));
+    let failed;
+    for (const processor of new Set(records.map((r) => r.processor))) {
+      try {
+        await processor.onDisconnect();
+      } catch (error) {
+        failed ??= failure(error);
+      }
+    }
+    return failed ?? {};
+  }
+  /** Clear one group of processors, or without a drive all of them. */
+  async function clear({ drive, slots }) {
+    try {
+      if (!drive) {
+        await lifecycle("clear");
+        return {};
+      }
+      const records = driveRecords.get(keyOf(drive)) ?? [];
       const scopes = new Set();
-      const drop =
-        method === "onDisconnect" ||
-        (method === "onPurge" && JSON.parse(key)[0] === id);
+      const members = records.filter((_, n) => slots.includes(String(n)));
+      for (const processor of new Set(members.map((r) => r.processor))) {
+        const scope = processor.clearScope;
+        if (scope != null && scopes.has(scope)) continue;
+        if (scope != null) scopes.add(scope);
+        await processor.clear();
+      }
+      return {};
+    } catch (error) {
+      return failure(error);
+    }
+  }
+  async function lifecycle(method) {
+    const handled = new Set();
+    for (const records of driveRecords.values()) {
+      const scopes = new Set();
       for (const { processor } of records) {
         if (handled.has(processor)) continue;
         if (method === "clear" && processor.clearScope != null) {
@@ -110,22 +191,24 @@ export function processorSession({ create, call }) {
           scopes.add(processor.clearScope);
         }
         handled.add(processor);
-        if (typeof processor[method] === "function")
-          await processor[method](...(id === undefined ? [] : [id]));
-        if (drop && method !== "onDisconnect") await processor.onDisconnect();
+        if (typeof processor[method] === "function") await processor[method]();
       }
-      if (drop) driveRecords.delete(key);
     }
-    return true;
+    if (method === "onDisconnect") driveRecords.clear();
   }
 
   return {
     prepare,
     deliver,
-    lifecycle: processorLifecycle,
+    closeDrive,
+    clear,
+    lifecycle,
     async openDrive(request) {
-      await recordsFor(request);
-      return true;
+      try {
+        return { records: describe(await recordsFor(request)) };
+      } catch (error) {
+        return failure(error);
+      }
     },
   };
 }

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ph_api::{Host, Identity};
+use ph_api::Host;
 use ph_extensions::{Node, NodeOptions, NodeProcessor, PackageEntry, Runner, Value, json};
 use ph_sdk::{Action, Client, Reactor, system_models};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ async fn open(reactor: &Reactor, output: &Path) -> Result<(Runner, Node)> {
     );
     let processor = NodeProcessor::open(entry, options)
         .await?
-        .with_host(Host::open(reactor.clone()), Identity::default())
+        .with_host(Host::open(reactor.clone()))
         .await?;
     let node = processor.node();
     Ok((Runner::new(reactor.clone(), processor)?, node))

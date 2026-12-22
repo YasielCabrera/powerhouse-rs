@@ -146,7 +146,7 @@ An offline window of zero requires an online check. A nonzero value allows an al
 
 In a host that brokers an actual `MessagePort`, return `allowLocalPeer(spec)` in the worker setup. Check the authenticated user, peer ID, channel, collection and filter against the application's own permissions. Without that callback, local peers are refused. A restart can recover the session's channel state. A new browser session needs a new port. See the [port broker](../crates/ph-connect-worker/js/ports.mjs) and [test owner](../crates/ph-connect-worker/tests/owner.mjs). This is a trusted in-process integration, separate from a GraphQL URL.
 
-A package with `./processors` browser exports can install a browser processor during [package discovery](packages.md#mount-a-package-with-several-roles). Use the [Field Notes projection](../examples/field-notes/processor.ts) as an example. It runs in the owning worker, so opening two tabs does not create two independent consumers.
+A package with `./processors` browser exports can install a browser processor during [package discovery](packages.md#mount-a-package-with-several-roles). Use the [Field Notes projection](../examples/field-notes/processor.ts) as an example. The rules in [Write a processor](packages.md#write-a-processor) also apply to it. It runs in the owning worker, so opening two tabs does not create two independent consumers.
 
 ## Deploy or replace a site
 

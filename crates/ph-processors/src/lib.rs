@@ -1,12 +1,17 @@
 //! Durable processor execution for native and browser Reactors. The host
 //! provides a processor and controls which services it is allowed to call.
+mod drives;
+pub use drives::RecordStatus;
 mod factory;
-pub use factory::{DriveFactory, FactoryHost};
+pub use factory::{DriveFactory, FactoryHost, HandlerFailed};
 mod inspection;
 pub use inspection::inspect_processors;
 mod priority;
 mod processor;
 mod projection;
+mod records;
+mod stored;
+pub use stored::stored_processors;
 mod timing;
 pub use anyhow::Result;
 pub use async_trait::async_trait;
@@ -40,10 +45,21 @@ async fn deadline<T>(duration: std::time::Duration, run: impl Future<Output = T>
     }
 }
 
-/// Format a permitted document for the TypeScript ProcessorRecord host.
-pub fn resulting_state(document: ph_sdk::Document) -> Value {
+/// Format a permitted document for the TypeScript ProcessorRecord host. A
+/// state that cannot be rebuilt, for example without its model, is left out.
+/// The operation itself still has to arrive.
+pub fn resulting_state(document: Result<Option<ph_sdk::Document>>) -> Result<Value> {
+    let document = match document {
+        Ok(Some(document)) => document,
+        Ok(None) => return Ok(Value::Null),
+        Err(error) if error.downcast_ref::<ph_store::StoreError>().is_some() => return Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "delivering an operation without its resulting state");
+            return Ok(Value::Null);
+        }
+    };
     let head = document.as_ph_document();
     let mut data = document.state;
     data["header"] = head["header"].clone();
-    json!({"state":data,"indexes":document.revisions})
+    Ok(json!({"state":data,"indexes":document.revisions}))
 }

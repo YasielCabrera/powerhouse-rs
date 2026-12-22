@@ -191,3 +191,19 @@ fn usage_and_new_projects_name_the_installed_command() {
         }
     }
 }
+#[test]
+fn processors_are_listed_and_named_before_a_change() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("server");
+    let list = ph(&db, &["processors", "list"]);
+    assert_eq!(list["processors"], serde_json::json!([]));
+    for args in [
+        &["processors", "retry", "goals"][..],
+        &["processors", "replay", "goals", "--from", "0"],
+    ] {
+        let out = invoke(&db, args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(error.contains("ProcessorNotFoundError"), "{error}");
+    }
+}

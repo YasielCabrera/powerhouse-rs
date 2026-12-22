@@ -214,13 +214,11 @@ impl Service {
         if method == "internal.processorState" {
             let request = &args[0];
             let key = key(&request["id"], &request["branch"])?;
-            return Ok(self
-                .client
-                .read()
-                .processor_document(&key, request["ordinal"].as_u64())
-                .await?
-                .map(ph_processors::resulting_state)
-                .unwrap_or(Value::Null));
+            let read = self.client.read();
+            return ph_processors::resulting_state(
+                read.processor_document(&key, request["ordinal"].as_u64())
+                    .await,
+            );
         }
         if let Some(value) = self.read(&call, name).await? {
             return Ok(value);

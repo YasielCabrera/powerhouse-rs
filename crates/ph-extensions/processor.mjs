@@ -97,11 +97,7 @@ async function hostModule(request) {
     processorApp: request.app,
     ...packageServices(),
     attachments,
-    host: {
-      key: request.key,
-      address: request.address ?? null,
-      requiresPerson: false,
-    },
+    host: request.host,
     config: new Map(Object.entries(config.config ?? {})),
     getReadModel(name) {
       if (name === "document" || name === "document-view") return read;
@@ -113,6 +109,8 @@ async function hostModule(request) {
 const {
   deliver,
   openDrive,
+  closeDrive,
+  clear: clearProcessors,
   lifecycle: processorLifecycle,
   prepare: prepareFactory,
 } = processorSession({

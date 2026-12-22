@@ -1,6 +1,8 @@
-use crate::{CancellationToken, Value, async_trait, json};
 use crate::{
-    Priority,
+    CancellationToken, FactoryHost, Priority, Value, async_trait,
+    drives::{Pass, Sessions},
+    json,
+    records::{DRIVES, load, prefix},
     timing::{Measurement, Timing},
 };
 use anyhow::{Context, Result, ensure};
@@ -8,12 +10,18 @@ use ph_sdk::{DocumentKey, Reactor};
 use ph_store::{Commit, Event, Lease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use web_time::Instant;
 
-const CHECKPOINTS: &str = "processor.checkpoint";
-const ACKS: &str = "processor.purge-acks";
+pub(crate) const CHECKPOINTS: &str = "processor.checkpoint";
+pub(crate) const ACKS: &str = "processor.purge-acks";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,18 +75,25 @@ pub trait Processor: Send + Sync + 'static {
     async fn clear(&self, _batch: &mut Commit) -> Result<()> {
         Ok(())
     }
+    /// A factory has its own processors per drive. The runner then delivers
+    /// to each of them, instead of calling `process`.
+    fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]
 pub struct Runner {
-    reactor: Reactor,
-    processor: Arc<dyn Processor>,
-    timing: Timing,
-    exclusive: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) reactor: Reactor,
+    pub(crate) processor: Arc<dyn Processor>,
+    pub(crate) timing: Timing,
+    timings: Arc<Mutex<BTreeMap<String, Timing>>>,
+    pub(crate) sessions: Arc<Mutex<Sessions>>,
+    pub(crate) exclusive: Arc<tokio::sync::Mutex<()>>,
     prepared: Arc<tokio::sync::OnceCell<()>>,
     // Wakeups are hints. Preserve a reset even when a live event already
     // selected the next page and is waiting on the maintenance fence.
-    replay_requested: Arc<AtomicBool>,
+    pub(crate) replay_requested: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
     priority: Option<Priority>,
     pub timeout: Duration,
@@ -99,6 +114,8 @@ impl Runner {
             reactor,
             processor,
             timing: Timing::default(),
+            timings: Default::default(),
+            sessions: Default::default(),
             exclusive: Default::default(),
             prepared: Default::default(),
             replay_requested: Default::default(),
@@ -118,6 +135,15 @@ impl Runner {
     pub fn timing(&self, ordinal: u64, head: u64) -> Value {
         self.timing.snapshot(self.name(), ordinal, head)
     }
+    /// The timing of one processor of a factory.
+    pub(crate) fn record_timing(&self, id: &str) -> Timing {
+        let mut timings = self.timings.lock().unwrap_or_else(|e| e.into_inner());
+        timings.entry(id.to_owned()).or_default().clone()
+    }
+    /// What the last failed step reported. A parked processor has its own.
+    pub fn last_error(&self) -> Option<String> {
+        self.timing.failure().map(|f| f.message)
+    }
     pub fn wake(&self) {
         self.wake.notify_one();
     }
@@ -133,7 +159,26 @@ impl Runner {
                 "BAD_USER_INPUT: rewind cannot advance a checkpoint"
             );
             cursor.ordinal = from;
-            self.persist(&mut lease, &mut revision, &cursor, Commit::default())
+            // Positions that an older version left are not migrated yet.
+            if let Some(Value::Object(drives)) = cursor.state.get_mut("positions") {
+                for positions in drives.values_mut().filter_map(Value::as_object_mut) {
+                    positions.values_mut().for_each(|at| *at = json!(0));
+                }
+            }
+            let mut batch = Commit::default();
+            if self.processor.factory()?.is_some() {
+                let markers = self.reactor.markers().await?;
+                let prefix = prefix(self.name());
+                let store = self.reactor.store();
+                for (key, mut drive) in load(store.as_ref(), self.name()).await? {
+                    drive.rewind(from, &markers);
+                    if drive.failure.is_some() {
+                        self.reopen(&key);
+                    }
+                    batch.put(DRIVES, format!("{prefix}{key}"), json!(drive));
+                }
+            }
+            self.persist(&mut lease, &mut revision, &cursor, batch)
                 .await
         }
         .await;
@@ -165,7 +210,7 @@ impl Runner {
         };
         crate::deadline(timeout, wait).await.unwrap_or(Ok(false))
     }
-    async fn load(&self) -> Result<(u64, Checkpoint, bool)> {
+    pub(crate) async fn load(&self) -> Result<(u64, Checkpoint, bool)> {
         let record = self.reactor.store().get(CHECKPOINTS, self.name()).await?;
         let installed = record.value.is_some();
         let checkpoint: Checkpoint = if let Some(v) = record.value {
@@ -196,11 +241,26 @@ impl Runner {
     /// stay stable across rebuilds of the same processor revision.
     pub async fn reset(&self) -> Result<()> {
         let _exclusive = self.exclusive.lock().await;
-        let lease = self.acquire().await?;
+        let mut lease = self.acquire().await?;
         let result = async {
-            let saved = self.reactor.store().get(CHECKPOINTS, self.name()).await?;
             let mut batch = Commit::default();
-            self.prepare().await?;
+            if let Some(host) = self.processor.factory()? {
+                self.open_drives(host.as_ref(), &mut lease).await?;
+                self.ensure_clearable()?;
+                let prefix = prefix(self.name());
+                let store = self.reactor.store();
+                for (key, drive) in load(store.as_ref(), self.name()).await? {
+                    self.reopen(&key);
+                    let key = format!("{prefix}{key}");
+                    match drive.rebuilt() {
+                        Some(owing) => batch.put(DRIVES, key, json!(owing)),
+                        None => batch.delete(DRIVES, key),
+                    };
+                }
+            } else {
+                self.prepare().await?;
+            }
+            let saved = self.reactor.store().get(CHECKPOINTS, self.name()).await?;
             crate::deadline(self.timeout, self.processor.clear(&mut batch))
                 .await
                 .context("processor clear deadline exceeded")??;
@@ -226,12 +286,28 @@ impl Runner {
             .store()
             .head()
             .await?
-            .saturating_sub(self.checkpoint().await?.ordinal))
+            .saturating_sub(self.lowest().await?))
     }
-    fn ttl(&self) -> u64 {
+    /// Whether another step would deliver something. A parked processor
+    /// waits for a retry, so it does not count.
+    async fn backlog(&self) -> Result<bool> {
+        let head = self.reactor.store().head().await?;
+        let waiting = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting;
+        Ok(waiting || self.checkpoint().await?.ordinal < head)
+    }
+    async fn follows_live(&self) -> Result<bool> {
+        let head = self.reactor.store().head().await?;
+        Ok(!self.replay_requested.load(Ordering::Acquire)
+            && self.checkpoint().await?.ordinal >= head)
+    }
+    pub(crate) fn ttl(&self) -> u64 {
         (self.timeout.as_millis().min(86_400_000) as u64) + 10_000
     }
-    async fn acquire(&self) -> Result<Lease> {
+    pub(crate) async fn acquire(&self) -> Result<Lease> {
         Ok(self
             .reactor
             .store()
@@ -242,12 +318,12 @@ impl Runner {
             )
             .await?)
     }
-    fn effect_key(&self, id: &str, ordinal: u64) -> String {
+    pub(crate) fn effect_key(&self, id: &str, part: impl Serialize) -> String {
         hex::encode(Sha256::digest(
-            json!([self.name(), self.processor.revision(), id, ordinal]).to_string(),
+            json!([self.name(), self.processor.revision(), id, part]).to_string(),
         ))
     }
-    async fn removed(&self) -> Result<BTreeSet<String>> {
+    pub(crate) async fn removed(&self) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
         let mut after = None;
         loop {
@@ -266,7 +342,7 @@ impl Runner {
             }
         }
     }
-    async fn persist(
+    pub(crate) async fn persist(
         &self,
         lease: &mut Lease,
         revision: &mut u64,
@@ -311,7 +387,7 @@ impl Runner {
             .as_ref()
             .and_then(|e| e.payload["documentType"].as_str())
             .unwrap_or("purge");
-        measurement.processed(ty, start, result.is_ok());
+        measurement.processed(&[ty], start, result.is_ok());
         result?;
         cp.processed += 1;
         Ok(batch)
@@ -321,6 +397,11 @@ impl Runner {
             (1..=10000).contains(&self.page_size),
             "invalid processor page size"
         );
+        if let Some(host) = self.processor.factory()? {
+            let mut pass = Pass::open(self, host.as_ref(), lease, measurement).await?;
+            pass.run().await?;
+            return Ok(pass.count);
+        }
         let (mut revision, mut cp, installed) = self.load().await?;
         // The installation boundary belongs to the first run, even if
         // there is nothing to deliver or the first external effect fails.
@@ -435,6 +516,11 @@ impl Runner {
                 replay: m.replay,
             });
         self.timing.record(m, result.is_ok() && release.is_ok());
+        if let Err(error) = &result
+            && self.timing.fail(format!("{error:#}"))
+        {
+            tracing::error!(processor = self.name(), error = %format!("{error:#}"), "a processor failed");
+        }
         let count = result?;
         release?;
         if replay {
@@ -447,14 +533,14 @@ impl Runner {
         loop {
             self.step().await?;
             let cp = self.checkpoint().await?;
-            if cp.ordinal >= head {
+            if cp.ordinal >= head && !self.backlog().await? {
                 return Ok(cp);
             }
         }
     }
     pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
         let mut events = self.reactor.subscribe();
-        let mut backfill = self.lag().await? > 0;
+        let mut backfill = self.backlog().await?;
         loop {
             backfill |= self.replay_requested.load(Ordering::Acquire);
             if cancel.is_cancelled() {
@@ -464,9 +550,18 @@ impl Runner {
                 && backfill
             {
                 let start = Instant::now();
-                let slot = tokio::select! {
-                    _=cancel.cancelled()=>return Ok(()),
-                    slot=controller.acquire()=>slot
+                // New edits do not wait for a slot if only some processors
+                // of the factory still have to catch up.
+                let live = self.follows_live().await?;
+                let slot = controller.acquire();
+                tokio::pin!(slot);
+                let slot = loop {
+                    tokio::select! {
+                        biased;
+                        _=cancel.cancelled()=>return Ok(()),
+                        slot=&mut slot=>break slot,
+                        _=events.recv(), if live=>{self.timed_step(false, 0.).await?;}
+                    }
                 };
                 let settings = slot.settings;
                 let mut page = self.clone();
@@ -485,13 +580,13 @@ impl Runner {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            backfill = self.replay_requested.load(Ordering::Acquire) || self.lag().await? > 0;
+            backfill = self.replay_requested.load(Ordering::Acquire) || self.backlog().await?;
             if backfill {
                 continue;
             }
             tokio::select! {
                 _=events.recv()=>{},
-                _=self.wake.notified()=>{backfill=self.lag().await?>0;},
+                _=self.wake.notified()=>{backfill=self.backlog().await?;},
                 _=crate::pause(Duration::from_secs(2))=>{},
                 _=cancel.cancelled()=>return Ok(()),
             }
