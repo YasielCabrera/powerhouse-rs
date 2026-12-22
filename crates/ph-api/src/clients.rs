@@ -133,6 +133,8 @@ impl RequestContext {
         self.valid()?;
         self.view.is_served(key, scopes).await
     }
+    /// A document as a client sees it. A deleted one is missing, also when the
+    /// Reactor can still show its state at the deletion.
     pub async fn read_document(
         &self,
         key: &DocumentKey,
@@ -142,7 +144,7 @@ impl RequestContext {
         self.valid()?;
         let mut doc = self
             .view
-            .get_by_id_or_slug(key, scopes)
+            .get_scopes(key, scopes, false)
             .await?
             .context("DOCUMENT_NOT_FOUND")?;
         ensure!(self.can_read(&doc.header.id), "DOCUMENT_NOT_FOUND");

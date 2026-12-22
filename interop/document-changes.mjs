@@ -26,11 +26,12 @@ function edit(peer, field) {
 }
 
 async function isDeleted(peer, id) {
-  const { document } = await request(
+  // The history of a deleted document stays readable on both servers.
+  const { documentOperations } = await request(
     peer,
-    `{ document(idOrSlug:"${id}") { document { state } }}`,
+    `{ documentOperations(filter:{documentIdOrSlug:"${id}",actionTypes:["DELETE_DOCUMENT"]}) { items { id } }}`,
   );
-  return document.document.state.document.isDeleted === true;
+  return documentOperations.items.length > 0;
 }
 
 async function cascade(peer) {

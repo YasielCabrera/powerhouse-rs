@@ -212,8 +212,11 @@ export class Planning extends Subgraph {
           );
           check(
             (await read.isServed(key)) &&
-              (await read.get(key)).state.document.isDeleted,
-            "direct reads must return the state at deletion",
+              (await read.get(key).then(
+                () => false,
+                (error: Error) => /not.?found/i.test(error.message),
+              )),
+            "a deleted document is missing, but its history is served",
           );
           const parent = await write.createEmpty(type, { name: "First" });
           const other = await write.createEmpty(type, { name: "Second" });

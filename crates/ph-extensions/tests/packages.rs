@@ -287,6 +287,7 @@ async fn typescript_package_receives_job_sets_and_unchanged_upgrade_receipts() -
           assert.equal(deletion.jobIds.length,3);
           assert.equal(deletion.documentId,parent.documentId);
           await check(deletion,[parent.documentId,child.documentId]);
+          await assert.rejects(read.get(child.documentId),/not.?found/i);
           const drive = await write.drives.create({global:{name:"Drive"}});
           const folder = await write.drives.addFolder(drive.documentId,"Folder");
           const draft = await read.newDocument(kind,{name:"Attachment"});

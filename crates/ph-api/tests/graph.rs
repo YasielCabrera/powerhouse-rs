@@ -377,3 +377,46 @@ async fn both_creation_routes_attach_drive_files_and_reject_foreign_or_protected
     assert!(refused.to_string().contains("invalid file id"), "{refused}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_client_does_not_find_a_deleted_document_but_its_history_stays() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation { Sprint { createDocument(name:"A",slug:"a") { id } } }"#;
+    let created = graphql(&api, create, json!({})).await?;
+    let id = json!({"id": created["Sprint"]["createDocument"]["id"]});
+    let rename =
+        r#"mutation($id:String!) { renameDocument(documentIdOrSlug:$id,name:"B") { id } }"#;
+    graphql(&api, rename, id.clone()).await?;
+    let reads = [
+        "query($id:String!) { document(idOrSlug:$id) { document { id state } } }",
+        "query($id:String!) { Sprint { document(idOrSlug:$id) { document { id } } } }",
+    ];
+    for query in reads {
+        graphql(&api, query, id.clone()).await?;
+    }
+    let delete = "mutation($id:String!) { deleteDocument(idOrSlug:$id) }";
+    assert_eq!(
+        graphql(&api, delete, id.clone()).await?["deleteDocument"],
+        true
+    );
+    for query in reads {
+        let request = Request::new(query).variables(Variables::from_json(id.clone()));
+        let answer = json!(api.execute("", Identity::default(), request).await?);
+        assert_eq!(
+            answer["errors"][0]["extensions"]["code"], "NOT_FOUND",
+            "{answer}"
+        );
+    }
+    // A peer has to find the deletion, and an administrator the history.
+    let rest = r#"query($id:String!) {
+        documentServed(idOrSlug:$id)
+        documentOperations(filter:{documentIdOrSlug:$id}) { items { action { type } } }
+    }"#;
+    let rest = graphql(&api, rest, id).await?;
+    assert_eq!(rest["documentServed"], true);
+    let history = rest["documentOperations"]["items"].to_string();
+    for kind in ["SET_NAME", "DELETE_DOCUMENT"] {
+        assert!(history.contains(kind), "{history}");
+    }
+    Ok(())
+}
