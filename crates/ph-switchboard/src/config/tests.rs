@@ -290,6 +290,7 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
     let base = [("PH_SWITCHBOARD_ADMINS", ADMIN)];
     let auth = ("AUTH_ENABLED", "true");
     let otel = ("PH_OTEL_ENDPOINT", "http://127.0.0.1:4318");
+    let dsn = ("SENTRY_DSN", "https://key@errors.example.test/7");
     let gate = ("VETRA_GATE_URL", "https://gate.example.test");
     let renown = ("RENOWN_URL", "https://renown.example.test");
     let privacy = vec![auth, ("PH_PRIVACY_ENABLED", "true")];
@@ -363,7 +364,12 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
             "/graphql/open",
             vec![("REQUIRE_AUTHENTICATED_CALLER", "true")],
         ),
+        ("SENTRY_DSN", dsn.1, vec![]),
+        ("SENTRY_ENV", "staging", vec![dsn]),
+        ("SENTRY_RELEASE", "team@7", vec![dsn]),
         ("SWITCHBOARD_URL", "https://a.example.test/graphql", vec![]),
+        ("TEMPO_ENDPOINT", "http://127.0.0.1:4318/v1/traces", vec![]),
+        ("TENANT_ID", "team", vec![otel]),
         ("VETRA_APP_ID", "team", vec![]),
         ("VETRA_GATE_URL", gate.1, vec![]),
     ]

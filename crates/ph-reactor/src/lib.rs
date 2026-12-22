@@ -36,7 +36,7 @@ mod purge;
 mod readonly;
 pub use readonly::ReadOnlyModel;
 mod telemetry;
-pub use telemetry::{Observation, Observer};
+pub use telemetry::{Failure, Observation, Observer, notify};
 mod view;
 pub use admission::{Admission, SignerTrust, check_signature};
 use anyhow::{Result, ensure};

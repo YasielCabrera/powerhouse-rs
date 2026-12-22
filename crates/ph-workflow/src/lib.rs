@@ -12,6 +12,7 @@ mod http;
 mod journal;
 mod links;
 pub mod oauth;
+mod observe;
 pub mod pieces;
 mod replay;
 mod services;
@@ -32,6 +33,7 @@ pub use blocks::{
 pub use definitions::unfinished_runs;
 pub use engine::{Builder, Engine, Limits};
 pub use links::{Answer, CreatedWaitpoint, RunResponse, WaitRequest};
+pub use observe::RunCounts;
 pub use runtime::{RuntimeGraph, RuntimeOptions};
 pub use serde_json::{Value, json};
 pub use services::{File, Files, Services};

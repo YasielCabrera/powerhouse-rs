@@ -40,6 +40,8 @@ pub struct Config {
     pub analytics: bool,
     pub ai: Option<ph_ai::Options>,
     pub telemetry: Option<ph_telemetry::Options>,
+    /// Report failures to a service that understands the Sentry protocol.
+    pub error_reports: Option<ph_telemetry::ErrorReports>,
     /// Absent activates all static plugin exports. An explicit list selects
     /// only the named plugin modules in the given order.
     pub host_plugins: Option<Vec<ph_host::plugins::Selection>>,
@@ -82,6 +84,7 @@ impl Default for Config {
             analytics: false,
             ai: None,
             telemetry: None,
+            error_reports: None,
             host_plugins: None,
             extension_databases: Default::default(),
             extension_database: None,
@@ -512,6 +515,9 @@ impl Config {
         if let Some(options) = &self.telemetry {
             options.validate()?;
         }
+        if let Some(options) = &self.error_reports {
+            options.validate()?;
+        }
         let auth = &self.authorization;
         let licensed = auth.access.mode == AccessMode::Licensed;
         if licensed {
@@ -715,28 +721,7 @@ impl Config {
                 _ => anyhow::bail!("invalid REACTOR_PROJECTION_WORKER"),
             };
         }
-        // The TypeScript name may already include the metrics path.
-        let endpoint = read("PH_OTEL_ENDPOINT").or_else(|| {
-            let url = read("OTEL_EXPORTER_OTLP_ENDPOINT")?;
-            let base = url.trim_end_matches('/');
-            Some(base.strip_suffix("/v1/metrics").unwrap_or(base).to_owned())
-        });
-        if let Some(endpoint) = endpoint {
-            self.telemetry.get_or_insert_default().endpoint = endpoint;
-        }
-        if let Some(options) = &mut self.telemetry {
-            if let Some(name) = read("OTEL_SERVICE_NAME") {
-                options.service_name = name;
-            }
-            if let Some(ms) = read("OTEL_METRIC_EXPORT_INTERVAL") {
-                options.interval_ms = ms
-                    .parse()
-                    .context("OTEL_METRIC_EXPORT_INTERVAL must be a number of milliseconds")?;
-            }
-        }
-        if read("OTEL_SDK_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
-            self.telemetry = None;
-        }
+        self.telemetry_environment(read)?;
         if let Some(value) = read("PH_SWITCHBOARD_PORT").or_else(|| read("PORT")) {
             self.server.port = value.parse().context("invalid port")?;
         }

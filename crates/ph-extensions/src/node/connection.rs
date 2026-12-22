@@ -127,6 +127,11 @@ impl Drop for Connection {
     }
 }
 
+/// The process that should answer is gone. Its end is reported on its own.
+fn lost(message: &str) -> anyhow::Error {
+    ph_api::Consequence(message.to_owned()).into()
+}
+
 /// Answer a call that belongs to the process and to no request of it.
 fn answer_process(
     packet: &Value,
@@ -250,6 +255,7 @@ impl Connection {
         let (writer, rx) = mpsc::channel(32);
         let process_writer = writer.clone();
         let database = entry.database.clone();
+        let crashed = options.crashed.clone();
         let routes = Routes::default();
         let stop = CancellationToken::new();
         let ended = CancellationToken::new();
@@ -305,6 +311,9 @@ impl Connection {
                 }
                 tracing::error!(target: LOG_TARGET, package, extension,
                     "the process of the package ended: {reason}");
+                if let Some(crashed) = crashed {
+                    crashed.report(&package, &extension);
+                }
             }
         });
         data
@@ -350,7 +359,7 @@ impl Connection {
         self.writer
             .send(frame)
             .await
-            .context("extension disconnected")
+            .map_err(|_| lost("extension disconnected"))
     }
 
     /// Ask the process for a sign of life. Its streams share one question.
@@ -461,7 +470,7 @@ impl Connection {
             .writer
             .reserve()
             .await
-            .context("extension disconnected")?;
+            .map_err(|_| lost("extension disconnected"))?;
         // The HTTP route has already limited its own body. A webhook sends it
         // twice, as base64 and parsed, where an escape takes up to six bytes.
         let text = |value: &Value| value.as_str().map_or(0, str::len);
@@ -488,7 +497,9 @@ impl Connection {
         let rows = request["rows"].as_array().map_or(1, |r| r.len().max(1));
         {
             let mut routes = lock(&self.routes);
-            ensure!(self.alive(), "extension is closed");
+            if !self.alive() {
+                return Err(lost("extension is closed"));
+            }
             ensure!(
                 stream || routes.values().filter(|route| !route.stream).count() < MAX_CALLS,
                 "extension concurrency limit reached"
@@ -637,8 +648,8 @@ impl Connection {
             }
         }
         match self.reason.get() {
-            Some(reason) => bail!("the process of the package ended: {reason}"),
-            None => bail!("extension worker closed"),
+            Some(reason) => Err(lost(&format!("the process of the package ended: {reason}"))),
+            None => Err(lost("extension worker closed")),
         }
     }
 }

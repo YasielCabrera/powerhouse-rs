@@ -85,7 +85,7 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
         .with_context(|| format!("failed to create {result}"))?;
     let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
     telemetry
-        .sample(sb.app.runtime.reactor(), &sb.app.processors)
+        .sample(sb.app.runtime.reactor(), &sb.app.processors, None)
         .await?;
     telemetry.flush().await?;
     sb.stop().await?;
@@ -150,6 +150,216 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
         assert_eq!(span.parent_span_id, http.span_id);
         assert!(span.end_time_unix_nano >= span.start_time_unix_nano);
     }
+    Ok(())
+}
+
+#[test]
+fn the_environment_describes_the_server_and_can_send_traces_elsewhere() -> Result<()> {
+    let config = |pairs: &[(&str, &str)]| -> Result<Config> {
+        let mut config = Config::default();
+        config.apply_environment(|name| {
+            let pair = pairs.iter().find(|pair| pair.0 == name)?;
+            Some(pair.1.to_owned())
+        })?;
+        config.validate()?;
+        Ok(config)
+    };
+    let traces = "http://127.0.0.1:4318/otlp/v1/traces";
+    let only = config(&[("TEMPO_ENDPOINT", traces), ("NODE_ENV", "production")])?;
+    let only = only.telemetry.context("telemetry")?;
+    assert!(!only.metrics && only.traces_endpoint.as_deref() == Some(traces));
+    assert_eq!(only.attributes["deployment.environment"], "production");
+
+    let both = config(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces),
+        ("TEMPO_ENDPOINT", "http://127.0.0.1:1/v1/traces"),
+        ("TENANT_ID", "from-the-tenant"),
+        (
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "tenant.id=team%2Ca, service.name=named,region=eu",
+        ),
+    ])?;
+    let both = both.telemetry.context("telemetry")?;
+    assert!(both.metrics && both.traces_endpoint.as_deref() == Some(traces));
+    assert_eq!(both.service_name, "named");
+    assert_eq!(both.attributes["tenant.id"], "team,a");
+    assert_eq!(both.attributes["region"], "eu");
+    assert!(!both.attributes.contains_key("deployment.environment"));
+
+    // A description alone does not start an export.
+    assert!(config(&[("TENANT_ID", "team")])?.telemetry.is_none());
+    let endpoint = ("PH_OTEL_ENDPOINT", "http://127.0.0.1:4318");
+    assert!(config(&[endpoint, ("OTEL_RESOURCE_ATTRIBUTES", "team")]).is_err());
+    Ok(())
+}
+
+/// The seven workflow metrics have the names and the labels of TypeScript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn workflow_runs_are_measured() -> Result<()> {
+    const ADMIN: &str = "0x000000000000000000000000000000000000afaa";
+    let log = Payloads::default();
+    let collector = Router::new()
+        .route("/v1/{signal}", post(accept))
+        .with_state(log.clone());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", socket.local_addr()?);
+    let listener = tokio::spawn(async move { axum::serve(socket, collector).await });
+    let folder = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.data_dir = folder.path().into();
+    config.server.port = 0;
+    config.authorization.policy = ph_identity::AuthorizationPolicy::DocumentPermissions;
+    config.authorization.admins = vec![ADMIN.into()];
+    let core = ph_switchboard::workflow::CORE;
+    let mut step = serde_json::json!({"id":"check","key":"check","pieceName":core,
+        "pieceVersion":"1","actionName":"assert","config":{"value":"{{trigger.payload.name}}"}});
+    let flow = |id: &str, steps: &[&serde_json::Value], edges: serde_json::Value| {
+        serde_json::from_value(serde_json::json!({"id":id,"driveId":"work","version":1,
+            "definition":{"name":id,"steps":steps,"edges":edges,
+                "trigger":{"id":"start","pieceName":core,"pieceVersion":"1","triggerName":"manual"}}}))
+    };
+    let first = serde_json::json!({"id":"e","from":"start","to":"check","port":"next"});
+    let check = step.clone();
+    config
+        .workflows
+        .push(flow("check", &[&check], serde_json::json!([first]))?);
+    step["actionName"] = "approval".into();
+    step["config"] = serde_json::json!({"title":"Release"});
+    config
+        .workflows
+        .push(flow("pause", &[&step], serde_json::json!([first]))?);
+    config.apply_environment(|name| {
+        Some(match name {
+            "PH_OTEL_ENDPOINT" => endpoint.clone(),
+            "OTEL_METRIC_EXPORT_INTERVAL" => "100".into(),
+            "TENANT_ID" => "team-7".into(),
+            "NODE_ENV" => "staging".into(),
+            _ => return None,
+        })
+    })?;
+    let key = ph_runtime::AppKey::generate();
+    let claims = ph_runtime::Claims {
+        address: ADMIN.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    config.node.credentials()?.grant(&claims, None)?;
+    let bearer = key.bearer(ADMIN, "eip155", 1, ph_runtime::now(), 120, None)?;
+    let sb = Switchboard::start(config).await?;
+    let http = reqwest::Client::new();
+    let call = |query: String| {
+        let request = http.post(format!("{}/graphql", sb.url()));
+        let request = request
+            .header("authorization", &bearer)
+            .json(&serde_json::json!({ "query": query }));
+        async move {
+            let answer: serde_json::Value = request.send().await?.json().await?;
+            ensure!(answer["errors"].is_null(), "{answer}");
+            anyhow::Ok(answer["data"]["workflowRuntime"].clone())
+        }
+    };
+    for (flow, payload, status) in [
+        ("check", r#"{name:"private-canary"}"#, "SUCCEEDED"),
+        ("check", r#"{name:""}"#, "FAILED"),
+        ("pause", "{}", "WAITING"),
+    ] {
+        let query = format!(
+            r#"mutation{{workflowRuntime{{fire(workflowId:"{flow}",payload:{payload}){{status error}}}}}}"#
+        );
+        let answer = call(query).await?;
+        ensure!(answer["fire"]["status"] == status, "{flow}: {answer}");
+    }
+    // Every point of a metric, with its labels as `key=value`.
+    let points = || -> Result<Vec<(String, String, u64)>> {
+        use opentelemetry_proto::tonic::{
+            common::v1::{KeyValue, any_value::Value},
+            metrics::v1::{metric::Data, number_data_point},
+        };
+        let labels = |list: &[KeyValue]| {
+            let pair = |kv: &KeyValue| match kv.value.as_ref()?.value.as_ref()? {
+                Value::StringValue(text) => Some(format!("{}={text}", kv.key)),
+                _ => None,
+            };
+            let mut all: Vec<_> = list.iter().filter_map(pair).collect();
+            all.sort();
+            all.join(" ")
+        };
+        let mut found = vec![];
+        for (kind, bytes) in log.lock().unwrap().iter() {
+            ensure!(!String::from_utf8_lossy(bytes).contains("private-canary"));
+            if kind != "metrics" {
+                continue;
+            }
+            for part in ExportMetricsServiceRequest::decode(bytes.clone())?.resource_metrics {
+                let about = labels(&part.resource.context("resource")?.attributes);
+                for expected in ["tenant.id=team-7", "deployment.environment=staging"] {
+                    ensure!(about.contains(expected), "{about}");
+                }
+                for metric in part.scope_metrics.into_iter().flat_map(|s| s.metrics) {
+                    let number = |v: Option<number_data_point::Value>| match v {
+                        Some(number_data_point::Value::AsInt(n)) => n as u64,
+                        _ => 0,
+                    };
+                    match metric.data {
+                        Some(Data::Gauge(data)) => {
+                            found.extend(data.data_points.into_iter().map(|p| {
+                                (metric.name.clone(), labels(&p.attributes), number(p.value))
+                            }))
+                        }
+                        Some(Data::Sum(data)) => {
+                            found.extend(data.data_points.into_iter().map(|p| {
+                                (metric.name.clone(), labels(&p.attributes), number(p.value))
+                            }))
+                        }
+                        Some(Data::Histogram(data)) => found.extend(
+                            data.data_points
+                                .into_iter()
+                                .map(|p| (metric.name.clone(), labels(&p.attributes), p.count)),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(found)
+    };
+    let mut expected = vec![
+        ("workflow.runs.in_flight".to_owned(), String::new(), 0),
+        ("workflow.runs.waiting".into(), String::new(), 0),
+        ("workflow.runs.suspended".into(), String::new(), 1),
+    ];
+    for status in ["SUCCEEDED", "FAILED", "WAITING"] {
+        let labels = format!("run.status={status} trigger.kind=manual");
+        expected.push(("workflow.runs".into(), labels.clone(), 1));
+        expected.push(("workflow.run.duration".into(), labels, 1));
+    }
+    for (status, count) in [("SUCCEEDED", 2), ("FAILED", 1)] {
+        let labels = format!("piece.name={core} step.status={status}");
+        expected.push(("workflow.step.duration".into(), labels, count));
+    }
+    for phase in ["load", "journal.start"] {
+        let labels = format!("phase={phase}");
+        expected.push(("workflow.phase.duration".into(), labels, 3));
+    }
+    let started = std::time::Instant::now();
+    loop {
+        let found = points()?;
+        let missing: Vec<_> = expected.iter().filter(|p| !found.contains(p)).collect();
+        if missing.is_empty() {
+            break;
+        }
+        let found: BTreeSet<_> = found.iter().filter(|p| p.0.starts_with("work")).collect();
+        ensure!(
+            started.elapsed().as_secs() < 15,
+            "missing {missing:#?} in {found:#?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    sb.stop().await?;
+    listener.abort();
     Ok(())
 }
 
@@ -250,6 +460,22 @@ async fn a_refused_signature_has_its_code_in_the_answer_and_in_the_metric() -> R
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_without_the_collector_is_complete() -> Result<()> {
+    let mut config = Config::default();
+    // Nothing listens on this port once the listener is gone.
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await?
+        .local_addr()?
+        .port();
+    let collector = format!("http://127.0.0.1:{port}");
+    config.apply_environment(|name| (name == "PH_OTEL_ENDPOINT").then(|| collector.clone()))?;
+    ensure!(config.telemetry.is_some(), "telemetry is off");
+    config.node.memory = true;
+    config.server.port = 0;
+    Switchboard::start(config).await?.stop().await
+}
+
 struct Exported {
     unit: String,
     labels: BTreeMap<String, BTreeSet<String>>,
@@ -341,7 +567,7 @@ async fn a_dashboard_for_typescript_finds_the_same_metrics_and_labels() -> Resul
     let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
     let reactor = sb.app.runtime.reactor();
     let sample = async || -> Result<_> {
-        telemetry.sample(reactor, &sb.app.processors).await?;
+        telemetry.sample(reactor, &sb.app.processors, None).await?;
         telemetry.flush().await?;
         exported(&log)
     };

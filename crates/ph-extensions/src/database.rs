@@ -106,6 +106,9 @@ impl Database {
                 if process.child.try_wait()?.is_none() {
                     return Ok(process.address.clone());
                 }
+                if let Some(crashed) = &self.options.crashed {
+                    crashed.report(&self.package, "database");
+                }
             }
             State::Idle => {}
         }

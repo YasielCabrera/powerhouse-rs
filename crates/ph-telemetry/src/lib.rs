@@ -1,11 +1,13 @@
 //! Opt-in, per-instance OpenTelemetry for Reactor, Switchboard and native apps.
 //! No process-global providers. A trace contains operation classes, timings
 //! and counts. Document identifiers, actors, jobs and payloads never leave it.
+mod errors;
 mod metrics;
 mod provider;
 mod server;
 use anyhow::Result;
-use metrics::{Metrics, consumer, ms, pool, truth};
+pub use errors::{ErrorReports, Reporter};
+use metrics::{Metrics, Workflows, consumer, ms, pool, truth};
 use opentelemetry::{
     Context, KeyValue,
     metrics::MeterProvider,
@@ -16,6 +18,7 @@ use ph_extensions::{CancellationToken, Runner, Task, async_trait};
 use ph_reactor::{JobStatus, Observation, Observer, Reactor};
 use ph_store::PoolObserver;
 use ph_sync::{Role, SyncManager};
+use ph_workflow::Engine;
 pub use provider::Options;
 use provider::Providers;
 use std::{
@@ -34,6 +37,7 @@ struct Life {
 }
 struct Record {
     metrics: Metrics,
+    workflows: Workflows,
     tracer: SdkTracer,
     jobs: Mutex<HashMap<String, Life>>,
 }
@@ -211,6 +215,36 @@ impl Observer for Record {
                     m.processed(duration, success)
                 }
             }
+            Observation::WorkflowRun {
+                status,
+                trigger,
+                duration,
+            } => {
+                // The other part of a piece trigger is the name of a package.
+                let kind = trigger.split(':').next().unwrap_or_default().to_owned();
+                let tags = [
+                    KeyValue::new("run.status", status),
+                    KeyValue::new("trigger.kind", kind),
+                ];
+                self.workflows.runs.add(1, &tags);
+                self.workflows.run.record(ms(duration), &tags);
+            }
+            Observation::WorkflowStep {
+                piece,
+                succeeded,
+                duration,
+            } => {
+                let status = if succeeded { "SUCCEEDED" } else { "FAILED" };
+                let tags = [
+                    KeyValue::new("piece.name", piece.to_owned()),
+                    KeyValue::new("step.status", status),
+                ];
+                self.workflows.step.record(ms(duration), &tags);
+            }
+            Observation::WorkflowPhase { phase, duration } => {
+                let tags = [KeyValue::new("phase", phase)];
+                self.workflows.phase.record(ms(duration), &tags);
+            }
             _ => {}
         }
     }
@@ -231,6 +265,7 @@ impl Telemetry {
             Arc::new(tokio::task::spawn_blocking(move || Providers::new(&options)).await??);
         let record = Arc::new(Record {
             metrics: Metrics::new(&providers.metrics.meter("@powerhousedao/reactor")),
+            workflows: Workflows::new(&providers.metrics.meter("reactor-workflow")),
             tracer: providers.traces.tracer("powerhouse.reactor"),
             jobs: Default::default(),
         });
@@ -248,7 +283,19 @@ impl Telemetry {
         let observer: Arc<dyn PoolObserver> = self.record.clone();
         reactor.store().observe_pool(Arc::downgrade(&observer));
     }
-    pub async fn sample(&self, reactor: &Reactor, runners: &[Runner]) -> Result<()> {
+    pub async fn sample(
+        &self,
+        reactor: &Reactor,
+        runners: &[Runner],
+        workflows: Option<&Engine>,
+    ) -> Result<()> {
+        if let Some(engine) = workflows {
+            let counts = engine.counts().await?;
+            let m = &self.record.workflows;
+            m.in_flight.record(counts.in_flight as u64, &[]);
+            m.waiting.record(counts.waiting as u64, &[]);
+            m.suspended.record(counts.suspended as u64, &[]);
+        }
         let m = &self.record.metrics;
         let store = reactor.store();
         if let Some(s) = store.pool_stats() {
@@ -290,12 +337,14 @@ impl Telemetry {
         &self,
         reactor: Reactor,
         runners: impl Fn() -> Vec<Runner> + Send + Sync + 'static,
+        workflows: Option<Engine>,
     ) -> impl Task {
         self.attach_pool(&reactor);
         Sampler {
             telemetry: self.clone(),
             reactor,
             runners,
+            workflows,
         }
     }
     pub async fn flush(&self) -> Result<()> {
@@ -320,6 +369,7 @@ struct Sampler<F> {
     telemetry: Telemetry,
     reactor: Reactor,
     runners: F,
+    workflows: Option<Engine>,
 }
 #[async_trait]
 impl<F: Fn() -> Vec<Runner> + Send + Sync + 'static> Task for Sampler<F> {
@@ -332,7 +382,7 @@ impl<F: Fn() -> Vec<Runner> + Send + Sync + 'static> Task for Sampler<F> {
         loop {
             tokio::select! {
                 _=stop.cancelled()=>return Ok(()),
-                _=interval.tick()=>self.telemetry.sample(&self.reactor,&(self.runners)()).await?
+                _=interval.tick()=>self.telemetry.sample(&self.reactor, &(self.runners)(), self.workflows.as_ref()).await?
             }
         }
     }

@@ -105,26 +105,16 @@ const IGNORED: &[(&[&str], &str)] = &[
         "use /metrics or PH_OTEL_ENDPOINT",
     ),
     (
-        &[
-            "SENTRY_DSN",
-            "SENTRY_ENV",
-            "SENTRY_RELEASE",
-            "SENTRY_TRACES_SAMPLE_RATE",
-            "SENTRY_TRACING_ENABLED",
-        ],
-        "this server does not report errors to Sentry. Collect its log from stderr",
+        &["SENTRY_TRACES_SAMPLE_RATE", "SENTRY_TRACING_ENABLED"],
+        "SENTRY_DSN reports errors only. TEMPO_ENDPOINT or PH_OTEL_ENDPOINT exports traces",
     ),
     (
-        &["ENABLE_TRACING", "TEMPO_ENDPOINT"],
-        "PH_OTEL_ENDPOINT exports traces together with metrics",
+        &["ENABLE_TRACING"],
+        "TEMPO_ENDPOINT or PH_OTEL_ENDPOINT alone turns traces on",
     ),
     (
         &["OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG"],
         "set telemetry.sampleRatio in the --config file",
-    ),
-    (
-        &["TENANT_ID"],
-        "telemetry has no tenant attribute. Use OTEL_SERVICE_NAME to tell servers apart",
     ),
     (
         &[
@@ -135,7 +125,7 @@ const IGNORED: &[(&[&str], &str)] = &[
             "PYROSCOPE_USER",
             "PYROSCOPE_WALL_ENABLED",
         ],
-        "this server has no Pyroscope profiler",
+        "this server has no profiler of its own. Attach an external one",
     ),
     (
         &["SKIP_DB_MIGRATIONS"],
@@ -300,6 +290,21 @@ fn extension_limits(limits: &mut crate::ExtensionLimits, read: Read<'_>) -> Resu
         limits.max_message_bytes = Some(bytes.try_into()?);
     }
     Ok(())
+}
+
+/// `key=value,key=value` with percent-encoded values, as OpenTelemetry has it.
+fn attributes(text: &str) -> Result<Vec<(String, String)>> {
+    let pairs = text.split(',').map(str::trim).filter(|s| !s.is_empty());
+    pairs
+        .map(|pair| {
+            let (key, value) = pair
+                .split_once('=')
+                .filter(|(key, _)| !key.trim().is_empty())
+                .context("OTEL_RESOURCE_ATTRIBUTES must be a list such as key=value,key=value")?;
+            let value = percent_encoding::percent_decode_str(value.trim()).decode_utf8()?;
+            Ok((key.trim().to_owned(), value.into_owned()))
+        })
+        .collect()
 }
 
 fn model_limits(limits: &mut ph_runtime::ModelLimits, read: Read<'_>) -> Result<()> {
@@ -537,4 +542,65 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
             .context("invalid DEFAULT_PROTECTION")?;
     }
     Ok(())
+}
+impl Config {
+    pub(super) fn telemetry_environment(&mut self, read: Read<'_>) -> Result<()> {
+        // The TypeScript name may already include the metrics path.
+        let endpoint = read("PH_OTEL_ENDPOINT").or_else(|| {
+            let url = read("OTEL_EXPORTER_OTLP_ENDPOINT")?;
+            let base = url.trim_end_matches('/');
+            Some(base.strip_suffix("/v1/metrics").unwrap_or(base).to_owned())
+        });
+        if let Some(endpoint) = endpoint {
+            self.telemetry.get_or_insert_default().endpoint = endpoint;
+        }
+        let traces = read("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").or_else(|| read("TEMPO_ENDPOINT"));
+        if let Some(endpoint) = traces {
+            let options = self.telemetry.get_or_insert_with(|| ph_telemetry::Options {
+                metrics: false,
+                ..Default::default()
+            });
+            options.traces_endpoint = Some(endpoint);
+        }
+        if let Some(options) = &mut self.telemetry {
+            let known = [
+                ("tenant.id", "TENANT_ID"),
+                ("deployment.environment", "NODE_ENV"),
+            ];
+            for (key, name) in known {
+                if let Some(value) = read(name) {
+                    options.attributes.insert(key.into(), value);
+                }
+            }
+            if let Some(text) = read("OTEL_RESOURCE_ATTRIBUTES") {
+                options.attributes.extend(attributes(&text)?);
+            }
+            if let Some(name) = options.attributes.remove("service.name") {
+                options.service_name = name;
+            }
+            if let Some(name) = read("OTEL_SERVICE_NAME") {
+                options.service_name = name;
+            }
+            if let Some(ms) = read("OTEL_METRIC_EXPORT_INTERVAL") {
+                options.interval_ms = ms
+                    .parse()
+                    .context("OTEL_METRIC_EXPORT_INTERVAL must be a number of milliseconds")?;
+            }
+        }
+        if read("OTEL_SDK_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            self.telemetry = None;
+        }
+        if let Some(dsn) = read("SENTRY_DSN") {
+            self.error_reports.get_or_insert_default().dsn = dsn;
+        }
+        if let Some(reports) = &mut self.error_reports {
+            if let Some(name) = read("SENTRY_ENV") {
+                reports.environment = Some(name);
+            }
+            if let Some(name) = read("SENTRY_RELEASE") {
+                reports.release = Some(name);
+            }
+        }
+        Ok(())
+    }
 }

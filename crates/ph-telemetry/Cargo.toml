@@ -19,4 +19,6 @@ ph-reactor={path="../ph-reactor"}
 ph-store={path="../ph-store"}
 ph-sync={path="../ph-sync"}
 ph-extensions={path="../ph-extensions"}
+ph-workflow={path="../ph-workflow"}
+sentry={version="0.49.6", default-features=false, features=["reqwest","rustls"]}
 

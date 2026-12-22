@@ -39,8 +39,9 @@ fn failed(error: anyhow::Error) -> anyhow::Error {
     if crate::engine::is_temporary(&error) {
         return error;
     }
-    let reason = crate::Refusal::of(&error).to_string();
-    error.context(Fault::INTERNAL.because(format!("Failed to execute actions: {reason}")))
+    let refusal = crate::Refusal::of(&error);
+    let text = format!("Failed to execute actions: {refusal}");
+    refusal.wrapped(text).into()
 }
 pub(super) async fn resolve(
     ctx: &RequestContext,

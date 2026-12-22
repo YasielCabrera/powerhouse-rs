@@ -20,7 +20,7 @@ use futures::{Stream, StreamExt};
 use ph_identity::IdentityError;
 use ph_model::{DomainError, ModelError};
 use ph_policy::PolicyError;
-use ph_reactor::ModelUnavailable;
+use ph_reactor::{Failure, ModelUnavailable, Observation};
 use ph_signing::SignatureError;
 use ph_store::StoreError;
 use ph_wire::Fault;
@@ -568,6 +568,8 @@ pub const NOT_WRITABLE: &str =
 pub struct Refusal {
     message: String,
     extensions: serde_json::Map<String, Value>,
+    /// Nobody chose this answer: package code threw, or a library failed.
+    unexpected: bool,
 }
 impl Refusal {
     fn new(code: &str, message: String) -> Self {
@@ -575,6 +577,15 @@ impl Refusal {
         Self {
             message,
             extensions,
+            unexpected: false,
+        }
+    }
+    /// The same failure with a text that says more.
+    pub(crate) fn wrapped(self, message: String) -> Self {
+        let unexpected = self.unexpected;
+        Self {
+            unexpected,
+            ..Self::new(INTERNAL, message)
         }
     }
     /// What a client may know about an error. The rest is for the log.
@@ -589,10 +600,21 @@ impl Refusal {
         let Some(fault) = Fault::of(error) else {
             let message = own_text(error).unwrap_or_else(|| "Internal server error".into());
             let full = format!("{error:#}");
-            if full != message {
+            let hidden = full != message;
+            if hidden {
                 tracing::warn!("a request failed: {full}");
             }
-            return Self::new(INTERNAL, message);
+            // The host of a model reports the end of its process itself.
+            let host = error.chain().any(|e| {
+                matches!(
+                    e.downcast_ref(),
+                    Some(ModelError::Host(_) | ModelError::Stopped(_) | ModelError::TimedOut(_))
+                )
+            });
+            return Self {
+                unexpected: hidden && !host,
+                ..Self::new(INTERNAL, message)
+            };
         };
         let is = |kind: Fault| kind.name() == fault.name();
         let (code, default) = if is(Fault::DOCUMENT_NOT_FOUND) {
@@ -619,12 +641,19 @@ impl Refusal {
                 .chain()
                 .find_map(|e| e.downcast_ref::<SignatureError>())
         };
+        let bare = is(Fault::INTERNAL) && fault.detail().is_none();
+        if bare {
+            tracing::warn!("a request failed: {error:#}");
+        }
         let message = match (fault.detail(), signature()) {
             (Some(detail), _) => detail.into(),
             (None, Some(cause)) => cause.to_string(),
             (None, None) => default.into(),
         };
-        Self::new(code, message)
+        Self {
+            unexpected: bare,
+            ..Self::new(code, message)
+        }
     }
     /// An error that package code threw. Like any error without a code, one
     /// with a code of the server is an `INTERNAL_SERVER_ERROR`.
@@ -633,9 +662,14 @@ impl Refusal {
         if code.is_null() || code.as_str().is_some_and(|c| SERVER_CODES.contains(&c)) {
             *code = json!(INTERNAL);
         }
+        let unexpected = *code == INTERNAL;
+        if unexpected {
+            tracing::warn!("package code failed: {message}");
+        }
         Self {
             message,
             extensions,
+            unexpected,
         }
     }
     /// An error of this server that comes back through package code. A failed
@@ -672,6 +706,41 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 
+/// An error that somebody else reports, such as the end of the process of a
+/// package. The resolver that waited for it is not another failure.
+#[derive(Debug)]
+pub struct Consequence(pub String);
+impl std::fmt::Display for Consequence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Consequence {}
+
+/// Where a resolver error happened, in the names of the schema.
+struct Place<'a> {
+    graph: &'a dyn Subgraph,
+    parent: &'a str,
+    field: &'a str,
+}
+impl Place<'_> {
+    /// Answer the client, and report an error that this server did not choose
+    /// as its answer. The log has the text of each error that is reported.
+    fn failed(&self, host: &Host, error: anyhow::Error) -> Error {
+        let refusal = Refusal::of(&error);
+        if refusal.unexpected {
+            host.reactor
+                .observe(Observation::Failure(Failure::Resolver {
+                    graph: self.graph.name(),
+                    package: self.graph.package(),
+                    parent: self.parent,
+                    field: self.field,
+                }));
+        }
+        client_error(refusal)
+    }
+}
+
 /// Why a request failed that can succeed after an outage of the store. The
 /// text of the database is for the log, not for a client.
 pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
@@ -704,6 +773,7 @@ fn own_text(error: &anyhow::Error) -> Option<String> {
     let identity = identity.is_some_and(|error| !matches!(error, IdentityError::Permissions(_)));
     let own = error.is::<&'static str>()
         || error.is::<String>()
+        || error.is::<Consequence>()
         || error.is::<ModelUnavailable>()
         || error.is::<PolicyError>()
         || error.is::<SignatureError>()
@@ -713,7 +783,9 @@ fn own_text(error: &anyhow::Error) -> Option<String> {
     own.then(|| error.to_string())
 }
 pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
-    let refusal = Refusal::of(&error);
+    client_error(Refusal::of(&error))
+}
+fn client_error(refusal: Refusal) -> Error {
     Error::new(refusal.message).extend_with(|_, e| {
         for (name, value) in refusal.extensions {
             if let Ok(value) = ConstValue::from_json(value) {
@@ -847,7 +919,12 @@ fn field(
                     if writes && result.is_err() && !store.writable() {
                         return refused();
                     }
-                    result.map_err(graphql_error)
+                    let place = Place {
+                        graph: graph.as_ref(),
+                        parent: &parent,
+                        field: &name,
+                    };
+                    result.map_err(|error| place.failed(&session.host, error))
                 }
                 .await;
                 match result {
@@ -905,20 +982,31 @@ fn subscription(
         SubscriptionFieldFuture::new(async move {
             let (session, request) =
                 context(&ctx, "Subscription", &name, &catalog.inputs, &declared)?;
+            let failed = {
+                let (graph, field, host) = (graph.clone(), name.clone(), session.host.clone());
+                move |error| {
+                    let place = Place {
+                        graph: graph.as_ref(),
+                        parent: "Subscription",
+                        field: &field,
+                    };
+                    place.failed(&host, error)
+                }
+            };
             // Retire only the affected package when a schema changes.
             // An already running query may finish against its old snapshot.
             let stream = tokio::select! {
                 biased;
                 _=session.host.shutdown.cancelled()=>return Err(ended("SERVER_SHUTDOWN")),
                 _=lifetime.cancelled()=>return Err(ended("SUBGRAPH_RETIRED")),
-                result=graph.subscribe(session.clone(),request)=>result.map_err(graphql_error)?,
+                result=graph.subscribe(session.clone(),request)=>result.map_err(&failed)?,
             };
             let stream = stream
                 .take_until(lifetime.cancelled_owned())
                 .take_until(session.host.shutdown.clone().cancelled_owned());
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
-                catalog.field(&ty, result.map_err(graphql_error)?, &graph)
+                catalog.field(&ty, result.map_err(&failed)?, &graph)
             }))
         })
     });
