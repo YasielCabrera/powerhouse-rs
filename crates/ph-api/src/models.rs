@@ -1,5 +1,6 @@
 //! Generate model-specific GraphQL input and result types directly from
 //! structured declarations. Only the registered reducer determines behavior.
+mod folders;
 mod types;
 use crate::{
     FieldRequest, RequestContext, Subgraph,
@@ -18,7 +19,9 @@ pub struct ModelGraph {
     route: String,
     namespace: String,
     schema: String,
-    actions: BTreeMap<String, (String, String, bool)>,
+    operations: BTreeMap<String, types::Operation>,
+    /// The declared types by name.
+    types: BTreeMap<String, Value>,
     abstracts: Abstracts,
 }
 
@@ -110,14 +113,19 @@ pub(crate) fn concrete_type(members: &[types::Member], value: &Value) -> Option<
 impl ModelGraph {
     pub fn new(model: &Model) -> Result<Self> {
         let prefix = text(&model.definition()["model"], "graphQLName")?;
-        let spec = model.specification();
+        let mut spec = model.specification().clone();
+        if model.id() == ph_drive::DRIVE
+            && let Some(modules) = spec["modules"].as_array_mut()
+        {
+            modules.push(folders::module());
+        }
         let types::Projection {
             declarations,
             mutations,
-            actions,
+            operations,
             abstracts,
             ..
-        } = types::project(prefix, spec)?;
+        } = types::project(prefix, &spec)?;
         let root = |scope: &str, initial: bool| {
             if let Some(name) = spec["state"][scope]["root"]["name"].as_str() {
                 format!("{prefix}_{name}{}", if initial { "Input" } else { "" })
@@ -171,9 +179,35 @@ impl ModelGraph {
             namespace: prefix.into(),
             model: model.clone(),
             schema,
-            actions,
+            operations,
+            types: fields(&spec["types"])
+                .map(|ty| Ok((text(ty, "name")?.to_owned(), ty.clone())))
+                .collect::<Result<_>>()?,
             abstracts,
         })
+    }
+    /// Remove the `_empty` fields, which exist only because GraphQL has no
+    /// input type without fields.
+    fn without_placeholders(&self, declared: &Value, input: &mut Value) {
+        if let Value::Array(items) = input {
+            let items = items.iter_mut();
+            return items.for_each(|item| self.without_placeholders(&declared["item"], item));
+        }
+        let declared = match declared["kind"].as_str() {
+            Some("named") => declared["name"].as_str().and_then(|n| self.types.get(n)),
+            _ => Some(declared),
+        };
+        let (Some(declared), Value::Object(input)) = (declared, input) else {
+            return;
+        };
+        if declared["kind"] == "input" && fields(&declared["fields"]).next().is_none() {
+            input.remove(types::PLACEHOLDER);
+        }
+        for field in fields(&declared["fields"]) {
+            if let Some(value) = field["name"].as_str().and_then(|name| input.get_mut(name)) {
+                self.without_placeholders(&field["type"], value);
+            }
+        }
     }
     fn initial(&self, input: &Value) -> Result<Value> {
         let mut state = json!({"document":{"version":self.model.version(),"hash":{"algorithm":"sha1","encoding":"base64"}},
@@ -256,14 +290,14 @@ impl Subgraph for ModelGraph {
                 Ok(gql_document(&doc))
             }
             other => {
-                let (scope, action, is_async) =
-                    self.actions.get(other).context("unknown operation")?;
+                let operation = self.operations.get(other).context("unknown operation")?;
                 let doc_id = id(args, &["documentIdOrSlug", "docId"])?;
                 let doc = ctx.require_bare(&DocumentKey::main(doc_id)).await?;
                 ensure!(doc.header.document_type == kind, "document type mismatch");
-                let input = args.get("input").cloned().unwrap_or_else(|| json!({}));
-                let command = Action::scoped(scope, action, input);
-                if *is_async {
+                let mut input = args.get("input").cloned().unwrap_or_else(|| json!({}));
+                self.without_placeholders(&operation.input, &mut input);
+                let command = Action::scoped(&operation.scope, &operation.action, input);
+                if operation.is_async {
                     return Ok(json!(ctx.submit(&doc.key(), vec![command]).await?.id));
                 }
                 Ok(gql_document(

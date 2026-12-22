@@ -19,8 +19,10 @@ import {
   buildDocumentModelSchema,
   getGeneratedDocumentModelTypes,
 } from "@powerhousedao/reactor-api";
+import { reactorDriveDocumentModelModule } from "@powerhousedao/reactor-drive";
 import { inspectDocumentModelDefinition } from "document-model";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
+import { Intake } from "./intake.ts";
 import { Sprint } from "./sprint.ts";
 
 const model = (name) =>
@@ -84,6 +86,7 @@ function servedModel(data, declarations) {
 const models = [
   Sprint,
   model("board"),
+  Intake,
   model("reactor_drive"),
   model("reactor_group"),
 ];
@@ -97,7 +100,12 @@ for (const m of models) {
       (s) => s.version === specification.version,
     ),
   );
-  const { generated, subgraph } = buildDocumentModelSchema(m);
+  // The Rust drive model has no folder operations. Its API adds them.
+  const { generated, subgraph } = buildDocumentModelSchema(
+    documentType === "powerhouse/reactor-drive"
+      ? reactorDriveDocumentModelModule
+      : m,
+  );
   // The standalone IDocument wrapper belongs to the TS gateway. The typed
   // endpoint uses MutationResult and the scoped state declarations.
   const declarations = [

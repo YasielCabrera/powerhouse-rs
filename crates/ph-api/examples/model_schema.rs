@@ -11,6 +11,7 @@ async fn main() -> Result<()> {
     let mut models = ph_examples::registry()?;
     ph_system_models::register(&mut models)?;
     models.register_all(ph_sprint_example::board::models()?)?;
+    models.register(ph_examples::intake()?)?;
     let mut builder = ApiBuilder::new(Host::open(ph_reactor::Reactor::memory(models.clone())?));
     let mut result = Map::new();
     let mut compared = ph_model::Registry::new();
@@ -18,6 +19,7 @@ async fn main() -> Result<()> {
     for id in [
         ph_examples::SPRINT,
         "lab/board",
+        ph_examples::INTAKE,
         ph_system_models::DRIVE,
         ph_system_models::GROUP,
     ] {

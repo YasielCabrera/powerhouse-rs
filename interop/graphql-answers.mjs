@@ -41,8 +41,8 @@ try {
   const servers = [ts, rs];
   const both = (work) => Promise.all(servers.map(work));
 
-  /** The actions of a scope that both servers stored for their document. */
-  async function stored(ids, scope, count) {
+  /** The actions that both servers stored in a scope, from the row `first`. */
+  async function stored(ids, scope, count, first = 0) {
     const [expected, actual] = await both((peer, i) =>
       until(async () => {
         const { documentOperations } = await ask(
@@ -56,7 +56,7 @@ try {
           { id: ids[i], scopes: [scope] },
         );
         assert.equal(documentOperations.items.length, count);
-        return documentOperations.items;
+        return documentOperations.items.slice(first);
       }, "stored operations"),
     );
     assert.deepEqual(actual, expected);
@@ -125,6 +125,36 @@ try {
     ],
   );
   console.log("PASS  input defaults store the same actions on both servers");
+
+  await typed("clear(input: {})");
+  const cleared = (await stored(intake, "global", 10)).at(-1);
+  assert.deepEqual(cleared, { type: "CLEAR", scope: "global", input: {} });
+  const drives = await create("reactor-drive", "ReactorDrive");
+  const folders = [
+    'addFolder(D, input: { folderId: "docs", name: "Docs" }) { documentType }',
+    'addFolder(D, input: { folderId: "old", parentFolderId: "docs", name: "Old" }) { documentType }',
+    'updateFolder(D, input: { folderId: "old", parentFolderId: null }) { documentType }',
+    'removeFolderAsync(D, input: { folderId: "old" })',
+  ];
+  await both(async (peer, i) => {
+    for (const field of folders) {
+      const typedField = field.replace("(D,", "(documentIdOrSlug: $id,");
+      const query = `mutation($id: String!) { ReactorDrive { ${typedField} } }`;
+      await ask(peer, "reactor-drive", query, { id: drives[i] });
+    }
+  });
+  // The first two rows create the document, with another id on each server.
+  const placed = await stored(drives, "document", 6, 2);
+  assert.deepEqual(
+    placed.map(({ type, input }) => [type, input]),
+    [
+      ["ADD_FOLDER", { folderId: "docs", name: "Docs" }],
+      ["ADD_FOLDER", { folderId: "old", parentFolderId: "docs", name: "Old" }],
+      ["UPDATE_FOLDER", { folderId: "old", parentFolderId: null }],
+      ["REMOVE_FOLDER", { folderId: "old" }],
+    ],
+  );
+  console.log("PASS  empty inputs and drive folders store the same actions");
 } finally {
   for (const peer of active) await peer.close();
 }

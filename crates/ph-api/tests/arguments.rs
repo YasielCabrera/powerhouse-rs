@@ -103,6 +103,29 @@ async fn model_input_defaults_reach_the_stored_action_unless_the_value_is_null()
     assert_eq!(last_input(&api).await?, json!({}));
     Ok(())
 }
+
+#[tokio::test]
+async fn an_operation_without_fields_has_a_mutation_and_stores_no_placeholder() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation { Intake { createDocument(name:"A",slug:"a") { id } } }"#;
+    ask(&api, create, json!({})).await?;
+    for input in ["{}", "{_empty:true}", "{_empty:null}"] {
+        let task = r#"addTask(documentIdOrSlug:"a",input:{id:"1"}) { id }"#;
+        let clear = format!(
+            r#"clear(documentIdOrSlug:"a",input:{input}) {{ state {{ global {{ tasks {{ id }} }} }} }}"#
+        );
+        let query = format!("mutation {{ Intake {{ {task} {clear} }} }}");
+        let answer = ask(&api, &query, json!({})).await?;
+        let state = &answer["Intake"]["clear"]["state"]["global"];
+        assert_eq!(state, &json!({"tasks":[]}));
+        assert_eq!(last_input(&api).await?, json!({}), "{input}");
+    }
+    let schema = r#"{ __type(name:"Intake_ClearInput") { inputFields { name type { name } } } }"#;
+    let schema = ask(&api, schema, json!({})).await?;
+    let field = json!([{"name":"_empty","type":{"name":"Boolean"}}]);
+    assert_eq!(schema["__type"]["inputFields"], field);
+    Ok(())
+}
 async fn last_input(api: &Api) -> Result<Value> {
     let history = r#"{ documentOperations(filter:{documentIdOrSlug:"a",scopes:["global"]})
         { items { index action { input } } } }"#;
