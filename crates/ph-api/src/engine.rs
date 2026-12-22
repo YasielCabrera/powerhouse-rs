@@ -452,8 +452,34 @@ fn context(
     ))
 }
 
+/// A refusal of package code, with the code that a client branches on.
+#[derive(Debug)]
+pub struct Refusal {
+    code: &'static str,
+    message: String,
+}
+impl Refusal {
+    /// `None` for a code that does not refuse a caller.
+    pub fn new(code: &str, message: String) -> Option<Self> {
+        let code = ["FORBIDDEN", "UNAUTHENTICATED"]
+            .into_iter()
+            .find(|known| *known == code)?;
+        Some(Self { code, message })
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Refusal {}
+
 pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
     let message = format!("{error:#}");
+    if let Some(refusal) = error.downcast_ref::<Refusal>() {
+        let code = refusal.code;
+        return Error::new(message).extend_with(|_, e| e.set("code", code));
+    }
     let code = [
         "BAD_USER_INPUT",
         "PEER_PROTOCOL_UNSUPPORTED",

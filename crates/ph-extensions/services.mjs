@@ -75,7 +75,7 @@ async function openServices(req) {
       await embeddedDb.waitReady;
       dialect = new HardenedPGliteDialect(embeddedDb);
     }
-    database = createRelationalDb(new Kysely({ dialect }));
+    database = createRelationalDb(new Kysely({ dialect: withAccess(dialect) }));
   }
 }
 function packageServices() {
@@ -92,13 +92,16 @@ function packageServices() {
   };
 }
 function subgraphServices() {
+  const policy = local.getStore()?.access?.settings?.policy;
   return {
     readClient: read,
     reactorClient: fullClient(),
     ...packageServices(),
-    authorizationService: missing("authorizationService"),
-    readableDocuments: missing("readableDocuments"),
-    documentPermissionService: missing("documentPermissionService"),
+    authorizationService,
+    readableDocuments,
+    // As in TypeScript, only this policy has permissions per document.
+    documentPermissionService:
+      policy === "DOCUMENT_PERMISSIONS" ? documentPermissionService : undefined,
     graphqlManager: missing("graphqlManager"),
     syncManager: missing("syncManager"),
     syncServingGate: missing("syncServingGate"),

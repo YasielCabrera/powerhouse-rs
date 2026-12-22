@@ -106,6 +106,22 @@ impl ParentIndex {
             .read()
             .is_ok_and(|s| !s.blocked(id) && decision(&s.links))
     }
+    /// Like `check`, but tells a refusal from a question that cannot be
+    /// answered yet. `None` means that a commit is changing the parents.
+    pub fn decide(
+        &self,
+        id: &str,
+        decision: impl FnOnce(&Links) -> bool,
+    ) -> anyhow::Result<Option<bool>> {
+        let state = self.0.read().map_err(|_| unavailable())?;
+        Ok((!state.blocked(id)).then(|| decision(&state.links)))
+    }
+    /// Every document that exists on the main branch.
+    pub fn documents(&self) -> anyhow::Result<Vec<String>> {
+        let state = self.0.read().map_err(|_| unavailable())?;
+        let ids = state.sources.values().map(|image| &image.id);
+        Ok(ids.filter(|id| !id.is_empty()).cloned().collect())
+    }
     pub fn snapshot(&self) -> anyhow::Result<Links> {
         self.0
             .read()
@@ -202,5 +218,36 @@ impl Reactor {
             });
             rx.await.map_err(|_| unavailable())?
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_during_a_commit_has_no_answer_yet() -> anyhow::Result<()> {
+        let index = ParentIndex::default();
+        let image = |id: &str, child: &str| Image {
+            revision: 0,
+            id: id.into(),
+            targets: BTreeSet::from([child.to_owned()]),
+        };
+        {
+            let mut state = index.0.write().unwrap();
+            state.install("a".into(), 1, image("root", "child"));
+            state.install("b".into(), 1, image("child", "leaf"));
+            state.pending.insert("child".into(), 1);
+        }
+        // An ancestor of the leaf changes, so the leaf waits too.
+        assert_eq!(index.decide("leaf", |_| true)?, None);
+        assert_eq!(index.decide("root", |_| false)?, Some(false));
+        index.0.write().unwrap().pending.clear();
+        assert_eq!(
+            index.decide("leaf", |links| links.contains_key("leaf"))?,
+            Some(true)
+        );
+        assert_eq!(index.documents()?, ["root", "child"]);
+        Ok(())
     }
 }
