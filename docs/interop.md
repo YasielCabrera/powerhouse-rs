@@ -47,6 +47,15 @@ The bridge assumes a deterministic state transition. It creates a per-model temp
 
 The Reactor's JavaScript hosts store what a TypeScript Reactor stores when a reducer throws, returns `undefined` or `NaN`, or leaves its state schema. Neither runtime checks the resulting state of a JavaScript model against its schema, for new writes or for replay. Models written in Rust keep that check. The [reducer cases](../interop/reducer-cases.json) hold the rows of a real TypeScript Reactor, and the [comparison](../interop/reducer-cases.mjs) imports its archive and repeats the writes on a Rust server. The Node, QuickJS and browser hosts run the same cases. [Known differences](qualification.md#boundaries-to-preserve) lists what stays different.
 
+## Designs of document models
+
+Vetra stores the design of a document model in a document of the type `powerhouse/document-model`. Rust does not support this type, because it describes models in the older stored format and only [code-first models](qualification.md#boundaries-to-preserve) are in scope. Edit these documents in TypeScript.
+
+- **Sync:** the other documents of the drive synchronize in both directions. The design waits as a `MODEL_UNAVAILABLE` dead letter of the channel, which names the document and its type. [A test](../interop/design-documents.mjs) covers this with a TypeScript server.
+- **Import:** `import-server` and `import-desktop` skip the design and name it in `skipped`. The other documents of the drive move.
+
+The file of the design stays in the drive. A Rust server does not list a file whose document it does not have.
+
 ## What has to match on the wire
 
 | Concern | Implementation in this proof | TypeScript reference |

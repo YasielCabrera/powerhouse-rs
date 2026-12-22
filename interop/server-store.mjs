@@ -21,7 +21,10 @@ import {
   RenownCryptoBuilder,
   RenownCryptoSigner,
 } from "@renown/sdk/node";
-import { initializeAuth } from "document-model";
+import {
+  documentModelDocumentModelModule,
+  initializeAuth,
+} from "document-model";
 import { Kysely, sql } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
@@ -63,6 +66,7 @@ export async function writeServerStore({ folder, database, count = 0 }) {
         .withDocumentModelSources([
           ...[Sprint, Memo, ReactorGroupV1, ...board.documentModels],
           ...[driveDocumentModelModule, reactorDriveDocumentModelModule],
+          documentModelDocumentModelModule,
         ])
         .withUpgradeManifests(board.upgradeManifests)
         .withDriveContainerTypes([
@@ -185,6 +189,7 @@ export async function writeServerStore({ folder, database, count = 0 }) {
 
   // The documents that Rust cannot hold.
   ids.memo = await add(ids.drive, "lab/memo", "Cash book");
+  ids.design = await add(ids.drive, "powerhouse/document-model", "Invoice");
   ids.earlier = await add(ids.drive, "lab/sprint", "Earlier", undefined, {
     signaturePolicy: "legacy",
   });
@@ -267,7 +272,7 @@ export async function writeServerStore({ folder, database, count = 0 }) {
   }
 
   const unsupported = new Set([
-    ...[ids.memo, ids.earlier, ids.office, ids.erased],
+    ...[ids.memo, ids.design, ids.earlier, ids.office, ids.erased],
     ...[ids.broken, ids.dependent],
   ]);
   const documents = [];
