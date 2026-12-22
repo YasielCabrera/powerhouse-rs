@@ -36,8 +36,10 @@ impl Drop for Server {
 fn anonymous(mut command: Command) -> u16 {
     let child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut server = Server(child);
-    let output = BufReader::new(server.0.stdout.take().unwrap());
-    let address = output
+    // The server prints more lines after its address. It stops when nobody can
+    // read them, so keep this end open until the request is done.
+    let mut output = BufReader::new(server.0.stdout.take().unwrap());
+    let address = (&mut output)
         .lines()
         .find_map(|line| {
             let line = line.unwrap();
