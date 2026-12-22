@@ -19,6 +19,8 @@ pub struct Limits {
     /// Other body limits by GraphQL path without the mount prefix, for
     /// instance `/graphql/r` for sync pushes.
     pub route_body_bytes: BTreeMap<String, usize>,
+    /// The most operations in one sync push.
+    pub max_push_operations: usize,
     /// The largest WebSocket message.
     pub max_message_bytes: usize,
     /// Open connections, including WebSocket and event streams.
@@ -37,6 +39,7 @@ impl Default for Limits {
         Self {
             max_body_bytes: 50 * 1024 * 1024,
             route_body_bytes: BTreeMap::new(),
+            max_push_operations: ph_sync::MAX_PUSH_OPERATIONS,
             max_message_bytes: 50 * 1024 * 1024,
             max_connections: 1024,
             header_seconds: 60,
@@ -64,6 +67,7 @@ impl Limits {
         let count = 1..=1_000_000;
         ensure!(
             count.contains(&self.max_connections)
+                && count.contains(&self.max_push_operations)
                 && count.contains(&self.max_subscriptions)
                 && count.contains(&self.max_running_queries)
                 && self.max_query_cost > 0

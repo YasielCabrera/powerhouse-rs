@@ -754,3 +754,101 @@ async fn a_read_only_document_refuses_incoming_operations_and_loses_none() -> Re
     a.sync(&remote, &complete.peer(user()), TIME).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn one_push_of_ten_thousand_operations_is_applied_in_parts() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive("offline", &hub.header.id);
+    sync.sync(&remote, &server.peer(user()), TIME).await?;
+    let mut rows = vec![];
+    let mut keys = vec![];
+    for name in ["One", "Two", "Three", "Four"] {
+        let key = client.create_named(ph_examples::SPRINT, name).await?.key();
+        for part in 0..10 {
+            let goal =
+                |n: usize| Action::new("SET_GOAL", json!({"goal":format!("{name} {part}-{n}")}));
+            let handle = client.execute(&key, (0..250).map(goal).collect()).await?;
+            handle.written().await?;
+        }
+        rows.extend(client.read().operations(&key, &Default::default()).await?);
+        keys.push(key);
+    }
+    for (n, row) in rows.iter_mut().enumerate() {
+        row.context.ordinal = n as u64 + 1;
+    }
+    let total = rows.len();
+    assert!(total > 10_000);
+    let envelope = |rows| Envelope::operations("offline", "job".into(), vec![], rows);
+    let push = vec![envelope(rows)];
+
+    let small = server.clone().with_max_push(10_000);
+    let error = small
+        .peer(user())
+        .push(push.clone(), None)
+        .await
+        .unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains("10000 (server.limits.maxPushOperations)"),
+        "{error}"
+    );
+    assert!(server.peer(user()).push(push, None).await?);
+    let channel = server.load(Role::Serve, "offline").await?;
+    assert_eq!(channel.progress.processed, total as u64);
+    assert!(channel.dead_letters.is_empty());
+    for key in &keys {
+        let doc = host.read().require(key).await?;
+        let stored = host.read().operations(key, &Default::default()).await?;
+        assert_eq!(stored.len(), total / keys.len());
+        assert_eq!(doc.state, client.read().require(key).await?.state);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_next_poll_continues_an_interrupted_push() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive("offline", &hub.header.id);
+    sync.sync(&remote, &server.peer(user()), TIME).await?;
+    let key = client.create_named(ph_examples::SPRINT, "S").await?.key();
+    let goal = |n: usize| Action::new("SET_GOAL", json!({"goal":format!("goal {n}")}));
+    for part in 0..8 {
+        let goals = (part * 200..(part + 1) * 200).map(goal).collect();
+        client.execute(&key, goals).await?.written().await?;
+    }
+    let mut rows = client.read().operations(&key, &Default::default()).await?;
+    for (n, row) in rows.iter_mut().enumerate() {
+        row.context.ordinal = n as u64 + 1;
+    }
+    let total = rows.len() as u64;
+    let page = vec![Envelope::operations("offline", "a".into(), vec![], rows)];
+    let peer = server.peer(user());
+    let push = tokio::spawn(async move { peer.push(page, None).await });
+    loop {
+        let progress = server.load(Role::Serve, "offline").await?.progress;
+        if progress.processed > 0 {
+            assert!(progress.processed < total, "the push ended too early");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    push.abort();
+    assert!(push.await.is_err());
+
+    let poll = Poll {
+        channel_id: "offline".into(),
+        outbox_ack: 0,
+        outbox_latest: 0,
+        manifest_revision: Some(sync.manifest().revision.clone()),
+        refusals: None,
+    };
+    let answer = server.peer(user()).poll(poll).await?;
+    assert_eq!(answer.ack_ordinal, total);
+    let doc = host.read().require(&key).await?;
+    assert_eq!(doc.state, client.read().require(&key).await?.state);
+    Ok(())
+}

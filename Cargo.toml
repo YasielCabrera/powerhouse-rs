@@ -76,6 +76,13 @@ opt-level = 3
 [profile.dev.package.salsa20]
 opt-level = 3
 
+# Tests check many signatures.
+[profile.dev.package.p256]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
 # A standalone package can include the complete npm server dependency tree.
 # Verifying it should stay practical in debug builds as well.
 [profile.dev.package.sha2]

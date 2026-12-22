@@ -401,7 +401,8 @@ impl Installation {
         host.authority = runtime.authority.clone();
         host.sync = host
             .sync
-            .with_purge_authorities(settings.purge_authorities.clone())?;
+            .with_purge_authorities(settings.purge_authorities.clone())?
+            .with_max_push(config.server.limits.max_push_operations);
         host.audience = settings.audience.clone();
         host.require_authenticated = settings.require_authenticated_caller;
         host.auth_exempt_paths = settings
