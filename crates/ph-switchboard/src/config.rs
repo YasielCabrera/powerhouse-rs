@@ -61,7 +61,7 @@ pub struct Config {
     pub extension_limits: crate::ExtensionLimits,
     pub workflows: Vec<ph_workflow::Workflow>,
     /// An explicit host plugin can mount the runtime before any definitions
-    /// are installed. Serving workflows always requires signed-in admins.
+    /// are installed. Serving workflows always requires an administrator.
     pub workflow_runtime: Option<bool>,
     pub workflow_oauth: Option<ph_workflow::oauth::Settings>,
     pub workflow_access: std::collections::BTreeMap<String, ph_workflow::pieces::Grant>,
@@ -527,6 +527,36 @@ impl Config {
     pub fn drain(&self) -> Duration {
         Duration::from_secs(self.server.drain_seconds)
     }
+    /// Why workflows are refused, and each step until the first one runs.
+    pub(crate) fn workflow_setup(&self) -> String {
+        let folder = self.node.data_dir.display();
+        let policy = match self.authorization.policy {
+            AuthorizationPolicy::AdminOnly => "ADMIN_ONLY",
+            _ => "DOCUMENT_PERMISSIONS",
+        };
+        let audience = self.authorization.audience.as_ref();
+        let audience = audience.map_or(String::new(), |name| format!(" --audience \"{name}\""));
+        let flow = self.workflows.first().map_or("ID", |flow| &flow.id);
+        let prefix = &self.server.prefix;
+        let memory = if self.node.memory {
+            "\nA server with --memory does not know this identity. Start it without that option."
+        } else {
+            ""
+        };
+        format!(
+            r#"workflows need an administrator and a policy other than OPEN. A server that checks nobody would let every local page and program start them.
+1. Create an identity. The first command asks for a new password and prints account.address. The second one lets the server accept it:
+   ph-rs --data-dir "{folder}" identity create
+   ph-rs --data-dir "{folder}" identity grant
+2. Make it the administrator in the settings file of the server:
+   "authorization": {{"policy": "{policy}", "admins": ["<account.address>"]}}
+   Or set the variables PH_SWITCHBOARD_AUTH_POLICY={policy} and ADMINS=<account.address>.
+3. Start the server. Then get a token, which is valid for one hour:
+   ph-rs --data-dir "{folder}" token --seconds 3600{audience}
+4. Send the value of "token" in the Authorization header of a POST request to {prefix}/graphql. This starts a workflow:
+   mutation {{ workflowRuntime {{ fire(workflowId: "{flow}") {{ status error }} }} }}{memory}"#
+        )
+    }
     pub fn validate(&self) -> Result<()> {
         if let Some(options) = &self.ai {
             options.validate()?;
@@ -604,7 +634,8 @@ impl Config {
             ensure!(
                 self.authorization.policy != AuthorizationPolicy::Open
                     && !self.authorization.admins.is_empty(),
-                "workflows require an authenticated administrator"
+                "{}",
+                self.workflow_setup()
             );
             for flow in &self.workflows {
                 flow.validate()?;

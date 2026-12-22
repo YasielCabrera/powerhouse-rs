@@ -621,7 +621,7 @@ impl Installation {
             }
         }
         if !has_flows && config.workflow_runtime == Some(true) {
-            tracing::warn!("workflow runtime requires an authenticated administrator");
+            tracing::warn!("{}", config.workflow_setup());
         }
         ensure!(
             has_flows || config.workflow_oauth.is_none(),
@@ -644,7 +644,8 @@ impl Installation {
         if has_flows {
             ensure!(
                 !host.authorization()?.is_supreme_admin(None) && !settings.admins.is_empty(),
-                "workflows require an authenticated administrator"
+                "{}",
+                config.workflow_setup()
             );
             let vault = vault.context("missing workflow credential store")?;
             let limits = config.workflow_limits.clone();
