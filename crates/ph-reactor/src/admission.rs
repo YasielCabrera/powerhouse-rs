@@ -124,6 +124,25 @@ fn check_created_id(key: &DocumentKey, action: &Action) -> Result<(), SignatureE
     ))
 }
 
+/// What this server already accepted for a document. A peer can send it again,
+/// for example to a server that was restored from a backup, long after the
+/// signer's credential ended. Storing it again changes nothing, so the host is
+/// not asked twice.
+struct Stored {
+    bindings: SubjectBindings,
+    history: ph_history::History,
+}
+impl Stored {
+    fn accepted(&self, key: &DocumentKey, action: &Action) -> Option<Option<String>> {
+        let id = action.operation_id(key);
+        let mut rows = self.history.stream(&action.scope).iter();
+        let row = rows.find(|row| row.id == id)?;
+        row.action
+            .same_signed_payload(action)
+            .then(|| self.bindings.get(&id).cloned())
+    }
+}
+
 impl Reactor {
     /// Direct submissions fail as a unit. During a peer load, the channel
     /// drops the refused action and may still process independently valid rows.
@@ -189,14 +208,27 @@ impl Reactor {
         key: &DocumentKey,
         action: &Action,
         peer: bool,
+        stored: &mut Option<Stored>,
     ) -> Result<Option<String>> {
         let Some(trust) = &self.0.trust else {
             return Ok(None);
         };
+        let known = |stored: &Option<Stored>| stored.as_ref()?.accepted(key, action);
+        // After the first signer that the host does not know, a page of old
+        // operations needs no further requests.
+        if let Some(address) = known(stored) {
+            return Ok(address);
+        }
         let error = match trust.authorize(action).await {
             Ok(address) => return Ok(address),
             Err(error) => error,
         };
+        if peer && stored.is_none() {
+            *stored = Some(self.stored(key).await?);
+            if let Some(address) = known(stored) {
+                return Ok(address);
+            }
+        }
         match error.downcast_ref::<IdentityError>() {
             None | Some(IdentityError::Unavailable) => Err(error),
             Some(_) => {
@@ -205,6 +237,18 @@ impl Reactor {
                 Err(self.refuse_signature(key, &action.scope, peer, refused))
             }
         }
+    }
+
+    async fn stored(&self, key: &DocumentKey) -> Result<Stored> {
+        Ok(Stored {
+            bindings: self
+                .head(key)
+                .await?
+                .1
+                .map(|head| head.bindings)
+                .unwrap_or_default(),
+            history: self.history(key).await?,
+        })
     }
 
     pub async fn create(&self, model: &str, creation: Creation) -> Result<WriteHandle> {
@@ -418,6 +462,7 @@ impl Reactor {
         } else {
             Value::Null
         };
+        let mut accepted = None;
         let mut auth_stamp = stored["lastAuth"].as_i64().unwrap_or_default();
         for action in &mut actions {
             action.validate()?;
@@ -495,7 +540,7 @@ impl Reactor {
                 );
                 caller.address.clone()
             } else {
-                self.authorize(key, action, peer).await?
+                self.authorize(key, action, peer, &mut accepted).await?
             };
             if let Some(verified) = address {
                 bindings.insert(action.operation_id(key), verified);
