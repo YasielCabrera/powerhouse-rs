@@ -135,11 +135,56 @@ fn private_files_refuse_unsafe_modes_and_links() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         AppKey::open_or_create(&path),
-        Err(IdentityError::Permissions)
+        Err(IdentityError::Permissions(_))
     ));
     assert!(matches!(
         AppKey::rotate(&path),
-        Err(IdentityError::Permissions)
+        Err(IdentityError::Permissions(_))
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn private_files_admit_only_the_current_user() {
+    let icacls = |path: &std::path::Path, args: &[&str]| {
+        let run = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        String::from_utf8_lossy(&run.stdout).into_owned()
+    };
+    let user = std::process::Command::new("whoami").output().unwrap();
+    let user = String::from_utf8_lossy(&user.stdout).trim().to_lowercase();
+    // The directory shares every new file with all local users.
+    let dir = tempfile::tempdir().unwrap();
+    icacls(dir.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+    let path = dir.path().join("app.p8");
+    let key = AppKey::open_or_create(&path).unwrap();
+    let only_user = |path: &std::path::Path| {
+        let list = icacls(path, &[]).to_lowercase();
+        let entries: Vec<_> = list.matches(":(").collect();
+        assert_eq!(entries.len(), 1, "{list}");
+        assert!(list.contains(&format!("{user}:(f)")), "{list}");
+    };
+    only_user(&path);
+    only_user(&dir.path().join("app.p8.lock"));
+    assert_eq!(AppKey::open_or_create(&path).unwrap().did(), key.did());
+    let key = AppKey::rotate(&path).unwrap();
+    only_user(&path);
+
+    // Administrators can read every file anyway. Other readers cannot stay.
+    icacls(&path, &["/grant", "*S-1-5-32-544:F"]);
+    assert_eq!(AppKey::open_or_create(&path).unwrap().did(), key.did());
+    icacls(&path, &["/grant", "*S-1-1-0:R"]);
+    assert!(matches!(
+        AppKey::open_or_create(&path),
+        Err(IdentityError::Permissions(_))
+    ));
+    assert!(matches!(
+        AppKey::rotate(&path),
+        Err(IdentityError::Permissions(_))
     ));
 }
 
