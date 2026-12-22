@@ -99,7 +99,7 @@ fn read_model_checks_status_and_binding_before_issuing_an_identity() {
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
 mod http {
     use super::*;
-    use ph_identity::RenownClient;
+    use ph_identity::{IdentityError, RenownClient};
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -108,6 +108,10 @@ mod http {
     };
 
     fn serve_once(body: Value) -> (String, JoinHandle<(String, String)>) {
+        serve_status("200 OK", body)
+    }
+
+    fn serve_status(status: &'static str, body: Value) -> (String, JoinHandle<(String, String)>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!(
             "http://{}/renown-read-model",
@@ -135,10 +139,39 @@ mod http {
             let mut bytes = vec![0; size];
             incoming.read_exact(&mut bytes).unwrap();
             let encoded = body.to_string();
-            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",encoded.len(),encoded).unwrap();
+            write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",encoded.len(),encoded).unwrap();
             (header, String::from_utf8(bytes).unwrap())
         });
         (endpoint, task)
+    }
+
+    #[test]
+    fn a_missing_credential_refuses_an_old_action_and_not_a_login() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (now, claims, _) = account();
+            let action = json!({"type":"EDIT","context":{"signer":{
+            "user":{"address":claims.address,"chainId":1,"networkId":"eip155"},
+            "app":{"name":"x","key":claims.app_key},"signatures":[format!("1, {}, v2:x, , 0x", claims.app_key)]}}});
+            let missing = || serve_status("404 Not Found", json!({"error":"no credential"}));
+            let (endpoint, t) = missing();
+            let client = RenownClient::rest(&endpoint).unwrap();
+            let old = client.authorize_issued_action(&action).await;
+            assert!(matches!(old, Err(IdentityError::NotAdmitted)), "{old:?}");
+            t.join().unwrap();
+            // The credential of a login can still arrive, so this can be retried.
+            let (endpoint, t) = missing();
+            let client = RenownClient::rest(&endpoint).unwrap();
+            let login = client.recheck(&claims, now).await;
+            assert!(
+                matches!(login, Err(IdentityError::Unavailable)),
+                "{login:?}"
+            );
+            t.join().unwrap();
+        });
     }
 
     #[test]

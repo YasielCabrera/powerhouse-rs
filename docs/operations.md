@@ -476,6 +476,27 @@ ph-switchboard --config recovery.json --check
 
 Logical snapshots currently serialize the complete store in memory. Budget for the snapshot and the temporary replay. Attachments are streamed independently. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
 
+### Add a replica after a credential ended
+
+With `node.requireCredentials`, a server asks for the credential of each signer when it first stores an operation. It keeps the operation after that, also when the credential expires or is revoked. A new server that synchronizes from a peer asks again. Renown's REST service (`PH_RENOWN_URL`) answers only for active credentials, so the new server refuses the old operation with `SIGNER_UNAUTHORIZED`. The document of that operation waits on the new server, also when other people edited it later, and all other documents arrive. TypeScript refuses the operation too, but it continues with the next ones of the document.
+
+The new server cannot use the time in the operation instead. Only the signer states that time, so a revoked key could sign a new edit with an old date.
+
+Start the new server from a backup:
+
+1. Back up an existing server and restore it into the new server as described above. Give the new server its own application key.
+2. Start the new server with its peers. A peer can send the old operations again. The server accepts the ones that it already stores, also when Renown no longer knows their signer.
+3. Compare the heads and some documents of both servers.
+
+There are two alternatives:
+
+* Set `PH_RENOWN_SWITCHBOARD_URL` instead of `PH_RENOWN_URL`. That service also returns expired and revoked credentials, so a new server can start from its peers.
+* If you still have the signed credential file, add it to `node.issuedCredentials`.
+
+A new server that already has waiting documents tries them again when it restarts with one of these settings.
+
+Both accept every operation of that key for that account, whenever the key signed it. TypeScript does the same with its Switchboard source. If the key was stolen, use a backup.
+
 ## Move one collection between servers
 
 Use a quiet collection with every writer under your control. Replicate to an isolated candidate using the normal channel. Define a closed set of model versions. A minimal `scope.json` looks like this.

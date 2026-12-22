@@ -4,7 +4,7 @@ use crate::{
     Claims, IdentityError, RenownSource, Result, switchboard_credentials_query, verify_bearer,
     verify_issued_response, verify_renown_response,
 };
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -80,6 +80,13 @@ impl RenownClient {
             .send()
             .await
             .map_err(|_| IdentityError::Unavailable)?;
+        // Renown's REST endpoint has no other answer for a credential that
+        // expired, was revoked or never existed. A login asks again instead,
+        // because its credential can still arrive.
+        if issued && self.source == RenownSource::Rest && response.status() == StatusCode::NOT_FOUND
+        {
+            return Err(IdentityError::NotAdmitted);
+        }
         if !response.status().is_success()
             || response
                 .content_length()
