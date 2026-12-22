@@ -1,12 +1,16 @@
-use crate::{Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager};
-use anyhow::{Result, bail, ensure};
-use ph_store::{Commit, StoreError};
+use crate::{
+    Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager,
+    quarantine::{Failure, temporary},
+};
+use anyhow::{Result, ensure};
+use ph_store::Commit;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// The job of a dead letter for a stored page that cannot be read.
 const UNREADABLE: &str = "inbox";
+const OUTSIDE_FILTER: &str = "operation outside channel filter";
 
 /// Keys are scoped to a transport batch. TypeScript restarts numbering at 0
 /// on each push, so deduplication across batches uses signed operation ids.
@@ -75,35 +79,21 @@ fn group_page(envelopes: &[Envelope]) -> Result<Vec<Vec<Row>>> {
     Ok(groups)
 }
 
-/// An error whose dead letter is already saved on the channel. It displays the
-/// type of that dead letter.
-#[derive(Debug)]
-struct Refused(&'static str);
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+/// A part of a received page as it is stored.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Part {
+    pub envelopes: Vec<Envelope>,
+    /// Every row up to this position is in this part or an earlier one.
+    processed: u64,
+}
+
+impl Channel {
+    /// Names cannot contain control characters, so no prefix is ambiguous.
+    pub(crate) fn inbox_prefix(&self) -> String {
+        format!("{}\n", self.storage_key())
     }
-}
-
-fn forget_refusal(state: &mut Channel, envelopes: &[Envelope]) {
-    let rows = envelopes.iter().flat_map(|e| e.rows());
-    let jobs: BTreeSet<_> = rows.map(|r| r.operation.id.as_str()).collect();
-    state.dead_letters.retain(|d| {
-        d.error_type == HASH_MISMATCH || d.job_id != UNREADABLE && !jobs.contains(d.job_id.as_str())
-    });
-}
-
-fn classify(message: &str) -> &'static str {
-    if message.contains("ModelUnavailable") {
-        "MODEL_UNAVAILABLE"
-    } else if message.contains("AuthTimestampNotMonotonic") {
-        "AUTH_QUARANTINED"
-    } else if message.contains("missing genesis") || message.contains("DocumentNotFound") {
-        "DEPENDENCY_MISSING"
-    } else if message.contains("Forbidden") {
-        "FORBIDDEN"
-    } else {
-        "SYNC_OPERATION_FAILED"
+    fn inbox_key(&self, part: u64) -> String {
+        format!("{}{part:020}", self.inbox_prefix())
     }
 }
 
@@ -193,19 +183,22 @@ fn compare_states(state: &mut Channel, received: &[Row], stored: &[Operation]) {
 }
 
 impl SyncManager {
+    /// Check a page before anything of it is stored. An error refuses the whole
+    /// page. A server answers it with that error, so the sender knows. What
+    /// fails later concerns one document.
     fn admit_page(
         &self,
         state: &mut Channel,
         envelopes: &[Envelope],
     ) -> Result<(u64, Vec<Envelope>, usize)> {
         let mut high = state.progress.processed;
+        let total: usize = envelopes.iter().map(|e| e.rows().len()).sum();
         ensure!(
-            envelopes.len() <= self.max_buffered,
-            "incoming page too large"
+            total.max(envelopes.len()) <= self.max_buffered,
+            "BAD_USER_INPUT: incoming page too large"
         );
         ordered(envelopes)?;
-        let mut count = 0;
-        let mut refused = 0;
+        let (mut signatures, mut unrequested) = (0, 0);
         let mut admitted = Vec::with_capacity(envelopes.len());
         let mut positions = BTreeMap::new();
         for envelope in envelopes {
@@ -221,8 +214,6 @@ impl SyncManager {
             ensure!(!envelope.rows().is_empty(), "empty operation envelope");
             let mut valid = Vec::with_capacity(envelope.rows().len());
             for row in envelope.rows() {
-                count += 1;
-                ensure!(count <= self.max_buffered, "incoming page too large");
                 row.check()?;
                 let key = row.context.key();
                 ensure!(
@@ -235,8 +226,9 @@ impl SyncManager {
                 }
                 let action = &row.operation.action;
                 if action.kind == ph_reactor::PURGE_ACTION {
+                    let supported = self.manifest.supports("document-purge", 1);
                     ensure!(
-                        self.manifest.supports("document-purge", 1),
+                        supported || state.role == Role::Request,
                         "PEER_PROTOCOL_UNSUPPORTED"
                     );
                     ensure!(
@@ -245,7 +237,8 @@ impl SyncManager {
                         "Forbidden"
                     );
                     high = high.max(row.context.ordinal);
-                    if key.branch != "main"
+                    if !supported
+                        || key.branch != "main"
                         || action.input["documentType"] != row.context.document_type
                         || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
                         || !action
@@ -253,39 +246,24 @@ impl SyncManager {
                             .is_some_and(|s| self.purge_authorities.contains(s))
                     {
                         self.refuse_marker(state, &key.document_id, &row.operation.id);
-                        refused += 1;
+                        signatures += 1;
                         continue;
                     }
                     valid.push(row.clone());
                     continue;
                 }
-                ensure!(
-                    state.filter.matches(&key, &row.context.scope),
-                    "operation outside channel filter"
-                );
-                if state.role == Role::Serve {
-                    ensure!(
-                        self.access.allow_operation(&state.owner, &key, action),
-                        "Forbidden"
-                    );
-                }
-                high = high.max(row.context.ordinal);
-                if self.reactor.verify_submission(&key, action, true).is_err() {
-                    refused += 1;
+                if !state.filter.matches(&key, &row.context.scope) {
+                    ensure!(state.role == Role::Request, OUTSIDE_FILTER);
+                    high = high.max(row.context.ordinal);
+                    state.report_unrequested(row);
+                    unrequested += 1;
                     continue;
                 }
-                if action.kind == "CREATE_DOCUMENT" {
-                    ensure!(
-                        action.input["model"] == row.context.document_type,
-                        "model mismatch"
-                    );
-                    ensure!(
-                        self.manifest()
-                            .held(&action.input["protocolVersions"])
-                            .is_none(),
-                        "PEER_PROTOCOL_UNSUPPORTED"
-                    );
-                    ph_wire::check_genesis(&key, action)?;
+                self.check_access(state, row)?;
+                high = high.max(row.context.ordinal);
+                if self.reactor.verify_submission(&key, action, true).is_err() {
+                    signatures += 1;
+                    continue;
                 }
                 valid.push(row.clone());
             }
@@ -300,7 +278,20 @@ impl SyncManager {
                 ..envelope.clone()
             });
         }
-        Ok((high, admitted, refused))
+        let total = &mut state.progress.signature_refusals;
+        *total = total.saturating_add(signatures as u64);
+        Ok((high, admitted, signatures + unrequested))
+    }
+    fn check_access(&self, state: &Channel, row: &Row) -> Result<()> {
+        let key = row.context.key();
+        ensure!(
+            state.role != Role::Serve
+                || self
+                    .access
+                    .allow_operation(&state.owner, &key, &row.operation.action),
+            "Forbidden"
+        );
+        Ok(())
     }
 
     /// Used by both wire roles and the portable conformance driver. Receive
@@ -322,218 +313,286 @@ impl SyncManager {
         envelopes: &[Envelope],
     ) -> Result<ProgressReceipt> {
         self.resume_inbox(state).await?;
-        if envelopes.is_empty() {
-            return Ok(ProgressReceipt::default());
-        }
-        let (high, admitted, refused) = self.admit_page(state, envelopes)?;
-        state.staged = admitted.iter().filter(|e| !e.rows().is_empty()).count();
-        state.progress.seen = state.progress.seen.max(high);
-        state.progress.signature_refusals = state
-            .progress
-            .signature_refusals
-            .saturating_add(refused as u64);
-        let mut batch = Commit::default();
-        batch.put(INBOX, state.storage_key(), json!(admitted));
-        self.save(state, batch).await?;
-        let mut receipt = self.finish_page(state, &admitted).await?;
-        receipt.rejected += refused;
+        let (parts, refused) = self.stage(state, envelopes).await?;
+        let mut receipt = ProgressReceipt {
+            rejected: refused,
+            ..Default::default()
+        };
+        self.finish_parts(state, parts, &mut receipt).await?;
         Ok(receipt)
     }
-    pub(crate) async fn resume_inbox(&self, state: &mut Channel) -> Result<bool> {
-        let pending = self
-            .reactor
-            .store()
-            .get(INBOX, &state.storage_key())
-            .await?;
-        let Some(data) = pending.value else {
-            return Ok(false);
-        };
-        let page = serde_json::from_value::<Vec<Envelope>>(data);
-        let envelopes = page.as_deref().unwrap_or_default();
-        let result = match &page {
-            Ok(envelopes) => self.resume_page(state, envelopes).await,
-            Err(error) => Err(anyhow::anyhow!("unreadable inbox: {error}")),
-        };
-        if let Err(error) = result {
-            if !error.is::<StoreError>() && !error.is::<Refused>() {
-                self.refuse_page(state, envelopes, &error).await?;
-            }
-            return Err(error);
-        }
-        Ok(true)
-    }
-    async fn resume_page(&self, state: &mut Channel, envelopes: &[Envelope]) -> Result<()> {
-        let (_, _, refused) = self.admit_page(state, envelopes)?;
-        ensure!(refused == 0, "corrupt signed inbox");
-        // The page is admitted now, so an earlier refusal of it is over.
-        forget_refusal(state, envelopes);
-        self.finish_page(state, envelopes).await?;
-        Ok(())
-    }
-    /// Report a staged page that is refused before its first operation, for
-    /// example because access was tightened. The page stays in the inbox.
-    async fn refuse_page(
+    /// Check a page and store all of it, one part in each commit. The commit of
+    /// the channel comes last, so a crash before it leaves nothing to resume.
+    pub(crate) async fn stage(
         &self,
         state: &mut Channel,
         envelopes: &[Envelope],
-        error: &anyhow::Error,
-    ) -> Result<()> {
-        let letter = self.page_letter(state, envelopes, format!("{error:#}"));
-        if state.dead_letters.contains(&letter) {
-            return Ok(());
+    ) -> Result<(Vec<Part>, usize)> {
+        if envelopes.is_empty() {
+            return Ok((vec![], 0));
         }
-        state.dead_letters.retain(|d| {
-            d.document_id != letter.document_id
-                || d.branch != letter.branch
-                || d.error_type == HASH_MISMATCH
-        });
-        state.dead_letters.push(letter);
-        self.save(state, Commit::default()).await
+        let (high, admitted, refused) = self.admit_page(state, envelopes)?;
+        let parts = vec![Part {
+            envelopes: admitted,
+            processed: high,
+        }];
+        self.clear(INBOX, &state.inbox_prefix()).await?;
+        let mut batch = Commit::default();
+        for (n, part) in parts.iter().enumerate() {
+            if n > 0 {
+                let batch = std::mem::take(&mut batch);
+                self.reactor.store().commit(batch).await?;
+            }
+            batch.put(INBOX, state.inbox_key(n as u64), json!(part));
+        }
+        state.parts = parts.len() as u64;
+        state.staged = parts.iter().map(|p| p.envelopes.len()).sum();
+        state.progress.seen = state.progress.seen.max(high);
+        self.save(state, batch).await?;
+        Ok((parts, refused))
     }
-    /// Name the first operation that is refused on its own, or else the first
-    /// operation of the page.
-    fn page_letter(&self, state: &Channel, envelopes: &[Envelope], error: String) -> DeadLetter {
-        let mut scratch = state.clone();
-        let mut refused = |envelope: &Envelope, row: &Row| {
-            let single = Envelope {
-                kind: envelope.kind.clone(),
-                channel_meta: envelope.channel_meta.clone(),
-                operations: Some(vec![row.clone()]),
-                cursor: None,
-                key: None,
-                depends_on: None,
-            };
-            !matches!(self.admit_page(&mut scratch, &[single]), Ok((_, _, 0)))
-        };
-        let mut rows = vec![];
-        for envelope in envelopes {
-            rows.extend(envelope.rows().iter().map(|row| (envelope, row)));
+    pub(crate) async fn finish_parts(
+        &self,
+        state: &mut Channel,
+        parts: Vec<Part>,
+        receipt: &mut ProgressReceipt,
+    ) -> Result<()> {
+        for (n, part) in parts.into_iter().enumerate() {
+            let key = state.inbox_key(n as u64);
+            self.finish_page(state, part, key, true, receipt).await?;
         }
-        let found = rows.iter().find(|(envelope, row)| refused(envelope, row));
-        let mut letter = DeadLetter {
+        Ok(())
+    }
+    pub(crate) async fn resume_inbox(&self, state: &mut Channel) -> Result<bool> {
+        // An earlier version stored a page as a whole.
+        let key = state.storage_key();
+        let pending = self.reactor.store().get(INBOX, &key).await?;
+        let mut resumed = false;
+        if let Some(data) = pending.value {
+            let page = serde_json::from_value(data).map(|envelopes| Part {
+                envelopes,
+                processed: state.progress.seen,
+            });
+            self.resume_page(state, page, key).await?;
+            resumed = true;
+        }
+        while state.parts > 0 {
+            let prefix = state.inbox_prefix();
+            let store = self.reactor.store();
+            let Some(entry) = store.scan(INBOX, &prefix, None, 1).await?.pop() else {
+                state.parts = 0;
+                break;
+            };
+            let page = serde_json::from_value(entry.value);
+            self.resume_page(state, page, entry.key).await?;
+            resumed = true;
+        }
+        Ok(resumed)
+    }
+    async fn resume_page(
+        &self,
+        state: &mut Channel,
+        page: serde_json::Result<Part>,
+        key: String,
+    ) -> Result<()> {
+        let page = page
+            .map_err(anyhow::Error::from)
+            .and_then(|page| ordered(&page.envelopes).map(|_| page));
+        let part = match page {
+            Ok(part) => part,
+            Err(error) => {
+                let error = error.context("unreadable inbox");
+                self.report_unreadable(state, &error).await?;
+                return Err(error);
+            }
+        };
+        state.dead_letters.retain(|d| d.job_id != UNREADABLE);
+        self.finish_page(state, part, key, false, &mut Default::default())
+            .await
+    }
+    /// A stored page that cannot be read stays in the inbox and stops its
+    /// channel, because nothing tells which documents it holds.
+    async fn report_unreadable(&self, state: &mut Channel, error: &anyhow::Error) -> Result<()> {
+        let letter = DeadLetter {
             document_id: state.drive.clone(),
             branch: state.filter.branch.clone(),
             scopes: vec![],
-            error_type: classify(&error).into(),
-            error,
+            error_type: "SYNC_OPERATION_FAILED".into(),
+            error: format!("{error:#}"),
             job_id: UNREADABLE.into(),
-            operation_count: rows.len(),
+            operation_count: 0,
         };
-        if let Some((_, row)) = found.or(rows.first()) {
-            letter.document_id = row.context.document_id.clone();
-            letter.branch = row.context.branch.clone();
-            letter.scopes = vec![row.context.scope.clone()];
-            letter.job_id = row.operation.id.clone();
+        if state.dead_letters.contains(&letter) {
+            return Ok(());
         }
-        letter
+        state.dead_letters.retain(|d| d.job_id != UNREADABLE);
+        state.dead_letters.push(letter);
+        self.save(state, Commit::default()).await
     }
+    /// `fresh` rows passed the checks of `admit_page` just now. Access and trust
+    /// can have changed since a stored page was admitted.
     async fn finish_page(
         &self,
         state: &mut Channel,
-        envelopes: &[Envelope],
-    ) -> Result<ProgressReceipt> {
-        let groups = group_page(envelopes)?;
-        let mut receipt = ProgressReceipt::default();
-        for rows in groups {
-            let first = &rows[0];
-            let key = first.context.key();
-            let id = key.document_id.clone();
-            if let Some(marker) = rows
+        part: Part,
+        stored: String,
+        fresh: bool,
+        receipt: &mut ProgressReceipt,
+    ) -> Result<()> {
+        let mut failures = vec![];
+        for rows in group_page(&part.envelopes)? {
+            let id = rows[0].context.document_id.clone();
+            let marker = rows
                 .iter()
-                .find(|r| r.operation.action.kind == ph_reactor::PURGE_ACTION)
-            {
-                let already = self.reactor.store().is_purged(&id).await?;
-                self.reactor
-                    .accept_marker(
-                        &id,
-                        &marker.operation,
-                        &state.storage_key(),
-                        &state.drive,
-                        &self.purge_authorities,
-                    )
+                .find(|r| r.operation.action.kind == ph_reactor::PURGE_ACTION);
+            if let Some(marker) = marker {
+                self.finish_marker(state, marker, rows.len(), receipt)
                     .await?;
-                state.dead_letters.retain(|d| d.document_id != id);
-                state.holds.remove(&id);
-                state.outbox.retain(|p| p.id != id);
-                state.catch_up.remove(&id);
-                receipt.applied += usize::from(!already);
-                receipt.duplicates += usize::from(already);
-                receipt.refused += rows.len() - 1;
-                continue;
-            }
-            if self.reactor.store().is_purged(&id).await? {
+            } else if self.reactor.store().is_purged(&id).await? {
                 // Stale pre-erasure mail is harmless. The real marker is
                 // scheduled independently for this peer on its next poll.
                 receipt.refused += rows.len();
-                continue;
+            } else if state.quarantined.contains_key(&id) {
+                self.park(state, &id, rows, receipt).await?;
+            } else if let Some(failure) = self.apply(state, rows, fresh, receipt).await? {
+                receipt.rejected += failure.rows.len();
+                failures.push(failure);
+            } else {
+                state.forget_letters(&id);
             }
-            if self.manifest.held(&protocols()).is_some() {
-                bail!("PEER_PROTOCOL_UNSUPPORTED")
+        }
+        state.progress.processed = state.progress.processed.max(part.processed);
+        state.parts = state.parts.saturating_sub(1);
+        state.staged = if state.parts == 0 {
+            0
+        } else {
+            state.staged.saturating_sub(part.envelopes.len())
+        };
+        let mut batch = Commit::default();
+        for failure in failures {
+            self.quarantine(state, failure, &mut batch)?;
+        }
+        batch.delete(INBOX, stored);
+        self.save(state, batch).await
+    }
+    async fn finish_marker(
+        &self,
+        state: &mut Channel,
+        marker: &Row,
+        rows: usize,
+        receipt: &mut ProgressReceipt,
+    ) -> Result<()> {
+        let id = &marker.context.document_id;
+        let already = self.reactor.store().is_purged(id).await?;
+        let accepted = self
+            .reactor
+            .accept_marker(
+                id,
+                &marker.operation,
+                &state.storage_key(),
+                &state.drive,
+                &self.purge_authorities,
+            )
+            .await;
+        if let Err(error) = accepted {
+            if temporary(&error) {
+                return Err(error);
             }
-            for chunk in rows.chunks(self.reactor.config().max_actions) {
-                match self.reactor.ingest(&state.storage_key(), chunk).await {
-                    Ok(job) => {
-                        self.reactor.wait_for(&job.consistency_token).await?;
-                        // Rows that were stored earlier do not repair a
-                        // difference. Only an equal state does.
-                        state.dead_letters.retain(|d| {
-                            d.document_id != id
-                                || d.branch != key.branch
-                                || d.error_type == HASH_MISMATCH
-                        });
-                        if let Some(result) = job.result {
-                            receipt.duplicates += result.duplicates;
-                            receipt.applied += result.operations.len() - result.duplicates;
-                            receipt.rejected += result
-                                .outcomes
-                                .values()
-                                .filter(|o| !matches!(o, ph_reactor::Outcome::Applied))
-                                .count();
-                            // Without the model nothing was computed here. A
-                            // stored hash can be older than the current rules.
-                            if !result.read_only {
-                                compare_states(state, chunk, &result.operations);
-                            }
-                        }
-                        if chunk
-                            .iter()
-                            .any(|row| row.operation.action.kind == "CREATE_DOCUMENT")
-                        {
-                            state.created.insert(id.clone());
-                        }
-                    }
-                    Err(error) => {
-                        let message = format!("{error:#}");
-                        let classification = classify(&message);
-                        let scopes: BTreeSet<_> =
-                            chunk.iter().map(|r| r.context.scope.clone()).collect();
-                        let dead = DeadLetter {
-                            document_id: id.clone(),
-                            branch: key.branch.clone(),
-                            scopes: scopes.into_iter().collect(),
-                            error: message,
-                            error_type: classification.into(),
-                            job_id: first.operation.id.clone(),
-                            operation_count: chunk.len(),
-                        };
-                        state.dead_letters.retain(|d| {
-                            d.document_id != id
-                                || d.branch != key.branch
-                                || d.error_type == HASH_MISMATCH
-                        });
-                        state.dead_letters.push(dead);
-                        self.save(state, Commit::default()).await?;
-                        return Err(error.context(Refused(classification)));
-                    }
+            tracing::error!(document = id, "refused a purge marker: {error:#}");
+            self.refuse_marker(state, id, &marker.operation.id);
+            receipt.rejected += rows;
+            return Ok(());
+        }
+        self.discard(state, Some(id)).await?;
+        state.quarantined.remove(id);
+        state.rejected.remove(id);
+        state.dead_letters.retain(|d| &d.document_id != id);
+        state.holds.remove(id);
+        state.outbox.retain(|p| &p.id != id);
+        state.catch_up.remove(id);
+        receipt.applied += usize::from(!already);
+        receipt.duplicates += usize::from(already);
+        receipt.refused += rows - 1;
+        Ok(())
+    }
+    /// What one document needs before its rows can run.
+    fn check_document(&self, state: &Channel, rows: &[Row], fresh: bool) -> Result<()> {
+        ensure!(
+            self.manifest.held(&protocols()).is_none(),
+            "PEER_PROTOCOL_UNSUPPORTED"
+        );
+        for row in rows {
+            let key = row.context.key();
+            let action = &row.operation.action;
+            if !fresh {
+                ensure!(
+                    state.filter.matches(&key, &row.context.scope),
+                    OUTSIDE_FILTER
+                );
+                self.check_access(state, row)?;
+                self.reactor.verify_submission(&key, action, true)?;
+            }
+            if action.kind == "CREATE_DOCUMENT" {
+                ensure!(
+                    action.input["model"] == row.context.document_type,
+                    "model mismatch"
+                );
+                ensure!(
+                    self.manifest()
+                        .held(&action.input["protocolVersions"])
+                        .is_none(),
+                    "PEER_PROTOCOL_UNSUPPORTED"
+                );
+                ph_wire::check_genesis(&key, action)?;
+            }
+        }
+        Ok(())
+    }
+    /// Store the rows of one document. A returned failure holds the rows from
+    /// the first one that could not be stored. An error is not about them.
+    pub(crate) async fn apply(
+        &self,
+        state: &mut Channel,
+        mut rows: Vec<Row>,
+        fresh: bool,
+        receipt: &mut ProgressReceipt,
+    ) -> Result<Option<Failure>> {
+        if let Err(error) = self.check_document(state, &rows, fresh) {
+            return Ok(Some(Failure { rows, error }));
+        }
+        let mut done = 0;
+        for chunk in rows.chunks(self.reactor.config().max_actions) {
+            let job = match self.reactor.ingest(&state.storage_key(), chunk).await {
+                Ok(job) => job,
+                Err(error) if temporary(&error) => return Err(error),
+                Err(error) => {
+                    let rows = rows.split_off(done);
+                    return Ok(Some(Failure { rows, error }));
+                }
+            };
+            self.reactor.wait_for(&job.consistency_token).await?;
+            done += chunk.len();
+            if let Some(result) = job.result {
+                receipt.duplicates += result.duplicates;
+                receipt.applied += result.operations.len() - result.duplicates;
+                receipt.rejected += result
+                    .outcomes
+                    .values()
+                    .filter(|o| !matches!(o, ph_reactor::Outcome::Applied))
+                    .count();
+                // Without the model nothing was computed here. A stored hash
+                // can be older than the current rules.
+                if !result.read_only {
+                    compare_states(state, chunk, &result.operations);
+                }
+            }
+            for row in chunk {
+                if row.operation.action.kind == "CREATE_DOCUMENT" {
+                    state.created.insert(row.context.document_id.clone());
                 }
             }
         }
-        state.progress.processed = state.progress.seen;
-        state.staged = 0;
-        let mut batch = Commit::default();
-        batch.delete(INBOX, state.storage_key());
-        self.save(state, batch).await?;
-        Ok(receipt)
+        Ok(None)
     }
 }
 

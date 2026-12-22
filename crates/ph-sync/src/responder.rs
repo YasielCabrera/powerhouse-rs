@@ -1,4 +1,7 @@
-use crate::{Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport};
+use crate::{
+    Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport,
+    quarantine::temporary,
+};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ph_reactor::Subject;
@@ -76,7 +79,20 @@ impl SyncManager {
         let _guard = self.lock(&Role::Serve.key(id)).await;
         let mut channel = self.load(Role::Serve, id).await?;
         self.authorize(&channel, subject)?;
-        self.accept_page(&mut channel, envelopes).await?;
+        self.resume_inbox(&mut channel).await?;
+        let parts = self.stage(&mut channel, envelopes).await?.0;
+        match self
+            .finish_parts(&mut channel, parts, &mut Default::default())
+            .await
+        {
+            // The operations are stored, and the next poll continues. A
+            // TypeScript client gives them up when it gets an error.
+            Err(error) if temporary(&error) => tracing::warn!(
+                channel = channel.name,
+                "received operations wait for the next poll: {error:#}"
+            ),
+            result => result?,
+        }
         Ok(true)
     }
     pub async fn poll(&self, subject: &Subject, input: Poll) -> Result<Page> {
@@ -87,6 +103,15 @@ impl SyncManager {
             input.outbox_latest >= input.outbox_ack,
             "processed position exceeds received position"
         );
+        if channel.parts > 0
+            && let Err(error) = self.resume_inbox(&mut channel).await
+        {
+            tracing::warn!(
+                channel = channel.name,
+                "received operations still wait: {error:#}"
+            );
+            channel = self.load(Role::Serve, &input.channel_id).await?;
+        }
         let mut result = Page {
             envelopes: vec![],
             ack_ordinal: channel.progress.processed,
@@ -135,19 +160,23 @@ impl SyncManager {
         }
         for letter in &channel.dead_letters {
             // The rows are stored. A TypeScript peer would stop the document.
-            if letter.error_type != crate::HASH_MISMATCH
-                && self.access.read(subject, &letter.document_id)
-                && (letter.error_type == "MARKER_REFUSED"
-                    || !self
-                        .reactor
-                        .view(subject.clone())
-                        .access(&ph_wire::DocumentKey::new(
-                            &letter.document_id,
-                            &letter.branch,
-                        ))
-                        .await?
-                        .is_empty())
+            if letter.error_type == crate::HASH_MISMATCH
+                || !self.access.read(subject, &letter.document_id)
             {
+                continue;
+            }
+            // The client itself sent a document that does not exist here.
+            let (id, branch) = (&letter.document_id, &letter.branch);
+            let store = self.reactor.store();
+            let visible = letter.error_type == "MARKER_REFUSED"
+                || store.document(id, branch, 0, 1).await?.is_empty()
+                || !self
+                    .reactor
+                    .view(subject.clone())
+                    .access(&ph_wire::DocumentKey::new(id, branch))
+                    .await?
+                    .is_empty();
+            if visible {
                 result.dead_letters.push(json!(letter));
             }
         }

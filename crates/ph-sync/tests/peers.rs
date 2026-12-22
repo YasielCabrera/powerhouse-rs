@@ -317,7 +317,7 @@ async fn load_filters_one_bad_signature_and_retains_independent_valid_rows() -> 
 }
 
 #[tokio::test]
-async fn omitted_scope_or_document_rejects_the_whole_page_before_receipt() -> Result<()> {
+async fn rows_outside_the_filter_are_reported_and_not_stored() -> Result<()> {
     let page: Page = serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
     for remote in [
         Remote::drive("p1", "contract").only(vec!["unrelated".into()]),
@@ -325,13 +325,24 @@ async fn omitted_scope_or_document_rejects_the_whole_page_before_receipt() -> Re
     ] {
         let (client, mgr) = app()?;
         mgr.register(&remote, None).await?;
-        let err = mgr
-            .receive(Role::Request, "p1", &page.envelopes)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("outside channel filter"), "{err}");
-        assert_eq!(mgr.load(Role::Request, "p1").await?.progress.processed, 0);
-        assert_eq!(client.reactor().store().head().await?, 0);
+        let receipt = mgr.receive(Role::Request, "p1", &page.envelopes).await?;
+        assert!(receipt.rejected > 0);
+        let channel = mgr.load(Role::Request, "p1").await?;
+        // The channel continues after them.
+        assert_eq!(channel.progress.processed, 6);
+        assert_eq!(
+            model_names(&channel),
+            [("OUTSIDE_FILTER", "operation outside channel filter")]
+        );
+        let stored = client.reactor().store().feed(0, 100).await?;
+        assert_eq!(stored.len(), receipt.applied);
+        for event in stored {
+            assert!(
+                remote
+                    .filter
+                    .matches(&event_key(&event), &event.stream.scope)
+            );
+        }
     }
     Ok(())
 }
@@ -589,6 +600,9 @@ async fn a_future_ack_cannot_skip_pending_work_even_during_restore() -> Result<(
     Ok(())
 }
 
+fn event_key(event: &ph_store::Event) -> ph_sdk::DocumentKey {
+    ph_sdk::DocumentKey::new(&event.stream.document_id, &event.stream.branch)
+}
 fn model_names(channel: &ph_sync::Channel) -> Vec<(&str, &str)> {
     let letters = channel.dead_letters.iter();
     letters
@@ -596,14 +610,18 @@ fn model_names(channel: &ph_sync::Channel) -> Vec<(&str, &str)> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_page_that_cannot_be_applied_stops_only_its_own_channel() -> Result<()> {
-    let (host, _) = app()?;
+/// The reactor of `host` after its sprint model was removed.
+fn without_sprint(host: &Client) -> Result<Reactor> {
     let mut registry = ph_sdk::Registry::new();
     registry.register(ph_examples::drive()?)?;
-    let without_sprint = Reactor::builder(registry)
-        .store(host.reactor().store().clone())
-        .build()?;
+    let store = host.reactor().store().clone();
+    Reactor::builder(registry).store(store).build()
+}
+
+#[tokio::test]
+async fn a_document_without_its_model_waits_for_a_restart() -> Result<()> {
+    let (host, _) = app()?;
+    let without_sprint = without_sprint(&host)?;
     let server = SyncManager::new(without_sprint.clone());
     let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
     let other = host.create_named(ph_examples::DRIVE, "Other").await?;
@@ -617,14 +635,8 @@ async fn a_page_that_cannot_be_applied_stops_only_its_own_channel() -> Result<()
         .drive(&hub.key())
         .create(ph_examples::SPRINT, "Unknown here", None)
         .await?;
-    let error = a
-        .sync(&refused, &server.peer(user()), TIME)
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("ModelUnavailable"),
-        "{error:#}"
-    );
+    let exchange = a.sync(&refused, &server.peer(user()), TIME).await?;
+    assert_eq!((exchange.pushed, exchange.pending), (3, 0));
 
     // The restart succeeds, and the channel reports the reason.
     let restarted = SyncManager::new(without_sprint);
@@ -655,7 +667,7 @@ async fn a_page_that_cannot_be_applied_stops_only_its_own_channel() -> Result<()
 }
 
 #[tokio::test]
-async fn tightened_access_reports_a_waiting_page_and_keeps_it() -> Result<()> {
+async fn tightened_access_reports_a_waiting_document_and_keeps_it() -> Result<()> {
     struct Closed;
     impl ph_sync::Access for Closed {
         fn read(&self, _: &Subject, _: &str) -> bool {
@@ -666,11 +678,7 @@ async fn tightened_access_reports_a_waiting_page_and_keeps_it() -> Result<()> {
         }
     }
     let (host, _) = app()?;
-    let mut registry = ph_sdk::Registry::new();
-    registry.register(ph_examples::drive()?)?;
-    let store = host.reactor().store().clone();
-    let without_sprint = Reactor::builder(registry).store(store).build()?;
-    let server = SyncManager::new(without_sprint);
+    let server = SyncManager::new(without_sprint(&host)?);
     let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
     let (client, a) = app()?;
     let remote = Remote::drive("waiting", &hub.header.id);
@@ -679,7 +687,7 @@ async fn tightened_access_reports_a_waiting_page_and_keeps_it() -> Result<()> {
         .drive(&hub.key())
         .create(ph_examples::SPRINT, "Waiting", None)
         .await?;
-    assert!(a.sync(&remote, &server.peer(user()), TIME).await.is_err());
+    a.sync(&remote, &server.peer(user()), TIME).await?;
 
     let closed = SyncManager::new(host.reactor().clone()).with_access(Arc::new(Closed));
     for _ in 0..2 {
@@ -721,11 +729,7 @@ async fn a_read_only_document_refuses_incoming_operations_and_loses_none() -> Re
         )
         .await?;
 
-    let mut registry = ph_sdk::Registry::new();
-    registry.register(ph_examples::drive()?)?;
-    let store = host.reactor().store().clone();
-    let reduced = Reactor::builder(registry).store(store).build()?;
-    let reduced = SyncManager::new(reduced);
+    let reduced = SyncManager::new(without_sprint(&host)?);
     reduced.recover().await?;
     // The stored document still reaches a new peer.
     let (reader, b) = app()?;
@@ -735,14 +739,7 @@ async fn a_read_only_document_refuses_incoming_operations_and_loses_none() -> Re
         reader.read().require(&sprint.key()).await?.header.name,
         "Plan"
     );
-    let error = a
-        .sync(&remote, &reduced.peer(user()), TIME)
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("ModelUnavailable"),
-        "{error:#}"
-    );
+    a.sync(&remote, &reduced.peer(user()), TIME).await?;
     assert_eq!(reduced.recover().await?, 0);
     let channel = reduced.load(Role::Serve, "edits").await?;
     assert_eq!(channel.dead_letters[0].document_id, sprint.header.id);

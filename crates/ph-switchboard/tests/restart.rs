@@ -1,4 +1,4 @@
-//! Restart a server on the data of an earlier one, after a refused sync page
+//! Restart a server on the data of an earlier one, after a refused document
 //! and after a model was removed.
 use anyhow::Result;
 use ph_sdk::{Client, Reactor, Subject};
@@ -111,7 +111,7 @@ async fn a_server_restarts_with_a_page_that_it_cannot_apply() -> Result<()> {
         .drive(&hub)
         .create(ph_examples::SPRINT, "Unknown here", None)
         .await?;
-    assert!(a.sync(&refused, &server, TIME).await.is_err());
+    a.sync(&refused, &server, TIME).await?;
     sb.stop().await?;
 
     let sb = Switchboard::start(config(folder.path(), false)).await?;
@@ -121,6 +121,9 @@ async fn a_server_restarts_with_a_page_that_it_cannot_apply() -> Result<()> {
     assert_eq!(letters.len(), 1);
     assert_eq!(letters[0].document_id, sprint.header.id);
     assert!(letters[0].error.contains("ModelUnavailable"));
+    client.rename(&hub, "Also synced").await?;
+    a.sync(&refused, &sync.peer(Subject::default()), TIME)
+        .await?;
     second.rename(&other, "Still synced").await?;
     b.sync(&healthy, &sync.peer(Subject::default()), TIME)
         .await?;
@@ -129,5 +132,6 @@ async fn a_server_restarts_with_a_page_that_it_cannot_apply() -> Result<()> {
         host.read().require(&other).await?.header.name,
         "Still synced"
     );
+    assert_eq!(host.read().require(&hub).await?.header.name, "Also synced");
     sb.stop().await
 }

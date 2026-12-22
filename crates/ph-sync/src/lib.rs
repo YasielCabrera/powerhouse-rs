@@ -6,6 +6,7 @@ mod local;
 pub use local::{LocalChannel, LocalMessage};
 mod outbox;
 mod purge;
+mod quarantine;
 mod repair;
 pub use repair::Repair;
 mod requester;
@@ -131,23 +132,31 @@ impl SyncManager {
         self.recover_channels().await
     }
     /// Resume durable inboxes after the embedding host has recovered its
-    /// Reactor and installed the current authorization state. A page that
-    /// cannot be applied stays in its inbox and stops only its own channel,
-    /// which reports the reason as a dead letter.
+    /// Reactor and installed the current authorization state. Then retry each
+    /// document that waits, because its model or access can be back. A failure
+    /// concerns one document, or one channel when its page cannot be read.
+    /// Returns the number of resumed pages and documents.
     pub async fn recover_channels(&self) -> Result<usize> {
         let states = self.channels().await?;
         let mut count = 0;
         for channel in states {
             let _guard = self.lock(&channel.storage_key()).await;
             let mut state = self.load(channel.role, &channel.id).await?;
-            match self.resume_inbox(&mut state).await {
-                Ok(resumed) => count += usize::from(resumed),
+            let result = match self.resume_inbox(&mut state).await {
+                Ok(resumed) => self
+                    .retry_documents(&mut state)
+                    .await
+                    .map(|documents| usize::from(resumed) + documents),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(resumed) => count += resumed,
                 Err(error) if error.is::<StoreError>() => return Err(error),
                 Err(error) => tracing::error!(
                     channel = %state.name,
                     id = %state.id,
                     role = ?state.role,
-                    "the channel is stopped, because a stored page cannot be applied: {error:#}"
+                    "the channel waits, because its stored operations cannot be applied: {error:#}"
                 ),
             }
         }

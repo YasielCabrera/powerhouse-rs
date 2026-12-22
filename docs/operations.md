@@ -249,11 +249,31 @@ A request with a `Drive-Id` header gets status 421 when the server does not hold
 One channel, document or model with a problem does not stop the server. It makes only that part unavailable.
 
 * **A stored document has no installed model.** The document is read only. Queries and outgoing sync still serve it. Every write fails with `ModelUnavailable`, including a rename, a deletion and a change of the document's own access rules. Attachments of the document are not transferred. To erase the document, install the model first, because an erasure needs a deletion. `ph-rs doctor` and a restore replay every document, so they fail until the model is installed. The log and `/ready` name the model, and `/ready` still answers 200 because all other documents work.
-* **A peer sends an operation for such a document.** The page stays in the inbox, and its channel stops and reports a dead letter with the type `MODEL_UNAVAILABLE`. A page that tightened access settings refuse has the type `FORBIDDEN`. Other channels continue. `ph-rs channels` lists the dead letters.
-* **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting pages. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes.
+* **A peer sends an operation for such a document.** The operations of that document wait on the server, and the channel reports a dead letter with the type `MODEL_UNAVAILABLE`. A document that tightened access settings refuse has the type `FORBIDDEN`. The other documents of the page and all other channels continue. [Repair one document](#repair-one-document-of-a-channel) tells how to continue.
+* **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting operations of each channel. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes.
 * **A definition changed without a new version.** The server starts. It logs a warning if the edit can change the result of stored operations. [Model an edit](applications.md#model-an-edit) lists the edits that need a new version.
 
 Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is always refused while stored documents use its models.
+
+### Repair one document of a channel
+
+A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation.
+
+`ph-rs channels` lists the dead letters of a stopped server. On a running server an administrator can list and repair them over GraphQL. Set `server.inspectionAdmin` to `true` first, which requires administrators and a restricted policy.
+
+```graphql
+query { inspection { remotes { remoteName mailboxDepths { deadLetter } } } }
+query { inspection { deadLetters(remoteName: "office") { results { id documentId errorType errorMessage } } } }
+mutation { syncRequeueDeadLetter(remoteName: "office", id: "<id>") }
+```
+
+| Mutation | Effect |
+| --- | --- |
+| `syncRequeueDeadLetter` | Applies the waiting operations in their original order, then the later ones. Fails with the reason when the document still cannot be applied, and keeps all of them. |
+| `syncClearDeadLetter` | **Drops** the operations that the dead letter counts and continues with the later ones of the document. This server never gets the dropped operations from this channel. If they create the document, its later operations cannot be applied either, and a dead letter returns with the next edit. |
+| `syncResetChannel` | Tries every waiting document again and sends all documents to the peer again. The peer skips what it has. A channel lists at most 100 dead letters. More documents can wait, and a reset lists the next ones. |
+
+When the peer refuses a document from this server, only that document stops. Its dead letter is on the sending side. The sender tries the document again by itself, soon at first and later every 10 minutes, so it continues after access is granted. A retry or a clear there sends it at once. A client also lists what a server reported about its own waiting documents. Repair those on that server.
 
 ### Replace the server behind an address
 

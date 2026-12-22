@@ -59,7 +59,7 @@ impl SyncManager {
                 } else {
                     queue.extend(doc.members);
                 }
-                if !selected.is_empty() && !selected.contains(&id) {
+                if !selected.is_empty() && !selected.contains(&id) || ch.is_rejected(&id) {
                     continue;
                 }
                 let reason = match &ch.peer {

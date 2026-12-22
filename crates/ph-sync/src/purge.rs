@@ -77,6 +77,10 @@ impl SyncManager {
                 .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
             ch.catch_up.remove(id);
             ch.refused.remove(id);
+            ch.rejected.remove(id);
+            if ch.quarantined.remove(id).is_some() {
+                self.discard(ch, Some(id)).await?;
+            }
             if ch.marker_acks.contains_key(id) || !self.relevant(ch, &record) {
                 continue;
             }
@@ -177,6 +181,7 @@ impl SyncManager {
                 && !ch.visible.contains_key(id)
                 && !ch.created.contains(id)
                 && !ch.holds.contains_key(id)
+                && !ch.rejected.contains_key(id)
             {
                 continue;
             }
@@ -204,6 +209,7 @@ impl SyncManager {
             if last > ch.progress.scanned
                 || ch.outbox.iter().any(|p| p.id == id)
                 || ch.holds.contains_key(id)
+                || ch.rejected.contains_key(id)
                 || ch.catch_up.contains_key(id)
             {
                 pending.push(ch.storage_key());
@@ -228,14 +234,7 @@ impl SyncManager {
             let mut commit = ph_store::Commit::default();
             if let Some(raw) = pending.value {
                 let mut stored: Vec<crate::Envelope> = serde_json::from_value(raw)?;
-                for envelope in &mut stored {
-                    if let Some(rows) = &mut envelope.operations {
-                        rows.retain(|row| row.context.document_id != id);
-                        if rows.is_empty() {
-                            envelope.kind = crate::EnvelopeType::Ack;
-                        }
-                    }
-                }
+                scrub(&mut stored, id);
                 current.staged = stored.iter().filter(|e| !e.rows().is_empty()).count();
                 commit.guard(crate::INBOX, &key, pending.revision).put(
                     crate::INBOX,
@@ -243,13 +242,50 @@ impl SyncManager {
                     serde_json::to_value(stored)?,
                 );
             }
+            let mut after = None;
+            loop {
+                let prefix = current.inbox_prefix();
+                let store = self.reactor.store();
+                let parts = store
+                    .scan(crate::INBOX, &prefix, after.as_deref(), 8)
+                    .await?;
+                let Some(last) = parts.last() else { break };
+                after = Some(last.key.clone());
+                for part in parts {
+                    let mut stored: crate::inbox::Part = serde_json::from_value(part.value)?;
+                    if scrub(&mut stored.envelopes, id) {
+                        let mut batch = ph_store::Commit::default();
+                        batch.put(crate::INBOX, &part.key, serde_json::to_value(stored)?);
+                        store.commit(batch).await?;
+                    }
+                }
+            }
             current.outbox.retain(|p| p.id != id || p.marker);
             current
                 .dead_letters
                 .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
             current.catch_up.remove(id);
+            current.quarantined.remove(id);
+            current.rejected.remove(id);
+            self.discard(&current, Some(id)).await?;
             self.save(&mut current, commit).await?;
         }
         Ok(())
     }
+}
+
+/// Remove the rows of a document. Tells whether there were any.
+fn scrub(envelopes: &mut [crate::Envelope], id: &str) -> bool {
+    let mut found = false;
+    for envelope in envelopes {
+        if let Some(rows) = &mut envelope.operations {
+            let before = rows.len();
+            rows.retain(|row| row.context.document_id != id);
+            found |= rows.len() < before;
+            if rows.is_empty() {
+                envelope.kind = crate::EnvelopeType::Ack;
+            }
+        }
+    }
+    found
 }

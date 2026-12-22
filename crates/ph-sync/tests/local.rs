@@ -324,26 +324,33 @@ async fn only_an_equal_state_clears_a_reported_difference() -> Result<()> {
     let rows = owner.read().operations(key, &filter).await?;
     let waiting = page("bob", &global(&rows)[1..])?;
     assert_eq!(waiting[0].rows()[0].operation.id, found[0].job_id);
-    assert!(bare.receive(Role::Request, "bob", &waiting).await.is_err());
+    let receipt = bare.receive(Role::Request, "bob", &waiting).await?;
+    assert_eq!(
+        (receipt.applied, receipt.rejected),
+        (0, waiting[0].rows().len())
+    );
     assert_eq!(bare.recover().await?, 0);
     let both = ["HASH_MISMATCH", "MODEL_UNAVAILABLE"];
     assert_eq!(types(&letters(&bare, "bob").await?), both);
     let store = bare.reactor().store();
     let slot = bare.load(Role::Request, "bob").await?.storage_key();
-    let staged = store.get("sync.inbox", &slot).await?.value.unwrap();
-    for (inbox, last) in [
-        (json!("damaged"), "SYNC_OPERATION_FAILED"),
-        (staged, "MODEL_UNAVAILABLE"),
-    ] {
+    let staged = async |inbox: serde_json::Value| {
         let mut batch = ph_store::Commit::default();
         batch.put("sync.inbox", &slot, inbox);
-        store.commit(batch).await?;
-        assert_eq!(bare.recover().await?, 0);
-        assert_eq!(
-            types(&letters(&bare, "bob").await?),
-            ["HASH_MISMATCH", last]
-        );
-    }
+        store.commit(batch).await
+    };
+    // An unreadable page stops its channel and is not lost.
+    staged(json!("damaged")).await?;
+    assert_eq!(bare.recover().await?, 0);
+    let stopped = [both[0], both[1], "SYNC_OPERATION_FAILED"];
+    assert_eq!(types(&letters(&bare, "bob").await?), stopped);
+    let kept = store.get("sync.inbox", &slot).await?.value;
+    assert_eq!(kept, Some(json!("damaged")));
+    // An earlier version left a refused page here. Its rows wait already.
+    staged(json!(waiting)).await?;
+    assert_eq!(bare.recover().await?, 1);
+    assert_eq!(types(&letters(&bare, "bob").await?), both);
+    assert!(store.get("sync.inbox", &slot).await?.value.is_none());
     let complete = SyncManager::new(peers.guest.reactor().clone());
     assert_eq!(complete.recover().await?, 1);
     assert_eq!(letters(&complete, "bob").await?, found);

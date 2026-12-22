@@ -2,6 +2,7 @@
 mod admin;
 mod keyframes;
 mod memory;
+mod sync_admin;
 use crate::Config;
 pub(super) use admin::Admin;
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub(super) use sync_admin::SyncAdmin;
 
 #[derive(Clone)]
 pub(super) struct Inspector {

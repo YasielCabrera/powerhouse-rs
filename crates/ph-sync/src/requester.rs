@@ -1,5 +1,5 @@
 use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use ph_store::Commit;
 use ph_wire::protocols;
@@ -80,11 +80,45 @@ pub struct Exchange {
     pub dead_letters: usize,
 }
 
+/// The peer will refuse these operations each time. Other errors, such as an
+/// expired login or a busy server, are not about them.
+fn is_refusal(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    if message.contains("UNAUTHENTICATED") || message.contains("authentication required") {
+        return false;
+    }
+    if let Some(status) = message.strip_prefix("GraphQL HTTP ") {
+        return status.starts_with("413");
+    }
+    [
+        "Forbidden",
+        "FORBIDDEN",
+        "BAD_USER_INPUT",
+        "DocumentPurgedError",
+        "outside channel filter",
+        "PushRefusedError",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
+}
+
 async fn delay(ms: u32) {
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep(Duration::from_millis(ms.into())).await;
     #[cfg(target_arch = "wasm32")]
     gloo_timers::future::TimeoutFuture::new(ms).await;
+}
+
+async fn push(
+    transport: &dyn Transport,
+    envelopes: Vec<Envelope>,
+    revision: &Option<String>,
+) -> Result<()> {
+    ensure!(
+        transport.push(envelopes, revision.clone()).await?,
+        "PushRefusedError"
+    );
+    Ok(())
 }
 
 impl SyncManager {
@@ -162,6 +196,37 @@ impl SyncManager {
         Ok(revision)
     }
 
+    /// Find out which documents of a refused page the peer refuses. Send them
+    /// in the order of their positions, so that an acknowledgement never covers
+    /// one that was not sent. Returns the last position that the peer has.
+    async fn push_documents(
+        &self,
+        ch: &mut Channel,
+        transport: &dyn Transport,
+        envelopes: Vec<Envelope>,
+        revision: &Option<String>,
+        result: &mut Exchange,
+    ) -> Result<u64> {
+        let mut highest = 0;
+        for envelope in envelopes {
+            let rows = envelope.rows().to_vec();
+            let Some(last) = rows.last() else { continue };
+            if ch.is_rejected(&last.context.document_id) {
+                continue;
+            }
+            let position = last.context.ordinal;
+            match push(transport, vec![envelope], revision).await {
+                Ok(()) => {
+                    result.pushed += rows.len();
+                    highest = position;
+                }
+                Err(error) if is_refusal(&error) => self.reject(ch, &rows, &error).await?,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(highest)
+    }
+
     /// Run a bounded bidirectional exchange. A successful push is not an
     /// acknowledgement. Reconnects retransmit the same signed payloads after
     /// reconciling the remote's durable ack from touchChannel.
@@ -202,6 +267,7 @@ impl SyncManager {
         // Usually the revision of the held manifest. A server with a slow clock
         // announces an older one, which the channel ignores.
         let mut announced = self.handshake(&mut ch, remote, transport, restored).await?;
+        ch.offer_due()?;
         // The revision that the peer holds of this side. It stays behind when
         // the clock here was ahead at an earlier start.
         let mut held: Option<String> = None;
@@ -244,8 +310,13 @@ impl SyncManager {
                     ch.marker_acks.remove(&letter.document_id);
                     ch.marker_refusals.insert(letter.document_id.clone());
                 }
-                if !ch.dead_letters.contains(&letter) {
-                    ch.dead_letters.push(letter);
+                let known = ch
+                    .dead_letters
+                    .iter_mut()
+                    .find(|d| d.document_id == letter.document_id && d.job_id == letter.job_id);
+                match known {
+                    Some(known) => *known = letter,
+                    None => ch.add_letter(letter),
                 }
             }
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
@@ -287,20 +358,36 @@ impl SyncManager {
                         })),
                     "PEER_PROTOCOL_UNSUPPORTED"
                 );
-                let pushed: usize = envelopes.iter().map(|e| e.rows().len()).sum();
+                let rows = |list: &[Envelope]| list.iter().map(|e| e.rows().len()).sum::<usize>();
+                let pushed = rows(&envelopes);
                 let highest = envelopes
                     .iter()
                     .flat_map(|e| e.rows())
                     .map(|r| r.context.ordinal)
                     .max()
                     .unwrap_or(0);
-                match transport.push(envelopes, announced.clone()).await {
-                    Ok(true) => {
+                match push(transport, envelopes.clone(), &announced).await {
+                    Ok(()) => {
                         result.pushed += pushed;
                         awaiting = highest;
                         continue;
                     }
-                    Ok(false) => bail!("PushRefusedError"),
+                    Err(error) if is_refusal(&error) => {
+                        awaiting = if let [only] = envelopes.as_slice() {
+                            self.reject(&mut ch, only.rows(), &error).await?;
+                            0
+                        } else {
+                            self.push_documents(
+                                &mut ch,
+                                transport,
+                                envelopes,
+                                &announced,
+                                &mut result,
+                            )
+                            .await?
+                        };
+                        continue;
+                    }
                     Err(error)
                         if format!("{error:#}").contains("PEER_PROTOCOL_UNSUPPORTED")
                             && result.renegotiations < 4 =>
@@ -316,6 +403,8 @@ impl SyncManager {
             if count > 0 || more {
                 continue;
             }
+            ch.settle_offers();
+            self.save(&mut ch, Commit::default()).await?;
             result.pending = ch.outbox.len();
             result.held = ch.holds.len();
             result.dead_letters = ch.dead_letters.len();

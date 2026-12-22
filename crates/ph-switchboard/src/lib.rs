@@ -757,6 +757,7 @@ impl Installation {
         if config.server.inspection_admin {
             tasks.push(Arc::new(inspection.memory.clone()));
             tasks.push(Arc::new(inspection.keyframes.clone()));
+            builder.mount(Arc::new(inspection::SyncAdmin(host.clone())))?;
             builder.mount(Arc::new(inspection::Admin(inspection)))?;
         }
         let api = builder.build()?;
