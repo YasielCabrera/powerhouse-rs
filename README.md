@@ -9,7 +9,7 @@ Build local-first desktop applications, write code-first document models and run
 
 ## Run a desktop app
 
-Use stable Rust, Cargo and your operating system's development tools. Run from the repository root. The native examples do not require Node or the TypeScript monorepo.
+Use [rustup](https://rustup.rs) and your operating system's development tools. Run from the repository root. `rust-toolchain.toml` selects the Rust version. The native examples do not require Node or the TypeScript monorepo.
 
 ```sh
 cargo run --locked -p ph-tracker -- --demo
@@ -84,9 +84,12 @@ The [Rust architecture plan](docs/architecture/README.md) describes a full React
 ## Run the original proof
 
 ```sh
-rustup target add wasm32-unknown-unknown
 npm ci --ignore-scripts
 npm run demo
 ```
 
 The [original lab](docs/proof.md) remains available as the root `powerhouse-rs` executable. Its single-document checkpoint format is separate from the workspace Reactor. Use `npm test` to run the core suite, or `npm run verify -- core interop projects` for network and project tests too.
+
+## Contribute
+
+Read the [contribution guide](CONTRIBUTING.md) for the setup, the checks on a pull request and how a release is prepared. The [changelog](CHANGELOG.md) lists what users can notice.

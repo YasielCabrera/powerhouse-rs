@@ -1,0 +1,6 @@
+# CI and local builds use this exact compiler. Update it in its own change.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

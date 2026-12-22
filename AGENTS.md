@@ -57,12 +57,11 @@ The mapping is approximate and omits crates without a direct counterpart. The [w
 
 ## Commands
 
-Use stable Rust and Node 24. Run everything from the repository root.
+Use rustup, which reads the pinned version from `rust-toolchain.toml`, and Node 24. Run everything from the repository root.
 
 ```sh
 cargo test --locked -p ph-reactor    # test the crate you changed
 npm ci --ignore-scripts              # once, before any npm command
-rustup target add wasm32-unknown-unknown
 npm run format                       # Prettier and rustfmt
 npm run check                        # tsc, Prettier, rustfmt, Clippy with -D warnings
 npm test                             # same as `npm run verify -- core`; slow

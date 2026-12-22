@@ -1,0 +1,129 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  # Each job runs profiles of scripts/verify.mjs. docs/qualification.md
+  # describes them.
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: interop
+            profiles: interop
+          - name: postgres
+            profiles: postgres
+          - name: source
+            profiles: source
+            reference: true
+          - name: versions
+            profiles: versions
+          - name: projects
+            profiles: projects
+          - name: browser-chromium
+            profiles: browser
+            reference: true
+            browser: chromium
+          - name: browser-firefox
+            profiles: browser
+            reference: true
+            browser: firefox
+          - name: browser-webkit
+            profiles: browser
+            reference: true
+            browser: webkit
+          - name: desktop
+            profiles: desktop
+            display: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - name: TypeScript reference
+        if: matrix.reference
+        uses: ./.github/actions/reference
+      - name: PostgreSQL server tools
+        if: matrix.name == 'postgres'
+        run: |
+          bin="$(pg_config --bindir)"
+          test -x "$bin/initdb" && test -x "$bin/pg_ctl" && test -x "$bin/pg_basebackup"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: wasm-bindgen version
+        id: bindgen
+        run: |
+          version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - name: Browser
+        if: matrix.browser
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          node node_modules/playwright-core/cli.js install --with-deps "$BROWSER" > /dev/null
+          echo "PH_BROWSER=$BROWSER" >> "$GITHUB_ENV"
+          # Prefer the pinned Chromium to the Chrome of the runner image.
+          if [ "$BROWSER" = chromium ]; then
+            echo "CHROME_PATH=$(node -p 'require("playwright-core").chromium.executablePath()')" >> "$GITHUB_ENV"
+          fi
+      - name: Display
+        if: matrix.display
+        run: |
+          Xvfb :99 -screen 0 1600x1200x24 > /dev/null 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          sleep 2
+          DISPLAY=:99 openbox > /dev/null 2>&1 &
+      - name: Verify
+        env:
+          PROFILES: ${{ matrix.profiles }}
+        shell: bash
+        # Some stack traces contain whole bundles. Uncut, they hold up the log.
+        run: npm run verify -- $PROFILES --keep-going 2>&1 | cut -c 1-2000
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: target/verification
+
+  macos:
+    name: core on macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - run: npm run verify -- core --keep-going
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-core
+          path: target/verification
