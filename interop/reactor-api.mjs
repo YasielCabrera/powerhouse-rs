@@ -85,10 +85,10 @@ function schema(body) {
   );
 }
 function canonical({ status, data, errors }) {
-  const clean = errors?.map(({ path, extensions }) => ({
-    path,
-    code: extensions?.code,
-  }));
+  // Fields resolve at the same time, so their errors come in either order.
+  const clean = errors
+    ?.map(({ path, extensions }) => ({ path, code: extensions?.code }))
+    .sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
   return { status, data, errors: clean };
 }
 // Relationship clocks are local to the index. Check their wire format,
@@ -589,7 +589,7 @@ try {
     assert.equal(document.state.document.isDeleted, true);
   assert.deepEqual(missing.data, { one: null, two: null });
   assert.deepEqual(
-    missing.errors.map((e) => [e.path[0], e.extensions.code]),
+    missing.errors.map((e) => [e.path[0], e.extensions.code]).sort(),
     [
       ["one", "NOT_FOUND"],
       ["two", "NOT_FOUND"],
