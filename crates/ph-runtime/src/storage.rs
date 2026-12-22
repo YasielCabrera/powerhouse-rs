@@ -1,15 +1,33 @@
-//! Find out what a database holds before this port writes
+//! Find out what a data directory or a database holds before this port writes
 //! to it. A TypeScript server uses the same settings and other formats, so a
 //! moved server would otherwise start empty beside its own documents.
 use crate::Config;
 use anyhow::{Context, Result, ensure};
 use ph_store::Store;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 const GUIDE: &str =
     "\"Move the documents of a TypeScript server\" in docs/operations.md tells how to move them";
 
+fn refuse_pglite(folder: &Path) -> Result<()> {
+    // PGlite and PostgreSQL keep this file in each of their folders.
+    ensure!(
+        !folder.join("PG_VERSION").exists(),
+        "{} is a PGlite folder, the format of a TypeScript server. This server cannot read its documents, and did not write to it. Choose another folder. {GUIDE}",
+        folder.display()
+    );
+    Ok(())
+}
+
 impl Config {
+    pub(crate) fn refuse_foreign_folder(&self) -> Result<()> {
+        if self.memory {
+            return Ok(());
+        }
+        refuse_pglite(&self.data_dir)?;
+        self.hypercore.as_deref().map_or(Ok(()), refuse_pglite)
+    }
+
     #[cfg(feature = "postgres")]
     fn postgres(&self) -> Result<Option<(ph_store_pg::Source, ph_store_pg::PoolLimits)>> {
         let Some(name) = self.postgres_env.as_ref().filter(|_| !self.memory) else {
@@ -32,8 +50,9 @@ impl Config {
     }
 
     /// Refuse the store of a TypeScript server. This writes nothing, so call
-    /// it before anything else uses the database.
+    /// it before anything else uses the data directory or the database.
     pub async fn check_storage(&self) -> Result<()> {
+        self.refuse_foreign_folder()?;
         #[cfg(feature = "postgres")]
         if let Some((source, limits)) = self.postgres()?
             && !self.allow_typescript_database

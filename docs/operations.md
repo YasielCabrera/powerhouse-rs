@@ -275,7 +275,10 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 
 ### Move the documents of a TypeScript server
 
-Both servers read the same variables for the database, but they store documents in different formats. This server refuses to start with a PostgreSQL database that has the table `"Operation"` in the schema `reactor` and no tables of this server. It changes nothing there.
+Both servers read the same variables for the database, but they store documents in different formats. This server refuses to start with either of these stores, and it changes nothing in them:
+
+- a PostgreSQL database that has the table `"Operation"` in the schema `reactor` and no tables of this server,
+- a folder with the file `PG_VERSION`. This is a PGlite folder, such as `.ph/reactor-storage`.
 
 Move the documents through sync while the TypeScript server runs:
 
@@ -291,7 +294,9 @@ Move the documents through sync while the TypeScript server runs:
 4. Copy what does not sync: grants and other access settings, attachments, and the tables of packages.
 5. Start the new server and point your clients to it. Keep the old store until you have checked the result.
 
-**To keep both formats in one PostgreSQL database**, set `node.allowTypescriptDatabase` or `PH_ALLOW_TYPESCRIPT_DATABASE` to `true` for the first start. The server then creates its own empty tables beside the others. Later starts find these tables and need no setting.
+**To keep both formats in one PostgreSQL database**, set `node.allowTypescriptDatabase` or `PH_ALLOW_TYPESCRIPT_DATABASE` to `true` for the first start. The server then creates its own empty tables beside the others. Later starts find these tables and need no setting. A PGlite folder has no such setting.
+
+**A folder can have both formats**, because earlier versions of this server did not check it. It then has `PG_VERSION` and `reactor.sqlite3`. Stop both servers and move the files of this server to a new folder: `reactor.sqlite3` with its `-wal` and `-shm` files, `app-key.der`, `credentials.json` and, if they exist, `member.json`, `attachments` and `package-databases`. Then set `node.dataDir` to the new folder.
 
 ### Storage growth and cleanup
 
