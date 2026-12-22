@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CORE, Run, Schedule, Workflow, blocks::iso};
+use crate::{CORE, Schedule, Workflow, blocks::iso};
 use ph_store::Commit;
 use std::{
     collections::BTreeMap,
@@ -58,19 +58,6 @@ impl Workflow {
     }
 }
 impl Engine {
-    pub async fn settle(&self, id: &str) -> Result<Run> {
-        let deadline = tokio::time::Instant::now() + self.limits.step_timeout;
-        loop {
-            let run = self.drive(id).await?;
-            if run.status.terminal()
-                || run.waiting.is_some()
-                || tokio::time::Instant::now() >= deadline
-            {
-                return Ok(run);
-            }
-            tokio::time::sleep(Duration::from_millis(16)).await;
-        }
-    }
     /// Show what a running step has reported so far.
     pub(super) fn live(&self, mut run: Run) -> Run {
         let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,6 +131,8 @@ impl Engine {
             .await?
             .value)
     }
+    /// Start a run of one step, with the latest samples as its input. Use
+    /// [`Self::wait`] for the result.
     pub async fn test_step(&self, flow: &str, step: &str) -> Result<Run> {
         let definition = self.workflow(flow)?;
         let selected = definition.test_definition(step)?;
@@ -156,17 +145,21 @@ impl Engine {
                 outputs[&s.key] = json!({"output":out});
             }
         }
-        let job = self.preview(flow, step, trigger, outputs).await?;
-        let run = self.settle(&job.id).await?;
-        self.clear_values(flow, Some(&job.id)).await?;
+        self.preview(flow, step, trigger, outputs).await
+    }
+    /// The output of a finished test is the sample for the tests of later
+    /// steps. The values that it stored were its own.
+    pub(crate) async fn keep_test(&self, run: &Run) -> Result<()> {
+        self.clear_values(&run.workflow_id, Some(&run.id)).await?;
         if let Some(s) = run
             .steps
             .last()
             .filter(|s| s.status == crate::StepStatus::Succeeded)
         {
-            self.save_sample(flow, Some(step), &s.output).await?;
+            self.save_sample(&run.workflow_id, Some(&s.step_id), &s.output)
+                .await?;
         }
-        Ok(run)
+        Ok(())
     }
 }
 impl RuntimeGraph {
@@ -335,13 +328,17 @@ impl RuntimeGraph {
         Ok(match field {
             "testStep" => {
                 let run = e.test_step(id, text(a, "stepId")?).await?;
+                let run = self.wait(&run.id).await?;
                 let step = run.steps.last();
+                let open = !run.status.terminal() && !run.paused();
+                let error = run.error.as_deref().or(open
+                    .then_some("The test is still running. The run history will show its result"));
                 let ms = run
                     .finished_at
                     .unwrap_or(e.store.now_ms().await?)
                     .saturating_sub(run.fired_at);
                 json!({"runId":run.id,"status":run.status,"durationMs":ms.min(i32::MAX as u64),
-                    "error":run.error,"errorName":step.and_then(|s|s.error_name.as_ref()),"output":step.map(|s|&s.output)})
+                    "error":error,"errorName":step.and_then(|s|s.error_name.as_ref()),"output":step.map(|s|&s.output)})
             }
             "cancelTriggerTest" => json!(e.previews.cancel(id)),
             "pollNow" if e.piece_trigger(id).is_some() => {

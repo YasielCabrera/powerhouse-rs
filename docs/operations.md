@@ -612,6 +612,12 @@ Pieces cannot connect to private or loopback addresses. List the ones they need,
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph. It stays the same across restarts.
 
+### Wait for a workflow run
+
+The server executes a run by itself. `fire`, `rerun` and `testStep` of the `workflowRuntime` graph only wait for the result, so a closed browser or a proxy timeout stops nothing. They answer when the run ends or pauses, at the latest just before `server.requestSeconds` ends. A run that is still at work then has the status `RUNNING` or `PENDING`. Read it later with `run(id)`. `cancelRun` waits in the same way, but answers at once if a step is running. The run ends after that step.
+
+A synchronous webhook waits up to `webhookTimeoutMs`. When the server stops, the waiting requests of the graph get the current status, and a synchronous webhook can still get its answer within `server.drainSeconds`. The running steps finish, and the next start continues the runs.
+
 ### Change a workflow that has unfinished runs
 
 A run keeps the definition that it started with, also after you edit the workflow and restart the server. An approval therefore finishes the steps that the approver saw. New runs use the new definition. The server stores a definition while an unfinished run needs it, and deletes it at a start or within an hour after that. Changed access and connections apply at once, also to earlier runs.

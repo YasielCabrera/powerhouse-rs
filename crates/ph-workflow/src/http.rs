@@ -148,27 +148,48 @@ pub(crate) fn run_reply(run: Option<&Run>, succeeded: StatusCode) -> Response {
     )
 }
 impl Engine {
-    /// Hold a request until the given leg of a run has an answer. The run goes
-    /// on when the caller hangs up.
+    /// Hold a request until the given leg of a run has an answer.
     pub(crate) async fn held(&self, id: &str, leg: u32) -> Result<Option<Run>> {
-        let (engine, run) = (self.clone(), id.to_owned());
-        tokio::spawn(async move { engine.drive(&run).await });
-        let deadline = tokio::time::Instant::now() + self.limits.webhook_timeout;
-        let mut wait = Duration::from_millis(5);
-        loop {
-            let run = self.get(id).await?;
-            if run.status.terminal()
+        let answered = |run: &Run| {
+            run.status.terminal()
                 || run.leg > leg
                 || (run.leg == leg && (run.held_response().is_some() || run.paused()))
-            {
-                return Ok(Some(run));
+        };
+        let limit = tokio::time::sleep(self.limits.webhook_timeout);
+        Ok(self.watch(id, limit, answered).await?.ok())
+    }
+    /// Follow a run until `done` holds or `limit` ends, and then give its
+    /// current state as an error. The scheduler executes the run, so it goes on
+    /// whatever happens to the caller.
+    pub(crate) async fn watch(
+        &self,
+        id: &str,
+        limit: impl Future<Output = ()>,
+        done: impl Fn(&Run) -> bool,
+    ) -> Result<std::result::Result<Run, Run>> {
+        tokio::pin!(limit);
+        let mut pause = Duration::from_millis(5);
+        loop {
+            let run = self.get(id).await?;
+            if done(&run) {
+                return Ok(Ok(run));
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(None);
+            tokio::select! {
+                _ = &mut limit => return Ok(Err(self.get(id).await?)),
+                _ = tokio::time::sleep(pause) => {}
             }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_millis(100));
+            pause = (pause * 2).min(Duration::from_millis(100));
         }
+    }
+    /// Wait until a run ends or pauses, or until `limit` ends, and give its
+    /// state. Needs the scheduler, which is the [`ph_extensions::Task`] of this
+    /// engine.
+    pub async fn wait(&self, id: &str, limit: impl Future<Output = ()>) -> Result<Run> {
+        let settled = |run: &Run| run.status.terminal() || run.paused();
+        Ok(self
+            .watch(id, limit, settled)
+            .await?
+            .unwrap_or_else(|run| run))
     }
 }
 

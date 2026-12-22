@@ -57,6 +57,7 @@ async fn a_step_test_reports_the_first_failure() -> Result<()> {
         .build()?;
     let started = std::time::Instant::now();
     let test = engine.test_step("flaky", "a").await?;
+    let test = engine.drive(&test.id).await?;
     assert_eq!(test.status, Status::Failed, "{test:?}");
     assert_eq!(test.steps[0].attempts, 1);
     assert_eq!(test.steps[0].error_name.as_deref(), Some("RateLimitError"));
@@ -139,6 +140,7 @@ async fn props_errors_retries_and_stored_values() -> Result<()> {
     }
     // A step test keeps its own values.
     let test = engine.test_step("store", "mine").await?;
+    let test = engine.drive(&test.id).await?;
     assert_eq!(test.steps[0].output["total"], 2, "{:?}", test.error);
     let run = engine.run("store", "3", json!({})).await?;
     assert_eq!(run.steps[0].output["total"], 6);

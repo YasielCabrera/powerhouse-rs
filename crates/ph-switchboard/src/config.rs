@@ -243,6 +243,14 @@ impl Default for ServerConfig {
         }
     }
 }
+impl ServerConfig {
+    /// The time for a part of a request that has a better answer than the
+    /// timeout of the whole request.
+    pub(crate) fn answer_time(&self) -> Duration {
+        let request = Duration::from_secs(self.request_seconds);
+        (request * 9 / 10).max(request.saturating_sub(Duration::from_secs(1)))
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connect {

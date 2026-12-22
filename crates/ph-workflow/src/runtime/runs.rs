@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Resolution, Run, StepRecord, StepStatus, WaitKind, blocks::iso};
+use crate::{Resolution, StepRecord, StepStatus, WaitKind, blocks::iso};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 
 fn step_record(s: &StepRecord) -> Result<Value> {

@@ -129,9 +129,8 @@ impl Builder {
     pub fn new(config: Config) -> Self {
         // A resolver has almost as long as the request that needs it. Its own
         // limit comes first, because that one names the package.
-        let request = Duration::from_secs(config.server.request_seconds);
         let javascript = NodeOptions {
-            timeout: (request * 9 / 10).max(request.saturating_sub(Duration::from_secs(1))),
+            timeout: config.server.answer_time(),
             ..Default::default()
         };
         Self {
@@ -653,6 +652,8 @@ impl Installation {
                     )),
                     public_url: host.trust.public().map(str::to_owned),
                     prefix: config.server.prefix.clone(),
+                    wait_limit: Some(config.server.answer_time()),
+                    shutdown: host.shutdown.clone(),
                 },
             )))?;
             let mut routes = workflow::webhooks(engine.clone());

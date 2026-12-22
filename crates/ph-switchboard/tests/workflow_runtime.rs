@@ -247,3 +247,5 @@ async fn an_administrator_cancels_a_run_of_a_removed_workflow() -> Result<()> {
 }
 #[path = "workflow_runtime/oauth.rs"]
 mod oauth;
+#[path = "workflow_runtime/requests.rs"]
+mod requests;

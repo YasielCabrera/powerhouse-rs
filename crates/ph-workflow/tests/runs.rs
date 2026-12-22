@@ -359,6 +359,45 @@ impl Scheduler {
         self.1.await?
     }
 }
+#[tokio::test]
+async fn a_full_queue_does_not_stop_a_cancellation() -> Result<()> {
+    let store = memory();
+    let mut timed = flow(vec![step("a", "stop", json!({}))], vec![], json!({}));
+    timed.id = "timed".into();
+    timed.definition.trigger = Some(serde_json::from_value(
+        json!({"id":"t","triggerName":"schedule","pieceName":CORE,"pieceVersion":"1","config":{"mode":"interval","every":1,"unit":"minutes"}}),
+    )?);
+    let engine = Builder::new(store.clone())
+        .limits(Limits {
+            max_queued: 1,
+            ..Default::default()
+        })
+        .workflow(approval("done", json!({})))?
+        .workflow(timed)?
+        .build()?;
+    engine.tick().await?;
+    let waiting = engine.run("flow", "1", json!({})).await?;
+    assert_eq!(waiting.status, Status::Waiting);
+    // The schedule is due now, and there is no room for its run.
+    let slot = store.get("workflow.schedules", "timed").await?.value;
+    let mut slot = slot.context("schedule")?;
+    slot["next"] = json!(1);
+    let mut batch = ph_store::Commit::default();
+    batch.put("workflow.schedules", "timed", slot);
+    store.commit(batch).await?;
+    assert!(engine.tick().await.is_err());
+
+    let scheduler = Scheduler::start(&engine);
+    engine.cancel(&waiting.id).await?;
+    let ended = async {
+        while engine.get(&waiting.id).await?.status != Status::Cancelled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), ended).await??;
+    scheduler.stop().await
+}
 /// An approval, then a step that shows which definition it came from.
 fn approval(result: &str, policy: Value) -> Workflow {
     let steps = vec![
