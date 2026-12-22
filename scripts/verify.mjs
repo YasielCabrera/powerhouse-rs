@@ -419,6 +419,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " worker recovery",
+      node,
+      ["crates/ph-connect-worker/tests/recovery.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " wallet session",
       node,
       ["crates/ph-connect-worker/tests/protected.mjs"],
@@ -440,6 +446,12 @@ if (profiles.has("browser")) {
       browser + " local document authoring",
       node,
       ["crates/ph-connect/tests/site.mjs", "--local"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " site recovery",
+      node,
+      ["crates/ph-connect/tests/recovery.mjs"],
       { PH_BROWSER: browser },
     );
     for (const host of ["connect", "cli", "desktop"]) {

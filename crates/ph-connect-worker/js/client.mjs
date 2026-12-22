@@ -10,6 +10,8 @@ export async function connect(
   {
     registry,
     onReload,
+    onIdentityRejected,
+    onBootError,
     appBuildId = "powerhouse-rs",
     models = [],
     packages = [],
@@ -20,7 +22,18 @@ export async function connect(
   const transport = createPortTransport(port);
   const router = new MessageRouter(crypto.randomUUID());
   router.attach(transport);
-  const client = createReactorClientProxy(router, { registry, onReload });
+  // The worker name that comes with a reload is the one to connect to next.
+  const moved = Promise.withResolvers();
+  const client = createReactorClientProxy(router, {
+    registry,
+    onReload: (reason, workerGen) => {
+      onReload?.(reason, workerGen);
+      moved.resolve();
+    },
+  });
+  // Neither of these is a reason to reload. The same page gets them again.
+  router.on("identity-rejected", (msg) => onIdentityRejected?.(msg.reason));
+  router.on("boot-error", (msg) => onBootError?.(msg.message));
   const request = (message) => router.request((id) => ({ ...message, id }));
   const call = (k, method, ...args) => request({ k, method, args });
   const close = () => {
@@ -39,7 +52,14 @@ export async function connect(
       },
       packages,
     });
-    if (info?.ok === false) throw new Error("Reactor version mismatch");
+    if (info?.ok === false) {
+      // The old worker finishes its writes before it names the new one.
+      await Promise.race([
+        moved.promise,
+        new Promise((resolve) => setTimeout(resolve, 15000)),
+      ]);
+      throw new Error("Reactor version mismatch");
+    }
     return {
       client,
       info,
@@ -56,5 +76,21 @@ export async function connect(
   } catch (error) {
     close();
     throw error;
+  }
+}
+
+// Deletes the profile of a worker that `connect` could not open. It takes a new
+// port, because a failed connection closes its own. A worker with a wallet
+// needs the `user` that selects the profile, or null for the guest.
+export async function clearStorage(port, user) {
+  const transport = createPortTransport(port);
+  const router = new MessageRouter(crypto.randomUUID());
+  router.attach(transport);
+  try {
+    if (user !== undefined) router.post({ k: "identity", user });
+    await router.request((id) => ({ k: "admin", id, method: "clearStorage" }));
+  } finally {
+    router.detach();
+    transport.close();
   }
 }

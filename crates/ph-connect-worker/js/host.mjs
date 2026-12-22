@@ -1,10 +1,23 @@
-import { openJournal } from "../../ph-store-browser/js/pglite.mjs";
+import {
+  eraseProfile,
+  openJournal,
+  profileDirectory,
+} from "../../ph-store-browser/js/pglite.mjs";
 import { bindModels } from "./models.mjs";
 import { appKey } from "./identity.mjs";
 import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { binary } from "./binary.mjs";
 import { ProcessorOwner } from "./processors.mjs";
+import {
+  announceWait,
+  mismatchReason,
+  POISONED,
+  retiredError,
+  VERSION_MISMATCH,
+  within,
+  workerGeneration,
+} from "./retirement.mjs";
 
 export const rpcVersion = 4;
 const dispatchDenied = () =>
@@ -28,10 +41,6 @@ const errorInfo = (error) => {
   }
   return { name, message };
 };
-const compatible = (a, b) =>
-  a.appBuildId === b.appBuildId &&
-  a.rpcProtocolVersion === b.rpcProtocolVersion &&
-  (a.featureFlags ?? "") === (b.featureFlags ?? "");
 // A project can pin consensus flags. A tab can check them, never choose
 // them on behalf of a running worker or an existing PGlite database.
 function acceptsProtocol(protocol, construct) {
@@ -102,6 +111,7 @@ export class ReactorHost {
       appKey;
     this.clients = new Set();
     this.inflight = new Set();
+    this.accepted = new Set();
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
     this.network = new Network(this);
@@ -175,23 +185,132 @@ export class ReactorHost {
       this.inflight.delete(job);
     }
   }
+  // The directory of the projections belongs to the processors.
+  get directories() {
+    const { storage } = this.options;
+    const name = this.profile ?? this.namespace;
+    return [
+      storage?.directory ?? profileDirectory(name),
+      "idb://ph-projections-v1-" + name,
+    ];
+  }
   async start() {
     if (this.closed) throw new Error("WorkerClosedError");
     if (this.instance) return;
-    if (!this.journal)
+    this.profile = this.wallet?.partitioned
+      ? await profileNamespace(this.namespace, this.user)
+      : this.namespace;
+    this.opening = new AbortController();
+    this.fault = undefined;
+    try {
+      if (this.retirement) throw retiredError(this.retirement.reason);
       this.journal = await openJournal({
-        namespace: this.wallet?.partitioned
-          ? await profileNamespace(this.namespace, this.user)
-          : this.namespace,
+        namespace: this.profile,
+        signal: this.opening.signal,
+        // The tab knows the namespace of the site, not that of an account.
+        onWait: () => announceWait(this.namespace),
+        onFault: (error) => this.poison(error),
         ...this.options.storage,
       });
-    if (
-      (!this.wallet || (this.wallet.partitioned && !this.user)) &&
-      (await this.journal.settings("account"))
-    )
-      throw Error("WalletProfileMismatch");
-    await this.reconfigure(this.names, this.user);
-    await this.network.open();
+      if (
+        (!this.wallet || (this.wallet.partitioned && !this.user)) &&
+        (await this.journal.settings("account"))
+      )
+        throw Error("WalletProfileMismatch");
+      await this.reconfigure(this.names, this.user);
+      await this.network.open();
+    } catch (error) {
+      const opened = Boolean(this.journal) && !this.fault;
+      await this.shutdown().catch((e) => console.error("Worker cleanup", e));
+      throw Object.assign(error, { opened });
+    } finally {
+      this.opening = undefined;
+    }
+  }
+  // A commit failed, so nobody knows which edits are on the disk. A new worker
+  // reads the disk again and repairs the store.
+  poison(error) {
+    this.fault ??= error;
+    if (!this.instance || this.retirement || this.closed) return;
+    console.error("Powerhouse storage", error);
+    this.retire(POISONED, crypto.randomUUID()).catch(() => {});
+  }
+  // This worker never works again. Every tab, now and later, gets the name of
+  // the same new worker. `erase` removes the profile before a tab can open it.
+  retire(reason, workerGen, { erase = false } = {}) {
+    if (this.retirement) return this.retired;
+    this.retirement = { reason, workerGen };
+    this.opening?.abort(retiredError(reason));
+    const leave = () => {
+      this.reloadSent = true;
+      this.broadcast({ k: "reload", ...this.retirement });
+    };
+    const accepted = Promise.allSettled([...this.accepted]);
+    this.retired = (async () => {
+      // The tabs keep the worker alive, so they stay until it has finished
+      // the writes that it accepted.
+      if (!erase) await within(accepted, 10000);
+      if (!erase) leave();
+      try {
+        await this.serial(() => this.shutdown({ erase }));
+      } finally {
+        if (erase) leave();
+      }
+    })();
+    this.retired.catch((error) => console.error("Worker retirement", error));
+    return this.retired;
+  }
+  async clearStorage() {
+    if (!this.retirement)
+      return this.retire("storage cleared", crypto.randomUUID(), {
+        erase: true,
+      });
+    // The tab stays after too many failures. Another worker can own the
+    // profile now, and then only that one may clear it.
+    await this.retired.catch(() => {});
+    await this.eraseFiles();
+    // Connect stops to follow a reload for a damaged store after two of them.
+    // The store is new now, so every tab has to leave this worker.
+    this.broadcast({
+      k: "reload",
+      reason: "storage cleared",
+      workerGen: this.retirement.workerGen,
+    });
+  }
+  eraseFiles() {
+    return eraseProfile({
+      namespace: this.profile ?? this.namespace,
+      directories: this.directories,
+      signal: AbortSignal.timeout(3000),
+    });
+  }
+  // Releases everything that the next owner of the profile needs.
+  async shutdown({ erase = false, forget = false } = {}) {
+    clearTimeout(this.expiry);
+    await this.network.stop();
+    this.network.ports.close();
+    await this.processors.close();
+    await Promise.allSettled([...this.inflight]);
+    const { instance, journal } = this;
+    try {
+      if (instance) await within(instance.drain(), 5000);
+      if (forget && this.user && journal) await this.wallet.forget?.(journal);
+    } finally {
+      this.instance = null;
+      this.journal = null;
+      try {
+        instance?.free();
+      } catch {
+        // A call that did not finish still uses it.
+      }
+      this.bindings?.close();
+      this.bindings = null;
+      this.proof = undefined;
+      this.network = new Network(this);
+      if (!erase) await journal?.close();
+      else if (journal) await journal.erase(this.directories.slice(1));
+      else await this.eraseFiles();
+    }
   }
   async reconfigure(names, user) {
     const bindings = await bindModels(this.catalog, names);
@@ -287,15 +406,22 @@ export class ReactorHost {
           this.proof = undefined;
           this.user = null;
         }
-        this.instance = await this.options.WorkerReactor.open(
-          this.journal.handle,
-          key,
-          JSON.stringify(this.user),
-          this.bindings.descriptors,
-          this.proof,
-          this.options.documentDrive === true,
-          JSON.stringify(this.options.protocol),
-        );
+        try {
+          this.instance = await this.options.WorkerReactor.open(
+            this.journal.handle,
+            key,
+            JSON.stringify(this.user),
+            this.bindings.descriptors,
+            this.proof,
+            this.options.documentDrive === true,
+            JSON.stringify(this.options.protocol),
+          );
+        } catch (cause) {
+          // Without a Reactor this worker must not keep the profile.
+          this.fault ??= cause;
+          this.retire(POISONED, crypto.randomUUID()).catch(() => {});
+          throw cause;
+        }
         this.info = JSON.parse(this.instance.info());
         this.armExpiry();
         this.watch(this.instance);
@@ -319,22 +445,22 @@ export class ReactorHost {
       for (const client of this.clients) client.update(event);
     });
   }
-  async hello(client, message) {
-    const { version, packages = [] } = message;
-    if (
-      !version ||
-      version.rpcProtocolVersion !== rpcVersion ||
-      !acceptsProtocol(this.options.protocol, message.construct) ||
-      (this.version && !compatible(version, this.version))
-    ) {
-      client.post({
-        k: "reload",
-        reason: "reactor version mismatch",
-        workerGen: "rust-" + this.owner,
-      });
-      client.ready = false;
-      return { ok: false };
+  // Two versions cannot share a worker. The first tab with another version
+  // retires this one, and all tabs meet in a worker with an agreed name.
+  accepts({ version, construct }) {
+    const reason =
+      version?.rpcProtocolVersion !== rpcVersion ||
+      !acceptsProtocol(this.options.protocol, construct)
+        ? VERSION_MISMATCH
+        : mismatchReason(this.version ?? version, version);
+    if (!reason) {
+      this.version ??= version;
+      return true;
     }
+    this.retire(reason, workerGeneration(version, this.owner)).catch(() => {});
+    return false;
+  }
+  async hello(client, { packages = [] }) {
     if (this.wallet?.partitioned) {
       const profile = accountId(client.account);
       if (this.instance && profile !== accountId(this.user)) {
@@ -350,9 +476,14 @@ export class ReactorHost {
         await this.start();
       } catch (error) {
         this.names = previous;
-        if (this.wallet?.partitioned) {
-          await this.retireProfile();
-          client.post({ k: "reload", reason: "identity rejected" });
+        client.failure = error;
+        const { user } = this;
+        if (this.wallet?.partitioned) await this.retireProfile();
+        if (!this.retirement) {
+          const { message } = errorInfo(error);
+          if (error.opened && user && this.wallet?.partitioned)
+            client.post({ k: "identity-rejected", reason: message });
+          else client.post({ k: "boot-error", message, clear: true });
         }
         throw error;
       }
@@ -360,37 +491,20 @@ export class ReactorHost {
       await this.reconfigure(new Set([...this.names, ...packages]), this.user);
     }
     await this.processors.start();
-    this.version = version;
     client.ready = true;
     return { ok: true, ...this.info };
   }
   async retireProfile(forget = false) {
     this.locked = true;
-    clearTimeout(this.expiry);
     for (const client of this.clients) {
       client.ready = false;
       client.resetSubscriptions();
     }
-    await this.network.stop();
-    this.network.ports.close();
-    await this.processors.close();
-    await Promise.allSettled([...this.inflight]);
     try {
-      await this.instance?.drain();
-      if (forget && this.user && this.journal)
-        await this.wallet.forget?.(this.journal);
+      await this.shutdown({ forget });
     } finally {
-      this.instance?.free();
-      this.instance = null;
-      this.bindings?.close();
-      this.bindings = null;
-      this.proof = undefined;
       this.user = null;
       this.info = null;
-      this.network = new Network(this);
-      const journal = this.journal;
-      this.journal = null;
-      await journal?.close();
     }
   }
   async identity(user) {
@@ -426,6 +540,7 @@ export class ReactorHost {
   connect(port) {
     const client = new Connection(this, port);
     this.clients.add(client);
+    if (this.reloadSent) client.post({ k: "reload", ...this.retirement });
     return () => client.close();
   }
   async admin(method) {
@@ -448,52 +563,21 @@ export class ReactorHost {
     }
     if (!(await this.options.allowAdmin?.(method)))
       throw new Error("AdminDeniedError");
+    if (method === "clearStorage") return this.clearStorage();
     if (method === "restart") {
-      await this.reconfigure(this.names, this.user);
-      this.booted = Date.now();
-      this.broadcast({ k: "reload", reason: "reactor restarted" });
-      return;
-    }
-    if (method === "clearStorage") {
-      await this.network.stop();
-      this.network.ports.close();
-      await this.processors.clear();
-      await Promise.allSettled([...this.inflight]);
-      await this.instance.drain();
-      this.instance.free();
-      this.instance = null;
-      await this.journal.transaction(async (tx) => {
-        await tx.exec("TRUNCATE ph_events,ph_records,ph_purged,ph_settings");
-        await tx.query(
-          "UPDATE ph_owner SET head=0,generation=generation+1 WHERE owner=$1",
-          [this.journal.owner],
-        );
-      });
-      this.network = new Network(this);
-      await this.start();
-      this.broadcast({ k: "reload", reason: "reactor storage cleared" });
+      this.retire("admin restart", crypto.randomUUID()).catch(() => {});
       return;
     }
     throw new Error("UnknownAdminMethod");
   }
   async close() {
     await this.serial(async () => {
-      await this.network.stop();
-      this.network.ports.close();
-      await this.processors.close();
       for (const client of [...this.clients]) client.close();
       this.closed = true;
-      clearTimeout(this.expiry);
-      this.proof = undefined;
-      await Promise.allSettled([...this.inflight]);
       try {
-        await this.instance?.drain();
+        await this.shutdown();
       } finally {
-        this.instance?.free();
-        this.instance = null;
-        this.bindings?.close();
         this.options.profiles?.close();
-        await this.journal?.close();
       }
     });
   }
@@ -651,6 +735,17 @@ class Connection {
       return;
     }
     if (this.pending.has(id) && id !== undefined) return;
+    const { host } = this;
+    if (host.retirement && !(k === "admin" && this.retiredAdmin(msg.method))) {
+      if (k === "adopt-sync-peer") msg.port?.close();
+      if (k !== "identity")
+        this.refuse(msg, retiredError(host.retirement.reason));
+      return;
+    }
+    if (k === "hello" && !host.accepts(msg)) {
+      this.post({ k: "res", id, value: { ok: false } });
+      return;
+    }
     const control = new AbortController();
     const { signal } = control;
     if (id !== undefined) this.pending.set(id, control);
@@ -672,7 +767,13 @@ class Connection {
         return this.dispatch(msg, signal);
       }
       if (k === "hello") return this.host.hello(this, msg);
-      if (!this.ready) throw new Error("HandshakeRequiredError");
+      if (k === "admin" && ["restart", "clearStorage"].includes(msg.method))
+        return this.host.admin(msg.method);
+      if (!this.ready) {
+        // The failed start is the reason. An account cannot change it.
+        if (k === "identity") return;
+        throw this.failure ?? new Error("HandshakeRequiredError");
+      }
       if (k === "identity") return this.host.identity(msg.user);
       if (k !== "admin" || msg.method !== "info") this.host.authorize();
       if (k === "admin") return this.host.admin(msg.method);
@@ -686,6 +787,8 @@ class Connection {
     };
     // Journal settings and channel ownership must move with the profile.
     // Polls and ordinary reads remain independent across remotes.
+    const own =
+      k === "admin" && ["restart", "clearStorage"].includes(msg.method);
     const exclusive =
       (k === "sync-op" &&
         ["add", "remove", "bindRemote"].includes(msg.method)) ||
@@ -699,11 +802,17 @@ class Connection {
         "adopt-sync-peer",
         "remove-sync-peer",
       ].includes(k);
-    const task = this.processor
-      ? work()
-      : exclusive
-        ? this.host.serial(work)
-        : this.host.tasks.then(work);
+    const task =
+      this.processor || own
+        ? work()
+        : exclusive
+          ? this.host.serial(work)
+          : this.host.tasks.then(work);
+    if (!["hello", "identity", "admin"].includes(k)) {
+      host.accepted.add(task);
+      const done = () => host.accepted.delete(task);
+      task.then(done, done);
+    }
     const onAbort = () => {
       if (k === "req" || k === "ph-files")
         this.post({ k: "err", id, error: errorInfo(abortError()) });
@@ -719,18 +828,42 @@ class Connection {
           if (k === "adopt-sync-peer") msg.port?.close();
           if (signal.aborted) return;
           if (k === "identity") {
-            this.post({ k: "reload", reason: "identity rejected" });
+            // Never a reload: the page would send the same account again.
+            this.post({
+              k: "identity-rejected",
+              reason: errorInfo(error).message,
+              guest: !host.wallet,
+            });
             return;
           }
-          const kind =
-            k === "sub" ? "sub-err" : k === "sub-live" ? "live-err" : "err";
-          this.post({ k: kind, id, error: errorInfo(error) });
+          this.refuse(msg, error);
         },
       )
       .finally(() => {
         signal.removeEventListener("abort", onAbort);
         this.pending.delete(id);
       });
+  }
+  refuse({ k, id }, error) {
+    const kind =
+      k === "sub" ? "sub-err" : k === "sub-live" ? "live-err" : "err";
+    this.post({ k: kind, id, error: errorInfo(error) });
+  }
+  // The storage of a retired worker can belong to the next one already.
+  retiredAdmin(method) {
+    const { retirement, reloadSent } = this.host;
+    if (
+      method === "info" ||
+      (method === "clearStorage" && retirement.reason === POISONED)
+    )
+      return true;
+    if (reloadSent)
+      this.post({
+        k: "reload",
+        reason: "worker retired",
+        workerGen: retirement.workerGen,
+      });
+    return false;
   }
   async dispatch(msg, signal) {
     const { k, method, args = [], id } = msg;

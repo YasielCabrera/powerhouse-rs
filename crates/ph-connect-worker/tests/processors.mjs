@@ -25,25 +25,36 @@ try {
   page.on("pageerror", (error) => console.error("page", error.message));
   await page.goto("http://127.0.0.1:" + server.address().port);
   const namespace = "processor-" + randomUUID();
-  await page.evaluate((ns) => boot(ns, false), namespace);
-  await page.evaluate((query) => {
-    globalThis.getRows = () => session.query(query);
-    globalThis.inspect = (method, ...args) =>
-      session.request({ k: "inspector-op", method, args });
-    globalThis.live = [];
-    session.router.on("event-live", (msg) =>
-      live.push(msg.results.rows.map((row) => row.goal)),
-    );
-    session.router.on("live-err", (msg) =>
-      console.error("live", msg.error.message),
-    );
-    session.router.post({
-      k: "sub-live",
-      id: "read-model",
-      sql: query,
-      params: [],
-    });
-  }, projectionQuery);
+  // A restart ends the worker, so the page opens the next one as after a reload.
+  const open = async () => {
+    await page.evaluate((ns) => boot(ns, false), namespace);
+    await page.evaluate((query) => {
+      globalThis.getRows = () => session.query(query);
+      globalThis.inspect = (method, ...args) =>
+        session.request({ k: "inspector-op", method, args });
+      globalThis.live = [];
+      session.router.on("event-live", (msg) =>
+        live.push(msg.results.rows.map((row) => row.goal)),
+      );
+      session.router.on("live-err", (msg) =>
+        console.error("live", msg.error.message),
+      );
+      session.router.post({
+        k: "sub-live",
+        id: "read-model",
+        sql: query,
+        params: [],
+      });
+    }, projectionQuery);
+  };
+  const leave = async (method) => {
+    await page.evaluate((method) => {
+      session.router.post({ k: "unsub-live", id: "read-model" });
+      return session.admin(method);
+    }, method);
+    await page.waitForFunction(() => reloads.length);
+  };
+  await open();
   const inspect = (method, ...args) =>
     page.evaluate(([name, args]) => inspect(name, ...args), [method, args]);
   const rows = () => page.evaluate(() => getRows());
@@ -134,10 +145,8 @@ try {
   console.log(
     "PASS typed processor factories · late link · historical state · read-only and dispatch scopes · live Kysely projection",
   );
-  await page.evaluate(async () => {
-    session.router.post({ k: "unsub-live", id: "read-model" });
-    await session.admin("restart");
-  });
+  await leave("restart");
+  await open();
   await pause();
   const after = await inspect("processors.getAll");
   assert.deepEqual(
@@ -174,10 +183,18 @@ try {
     "PASS disconnect hooks · durable cursors · analytics series · pause, clear and replay · catch-up inspection",
   );
   // The marker can arrive without the deletion, so only it may do this.
-  await page.evaluate(async (id) => {
-    port.postMessage({ k: "test-purge", id, type: "lab/sprint" });
-    await session.admin("restart");
-  }, id);
+  await page.evaluate(
+    (id) =>
+      new Promise((resolve) => {
+        port.addEventListener("message", ({ data }) => {
+          if (data?.k === "test-purged") resolve();
+        });
+        port.postMessage({ k: "test-purge", id, type: "lab/sprint" });
+      }),
+    id,
+  );
+  await leave("restart");
+  await open();
   await pause();
   assert.deepEqual(
     (await rows()).filter((row) => row.item === id),
@@ -185,7 +202,8 @@ try {
   );
   assert.ok((await rows()).length > 0);
   console.log("PASS a purged document leaves no projected rows");
-  await page.evaluate(() => session.admin("clearStorage"));
+  await leave("clearStorage");
+  await open();
   await pause();
   assert.deepEqual(await rows(), []);
   assert.equal((await inspect("catchUp.status")).watermark.head, 0);

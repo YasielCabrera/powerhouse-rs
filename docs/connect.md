@@ -150,7 +150,16 @@ In a host that brokers an actual `MessagePort`, return `allowLocalPeer(spec)` in
 
 A package with `./processors` browser exports can install a browser processor during [package discovery](packages.md#mount-a-package-with-several-roles). Use the [Field Notes projection](../examples/field-notes/processor.ts) as an example. The rules in [Write a processor](packages.md#write-a-processor) also apply to it. It runs in the owning worker, so opening two tabs does not create two independent consumers.
 
-## Size of the local store
+## When the workspace does not open
+
+| Message | Cause and action |
+| --- | --- |
+| **Waiting for another Connect tab** | Another tab, often of an older release, still owns the store. The page connects when that tab releases it. Close the other tabs if the message stays. |
+| **The local workspace did not open** | The message gives the reason. Retry, or clear the storage of this browser after a confirmation. |
+| **This site cannot use your account for local documents** | The site has no [`rustRenown` entry](#bind-an-account-and-trusted-peers), so the worker cannot verify the account. The page continues with the guest store. |
+| **Local storage is unusable** | Writes to the browser failed again after two reloads. Free disk space and reload, or clear the storage. |
+| **Connect tabs are on different builds** | Open tabs of different releases keep replacing the worker. Close the other tabs, then reload. |
+| **The workspace reloads again and again** | The page stopped after five reloads in short succession. The message gives the last reason. |
 
 A browser keeps each database file as one value, and Chromium refuses a value above 127 MiB. The worker cleans replaced records regularly, so their file follows the size of the current documents. The file of the operations grows with the history and has the same limit, and so does the file of all attachments. If a write fails, the worker keeps the last complete copy in the browser, stops, and opens the store again. A store that an older release filled is made smaller when it opens. An attachment is refused with `AttachmentStorageFull` when it does not fit.
 
@@ -160,6 +169,8 @@ A browser keeps each database file as one value, and Chromium refuses a value ab
 2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. A custom product binary can pass these to the same builder.
 3. Open `/` and verify the application and the drive. Check `/ready`, `/graphql/r` and `/explorer`. The ZIP server supports compressed responses and cache validators. API routes remain separate from client navigation.
 4. Keep the previous ZIP and compatible model versions. Test the update with pending edits and an offline browser restart. A code rollback is safe only while the previous code can read the stored profile and signed model history.
+
+Tabs of two releases can be open during an update. The first tab of the new release makes the old worker finish the writes that it accepted and stop. All tabs then reload and connect to one worker of the new release. An old tab that is served from the offline cache can keep the old release until it reloads.
 
 For a custom shell, `ph-rs worker ./worker.mjs -o dist/__reactor_worker__` packages the Rust owner, key worker, PGlite assets and setup module. Include the approved models in the worker configuration. Await `prepareConnect({ namespace })` from `/__reactor_worker__/prepare.js` before importing the Connect entry. Use the same namespace in the app. See the [owner adapter](../crates/ph-connect-worker/js/host.mjs) and [production build](../crates/ph-connect/js/build.mjs).
 

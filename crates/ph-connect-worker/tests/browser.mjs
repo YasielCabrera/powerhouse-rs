@@ -455,12 +455,6 @@ try {
   assert.match(denied[1][1], /SignatureDeclined/);
   assert.match(denied[2][1], /QueryNotApproved/);
   assert.match(denied[3][1], /Unapproved package/);
-  const wrong = await tab();
-  await assert.rejects(
-    wrong.evaluate((ns) => boot(ns, true, 3), namespace),
-    /version mismatch/,
-  );
-  await wrong.close();
   const contender = await tab();
   await contender.evaluate((ns) => {
     globalThis.opened = false;
@@ -476,7 +470,7 @@ try {
   assert.equal(await contender.evaluate(() => opened), false);
   await contender.close();
   console.log(
-    "PASS abort · signing prompt refusal · package and SQL controls · protocol mismatch · second writer waits",
+    "PASS abort · signing prompt refusal · package and SQL controls · second writer waits",
   );
   await two.evaluate(() => retireProfile());
   await one.evaluate(() => session.packages(["guest"]));
