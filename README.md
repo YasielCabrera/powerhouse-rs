@@ -1,10 +1,11 @@
 # Powerhouse in Rust
 
+> [!WARNING]
+> This is an experimental, unofficial Rust port of [Powerhouse](https://github.com/powerhouse-inc/powerhouse).
+
 Build local-first desktop applications, write code-first document models and run a Switchboard with Rust. Each Reactor keeps its own signed history. Peers can exchange edits across Rust and TypeScript over the Powerhouse GraphQL sync API.
 
 **Development release.** The workspace targets the code-first API in `6.3.0-dev.30`. Read the [compatibility and test matrix](docs/qualification.md) before selecting a package, client or store. The examples use private local data directories and open loopback servers.
-
-![The native project tracker showing a release board with seven cards](docs/images/tracker.png)
 
 ## Run a desktop app
 
