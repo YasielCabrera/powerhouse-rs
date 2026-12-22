@@ -1,4 +1,4 @@
-use crate::{Channel, Envelope, Filter, Page, Poll, Role, SyncManager, Touch, Touched};
+use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use ph_store::Commit;
@@ -117,7 +117,11 @@ impl SyncManager {
         remote: &Remote,
         transport: &dyn Transport,
         restored: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
+        let same = |a: &Option<Manifest>, b: &Option<Manifest>| {
+            let key = |m: &Option<Manifest>| m.as_ref().and_then(|m| m.app_key.clone());
+            key(a).is_some() && key(a) == key(b)
+        };
         let mut touch = remote.touch(self);
         touch.id = ch.transport_id().to_owned();
         let mut reply = transport.touch(touch.clone()).await?;
@@ -129,14 +133,13 @@ impl SyncManager {
             && reply.ack_ordinal > ch.progress.emitted
             && ch.last_exchange_at.is_some()
             && !ch.is_local_port()
-            && ch.peer.as_ref().and_then(|p| p.app_key.as_ref()).is_some()
-            && ch.peer == reply.manifest
+            && same(&ch.peer, &reply.manifest)
         {
             ensure!(ch.staged == 0, "UnprocessedInbox");
             touch.id = uuid::Uuid::new_v4().to_string();
             let fresh = transport.touch(touch.clone()).await?;
             ensure!(
-                fresh.success && fresh.ack_ordinal == 0 && fresh.manifest == ch.peer,
+                fresh.success && fresh.ack_ordinal == 0 && same(&fresh.manifest, &ch.peer),
                 "ChannelRestoreRefusedError"
             );
             // Install the new binding and a full rescan in a single guarded
@@ -152,10 +155,11 @@ impl SyncManager {
             ch.catch_up.clear();
             reply = fresh;
         }
+        let revision = reply.manifest.as_ref().map(|m| m.revision.clone());
         ch.negotiate(reply.manifest)?;
         ch.ack(reply.ack_ordinal)?;
         self.save(ch, Commit::default()).await?;
-        Ok(())
+        Ok(revision)
     }
 
     /// Run a bounded bidirectional exchange. A successful push is not an
@@ -195,7 +199,12 @@ impl SyncManager {
         let mut ch = self.register_unlocked(remote, transport.source()).await?;
         let started = Instant::now();
         self.resume_inbox(&mut ch).await?;
-        self.handshake(&mut ch, remote, transport, restored).await?;
+        // Usually the revision of the held manifest. A server with a slow clock
+        // announces an older one, which the channel ignores.
+        let mut announced = self.handshake(&mut ch, remote, transport, restored).await?;
+        // The revision that the peer holds of this side. It stays behind when
+        // the clock here was ahead at an earlier start.
+        let mut held: Option<String> = None;
         let mut result = Exchange::default();
         let mut awaiting = 0;
         let mut idle = 0;
@@ -212,15 +221,17 @@ impl SyncManager {
             result.polls += 1;
             let n = ch.refusals.len().min(128);
             ch.refusals.drain(..n);
-            if page.manifest_revision.as_deref() != ch.peer.as_ref().map(|m| m.revision.as_str())
-                || page.peer_manifest_revision.as_deref() != Some(&self.manifest().revision)
+            let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
+            if page.manifest_revision != announced
+                || !current && (held.is_none() || page.peer_manifest_revision != held)
             {
+                held = page.peer_manifest_revision;
                 result.renegotiations += 1;
                 ensure!(
                     result.renegotiations <= 4,
                     "peer manifest did not stabilize"
                 );
-                self.handshake(&mut ch, remote, transport, false).await?;
+                announced = self.handshake(&mut ch, remote, transport, false).await?;
                 awaiting = 0;
                 continue;
             }
@@ -283,10 +294,7 @@ impl SyncManager {
                     .map(|r| r.context.ordinal)
                     .max()
                     .unwrap_or(0);
-                match transport
-                    .push(envelopes, ch.peer.as_ref().map(|m| m.revision.clone()))
-                    .await
-                {
+                match transport.push(envelopes, announced.clone()).await {
                     Ok(true) => {
                         result.pushed += pushed;
                         awaiting = highest;
@@ -298,7 +306,7 @@ impl SyncManager {
                             && result.renegotiations < 4 =>
                     {
                         result.renegotiations += 1;
-                        self.handshake(&mut ch, remote, transport, false).await?;
+                        announced = self.handshake(&mut ch, remote, transport, false).await?;
                         awaiting = 0;
                         continue;
                     }

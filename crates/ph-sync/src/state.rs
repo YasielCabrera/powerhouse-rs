@@ -89,6 +89,10 @@ pub struct Channel {
     pub peer: Option<Manifest>,
     #[serde(default)]
     pub peer_received_at: Option<i64>,
+    /// The revision that the peer announced last. It differs from the one of
+    /// `peer` when that announcement was older and thus ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) announced: Option<String>,
     /// Last authenticated poll with mutually current manifests.
     #[serde(default)]
     pub last_exchange_at: Option<i64>,
@@ -211,6 +215,7 @@ impl Channel {
             owner,
             peer: None,
             peer_received_at: None,
+            announced: None,
             last_exchange_at: None,
             staged: 0,
             progress: Progress::default(),
@@ -230,16 +235,20 @@ impl Channel {
             revision: 0,
         })
     }
+    /// Hear what the peer supports. An older announcement than the held one is
+    /// ignored, as in TypeScript. It can come from a server with a slow clock.
     pub(crate) fn negotiate(&mut self, manifest: Option<Manifest>) -> Result<()> {
         if let Some(m) = &manifest {
             m.check()?;
-            if let Some(old) = &self.peer {
-                ensure!(m.sequence >= old.sequence, "stale peer manifest");
-                ensure!(
-                    m.sequence != old.sequence || m.revision == old.revision,
-                    "conflicting peer manifest"
-                );
-            }
+        }
+        self.announced = manifest.as_ref().map(|m| m.revision.clone());
+        let older = |held: &Manifest| {
+            manifest
+                .as_ref()
+                .is_some_and(|m| m.sequence < held.sequence)
+        };
+        if self.peer.as_ref().is_some_and(older) {
+            return Ok(());
         }
         if self.peer.as_ref().map(|m| &m.revision) != manifest.as_ref().map(|m| &m.revision) {
             self.refused.clear();
