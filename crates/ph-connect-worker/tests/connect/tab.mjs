@@ -7,7 +7,7 @@ import {
 import { attachProfile } from "../../js/profile.mjs";
 import { workerNameForGen, readWorkerGen } from "connect/worker-name";
 import { DriveCollectionId } from "@powerhousedao/reactor";
-import { Sprint, baseDocumentModels } from "./models.mjs";
+import { Sprint, baseDocumentModels } from "./typescript-models.mjs";
 globalThis.start = async function (mode, namespace) {
   const reloads = [];
   const events = new Map();
@@ -16,6 +16,7 @@ globalThis.start = async function (mode, namespace) {
     on: (event, listener) => events.set(event, listener),
   };
   const workerUrl =
+    globalThis.workerUrl ??
     location.origin + "/" + mode + ".mjs?namespace=" + namespace;
   if (mode === "owner") {
     globalThis.retireProfile = await attachProfile({
@@ -272,3 +273,60 @@ globalThis.portsJourney = async (namespace) => {
     "Removed peer still transmitting",
   );
 };
+
+// The site that a packaged Rust site replaces. See ph-connect/tests/upgrade.mjs.
+globalThis.seedPostgres16 = async (namespace) => {
+  const { PGlite } = await import("pglite-legacy-02");
+  const db = new PGlite("idb://" + namespace);
+  await db.waitReady;
+  await db.close();
+};
+// Connect creates a drive and its files with the same calls.
+globalThis.addDrive = async (name) => {
+  const handle = await client.write.drives.create({ global: { name } });
+  return (await handle.document()).header.id;
+};
+globalThis.addFile = async (drive, type, name) => {
+  const draft = await client.read.newDocument(type);
+  draft.header.name = name;
+  const handle = await client.write.drives.addFile(drive, draft);
+  return (await handle.document()).header.id;
+};
+// Releases before the signed document protocol created documents like this.
+globalThis.addOldFile = async (drive, name) => {
+  const draft = Sprint.utils.createDocument();
+  draft.header.name = name;
+  await (await client.write.drives.addFile(drive, draft)).document();
+};
+// A drive from the configuration of a site has a chosen id. TypeScript gives it
+// the earlier document format for that reason.
+globalThis.addDefaultDrive = async (id, name) => {
+  const draft = await client.read.newDocument("powerhouse/document-drive", {
+    initialState: { global: { name, icon: null, nodes: [] } },
+    signaturePolicy: "legacy",
+    id,
+  });
+  draft.header.name = name;
+  await (await client.write.create(draft)).document();
+};
+globalThis.addFolderFile = async (drive, folder, type, name) => {
+  const { nodeId } = await client.write.drives.addFolder(drive, folder);
+  const draft = await client.read.newDocument(type);
+  draft.header.name = name;
+  const handle = await client.write.drives.addFile(drive, draft, nodeId);
+  return (await handle.document()).header.id;
+};
+globalThis.addTask = async (id, title) => {
+  const action = Sprint.actions.addTask({ id: title, title });
+  await (
+    await client.write.execute(id, "main", [action])
+  ).readable;
+};
+globalThis.operationsOf = async (id) =>
+  (await client.read.getOperations(id)).results.map((op) => ({
+    id: op.id,
+    hash: op.hash,
+    timestampUtcMs: op.timestampUtcMs,
+    signatures: op.action.context.signer.signatures,
+    key: op.action.context.signer.app.key,
+  }));

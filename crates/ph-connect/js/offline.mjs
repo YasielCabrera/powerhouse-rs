@@ -4,6 +4,7 @@ import { build, transform } from "esbuild";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFiles } from "../../ph-connect-worker/js/package.mjs";
 import { record } from "../../ph-connect-worker/js/licenses.mjs";
 
 export async function offline({ root, out, manifest, shell, capture = false }) {
@@ -22,6 +23,8 @@ export async function offline({ root, out, manifest, shell, capture = false }) {
     "manifest.webmanifest",
     "index.html",
     "service-worker.js",
+    // Every visitor would download them. The copy needs a connection instead.
+    ...copyFiles.map((name) => "__reactor_worker__/" + name),
   ]);
   const assets = paths
     .filter((name) => !excluded.has(name))

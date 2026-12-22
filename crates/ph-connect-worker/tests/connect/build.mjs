@@ -5,6 +5,7 @@ import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { legacyDatabase } from "../../js/package.mjs";
 const checkout = process.env.PH_TS_SOURCE;
 if (!checkout)
   throw Error(
@@ -28,6 +29,9 @@ for (const model of [
 }
 for (const name of ["pglite.wasm", "pglite.data"])
   copyFileSync(join(base, "@electric-sql/pglite/dist", name), join(out, name));
+// The worker still opens a store of PostgreSQL 16, which older releases wrote.
+for (const name of ["postgres.wasm", "postgres.data"])
+  copyFileSync(join(base, "pglite-legacy-02/dist", name), join(out, name));
 const bootstrap = join(sources, "reactor.worker.ts");
 if (!existsSync(bootstrap)) throw Error("Missing Connect worker source");
 await build({
@@ -51,7 +55,6 @@ await build({
   external: [
     "pg",
     "node:*",
-    "pglite-legacy-02",
     "pglite-tools-legacy-02/*",
     "@electric-sql/pglite-tools/*",
   ],
@@ -61,6 +64,7 @@ await build({
     CONNECT_VERSION: '"6.3.0-dev.30"',
   },
   plugins: [
+    legacyDatabase,
     {
       name: "connect-code-first",
       setup(builder) {
@@ -84,7 +88,7 @@ await build({
         }));
         builder.onResolve(
           { filter: /^@powerhousedao\/reactor-browser\/base-document-models$/ },
-          () => ({ path: join(fixtures, "models.mjs") }),
+          () => ({ path: join(fixtures, "typescript-models.mjs") }),
         );
         builder.onResolve(
           {

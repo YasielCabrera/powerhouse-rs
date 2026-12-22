@@ -205,6 +205,18 @@ impl Service {
         if method == "internal.change" {
             return self.change(&args[0], &args[1], &args[2]).await;
         }
+        if method == "internal.history" {
+            // A copy must know what is stored, also in a document that the
+            // current account may not read.
+            let target = key(&args[0], &args[1])?;
+            let history = self.client.reactor().history(&target).await?;
+            let rows = history.effective().into_iter();
+            return Ok(rows.map(|op| json!({"id":op.id,"hash":op.hash})).collect());
+        }
+        if method == "internal.rebuildDrive" {
+            let drive: ph_sdk::rebuild::EarlierDrive = serde_json::from_value(args[0].clone())?;
+            return Ok(json!(drive.rebuild(&self.client).await?));
+        }
         if method == "internal.analytics" {
             return self
                 .analytics

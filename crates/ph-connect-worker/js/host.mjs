@@ -9,6 +9,7 @@ import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { binary } from "./binary.mjs";
 import { ProcessorOwner } from "./processors.mjs";
+import { TypescriptStore } from "./typescript.mjs";
 import { listsReactorTables, ownControls, requireAdmin } from "./access.mjs";
 import {
   announceWait,
@@ -116,6 +117,7 @@ export class ReactorHost {
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
     this.network = new Network(this);
+    this.typescript = new TypescriptStore(this);
   }
   serial(fn) {
     const job = this.tasks.then(fn);
@@ -371,11 +373,8 @@ export class ReactorHost {
         await next.call("ports", "sync.port.prune", "[]");
       // Commit the account binding only after the Wasm verifier accepts it.
       await session?.pin();
-      if (
-        (!this.wallet || session || this.wallet.partitioned) &&
-        this.options.localDrives?.length
-      )
-        await next.seedLocalDrives(JSON.stringify(this.options.localDrives));
+      if (!this.wallet || session || this.wallet.partitioned)
+        await this.seed(next);
       this.instance = next;
       this.proof = session?.proof;
       this.locked = locked;
@@ -441,6 +440,13 @@ export class ReactorHost {
         if (old) this.network.schedule();
       }
     }
+  }
+  // The old store can have a drive with the same name, so a configured drive
+  // waits until the user copied the documents or refused.
+  async seed(instance = this.instance) {
+    const { localDrives } = this.options;
+    if (localDrives?.length && !(await this.typescript.offered()))
+      await instance.seedLocalDrives(JSON.stringify(localDrives));
   }
   watch(instance) {
     instance.listen((raw) => {
@@ -873,6 +879,7 @@ class Connection {
     const call = (method, args) => this.host.call(this.session, method, args);
     const options = this.host.options;
     if (k === "ph-files") return binary(this.host, this.session, msg, signal);
+    if (k === "ph-copy") return this.host.typescript.call(method);
     if (k === "req") {
       if (
         typeof method !== "string" ||

@@ -1,6 +1,13 @@
 import { attachProfile } from "./profile.mjs";
 import { showProblem } from "../../ph-connect/js/problem.mjs";
 
+// A tab of the TypeScript site keeps its worker alive. That worker can have the
+// address and the name of the new one, and it does not answer to a profile.
+const earlierWorker = async (namespace) => {
+  const { held = [] } = (await navigator.locks?.query()) ?? {};
+  return held.some(({ name }) => name === "ph-connect:pglite:" + namespace);
+};
+
 // Await this from the application entry before importing Connect. Key storage
 // uses a dedicated worker so Safari never clones a CryptoKey in a SharedWorker.
 export async function prepareConnect({ namespace, version }) {
@@ -32,7 +39,11 @@ export async function prepareConnect({ namespace, version }) {
         // Connect does not load after this, so it cannot show the reason.
         showProblem(
           "ph-boot-error",
-          ["The local workspace did not start.", error.message],
+          (await earlierWorker(namespace))
+            ? [
+                "An earlier version of this site is still open in another tab. Close its tabs, then retry.",
+              ]
+            : ["The local workspace did not start.", error.message],
           { Retry: undefined },
         );
         throw error;

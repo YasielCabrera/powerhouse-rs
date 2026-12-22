@@ -124,6 +124,7 @@ if (new Set(localDrives.map((d) => d.slug)).size !== localDrives.length)
 if (localDrives.length)
   config.connect.drives.defaultDrives = drives.filter((d) => !d.local);
 const localAttachments = instance.reactorClient === "worker";
+const typescriptStore = !storeless && instance.storage !== "memory";
 const input = (name) => join(project, name);
 const models = input("models.mjs"),
   app = input("app.tsx"),
@@ -215,7 +216,7 @@ try {
       options.wallet=renownWallet(${quote(wallet)});`
           : ""
       }
-      return {...options,processors:[...(options.processors??[]),...processors],protocol:${quote(config.connect.reactor)},documentDrive:true,localDrives:${quote(localDrives)},storage:${instance.storage === "memory" ? ' {...options.storage,directory:"memory://"}' : "options.storage"},localAttachments:${localAttachments},catalog:models.documentModels.length?{...options.catalog,project:{load:async()=>models}}:options.catalog,packages:[...new Set([...(models.documentModels.length?["project"]:[]),...(options.packages??[])])]};
+      return {...options,processors:[...(options.processors??[]),...processors],protocol:${quote(config.connect.reactor)},documentDrive:true,localDrives:${quote(localDrives)},storage:${instance.storage === "memory" ? ' {...options.storage,directory:"memory://"}' : "options.storage"},localAttachments:${localAttachments},typescriptStore:${typescriptStore},catalog:models.documentModels.length?{...options.catalog,project:{load:async()=>models}}:options.catalog,packages:[...new Set([...(models.documentModels.length?["project"]:[]),...(options.packages??[])])]};
     }
   `,
   );
@@ -228,6 +229,7 @@ try {
     models: local("models"),
     bundled: local("register"),
     localAttachments,
+    typescriptStore,
     profileNamespace: wallet ? namespace : undefined,
     production: true,
   });

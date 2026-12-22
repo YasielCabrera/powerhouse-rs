@@ -7,6 +7,32 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { record } from "./licenses.mjs";
 
+// The files of `packWorker` that a new user never needs.
+export const copyFiles = [
+  "typescript-copy.js",
+  "pglite-16.js",
+  "postgres.wasm",
+  "postgres.data",
+];
+
+// The PGlite of PostgreSQL 16 names modules of Node without a prefix. It uses
+// them only outside a browser.
+export const legacyDatabase = {
+  name: "pglite-16",
+  setup(builder) {
+    builder.onResolve(
+      { filter: /^(fs|module|path|stream|stream\/promises|zlib)$/ },
+      ({ path, importer }) =>
+        importer.includes("pglite-legacy-02")
+          ? { path, namespace: "node-only" }
+          : undefined,
+    );
+    builder.onLoad({ filter: /.*/, namespace: "node-only" }, () => ({
+      contents: "module.exports={}",
+    }));
+  },
+};
+
 const sdk = fileURLToPath(new URL("../../../", import.meta.url));
 const generated = join(sdk, "target/browser");
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
@@ -29,8 +55,12 @@ export async function packWorker(project, directory) {
       "reactor.worker": "ph:connect-worker",
       prepare: here("./prepare.mjs"),
       "key-worker": here("./key-worker.mjs"),
+      // Loaded only for a store that the TypeScript worker left behind.
+      "typescript-copy": here("./typescript-copy.mjs"),
+      "pglite-16": "pglite-legacy-02",
     },
     plugins: [
+      legacyDatabase,
       {
         name: "powerhouse-connect",
         setup(builder) {
@@ -71,6 +101,11 @@ export async function packWorker(project, directory) {
     "pglite.data",
   ])
     files.set(name, readFileSync(join(generated, name)));
+  for (const name of ["postgres.wasm", "postgres.data"])
+    files.set(
+      name,
+      readFileSync(join(sdk, "node_modules/pglite-legacy-02/dist", name)),
+    );
   files.set("packages/manifest.json", Buffer.from("[]\n"));
   const inventory = Array.from(files.keys())
     .sort()

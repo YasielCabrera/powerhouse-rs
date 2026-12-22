@@ -170,6 +170,7 @@ Everyone who can open the page can then use these controls on their own local st
 
 | Message | Cause and action |
 | --- | --- |
+| **An earlier version of this site is still open** | A tab of the TypeScript site uses its worker. Close its tabs, then retry. See [Replace a TypeScript site](#replace-a-typescript-site). |
 | **Waiting for another Connect tab** | Another tab, often of an older release, still owns the store. The page connects when that tab releases it. Close the other tabs if the message stays. |
 | **The local workspace did not open** | The message gives the reason. Retry, or clear the storage of this browser after a confirmation. |
 | **This site cannot use your account for local documents** | The site has no [`rustRenown` entry](#bind-an-account-and-trusted-peers), so the worker cannot verify the account. The page continues with the guest store. |
@@ -188,6 +189,27 @@ A browser keeps each database file as one value, and Chromium refuses a value ab
 
 Tabs of two releases can be open during an update. The first tab of the new release makes the old worker finish the writes that it accepted and stop. All tabs then reload and connect to one worker of the new release. An old tab that is served from the offline cache can keep the old release until it reloads.
 
+## Replace a TypeScript site
+
+The Rust worker has its own browser database and never writes to the TypeScript one. Deploy the Rust site on the same origin, and set `connect.instance.namespace` to the namespace of the TypeScript site. A site without this setting uses `reactor` at the root path. With another namespace, the new site cannot find the earlier documents.
+
+At the first start, a user with earlier documents in this browser sees one screen with their names. **Copy documents** adds them to the new store, and **Start empty** continues without them. The page `/?copy-documents` of the site opens the screen again at any time. If a tab of the TypeScript site is still open, the page asks the user to close it, because two workers must not use one database.
+
+| Part | What the copy does |
+| --- | --- |
+| Documents, drives and edits that no server received | Copies them. Operation IDs, timestamps, hashes and signatures stay the same. |
+| Drives with an ID that the site chose, such as local `defaultDrives` | TypeScript gives these drives an earlier format. The copy makes a new drive with the same address, name and folders, and adds the copied documents to it. A drive like this that synchronizes with a Switchboard stays in the TypeScript database. Its documents are copied, and they appear when the Switchboard has a new drive with them. |
+| Connections of drives to a Switchboard | Copies them when the site permits the address. The screen names the others. Unsent edits then go to the Switchboard. |
+| Documents that the site cannot open | Names each one with the reason. It stays in the TypeScript database. Reasons are a missing model or model version, a change without a signature, and a format from before `v2-required`. |
+| Attached files | Does not copy them. The TypeScript site keeps files on a Switchboard, and the new worker can load them from there. The screen names the documents that have files. |
+| Application key, account sign-in, processor data and settings | Does not copy them. |
+
+The TypeScript worker keeps its application key as readable data. A copy would have to handle the private key, so the Rust worker makes a new key. Earlier edits keep the signature of the earlier key. A signed-in user signs in again, and grants to the account address apply as before. A policy that names the earlier key itself, as its creator or in a grant, does not apply to the new key. Before the change, give such a document a grant for an account address.
+
+The copy can stop at any time, for example when the user closes the tab. The next start offers it again, and it continues without duplicates. If the site cannot read the TypeScript database, the screen shows the reason, and the user can still start empty. The worker records when it is complete. A later copy adds only new changes. The TypeScript database stays in the browser until the user deletes the site data, and **Clear Storage** does not remove it. On a site with [accounts](#bind-an-account-and-trusted-peers), each account has its own store and gets its own offer, so users sign in before they copy.
+
+A database of PostgreSQL 16, which older Connect releases wrote, is read with the PGlite version for it. The files for the copy are not part of the offline cache, so the copy needs a connection to the site. Other visitors do not load them.
+
 For a custom shell, `ph-rs worker ./worker.mjs -o dist/__reactor_worker__` packages the Rust owner, key worker, PGlite assets and setup module. Include the approved models in the worker configuration. Await `prepareConnect({ namespace })` from `/__reactor_worker__/prepare.js` before importing the Connect entry. Use the same namespace in the app. See the [owner adapter](../crates/ph-connect-worker/js/host.mjs) and [production build](../crates/ph-connect/js/build.mjs).
 
-The [worker handoff helper](../crates/ph-connect-worker/js/handoff.mjs) keeps the TypeScript and Rust stores separate. Route writes through its shared lock in every tab, pause peer sync, enumerate complete readable documents and run `switchTo` with the other worker. It verifies signed prefixes and applied results before changing the active profile. A divergent destination blocks the switch. Resume sync after releasing the lock. Test rollback with the same procedure. This helper does not transfer attachment caches, identity secrets or private plugin state. See the [two-tab test](../crates/ph-connect-worker/tests/connect/journey.mjs) and [installed site tests](../crates/ph-connect/tests/site.mjs).
+A custom shell with both workers can use the [worker handoff helper](../crates/ph-connect-worker/js/handoff.mjs). It keeps the TypeScript and Rust stores separate. Route writes through its shared lock in every tab, pause peer sync, enumerate complete readable documents and run `switchTo` with the other worker. It verifies signed prefixes and applied results before changing the active profile. A divergent destination blocks the switch. Resume sync after releasing the lock. Test rollback with the same procedure. This helper does not transfer attachment caches, identity secrets or private plugin state. See the [two-tab test](../crates/ph-connect-worker/tests/connect/journey.mjs), the [site upgrade test](../crates/ph-connect/tests/upgrade.mjs) and the [installed site tests](../crates/ph-connect/tests/site.mjs).
