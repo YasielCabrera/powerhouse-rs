@@ -28,7 +28,7 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Rust tests | `npm run verify -- rust` |
 | Model hosts and contracts | `npm run verify -- hosts` |
 | Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
-| Build on Windows x64 | The same command on Windows |
+| Build and test on Windows x64 | The same command and `npm run verify -- rust` on Windows |
 
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 

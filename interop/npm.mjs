@@ -9,6 +9,7 @@ import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { once } from "node:events";
+import { requestStop } from "@powerhousedao/host-core";
 import { ImportPackageLoader } from "@powerhousedao/reactor-api";
 import { hashDocumentStateForScope } from "document-model";
 import { loadRustModel } from "../crates/ph-model-wasm/js/model.mjs";
@@ -162,7 +163,7 @@ SprintV1.actions.setGoal({goal:42});
   });
   const sources = program
     .getSourceFiles()
-    .filter((f) => f.fileName.startsWith(cwd));
+    .filter((f) => resolve(f.fileName).startsWith(cwd));
   assert(
     sources.length >= 5,
     sources.map((s) => s.fileName),
@@ -296,8 +297,11 @@ async function mixed({ documentModels, manifests }) {
       await peer?.close();
     } finally {
       lines.close();
-      server.kill();
+      // A signal ends the process at once on Windows and leaves its lease behind.
+      await requestStop(server.pid);
+      const timeout = setTimeout(() => server.kill("SIGKILL"), 15000);
       await done;
+      clearTimeout(timeout);
     }
   }
   assert.equal((await local("get", id)).state.global.title, "Release week");

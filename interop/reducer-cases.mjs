@@ -10,6 +10,7 @@ import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { requestStop } from "@powerhousedao/host-core";
 import {
   ChannelScheme,
   ReactorBuilder,
@@ -200,7 +201,8 @@ try {
     assert.equal((await fetch(url + "/ready")).status, 200);
   } finally {
     lines.close();
-    server.kill();
+    // A signal on Windows would leave the model process in this folder.
+    if (!(await requestStop(server.pid))) server.kill();
     await stopped;
   }
   console.log("A Rust server stores the same rows and outlives a stopped host");

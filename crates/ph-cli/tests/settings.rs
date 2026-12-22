@@ -15,11 +15,17 @@ ADMINS=0x1111111111111111111111111111111111111111
 
 fn command(folder: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ph-rs"));
-    // Nothing of the developer's own environment may decide the result.
+    // Nothing of the developer's own environment may decide the result. Windows
+    // also needs its system folder, and a temporary folder that a user can write.
+    let system = ["PATH", "SystemRoot", "TEMP"];
     command
         .current_dir(folder)
         .env_clear()
-        .envs(std::env::vars().filter(|(name, _)| matches!(&**name, "PATH" | "SystemRoot")))
+        .envs(
+            system
+                .iter()
+                .filter_map(|name| Some((name, std::env::var_os(name)?))),
+        )
         .args(args);
     command
 }

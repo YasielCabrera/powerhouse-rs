@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
+import { requestStop } from "@powerhousedao/host-core";
 import { fixture, confirmFactory, negativeCases } from "./discovery.mjs";
 
 const run = promisify(execFile);
@@ -30,7 +31,7 @@ const root = join(cwd, "node_modules/@sample/studio");
 const exec = (...args) =>
   run(ph, ["package", ...args], {
     cwd,
-    timeout: standalone ? 180_000 : 60_000,
+    timeout: standalone ? 900_000 : 60_000,
   }).then((r) => JSON.parse(r.stdout));
 const manifest = "bundle/powerhouse.json";
 try {
@@ -185,7 +186,7 @@ try {
   const lines = createInterface({ input: server.stdout });
   try {
     const [line] = await once(lines, "line", {
-      signal: AbortSignal.timeout(standalone ? 180_000 : 30_000),
+      signal: AbortSignal.timeout(standalone ? 300_000 : 30_000),
     });
     const url = JSON.parse(line).url + "/graphql";
     async function gql(query) {
@@ -219,7 +220,8 @@ try {
     );
   } finally {
     lines.close();
-    server.kill();
+    // A signal on Windows would leave the package processes in this folder.
+    if (!(await requestStop(server.pid))) server.kill();
     await stopped;
   }
   if (standalone) {

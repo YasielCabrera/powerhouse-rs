@@ -13,6 +13,7 @@ import {
   revokeMessage,
   verifyCredentialSignature,
 } from "@renown/sdk";
+import { requestStop } from "@powerhousedao/host-core";
 import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
@@ -87,7 +88,7 @@ async function start(enabled = true) {
 }
 async function stop() {
   if (!server) return;
-  server.kill("SIGTERM");
+  await requestStop(server.pid);
   const timeout = setTimeout(() => server?.kill("SIGKILL"), 15000);
   try {
     assert.equal((await closed)[0], 0);

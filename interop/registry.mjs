@@ -18,6 +18,7 @@ import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 
 const run = promisify(execFile);
+const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const token = randomUUID();
 const tmp = await mkdtemp(resolve("target/npm-release-"));
 const tool = resolve("target/debug/ph-rs");
@@ -31,8 +32,9 @@ async function pack(dir, meta) {
   await writeFile(join(dir, "package.json"), json({ type: "module", ...meta }));
   const [{ filename }] = JSON.parse(
     (
-      await run("npm", ["pack", "--json", "--offline", "--ignore-scripts"], {
+      await run(npm, ["pack", "--json", "--offline", "--ignore-scripts"], {
         cwd: dir,
+        shell: process.platform === "win32",
       })
     ).stdout,
   );
