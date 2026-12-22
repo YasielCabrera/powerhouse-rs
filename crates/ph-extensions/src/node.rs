@@ -110,6 +110,17 @@ impl PackageEntry {
     pub fn specifier(&self) -> &str {
         &self.specifier
     }
+    /// The name that a log shows.
+    pub(crate) fn owner(&self) -> &str {
+        self.package.as_ref().map_or(&self.specifier, |p| &p.name)
+    }
+    fn overdue(&self, action: &str, limit: Duration) -> anyhow::Error {
+        let (package, extension) = (self.owner(), self.export());
+        let seconds = limit.as_secs_f64();
+        let message = format!("{package} did not {action} in {seconds} seconds");
+        tracing::warn!(target: ph_model_js::LOG_TARGET, package, extension, "{message}");
+        ph_api::Refusal::timeout(message).into()
+    }
 }
 pub async fn execute_package(
     specifier: &str,
@@ -140,6 +151,16 @@ pub(crate) fn describe_host(host: &ph_api::Host) -> Result<Value> {
 }
 
 impl Connection {
+    async fn start_in_time(
+        entry: &PackageEntry,
+        options: &NodeOptions,
+        host: Option<&ph_api::Host>,
+    ) -> Result<(Arc<Self>, Value)> {
+        let limit = options.startup_timeout.max(options.timeout);
+        tokio::time::timeout(limit, Self::start(entry, options, host))
+            .await
+            .map_err(|_| entry.overdue("start", limit))?
+    }
     async fn start(
         entry: &PackageEntry,
         options: &NodeOptions,
@@ -250,12 +271,8 @@ impl Node {
         options: NodeOptions,
         setup: Option<ph_api::Host>,
     ) -> Result<Self> {
-        let (session, description) = tokio::time::timeout(
-            options.startup_timeout,
-            Connection::start(&entry, &options, setup.as_ref()),
-        )
-        .await
-        .context("extension startup deadline")??;
+        let (session, description) =
+            Connection::start_in_time(&entry, &options, setup.as_ref()).await?;
         Ok(Self(Arc::new(Worker {
             setup,
             entry,
@@ -342,9 +359,7 @@ impl Node {
     /// it has the startup deadline and not the deadline of the waiting call.
     async fn connection(&self) -> Result<Arc<Connection>> {
         tokio::select! {
-            result = tokio::time::timeout(self.0.options.startup_timeout, self.connect()) => {
-                result.context("extension startup deadline")?
-            }
+            result = self.connect() => result,
             _ = self.0.closing.cancelled() => bail!("extension has retired"),
         }
     }
@@ -359,7 +374,8 @@ impl Node {
             "lifecycle plugin stopped, restart the host"
         );
         let (connection, desc) =
-            Connection::start(&self.0.entry, &self.0.options, self.0.setup.as_ref()).await?;
+            Connection::start_in_time(&self.0.entry, &self.0.options, self.0.setup.as_ref())
+                .await?;
         ensure!(desc == self.0.description, "extension changed on restart");
         *live = Some(connection.clone());
         Ok(connection)
@@ -415,6 +431,7 @@ impl Node {
         scope: Scope<'_>,
         timeout: Duration,
     ) -> Result<Value> {
+        // A new process must not lose its start to the limit of one call.
         let worker = self.connection().await?;
         tokio::time::timeout(timeout, async {
             tokio::select! {
@@ -423,7 +440,10 @@ impl Node {
             }
         })
         .await
-        .context("extension deadline exceeded")?
+        .map_err(|_| self.0.entry.overdue("answer", timeout))?
+    }
+    pub(crate) fn overdue(&self, action: &str) -> anyhow::Error {
+        self.0.entry.overdue(action, self.0.options.timeout)
     }
     /// Waiting for a subscription event can legitimately take hours. Check
     /// the same process and the caller's session while its next() is pending.

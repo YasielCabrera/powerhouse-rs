@@ -143,12 +143,16 @@ async fn forward(mut stderr: ChildStderr, mut log: Forwarder) {
     }
     log.finish();
 }
-fn describe(status: std::process::ExitStatus) -> String {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return format!("signal {signal}");
+/// The exit code of `transport.mjs`, and of Node itself on some systems.
+const OUT_OF_MEMORY: i32 = 134;
+
+fn describe(status: std::process::ExitStatus, heap: u32) -> String {
+    match status.code() {
+        Some(OUT_OF_MEMORY) => format!("it used more memory than its workerMemoryMb of {heap}"),
+        Some(code) => format!("exit code {code}"),
+        // For example a signal, which Node also uses for an internal error.
+        None => status.to_string(),
     }
-    format!("exit code {}", status.code().unwrap_or_default())
 }
 
 impl Connection {
@@ -161,7 +165,8 @@ impl Connection {
     ) -> Arc<Self> {
         let owner = entry.package.as_ref().map(|p| p.name.clone());
         let limit = options.max_frame_bytes;
-        let package = owner.clone().unwrap_or_else(|| entry.specifier.clone());
+        let package = entry.owner().to_owned();
+        let heap = options.heap_mb;
         let extension = entry.export.clone();
         let log = options.forwarder(&package, &extension);
         let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
@@ -186,7 +191,7 @@ impl Connection {
         tokio::spawn(async move {
             let failure = tokio::select! {
                 _=stop.cancelled()=>None,
-                status=child.wait()=>status.ok().map(describe),
+                status=child.wait()=>status.ok().map(|s|describe(s,heap)),
                 result=read(stdout,limit,routes.clone())=>result.err().map(|e|e.to_string()),
                 result=write(stdin,rx)=>result.err().map(|e|e.to_string()),
             };
@@ -198,7 +203,7 @@ impl Connection {
                 // The pipes of a process close a moment before it ends.
                 let status = tokio::time::timeout(LAST_OUTPUT, child.wait()).await;
                 let _ = reason.set(match status {
-                    Ok(Ok(status)) => describe(status),
+                    Ok(Ok(status)) => describe(status, heap),
                     _ => failure,
                 });
             }
@@ -270,7 +275,29 @@ impl Connection {
         self.exchange_in(request, scope).await
     }
 
+    /// Processors and pieces answer with the error of their code as a value,
+    /// which the server then logs and stores.
+    fn redact_errors(&self, value: &mut Value, inside: bool) {
+        match value {
+            Value::String(text) if inside => *text = self.secrets.redact(text),
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_errors(item, inside);
+                }
+            }
+            Value::Object(fields) => {
+                for (name, field) in fields {
+                    let inside = inside || name == "error" || name == "detail";
+                    self.redact_errors(field, inside);
+                }
+            }
+            _ => {}
+        }
+    }
     pub(super) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
+        // The other answers are data that the package returns on purpose.
+        let method = request["method"].as_str().unwrap_or_default();
+        let reports = !matches!(method, "resolve" | "next" | "invoke");
         let Scope {
             context,
             write,
@@ -418,7 +445,7 @@ impl Connection {
                 oversized |= !self.answer(id, call, value).await?;
             } else {
                 if let Some(e) = result["error"].as_str() {
-                    let e = self.secrets.redact(e);
+                    let e: String = self.secrets.redact(e).chars().take(2048).collect();
                     if oversized {
                         // Trying again would ask for the same answer.
                         return Err(HandlerFailed(e).into());
@@ -430,10 +457,12 @@ impl Connection {
                         None => anyhow::anyhow!(message),
                     });
                 }
-                return result
-                    .get_mut("value")
-                    .map(Value::take)
-                    .context("extension did not reply");
+                let value = result.get_mut("value").map(Value::take);
+                let mut value = value.context("extension did not reply")?;
+                if reports {
+                    self.redact_errors(&mut value, false);
+                }
+                return Ok(value);
             }
         }
         match self.reason.get() {

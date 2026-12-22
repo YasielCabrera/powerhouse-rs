@@ -36,6 +36,21 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
       grownMb: (process.memoryUsage().heapUsed - heapUsed) / 2 ** 20,
     };
   },
+  process: () => process.pid,
+  async wait(milliseconds) {
+    await new Promise((resolve) => setTimeout(resolve, +milliseconds));
+    return process.pid;
+  },
+  block() {
+    for (;;);
+  },
+  async fill() {
+    const kept = [];
+    for (;;) {
+      for (let i = 0; i < 10_000; i++) kept.push({ i, text: "x" + i });
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  },
   crash(text) {
     setTimeout(function crashOfTheProbe() {
       throw new Error(text);
@@ -80,6 +95,13 @@ export const plugin = {
     transformServerOptions(options: unknown) {
       report("plugin");
       return options;
+    },
+    onHttpMounting({ api }: any) {
+      const wait = async (request: Request) => {
+        const milliseconds = new URL(request.url).searchParams.get("wait");
+        return Response.json(await actions.wait!(milliseconds ?? "0", api));
+      };
+      api.http.get("wait", { auth: "public" }, wait);
     },
   },
 };

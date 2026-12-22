@@ -3,11 +3,54 @@
 use crate::{Config, dotenv};
 use anyhow::{Context, Result, ensure};
 use ph_extensions::NodeOptions;
-use std::{collections::BTreeMap, ffi::OsString};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, ffi::OsString, time::Duration};
 
 /// The host sets these itself, or they change how it starts the process.
 const RESERVED: [&str; 3] = ["PATH", "NODE_OPTIONS", DATABASE_URL];
 const DATABASE_URL: &str = "PH_EXTENSION_DATABASE_URL";
+
+/// Processors keep a lease for this time and a little longer, so a server that
+/// restarts after a crash waits for it.
+const PROCESSOR_TIME: Duration = Duration::from_secs(20);
+
+/// What a process of package code can use. An absent value has a default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtensionLimits {
+    /// One call of a resolver, a route, a hook or a piece, or one run of a job.
+    pub call_seconds: Option<u64>,
+    /// One operation in a processor.
+    pub processor_seconds: Option<u64>,
+    pub worker_memory_mb: Option<u32>,
+    /// One message between the server and the process, in each direction.
+    pub max_message_bytes: Option<usize>,
+}
+impl ExtensionLimits {
+    fn validate(&self) -> Result<()> {
+        for (name, seconds) in [
+            ("callSeconds", self.call_seconds),
+            ("processorSeconds", self.processor_seconds),
+        ] {
+            ensure!(
+                seconds.is_none_or(|n| (1..=3600).contains(&n)),
+                "extensionLimits.{name} must be between 1 and 3600"
+            );
+        }
+        // The packages of the TypeScript host do not load with less.
+        ensure!(
+            self.worker_memory_mb
+                .is_none_or(|n| (128..=65_536).contains(&n)),
+            "extensionLimits.workerMemoryMb must be between 128 and 65536"
+        );
+        ensure!(
+            self.max_message_bytes
+                .is_none_or(|n| (1 << 20..=256 << 20).contains(&n)),
+            "extensionLimits.maxMessageBytes must be between 1048576 and 268435456"
+        );
+        Ok(())
+    }
+}
 
 type Variables = BTreeMap<OsString, OsString>;
 
@@ -16,6 +59,7 @@ pub(crate) struct Provision {
     base: NodeOptions,
     environment: BTreeMap<String, Variables>,
     databases: BTreeMap<String, String>,
+    processor_time: Duration,
 }
 impl Provision {
     /// Read the listed variables. A missing one stops the start, because the
@@ -23,6 +67,20 @@ impl Provision {
     pub fn new(config: &Config, mut base: NodeOptions) -> Result<Self> {
         if let Some(node) = &config.node.node_binary {
             base.node = node.as_os_str().to_owned();
+        }
+        let limits = &config.extension_limits;
+        if let Some(seconds) = limits.call_seconds {
+            base.timeout = Duration::from_secs(seconds);
+        }
+        let processor_time = match limits.processor_seconds {
+            Some(seconds) => Duration::from_secs(seconds),
+            None => PROCESSOR_TIME.min(base.timeout),
+        };
+        if let Some(megabytes) = limits.worker_memory_mb {
+            base.heap_mb = megabytes;
+        }
+        if let Some(bytes) = limits.max_message_bytes {
+            base.max_frame_bytes = bytes;
         }
         let mut environment = BTreeMap::new();
         for (package, names) in &config.extension_environment {
@@ -39,11 +97,15 @@ impl Provision {
             base,
             environment,
             databases: config.extension_databases.clone(),
+            processor_time,
         })
     }
-    /// The settings of every process of one package.
-    pub fn options(&self, package: &str) -> Result<NodeOptions> {
+    /// The settings of a process of one package.
+    pub fn options(&self, package: &str, kind: &str) -> Result<NodeOptions> {
         let mut options = self.base.clone();
+        if kind == "processor" {
+            options.timeout = self.processor_time;
+        }
         if let Some(variables) = self.environment.get(package) {
             options.environment.extend(variables.clone());
         }
@@ -70,6 +132,7 @@ impl Provision {
 }
 
 pub(crate) fn validate(config: &Config) -> Result<()> {
+    config.extension_limits.validate()?;
     for (package, names) in &config.extension_environment {
         ensure!(
             !package.is_empty(),

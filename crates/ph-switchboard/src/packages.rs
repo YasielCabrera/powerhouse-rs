@@ -168,20 +168,22 @@ impl Packages {
         let mut running = Running::default();
         for index in 0..package.extensions.len() {
             let entry = PackageEntry::approved(package.clone(), index)?;
-            let options = self.0.provision.options(&package.name)?;
+            let options = self.0.provision.options(&package.name, entry.kind())?;
             match entry.kind() {
                 "subgraph" => running
                     .graphs
                     .push(NodeGraph::open_with(entry, options, Some(self.0.host.clone())).await?),
                 "processor" => {
+                    let timeout = options.timeout;
                     let processor =
                         NodeProcessor::open_with(entry, options, Some(self.0.host.clone()))
                             .await?
                             .with_host(self.0.host.clone())
                             .await?;
                     running.nodes.push(processor.node());
-                    let runner = Runner::new(self.0.reactor.clone(), processor)?
+                    let mut runner = Runner::new(self.0.reactor.clone(), processor)?
                         .controlled_by(self.0.priority.clone());
+                    runner.timeout = timeout;
                     runner.checkpoint().await?;
                     running.add(Arc::new(runner.clone()))?;
                     running.runners.push(runner);

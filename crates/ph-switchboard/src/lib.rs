@@ -10,6 +10,7 @@ mod packages;
 pub mod plugins;
 mod provision;
 use plugins::{Hook, Pipeline};
+pub use provision::ExtensionLimits;
 use provision::Provision;
 mod renown;
 mod workflows;
@@ -103,6 +104,11 @@ pub struct Builder {
 }
 impl Builder {
     pub fn new(config: Config) -> Self {
+        // A resolver has as long as the request that needs it.
+        let javascript = NodeOptions {
+            timeout: Duration::from_secs(config.server.request_seconds),
+            ..Default::default()
+        };
         Self {
             runtime: runtime::Builder::new(config.node.clone()),
             plugins: vec![],
@@ -113,7 +119,7 @@ impl Builder {
             graphs: vec![],
             processors: vec![],
             tasks: vec![],
-            javascript: Default::default(),
+            javascript,
         }
     }
     pub fn plugin(mut self, plugin: impl plugins::Plugin) -> Self {
@@ -487,7 +493,7 @@ impl Installation {
                     );
                     pieces.push((
                         PackageEntry::approved(package.clone(), i)?,
-                        provision.options(&package.name)?,
+                        provision.options(&package.name, "piece")?,
                     ));
                 }
             }
@@ -653,27 +659,29 @@ impl Installation {
             {
                 continue;
             }
-            let options = provision.options(&package.name)?;
             for index in 0..package.extensions.len() {
                 let entry = PackageEntry::approved(package.clone(), index)?;
+                let options = provision.options(&package.name, entry.kind())?;
                 match entry.kind() {
                     "subgraph" => {
                         let graph =
-                            NodeGraph::open_with(entry, options.clone(), Some(host.clone()))
-                                .await?;
+                            NodeGraph::open_with(entry, options, Some(host.clone())).await?;
                         builder.mount(Arc::new(graph.clone()))?;
                         graphs.push(graph);
                     }
                     "processor" => {
+                        let timeout = options.timeout;
                         let processor =
-                            NodeProcessor::open_with(entry, options.clone(), Some(host.clone()))
+                            NodeProcessor::open_with(entry, options, Some(host.clone()))
                                 .await?
                                 .with_host(host.clone())
                                 .await?;
                         nodes.push(processor.node());
-                        runners.push(Runner::new(reactor.clone(), processor)?);
+                        let mut runner = Runner::new(reactor.clone(), processor)?;
+                        runner.timeout = timeout;
+                        runners.push(runner);
                     }
-                    "job" => tasks.push(Arc::new(NodeTask::open(entry, options.clone()).await?)),
+                    "job" => tasks.push(Arc::new(NodeTask::open(entry, options).await?)),
                     // Browser and CLI entrypoints are activated by those hosts.
                     "editor" | "app" | "function" | "piece" | "plugin" => {}
                     kind => anyhow::bail!("unsupported extension {kind} in {}", package.name),

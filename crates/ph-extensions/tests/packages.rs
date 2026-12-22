@@ -125,7 +125,12 @@ async fn arbitrary_typescript_and_installed_npm_exports_and_limits() -> Result<(
     let mut fast = opts();
     fast.timeout = Duration::from_millis(500);
     let result = execute_package(path.to_str().unwrap(), "slow", vec![json!(5000)], fast).await;
-    assert!(result.unwrap_err().to_string().contains("deadline"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("did not answer in 0.5 seconds")
+    );
     Ok(())
 }
 
