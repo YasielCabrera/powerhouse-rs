@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
 };
 
 const PROTECTED: &str = "AUTH_ENABLED=true
@@ -30,39 +30,55 @@ fn command(folder: &Path, args: &[&str]) -> Command {
     command
 }
 
-struct Server(Child);
+struct Server {
+    child: Child,
+    address: String,
+    // The server prints more lines after its address. It stops when nobody can
+    // read them, so keep this end open.
+    _output: BufReader<ChildStdout>,
+}
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Server {
+    fn start(mut command: Command) -> Self {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let address = (&mut output).lines().find_map(|line| {
+            let line = line.unwrap();
+            let (_, rest) = line.split_once("\"http://")?;
+            Some(rest.split(['"', '/']).next()?.to_owned())
+        });
+        Self {
+            child,
+            address: address.expect("the server prints its address"),
+            _output: output,
+        }
+    }
+    /// The whole HTTP answer to a GraphQL request.
+    fn ask(&self, authorization: Option<&str>, query: &str) -> String {
+        let address = &self.address;
+        let body = json!({"query":query}).to_string();
+        let header = authorization.map_or(String::new(), |v| format!("Authorization: {v}\r\n"));
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /graphql HTTP/1.1\r\nHost: {address}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
     }
 }
 
 /// The HTTP status of an anonymous GraphQL request to a started server.
-fn anonymous(mut command: Command) -> u16 {
-    let child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let mut server = Server(child);
-    // The server prints more lines after its address. It stops when nobody can
-    // read them, so keep this end open until the request is done.
-    let mut output = BufReader::new(server.0.stdout.take().unwrap());
-    let address = (&mut output)
-        .lines()
-        .find_map(|line| {
-            let line = line.unwrap();
-            let (_, rest) = line.split_once("\"http://")?;
-            Some(rest.split(['"', '/']).next()?.to_owned())
-        })
-        .expect("the server prints its address");
-    let body = r#"{"query":"{__typename}"}"#;
-    let mut stream = TcpStream::connect(&address).unwrap();
-    write!(
-        stream,
-        "POST /graphql HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
+fn anonymous(command: Command) -> u16 {
+    let answer = Server::start(command).ask(None, "{__typename}");
     answer.split(' ').nth(1).unwrap().parse().unwrap()
 }
 
@@ -221,4 +237,86 @@ fn no_command_opens_a_pglite_folder() {
         assert!(error.contains("PGlite folder"), "{args:?}: {error}");
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "{args:?}");
     }
+}
+
+/// The error about workflows without an administrator is a set of instructions.
+/// Follow them literally, in an empty folder.
+#[test]
+fn the_error_about_workflows_leads_to_the_first_run() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let mut settings = json!({"node":{"dataDir":"my data"},"workflows":[{"id":"hello","definition":{
+        "trigger":{"id":"start","pieceName":"@powerhousedao/piece-core","pieceVersion":"1","triggerName":"manual"},
+        "steps":[],"edges":[]}}]});
+    let write = |settings: &Value| {
+        fs::write(folder.join("server.json"), settings.to_string()).unwrap();
+    };
+    write(&settings);
+    let args = [
+        "--switchboard-config",
+        "server.json",
+        "serve",
+        "--port",
+        "0",
+    ];
+    let refused = command(folder, &args).output().unwrap();
+    assert!(!refused.status.success());
+    let help = String::from_utf8(refused.stderr).unwrap();
+
+    // Each command of the message, without `ph-rs` and the quotes.
+    let mut commands = help.lines().filter_map(|line| {
+        let rest = line.trim().strip_prefix("ph-rs ")?;
+        let parts = rest.split('"').enumerate();
+        Some(
+            parts
+                .flat_map(|(i, part)| match i % 2 {
+                    0 => part.split_whitespace().map(str::to_owned).collect(),
+                    _ => vec![part.to_owned()],
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    let mut run = |extra: &[&str], input: &str| -> Value {
+        let args = commands.next().expect("the next command");
+        let args: Vec<_> = args
+            .iter()
+            .map(String::as_str)
+            .chain(extra.to_vec())
+            .collect();
+        let mut child = command(folder, &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {error}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    // A test has no terminal for the password.
+    let created = run(&["--password-stdin"], "a password\n");
+    let admin = created["account"]["address"].as_str().unwrap();
+    let granted = run(&[], "");
+    assert_eq!(granted["granted"]["address"], admin, "{granted}");
+    let access = help
+        .lines()
+        .find(|line| line.contains("\"authorization\":"));
+    let access = access.unwrap().replace("<account.address>", admin);
+    let access: Value = serde_json::from_str(&format!("{{{access}}}")).unwrap();
+    settings["authorization"] = access["authorization"].clone();
+    write(&settings);
+
+    let server = Server::start(command(folder, &args));
+    // The server is running, and owns the store.
+    let token = run(&[], "")["token"].as_str().unwrap().to_owned();
+    let query = help
+        .lines()
+        .find(|line| line.contains("mutation {"))
+        .unwrap();
+    let answer = server.ask(Some(&token), query);
+    assert!(answer.contains(r#""status":"SUCCEEDED""#), "{answer}");
+    let answer = server.ask(None, query);
+    assert!(answer.contains("UNAUTHENTICATED"), "{answer}");
 }

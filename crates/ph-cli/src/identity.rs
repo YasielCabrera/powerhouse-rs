@@ -41,7 +41,10 @@ pub enum Command {
         keep: Option<PathBuf>,
     },
     /// Approve a signed credential on a locally managed server.
-    Grant { credential: PathBuf },
+    Grant {
+        /// Without a file, approve the identity of this data directory.
+        credential: Option<PathBuf>,
+    },
     /// Remove a locally managed server binding for a specific app DID.
     Revoke {
         address: String,
@@ -93,8 +96,15 @@ impl Command {
                     cfg.renown.is_none(),
                     "managed by the configured Renown authority"
                 );
+                let credential = match credential {
+                    Some(path) => read(path)?,
+                    None => {
+                        let own = cfg.profile().read()?;
+                        own.context("no active delegation. Use `identity create` first")?
+                    }
+                };
                 return Ok(
-                    json!({"granted":cfg.credentials()?.grant_credential(&read(credential)?,now())?}),
+                    json!({"granted":cfg.credentials()?.grant_credential(&credential,now())?}),
                 );
             }
             Self::Revoke {
