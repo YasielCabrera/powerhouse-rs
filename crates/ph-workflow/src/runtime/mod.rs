@@ -166,6 +166,11 @@ impl RuntimeGraph {
             "workflowRuntime" => return Ok(json!({})),
             "health" => return Ok(json!("ok")),
             "authEnforcement" => return Ok(json!(self.options.auth_enforcement)),
+            // Only a caller with a verified identity learns how this host
+            // proves its own.
+            "authConditions" | "reactorIdentity" if ctx.user().is_none() => {
+                return Ok(Value::Null);
+            }
             "authConditions" => return Ok(json!(self.options.auth_conditions)),
             "reactorIdentity" => {
                 return Ok(json!(
