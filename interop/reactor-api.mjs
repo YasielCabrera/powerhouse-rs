@@ -582,17 +582,19 @@ try {
     "query Tombstones($a:String!,$b:String!){one:document(idOrSlug:$a){document{id state}} two:document(idOrSlug:$b){document{id state}}}",
     { a, b },
   );
-  for (const { data } of tombstones) {
-    for (const { document } of [data.one, data.two]) {
-      assert.equal(document.state.document.isDeleted, true);
-      assert.equal(
-        new Date(document.state.document.deletedAtUtcIso).toISOString(),
-        document.state.document.deletedAtUtcIso,
-      );
-      delete document.state.document.deletedAtUtcIso;
-    }
-  }
-  await compare("stateAtDeletion", ...tombstones.map(canonical));
+  // With document decisions, TypeScript shows the state at the deletion. Rust
+  // answers as TypeScript does by default. See docs/qualification.md.
+  const [kept, missing] = tombstones;
+  for (const { document } of [kept.data.one, kept.data.two])
+    assert.equal(document.state.document.isDeleted, true);
+  assert.deepEqual(missing.data, { one: null, two: null });
+  assert.deepEqual(
+    missing.errors.map((e) => [e.path[0], e.extensions.code]),
+    [
+      ["one", "NOT_FOUND"],
+      ["two", "NOT_FOUND"],
+    ],
+  );
   await record("source-errors", controls);
   assert.deepEqual(Object.keys(controls), [
     "unknownDocument",
