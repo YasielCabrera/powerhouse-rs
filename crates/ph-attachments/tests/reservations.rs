@@ -1,70 +1,11 @@
+mod store;
 use anyhow::Result;
 use ph_attachments::*;
 use ph_sdk::{Reactor, Subject};
 use ph_store::*;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
-
-/// Counts the rows that a lookup reads.
-#[derive(Default)]
-struct Counting {
-    inner: MemoryStore,
-    rows: AtomicUsize,
-}
-impl Counting {
-    fn take(&self) -> usize {
-        self.rows.swap(0, Ordering::Relaxed)
-    }
-}
-type Stored<T> = ph_store::Result<T>;
-#[async_trait::async_trait]
-impl Store for Counting {
-    async fn get(&self, namespace: &str, key: &str) -> Stored<Record> {
-        self.rows.fetch_add(1, Ordering::Relaxed);
-        self.inner.get(namespace, key).await
-    }
-    async fn scan(
-        &self,
-        namespace: &str,
-        prefix: &str,
-        after: Option<&str>,
-        limit: u32,
-    ) -> Stored<Vec<Entry>> {
-        let rows = self.inner.scan(namespace, prefix, after, limit).await?;
-        self.rows.fetch_add(rows.len() + 1, Ordering::Relaxed);
-        Ok(rows)
-    }
-    async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Stored<Vec<Event>> {
-        self.inner.stream(stream, from, limit).await
-    }
-    async fn document(&self, id: &str, branch: &str, after: u64, n: u32) -> Stored<Vec<Event>> {
-        self.inner.document(id, branch, after, n).await
-    }
-    async fn feed(&self, after: u64, limit: u32) -> Stored<Vec<Event>> {
-        self.inner.feed(after, limit).await
-    }
-    async fn head(&self) -> Stored<u64> {
-        self.inner.head().await
-    }
-    async fn is_purged(&self, id: &str) -> Stored<bool> {
-        self.inner.is_purged(id).await
-    }
-    async fn commit(&self, batch: Commit) -> Stored<Receipt> {
-        self.inner.commit(batch).await
-    }
-    async fn export(&self) -> Stored<Snapshot> {
-        self.inner.export().await
-    }
-    async fn restore(&self, snapshot: Snapshot) -> Stored<()> {
-        self.inner.restore(snapshot).await
-    }
-    async fn now_ms(&self) -> Stored<u64> {
-        self.inner.now_ms().await
-    }
-}
+use std::sync::Arc;
+use store::TestStore;
 
 fn user(name: &str) -> Subject {
     Subject {
@@ -76,8 +17,8 @@ fn announce(contents: &str) -> Options {
     Options::new("note.txt", "text/plain")
         .hash_first(&hash(contents.as_bytes()), contents.len() as u64)
 }
-fn service() -> Result<(Arc<Counting>, Service)> {
-    let store = Arc::new(Counting::default());
+fn service() -> Result<(Arc<TestStore>, Service)> {
+    let store = Arc::new(TestStore::default());
     let reactor = Reactor::builder(ph_examples::registry()?)
         .store(store.clone())
         .build()?;

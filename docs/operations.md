@@ -275,7 +275,7 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 * `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. A server refuses the [store of a TypeScript server](#move-the-documents-of-a-typescript-server).
 * `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. `node.documentDrive` adds the drive model of [TypeScript clients](#drives-from-typescript). Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. `PH_ALLOW_PUBLIC_OPEN=true` lets an `OPEN` server listen on a network address. The [deployment guide](deployment.md) runs the server in a container. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. See [addresses, browsers and proxies](#addresses-browsers-and-proxies).
-* The service stores files under `node.dataDir/attachments` by default. On Linux and macOS the server creates this folder with access for its own user only. It leaves a folder that exists as it is, and logs a warning if every user of the machine can read it. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently. The server removes the rest of an upload that broke off, for example because the server was killed, when nobody has written to it for longer than a reservation lasts.
+* The service stores files under `node.dataDir/attachments` by default. On Linux and macOS the server creates this folder with access for its own user only. It leaves a folder that exists as it is, and logs a warning if every user of the machine can read it. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. An upload needs an account that can create or change a document. Under `ADMIN_ONLY` only administrators can upload, and others get status 403. TypeScript asks only for a verified account. Only typed attachment references grant access. Limit object size and link lifetime independently. The server removes the rest of an upload that broke off, for example because the server was killed, when nobody has written to it for longer than a reservation lasts.
 * The operations console requires an administrator outside local open mode. [Metrics, traces and error reports](#metrics-traces-and-error-reports) can go to other services. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
 ### Exported metrics
@@ -715,6 +715,9 @@ Other limits have their own place:
 | Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60 |
 | Attachment size | `attachments.maxBytes`, 256 MiB |
 | Open reservations of one account for attachments | `attachments.maxOpenReservations` or `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS`, 1,000. `0` turns the limit off. The next request gets status 429 until an upload finishes, is cancelled or expires |
+| Attachment bytes of one account | `attachments.maxAccountBytes` or `PH_ATTACHMENT_ACCOUNT_MAX_BYTES`. Off (`0`) by default, as in TypeScript. A file counts for the account that stored it first. Above the limit an upload gets status 507 |
+| Attachment bytes of the server | `attachments.maxTotalBytes` or `PH_ATTACHMENT_TOTAL_MAX_BYTES`. Off (`0`) by default, as in TypeScript. Files from peers count too |
+| Attachments without a document | `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS`. Off (`0`) by default. See [Remove unused attachments](#remove-unused-attachments) |
 | Workflow webhook body | `workflowLimits.inputBytes` |
 | Package route without `maxBodyBytes` | 1 MiB, as in TypeScript. Routes with `body: "stream"` have no limit |
 | Actions in one MCP call | 256 |
@@ -780,6 +783,19 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 - After the last attempt the job fails, and its error lists the reason of each attempt.
 
 **A write needs an answer from the service that knows its signer.** When that service does not answer, the request asks again for 2 seconds. One question can take up to 5 seconds. Then the request fails with status 503 and the code `TRUST_UNAVAILABLE`. The server stored nothing, and sync clients of Rust and TypeScript send the operations again.
+
+### Remove unused attachments
+
+The server keeps every attachment by default, also when no document uses it. This is the behavior of the TypeScript server. To limit the disk, set `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS` to a number of days. **This deletes data of your users**, so make a [backup](#backup-and-recovery-drill) first.
+
+The server looks when it starts and then every hour. It removes a file that no document has used and nobody has read for the complete number of days. The time starts when the server first sees the file without a use, so nothing is removed in the first days after you set the option. The log names every removed file with its hash, its size and the start of that time.
+
+A document uses a file when any operation in its history names the file, in any branch and scope. The use continues after an undo and after a deletion of the document. It ends when the document is erased. Operations that still wait and stored workflow data keep a file too.
+
+- The server cannot see references in other places, such as the database of a package. Do not set the option if a package keeps references only there.
+- Servers that share a store need the same version and the same attachment settings. An earlier version does not notice that a file is on its way out.
+- If the server stops during a removal, the files that it was about to remove are not available for up to 11 minutes. The next pass, also one without the option, removes them or returns them.
+- A client can upload a file and add it to a document later. Choose more days than your users work offline.
 
 ### Direct S3 uploads
 

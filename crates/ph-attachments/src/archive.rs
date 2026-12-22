@@ -113,7 +113,10 @@ impl Service {
             }
             Err(error) => return Err(error.into()),
         }
+        self.ensure_stored(&header.hash).await?;
         let mut commit = Commit::default();
+        self.recover(&mut commit, header).await?;
+        self.start_again(&mut commit, &header.hash).await?;
         commit.guard(HEADER, &header.hash, current.revision).put(
             HEADER,
             &header.hash,

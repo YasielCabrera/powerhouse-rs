@@ -352,6 +352,13 @@ pub struct Attachments {
     pub reservation_ttl_seconds: u32,
     /// Reservations that one account can have open. 0 turns the limit off.
     pub max_open_reservations: u32,
+    /// Bytes that one account can store. 0 turns the limit off.
+    pub max_account_bytes: u64,
+    /// Bytes of all files together. 0 turns the limit off.
+    pub max_total_bytes: u64,
+    /// Remove a file after this many days without a document that uses it.
+    /// 0 keeps every file.
+    pub unused_days: u32,
 }
 impl Default for Attachments {
     fn default() -> Self {
@@ -365,6 +372,9 @@ impl Default for Attachments {
             download_ttl_seconds: 3600,
             reservation_ttl_seconds: 3600,
             max_open_reservations: 1000,
+            max_account_bytes: 0,
+            max_total_bytes: 0,
+            unused_days: 0,
         }
     }
 }

@@ -404,17 +404,34 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
             _ => anyhow::bail!("PH_ATTACHMENT_STORAGE must be filesystem or s3"),
         }
     }
-    let number = |name: &str| {
-        read(name)
-            .map(|s| {
-                s.parse()
-                    .with_context(|| format!("{name} must be a whole number"))
-            })
-            .transpose()
-    };
-    let limits = &mut config.attachments;
-    if let Some(open) = number("PH_ATTACHMENT_MAX_OPEN_RESERVATIONS")? {
-        limits.max_open_reservations = open;
+    fn number<T: std::str::FromStr<Err: std::error::Error + Send + Sync + 'static>>(
+        read: &dyn Fn(&str) -> Option<String>,
+        name: &str,
+        limit: &mut T,
+    ) -> Result<()> {
+        if let Some(value) = read(name) {
+            *limit = value
+                .trim()
+                .parse()
+                .with_context(|| format!("{name} must be a whole number"))?;
+        }
+        Ok(())
+    }
+    let a = &mut config.attachments;
+    for (name, limit) in [
+        ("PH_ATTACHMENT_ACCOUNT_MAX_BYTES", &mut a.max_account_bytes),
+        ("PH_ATTACHMENT_TOTAL_MAX_BYTES", &mut a.max_total_bytes),
+    ] {
+        number(read, name, limit)?;
+    }
+    for (name, limit) in [
+        (
+            "PH_ATTACHMENT_MAX_OPEN_RESERVATIONS",
+            &mut a.max_open_reservations,
+        ),
+        ("PH_ATTACHMENT_UNUSED_DAYS", &mut a.unused_days),
+    ] {
+        number(read, name, limit)?;
     }
     if let Some(prefix) = read("BASE_PATH") {
         config.server.prefix = prefix.trim_end_matches('/').into();

@@ -83,6 +83,9 @@ impl PackageAttachments {
             "stat" | "download" | "target" => self.read(ctx, method, &input).await,
             "reserve" | "begin" | "chunk" | "finish" | "abort" if write => {
                 ensure!(ctx.user().is_some(), Error::Unauthenticated);
+                if method != "abort" {
+                    crate::http::require_contributor(ctx)?;
+                }
                 self.streams
                     .write(&self.routes.service, &ctx.subject, method, input)
                     .await

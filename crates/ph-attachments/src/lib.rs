@@ -15,6 +15,8 @@ pub use replica::{Replica, TransferMode, TransferReport};
 pub use s3::S3Config;
 mod staging;
 mod transfer;
+mod unused;
+mod usage;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -36,6 +38,8 @@ pub use transfer::{Fetch, Remote};
 
 const HEADER: &str = "attachments.metadata";
 const RESERVATION: &str = "attachments.reservations";
+/// The account that stored a file first.
+const OWNERS: &str = "attachments.owners";
 
 use ph_attachment_core::validate_hash;
 pub use ph_attachment_core::{
@@ -63,10 +67,19 @@ pub struct Service {
     fetching: Arc<std::sync::atomic::AtomicUsize>,
     claimed: Arc<tokio::sync::OnceCell<()>>,
     admission: Arc<[tokio::sync::Mutex<()>; 32]>,
+    uploading: usage::Uploading,
+    counted: Arc<tokio::sync::OnceCell<()>>,
+    counting: Arc<tokio::sync::Mutex<()>>,
     pub max_bytes: u64,
     pub ttl_seconds: u32,
     /// Reservations that one account can have open, or 0 for any number.
     pub max_open_reservations: u32,
+    /// Bytes that the files of one account can have, or 0 for any number.
+    pub max_account_bytes: u64,
+    /// Bytes that all files can have, or 0 for any number.
+    pub max_total_bytes: u64,
+    /// Days until a file that no document uses is removed, or 0 for never.
+    pub unused_days: u32,
 }
 
 impl Service {
@@ -95,9 +108,15 @@ impl Service {
             fetching: Default::default(),
             claimed: Default::default(),
             admission: Default::default(),
+            uploading: Default::default(),
+            counted: Default::default(),
+            counting: Default::default(),
             max_bytes: 256 * 1024 * 1024,
             ttl_seconds: 3600,
             max_open_reservations: 1000,
+            max_account_bytes: 0,
+            max_total_bytes: 0,
+            unused_days: 0,
         }
     }
     pub fn memory(reactor: Reactor) -> Self {
@@ -142,7 +161,7 @@ impl Service {
         );
         if direct && let Some(claim) = &options.client_hash {
             match self.stat(claim).await {
-                Ok(h) if h.status == Status::Available => {
+                Ok(h) if h.status == Status::Available && self.promise(claim).await? => {
                     return Err(Error::AlreadyExists(reference(claim)?).into());
                 }
                 Err(e) if !matches!(e.downcast_ref::<Error>(), Some(Error::Missing)) => {
@@ -153,11 +172,17 @@ impl Service {
         }
         if disclose
             && let Some(claim) = &options.client_hash
-            && let Some(value) = self.reactor.store().get(HEADER, claim).await?.value
-            && value["status"] == "available"
+            && self.promise(claim).await?
         {
             return Err(Error::AlreadyExists(reference(claim)?).into());
         }
+        let mut room = self.room(user).await?;
+        if direct && self.counts_bytes() {
+            // This server does not see the bytes of these uploads.
+            room.take(self.announced_bytes(user).await?)?;
+        }
+        room.take(options.size_bytes.unwrap_or(0))?;
+        drop(room);
         let now = self.reactor.store().now_ms().await? as i64;
         let reservation = Reservation {
             reservation_id: uuid::Uuid::new_v4().to_string(),
@@ -274,6 +299,7 @@ impl Service {
     ) -> Result<Upload> {
         let (rev, pending) = self.pending(user, id).await?;
         let r = &pending.reservation;
+        let mut room = self.room(user).await?;
         let mut staged = self.stage();
         let staging = staged.path.clone();
         let mut writer = self.writer(&staged);
@@ -287,6 +313,7 @@ impl Service {
                     .checked_add(chunk.len() as u64)
                     .ok_or(Error::TooLarge)?;
                 ensure!(total <= self.max_bytes, Error::TooLarge);
+                room.take(chunk.len() as u64)?;
                 digest.update(&chunk);
                 writer.put(chunk).await?;
                 staged.touch().await;
@@ -348,18 +375,39 @@ impl Service {
         self.publish(&pending, rev, header).await
     }
     async fn publish(&self, pending: &Pending, rev: u64, header: Header) -> Result<Upload> {
+        let hash = header.hash.clone();
+        let result = self.register(pending, rev, header).await;
+        // The bytes have their place already, but nothing refers to them.
+        if result.is_err()
+            && let Err(error) = self.take_back(&hash).await
+        {
+            tracing::warn!(hash, "the bytes of a refused upload remain: {error:#}");
+        }
+        result
+    }
+    async fn register(&self, pending: &Pending, rev: u64, header: Header) -> Result<Upload> {
         let id = &pending.reservation.reservation_id;
         let hash = header.hash.clone();
         let reference = reference(&hash)?;
+        // Uploads to this server take turns at the sums instead of repeating
+        // their commits.
+        let _turn = match self.counts_bytes() {
+            true => Some(self.counting.lock().await),
+            false => None,
+        };
         for _ in 0..8 {
             let existing = self.reactor.store().get(HEADER, &hash).await?;
+            self.ensure_stored(&hash).await?;
+            let mut commit = Commit::default();
             let mut selected = header.clone();
             if let Some(item) = existing.value
                 && item["status"] == "available"
             {
                 selected = serde_json::from_value(item)?;
+            } else {
+                self.count(&mut commit, &pending.owner, &header).await?;
             }
-            let mut commit = Commit::default();
+            self.start_again(&mut commit, &hash).await?;
             commit
                 .guard(RESERVATION, id, rev)
                 .guard(HEADER, &hash, existing.revision)
@@ -438,6 +486,7 @@ impl Service {
         batch
             .guard(HEADER, hash, record.revision)
             .put(HEADER, hash, json!(header));
+        self.discount(&mut batch, &header).await?;
         self.reactor.store().commit(batch).await?;
         self.objects.delete(&self.location(hash)).await?;
         Ok(())
