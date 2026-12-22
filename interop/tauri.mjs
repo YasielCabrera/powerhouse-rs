@@ -33,6 +33,8 @@ const binaries = join(app, "Contents/MacOS"),
   node = join(binaries, "node"),
   launcher = join(stack, "node_modules/@powerhousedao/ph-run/dist/cli.mjs"),
   origin = "http://127.0.0.1:" + shell.connectPort;
+for (const name of ["powerhouse-LICENSE", "THIRD-PARTY-LICENSES.txt"])
+  assert(readFileSync(join(stack, name), "utf8").length > 10_000, name);
 const credentialsPath = join(root, "local/.ph/.credentials.json"),
   keyPath = join(root, "local-key.json");
 mkdirSync(dirname(credentialsPath), { recursive: true });

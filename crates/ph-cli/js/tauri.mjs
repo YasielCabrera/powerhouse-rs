@@ -116,19 +116,35 @@ else
   );
 for (const name of [...Object.keys(spec.app.resources), ...spec.packages])
   copyFileSync(join(work, name), join(stack, name));
+const desktop = dirname(
+  fileURLToPath(import.meta.resolve("@powerhousedao/desktop")),
+);
+const licenses = join(work, "licenses.json");
+if (app.signIn) {
+  const source = join(desktop, "local-key/local-key.mjs");
+  copyFileSync(source, join(stack, "local-key.mjs"));
+  // This bundle names its packages in comments, without their licenses.
+  const record = read(licenses);
+  const inside =
+    /\.pnpm\/[^/]+?@(\d[^_/]*)[^/]*\/node_modules\/((?:@[^/]+\/)?[^/]+)/g;
+  for (const [, version, name] of readFileSync(source, "utf8").matchAll(inside))
+    record[`${name} ${version}`] ??= {
+      license: null,
+      source: `https://www.npmjs.com/package/${name}/v/${version}`,
+      authors: [],
+      texts: [],
+    };
+  write(licenses, record);
+}
+// The service and this shell are separate programs with their own packages.
+execFileSync(spec.cli, ["licenses", licenses, shellDir, stack], {
+  stdio: ["ignore", 2, 2],
+});
 mkdirSync(join(stack, "hosts"), { recursive: true });
 write(join(stack, "hosts/desktop.json"), { name: "desktop", runtime: "rust" });
 const cli = join(stack, "node_modules/@powerhousedao/ph-run/dist/cli.mjs");
 mkdirSync(dirname(cli), { recursive: true });
 copyFileSync(new URL("desktop-run.mjs", import.meta.url), cli);
-const desktop = dirname(
-  fileURLToPath(import.meta.resolve("@powerhousedao/desktop")),
-);
-if (app.signIn)
-  copyFileSync(
-    join(desktop, "local-key/local-key.mjs"),
-    join(stack, "local-key.mjs"),
-  );
 copyFileSync(join(desktop, "../LICENSE"), join(stack, "desktop-LICENSE"));
 const node = spec.runtime ?? process.execPath;
 const license =

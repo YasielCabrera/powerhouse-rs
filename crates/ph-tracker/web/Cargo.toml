@@ -3,6 +3,7 @@ name = "ph-tracker-web"
 edition = "2024"
 version = "0.1.0"
 publish = false
+license = "AGPL-3.0-only"
 
 [lib]
 crate-type = ["cdylib","rlib"]

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { buildClient } from "./client.mjs";
 import { offline } from "./offline.mjs";
+import { save } from "../../ph-connect-worker/js/licenses.mjs";
 
 const root = process.env.PH_TS_SOURCE;
 if (!root || !process.argv[2])
@@ -28,6 +29,7 @@ await buildClient({
   bundled: "ph-bundled-packages-virtual",
 });
 await offline({ root, out, capture: true });
+save();
 copyFileSync(join(root, "LICENSE"), join(out, "LICENSE.txt"));
 writeFileSync(
   join(out, "NOTICE.txt"),
@@ -38,6 +40,7 @@ writeFileSync(
     "Prepared by the powerhouse-rs Connect build tools",
     info.license +
       " (see LICENSE.txt). Retain dependency notices in compiled files.",
+    "The bundled packages are in licenses.json, or in THIRD-PARTY-LICENSES.txt of a site.",
     "",
   ].join("\n"),
 );

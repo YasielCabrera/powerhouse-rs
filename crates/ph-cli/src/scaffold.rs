@@ -209,7 +209,9 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
                 .replace("cargo run -p ph-tracker --bin", "cargo run --bin")
                 .replace("--bin tracker", "--bin @PROJECT@")
                 .replace("--bin service", "--bin @PROJECT@-service")
-                .replace("use ph_tracker::", "use @CRATE@::");
+                .replace("use ph_tracker::", "use @CRATE@::")
+                // The author of the project decides about its license.
+                .replace("license = \"AGPL-3.0-only\"\n", "");
             if file == "powerhouse.config.json" || file == "web/src/lib.rs" {
                 source = source.replace("\"project-tracker\"", "\"@PROJECT@\"");
             }

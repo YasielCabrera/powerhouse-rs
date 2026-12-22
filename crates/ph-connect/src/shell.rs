@@ -25,6 +25,7 @@ const REQUIRED: &[&str] = &[
     "template.html",
     "NOTICE.txt",
     "LICENSE.txt",
+    "licenses.json",
 ];
 
 fn valid_file(name: &str) -> bool {

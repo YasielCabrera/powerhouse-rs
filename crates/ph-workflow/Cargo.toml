@@ -3,6 +3,7 @@ name = "ph-workflow"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 oauth2 = {version="5.0.0",default-features=false}

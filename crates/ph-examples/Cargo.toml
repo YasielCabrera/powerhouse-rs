@@ -3,6 +3,7 @@ name = "ph-examples"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 ph-field-notes = { path = "../../examples/field-notes/models" }

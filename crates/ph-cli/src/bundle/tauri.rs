@@ -128,7 +128,7 @@ impl Shell {
             "source":self.path,"app":app,"port":self.port,"signIn":self.sign_in,
             "version":self.version,"debug":options.debug,"icon":icon,"runtime":runtime,
             "license":license,"binary":binary,"shellLock":self.lock,
-            "signUpdates":self.sign_updates,
+            "signUpdates":self.sign_updates,"cli":std::env::current_exe()?,
             "packages":app.packages.iter().map(|p|p.filename()).collect::<Vec<_>>(),
         });
         fs::write(&request, serde_json::to_vec(&input)?)?;

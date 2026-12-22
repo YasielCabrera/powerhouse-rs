@@ -216,6 +216,21 @@ async function syncJourney() {
     /text\/html/,
   );
   assert.equal((await fetch(origin + "/ready")).status, 200);
+  assert.match(
+    await (await fetch(origin + "/LICENSE.txt")).text(),
+    /GNU AFFERO GENERAL PUBLIC LICENSE/,
+  );
+  const licenses = await (
+    await fetch(origin + "/THIRD-PARTY-LICENSES.txt")
+  ).text();
+  for (const name of [
+    "@powerhousedao/reactor-browser",
+    "react",
+    "ph-connect-worker",
+    "ph-model",
+  ])
+    assert(licenses.includes("\n" + name + " "), "Missing license of " + name);
+  assert(!licenses.includes("NO LICENSE INFORMATION"));
   const visible = await (
     await fetch(origin + "/powerhouse.config.json")
   ).json();

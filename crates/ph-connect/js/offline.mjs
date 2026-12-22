@@ -4,6 +4,7 @@ import { build, transform } from "esbuild";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { record } from "../../ph-connect-worker/js/licenses.mjs";
 
 export async function offline({ root, out, manifest, shell, capture = false }) {
   const paths = capture
@@ -139,6 +140,7 @@ export async function offline({ root, out, manifest, shell, capture = false }) {
       },
     ],
   });
+  record(result.metafile);
   if (
     !Object.values(result.metafile.outputs).some((output) =>
       Object.entries(output.inputs).some(

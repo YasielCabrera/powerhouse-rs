@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 default-run = "ph-window"
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 dunce = "1"

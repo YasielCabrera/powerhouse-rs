@@ -1,6 +1,7 @@
 {
   "name": "@lab/field-journal",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "version": "1.0.0",
   "exports": {

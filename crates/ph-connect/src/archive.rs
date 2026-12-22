@@ -135,6 +135,11 @@ impl Bundle {
         serde_json::from_slice(&self.files.get(CONFIG)?.bytes).ok()
     }
 
+    /// Whether the site has a file with this name.
+    pub fn contains(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+    }
+
     /// Validate the complete site before making any byte public. No archive
     /// content is ever extracted onto the server filesystem.
     pub fn open(path: &Path, expected_sha256: Option<&str>) -> Result<Self> {

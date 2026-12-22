@@ -1,3 +1,4 @@
+use crate::notices::{Notices, RECORD, THIRD_PARTY, WASM};
 use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -78,12 +79,14 @@ fn compiler(
     shell: Option<&Path>,
     script: &str,
     arguments: &[&std::ffi::OsStr],
+    licenses: &Path,
 ) -> Result<()> {
     let mut command = Process::new("node");
     command
         .arg(script)
         .args(arguments)
         .current_dir(sdk)
+        .env("PH_LICENSE_INPUTS", licenses)
         .env_remove("PH_TS_SOURCE")
         .env_remove("PH_CONNECT_SHELL_DIRECTORY");
     if let Some(dir) = shell {
@@ -108,7 +111,12 @@ fn compiler(
 impl Command {
     pub fn run(&self, manifests: &[PathBuf]) -> Result<Value> {
         Ok(match self {
-            Self::Pack { directory, output } => json!(pack(directory, output)?),
+            Self::Pack { directory, output } => {
+                if !directory.join(THIRD_PARTY).is_file() {
+                    eprintln!("warning: the site has no {THIRD_PARTY}");
+                }
+                json!(pack(directory, output)?)
+            }
             Self::Shell {
                 source,
                 sdk,
@@ -116,13 +124,18 @@ impl Command {
             } => {
                 ensure!(!output.try_exists()?, "output file already exists");
                 let tmp = tempfile::tempdir()?;
+                let list = tempfile::NamedTempFile::new()?;
                 compiler(
                     &sdk_root(sdk)?,
                     Some(source),
                     None,
                     "crates/ph-connect/js/shell.mjs",
                     &[tmp.path().as_os_str()],
+                    list.path(),
                 )?;
+                let mut notices = Notices::default();
+                notices.npm(list.path())?;
+                notices.save(&tmp.path().join(RECORD))?;
                 json!(Shell::pack(tmp.path(), output)?)
             }
             Self::Inspect {
@@ -158,6 +171,8 @@ impl Command {
                     .as_ref()
                     .map(|p| Shell::open(p, shell_sha256.as_deref())?.materialize())
                     .transpose()?;
+                let inputs = tempfile::tempdir()?;
+                let list = inputs.path().join("npm.json");
                 let step = |script: &str, arguments: &[&std::ffi::OsStr]| -> Result<()> {
                     compiler(
                         &sdk,
@@ -165,6 +180,7 @@ impl Command {
                         kit.as_ref().map(|d| d.path()),
                         script,
                         arguments,
+                        &list,
                     )
                 };
                 if !*no_build {
@@ -197,6 +213,11 @@ impl Command {
                 .context("missing public Connect config")?;
                 let tmp = tempfile::tempdir()?;
                 let mut packages = Vec::new();
+                let mut notices = Notices::default();
+                let model = ["--no-default-features".to_owned()];
+                for part in ["ph-connect-worker", "ph-system-models"] {
+                    notices.cargo(&sdk.join("crates").join(part), WASM, &[])?;
+                }
                 let web = project.join("web");
                 let rust_ui = web.join("Cargo.toml").is_file();
                 let mut root = project.join("models");
@@ -205,6 +226,7 @@ impl Command {
                 }
                 if root.join("Cargo.toml").try_exists()? {
                     packages.push(project_wasm(&root, *no_build)?);
+                    notices.cargo(&root, WASM, &model)?;
                 }
                 for path in wasm {
                     ensure!(
@@ -213,8 +235,9 @@ impl Command {
                         path.display()
                     );
                     packages.push(dunce::canonicalize(path)?);
+                    let name = path.file_name().context("Wasm file name")?;
+                    notices.prebuilt(&name.to_string_lossy());
                 }
-                let inputs = tempfile::tempdir()?;
                 // Materialize all five booleans before the TS config builder can
                 // insert its own defaults. The UI, Wasm owner and inventory all
                 // consume this single normalization.
@@ -245,9 +268,18 @@ impl Command {
                 if rust_ui {
                     editor = project_wasm(&web, *no_build)?;
                     args.push(editor.as_os_str());
+                    notices.cargo(&web, WASM, &model)?;
                 }
                 step("crates/ph-connect/js/build.mjs", &args)?;
                 approval.check(tmp.path(), replay)?;
+                for manifest in manifests {
+                    notices.prebuilt(&ph_packages::verify(manifest)?.name);
+                }
+                notices.npm(&list)?;
+                if let Some(kit) = &kit {
+                    notices.merge(&kit.path().join(RECORD))?;
+                }
+                notices.write(tmp.path(), "LICENSE.txt")?;
                 json!(pack(tmp.path(), output)?)
             }
         })

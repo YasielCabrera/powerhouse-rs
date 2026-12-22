@@ -34,6 +34,8 @@ ph-rs connect shell --source "$PH_TS_SOURCE" -o target/connect-shell.zip
 ph-rs connect inspect target/connect-shell.zip --shell
 ```
 
+The shell contains `licenses.json`, a list of the npm packages that it bundles. A shell from an earlier version does not have this file and must be built again. `ph-rs connect build` adds the packages of your project and writes `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt` into the site ZIP. [License notices](desktop.md#license-notices) describes the list. `ph-rs connect pack` packs your own files. It warns when the list is missing.
+
 Give developers the shell and its SHA-256 through an authenticated release channel. A developer with the Rust SDK, its npm dependencies and the Wasm tools can then run the following commands. Set `PH_CONNECT_SHELL_SHA256` to the approved digest from the release channel.
 
 ```sh

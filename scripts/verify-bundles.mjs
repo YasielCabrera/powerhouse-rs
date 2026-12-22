@@ -62,6 +62,13 @@ const run = (bin, ...args) =>
     },
     timeout: 90000,
   });
+function notices(directory, ...packages) {
+  const read = (name) => readFileSync(join(directory, name), "utf8");
+  assert.match(read("powerhouse-LICENSE"), /GNU AFFERO GENERAL PUBLIC LICENSE/);
+  const list = read("THIRD-PARTY-LICENSES.txt");
+  for (const name of ["ph-model", "serde", ...packages])
+    assert.match(list, new RegExp(`^${name} \\S+: `, "m"));
+}
 function bundle(project, directory, binary, ...args) {
   const result = ph(
     "bundle",
@@ -83,12 +90,14 @@ function bundle(project, directory, binary, ...args) {
     invoke("dpkg-deb", ["--extract", app, stage]);
     const name = join(stage, "usr/bin", binary);
     assert(statSync(name).size > 1e6);
+    notices(join(stage, "usr/lib", binary), "egui");
     return name;
   }
   invoke("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
   invoke("/usr/bin/plutil", ["-lint", join(app, "Contents/Info.plist")]);
   const name = join(app, "Contents/MacOS", binary);
   assert(statSync(name).size > 1e6);
+  notices(join(app, "Contents/Resources"), "egui");
   return name;
 }
 try {

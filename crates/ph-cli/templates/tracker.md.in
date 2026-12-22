@@ -81,3 +81,7 @@ Import `ProjectBoardV1` from `@PROJECT@/document-models` or the full
 
 Cargo dependencies point at the local SDK checkout. Keep that checkout available
 and pin both repositories in CI. Never commit data directories, credentials or keys.
+
+## License
+
+The SDK crates that this project uses, and the templates it started from, are licensed under AGPL-3.0-only. The README of the SDK lists the parts of an app that contain this code. This project has no `license` field in `Cargo.toml`.

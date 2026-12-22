@@ -54,3 +54,7 @@ npm pack ./dist/notes
 ```
 
 Use `NoteV1` from `@PROJECT@/document-models` in TypeScript. The TypeScript consumer needs the runtime peers listed in the generated package. The Rust host loads `dist/notes/powerhouse.json`. Keep the output directory immutable and select a new path for the next release.
+
+## License
+
+The SDK crates that this project uses, and the templates it started from, are licensed under AGPL-3.0-only. The README of the SDK lists the parts of an app that contain this code. This project has no `license` field in `Cargo.toml`.
