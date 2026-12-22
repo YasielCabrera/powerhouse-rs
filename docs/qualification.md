@@ -25,15 +25,14 @@ Use the [implementation map](implementation.md) to find a component, [the packag
 - Only structured code-first models are in scope. The default system registry includes Reactor Drive and Reactor Group. The optional `node.documentDrive` implements the structured declaration with new Rust behavior. The matching TypeScript authoring corpus supplies a shape with stub reducers. Its [interop test](../interop/document-drive.mjs) runs that behavior in both native Rust and a TypeScript-hosted Rust Wasm guest. It does not establish independent reducer parity. The model-authoring meta document has no qualified code-first port here.
 - Rust and TypeScript share wire behavior through GraphQL. They do not generally share database files, internal class instances, package loaders, React components or a process scheduler. Transfer a collection via sync and [rehearse rollback](operations.md#move-one-collection-between-servers). Only use a logical backup with a compatible Rust store and deployment.
 - Node is required for Node-based packages, the optional Hypercore bridge and the reference tools. A React editor or browser app needs a web engine. Code relying on undocumented host objects, custom native modules or another runtime's build hooks needs an adapter. Use [approved exports](packages.md#mount-a-package-with-several-roles), lock dependencies and test the actual package. The Node host executes trusted code.
-- The main rehearsal platform is macOS on Apple Silicon. Debian 12 arm64 under X11 was exercised for the native workspace, React editor and staged Debian installs. Windows installer execution, public signing, notarization, live cloud credentials, operating-system auto-update and long-duration production load remain separate release checks. WebKit in Playwright and the macOS OS webview are distinct targets.
+- The main rehearsal platform is macOS on Apple Silicon. Every pull request also builds the workspace on Linux x64, macOS arm64 and Windows x64, and runs the `core` profile on Linux x64. The Windows check only compiles. Debian 12 arm64 under X11 was exercised for the native workspace, React editor and staged Debian installs. Windows installer execution, public signing, notarization, live cloud credentials, operating-system auto-update and long-duration production load remain separate release checks. WebKit in Playwright and the macOS OS webview are distinct targets.
 - All shipped examples use development data. The security cases exercise expected authorization decisions. They do not constitute an independent security assessment, compliance certification or proof of erasure from downstream backups.
 
 ## Reproduce the checks
 
-Use a clean SDK checkout, Node 24 with npm, a current Rust stable toolchain, the Wasm target and the [desktop prerequisites](desktop.md#platform-requirements). Run commands from the SDK root. The full Cargo build includes native UI dependencies even if the display tests are not selected.
+Use a clean SDK checkout, Node 24 with npm, rustup and the [desktop prerequisites](desktop.md#platform-requirements). `rust-toolchain.toml` selects the compiler and the Wasm target. Run commands from the SDK root. The full Cargo build includes native UI dependencies even if the display tests are not selected.
 
 ```sh
-rustup target add wasm32-unknown-unknown
 npm ci --ignore-scripts
 npm run check
 npm test
@@ -46,6 +45,7 @@ npm run test:contracts
 | --- | --- |
 | `build` | Compile the workspace, model guests, Rust web editor, QuickJS bundle and definitions. |
 | `core` | Includes model hosts, store contracts, local Reactor, portable cases and intentional failure controls. |
+| `rust`, `hosts` | The two halves of `core`: the Rust workspace tests, and everything else. They let two machines share the work. |
 | `interop` | Launches loopback peers with isolated stores. Standalone npm imports use the cache populated by `npm ci`. |
 | `source` | Set `PH_TS_SOURCE` to a prepared TypeScript checkout. Include installed dependencies, `packages/host-core/dist` and the built `clis/ph-run/dist` runners. |
 | `postgres` | Put PostgreSQL server tools including `initdb`, `pg_ctl` and `pg_basebackup` on `PATH`. The Unix crash tests create temporary clusters. Run as an unprivileged user. PostgreSQL 18 was used in the rehearsal. |
@@ -65,6 +65,10 @@ npm run verify -- all --keep-going
 ```
 
 `WASM_BINDGEN` can point to a matching binary. `CHROME_PATH` selects an installed Chromium executable. `PH_BROWSER=firefox` selects one engine in the browser-only profile. The full run selects all three. Check [the pinned CLI lookup](../crates/ph-connect-worker/js/bindgen.mjs) after a dependency update.
+
+### Hosted checks
+
+The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects` and `desktop` on Linux x64, and `core` on macOS arm64. It builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.
 
 ### Release rehearsals
 

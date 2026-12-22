@@ -1,0 +1,26 @@
+name: Build the TypeScript reference
+description: Fetch Powerhouse at the commit in contracts/catalog.json, build it and set PH_TS_SOURCE.
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch the pinned commit
+      shell: bash
+      run: |
+        commit="$(jq -er '.reference.source | select(test("^[0-9a-f]{40}$"))' contracts/catalog.json)"
+        source="$RUNNER_TEMP/powerhouse-reference"
+        git init --quiet "$source"
+        git -C "$source" fetch --quiet --depth 1 https://github.com/powerhouse-inc/powerhouse "$commit"
+        git -C "$source" checkout --quiet FETCH_HEAD
+        echo "PH_TS_SOURCE=$source" >> "$GITHUB_ENV"
+
+    # The versions that the reference uses in its own workflows. Its package
+    # builds call Bun.
+    - name: Build
+      shell: bash
+      run: |
+        npm install --global --no-audit --no-fund pnpm@12.10.1 bun@1.4.2
+        cd "$PH_TS_SOURCE"
+        pnpm install-ci > "$RUNNER_TEMP/reference-install.log" || { tail -50 "$RUNNER_TEMP/reference-install.log"; exit 1; }
+        pnpm build > "$RUNNER_TEMP/reference-build.log" || { tail -100 "$RUNNER_TEMP/reference-build.log"; exit 1; }
+        git status --short

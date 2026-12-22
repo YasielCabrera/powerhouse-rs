@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push replaces the run of a pull request. On main the current run
+# finishes, because it saves the caches that the pull requests use, and only
+# the newest waiting run follows it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  check:
+    name: Format, types and Clippy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: clippy
+          save-cache: true
+      - run: npm run check
+
+  # `rust` and `hosts` are the two halves of `npm run verify -- core`.
+  rust:
+    name: Rust tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: tests
+          save-cache: true
+      - run: npm run verify -- rust --keep-going
+
+  hosts:
+    name: Model hosts and contracts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+          save-cache: true
+      - run: npm run verify -- hosts --keep-going
+
+  macos:
+    name: Build on macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+          save-cache: true
+          node: false
+      - run: cargo build --locked --workspace --all-features --bins --examples
+
+  windows:
+    name: Build on Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+          save-cache: true
+          node: false
+      - run: cargo build --locked --workspace --all-features --bins --examples
+
+  # The only check that main requires. Add a job to `needs` to make it block a
+  # pull request.
+  required:
+    name: required
+    if: always()
+    needs: [check, rust, hosts, macos, windows]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.result == "success")' <<< "$NEEDS" > /dev/null

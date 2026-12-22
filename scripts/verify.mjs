@@ -38,15 +38,17 @@ const names = [
   "desktop",
   "projects",
 ];
+// The two halves of core. They let two machines share its work.
+const halves = ["rust", "hosts"];
 if (values.help) {
   console.log(
     "Usage: node scripts/verify.mjs [" +
-      names.join(" | ") +
+      [...names, ...halves].join(" | ") +
       " | all]... [--keep-going] [--no-build] [--jobs N]",
   );
   process.exit(0);
 }
-if (positionals.some((v) => v !== "all" && !names.includes(v)))
+if (positionals.some((v) => v !== "all" && ![...names, ...halves].includes(v)))
   throw Error("Unknown profile. Use --help.");
 const full = positionals.includes("all");
 const profiles = new Set(
@@ -91,19 +93,25 @@ const play = (name, ...args) => js(name, "interop/" + args.shift(), ...args);
 const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
 const pg = profiles.has("postgres");
 const source = profiles.has("source");
-const core = profiles.has("core");
+const rust = profiles.has("core") || profiles.has("rust");
+const hosts = profiles.has("core") || profiles.has("hosts");
+// Cargo runs the ignored tests together only when all of their inputs exist.
+const ignored = rust && pg && source;
+// The Rust tests alone need no guests, bundles or separate executables.
+const onlyRust = profiles.size === 1 && profiles.has("rust");
 if (!values["no-build"]) {
-  cargo(
-    "Workspace",
-    "build",
-    "--workspace",
-    "--all-features",
-    "--examples",
-    "--bins",
-  );
+  if (!onlyRust)
+    cargo(
+      "Workspace",
+      "build",
+      "--workspace",
+      "--all-features",
+      "--examples",
+      "--bins",
+    );
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
-  if (core)
+  if (rust)
     cargo(
       "Workspace tests",
       "test",
@@ -111,6 +119,8 @@ if (!values["no-build"]) {
       "--all-features",
       "--no-run",
     );
+}
+if (!values["no-build"] && !onlyRust) {
   cargo("Ledger", "build", "-p", "ledger", ...wasm);
   cargo(
     "Code-first models",
@@ -147,17 +157,18 @@ if (!values["no-build"]) {
   js("Model definitions", "interop/definitions.ts");
 }
 lane = "rust";
-if (core) {
-  js("TypeScript", "node_modules/typescript/bin/tsc", "--noEmit");
+if (rust)
   cargo(
     "Rust workspace",
     "test",
     "--workspace",
     "--all-features",
     "--no-fail-fast",
-    ...(pg && source ? ["--", "--include-ignored"] : []),
+    ...(ignored ? ["--", "--include-ignored"] : []),
   );
-  if (!(pg && source)) {
+if (hosts) {
+  js("TypeScript", "node_modules/typescript/bin/tsc", "--noEmit");
+  if (!ignored) {
     cargo(
       "Wasm guests",
       "test",
@@ -231,7 +242,7 @@ if (core) {
     "--crash",
   );
 }
-if (pg && !(core && source)) {
+if (pg && !ignored) {
   cargo(
     "PostgreSQL recovery and failover",
     "test",
@@ -313,7 +324,7 @@ if (source) {
   add("Host export and replay flags", node, ["interop/host.mjs"]);
   add("Live host launch and stop", node, ["interop/host-run.mjs"]);
   add("Switchboard lifecycle plugins", node, ["interop/plugins.mjs"]);
-  if (!(core && pg))
+  if (!ignored)
     cargo(
       "Authoring fixtures",
       "test",
@@ -325,7 +336,7 @@ if (source) {
       "--ignored",
     );
   add("Workflow input contract", node, ["interop/piece-props-contract.mjs"]);
-  if (!(core && pg))
+  if (!ignored)
     cargo(
       "Published Activepieces packages",
       "test",
@@ -336,7 +347,7 @@ if (source) {
       "--",
       "--ignored",
     );
-  if (!(core && pg))
+  if (!ignored)
     cargo(
       "Powerhouse workflow pieces",
       "test",

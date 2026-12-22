@@ -1,0 +1,70 @@
+name: Set up the workspace
+description: Install the pinned Rust toolchain, Node, npm packages and system libraries, and restore the Cargo cache.
+
+inputs:
+  cache:
+    description: Name of the Cargo cache. Jobs that compile the same targets share one.
+    required: true
+  save-cache:
+    description: Save the Cargo cache after the job. Exactly one job may save each name.
+    default: "false"
+  node:
+    description: Install Node and the npm packages.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # The packages depend on what the runner image already contains.
+    - name: Runner image
+      if: runner.os == 'Linux'
+      id: image
+      shell: bash
+      run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+    - name: Package cache
+      if: runner.os == 'Linux'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/system-packages
+        key: packages-${{ steps.image.outputs.version }}-${{ hashFiles('.github/actions/setup/*') }}
+
+    # Xvfb and Openbox are for the nightly desktop job.
+    - name: System libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: >-
+        .github/actions/setup/packages.sh ~/system-packages
+        build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev
+        libgtk-3-dev libxdo-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri
+        libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcb1-dev libxi-dev
+        libxcursor-dev libxrandr-dev fonts-dejavu-core xvfb openbox
+
+    # Reads rust-toolchain.toml. The default covers the generated projects,
+    # which live outside this repository.
+    - name: Rust toolchain
+      shell: bash
+      run: |
+        rustup toolchain install --no-self-update
+        rustup default "$(rustup show active-toolchain | cut -d ' ' -f 1)"
+        cargo --version
+
+    - name: Node
+      if: inputs.node == 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        cache: npm
+
+    - name: npm packages
+      if: inputs.node == 'true'
+      shell: bash
+      run: npm ci --ignore-scripts --no-audit --no-fund
+
+    # GitHub shows a pull request only its own caches and those of main. Only
+    # main saves, so that pull requests do not push the shared caches out.
+    - name: Cargo cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache }}
+        save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
