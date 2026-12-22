@@ -648,6 +648,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ("REACTOR_DB_POOL_SIZE_HOST", "24"),
         ("REACTOR_DB_ACQUIRE_TIMEOUT_MS", "5000"),
         ("MAX_SKIP_THRESHOLD", "1000"),
+        ("PH_JOB_RETENTION_DAYS", "30"),
         (
             "PH_KEYFRAMES",
             r#"{"default":{"interval":25},"types":{"lab/sprint":{"keep":2}}}"#,
@@ -671,6 +672,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
     assert_eq!(cfg.node.postgres_connections, Some(24));
     assert_eq!(cfg.node.postgres_acquire_timeout_ms, Some(5000));
     assert_eq!(cfg.node.max_rewind, Some(1000));
+    assert_eq!(cfg.node.job_retention_days, 30);
     assert_eq!(cfg.node.keyframes.rule("lab/sprint").interval, 25);
     assert!(!cfg.server.model_graphs && !cfg.server.inspection);
     assert!(!cfg.mcp.context("MCP")?.allow_writes);
@@ -701,6 +703,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ("MAX_SKIP_THRESHOLD", "-1"),
         ("PH_KEYFRAMES", r#"{"default":{"interval":0}}"#),
         ("PH_KEYFRAMES", "often"),
+        ("PH_JOB_RETENTION_DAYS", "never"),
         ("RENOWN_SOURCE", "self"),
         ("PH_WORKFLOWS_POLL_INTERVAL_MS", "5"),
         ("PH_WORKFLOWS_RUN_RETENTION_DAYS", "soon"),

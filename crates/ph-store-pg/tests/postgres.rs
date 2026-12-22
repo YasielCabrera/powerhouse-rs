@@ -127,10 +127,14 @@ async fn compacted(store: Arc<dyn Store>) -> anyhow::Result<ph_store::Snapshot> 
     let earlier: ph_store::Snapshot = serde_json::from_value(fixture["store"].take())?;
     store.restore(earlier).await?;
     let r = ph_reactor::Reactor::builder(ph_examples::registry()?)
+        .config(ph_reactor::Config {
+            job_retention: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        })
         .store(store.clone())
         .build()?;
     let changed = r.compact(|| false).await?;
-    assert!(changed.documents > 0 && changed.keyframes_rewritten > 0);
+    assert!(changed.documents > 0 && changed.keyframes_rewritten > 0 && changed.receipts > 0);
     assert_eq!(r.compact(|| false).await?, Default::default());
     assert!(matches!(
         store.reclaim(5_000).await?,

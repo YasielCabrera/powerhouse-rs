@@ -1,11 +1,16 @@
 //! Remove stored records that nothing needs any more. The operation log and
 //! the results of the documents stay the same. Every commit leaves a complete
 //! store, so the work can stop at any point and start again later.
-use crate::{DocumentKey, HEAD, MAX_TRIES, Reactor, execution::Head, over_limit};
+use crate::{
+    BATCH, DocumentKey, HEAD, INPUT, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor, conflict,
+    execution::Head, jobs::BatchIndex, over_limit,
+};
 use anyhow::Result;
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
+use ph_wire::{parse_millis, timestamp};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What `Reactor::compact` changed. All zero means that nothing was left to do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -16,10 +21,12 @@ pub struct Compaction {
     pub keyframes_rewritten: usize,
     /// Keyframes of an earlier version that no read could use.
     pub keyframes_removed: usize,
+    pub receipts: usize,
 }
 
 impl Reactor {
-    /// Convert the records of earlier versions.
+    /// Convert the records of earlier versions, and delete job receipts whose
+    /// retention time ended.
     pub async fn compact(&self, stop: impl Fn() -> bool) -> Result<Compaction> {
         let mut total = Compaction::default();
         let mut after = None;
@@ -43,6 +50,7 @@ impl Reactor {
                 total.keyframes_removed += frames.removed;
             }
         }
+        total.receipts = self.prune_receipts(stop).await?;
         Ok(total)
     }
 
@@ -66,5 +74,122 @@ impl Reactor {
             return Ok(true);
         }
         Err(over_limit())
+    }
+
+    /// Delete the receipts of jobs that finished before the retention time.
+    /// The operations stay in the log, which also recognizes a repeated
+    /// action. A batch keeps its receipts until all its jobs finished, because
+    /// a waiting job reads the receipts that it depends on.
+    pub async fn prune_receipts(&self, stop: impl Fn() -> bool) -> Result<usize> {
+        let Some(retention) = self.config().job_retention else {
+            return Ok(0);
+        };
+        let now = parse_millis(&timestamp())?;
+        let cutoff = now.saturating_sub(i64::try_from(retention.as_millis())?);
+        // Only one admission adds jobs to a batch, so this set cannot grow.
+        let unfinished = self.unfinished_batches().await?;
+        let mut removed = 0;
+        let mut after: Option<String> = None;
+        let mut conflicts = 0;
+        loop {
+            if stop() {
+                return Ok(removed);
+            }
+            let page = self.store().scan(JOB, "", after.as_deref(), 256).await?;
+            let last = page.last().map(|row| row.key.clone());
+            let mut done = last.is_none();
+            let mut batch = Commit::default();
+            let mut releases = BTreeMap::<String, usize>::new();
+            let mut count = 0;
+            for row in page {
+                let job: Job = serde_json::from_value(row.value)?;
+                // Job ids sort by admission, and no job finishes before that.
+                if parse_millis(&job.created_at)? > cutoff {
+                    done = true;
+                    break;
+                }
+                let Some(completed) = &job.completed_at else {
+                    continue;
+                };
+                if !matches!(job.status, JobStatus::ReadReady | JobStatus::Failed)
+                    || parse_millis(completed)? > cutoff
+                    || unfinished.contains(&job.meta.batch_id)
+                {
+                    continue;
+                }
+                if job.meta.batch_job_ids.is_empty() {
+                    *releases.entry(job.meta.batch_id).or_default() += 1;
+                }
+                batch
+                    .guard(JOB, &row.key, row.revision)
+                    .delete(JOB, &row.key);
+                count += 1;
+            }
+            if count > 0 {
+                let committed = async {
+                    self.release_batches(releases, &mut batch).await?;
+                    self.store().commit(batch).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                match committed.await {
+                    // A purge removed one of them. Read the page again.
+                    Err(e) if conflict(&e) && conflicts < MAX_TRIES => {
+                        conflicts += 1;
+                        continue;
+                    }
+                    result => result?,
+                }
+                removed += count;
+            }
+            if done {
+                return Ok(removed);
+            }
+            after = last;
+        }
+    }
+
+    async fn unfinished_batches(&self) -> Result<BTreeSet<String>> {
+        let mut batches = BTreeSet::new();
+        for namespace in [INPUT, PROJECT] {
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .store()
+                    .scan(namespace, "", after.as_deref(), 256)
+                    .await?;
+                let Some(last) = page.last() else { break };
+                after = Some(last.key.clone());
+                let ids: Vec<_> = page.iter().map(|row| row.key.as_str()).collect();
+                for row in self.store().lookup(JOB, &ids).await? {
+                    let job: Job = serde_json::from_value(row.value)?;
+                    batches.insert(job.meta.batch_id);
+                }
+            }
+        }
+        Ok(batches)
+    }
+
+    /// Count deleted receipts down in the shared list of their batch, and
+    /// delete the list with the last one.
+    pub(crate) async fn release_batches(
+        &self,
+        releases: BTreeMap<String, usize>,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        for (id, removed) in releases {
+            let (revision, index) = self.record::<BatchIndex>(BATCH, &id).await?;
+            // A cleanup or a purge that ran in between released the same jobs.
+            // The caller reads them again.
+            let raced = || StoreError::Conflict(format!("batch {id} was released"));
+            let mut index = index.ok_or_else(raced)?;
+            index.remaining = index.remaining.checked_sub(removed).ok_or_else(raced)?;
+            batch.guard(BATCH, &id, revision);
+            if index.remaining == 0 {
+                batch.delete(BATCH, &id);
+            } else {
+                batch.put(BATCH, &id, json!(index));
+            }
+        }
+        Ok(())
     }
 }

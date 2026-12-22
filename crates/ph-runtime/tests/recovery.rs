@@ -89,3 +89,35 @@ async fn profile_is_persistent_in_sqlite_and_mismatch_releases_the_lease() -> Re
     reopened.close().await?;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_open_runtime_deletes_expired_job_receipts() -> Result<()> {
+    for (days, left) in [(3, 1), (0, 2)] {
+        let mut cfg = Config::in_memory();
+        cfg.job_retention_days = days;
+        let runtime = Runtime::open(cfg).await?;
+        runtime
+            .client
+            .create_named(ph_examples::SPRINT, "Old")
+            .await?;
+        // Move the first receipt four days back.
+        let store = runtime.store();
+        let row = store.scan("reactor.job", "", None, 1).await?.remove(0);
+        let time = ph_wire::parse_millis(&ph_wire::timestamp())? - 4 * 24 * 60 * 60 * 1000;
+        let mut job = row.value;
+        job["createdAt"] = json!(ph_wire::millis_iso(time)?);
+        job["completedAt"] = job["createdAt"].clone();
+        let mut batch = Commit::default();
+        batch.put("reactor.job", &row.key, job);
+        store.commit(batch).await?;
+        runtime
+            .client
+            .create_named(ph_examples::SPRINT, "New")
+            .await?;
+        assert_eq!(store.scan("reactor.job", "", None, 9).await?.len(), 2);
+        tokio::time::sleep(Duration::from_secs(65)).await;
+        assert_eq!(store.scan("reactor.job", "", None, 9).await?.len(), left);
+        runtime.close().await?;
+    }
+    Ok(())
+}

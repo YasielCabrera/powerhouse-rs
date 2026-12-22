@@ -294,6 +294,12 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     if let Some(limit) = positive(read, "MAX_SKIP_THRESHOLD")? {
         config.node.max_rewind = Some(limit.try_into()?);
     }
+    if let Some(days) = read("PH_JOB_RETENTION_DAYS") {
+        config.node.job_retention_days = days
+            .trim()
+            .parse()
+            .context("PH_JOB_RETENTION_DAYS must be a number of days, or 0")?;
+    }
     if let Some(raw) = read("PH_KEYFRAMES") {
         config.node.keyframes =
             serde_json::from_str(&raw).context("PH_KEYFRAMES must hold keyframe settings")?;

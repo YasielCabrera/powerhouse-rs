@@ -102,6 +102,9 @@ pub struct Config {
     pub projection_worker: bool,
     pub read_timeout: Duration,
     pub withhold_uninitialized: bool,
+    /// How long `prune_receipts` keeps the receipt of a finished job. `None`
+    /// keeps every receipt.
+    pub job_retention: Option<Duration>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -117,6 +120,7 @@ impl Default for Config {
             projection_worker: false,
             read_timeout: Duration::from_secs(30),
             withhold_uninitialized: false,
+            job_retention: Some(Duration::from_secs(7 * 24 * 60 * 60)),
         }
     }
 }

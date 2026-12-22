@@ -187,9 +187,13 @@ impl View {
     }
 
     pub async fn wait_for_job(&self, id: &str) -> Result<Job> {
-        self.job(id).await?.context("JobNotFoundError")?;
+        self.job(id)
+            .await?
+            .with_context(|| crate::jobs::unknown(id))?;
         self.reactor.handle(id).await?.wait_status(true).await?;
-        self.job(id).await?.context("JobNotFoundError")
+        self.job(id)
+            .await?
+            .with_context(|| crate::jobs::unknown(id))
     }
 
     /// Evaluate all candidates with one policy, state and membership view.

@@ -57,7 +57,7 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.view` | The state that readers get | Yes, by `rebuild` |
 | `reactor.group` | The members of a group after each change | Yes, by `rebuild` |
 | `reactor.keyframe` | State, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
-| `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No |
+| `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 
 An edit in the `global` or `local` scope continues from the checkpoint in the head. A late action, an undo, a change in another scope, a group, a document that refers to one and a document with a model upgrade need a replay of the complete log.
 

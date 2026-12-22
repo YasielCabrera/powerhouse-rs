@@ -38,3 +38,4 @@ postgres = ["dep:ph-store-pg"]
 quickjs = ["ph-packages/quickjs"]
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

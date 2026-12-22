@@ -289,8 +289,8 @@ enum Command {
     },
     Channels,
     Rebuild,
-    /// Make the store smaller: convert the records of earlier versions. You
-    /// can stop it and run it again.
+    /// Make the store smaller: convert the records of earlier versions and
+    /// delete expired job receipts. You can stop it and run it again.
     Compact,
     /// Inspect, retry or replay the processors of a stopped server.
     #[command(subcommand)]

@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The key pair that signs for this process, in place of the stored key.
@@ -95,6 +95,8 @@ pub struct Config {
     /// Refuse a late edit that would reorder more operations than this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rewind: Option<usize>,
+    /// Days to keep the receipt of a finished job. 0 keeps every receipt.
+    pub job_retention_days: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -130,6 +132,7 @@ impl Default for Config {
             postgres_connections: None,
             postgres_acquire_timeout_ms: None,
             max_rewind: None,
+            job_retention_days: 7,
         }
     }
 }
@@ -341,6 +344,44 @@ pub struct Runtime {
     pub config: Config,
     owner: owner::Owner,
     session: CancellationToken,
+    cleanup: Cleanup,
+}
+
+/// Deletes expired job receipts while the runtime is open. Dropping it asks
+/// the task to stop before the next commit, never inside one.
+struct Cleanup {
+    task: tokio::task::JoinHandle<()>,
+    stop: CancellationToken,
+}
+impl Cleanup {
+    const FIRST: Duration = Duration::from_secs(60);
+    const INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+    fn start(reactor: Reactor, session: &CancellationToken) -> Self {
+        let stop = session.child_token();
+        let stopped = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut wait = Self::FIRST;
+            while stopped
+                .run_until_cancelled(tokio::time::sleep(wait))
+                .await
+                .is_some()
+            {
+                match reactor.prune_receipts(|| stopped.is_cancelled()).await {
+                    Ok(0) => {}
+                    Ok(count) => tracing::debug!(count, "deleted expired job receipts"),
+                    Err(e) => tracing::warn!("expired job receipts were not deleted: {e:#}"),
+                }
+                wait = Self::INTERVAL;
+            }
+        });
+        Self { task, stop }
+    }
+}
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 impl Runtime {
     pub async fn open(config: Config) -> Result<Self> {
@@ -358,8 +399,9 @@ impl Runtime {
     pub fn bearer(&self, duration: u64, audience: Option<&str>) -> Result<String> {
         self.token_provider(duration, audience.map(str::to_owned))()
     }
-    pub async fn close(self) -> Result<()> {
+    pub async fn close(mut self) -> Result<()> {
         self.session.cancel();
+        let _ = (&mut self.cleanup.task).await;
         let drained = self.reactor().recover().await;
         let released = self.owner.close().await;
         drained?;
@@ -452,6 +494,8 @@ impl Builder {
             if let Some(limit) = cfg.max_rewind {
                 settings.max_rewind = limit;
             }
+            settings.job_retention = (cfg.job_retention_days > 0)
+                .then(|| Duration::from_secs(u64::from(cfg.job_retention_days) * 24 * 60 * 60));
             settings.withhold_uninitialized |= cfg.withhold_uninitialized;
             let trust = authority::Trust {
                 local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
@@ -491,6 +535,7 @@ impl Builder {
             }
         };
         Ok(Runtime {
+            cleanup: Cleanup::start(client.reactor().clone(), &session),
             owner,
             session,
             client,

@@ -246,13 +246,20 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 
 The operation log keeps every signed operation. The records beside it stay small: the record of the current state follows the size of the document, not the number of edits. Only a rename, a change of folders and a move in a drive add a few bytes for good, because the listing of a drive needs their times. The state is also saved after every 10 operations of a scope, so that a read of an old version need not start at the first operation. For documents with a large state, set a longer `interval` or a limit `keep` in `node.keyframes`. The defaults are those of TypeScript, which keeps all saved states.
 
-**After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run:
+**The receipt of a finished job is deleted after 7 days.** Set another number of days with `node.jobRetentionDays` or `PH_JOB_RETENTION_DAYS`. `0` keeps every receipt. A server looks for expired receipts one minute after it starts and then every hour. Connect uses the default.
+
+- A job that still waits or runs keeps its receipt, and so do the other jobs of its batch.
+- A repeated action is still recognized after its receipt is gone, because its ID is in the operation log.
+- `waitForJob` fails at once for a deleted receipt. `jobStatus` gives the status `FAILED` with "Job not found", the same answer as for a job that never existed.
+- A small marker without contents stays in the database for each deleted receipt.
+
+**After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state, and it kept every receipt. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run:
 
 ```sh
 ph-rs --switchboard-config team.json compact
 ```
 
-The command converts the old records and gives the free space back to the file system. It never changes the operation log. You can stop it at any time and run it again. After a forced stop, first wait 30 seconds, until the lease of the stopped process ends. It reports what it changed, and the size of the database before and after. When the database is busy or cannot give space back, `message` tells what to do. A large PostgreSQL table takes longer than the limit of 10 seconds. The database then reuses the free space, and `message` names the statement that makes the table smaller. A Hypercore store is append-only, so its directory does not become smaller. Connect converts the store in the browser by itself, one minute after it starts.
+The command converts the old records, deletes expired receipts and gives the free space back to the file system. It never changes the operation log. You can stop it at any time and run it again. After a forced stop, first wait 30 seconds, until the lease of the stopped process ends. It reports what it changed, and the size of the database before and after. When the database is busy or cannot give space back, `message` tells what to do. A large PostgreSQL table takes longer than the limit of 10 seconds. The database then reuses the free space, and `message` names the statement that makes the table smaller. A Hypercore store is append-only, so its directory does not become smaller. Connect converts the store in the browser by itself, one minute after it starts.
 
 **An earlier version cannot open the store any more** after the new version wrote to it or compacted it. It stops with ``missing field `bindings` ``. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
