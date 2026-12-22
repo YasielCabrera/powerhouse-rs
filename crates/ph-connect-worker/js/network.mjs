@@ -42,6 +42,7 @@ export class Network {
     this.schedule();
   }
   schedule() {
+    this.files.resume();
     this.ports.resume();
     if (this.timer || this.host.locked || this.host.options.autoSync === false)
       return;
@@ -72,6 +73,7 @@ export class Network {
     clearInterval(this.timer);
     this.timer = null;
     await Promise.allSettled(this.active.values());
+    await this.files.settled();
   }
   async save() {
     const data = [...this.entries.values()]
@@ -314,10 +316,12 @@ export class Network {
         if (entry.local) return this.ports.remove(entry);
         this.retiring.add(entry);
         try {
+          // The exchange can wait for a large file.
+          await this.files.cancel(entry);
           await this.active.get(entry.name)?.catch(() => {});
+          await this.files.cancel(entry);
           await call("remove", [entry.id]);
           this.entries.delete(entry.name);
-          this.files.reports.delete(entry.id);
           return await this.save();
         } finally {
           this.retiring.delete(entry);

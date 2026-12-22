@@ -239,6 +239,7 @@ impl WorkerReactor {
         document_drive: bool,
         protocol: Option<String>,
         running: Option<String>,
+        max_attachment_bytes: Option<f64>,
     ) -> std::result::Result<WorkerReactor, JsValue> {
         let mut key = key;
         let result = async {
@@ -263,6 +264,12 @@ impl WorkerReactor {
                 running.into_iter().map(|m| (m.id, m.version)).collect(),
             )
             .await
+            .map(|mut open| {
+                if let Some(limit) = max_attachment_bytes {
+                    open.service.max_attachment_bytes = limit as u64;
+                }
+                open
+            })
         }
         .await;
         key.fill(0);

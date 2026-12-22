@@ -1,12 +1,24 @@
 use anyhow::Result;
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::Path,
+    http::StatusCode,
+    routing::{get, post, put},
+};
 use bytes::Bytes;
+use futures::{StreamExt, stream};
 use ph_api::{Host, serve_router};
 use ph_attachments::*;
 use ph_examples::files;
 use ph_identity::{AppKey, Claims};
 use ph_sdk::{Action, Client, Reactor, Registry, Subject};
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Notify;
 
 fn app() -> Result<Client> {
     let mut models = Registry::new();
@@ -204,4 +216,84 @@ async fn streamed_replication_eviction_and_revocation() -> Result<()> {
         404
     );
     server.stop().await
+}
+
+#[tokio::test]
+async fn an_upload_that_moves_keeps_its_reservation() -> Result<()> {
+    let mut service = Service::memory(app()?.reactor().clone());
+    service.ttl_seconds = 5;
+    let user = Subject::default();
+    let options = Options::new("slow.txt", "text/plain");
+    let id = service.reserve(&user, options).await?.reservation_id;
+    let blocks = stream::iter(0..14).then(|_| async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(Bytes::from_static(b"block"))
+    });
+    let sweep = async {
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            service.sweep().await?;
+        }
+        Ok(())
+    };
+    let (upload, ()) = tokio::try_join!(service.upload(&user, &id, blocks), sweep)?;
+    assert_eq!(upload.header.size_bytes, 70);
+    assert!(service.reservation(&user, &id).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_peer_transfer_ends_when_it_stalls_and_not_when_it_is_slow() -> Result<()> {
+    const BLOCK: &[u8] = b"block";
+    let blocks = |count: usize| {
+        stream::iter(0..count).then(|_| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok::<_, std::io::Error>(BLOCK)
+        })
+    };
+    let slow = hash(&BLOCK.repeat(12));
+    let stuck = hash(b"stuck");
+    let answer = {
+        let slow = slow.clone();
+        move |Path(hash): Path<String>| async move {
+            let metadata = json!({"fileName":"a","mimeType":"text/plain","sizeBytes":60,
+                "createdAtUtc":"2026-01-01T00:00:00.000Z"});
+            let body = match hash == slow {
+                true => Body::from_stream(blocks(12)),
+                false => Body::from_stream(blocks(1).chain(stream::pending())),
+            };
+            ([("attachment-metadata", metadata.to_string())], body)
+        }
+    };
+    let cancelled = Arc::new(Notify::new());
+    let cancel = cancelled.clone();
+    let reserve = |Json(options): Json<Options>| async move {
+        let reference = reference(&options.client_hash.unwrap()).unwrap();
+        let answer = json!({"reservationId":"one","ref":reference});
+        (StatusCode::CREATED, Json(answer))
+    };
+    let routes = Router::new()
+        .route("/attachments/{hash}", get(answer))
+        .route("/attachments/reservations", post(reserve))
+        .route(
+            "/attachments/reservations/{id}",
+            put(std::future::pending::<()>).delete(async move || cancel.notify_one()),
+        );
+    let server = serve_router(routes, "127.0.0.1:0".parse()?).await?;
+    let limit = Duration::from_secs(2);
+    let remote = Remote::new(&format!("http://{}", server.address))?.stall_limit(limit);
+    let cache = Service::memory(app()?.reactor().clone());
+    let user = Subject::default();
+    let started = Instant::now();
+    let stored = remote.pull(&cache, &user, "document", &slow).await?;
+    assert!(matches!(stored, Fetch::Stored(_)));
+    assert!(started.elapsed() > limit);
+    let error = remote.pull(&cache, &user, "document", &stuck).await;
+    assert!(error.unwrap_err().to_string().contains("stalled"));
+
+    // The peer never answers this upload. It gets its reservation back.
+    let error = remote.push(&cache, &slow).await.unwrap_err();
+    assert!(error.to_string().contains("stalled"), "{error:#}");
+    tokio::time::timeout(limit, cancelled.notified()).await?;
+    Ok(())
 }
