@@ -130,11 +130,8 @@ pub struct Host {
     /// Only an operator's explicit choice for this start may set it.
     pub confirm_open: bool,
     pub shutdown: ph_sdk::CancellationToken,
-    pub origins: Vec<String>,
     pub prefix: String,
-    pub public_origin: Option<String>,
-    /// Only enable behind a proxy which overwrites the forwarded headers.
-    pub trust_forwarded_headers: bool,
+    pub trust: crate::Trust,
     pub limits: Arc<crate::Limits>,
     /// Ends a query or mutation on a WebSocket or an event stream. The HTTP
     /// server applies the same time to ordinary requests itself.
@@ -172,10 +169,8 @@ impl Host {
             access_gate: None,
             confirm_open: false,
             shutdown: ph_sdk::CancellationToken::new(),
-            origins: vec![],
             prefix: String::new(),
-            public_origin: None,
-            trust_forwarded_headers: false,
+            trust: Default::default(),
             limits: Default::default(),
             request_timeout: None,
             callers: Default::default(),

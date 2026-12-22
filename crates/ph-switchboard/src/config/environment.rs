@@ -214,6 +214,12 @@ pub(super) fn renown(read: Read<'_>) -> Result<(Option<String>, Option<String>)>
     }
 }
 
+/// A list with commas between its items.
+fn items(list: &str) -> Vec<String> {
+    let items = list.split(',').map(str::trim);
+    items.filter(|v| !v.is_empty()).map(str::to_owned).collect()
+}
+
 fn positive(read: Read<'_>, name: &str) -> Result<Option<u64>> {
     read(name)
         .map(|raw| {
@@ -258,11 +264,7 @@ fn workflow_limits(limits: &mut ph_workflow::Limits, read: Read<'_>) -> Result<(
         limits.worker_memory_mb = Some(mb.try_into()?);
     }
     if let Some(list) = read("PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES") {
-        limits.allow_addresses = list
-            .split(',')
-            .map(|entry| entry.trim().to_owned())
-            .filter(|entry| !entry.is_empty())
-            .collect();
+        limits.allow_addresses = items(&list);
     }
     if let Some(days) = read("PH_WORKFLOWS_RUN_RETENTION_DAYS") {
         limits.retention_days = match days.trim().to_ascii_lowercase().as_str() {
@@ -360,6 +362,17 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
         let origin = with_scheme(&value);
         check_origin(name, &origin)?;
         config.server.public_url = Some(origin);
+    }
+    for (name, list) in [
+        ("PH_SWITCHBOARD_ORIGINS", &mut config.server.origins),
+        (
+            "PH_SWITCHBOARD_ALLOWED_HOSTS",
+            &mut config.server.allowed_hosts,
+        ),
+    ] {
+        if let Some(value) = read(name) {
+            *list = items(&value);
+        }
     }
     if let Some(calls) = positive(read, "PH_INSPECTION_CALLS_PER_MINUTE")? {
         config.server.inspection_calls_per_minute = calls.try_into()?;

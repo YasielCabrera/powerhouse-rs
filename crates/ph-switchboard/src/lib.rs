@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     extract::Request,
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
 };
@@ -42,7 +42,6 @@ pub use ph_secrets as secrets;
 pub use ph_workflow as workflow;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tower_http::cors::CorsLayer;
 
 /// Write the log to stderr. `RUST_LOG` selects levels per module, `LOG_LEVEL`
 /// is the TypeScript name, and `default` applies when neither is set.
@@ -426,10 +425,8 @@ impl Installation {
                 },
             )?));
         }
-        host.origins = config.server.origins.clone();
+        host.trust = config.trust()?;
         host.prefix = config.server.prefix.clone();
-        host.public_origin = config.server.public_url.clone();
-        host.trust_forwarded_headers = config.server.trust_forwarded_headers;
         host.limits = Arc::new(config.server.limits.clone());
         host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
         let hooks = package_http::WebhookStore::new(&host);
@@ -465,10 +462,8 @@ impl Installation {
                 None
             };
             if let Some(signer) = signer {
-                let root =
-                    config.server.public_url.as_ref().map(|base| {
-                        format!("{}{}/", base.trim_end_matches('/'), config.server.prefix)
-                    });
+                let public = host.trust.public();
+                let root = public.map(|base| format!("{base}{}/", config.server.prefix));
                 routes = routes.signed(signer, root.as_deref())?;
             }
             host.provide(
@@ -556,8 +551,7 @@ impl Installation {
             let mut setup = workflow::Builder::new(reactor.store().clone())
                 .secrets(vault.clone())
                 .limits(limits);
-            if let Some(origin) = &host.public_origin {
-                let origin = origin.trim_end_matches('/');
+            if let Some(origin) = host.trust.public() {
                 setup = setup.public_url(&format!("{origin}{}", config.server.prefix))?;
             }
             if let Some(attachments) = &cache {
@@ -587,7 +581,7 @@ impl Installation {
                         settings.clone(),
                         reactor.store().clone(),
                         vault.clone(),
-                        host.public_origin.as_deref(),
+                        host.trust.public(),
                         &config.server.prefix,
                     )
                     .await?,
@@ -610,7 +604,7 @@ impl Installation {
                         Some(runtime.account.address.clone()),
                         runtime.key.did().to_owned(),
                     )),
-                    public_url: host.public_origin.clone(),
+                    public_url: host.trust.public().map(str::to_owned),
                     prefix: config.server.prefix.clone(),
                 },
             )))?;
@@ -869,33 +863,7 @@ impl Installation {
                 result
             }
         }));
-        if !config.server.origins.is_empty() {
-            let origins = config
-                .server
-                .origins
-                .iter()
-                .map(|v| v.parse::<HeaderValue>())
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            router = router.layer(
-                CorsLayer::new()
-                    .allow_origin(origins)
-                    .allow_methods([
-                        Method::GET,
-                        Method::HEAD,
-                        Method::POST,
-                        Method::DELETE,
-                        Method::PUT,
-                        Method::PATCH,
-                    ])
-                    .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
-                    .expose_headers([
-                        header::CONTENT_DISPOSITION,
-                        header::RETRY_AFTER,
-                        header::HeaderName::from_static("attachment-metadata"),
-                        header::HeaderName::from_static("attachment-pending"),
-                    ]),
-            );
-        }
+        router = host.trust.protect(router);
         if !config.server.prefix.is_empty() {
             router = Router::new().nest(&config.server.prefix, router);
         }
@@ -1033,6 +1001,12 @@ impl App {
             "models":self.runtime.reactor().registry().iter().map(|m|json!({"id":m.id(),"version":m.version()})).collect::<Vec<_>>()})
     }
     pub async fn start(mut self) -> Result<Switchboard> {
+        if !self.api.host.trust.is_shared() {
+            // `ph-rs` shows warnings only.
+            tracing::warn!(
+                "Web pages from another origin cannot use this server. To allow them, list their origins in server.origins or PH_SWITCHBOARD_ORIGINS."
+            );
+        }
         let starting = async {
             self.services.activate().await?;
             api::serve_with(

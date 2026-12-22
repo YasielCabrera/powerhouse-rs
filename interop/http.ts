@@ -13,6 +13,8 @@ export async function Routes({ http }: { http: IHttpScope }) {
         url: route.url,
         route: ctx.params.id,
         origin: ctx.transport.baseUrl,
+        request: req.url,
+        team: req.headers.get("x-team"),
         actor: ctx.user?.address ?? null,
         secret: req.headers.get("authorization"),
       }),

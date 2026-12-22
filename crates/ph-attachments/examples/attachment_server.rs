@@ -45,8 +45,9 @@ async fn main() -> Result<()> {
         DownloadSigner::new("example-attachment-key-for-test-only")?,
         None,
     )?;
+    let router = ph_api::router(api).merge(ph_attachments::router(config));
     let server = serve_router(
-        ph_api::router(api).merge(ph_attachments::router(config)),
+        ph_api::Trust::default().protect(router),
         "127.0.0.1:0".parse()?,
     )
     .await?;

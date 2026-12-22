@@ -212,7 +212,7 @@ impl Connection {
                 json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,
             "export":entry.export,"options":entry.options,"approvedSources":approved,
             "package":entry.package.as_ref().map(|p|&p.name),"prefix":host.map(|h|&h.prefix),
-            "key":host.map(|h|h.reactor.identity().did()),"publicOrigin":host.and_then(|h|h.public_origin.as_deref())}),
+            "key":host.map(|h|h.reactor.identity().did()),"publicOrigin":host.and_then(|h|h.trust.public())}),
                 setup.as_ref(),
                 false,None,
             )

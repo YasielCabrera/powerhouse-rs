@@ -6287,7 +6287,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",

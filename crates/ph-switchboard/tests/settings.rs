@@ -338,3 +338,20 @@ async fn a_missing_settings_file_does_not_open_a_protected_store() -> Result<()>
     assert!(serde_json::from_value::<Config>(setting).is_err());
     Ok(())
 }
+
+#[test]
+fn a_server_that_no_other_page_can_use_says_so() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let line = "Web pages from another origin cannot use this server";
+    for (env, told) in [
+        (&[][..], 1),
+        (&[("LOG_LEVEL", "warn")], 1),
+        (&[("PH_SWITCHBOARD_ORIGINS", "http://localhost:3000")], 0),
+        (&[("PH_SWITCHBOARD_ORIGINS", "*")], 0),
+    ] {
+        let log = Server::start(folder.path(), &[], env)?.log()?;
+        assert_eq!(log.matches(line).count(), told, "{log}");
+        ensure!(told == 0 || log.contains("PH_SWITCHBOARD_ORIGINS"));
+    }
+    Ok(())
+}

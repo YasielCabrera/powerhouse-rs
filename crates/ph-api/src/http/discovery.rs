@@ -1,55 +1,6 @@
 //! The first request made when someone opens a shared drive link.
 use super::*;
-use axum::http::uri::Authority;
 use ph_sdk::DocumentKey;
-
-fn endpoint(api: &Api, headers: &HeaderMap) -> Option<String> {
-    let host = &api.host;
-    if let Some(origin) = &host.public_origin {
-        return Some(format!(
-            "{}{}/graphql/r",
-            origin.trim_end_matches('/'),
-            host.prefix
-        ));
-    }
-    let forwarded = |key: &str| -> Option<&str> {
-        if !host.trust_forwarded_headers {
-            return None;
-        }
-        Some(headers.get(key)?.to_str().ok()?.split(',').next()?.trim())
-    };
-    let proto = forwarded("x-forwarded-proto").unwrap_or("http");
-    if !matches!(proto, "https" | "http") {
-        return None;
-    }
-    let authority = forwarded("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST)?.to_str().ok())?
-        .parse::<Authority>()
-        .ok()?;
-    if authority.as_str().contains('@') || authority.host().is_empty() {
-        return None;
-    }
-    let prefix = forwarded("x-forwarded-prefix")
-        .unwrap_or("")
-        .trim_end_matches('/');
-    if !prefix.is_empty()
-        && (!prefix.starts_with('/')
-            || prefix.split('/').skip(1).any(|part| {
-                part.is_empty()
-                    || part == "."
-                    || part == ".."
-                    || !part.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~')
-                    })
-            }))
-    {
-        return None;
-    }
-    Some(format!(
-        "{proto}://{authority}{prefix}{}/graphql/r",
-        host.prefix
-    ))
-}
 
 pub(super) async fn drive(
     State(api): State<Api>,
@@ -69,9 +20,15 @@ pub(super) async fn drive(
     let Ok(Some(document)) = ctx.get(&DocumentKey::main(drive)).await else {
         return deny(StatusCode::NOT_FOUND, "Drive not found");
     };
-    let Some(url) = endpoint(&api, &headers) else {
+    let Some(address) = api.host.trust.address(&headers) else {
         return deny(StatusCode::BAD_REQUEST, "Invalid host");
     };
+    let url = format!(
+        "{}{}{}/graphql/r",
+        address.origin(),
+        address.prefix,
+        api.host.prefix
+    );
     let global = &document.state["global"];
     let name = global["name"]
         .as_str()

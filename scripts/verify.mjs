@@ -405,6 +405,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " page of another origin",
+      node,
+      ["interop/cross-origin.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " wallet session",
       node,
       ["crates/ph-connect-worker/tests/protected.mjs"],

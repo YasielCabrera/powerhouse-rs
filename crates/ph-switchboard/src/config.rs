@@ -177,7 +177,11 @@ pub struct ServerConfig {
     pub allow_public_open: bool,
     pub public_url: Option<String>,
     pub trust_forwarded_headers: bool,
+    /// Origins of the web pages that can use this server, or `*` for all.
     pub origins: Vec<String>,
+    /// More host names that requests can use, or `*` for all. See
+    /// [`Config::trust`].
+    pub allowed_hosts: Vec<String>,
     pub model_graphs: bool,
     /// Serve drives as paged trees at `/graphql/reactor-drive-nodes`.
     pub drive_nodes: bool,
@@ -204,6 +208,7 @@ impl Default for ServerConfig {
             public_url: None,
             trust_forwarded_headers: false,
             origins: vec![],
+            allowed_hosts: vec![],
             model_graphs: true,
             drive_nodes: false,
             metrics: true,
@@ -412,6 +417,43 @@ impl Config {
     pub fn address(&self) -> SocketAddr {
         SocketAddr::new(self.server.host, self.server.port)
     }
+    /// Which addresses, browsers and proxies this server trusts. A page that
+    /// points its own name at a loopback address or at an OPEN server could
+    /// act as its user, so those servers accept only names they know. Behind
+    /// a sign-in on a network address such a page has the rights of a caller
+    /// without a token, and the names of the network are unknown here.
+    pub fn trust(&self) -> Result<ph_api::Trust> {
+        let s = &self.server;
+        let mut trust = ph_api::Trust::default().forwarded_headers(s.trust_forwarded_headers);
+        if let Some(origin) = &s.public_url {
+            trust = trust
+                .public_origin(origin)
+                .context("invalid server.publicUrl")?;
+        }
+        for origin in &s.origins {
+            trust = trust.allow_origin(origin).with_context(|| {
+                format!("server.origins has {origin:?}. Use origins such as https://app.example.org, or * alone")
+            })?;
+        }
+        let tools = self.mcp.iter().flat_map(|mcp| &mcp.allowed_hosts);
+        let hosts = s.allowed_hosts.iter().map(|v| ("server.allowedHosts", v));
+        for (setting, name) in hosts.chain(tools.map(|v| ("mcp.allowedHosts", v))) {
+            // MCP alone must not open the other routes to every name.
+            ensure!(
+                setting.starts_with("server") || name != ph_api::ANY,
+                "{setting} takes names. Leave it empty to follow server.allowedHosts"
+            );
+            trust = trust.allow_host(name).with_context(|| {
+                format!("{setting} has {name:?}. Use names such as docs.example.org")
+            })?;
+        }
+        let exposed =
+            s.host.is_loopback() || self.authorization.policy == AuthorizationPolicy::Open;
+        if !exposed && s.allowed_hosts.is_empty() {
+            trust = trust.allow_host(ph_api::ANY)?;
+        }
+        Ok(trust)
+    }
     pub fn drain(&self) -> Duration {
         Duration::from_secs(self.server.drain_seconds)
     }
@@ -550,18 +592,7 @@ impl Config {
         if let Some(base) = &s.public_url {
             check_origin("server.publicUrl", base)?;
         }
-        for origin in &s.origins {
-            let url = origin.parse::<axum::http::Uri>()?;
-            ensure!(
-                matches!(url.scheme_str(), Some("http" | "https"))
-                    && url.authority().is_some()
-                    && url.path() == "/"
-                    && url.query().is_none()
-                    && !origin.contains('@')
-                    && !origin.ends_with('/'),
-                "an origin must contain only scheme and authority"
-            );
-        }
+        self.trust()?;
         let a = &self.attachments;
         if let Some(settings) = &a.s3 {
             settings.validate(
