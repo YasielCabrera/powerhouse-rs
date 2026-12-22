@@ -37,7 +37,10 @@ export class Access extends BaseSubgraph {
       owner(id: String!): String!
     }
     type Mutation { write(id: String!): String! share(id: String!, address: String!): String! }
-    type Subscription { reads(id: String!): String! }
+    type Subscription {
+      reads(id: String!): String!
+      changes(id: String!): String!
+    }
   `);
   resolvers = {
     Query: {
@@ -140,6 +143,52 @@ export class Access extends BaseSubgraph {
           }
         },
       },
+      // Two callers follow the same document. Each event asks with the context
+      // of its own caller, and with the context of the other one.
+      changes: {
+        subscribe: async function* (
+          this: void,
+          _: unknown,
+          { id }: { id: string },
+          ctx: Context,
+        ) {
+          followers.push(ctx);
+          let events = 0;
+          let wake = () => {};
+          const clients = ctx.clients as any;
+          const off = clients.read.subscribe({ ids: [id] }, () => {
+            events++;
+            wake();
+          });
+          const report = async () => {
+            const other = followers.find((follower) => follower !== ctx);
+            const read = (of?: Context) =>
+              message(() => self().canReadDocument(id as never, of!));
+            return {
+              address: ctx.user?.address ?? null,
+              tenant: ctx.headers["x-tenant"],
+              name: await message(
+                async () => (await clients.read.get(id)).header.name,
+              ),
+              filter: await message(() => self().readableFilter(ctx).kind),
+              read: await read(ctx),
+              otherRead: other ? await read(other) : null,
+              events,
+            };
+          };
+          try {
+            yield { changes: JSON.stringify(await report()) };
+            for (;;) {
+              const seen = events;
+              while (events === seen)
+                await new Promise<void>((resolve) => (wake = resolve));
+              yield { changes: JSON.stringify(await report()) };
+            }
+          } finally {
+            off();
+          }
+        },
+      },
     },
   };
   override async onSetup() {
@@ -161,6 +210,7 @@ export class Access extends BaseSubgraph {
   }
 }
 let self: () => Access;
+const followers: Context[] = [];
 
 let db: IRelationalDb<Tables>;
 let kept: ReadableFilter | undefined;

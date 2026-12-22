@@ -513,6 +513,10 @@ impl Refusal {
         let code = "TIMEOUT";
         Self { code, message }
     }
+    pub(crate) fn too_many_subscriptions(message: String) -> Self {
+        let code = "TOO_MANY_SUBSCRIPTIONS";
+        Self { code, message }
+    }
     pub fn code(&self) -> &'static str {
         self.code
     }

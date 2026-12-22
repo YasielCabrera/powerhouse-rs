@@ -15,9 +15,10 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// The requests that run for the caller in their context.
-const CALLER_METHODS: [&str; 7] = [
+const CALLER_METHODS: [&str; 8] = [
     "resolve",
     "subscribe",
+    "live",
     "next",
     "notify",
     "http",
@@ -25,8 +26,26 @@ const CALLER_METHODS: [&str; 7] = [
     "webhookPolicy",
 ];
 
-type Packet = (Value, OwnedSemaphorePermit);
-type Routes = Arc<StdMutex<HashMap<u64, mpsc::Sender<Packet>>>>;
+/// The requests of open subscriptions. The server limits the subscriptions,
+/// and they must not take the places of other calls while they wait.
+const STREAM_METHODS: [&str; 6] = ["subscribe", "live", "next", "notify", "unsubscribe", "ping"];
+/// Other calls that one process runs at once.
+const MAX_CALLS: usize = 128;
+/// The least memory that a waiting service call counts for.
+const CALL_BYTES: usize = 2048;
+
+enum Packet {
+    Call(Value, OwnedSemaphorePermit),
+    /// A service call that found no memory to wait in.
+    Overflow,
+    Answer(Value),
+}
+struct Route {
+    packets: mpsc::UnboundedSender<Packet>,
+    stream: bool,
+}
+type Table = HashMap<u64, Route>;
+type Routes = Arc<StdMutex<Table>>;
 
 pub(super) struct Connection {
     owner: Option<String>,
@@ -38,16 +57,20 @@ pub(super) struct Connection {
     stop: CancellationToken,
     ended: CancellationToken,
     closing: AtomicBool,
+    /// How long a cancelled request may take to stop.
+    grace: Duration,
+    /// When the process last gave a sign of life to a subscription.
+    checked: Mutex<Option<tokio::time::Instant>>,
     /// Why the process ended, unless the host closed it.
     reason: Arc<OnceLock<String>>,
 }
 struct Reply<'a> {
     transport: &'a Connection,
     id: u64,
-    rx: mpsc::Receiver<Packet>,
+    rx: mpsc::UnboundedReceiver<Packet>,
 }
 
-fn lock(routes: &Routes) -> std::sync::MutexGuard<'_, HashMap<u64, mpsc::Sender<Packet>>> {
+fn lock(routes: &Routes) -> std::sync::MutexGuard<'_, Table> {
     routes.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -67,16 +90,28 @@ impl Drop for Reply<'_> {
             let _ = reason.set("it did not stop a call that the host ended".into());
             stop.cancel();
         };
-        if connection.writer.try_send(message).is_err() {
-            return retire();
-        }
+        // Many streams can end at once and fill the queue.
+        let waiting = match connection.writer.try_send(message) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(message)) => Some(message),
+            Err(mpsc::error::TrySendError::Closed(_)) => return retire(),
+        };
+        let writer = connection.writer.clone();
+        let grace = connection.grace;
         let routes = connection.routes.clone();
         let stop = connection.stop.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                let send = async {
+                    if let Some(message) = waiting {
+                        let _ = writer.send(message).await;
+                    }
+                    std::future::pending::<()>().await
+                };
                 tokio::select! {
                     _=stop.cancelled()=>{},
-                    _=tokio::time::sleep(Duration::from_millis(750))=>{
+                    _=send=>{},
+                    _=tokio::time::sleep(grace)=>{
                         if lock(&routes).contains_key(&id){retire()}
                     }
                 }
@@ -137,10 +172,6 @@ async fn read(
             length > 0 && frame.last() == Some(&b'\n'),
             "extension closed or exceeded response limit"
         );
-        let permit = queued
-            .clone()
-            .try_acquire_many_owned(length as u32)
-            .context("extension backlog limit")?;
         let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
         let id = packet["id"].as_u64().context("missing response id")?;
         if id == 0 {
@@ -151,15 +182,25 @@ async fn read(
         let tx = {
             let mut table = lock(&routes);
             if call {
-                table.get(&id).cloned()
+                table.get(&id).map(|route| route.packets.clone())
             } else {
-                table.remove(&id)
+                table.remove(&id).map(|route| route.packets)
             }
         }
         .context("unexpected extension response id")?;
-        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send((packet, permit)) {
-            bail!("extension sent too many concurrent callbacks");
-        }
+        // A request has one answer. It may have any number of calls at once,
+        // so only these share a limit, and only the request over it fails.
+        let packet = if call {
+            let size = length.max(CALL_BYTES) as u32;
+            match queued.clone().try_acquire_many_owned(size) {
+                Ok(permit) => Packet::Call(packet, permit),
+                Err(_) => Packet::Overflow,
+            }
+        } else {
+            Packet::Answer(packet)
+        };
+        // The host may have dropped the request.
+        let _ = tx.send(packet);
     }
 }
 
@@ -223,6 +264,15 @@ impl Connection {
             stop: stop.clone(),
             ended: ended.clone(),
             closing: AtomicBool::new(false),
+            // These kinds answer a cancelled request themselves, unless their
+            // code blocks. The end of the process would end all their streams.
+            // For the others the host ends the process, because the old call
+            // could still work while its next try runs.
+            grace: match entry.kind() {
+                "subgraph" | "plugin" => Duration::from_secs(3),
+                _ => Duration::from_millis(750),
+            },
+            checked: Mutex::new(None),
             reason: reason.clone(),
         });
         let session = Arc::downgrade(&data);
@@ -297,6 +347,19 @@ impl Connection {
             .context("extension disconnected")
     }
 
+    /// Ask the process for a sign of life. Its streams share one question.
+    pub(super) async fn check(&self, every: Duration) -> Result<()> {
+        let mut checked = self.checked.lock().await;
+        if checked.is_some_and(|at| at.elapsed() < every) {
+            return Ok(());
+        }
+        let pong = self
+            .exchange(json!({"method":"ping"}), None, false, None)
+            .await?;
+        ensure!(pong == true, "invalid subscription heartbeat");
+        *checked = Some(tokio::time::Instant::now());
+        Ok(())
+    }
     pub(super) async fn exchange(
         &self,
         request: Value,
@@ -348,7 +411,10 @@ impl Connection {
             ctx.valid()?
         }
         let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = mpsc::channel(512);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stream = STREAM_METHODS.contains(&method);
+        // It serves its stream for as long as the client listens.
+        let endless = method == "live";
         let permit = self
             .writer
             .reserve()
@@ -381,8 +447,12 @@ impl Connection {
         {
             let mut routes = lock(&self.routes);
             ensure!(self.alive(), "extension is closed");
-            ensure!(routes.len() < 128, "extension concurrency limit reached");
-            routes.insert(id, tx);
+            ensure!(
+                stream || routes.values().filter(|route| !route.stream).count() < MAX_CALLS,
+                "extension concurrency limit reached"
+            );
+            let packets = tx;
+            routes.insert(id, Route { packets, stream });
         }
         permit.send(frame);
         let mut reply = Reply {
@@ -403,8 +473,14 @@ impl Connection {
                     continue
                 }
             };
-            let Some((mut result, _budget)) = packet else {
-                break;
+            let (mut result, _budget) = match packet {
+                Some(Packet::Call(call, budget)) => (call, Some(budget)),
+                Some(Packet::Answer(answer)) => (answer, None),
+                Some(Packet::Overflow) => {
+                    let message = "too many service calls of this package wait at once";
+                    return Err(HandlerFailed(message.into()).into());
+                }
+                None => break,
             };
             if let Some(ctx) = context {
                 ctx.valid()?
@@ -425,7 +501,7 @@ impl Connection {
                 } else {
                     // TypeScript has no limit for checks, and a list asks
                     // once for each row. The deadline of the call applies.
-                    if method != "access.decide" {
+                    if method != "access.decide" && !endless {
                         calls += 1;
                     }
                     if calls > 4096 * rows {

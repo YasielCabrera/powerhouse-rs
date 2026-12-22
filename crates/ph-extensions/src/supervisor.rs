@@ -75,10 +75,10 @@ impl Supervisor {
                 if let Ok(mut v) = view.lock() {
                     v.running = false;
                 }
-                let failure = match result {
+                let (failure, error) = match result {
                     Ok(Ok(())) => break,
-                    Ok(Err(_)) => "failed",
-                    Err(_) => "panicked",
+                    Ok(Err(error)) => ("failed", format!("{error:#}")),
+                    Err(_) => ("panicked", String::new()),
                 };
                 if notify.is_cancelled() {
                     break;
@@ -92,7 +92,13 @@ impl Supervisor {
                 }
                 let backoff = Duration::from_millis(100_u64 << failures.min(8));
                 failures = failures.saturating_add(1);
-                tracing::warn!(task = task.name(), failure, ?backoff, "restarting worker");
+                tracing::warn!(
+                    task = task.name(),
+                    failure,
+                    error,
+                    ?backoff,
+                    "restarting worker"
+                );
                 tokio::select! {_=notify.cancelled()=>break,_=tokio::time::sleep(backoff)=>{}}
             }
         });

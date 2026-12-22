@@ -12,13 +12,65 @@ const pending = new Map();
 const active = new Map();
 const listeners = new Map();
 const subscriptions = new Map();
+function subscription(stream) {
+  if (!Number.isSafeInteger(stream))
+    throw new Error("Invalid subscription stream");
+  let slot = subscriptions.get(stream);
+  if (!slot) subscriptions.set(stream, (slot = {}));
+  return slot;
+}
 async function closeSubscription(stream) {
-  const active = subscriptions.get(stream);
+  const slot = subscriptions.get(stream);
   subscriptions.delete(stream);
   for (const [id, listener] of listeners)
     if (listener.stream === stream) listeners.delete(id);
-  active?.controller.abort();
-  await active?.iterator?.return?.();
+  slot?.controller?.abort();
+  const cleanup = async () => {
+    try {
+      await slot?.iterator?.return?.();
+    } catch (error) {
+      console.error(error);
+    }
+  };
+  // A generator that waits for something else ends later, or never.
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, 1000)));
+  await Promise.race([cleanup(), late]);
+  clearTimeout(timer);
+}
+/** The client or the server ended the request that a service call needs. */
+class RequestEnded extends Error {
+  constructor() {
+    super("No active request");
+  }
+}
+/**
+ * Run work with the rights of the current request, whoever calls it later. The
+ * streams of a package share its memory, so the listener of one stream can run
+ * inside a request of another caller. A stream has one scope for all of its
+ * time, so a callback does not need to wait for the calls that it starts.
+ */
+function owner() {
+  const own = local.getStore();
+  return (work) => {
+    const live = subscriptions.get(own.stream)?.scope;
+    const scope = live?.active ? live : own;
+    if (!scope.active) throw new RequestEnded();
+    return local.getStore() === scope ? work() : local.run(scope, work);
+  };
+}
+/** The same for a function in an answer. Code without a caller has no rights. */
+function answerOwner() {
+  return local.getStore()?.access?.caller ? owner() : (work) => work();
+}
+function bound(services, run) {
+  const members = Object.entries(services).map(([name, value]) => [
+    name,
+    typeof value === "function"
+      ? (...args) => run(() => value(...args))
+      : bound(value, run),
+  ]);
+  return Object.freeze(Object.fromEntries(members));
 }
 let sequence = 0,
   component,
@@ -35,6 +87,7 @@ function send(packet) {
   if (parentPort)
     return parentPort.postMessage({
       line,
+      id: packet.id,
       sync: packet.sync,
       call: packet.call,
     });
@@ -42,8 +95,9 @@ function send(packet) {
 }
 function synchronous(method, args) {
   const request = local.getStore();
-  if (!request?.active || !workerData?.replies)
-    throw new Error("No active model service");
+  if (!request?.active || request.controller.signal.aborted)
+    throw new RequestEnded();
+  if (!workerData?.replies) throw new Error("No active model service");
   const call = ++sequence;
   const wake = new Int32Array(workerData.shared);
   const expected = Atomics.load(wake, 0);
@@ -53,13 +107,14 @@ function synchronous(method, args) {
   const response = receiveMessageOnPort(workerData.replies)?.message;
   if (response?.id !== request.id || response.call !== call)
     throw new Error("Invalid model reply");
+  if (response.cancelled) throw new RequestEnded();
   if (response.error) throw new Error(response.error);
   return response.value;
 }
 function call(method, args = {}) {
   const request = local.getStore();
   if (!request?.active || request.controller.signal.aborted)
-    throw new Error("No active request");
+    throw new RequestEnded();
   const call = ++sequence;
   const entry = { id: request.id, method };
   const reply = new Promise((resolve, reject) =>
@@ -87,13 +142,12 @@ async function settled(answer) {
   }
 }
 async function paged(method, args) {
+  const run = answerOwner();
   const result = await call(method, args);
-  if (result.nextCursor)
-    result.next = () =>
-      paged(method, {
-        ...args,
-        paging: { ...result.options, cursor: result.nextCursor },
-      });
+  if (result.nextCursor) {
+    const paging = { ...result.options, cursor: result.nextCursor };
+    result.next = () => run(() => paged(method, { ...args, paging }));
+  }
   return result;
 }
 let modelRuntime;
@@ -147,13 +201,16 @@ async function modelAt(type, version) {
   return module;
 }
 async function modelPage(namespace, paging) {
+  const run = answerOwner();
   const page = await call("modulePage", { namespace, paging });
   const results = [];
   for (const [type, version] of page.results)
     results.push(await modelAt(type, version));
   if (page.nextCursor)
     page.next = () =>
-      modelPage(namespace, { ...page.options, cursor: page.nextCursor });
+      run(() =>
+        modelPage(namespace, { ...page.options, cursor: page.nextCursor }),
+      );
   return { ...page, results };
 }
 const read = {
@@ -163,10 +220,15 @@ const read = {
     const listener = ++sequence;
     synchronous("events.open", { listener, search: search ?? {}, view });
     listeners.set(listener, { callback, stream: local.getStore().stream });
+    const run = owner();
     return () => {
+      // The end of a stream closes its listeners, here and in the server.
       if (!listeners.delete(listener)) return;
-      if (local.getStore()?.live && local.getStore().active)
-        synchronous("events.close", { listener });
+      try {
+        run(() => synchronous("events.close", { listener }));
+      } catch (error) {
+        if (!(error instanceof RequestEnded)) throw error;
+      }
     };
   },
   drives: Object.freeze({
@@ -221,6 +283,7 @@ for (const direction of ["Incoming", "Outgoing"]) {
 }
 Object.freeze(read);
 async function handle(commit) {
+  const run = answerOwner();
   const receipt = await commit;
   return {
     jobId: receipt.jobId,
@@ -231,11 +294,13 @@ async function handle(commit) {
     written: Promise.resolve(receipt),
     readable: Promise.resolve(receipt),
     document: (view, signal) =>
-      read.get(
-        receipt.documentId,
-        { branch: receipt.branch, ...view },
-        signal,
-        receipt.token,
+      run(() =>
+        read.get(
+          receipt.documentId,
+          { branch: receipt.branch, ...view },
+          signal,
+          receipt.token,
+        ),
       ),
   };
 }
@@ -356,14 +421,24 @@ const write = Object.freeze({
   deleteDocuments: async (ids, propagate) =>
     Promise.all((await call("delete", { ids, propagate })).map(handle)),
 });
-const clients = Object.freeze({
-  read,
-  get write() {
-    if (!local.getStore()?.write)
-      throw new Error("FORBIDDEN: write client requires a mutation");
-    return write;
-  },
-});
+function writeClient() {
+  if (!local.getStore()?.write)
+    throw new Error("FORBIDDEN: write client requires a mutation");
+  return write;
+}
+/** The clients of `ctx`, with the rights of its caller only. */
+function callerClients() {
+  const run = owner();
+  let reads, writes;
+  return Object.freeze({
+    get read() {
+      return (reads ??= bound(read, run));
+    },
+    get write() {
+      return (writes ??= bound(run(writeClient), run));
+    },
+  });
+}
 function select(source, path) {
   let value = source;
   for (const part of path.split(".")) {
@@ -407,7 +482,10 @@ async function initialize(req) {
     return { ...describeGraph(graph, entry), http: httpInventory() };
   }
   if (["processor", "job"].includes(req.kind)) {
-    if (/^class\s/.test(Function.prototype.toString.call(component)))
+    if (
+      typeof component === "function" &&
+      /^class\s/.test(Function.prototype.toString.call(component))
+    )
       component = new component(config);
     await component.onSetup?.();
   }
@@ -439,7 +517,8 @@ async function dispatch({ request: q, user, write }) {
     case "notify": {
       const listener = listeners.get(q.listener);
       if (listener && listener.stream === q.stream)
-        await listener.callback(q.event);
+        // Services of the subgraph itself use the scope of this request.
+        await settled(listener.callback(q.event));
       return true;
     }
     case "piece":
@@ -488,15 +567,16 @@ async function dispatch({ request: q, user, write }) {
     case "unsubscribe":
       await closeSubscription(q.stream);
       return true;
+    case "live":
+      // The host ends this request with the stream.
+      subscription(q.stream).scope = local.getStore();
+      return new Promise(() => {});
     case "next": {
-      const subscription = subscriptions.get(q.stream);
-      if (!subscription?.iterator) throw new Error("No live subscription");
-      const { iterator, resolver, parameters, field } = subscription;
+      const slot = subscriptions.get(q.stream);
+      if (!slot?.iterator) throw new Error("No live subscription");
+      const { iterator, resolver, parameters, field } = slot;
       const { done, value } = await iterator.next();
-      if (done) {
-        subscriptions.delete(q.stream);
-        return { done: true };
-      }
+      if (done) return { done: true };
       const data = resolver.resolve
         ? await resolver.resolve(value, ...parameters)
         : (value?.[field] ?? value);
@@ -514,7 +594,7 @@ async function dispatch({ request: q, user, write }) {
       const ctx = refuseMembers(
         {
           user: user ?? undefined,
-          clients,
+          clients: callerClients(),
           headers: q.headers,
           signal: local.getStore().controller.signal,
         },
@@ -542,15 +622,14 @@ async function dispatch({ request: q, user, write }) {
       };
       const parameters = [f.arguments, ctx, info];
       if (q.method === "subscribe") {
-        if (!Number.isSafeInteger(q.stream) || subscriptions.has(q.stream))
-          throw new Error("Invalid subscription stream");
-        const slot = {
+        const slot = subscription(q.stream);
+        if (slot.controller) throw new Error("Invalid subscription stream");
+        Object.assign(slot, {
           controller: local.getStore().controller,
           resolver,
           parameters,
           field: f.field,
-        };
-        subscriptions.set(q.stream, slot);
+        });
         try {
           const source = await (resolver.subscribe ?? resolver)(
             f.parent,
@@ -629,7 +708,6 @@ input.on(parentPort ? "message" : "line", (packet) => {
   const scope = {
     id,
     stream: envelope.request.stream,
-    live: ["subscribe", "next", "notify"].includes(envelope.request.method),
     write: envelope.write,
     user: envelope.user,
     access: envelope.access,

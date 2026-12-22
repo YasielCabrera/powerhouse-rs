@@ -7,36 +7,7 @@ use ph_api::{Events, FieldRequest, Subgraph};
 use ph_processors::FactoryHost;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Duration};
-
-// A cancelled client drops its event stream, including a pending next().
-// Send the iterator a shutdown signal as well as cancelling the request so
-// an async generator can release its own subscriptions and run finally.
-struct LiveIterator {
-    worker: Option<Node>,
-    stream: u64,
-    attached: bool,
-}
-impl LiveIterator {
-    async fn close(worker: Node, stream: u64, attached: bool) -> Result<()> {
-        if attached {
-            worker
-                .request(json!({"method":"unsubscribe","stream":stream}), None, false)
-                .await?;
-            Ok(())
-        } else {
-            worker.close().await
-        }
-    }
-}
-impl Drop for LiveIterator {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(Self::close(worker, self.stream, self.attached));
-        }
-    }
-}
+use tracing::Instrument;
 
 #[derive(Clone)]
 pub struct NodeGraph {
@@ -104,51 +75,22 @@ impl Subgraph for NodeGraph {
     }
     async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
         let write = field.parent_type == "Mutation";
-        self.worker
-            .request(json!({"method":"resolve","field":field,"headers":**ctx.headers(),"pluginGraph":self.attached.then_some(&self.name)}), Some(ctx), write)
-            .await
+        let request = json!({"method":"resolve","field":field,"headers":**ctx.headers(),
+            "pluginGraph":self.attached.then_some(&self.name)});
+        let (worker, ctx) = (self.worker.clone(), ctx.clone());
+        // Code of the package can block its process until the server answers.
+        // A client that reads slowly must not keep that answer back.
+        let mut call = tokio::task::JoinSet::new();
+        call.spawn(
+            async move { worker.request(request, Some(&ctx), write).await }.in_current_span(),
+        );
+        call.join_next().await.context("the call stopped")??
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let stream = NEXT.fetch_add(1, Ordering::Relaxed);
-        // A package subgraph can be loaded in a separate process per stream.
-        // A lifecycle plugin must never run its startup effects a second time.
-        let node = if self.attached {
-            self.worker.clone()
-        } else {
-            self.worker.independent().await?
-        };
-        let mut live = LiveIterator {
-            worker: Some(node.clone()),
-            stream,
-            attached: self.attached,
-        };
-        let feeds = crate::node::Listeners::default();
-        node.subscribe(
-            json!({"method":"subscribe","stream":stream,"field":field,"headers":**ctx.headers(),
-            "pluginGraph":self.attached.then_some(&self.name)}),
-            &ctx,
-            &feeds,
-        )
-        .await?;
-        Ok(Box::pin(async_stream::try_stream! {
-            {
-                let forwarding = node.forward_changes(&ctx,stream,&feeds);
-                tokio::pin!(forwarding);
-                loop{
-                    ctx.valid()?;
-                    let response=tokio::select! {
-                        next=node.next_event(&ctx,stream,&feeds)=>next,
-                        result=&mut forwarding=>result.map(|_|json!({"done":true})),
-                    }?;
-                    if response["done"]==true{break}
-                    ctx.valid()?;
-                    yield response["value"].clone();
-                }
-            }
-            if let Some(worker)=live.worker.take(){LiveIterator::close(worker,stream,live.attached).await?;}
-        }))
+        let place = ctx.package_subscription()?;
+        let request = json!({"field":field,"headers":**ctx.headers(),
+            "pluginGraph":self.attached.then_some(&self.name)});
+        self.worker.subscribe(request, ctx, place).await
     }
 }
 pub struct NodeProcessor {

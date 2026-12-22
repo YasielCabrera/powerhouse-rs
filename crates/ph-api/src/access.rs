@@ -166,6 +166,7 @@ pub struct Host {
     /// server applies the same time to ordinary requests itself.
     pub request_timeout: Option<std::time::Duration>,
     pub(crate) callers: crate::limits::Callers,
+    subscriptions: crate::limits::Subscriptions,
     permissions: Permissions,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -204,6 +205,7 @@ impl Host {
             limits: Default::default(),
             request_timeout: None,
             callers: Default::default(),
+            subscriptions: Default::default(),
             permissions,
             policy_lock: Arc::default(),
         }
@@ -622,6 +624,12 @@ impl RequestContext {
             ensure!(self.can_read(&coord.document_id), "DOCUMENT_NOT_FOUND");
         }
         self.host.reactor.wait_for(token).await
+    }
+    /// A place for one subscription of a package. Hold it until the package
+    /// has released the subscription.
+    pub fn package_subscription(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let limit = self.host.limits.max_package_subscriptions;
+        Ok(self.host.subscriptions.enter(limit)?)
     }
     pub fn valid(&self) -> Result<()> {
         ensure!(self.host.current(&self.identity)?, "UNAUTHENTICATED");

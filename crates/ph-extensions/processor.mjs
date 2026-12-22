@@ -32,7 +32,7 @@ function fullClient() {
     read,
     drives: Object.freeze(drives),
     get write() {
-      return clients.write;
+      return writeClient();
     },
     createDocumentInDrive: drives.addFile,
     isDocumentIdTaken: write.isDocumentIdTaken,

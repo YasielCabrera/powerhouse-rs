@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -29,6 +29,8 @@ pub struct Limits {
     pub header_seconds: u64,
     /// Running operations on one WebSocket.
     pub max_subscriptions: usize,
+    /// Open subscriptions of package subgraphs, for all clients together.
+    pub max_package_subscriptions: usize,
     /// Running queries and mutations of one caller. Others wait in line.
     pub max_running_queries: usize,
     /// Estimated work in one operation.
@@ -44,6 +46,7 @@ impl Default for Limits {
             max_connections: 1024,
             header_seconds: 60,
             max_subscriptions: 256,
+            max_package_subscriptions: 1024,
             max_running_queries: 64,
             max_query_cost: 1_000_000,
         }
@@ -69,6 +72,7 @@ impl Limits {
             count.contains(&self.max_connections)
                 && count.contains(&self.max_push_operations)
                 && count.contains(&self.max_subscriptions)
+                && count.contains(&self.max_package_subscriptions)
                 && count.contains(&self.max_running_queries)
                 && self.max_query_cost > 0
                 && (1..=3600).contains(&self.header_seconds),
@@ -101,5 +105,19 @@ impl Callers {
                 .clone()
         };
         line.acquire_owned().await.ok()
+    }
+}
+
+/// The open subscriptions of package subgraphs.
+#[derive(Clone, Default)]
+pub(crate) struct Subscriptions(Arc<OnceLock<Arc<Semaphore>>>);
+impl Subscriptions {
+    pub fn enter(&self, limit: usize) -> Result<OwnedSemaphorePermit, crate::Refusal> {
+        let places = self.0.get_or_init(|| Arc::new(Semaphore::new(limit)));
+        places.clone().try_acquire_owned().map_err(|_| {
+            crate::Refusal::too_many_subscriptions(format!(
+                "This server already runs {limit} subscriptions of packages."
+            ))
+        })
     }
 }

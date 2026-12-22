@@ -140,6 +140,12 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
   text: (length) => "x".repeat(+length),
   headers: (_, { ctx }) => ctx.headers,
   process: () => process.pid,
+  ended: () => ended,
+  /** Many calls of a host service that wait at the same time. */
+  async documents(count, { ctx }) {
+    const one = () => ctx.clients.read.find({ type: "none" });
+    return (await Promise.all(Array.from({ length: +count }, one))).length;
+  },
   async wait(milliseconds) {
     await new Promise((resolve) => setTimeout(resolve, +milliseconds));
     return process.pid;
@@ -154,11 +160,102 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
       await new Promise((resolve) => setImmediate(resolve));
     }
   },
+  /** Keep a page of documents for a later request. */
+  async keep(_, { ctx }) {
+    const paging = { cursor: "", limit: 1 };
+    page = await ctx.clients.read.find({}, undefined, paging);
+    return page.results.length + (await page.next()).results.length;
+  },
+  kept: () => page.next(),
   crash(text) {
     setTimeout(function crashOfTheProbe() {
       throw new Error(text);
     });
     return new Promise(() => {});
+  },
+};
+
+let page: any;
+/** The subscriptions whose cleanup ran. */
+const ended: string[] = [];
+const pause = (milliseconds: number) =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+const every = (milliseconds: number) =>
+  async function* (input: string) {
+    try {
+      for (let tick = 0; ; tick++) {
+        yield { tick, process: process.pid };
+        await pause(milliseconds);
+      }
+    } finally {
+      ended.push(input);
+    }
+  };
+
+const streams: Record<string, (input: string, host: any) => any> = {
+  /** The headers of the request that subscribed, twice. */
+  async *headers(_, { ctx }) {
+    yield ctx.headers;
+    yield ctx.headers;
+  },
+  ticks: every(20),
+  /** For many subscriptions, whose events together fill one socket. */
+  slowTicks: every(500),
+  async *fail(text) {
+    yield "first";
+    throw new Error(text);
+  },
+  refuse(text) {
+    throw new Error(text);
+  },
+  /** It never starts, and it closes its listener when the client leaves. */
+  async slowStart(input, { ctx }) {
+    const stop = ctx.clients.read.subscribe({}, () => {});
+    ctx.signal.addEventListener("abort", () => {
+      stop();
+      ended.push(input);
+    });
+    await new Promise(() => {});
+  },
+  /** It waits for the server all the time, also when the client leaves. */
+  async *busy(_, { ctx }) {
+    yield "ready";
+    for (;;) {
+      ctx.clients.read.subscribe({}, () => {})();
+      await pause(0);
+    }
+  },
+  /** Its listener starts a read and does not wait for it. */
+  async *changes(_, { ctx }) {
+    const names: string[] = [];
+    let wake = () => {};
+    const stop = ctx.clients.read.subscribe({}, ({ documents }: any) => {
+      void ctx.clients.read.get(documents[0].header.id).then((doc: any) => {
+        names.push(doc.header.name);
+        wake();
+      });
+    });
+    try {
+      yield "ready";
+      for (;;) {
+        while (names.length) yield names.shift();
+        await new Promise<void>((resolve) => (wake = resolve));
+      }
+    } finally {
+      stop();
+    }
+  },
+  /** It never gives an event, and its cleanup never runs. */
+  async *silent() {
+    await new Promise(() => {});
+  },
+  async *large(input) {
+    try {
+      for (;;) yield "x".repeat(500_000);
+    } finally {
+      ended.push(input);
+    }
   },
 };
 
@@ -172,18 +269,16 @@ export class Probe extends BaseSubgraph {
     this.name = args.options.name;
     this.typeDefs = parse(
       `type Query { ${field}(action: String!, input: String!): String! }
-      type Subscription { ${field}: String! }`,
+      type Subscription { ${field}(action: String, input: String): String! }`,
     );
     const run = async (_: unknown, { action, input }: any, ctx: unknown) =>
       JSON.stringify((await actions[action]!(input, { args, ctx })) ?? null);
-    // The headers of the request that subscribed, twice.
-    async function* subscribe(_: unknown, _args: unknown, ctx: any) {
-      yield { [field]: JSON.stringify(ctx.headers) };
-      yield { [field]: JSON.stringify(ctx.headers) };
-    }
+    const subscribe = (_: unknown, { action, input }: any, ctx: unknown) =>
+      streams[action ?? "headers"]!(input, { args, ctx });
+    const resolve = (event: unknown) => JSON.stringify(event);
     this.resolvers = {
       Query: { [field]: run },
-      Subscription: { [field]: { subscribe } },
+      Subscription: { [field]: { subscribe, resolve } },
     } as BaseSubgraph["resolvers"];
   }
   override async onSetup() {
@@ -243,6 +338,8 @@ export function job() {
   report("job");
   throw new Error("The job refused the key " + process.env.PROBE_SECRET);
 }
+/** A job can be an object, too. */
+export const jobObject = { run: () => job() };
 
 export const plugin = {
   name: "probe-plugin",

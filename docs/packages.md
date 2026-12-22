@@ -261,9 +261,18 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | `process.env` | `PATH`, and the variables that the operator [lists for the package](operations.md#give-variables-to-a-package). Other variables of the server are `undefined`, where TypeScript shows all of them |
 | `console` and `ctx.logger` | [In the log of the server](operations.md#read-the-output-of-packages), with the name of the package. The logger of `document-model` reads its level from `LOG_LEVEL`, which the operator can list for the package |
 | Limits | A call, the heap of a process and the size of a message have [limits that the operator can set](operations.md#limit-the-code-of-packages). A request may call the services of the host 4,096 times, where authorization checks do not count |
-| Subscriptions | Each open subscription of a package subgraph runs its own process. Sharing one process is not supported yet |
+| Subscriptions | All subscriptions of a subgraph run in its one process, as in TypeScript. The operator [limits their number](operations.md#request-limits). [See below](#write-a-subscription) |
 | Errors | The message, and the codes `FORBIDDEN` and `UNAUTHENTICATED`. A call that ends at its limit gives `TIMEOUT`. Other codes and `extensions` are not supported yet |
 | Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
+
+#### Write a subscription
+
+The subscriptions and queries of all callers share the process and the memory of a subgraph:
+
+- **Rights.** Use `ctx.clients` and `ctx` of the subscription. They keep the rights of its caller, also in a callback of `ctx.clients.read.subscribe` and in `next()` of a page. A callback does not need to wait for the calls that it starts with them. Services that belong to the subgraph, such as `this.reactorClient`, use the rights of the request that is running. That can be another caller inside a callback that the code of all callers shares.
+- **Slow clients.** The server asks for the next event when the client has taken the one before. Until then a document listener receives nothing, and the server keeps its changes. A client that is too far behind gets an error and its subscription ends.
+- **Lost clients.** The server asks a silent WebSocket for an answer every 12 seconds, as TypeScript does, and closes it if none arrives. The cleanup of the generator then runs. A generator that waits for something else than its next event must listen to `ctx.signal`, because JavaScript runs its cleanup only after that.
+- **Failures.** An error ends one subscription. Code that blocks the process or ends it also ends the other subscriptions of the subgraph. Their clients get an error, and the next request starts the process again.
 
 #### Types that packages share
 
