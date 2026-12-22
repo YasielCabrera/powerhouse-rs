@@ -262,6 +262,8 @@ if (pg && !ignored) {
     "package_access",
     "--test",
     "package_database",
+    "--test",
+    "startup_postgres",
     "--",
     "--include-ignored",
   );

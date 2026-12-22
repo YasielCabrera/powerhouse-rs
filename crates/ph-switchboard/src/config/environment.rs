@@ -316,6 +316,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     if let Some(ms) = positive(read, "REACTOR_DB_ACQUIRE_TIMEOUT_MS")? {
         config.node.postgres_acquire_timeout_ms = Some(ms);
     }
+    if let Some(allowed) = boolean(read, "PH_ALLOW_TYPESCRIPT_DATABASE")? {
+        config.node.allow_typescript_database = allowed;
+    }
     if let Some(limit) = positive(read, "MAX_SKIP_THRESHOLD")? {
         config.node.max_rewind = Some(limit.try_into()?);
     }

@@ -267,11 +267,31 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 ### Storage, network and packages
 
 * Default persistent storage is SQLite. For PostgreSQL set `node.postgresEnv` to the **name** of an environment variable holding the connection URL. Switchboard also recognizes `PH_REACTOR_DATABASE_URL` and `PH_SWITCHBOARD_DATABASE_URL`. Keep `node.dataDir` private and durable on both backends. The data directory still contains identity and other deployment state. When PostgreSQL cannot be opened, the error names the database, the host, the port and the SQLSTATE of the server. It never has the user or the password. Percent-encode special characters such as `@` in every part of the URL. A server waits up to `node.postgresAcquireTimeoutMs` for a PostgreSQL that is still starting.
-* `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer.
+* `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer. A server refuses the [store of a TypeScript server](#move-the-documents-of-a-typescript-server).
 * `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. `node.documentDrive` adds the drive model of [TypeScript clients](#drives-from-typescript). Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. See [addresses, browsers and proxies](#addresses-browsers-and-proxies).
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
 * The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+
+### Move the documents of a TypeScript server
+
+Both servers read the same variables for the database, but they store documents in different formats. This server refuses to start with a PostgreSQL database that has the table `"Operation"` in the schema `reactor` and no tables of this server. It changes nothing there.
+
+Move the documents through sync while the TypeScript server runs:
+
+1. Give the new server a new data directory and, for PostgreSQL, a new empty database. Set `node.documentDrive` if you have [drives from TypeScript](#drives-from-typescript). Install the document models that your documents use.
+2. Stop the edits of your users. Before you start the new server, copy each drive:
+
+   ```sh
+   ph-rs --switchboard-config team.json sync --channel move "https://old.example/d/<drive ID>"
+   ```
+
+   Use another channel name for each drive. For a server with access control, [enroll the new server](#enroll-a-client-and-synchronize-a-private-drive) and add `--authenticated`. In the result, `pending`, `held` and `deadLetters` must be 0.
+3. Compare the documents of both servers. A document outside every drive does not sync. Export it and use `ph-rs import`.
+4. Copy what does not sync: grants and other access settings, attachments, and the tables of packages.
+5. Start the new server and point your clients to it. Keep the old store until you have checked the result.
+
+**To keep both formats in one PostgreSQL database**, set `node.allowTypescriptDatabase` or `PH_ALLOW_TYPESCRIPT_DATABASE` to `true` for the first start. The server then creates its own empty tables beside the others. Later starts find these tables and need no setting.
 
 ### Storage growth and cleanup
 
@@ -468,6 +488,7 @@ More TypeScript names map onto a Rust option:
 | Setting | Effect |
 | --- | --- |
 | `REACTOR_DB_POOL_SIZE_HOST`, `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresConnections` (default 8) and `node.postgresAcquireTimeoutMs` (default 30,000) |
+| `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase`, only in this port. See [move from TypeScript](#move-the-documents-of-a-typescript-server) |
 | `MAX_SKIP_THRESHOLD` | `node.maxRewind`, the most operations one late edit may reorder |
 | `PH_KEYFRAMES` | `node.keyframes`, as JSON |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
