@@ -10,14 +10,14 @@ const CATALOG: &str = "Unknown DateTime Address AttachmentRef Amount_Tokens Ethe
 
 #[derive(Default)]
 pub(super) struct Projection {
-    scalars: BTreeSet<String>,
+    pub scalars: BTreeSet<String>,
     pub declarations: String,
     pub mutations: String,
     pub actions: BTreeMap<String, (String, String, bool)>,
     pub abstracts: BTreeMap<String, Vec<Member>>,
 }
 
-pub(super) struct Member {
+pub(crate) struct Member {
     pub name: String,
     pub qualified: String,
     pub unique: BTreeSet<String>,
@@ -158,14 +158,8 @@ pub(super) fn project(prefix: &str, spec: &Value) -> Result<Projection> {
     project_for(prefix, spec, true)
 }
 
-pub(super) fn state_declarations(
-    prefix: &str,
-    spec: &Value,
-    scalars: &mut BTreeSet<String>,
-) -> Result<String> {
-    let result = project_for(prefix, spec, false)?;
-    scalars.extend(result.scalars);
-    Ok(result.declarations)
+pub(super) fn state_declarations(prefix: &str, spec: &Value) -> Result<Projection> {
+    project_for(prefix, spec, false)
 }
 
 pub(super) fn scalar_catalog() -> BTreeSet<String> {

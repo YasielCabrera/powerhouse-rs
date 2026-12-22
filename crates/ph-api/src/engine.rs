@@ -45,6 +45,11 @@ pub trait Subgraph: Send + Sync + 'static {
     fn document_catalog(&self) -> bool {
         false
     }
+    /// Whether the schema may name the types that TypeScript adds to every
+    /// package subgraph, without defining them.
+    fn shared_types(&self) -> bool {
+        false
+    }
     fn concrete_type(&self, _abstract_name: &str, value: &Value) -> Option<String> {
         value["__typename"].as_str().map(str::to_owned)
     }
@@ -112,6 +117,8 @@ struct Compiled {
     lifetimes: Lifetimes,
     graphs: Graphs,
     schemas: BTreeMap<String, gql::Schema>,
+    /// The shared types that the schema of a package names.
+    shared: BTreeMap<String, Arc<dyn Subgraph>>,
     revision: u64,
 }
 pub struct ApiBuilder {
@@ -194,15 +201,18 @@ impl Api {
     /// Return the source validated at mount time. Reprinting an SDL through
     /// the dynamic registry can lose escaping in quoted deprecation reasons.
     pub fn source(&self, route: &str) -> Result<String> {
-        Ok(self
+        let compiled = self
             .compiled
             .read()
-            .map_err(|_| anyhow::anyhow!("schema unavailable"))?
+            .map_err(|_| anyhow::anyhow!("schema unavailable"))?;
+        let graph = compiled
             .graphs
             .get(route)
-            .context("SubgraphNotFoundError")?
-            .sdl()
-            .to_owned())
+            .context("SubgraphNotFoundError")?;
+        Ok(match compiled.shared.get(route) {
+            Some(shared) => format!("{}\n{}", graph.sdl(), shared.sdl()),
+            None => graph.sdl().to_owned(),
+        })
     }
     pub async fn execute(
         &self,
@@ -341,6 +351,24 @@ impl Compiled {
             lifetimes.entry(route.clone()).or_default();
         }
         let mut schemas = BTreeMap::new();
+        let mut shared = BTreeMap::new();
+        // The aggregate has one definition of each type. A model graph
+        // already defines the types of its own model.
+        let (packages, hosted): (Vec<_>, Vec<_>) =
+            graphs.values().cloned().partition(|g| g.shared_types());
+        let mut common = None;
+        if !packages.is_empty() {
+            let types = crate::shared::Shared::new(registry)?;
+            let mut all = BTreeSet::new();
+            for graph in &packages {
+                let names = types.needed(graph.as_ref())?;
+                all.extend(names.iter().cloned());
+                if let Some(source) = types.source(graph.name(), names, std::iter::empty())? {
+                    shared.insert(graph.name().to_owned(), source);
+                }
+            }
+            common = types.source("", all, hosted.iter())?;
+        }
         for (route, g) in &graphs {
             let discovery = g
                 .document_catalog()
@@ -348,17 +376,28 @@ impl Compiled {
                 .transpose()?;
             schemas.insert(
                 route.clone(),
-                compile([g.clone()], &lifetimes, discovery, cost)?,
+                compile(
+                    shared.get(route).into_iter().chain([g]).cloned(),
+                    &lifetimes,
+                    discovery,
+                    cost,
+                )?,
             );
         }
         schemas.insert(
             String::new(),
-            compile(graphs.values().cloned(), &lifetimes, None, cost)?,
+            compile(
+                hosted.into_iter().chain(common).chain(packages),
+                &lifetimes,
+                None,
+                cost,
+            )?,
         );
         Ok(Self {
             graphs,
             lifetimes,
             schemas,
+            shared,
             revision,
         })
     }

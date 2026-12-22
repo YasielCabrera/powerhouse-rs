@@ -243,6 +243,22 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | Errors | The message, and the codes `FORBIDDEN` and `UNAUTHENTICATED`. Other codes and `extensions` are not supported yet |
 | Failures at startup | A package that fails to load or to set up stops the server. Leaving it out is not supported yet |
 
+#### Types that packages share
+
+A package schema can name the types that TypeScript adds to every subgraph, without defining them:
+
+- the scalars, such as `DateTime` and `JSONObject`
+- `IDocument`, `GqlDocument`, `DriveDocument`, `Operation` and the types of its signer
+- for each installed model, the document type and the state types, for example `Sprint` and `Sprint_SprintState`
+
+The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. The value of an interface or union needs a `__typename`. The server does not check the values of a scalar, so a `JSONObject` argument can be a number, which TypeScript refuses. A scalar that another package exports is not shared. Declare it in the schema.
+
+The server refuses these packages, and the error names the subgraph and the type:
+
+- The schema names a type that neither the package nor an installed model defines. For the same reason, a model package cannot be uninstalled while another package uses its types.
+- The schema defines one of these types itself. It may repeat a scalar.
+- The package has a resolver for a field of one of these types. Use `extend type` to add a field.
+
 ### Write a processor
 
 A processor receives the committed operations that match its filter. The host runs the exported factory for each drive, and each processor that it returns keeps its own position. Package code is trusted, so a processor reads every document, whatever the access policy is. Do not show its data to callers without a check of your own. The [delivery tests](../crates/ph-extensions/tests/delivery.rs) show the rules below.
