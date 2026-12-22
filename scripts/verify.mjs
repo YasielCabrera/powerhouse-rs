@@ -303,6 +303,7 @@ if (profiles.has("interop")) {
     "mesh.mjs",
     "cutover.mjs",
     "hypercore.mjs",
+    "desktop-import.mjs",
     "mcp.mjs",
     "import.mjs",
     "registry.mjs",

@@ -1,12 +1,12 @@
 //! Rust service process for the stock Powerhouse desktop shell. Run only
 //! from a staged, receipt-pinned installation. stdout carries no secrets.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ph_packages::archive::{Application, file_digest};
 use ph_switchboard::{
     Config,
     runtime::{self, CancellationToken},
 };
-use ph_window::{Gate, Service};
+use ph_window::{EarlierStore, Gate, Service};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -74,6 +74,30 @@ async fn main() -> Result<()> {
     let root =
         PathBuf::from(env::var_os("PH_USER_DATA_DIR").context("missing identity directory")?);
     ensure!(root.is_absolute(), "expected absolute profile directory");
+    let signal = CancellationToken::new();
+    let stop = signal.clone();
+    std::thread::spawn(move || {
+        // Both the shell's "stop\n" and an unexpected parent exit end the
+        // service. Do not retain its writer lease after closing a window.
+        let _ = std::io::stdin().lock().read(&mut [0u8]);
+        stop.cancel();
+    });
+    // Nothing may write to the folder before this check. An app without local
+    // services has no database that could hold the documents.
+    let database = root.join(".ph").join("switchboard");
+    if app.resources.contains_key("services.json")
+        && let Some(earlier) =
+            EarlierStore::find(&root, &database, &resources.join("services.json"))
+    {
+        eprintln!("{}", earlier.message());
+        let page = earlier.serve(port).await?;
+        tokio::select! {
+            _=signal.cancelled()=>{},
+            result=ph_switchboard::shutdown_signal()=>result?,
+        }
+        page.stop().await?;
+        bail!("documents of an earlier version need an import");
+    }
     let gate = if gated {
         Some(Gate::from_shell(
             &root,
@@ -90,14 +114,6 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let signal = CancellationToken::new();
-    let stop = signal.clone();
-    std::thread::spawn(move || {
-        // Both the shell's "stop\n" and an unexpected parent exit end the
-        // service. Do not retain its writer lease after closing a window.
-        let _ = std::io::stdin().lock().read(&mut [0u8]);
-        stop.cancel();
-    });
     let server = Service::start(
         resources.join("connect.zip"),
         app.resources.get("connect.zip").cloned(),

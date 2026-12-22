@@ -138,6 +138,34 @@ To produce updates, add `updates` with a public key and endpoints to `app.json`.
 
 On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory and checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and signed updates. The update check uses a disposable key and a loopback feed. It refuses a changed archive, installs a newer version over an older one, restarts the app and reads the same document back. Untested are Windows and Linux builds of this shell.
 
+### Replace a TypeScript desktop app
+
+An app with the same identifier uses the same data folder, also after an automatic update. The TypeScript app keeps its documents in `.ph/reactor-storage` there. The Rust app has another database and does not read that folder. If only the TypeScript store exists, the Rust service does not start and changes nothing. The window then shows the path of the folder and the command below. An app without local services has no database for these documents, so it starts without this check.
+
+Do not publish a Rust build on the update feed of a TypeScript app until its users can do this import. The installed app has no automatic import.
+
+1. Quit the app. Back up its data folder.
+2. On a computer with the Rust SDK and its npm dependencies, run the command from the window. It names the settings file of the installed app and the data folder. Add each package that you built the app with.
+
+   ```sh
+   ph-rs --package path/to/powerhouse.json \
+     --switchboard-config "/Applications/Example.app/Contents/Resources/stack/services.json" \
+     import-desktop "$HOME/Library/Application Support/org.example.app"
+   ```
+
+   For an app from `ph-rs build` without `--tauri`, the command also has `--window`.
+3. Start the app again.
+
+The settings file is necessary. It has the [replay rules](operations.md#run-a-host) of the app, the import stores them in the database, and the app refuses a database with other rules. Set `node.documentDrive` in the services of the app, because the drives of a TypeScript app usually have that type.
+
+The import needs Node 24 and uses the PGlite version that matches the store. It works on a temporary copy, so the TypeScript app can still open its documents. Operation IDs, timestamps, hashes and signatures stay the same, and the command compares every document with the original. All documents arrive, or none. A document without a matching model stops the import, and the message names it. Add the package with its model, or leave such documents out with `--skip-unsupported`. The report lists them again.
+
+A TypeScript host gives a configured drive an earlier document format, which Rust does not support. The import makes a new drive with the same address, name and folders for it, and adds the imported documents. The report shows both IDs under `newDrives`.
+
+The import does not copy attached files, the application key or processor data. The report names the documents with attached files. After the change, only the earlier app and the backup of its folder have these files. Processors build their data again.
+
+The documents of the browser side of the app are in a second store. The app offers to copy them in its window, as [a site does](connect.md#replace-a-typescript-site).
+
 ## Platform requirements
 
 The Rust UI uses [eframe](https://docs.rs/eframe/latest/eframe/). On macOS install the Xcode command line tools. On Windows provide a working Rust MSVC toolchain and WebView2. On Linux native editors work under X11 or Wayland. Wry requires X11 or XWayland, GTK 3 and WebKitGTK 4.1. A complete Connect site also needs an engine with the browser capabilities in the [Connect guide](connect.md). On Debian the development dependencies for a full workspace build include the following packages.

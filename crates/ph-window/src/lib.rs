@@ -1,7 +1,9 @@
 //! The loopback application service is shared by the native window and
 //! the process supervised by the Powerhouse Tauri shell.
+mod earlier;
 mod gate;
 use anyhow::{Result, ensure};
+pub use earlier::EarlierStore;
 pub use gate::Gate;
 use ph_desktop::Config;
 use ph_switchboard::{Switchboard, api};

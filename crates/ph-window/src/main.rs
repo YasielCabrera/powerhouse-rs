@@ -8,7 +8,7 @@ use ph_desktop::{
 };
 use ph_packages::archive::{Application, file_digest};
 use ph_switchboard::runtime::CancellationToken;
-use ph_window::Service;
+use ph_window::{EarlierStore, Service};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -57,10 +57,11 @@ struct Assets {
     digest: Option<String>,
     settings: Window,
     services: Option<ph_switchboard::Config>,
+    services_file: Option<PathBuf>,
 }
 impl Assets {
     fn read(args: &Options, title: String) -> Result<Self> {
-        let (site, digest, window, services) = if let Some(data) = INSTALLED {
+        let (site, digest, window, services, services_file) = if let Some(data) = INSTALLED {
             ensure!(
                 args.connect.is_none()
                     && args.url.is_none()
@@ -98,6 +99,7 @@ impl Assets {
                 Some(digest),
                 asset("window.json"),
                 services,
+                asset("services.json"),
             )
         } else {
             ensure!(
@@ -112,6 +114,7 @@ impl Assets {
                     .as_deref()
                     .map(ph_switchboard::Config::load)
                     .transpose()?,
+                args.services.clone(),
             )
         };
         let mut settings: Window = match window {
@@ -125,6 +128,7 @@ impl Assets {
             digest,
             settings,
             services,
+            services_file,
         })
     }
 }
@@ -169,6 +173,12 @@ fn run(args: Options) -> Result<()> {
         INSTALLED,
     )?;
     let mut assets = Assets::read(&args, title)?;
+    if let Some(settings) = &assets.services_file {
+        let database = node.data_dir.join("switchboard");
+        if let Some(earlier) = EarlierStore::find(&node.data_dir, &database, settings) {
+            return refuse(&earlier, assets.settings);
+        }
+    }
     node.directory()?;
     let root = dunce::canonicalize(&node.data_dir)?;
     let lock = File::options()
@@ -254,6 +264,23 @@ fn run(args: Options) -> Result<()> {
         println!("{report}");
     }
     Ok(())
+}
+/// Show why the app does not start, without a change to its folder.
+fn refuse(earlier: &EarlierStore, settings: Window) -> Result<()> {
+    eprintln!("{}", earlier.message());
+    let runtime = tokio::runtime::Runtime::new()?;
+    let page = runtime.block_on(earlier.serve(0))?;
+    let profile = tempfile::tempdir()?;
+    let result = WebWindow {
+        url: format!("http://{}", page.address),
+        profile: profile.path().join("webview"),
+        settings,
+        probe: None,
+    }
+    .run(CancellationToken::new());
+    runtime.block_on(page.stop())?;
+    result?;
+    bail!("documents of an earlier version need an import")
 }
 fn main() -> Result<()> {
     run(Options::parse())

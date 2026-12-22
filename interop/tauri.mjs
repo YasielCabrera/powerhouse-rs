@@ -7,6 +7,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import {
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
+import { writeEarlierStore } from "./earlier-desktop.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   launch,
@@ -91,6 +93,62 @@ async function start() {
   service.stderr.pipe(process.stderr, { end: false });
   closed = once(service, "exit");
   await waitFor("/ready", "Rust service", closed);
+}
+// The installed app replaces a TypeScript app that has documents already.
+async function replacesEarlierApp() {
+  const data = join(root, "local/.ph");
+  const earlier = await writeEarlierStore(join(root, "local"));
+  service = supervisor();
+  closed = once(service, "exit");
+  let page = "";
+  for (let i = 0; i < 300 && !page; i++) {
+    await delay(100);
+    const reply = await fetch(origin + "/").catch(() => undefined);
+    if (reply?.status === 503) page = await reply.text();
+  }
+  assert(page.includes(join(data, "reactor-storage")), page);
+  for (const name of ["switchboard", "installed"])
+    assert(!existsSync(join(data, name)), "The service wrote " + name);
+  service.stdin.end("stop\n");
+  await closed;
+  service = null;
+  console.log(
+    "PASS the installed app named the folder of the earlier documents and did not start its service",
+  );
+  // Run the command that the window shows. This app does not have the model of
+  // the document, so it opens it read only.
+  const command = page.match(/<code>ph-rs (.*?)<\/code>/)[1];
+  const args = command.match(/"[^"]*"|\S+/g).map((x) => x.replaceAll('"', ""));
+  const report = JSON.parse(
+    execFileSync("target/debug/ph-rs", ["--examples", ...args], {
+      encoding: "utf8",
+    }),
+  );
+  assert.equal(report.documents, 2);
+  await start();
+  const response = await fetch(origin + "/graphql/r", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query:
+        "query($id:String!){document(identifier:$id){document{id name state}}}",
+      variables: { id: earlier.id },
+    }),
+  });
+  const { data: found, errors } = await response.json();
+  assert(!errors, JSON.stringify(errors));
+  const { document } = found.document;
+  assert.deepEqual(
+    [document.id, document.state.global],
+    [earlier.id, earlier.state],
+  );
+  await stop();
+  // The rest of this test starts with an empty profile.
+  rmSync(data, { recursive: true });
+  mkdirSync(data);
+  console.log(
+    "PASS the installed app opened the imported document of the TypeScript app",
+  );
 }
 async function stop() {
   if (!service) return;
@@ -234,6 +292,7 @@ try {
     fetch(origin + "/ready"),
     "The desktop test needs an unused port",
   );
+  if (!shell.signIn) await replacesEarlierApp();
   application = spawn(join(binaries, shell.binary), [], {
     cwd: root,
     env,

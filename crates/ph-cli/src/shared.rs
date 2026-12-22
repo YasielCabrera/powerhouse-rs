@@ -53,6 +53,8 @@ pub const IDENTITY: &[Names] = &[SETTINGS, &["data_dir"]];
 pub const CATALOG: &[Names] = &[SETTINGS, MODELS];
 /// A replay in memory that never opens the selected database.
 pub const REPLAY: &[Names] = &[SETTINGS, MODELS, &["data_dir", "memory"]];
+/// The command chooses the folder of the database.
+pub const REPLACE: &[Names] = &[SETTINGS, MODELS];
 /// A database that outlives the command.
 pub const PERSISTENT: &[Names] = &[SETTINGS, MODELS, STORAGE];
 pub const RUNTIME: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"]];
