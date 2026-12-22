@@ -8,7 +8,7 @@ pub use checkpoint::Checkpoint;
 pub use placement::{DriveLayout, detach_file};
 mod replay;
 mod retraction;
-pub use document::{Created, Creation, Document, Edge, Header, model_at};
+pub use document::{Created, Creation, Document, Edge, Header, ModelUnavailable, model_at};
 pub use replay::{Evidence, MemberChange, Projection, Replay, ReplayOptions, SubjectBindings};
 mod stream;
 

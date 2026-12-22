@@ -643,6 +643,70 @@ try {
   );
   await next.evaluate(() => session.close());
   await next.close();
+  // Restart a profile whose application no longer has the same models.
+  const restarted = "models-" + randomUUID();
+  const start = async (packages) => {
+    const page = await tab();
+    const status = await deadline(
+      page.evaluate(
+        ([ns, list]) => boot(ns, true, 4, list),
+        [restarted, packages],
+      ),
+      "restart with " + (packages || "no models"),
+    );
+    return { page, status };
+  };
+  const stop = async (page) => {
+    await page.evaluate(() => session.close());
+    await page.close();
+  };
+  const setGoal = (page, target, input) =>
+    page.evaluate(
+      async ([target, input]) => {
+        const handle = await client.write.execute(target, "main", [
+          Sprint.actions.setGoal(input),
+        ]);
+        return (await handle.document()).state.global.goal;
+      },
+      [target, input],
+    );
+  const original = await start("sprint");
+  const sprintId = await original.page.evaluate(async () => {
+    const draft = await client.read.newDocument("lab/sprint", { name: "Plan" });
+    return (await (await client.write.create(draft)).document()).header.id;
+  });
+  await setGoal(original.page, sprintId, { goal: "First" });
+  await stop(original.page);
+
+  const removed = await start("");
+  assert.deepEqual(removed.status.readOnlyModels, [
+    { documentType: "lab/sprint", version: 1, documents: 1 },
+  ]);
+  const goal = (page) =>
+    page.evaluate(
+      async (id) => (await client.read.get(id)).state.global.goal,
+      sprintId,
+    );
+  assert.equal(await goal(removed.page), "First");
+  await assert.rejects(
+    setGoal(removed.page, sprintId, { goal: "Refused" }),
+    /ModelUnavailable/,
+  );
+  assert.equal(await goal(removed.page), "First");
+  await stop(removed.page);
+
+  const edited = await start("edited");
+  assert.deepEqual(edited.status.readOnlyModels, []);
+  assert.deepEqual(edited.status.changedModels, []);
+  assert.equal(await goal(edited.page), "First");
+  assert.equal(
+    await setGoal(edited.page, sprintId, { goal: "Second" }),
+    "Second",
+  );
+  await stop(edited.page);
+  console.log(
+    "PASS removed model leaves its documents read only · edited description and optional field keep the profile",
+  );
   if (browserName === "chromium") {
     const full = await tab();
     await deadline(

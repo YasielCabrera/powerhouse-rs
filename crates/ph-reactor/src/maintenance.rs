@@ -1,9 +1,10 @@
 use crate::{
     Change, Document, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, JOB, Job, JobStatus, MAX_TRIES,
     PROJECT, Reactor, VIEW, admission::check_signature, conflict, execution::Head, over_limit,
+    readonly::is_unavailable,
 };
 use anyhow::{Context, Result};
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -154,13 +155,27 @@ impl Reactor {
             return Ok(());
         }
         let ids: BTreeSet<_> = dirty.iter().map(|e| e.key.as_str()).collect();
+        let mut waiting = BTreeSet::new();
         for entry in self.entries(HEAD).await? {
             let head: Head = serde_json::from_value(entry.value)?;
             if head.groups.iter().any(|id| ids.contains(id.as_str())) {
-                self.rebuild(&head.document.key()).await?;
+                match self.rebuild(&head.document.key()).await {
+                    Ok(_) => {}
+                    Err(e) if e.is::<StoreError>() => return Err(e),
+                    // Read access follows the current members without this
+                    // rebuild. Repeat it when the document can be replayed.
+                    Err(e) => {
+                        let document = &head.document.header.id;
+                        tracing::warn!(%document, "a changed group is not applied to the stored result: {e:#}");
+                        waiting.extend(head.groups);
+                    }
+                }
             }
         }
         for group in dirty {
+            if waiting.contains(&group.key) {
+                continue;
+            }
             let mut done = Commit::default();
             done.guard(GROUP_DIRTY, &group.key, group.revision)
                 .delete(GROUP_DIRTY, &group.key);
@@ -283,9 +298,18 @@ impl Reactor {
             ));
         }
         keys.sort();
+        let mut count = 0;
         for (_, key) in &keys {
-            self.rebuild(key).await?;
+            match self.rebuild(key).await {
+                Err(error) if is_unavailable(&error) => {
+                    tracing::warn!(document = %key.document_id, "not rebuilt: {error}");
+                }
+                result => {
+                    result?;
+                    count += 1;
+                }
+            }
         }
-        Ok(keys.len())
+        Ok(count)
     }
 }

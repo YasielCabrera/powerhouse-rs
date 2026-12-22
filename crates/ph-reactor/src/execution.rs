@@ -538,6 +538,38 @@ impl Reactor {
         Ok(())
     }
 
+    /// The outcome of a peer page that the log already holds completely. A
+    /// repeated delivery needs no reducer.
+    async fn stored_result(
+        &self,
+        input: &Input,
+        actions: &[ph_wire::Action],
+    ) -> Result<Option<ResultSet>> {
+        if input.source_peer.is_none() {
+            return Ok(None);
+        }
+        let history = self.history(&input.key).await?;
+        let stored: HashMap<_, _> = history
+            .streams
+            .values()
+            .flatten()
+            .map(|op| (op.id.as_str(), op))
+            .collect();
+        let mut result = ResultSet {
+            duplicates: actions.len(),
+            ..Default::default()
+        };
+        for action in actions {
+            let id = action.operation_id(&input.key);
+            let Some(op) = stored.get(id.as_str()) else {
+                return Ok(None);
+            };
+            result.outcomes.insert(id, Outcome::from(*op));
+            result.operations.push((*op).clone());
+        }
+        Ok(Some(result))
+    }
+
     async fn execute_stream(&self, input: &Input, job: &mut Job, batch: &mut Commit) -> Result<()> {
         let key = &input.key;
         ensure!(
@@ -580,6 +612,22 @@ impl Reactor {
             })
             .cloned()
             .collect();
+        if let Some(head) = &previous
+            && let Err(missing) = self.check_writable(head)
+        {
+            // Header, link and permission changes could apply without the
+            // reducer, but a document that is half writable is harder to
+            // explain than one that is read only.
+            return match self.stored_result(input, &actions).await? {
+                Some(result) => {
+                    job.result = Some(result);
+                    job.status = JobStatus::WriteReady;
+                    job.completed_at = Some(timestamp());
+                    Ok(())
+                }
+                None => Err(missing.into()),
+            };
+        }
         let (delta, projection, head) = self
             .evaluate_input(input, previous.as_ref(), &actions, batch)
             .await?;

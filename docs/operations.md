@@ -17,7 +17,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 
 | Path | Purpose |
 | --- | --- |
-| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts) |
+| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It answers 200 and names each model that stored documents need and the server lacks |
 | `/graphql`, `/graphql/r`, `/graphql/{name}` | Composed API, Reactor API and individual subgraphs |
 | `/graphql/{name}/schema.graphql` | Schema for a named graph |
 | `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
@@ -201,6 +201,17 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. Set `server.origins` to explicit browser origins without paths. Only enable `trustForwardedHeaders` behind a trusted proxy that replaces incoming headers.
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
 * The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+
+### Models that change or disappear
+
+One channel, document or model with a problem does not stop the server. It makes only that part unavailable.
+
+* **A stored document has no installed model.** The document is read only. Queries and outgoing sync still serve it. Every write fails with `ModelUnavailable`, including a rename, a deletion and a change of the document's own access rules. Attachments of the document are not transferred. To erase the document, install the model first, because an erasure needs a deletion. `ph-rs doctor` and a restore replay every document, so they fail until the model is installed. The log and `/ready` name the model, and `/ready` still answers 200 because all other documents work.
+* **A peer sends an operation for such a document.** The page stays in the inbox, and its channel stops and reports a dead letter with the type `MODEL_UNAVAILABLE`. A page that tightened access settings refuse has the type `FORBIDDEN`. Other channels continue. `ph-rs channels` lists the dead letters.
+* **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting pages. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes.
+* **A definition changed without a new version.** The server starts. It logs a warning if the edit can change the result of stored operations. [Model an edit](applications.md#model-an-edit) lists the edits that need a new version.
+
+Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is always refused while stored documents use its models.
 
 ### Execution and service settings
 

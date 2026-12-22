@@ -1028,6 +1028,7 @@ impl App {
             "drives":self.runtime.drives,
             "featureFlags":ph_runtime::FeatureFlags::from(replay),"replayFingerprint":replay.fingerprint(),
             "packages":self.runtime.manager.packages().iter().map(|p|&p.name).collect::<Vec<_>>(),
+            "readOnlyModels":self.runtime.reactor().read_only_models(),
             "models":self.runtime.reactor().registry().iter().map(|m|json!({"id":m.id(),"version":m.version()})).collect::<Vec<_>>()})
     }
     pub async fn start(mut self) -> Result<Switchboard> {

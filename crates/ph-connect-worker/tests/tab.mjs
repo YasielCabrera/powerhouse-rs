@@ -2,8 +2,13 @@ import { connect } from "../js/client.mjs";
 import { attachProfile } from "../js/profile.mjs";
 import { Sprint } from "../../../interop/sprint.ts";
 const sql = "SELECT count(*)::int AS n FROM ph_events";
-globalThis.boot = async (namespace, shared = true, version = 4) => {
-  const url = "./owner.mjs?namespace=" + namespace;
+globalThis.boot = async (
+  namespace,
+  shared = true,
+  version = 4,
+  packages = "sprint",
+) => {
+  const url = `./owner.mjs?namespace=${namespace}&packages=${packages}`;
   const reloads = [];
   let port, worker;
   if (shared) {

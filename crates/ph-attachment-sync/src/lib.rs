@@ -3,7 +3,7 @@
 //! remain retryable across restarts, even after the operations have settled.
 use anyhow::{Result, ensure};
 use ph_attachment_core::{Error, applied_references, hash};
-use ph_sdk::{DocumentKey, Reactor};
+use ph_sdk::{DocumentKey, Reactor, reactor::ModelUnavailable};
 use ph_store::Commit;
 use ph_sync::{Channel, Role};
 use serde::{Deserialize, Serialize};
@@ -157,7 +157,13 @@ pub async fn reconcile(
         if scopes.is_empty() {
             continue;
         }
-        for (digest, local) in applied_references(reactor, &key, Some(&scopes)).await? {
+        // Without its model, the references of a document are unknown. Other
+        // documents keep their transfers.
+        let refs = match applied_references(reactor, &key, Some(&scopes)).await {
+            Err(error) if error.is::<ModelUnavailable>() => continue,
+            refs => refs?,
+        };
+        for (digest, local) in refs {
             if completed.contains(&digest) {
                 continue;
             }

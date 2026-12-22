@@ -108,6 +108,12 @@ pub struct WorkerReactor {
     key: AppKey,
     stop: CancellationToken,
     expires: Option<i64>,
+    changed: Vec<ph_sdk::ModelChange>,
+}
+#[derive(serde::Deserialize)]
+struct RunningModel {
+    id: String,
+    version: u32,
 }
 impl WorkerReactor {
     async fn build(
@@ -118,6 +124,7 @@ impl WorkerReactor {
         proof: Option<String>,
         document_drive: bool,
         protocol: &ph_sdk::Protocol,
+        previous: ph_sdk::ModelSet,
     ) -> Result<Self> {
         let key = decode_key(der)?;
         let user = serde_json::from_str::<Option<User>>(user)?.unwrap_or_else(|| User {
@@ -165,7 +172,11 @@ impl WorkerReactor {
             Ok(())
         });
         reactor.verify_profile().await?;
-        ph_sdk::validate_history(reactor.store().as_ref(), &registry).await?;
+        let policy = ph_sdk::ModelPolicy {
+            previous,
+            ..Default::default()
+        };
+        let report = ph_sdk::check_models(&reactor, &policy).await?;
         reactor.recover().await?;
         let service = Service::new(Client::new(reactor));
         service.sync.recover().await?;
@@ -174,6 +185,7 @@ impl WorkerReactor {
             key,
             stop,
             expires,
+            changed: report.changed,
         })
     }
 }
@@ -186,7 +198,10 @@ impl WorkerReactor {
         der.fill(0);
         key.map(|key| key.did().to_owned()).map_err(error)
     }
+    /// `running` lists the models of the instance that this one replaces.
+    /// Removing one of them is refused while stored history uses it.
     #[wasm_bindgen(js_name=open)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         handle: u32,
         key: Vec<u8>,
@@ -195,12 +210,18 @@ impl WorkerReactor {
         proof: Option<String>,
         document_drive: bool,
         protocol: Option<String>,
+        running: Option<String>,
     ) -> std::result::Result<WorkerReactor, JsValue> {
         let mut key = key;
         let result = async {
             let protocol = protocol
                 .as_deref()
                 .map(serde_json::from_str::<ph_sdk::Protocol>)
+                .transpose()?
+                .unwrap_or_default();
+            let running: Vec<RunningModel> = running
+                .as_deref()
+                .map(serde_json::from_str)
                 .transpose()?
                 .unwrap_or_default();
             Self::build(
@@ -211,6 +232,7 @@ impl WorkerReactor {
                 proof,
                 document_drive,
                 &protocol,
+                running.into_iter().map(|m| (m.id, m.version)).collect(),
             )
             .await
         }
@@ -221,7 +243,16 @@ impl WorkerReactor {
     pub fn info(&self) -> String {
         let reactor = self.service.client.reactor();
         let replay = reactor.config().replay;
-        json!({"models":self.service.models(),"key":self.key.did(),"protocol":PROTOCOL_VERSION,"user":reactor.identity().user(),"validUntil":self.expires,"featureFlags":ph_sdk::FeatureFlags::from(replay),"replayFingerprint":replay.fingerprint()}).to_string()
+        let read_only = reactor.read_only_models();
+        let changed: Vec<_> = self
+            .changed
+            .iter()
+            .filter(|c| !c.effects.is_empty())
+            .map(
+                |c| json!({"documentType":c.document_type,"version":c.version,"effects":c.effects}),
+            )
+            .collect();
+        json!({"readOnlyModels":read_only,"changedModels":changed,"models":self.service.models(),"key":self.key.did(),"protocol":PROTOCOL_VERSION,"user":reactor.identity().user(),"validUntil":self.expires,"featureFlags":ph_sdk::FeatureFlags::from(replay),"replayFingerprint":replay.fingerprint()}).to_string()
     }
     #[wasm_bindgen(js_name=seedLocalDrives)]
     pub async fn seed_local_drives(&self, input: String) -> std::result::Result<(), JsValue> {

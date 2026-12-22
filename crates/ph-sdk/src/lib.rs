@@ -7,7 +7,9 @@ pub use binding::{BoundDocument, BoundState, Command, DocumentModel, Field};
 mod job_info;
 pub use job_info::{graphql_job, job_info};
 mod registry;
-pub use registry::{history_pins, validate_history};
+pub use registry::{
+    ModelChange, ModelPolicy, ModelReport, ModelSet, check_models, compare_models, model_set,
+};
 mod dispatch;
 mod draft;
 pub use dispatch::{DispatchOutcome, RejectedAction};

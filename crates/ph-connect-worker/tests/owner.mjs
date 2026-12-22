@@ -5,6 +5,7 @@ import { ReactorHost } from "../js/host.mjs";
 import { ProfilePorts } from "../js/profile.mjs";
 import { Sprint } from "../../../interop/sprint.ts";
 import { Reducers } from "../../../interop/reducers.ts";
+import { Sprint as EditedSprint } from "./edited-sprint.ts";
 import { labDrive } from "../../../interop/drive.ts";
 import {
   processorFactory,
@@ -13,8 +14,8 @@ import {
 import { loadRustModels } from "../../ph-model-wasm/js/model.mjs";
 
 const ready = init();
-const namespace =
-  new URL(location.href).searchParams.get("namespace") ?? "test";
+const { searchParams } = new URL(location.href);
+const namespace = searchParams.get("namespace") ?? "test";
 const host = new ReactorHost({
   WorkerReactor,
   profiles: "onconnect" in self ? new ProfilePorts() : undefined,
@@ -24,9 +25,12 @@ const host = new ReactorHost({
     peerId === "reference" &&
     channelName === "local",
   portInterval: 100,
-  packages: ["sprint"],
+  packages: (searchParams.get("packages") ?? "sprint")
+    .split(",")
+    .filter(Boolean),
   catalog: {
     sprint: { load: async () => ({ Sprint, labDrive, Reducers }) },
+    edited: { load: async () => ({ Sprint: EditedSprint, labDrive }) },
     guest: {
       load: async () => ({
         guest: loadRustModels(
