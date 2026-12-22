@@ -1,0 +1,667 @@
+use anyhow::{Context, Result, ensure};
+mod environment;
+use clap::Parser;
+use ph_identity::AuthorizationPolicy;
+use ph_runtime::{Config as NodeConfig, Peer};
+use serde::{Deserialize, Serialize};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub node: NodeConfig,
+    pub server: ServerConfig,
+    pub authorization: Access,
+    pub attachments: Attachments,
+    pub privacy: Option<ph_privacy::Options>,
+    pub mcp: Option<ph_mcp::Options>,
+    pub analytics: bool,
+    pub ai: Option<ph_ai::Options>,
+    pub telemetry: Option<ph_telemetry::Options>,
+    /// Absent activates all static plugin exports. An explicit list selects
+    /// only the named plugin modules in the given order.
+    pub host_plugins: Option<Vec<ph_host::plugins::Selection>>,
+    /// Package name to operator-supplied PostgreSQL environment variable.
+    /// Never inferred from the Reactor's own database credentials.
+    pub extension_databases: std::collections::BTreeMap<String, String>,
+    pub workflows: Vec<ph_workflow::Workflow>,
+    /// An explicit host plugin can mount the runtime before any definitions
+    /// are installed. Serving workflows always requires signed-in admins.
+    pub workflow_runtime: Option<bool>,
+    pub workflow_oauth: Option<ph_workflow::oauth::Settings>,
+    pub workflow_access: std::collections::BTreeMap<String, ph_workflow::pieces::Grant>,
+    pub workflow_limits: ph_workflow::Limits,
+    pub peers: Vec<Peer>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            node: NodeConfig {
+                app_name: "Switchboard".into(),
+                ..Default::default()
+            },
+            server: Default::default(),
+            authorization: Default::default(),
+            attachments: Default::default(),
+            privacy: None,
+            mcp: None,
+            analytics: false,
+            ai: None,
+            telemetry: None,
+            host_plugins: None,
+            extension_databases: Default::default(),
+            workflows: vec![],
+            workflow_runtime: None,
+            workflow_oauth: None,
+            workflow_access: Default::default(),
+            workflow_limits: Default::default(),
+            peers: vec![],
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerConfig {
+    /// A public Connect site. GraphiQL remains available at /explorer.
+    pub connect: Option<Connect>,
+    pub host: IpAddr,
+    pub port: u16,
+    pub allow_public_open: bool,
+    pub public_url: Option<String>,
+    pub trust_forwarded_headers: bool,
+    pub origins: Vec<String>,
+    pub model_graphs: bool,
+    /// Serve drives as paged trees at `/graphql/reactor-drive-nodes`.
+    pub drive_nodes: bool,
+    pub metrics: bool,
+    /// Mutating inspection endpoints also require a verified listed admin.
+    /// Serve the read-only integrity and progress graph.
+    pub inspection: bool,
+    pub inspection_admin: bool,
+    pub drain_seconds: u64,
+    pub request_seconds: u64,
+    pub prefix: String,
+}
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            connect: None,
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 4001,
+            allow_public_open: false,
+            public_url: None,
+            trust_forwarded_headers: false,
+            origins: vec![],
+            model_graphs: true,
+            drive_nodes: false,
+            metrics: true,
+            inspection: true,
+            inspection_admin: false,
+            drain_seconds: 30,
+            request_seconds: 60,
+            prefix: String::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Connect {
+    pub bundle: PathBuf,
+    pub sha256: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    #[default]
+    Open,
+    Licensed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccessControl {
+    pub mode: AccessMode,
+    pub gate_url: Option<String>,
+    pub gate_token_env: String,
+    pub app_id: Option<String>,
+    pub grace_ms: u64,
+}
+impl Default for AccessControl {
+    fn default() -> Self {
+        Self {
+            mode: AccessMode::Open,
+            gate_url: None,
+            gate_token_env: "VETRA_GATE_TOKEN".into(),
+            app_id: None,
+            grace_ms: 86_400_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Access {
+    pub access: AccessControl,
+    pub require_authenticated_caller: bool,
+    pub require_authenticated_caller_exempt_paths: Vec<String>,
+    pub purge_authorities: Vec<String>,
+    pub policy: AuthorizationPolicy,
+    pub admins: Vec<String>,
+    pub protected_by_default: bool,
+    pub audience: Option<String>,
+}
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            policy: AuthorizationPolicy::Open,
+            access: Default::default(),
+            require_authenticated_caller: false,
+            require_authenticated_caller_exempt_paths: vec![],
+            purge_authorities: vec![],
+            admins: vec![],
+            protected_by_default: true,
+            audience: None,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Attachments {
+    pub enabled: bool,
+    pub bucket: Option<String>,
+    pub s3: Option<ph_attachments::S3Config>,
+    pub directory: Option<PathBuf>,
+    pub max_bytes: u64,
+    pub signing_secret_env: String,
+    pub download_ttl_seconds: u32,
+    pub reservation_ttl_seconds: u32,
+}
+impl Default for Attachments {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bucket: None,
+            s3: None,
+            directory: None,
+            max_bytes: 256 * 1024 * 1024,
+            signing_secret_env: "PH_ATTACHMENT_URL_SIGNING_SECRET".into(),
+            download_ttl_seconds: 3600,
+            reservation_ttl_seconds: 3600,
+        }
+    }
+}
+impl Config {
+    /// Freeze deployment options for a desktop distribution. Resolve project
+    /// drive names/icons on the build machine. Installed packages, data and
+    /// listeners are assigned by the launcher on the destination machine.
+    pub fn desktop_distribution(mut self) -> Result<Self> {
+        ensure!(
+            self.server.host.is_loopback()
+                && self.server.prefix.is_empty()
+                && self.server.connect.is_none()
+                && self.server.public_url.is_none()
+                && !self.server.trust_forwarded_headers,
+            "desktop services require a local listener without a proxy, prefix or site"
+        );
+        ensure!(
+            self.node.packages.is_empty()
+                && self.node.catalog.is_empty()
+                && self.node.issued_credentials.is_empty()
+                && self.node.hypercore.is_none()
+                && self.node.node_binary.is_none()
+                && self.attachments.directory.is_none()
+                && self.ai.as_ref().is_none_or(|a| a.demo_key_file.is_none())
+                && self
+                    .workflow_oauth
+                    .as_ref()
+                    .is_none_or(|o| o
+                        .apps
+                        .iter()
+                        .all(|a| a.clients.web.is_none() && a.clients.desktop.is_none())),
+            "desktop distributions cannot reference external files. Include approved packages with --package"
+        );
+        self.node.drives = self.node.resolve_drives()?;
+        self.node.project_root = None;
+        self.node.data_dir = "switchboard".into();
+        self.server.host = Ipv4Addr::LOCALHOST.into();
+        self.server.port = 0;
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
+        let mut config: Self =
+            serde_json::from_slice(&raw).context("invalid Switchboard configuration")?;
+        let base = path
+            .canonicalize()?
+            .parent()
+            .context("missing config parent")?
+            .to_owned();
+        config.node.resolve_paths(&base);
+        if let Some(site) = &mut config.server.connect {
+            site.bundle = base.join(&site.bundle);
+        }
+        if let Some(oauth) = &mut config.workflow_oauth {
+            oauth.resolve_paths(&base);
+        }
+        if let Some(path) = config.ai.as_mut().and_then(|ai| ai.demo_key_file.as_mut()) {
+            *path = base.join(&*path);
+        }
+        if let Some(path) = &mut config.attachments.directory {
+            *path = base.join(&*path)
+        }
+        Ok(config)
+    }
+    pub fn address(&self) -> SocketAddr {
+        SocketAddr::new(self.server.host, self.server.port)
+    }
+    pub fn drain(&self) -> Duration {
+        Duration::from_secs(self.server.drain_seconds)
+    }
+    pub fn validate(&self) -> Result<()> {
+        if let Some(options) = &self.ai {
+            options.validate()?;
+            ensure!(
+                !options.allow_without_auth || self.server.host.is_loopback(),
+                "the unauthenticated AI gateway is limited to a loopback listener"
+            );
+        }
+        if let Some(options) = &self.telemetry {
+            options.validate()?;
+        }
+        let auth = &self.authorization;
+        let licensed = auth.access.mode == AccessMode::Licensed;
+        if licensed {
+            ensure!(
+                auth.access
+                    .gate_url
+                    .as_deref()
+                    .is_some_and(|url| !url.is_empty())
+                    && !auth.access.gate_token_env.is_empty()
+                    && auth
+                        .access
+                        .gate_token_env
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "ACCESS=licensed requires a gate URL and a gate token environment variable"
+            );
+        }
+        let exempt = &auth.require_authenticated_caller_exempt_paths;
+        ensure!(
+            exempt.is_empty() || licensed || auth.require_authenticated_caller,
+            "authentication exemptions need an enabled caller requirement"
+        );
+        ensure!(
+            exempt
+                .iter()
+                .all(|p| p.trim().starts_with('/') && !p.contains(['?', '#', '*'])),
+            "use exact absolute paths for authentication exemptions"
+        );
+        for (name, variable) in &self.extension_databases {
+            ensure!(
+                !name.is_empty()
+                    && !variable.is_empty()
+                    && variable
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid extension database configuration"
+            );
+        }
+        if self.server.inspection_admin {
+            ensure!(
+                self.authorization.policy != AuthorizationPolicy::Open
+                    && !self.authorization.admins.is_empty(),
+                "inspection-admin requires an authenticated administrator"
+            );
+        }
+        self.workflow_limits.validate()?;
+        if let Some(oauth) = &self.workflow_oauth {
+            oauth.validate()?;
+        }
+        if !self.workflows.is_empty() || self.workflow_oauth.is_some() {
+            ensure!(
+                self.workflow_runtime != Some(false),
+                "workflows configured while workflow runtime is disabled"
+            );
+            ensure!(
+                self.authorization.policy != AuthorizationPolicy::Open
+                    && !self.authorization.admins.is_empty(),
+                "workflows require an authenticated administrator"
+            );
+            for flow in &self.workflows {
+                flow.validate()?;
+            }
+        }
+        if self.privacy.is_some() {
+            ensure!(
+                self.node.hypercore.is_none(),
+                "Hypercore retains historical blocks and cannot support erasure"
+            );
+            ensure!(
+                self.authorization.policy != AuthorizationPolicy::Open
+                    && !self.authorization.admins.is_empty(),
+                "privacy requires an authenticated administrator"
+            );
+        }
+        self.node.validate()?;
+        let s = &self.server;
+        ensure!(
+            (1..=3600).contains(&s.drain_seconds) && (1..=3600).contains(&s.request_seconds),
+            "invalid deadline"
+        );
+        ensure!(
+            s.prefix.is_empty()
+                || s.prefix.starts_with('/')
+                    && s.prefix.split('/').skip(1).all(|part| !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')),
+            "invalid route prefix"
+        );
+        ensure!(
+            s.host.is_loopback()
+                || self.authorization.policy != AuthorizationPolicy::Open
+                || s.allow_public_open,
+            "binding an OPEN server to a public interface requires allowPublicOpen"
+        );
+        if self.authorization.policy == AuthorizationPolicy::AdminOnly {
+            ensure!(
+                !self.authorization.admins.is_empty(),
+                "ADMIN_ONLY needs at least one administrator"
+            )
+        }
+        for id in &self.authorization.admins {
+            ensure!(
+                id.starts_with("0x")
+                    && id.len() == 42
+                    && id.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit),
+                "invalid administrator address"
+            );
+        }
+        ensure!(
+            self.authorization
+                .audience
+                .as_deref()
+                .is_none_or(|s| !s.is_empty()),
+            "empty audience"
+        );
+        if let Some(base) = &s.public_url {
+            let url = url::Url::parse(base)?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path() == "/",
+                "publicUrl must be an HTTP origin, use prefix for the path"
+            );
+        }
+        for origin in &s.origins {
+            let url = origin.parse::<axum::http::Uri>()?;
+            ensure!(
+                matches!(url.scheme_str(), Some("http" | "https"))
+                    && url.authority().is_some()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && !origin.contains('@')
+                    && !origin.ends_with('/'),
+                "an origin must contain only scheme and authority"
+            );
+        }
+        let a = &self.attachments;
+        if let Some(settings) = &a.s3 {
+            settings.validate(
+                a.bucket
+                    .as_deref()
+                    .context("attachments.s3 requires a bucket")?,
+            )?;
+            ensure!(
+                a.reservation_ttl_seconds <= 604800,
+                "S3 upload target TTL exceeds 7 days"
+            );
+        }
+        ensure!(
+            a.directory.is_none() || a.bucket.is_none(),
+            "select one attachment backend"
+        );
+        ensure!(
+            a.max_bytes > 0
+                && (1..=604800).contains(&a.download_ttl_seconds)
+                && a.reservation_ttl_seconds > 0,
+            "invalid attachment limits"
+        );
+        ensure!(
+            !a.signing_secret_env.is_empty()
+                && a.signing_secret_env
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid secret variable"
+        );
+        if !s.host.is_loopback()
+            && a.enabled
+            && a.s3.is_none()
+            && std::env::var_os(&a.signing_secret_env).is_some()
+        {
+            ensure!(
+                s.public_url.is_some(),
+                "signed external downloads require a public URL"
+            );
+        }
+        let mut channels = std::collections::BTreeSet::new();
+        for peer in &self.peers {
+            ensure!(channels.insert(&peer.id), "duplicate peer id")
+        }
+        Ok(())
+    }
+    pub fn apply_environment(&mut self, read: impl Fn(&str) -> Option<String>) -> Result<()> {
+        self.node.protocol = self.node.protocol.with_environment(&read)?;
+        if let Some(workers) = read("REACTOR_WORKERS") {
+            self.node.workers = match workers.trim() {
+                "auto" => None,
+                n => Some(
+                    n.parse()
+                        .context("REACTOR_WORKERS must be auto or 0..256")?,
+                ),
+            };
+        }
+        if let Some(value) = read("REACTOR_PROJECTION_WORKER") {
+            self.node.projection_worker = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => true,
+                "0" | "false" | "off" | "no" => false,
+                _ => anyhow::bail!("invalid REACTOR_PROJECTION_WORKER"),
+            };
+        }
+        if let Some(endpoint) = read("PH_OTEL_ENDPOINT") {
+            self.telemetry.get_or_insert_default().endpoint = endpoint;
+        }
+        if let Some(options) = &mut self.telemetry {
+            if let Some(name) = read("OTEL_SERVICE_NAME") {
+                options.service_name = name;
+            }
+            if let Some(ms) = read("OTEL_METRIC_EXPORT_INTERVAL") {
+                options.interval_ms = ms.parse()?;
+            }
+        }
+        if read("OTEL_SDK_DISABLED").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            self.telemetry = None;
+        }
+        if let Some(value) = read("PH_SWITCHBOARD_PORT").or_else(|| read("PORT")) {
+            self.server.port = value.parse().context("invalid port")?;
+        }
+        if let Some(value) = read("PH_SWITCHBOARD_HOST") {
+            self.server.host = value.parse()?;
+        }
+        if let Some(path) = read("PH_USER_DATA_DIR") {
+            self.node.data_dir = path.into();
+        }
+        if let Some(name) = ["PH_REACTOR_DATABASE_URL", "PH_SWITCHBOARD_DATABASE_URL"]
+            .into_iter()
+            .find(|k| read(k).is_some())
+        {
+            self.node.postgres_env = Some(name.into());
+        }
+        if let Some(path) = read("PH_CONNECT_BUNDLE") {
+            self.server.connect = Some(Connect {
+                bundle: path.into(),
+                sha256: read("PH_CONNECT_SHA256"),
+            });
+        }
+        if let Some(value) = read("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS") {
+            self.attachments.download_ttl_seconds = value.parse()?;
+        }
+        let auth = &mut self.authorization;
+        if let Some(mode) = read("ACCESS") {
+            auth.access.mode = serde_json::from_value(mode.trim().to_ascii_lowercase().into())
+                .context("ACCESS must be open or licensed")?;
+        }
+        if let Some(url) = read("VETRA_GATE_URL") {
+            auth.access.gate_url = Some(url);
+        }
+        if let Some(id) = read("VETRA_APP_ID") {
+            auth.access.app_id = Some(id);
+        }
+        if let Some(grace) = read("ACCESS_GATE_GRACE_MS") {
+            auth.access.grace_ms = grace.parse()?;
+        }
+        if let Some(value) = read("REQUIRE_AUTHENTICATED_CALLER") {
+            auth.require_authenticated_caller = value.parse()?;
+        }
+        if let Some(value) = read("REQUIRE_AUTHENTICATED_CALLER_EXEMPT_PATHS") {
+            auth.require_authenticated_caller_exempt_paths = value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        let rest = read("PH_RENOWN_URL");
+        let graphql = read("PH_RENOWN_SWITCHBOARD_URL");
+        ensure!(
+            rest.is_none() || graphql.is_none(),
+            "configure only one Renown authority"
+        );
+        // The TypeScript names select a source separately from its address.
+        let (rest, graphql) = if rest.is_none() && graphql.is_none() {
+            environment::renown(&read)?
+        } else {
+            (rest, graphql)
+        };
+        if let Some((url, source)) = rest
+            .map(|v| (v, ph_runtime::RenownSource::Rest))
+            .or_else(|| graphql.map(|v| (v, ph_runtime::RenownSource::Switchboard)))
+        {
+            self.node.renown = Some(ph_runtime::Renown {
+                source,
+                url,
+                cache_ttl_ms: 60_000,
+            });
+        }
+        if let Some(value) =
+            read("PH_RENOWN_CACHE_TTL_MS").or_else(|| read("CREDENTIAL_VERIFICATION_CACHE_TTL_MS"))
+            && let Some(options) = &mut self.node.renown
+        {
+            options.cache_ttl_ms = value.parse()?;
+        }
+        environment::apply(self, &read)?;
+        for (name, advice) in environment::ignored(&read) {
+            tracing::warn!("{name} has no effect on this server: {advice}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "Serve Powerhouse Reactor, application subgraphs and attachments"
+)]
+pub struct Options {
+    /// JSON settings. Relative paths resolve from this file.
+    #[arg(short, long, env = "PH_SWITCHBOARD_CONFIG")]
+    pub config: Option<PathBuf>,
+    #[arg(long)]
+    pub host: Option<IpAddr>,
+    #[arg(short, long)]
+    pub port: Option<u16>,
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub memory: bool,
+    #[arg(long)]
+    pub no_examples: bool,
+    #[arg(long)]
+    pub no_attachments: bool,
+    /// Serve an immutable Connect web application at the server root.
+    #[arg(long)]
+    pub connect: Option<PathBuf>,
+    /// Require this exact bundle digest on startup.
+    #[arg(long, requires = "connect")]
+    pub connect_sha256: Option<String>,
+    #[arg(long)]
+    pub rebuild: bool,
+    /// Maximum concurrent reductions. Zero selects serial execution.
+    #[arg(long)]
+    pub workers: Option<usize>,
+    /// Publish committed snapshots on an independent worker.
+    #[arg(long, num_args=0..=1, default_missing_value="true",require_equals=true)]
+    pub projection_worker: Option<bool>,
+    /// Digest-pinned package manifest, repeatable.
+    #[arg(long)]
+    pub package: Vec<PathBuf>,
+    /// Prepare the store, models and schemas and exit without listening.
+    #[arg(long)]
+    pub check: bool,
+}
+impl Options {
+    pub fn resolve(&self) -> Result<Config> {
+        let mut cfg = self
+            .config
+            .as_deref()
+            .map(Config::load)
+            .transpose()?
+            .unwrap_or_default();
+        cfg.apply_environment(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))?;
+        if let Some(host) = self.host {
+            cfg.server.host = host
+        }
+        if let Some(port) = self.port {
+            cfg.server.port = port
+        }
+        if let Some(workers) = self.workers {
+            cfg.node.workers = Some(workers);
+        }
+        if let Some(value) = self.projection_worker {
+            cfg.node.projection_worker = value;
+        }
+        if let Some(dir) = self.data_dir.as_ref() {
+            cfg.node.data_dir = dir.clone()
+        }
+        if self.memory {
+            cfg.node.memory = true;
+            cfg.node.postgres_env = None;
+        }
+        if self.no_examples {
+            cfg.node.examples = false;
+        }
+        if self.no_attachments {
+            cfg.attachments.enabled = false;
+        }
+        if let Some(path) = &self.connect {
+            cfg.server.connect = Some(Connect {
+                bundle: path.clone(),
+                sha256: self.connect_sha256.clone(),
+            });
+        }
+        cfg.node.rebuild |= self.rebuild;
+        cfg.node.packages.extend(self.package.iter().cloned());
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}

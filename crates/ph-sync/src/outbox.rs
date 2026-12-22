@@ -1,0 +1,307 @@
+use crate::{Channel, Envelope, Hold, Role, Row, SyncManager, state::Pointer};
+use anyhow::{Context, Result, ensure};
+use ph_reactor::{DocumentKey, event_row, is_replay, may_send};
+use ph_wire::HoldReason;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+type Visibility = BTreeMap<String, BTreeSet<String>>;
+
+impl SyncManager {
+    async fn visibility(&self, ch: &mut Channel) -> Result<Visibility> {
+        let mut view = self.reactor.view(ch.owner.clone());
+        if ch.role == Role::Serve {
+            let permissions = self.access.clone();
+            view = view.with_permissions(move |actor, id| permissions.read(actor, id));
+        }
+        let branch = &ch.filter.branch;
+        let selected: BTreeSet<_> = ch.filter.document_id.iter().collect();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::from([ch.drive.clone()]);
+        // A filtered requester might have no parent state, but still owns
+        // pending edits to the explicitly selected documents.
+        if ch.role == Role::Request {
+            queue.extend(ch.filter.document_id.clone());
+        }
+        let mut previous = ch.visible.keys();
+        let mut result = BTreeMap::new();
+        let mut retained = BTreeSet::new();
+        // Expand the reachable graph first. Previously visible documents
+        // outside that graph can send their final deletion, never a new
+        // subtree or subsequent edits to a merely unlinked file.
+        loop {
+            let previous_only = queue.is_empty();
+            let mut keys = Vec::new();
+            while keys.len() < 64 {
+                let next = if previous_only {
+                    previous.next().cloned()
+                } else {
+                    queue.pop_front()
+                };
+                let Some(id) = next else {
+                    break;
+                };
+                if visited.insert(id.clone()) {
+                    keys.push(DocumentKey::new(id, branch));
+                }
+            }
+            if keys.is_empty() {
+                if previous_only {
+                    break;
+                }
+                continue;
+            }
+            for (key, doc) in view.replication_bases(&keys).await? {
+                let id = key.document_id;
+                if previous_only {
+                    if !doc.deleted {
+                        continue;
+                    }
+                } else {
+                    queue.extend(doc.members);
+                }
+                if !selected.is_empty() && !selected.contains(&id) {
+                    continue;
+                }
+                let reason = match &ch.peer {
+                    Some(peer) => peer.held(&doc.protocols),
+                    None => Some(HoldReason {
+                        protocol: "base-reducer".into(),
+                        version: 3,
+                        peer_supports: vec![1, 2],
+                    }),
+                };
+                if let Some(reason) = reason.or_else(|| {
+                    ch.refused.contains(&id).then(|| HoldReason {
+                        protocol: "base-reducer".into(),
+                        version: 3,
+                        peer_supports: vec![],
+                    })
+                }) {
+                    retained.insert(id.clone());
+                    ch.holds.entry(id.clone()).or_insert_with(|| Hold {
+                        remote_name: ch.name.clone(),
+                        document_id: id.clone(),
+                        branch: branch.clone(),
+                        reason,
+                        held_at_utc_ms: ph_wire::timestamp(),
+                    });
+                    continue;
+                }
+                if doc.transferable {
+                    result.insert(id, doc.scopes);
+                }
+            }
+        }
+        ch.holds.retain(|key, _| retained.contains(key));
+        Ok(result)
+    }
+    fn queue_event(&self, ch: &mut Channel, event: ph_store::Event) -> Result<()> {
+        // A replay repeats an operation from an earlier event, which this
+        // channel has already handled. Peers order operations themselves and
+        // drop known ids. Without this check one late edit resends the whole
+        // tail to every peer. A permission change or a reset scans from zero,
+        // so it still meets the first event of each operation.
+        if is_replay(&event) || event.source_peer.as_deref() == Some(&ch.storage_key()) {
+            return Ok(());
+        }
+        let Some(allowed) = ch.visible.get(&event.stream.document_id) else {
+            return Ok(());
+        };
+        if event.stream.branch != ch.filter.branch
+            || (!ch.filter.scope.is_empty() && !ch.filter.scope.contains(&event.stream.scope))
+        {
+            return Ok(());
+        }
+        let row = event_row(&event)?;
+        if !may_send(allowed, &row.operation) {
+            return Ok(());
+        }
+        // Backfilled history can predate already emitted rows. Allocate
+        // fresh channel positions without changing the signed operation.
+        let next = event.ordinal.max(ch.progress.allocated + 1);
+        ensure!(next <= i32::MAX as u64, "ChannelOrdinalOverflowError");
+        ch.progress.allocated = next;
+        ch.outbox.push_back(Pointer {
+            marker: false,
+            source: event.ordinal,
+            ordinal: next,
+            id: event.stream.document_id,
+            scope: event.stream.scope,
+            sent: false,
+        });
+        Ok(())
+    }
+
+    async fn derive_pending(&self, ch: &mut Channel) -> Result<()> {
+        // Never use the permissions from this walk to emit edits that were
+        // committed later. An arriving tail is picked up by the next page.
+        let head = self.reactor.store().head().await?;
+        let visible = self.visibility(ch).await?;
+        ch.outbox
+            .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
+        self.queue_markers(ch).await?;
+        ch.catch_up.retain(|k, _| visible.contains_key(k));
+        for (id, scopes) in &visible {
+            if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
+                ch.catch_up.insert(id.clone(), 0);
+                ch.outbox.retain(|p| p.id != *id);
+            }
+        }
+        ch.visible = visible;
+        for id in ch.catch_up.keys().cloned().collect::<Vec<_>>() {
+            let mut after = ch.catch_up[&id];
+            while ch.outbox.len() < self.max_buffered {
+                let limit = (self.max_buffered - ch.outbox.len()).min(512) as u32;
+                let events = self
+                    .reactor
+                    .store()
+                    .document(&id, &ch.filter.branch, after, limit)
+                    .await?;
+                let done = events.len() < limit as usize
+                    || events
+                        .last()
+                        .is_some_and(|e| e.ordinal >= ch.progress.scanned);
+                for e in events {
+                    if e.ordinal > ch.progress.scanned {
+                        break;
+                    }
+                    after = e.ordinal;
+                    self.queue_event(ch, e)?;
+                }
+                if done {
+                    ch.catch_up.remove(&id);
+                    break;
+                }
+                ch.catch_up.insert(id.clone(), after);
+            }
+            if ch.outbox.len() >= self.max_buffered {
+                return Ok(());
+            }
+        }
+        let ids = ch.visible.keys().cloned().collect::<Vec<_>>();
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        while ch.progress.scanned < head && ch.outbox.len() < self.max_buffered {
+            let limit = (self.max_buffered - ch.outbox.len()).min(512) as u32;
+            let page = self
+                .reactor
+                .store()
+                .collection(&ids, &ch.filter.branch, ch.progress.scanned, head, limit)
+                .await?;
+            let done = page.len() < limit as usize;
+            for e in page {
+                ch.progress.scanned = e.ordinal;
+                self.queue_event(ch, e)?;
+            }
+            if done {
+                ch.progress.scanned = head;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn outgoing(&self, ch: &mut Channel) -> Result<(Vec<Envelope>, bool)> {
+        self.derive_pending(ch).await?;
+        let mut result = Vec::<Row>::new();
+        let mut retired = BTreeSet::new();
+        let mut bytes = 0;
+        let mut pointers = ch.outbox.iter_mut();
+        // Fetch exact source positions in bounded groups. Backfill and
+        // per-peer ordering mean the ordinals need not be contiguous.
+        'page: while result.len() < self.page_size {
+            let pending = pointers
+                .by_ref()
+                .take(32.min(self.page_size - result.len()))
+                .collect::<Vec<_>>();
+            if pending.is_empty() {
+                break;
+            }
+            let sources = pending
+                .iter()
+                .filter(|p| !p.marker)
+                .map(|p| p.source)
+                .collect::<Vec<_>>();
+            let mut events = self
+                .reactor
+                .store()
+                .events_at(&sources)
+                .await?
+                .into_iter()
+                .map(|e| (e.ordinal, e))
+                .collect::<BTreeMap<_, _>>();
+            for pointer in pending {
+                let row = if pointer.marker {
+                    let record = self
+                        .reactor
+                        .marker(&pointer.id)
+                        .await?
+                        .context("purge marker missing")?;
+                    Row {
+                        context: ph_wire::Coordinates {
+                            document_id: pointer.id.clone(),
+                            document_type: record.document_type().into(),
+                            branch: "main".into(),
+                            scope: ph_wire::DOCUMENT.into(),
+                            ordinal: pointer.ordinal,
+                        },
+                        operation: record.marker,
+                    }
+                } else {
+                    let Some(event) = events.remove(&pointer.source) else {
+                        // An irreversible purge may have removed this referenced row.
+                        retired.insert(pointer.source);
+                        continue;
+                    };
+                    ensure!(
+                        event.stream.document_id == pointer.id
+                            && event.stream.scope == pointer.scope
+                            && event.stream.branch == ch.filter.branch,
+                        "corrupt sync outbox pointer"
+                    );
+                    let mut row = event_row(&event)?;
+                    row.context.ordinal = pointer.ordinal;
+                    row
+                };
+                let size = serde_json::to_vec(&row)?.len();
+                if !result.is_empty() && bytes + size > 4 * 1024 * 1024 {
+                    break 'page;
+                }
+                bytes += size;
+                pointer.sent = true;
+                ch.progress.emitted = ch.progress.emitted.max(pointer.ordinal);
+                result.push(row);
+            }
+        }
+        ch.outbox.retain(|p| !retired.contains(&p.source));
+        let has_more = ch.outbox.len() > result.len()
+            || !ch.catch_up.is_empty()
+            || ch.progress.scanned < self.reactor.store().head().await?;
+        // A transport envelope contains one document, branch and scope.
+        // Consecutive chunks of that document can depend on the earlier key.
+        let mut envelopes = Vec::<Envelope>::new();
+        let mut latest = BTreeMap::<DocumentKey, String>::new();
+        for row in result {
+            let key = row.context.key();
+            if let Some(last) = envelopes.last_mut()
+                && last
+                    .rows()
+                    .first()
+                    .is_some_and(|r| r.context.key() == key && r.context.scope == row.context.scope)
+            {
+                last.operations
+                    .as_mut()
+                    .context("expected operations")?
+                    .push(row);
+                continue;
+            }
+            let name = format!("e{}", row.context.ordinal);
+            let deps = latest.insert(key, name.clone()).into_iter().collect();
+            envelopes.push(Envelope::operations(
+                ch.transport_id(),
+                name,
+                deps,
+                vec![row],
+            ));
+        }
+        Ok((envelopes, has_more))
+    }
+}

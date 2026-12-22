@@ -1,0 +1,17 @@
+[package]
+name = "ph-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ph-runtime = { path = "../ph-runtime" }
+ph-wire = { path = "../ph-wire" }
+url="2.5"
+sysinfo = {version="0.39.6",default-features=false,features=["system"]}
+uuid.workspace = true
+tokio.workspace = true
+tempfile.workspace = true

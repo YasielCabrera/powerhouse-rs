@@ -1,0 +1,1004 @@
+//! Triggers provided by pieces. Each workflow owns one source: it is enabled
+//! once for a configuration, then polled or fed with webhook deliveries. The
+//! items a hook returns are committed together with the values it stored, so a
+//! crash neither loses an item nor starts it twice.
+use crate::{
+    CORE, Engine, Failure, Parent, Result, Run, Schedule, Secret, Services, Trigger, Value, digest,
+    engine::pause,
+    json,
+    links::random_token,
+    pieces::{Block, Reply},
+    services::VALUES,
+};
+use anyhow::{Context, bail, ensure};
+use ph_extensions::CancellationToken;
+use ph_store::{Commit, Lease};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Duration};
+use uuid::Uuid;
+
+const SOURCES: &str = "workflow.sources";
+const TOKENS: &str = "workflow.sources.tokens";
+const SEEN: &str = "workflow.sources.seen";
+const INBOX: &str = "workflow.sources.inbox";
+pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: u64 = 30 * 60_000;
+const DEDUPE_MS: u64 = 30_000;
+const DELIVERY_ATTEMPTS: u32 = 8;
+const PARALLEL: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum SourceStatus {
+    Enabled,
+    Error,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Source {
+    /// Digest of what it was enabled with. Any difference enables it again.
+    version: String,
+    trigger: Trigger,
+    pub status: SourceStatus,
+    webhook: bool,
+    pub interval: u64,
+    /// The next poll, or the next attempt to enable. None: not by itself.
+    pub next: Option<u64>,
+    /// When its hook last ran, for a poll or a delivery.
+    #[serde(default)]
+    pub last: Option<u64>,
+    pub error: Option<String>,
+    pub failures: u32,
+    pub token: Option<String>,
+    pub created: u64,
+    pub renew_at: Option<u64>,
+    pub renew_error: Option<String>,
+    pub renew_failures: u32,
+    /// Items waiting to become runs.
+    batch: Option<Batch>,
+    /// The hook may have registered with its provider before it failed.
+    release: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Batch {
+    id: String,
+    items: Vec<Value>,
+    parent: Option<Parent>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Delivery {
+    payload: Value,
+    attempts: u32,
+    due: u64,
+}
+struct Hook<'a> {
+    task: &'a str,
+    payload: Value,
+    run: Option<&'a str>,
+    token: Option<&'a str>,
+}
+/// Pieces such as Catch Webhook hand on the whole request. What proved the
+/// sender's identity has no place in the journal.
+fn caller_secrets(headers: &Value) -> Vec<Secret> {
+    let private = |name: &str| {
+        [
+            "authorization",
+            "cookie",
+            "signature",
+            "token",
+            "secret",
+            "api-key",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+    };
+    headers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| private(name))
+        .filter_map(|(_, value)| Secret::new(value.as_str()?.to_owned()).ok())
+        .collect()
+}
+type Values = BTreeMap<String, Option<Value>>;
+
+/// A workflow another workflow calls. It has no schedule and no public URL.
+pub(crate) fn callable(t: &Trigger) -> bool {
+    t.piece_name == crate::SUBFLOWS && t.trigger_name == "callableFlow"
+}
+/// `pollEverySeconds` belongs to the host. The piece never sees it.
+fn poll_every(trigger: &Trigger) -> Option<u64> {
+    let raw = &trigger.config["pollEverySeconds"];
+    let seconds = raw.as_f64().or_else(|| raw.as_str()?.parse().ok())?;
+    (seconds.is_finite() && seconds > 0.).then_some((seconds * 1000.) as u64)
+}
+fn cron(expression: &str, timezone: &str) -> Result<Schedule> {
+    Schedule::parse(&json!({"mode":"cron","cron":expression.trim(),"timezone":timezone}))
+}
+fn backoff(interval: u64, failures: u32) -> u64 {
+    interval
+        .saturating_mul(1 << failures.min(20))
+        .min(MAX_BACKOFF)
+}
+/// Trying again can't help until somebody edits the workflow or the host.
+fn permanent(failure: &Failure) -> bool {
+    matches!(
+        failure.name.as_str(),
+        "PropsValidationError"
+            | "DynamicPropertiesError"
+            | "UnsupportedContextMemberError"
+            | "Configuration"
+    ) || failure.message.ends_with("is not supported by this host")
+}
+fn config(message: impl Into<String>) -> Failure {
+    Failure::new("Configuration", message)
+}
+
+impl Engine {
+    pub(crate) fn trigger_block(&self, t: &Trigger) -> Option<&Block> {
+        self.piece_triggers.get(&(
+            t.piece_name.clone(),
+            t.piece_version.clone(),
+            t.trigger_name.clone(),
+        ))
+    }
+    /// The trigger of a workflow that a piece hook serves.
+    pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(&Trigger, &Block)> {
+        let t = self.flows.get(flow)?.definition.trigger.as_ref()?;
+        if t.piece_name == CORE || crate::events::kind(t) {
+            return None;
+        }
+        Some((t, self.trigger_block(t)?))
+    }
+    fn source_version(&self, t: &Trigger, block: &Block) -> Result<String> {
+        let base = block.webhook().then_some(self.public_url.as_ref());
+        digest(&(t, base))
+    }
+    pub(crate) async fn source(&self, flow: &str) -> Result<Option<Source>> {
+        Ok(self.source_row(flow).await?.1)
+    }
+    async fn source_row(&self, flow: &str) -> Result<(u64, Option<Source>)> {
+        let row = self.store.get(SOURCES, flow).await?;
+        Ok((
+            row.revision,
+            row.value.map(serde_json::from_value).transpose()?,
+        ))
+    }
+    /// Where a workflow's webhook trigger is reached from outside. None without
+    /// a public URL, and until a piece has registered its webhook.
+    pub async fn webhook_address(&self, flow: &str) -> Result<Option<String>> {
+        if let Some(path) = self.webhook_path(flow).await? {
+            return Ok(self.public_url.as_ref().map(|base| format!("{base}{path}")));
+        }
+        let source = self.source(flow).await?;
+        let source = source.filter(|s| s.webhook && s.status == SourceStatus::Enabled);
+        Ok(source.and_then(|s| self.hook_url(s.token.as_ref()?)))
+    }
+    pub(crate) fn hook_url(&self, token: &str) -> Option<String> {
+        Some(format!(
+            "{}/workflows/hooks/{token}",
+            self.public_url.as_ref()?
+        ))
+    }
+    async fn call_hook(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        hook: Hook<'_>,
+        sandbox: Option<&str>,
+    ) -> std::result::Result<(Reply, Values), Failure> {
+        let block = self
+            .trigger_block(t)
+            .ok_or_else(|| config("this trigger's piece is no longer installed"))?;
+        block
+            .check(flow, t.reactor_connection_id.as_deref())
+            .map_err(|e| config(e.to_string()))?;
+        let secret = match &t.connection_id {
+            Some(id) => Some(
+                self.secrets
+                    .resolve(flow, &t.piece_name, id)
+                    .await
+                    .map_err(|_| Failure::new("ConnectionUnavailable", "connection unavailable"))?,
+            ),
+            None => None,
+        };
+        let services = Services {
+            engine: self,
+            flow,
+            sandbox,
+            step: None,
+            // A poll only moves its cursor together with the items it found.
+            pending: (hook.task == "run").then(Default::default),
+            secret: secret.as_ref(),
+            access: None,
+        };
+        let mut variables = json!({});
+        if let Some(flow) = self.flows.get(flow) {
+            for v in &flow.definition.variables {
+                variables[&v.key] = v.value.clone();
+            }
+        }
+        let mut props = crate::resolve(&json!({"variables":variables}), &t.config)
+            .map_err(|e| config(e.to_string()))?;
+        if let Some(map) = props.as_object_mut() {
+            map.remove("pollEverySeconds");
+        }
+        let settings = t.property_settings.as_deref();
+        // Teardown is never refused.
+        if hook.task != "onDisable" {
+            crate::dynamic::check(&props, settings)?;
+        }
+        let context = json!({"workflowId":flow,"runId":hook.run,"stepPath":t.id,"propsValue":props,
+            "schemas":crate::dynamic::schemas(settings),
+            "credential":secret.as_ref().map(Secret::expose),"payload":hook.payload,
+            "webhookUrl":hook.token.and_then(|token|self.hook_url(token)),"isRepublish":false,
+            "publicUrl":self.public_url,"maxFileBytes":self.limits.file_bytes});
+        let reply = block
+            .invoke(
+                hook.task,
+                context,
+                None,
+                Some(&services),
+                Some(self.limits.step_timeout),
+            )
+            .await;
+        match reply {
+            Ok(mut reply) => {
+                if let Some(secret) = &secret {
+                    secret.scrub(&mut reply.value);
+                }
+                let values = services
+                    .pending
+                    .map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))
+                    .unwrap_or_default();
+                Ok((reply, values))
+            }
+            Err(mut failure) => {
+                if let Some(secret) = &secret {
+                    failure.message = secret.redact(&failure.message);
+                }
+                Err(failure)
+            }
+        }
+    }
+    /// Give the trigger its chance to prepare a run, before the first step.
+    pub(crate) async fn start_trigger(
+        &self,
+        run: &Run,
+        lease: &mut Lease,
+    ) -> Result<std::result::Result<(), Failure>> {
+        let Some((t, block)) = self
+            .piece_trigger(&run.workflow_id)
+            .filter(|_| run.test_step.is_none())
+        else {
+            return Ok(Ok(()));
+        };
+        if !block.hook("onStart") {
+            return Ok(Ok(()));
+        }
+        let hook = Hook {
+            task: "onStart",
+            payload: run.trigger.clone(),
+            run: Some(&run.id),
+            token: None,
+        };
+        let work = self.call_hook(&run.workflow_id, t, hook, None);
+        let timeout = self.limits.step_timeout + Duration::from_secs(5);
+        Ok(match self.holding(lease, timeout, work).await? {
+            Some(result) => result.map(|_| ()),
+            None => Err(Failure::new("TimeoutError", "onStart took too long")),
+        })
+    }
+
+    pub(crate) async fn watch_sources(&self, stop: &CancellationToken) {
+        let mut failures = 0;
+        while !stop.is_cancelled() {
+            let next = tokio::select! {
+                // Dropping a hook here is safe. Its items were not committed,
+                // so the next start polls or delivers again.
+                _ = stop.cancelled() => return,
+                result = self.sources() => match result {
+                    Ok(()) => {
+                        failures = 0;
+                        Duration::from_secs(1)
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        tracing::warn!(%error, "workflow triggers could not be read");
+                        pause(failures)
+                    }
+                }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = self.sources_wake.notified() => {}
+                _ = tokio::time::sleep(next) => {}
+            }
+        }
+    }
+    /// One pass over every source that has something to do.
+    pub(crate) async fn sources(&self) -> Result<()> {
+        use futures::{StreamExt, stream};
+        let mut flows = self
+            .flows
+            .keys()
+            .filter(|id| self.piece_trigger(id).is_some())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut after = None;
+        loop {
+            let rows = self.store.scan(SOURCES, "", after.as_deref(), 256).await?;
+            let done = rows.len() < 256;
+            for row in rows {
+                after = Some(row.key.clone());
+                flows.insert(row.key);
+            }
+            if done {
+                break;
+            }
+        }
+        stream::iter(flows)
+            .for_each_concurrent(PARALLEL, |flow| async move {
+                if let Err(error) = self.serve(&flow).await {
+                    tracing::warn!(workflow = flow, %error, "workflow trigger failed");
+                }
+            })
+            .await;
+        Ok(())
+    }
+    async fn source_lease(&self, flow: &str) -> Result<Option<Lease>> {
+        let name = format!("workflow/source/{flow}");
+        match self
+            .store
+            .acquire_lease(&name, &Uuid::new_v4().to_string(), self.limits.lease_ms)
+            .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(e) if e.is_conflict() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    async fn own_source(&self, flow: &str) -> Result<Lease> {
+        let deadline = tokio::time::Instant::now() + self.limits.step_timeout;
+        loop {
+            if let Some(lease) = self.source_lease(flow).await? {
+                return Ok(lease);
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the trigger of this workflow is busy"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    async fn serve(&self, flow: &str) -> Result<()> {
+        if !self.source_due(flow).await? {
+            return Ok(());
+        }
+        let Some(mut lease) = self.source_lease(flow).await? else {
+            return Ok(());
+        };
+        let result = self.advance(flow, &mut lease).await;
+        self.store.release_lease(&lease).await?;
+        result
+    }
+    async fn source_due(&self, flow: &str) -> Result<bool> {
+        let row = self.source(flow).await?;
+        let Some((t, block)) = self.piece_trigger(flow) else {
+            return Ok(row.is_some());
+        };
+        let Some(row) = row else { return Ok(true) };
+        let now = self.store.now_ms().await?;
+        Ok(row.version != self.source_version(t, block)?
+            || row.batch.is_some()
+            || row.next.is_some_and(|at| at <= now)
+            || row.renew_at.is_some_and(|at| at <= now)
+            || !self
+                .store
+                .scan(INBOX, &format!("{flow}/"), None, 1)
+                .await?
+                .is_empty())
+    }
+    async fn put_source(&self, flow: &str, source: &Source, lease: &Lease) -> Result<()> {
+        let mut batch = Commit::default();
+        batch.fence(lease).put(SOURCES, flow, json!(source));
+        self.store.commit(batch).await?;
+        Ok(())
+    }
+    async fn advance(&self, flow: &str, lease: &mut Lease) -> Result<()> {
+        let mut row = self.source(flow).await?;
+        let parked = self.parked().await?.contains(flow);
+        // Items a former configuration found are still owed their runs.
+        if let Some(source) = &mut row
+            && source.batch.is_some()
+            && self.flows.contains_key(flow)
+        {
+            if parked {
+                return Ok(());
+            }
+            self.fire_batch(flow, source, lease).await?;
+        }
+        let Some((t, block)) = self.piece_trigger(flow) else {
+            if let Some(source) = row {
+                self.release(flow, &source, lease).await?;
+                self.clear_values(flow, None).await?;
+                let mut batch = Commit::default();
+                batch.fence(lease).delete(SOURCES, flow);
+                if let Some(token) = source.token {
+                    batch.delete(TOKENS, digest(&token)?);
+                }
+                self.store.commit(batch).await?;
+                self.clear(INBOX, &format!("{flow}/")).await?;
+            }
+            return Ok(());
+        };
+        let version = self.source_version(t, block)?;
+        let now = self.store.now_ms().await?;
+        let current = row.filter(|row| {
+            row.version == version
+                && (row.status == SourceStatus::Enabled || row.next.is_none_or(|at| at > now))
+        });
+        let mut source = match current {
+            Some(source) => source,
+            None => self.enable(flow, t, block, version, lease).await?,
+        };
+        if source.status != SourceStatus::Enabled {
+            return Ok(());
+        }
+        if source.renew_at.is_some_and(|at| at <= now) {
+            self.renew_source(flow, t, block, &mut source, lease)
+                .await?;
+        }
+        if parked {
+            return Ok(());
+        }
+        self.deliver_inbox(flow, t, &mut source, lease).await?;
+        if source.next.is_some_and(|at| at <= now) && !self.saturated(flow).await? {
+            self.poll(flow, t, &mut source, lease).await?;
+        }
+        Ok(())
+    }
+    /// Tell a trigger to let go of what it registered. A provider that can't
+    /// be reached must not keep a workflow from changing.
+    async fn release(&self, flow: &str, source: &Source, lease: &mut Lease) -> Result<()> {
+        if source.status != SourceStatus::Enabled && !source.release {
+            return Ok(());
+        }
+        let known = self.trigger_block(&source.trigger);
+        if !known.is_some_and(|block| block.hook("onDisable")) {
+            return Ok(());
+        }
+        let hook = Hook {
+            task: "onDisable",
+            payload: Value::Null,
+            run: None,
+            token: source.token.as_deref(),
+        };
+        let work = self.call_hook(flow, &source.trigger, hook, None);
+        let result = self
+            .holding(
+                lease,
+                self.limits.step_timeout + Duration::from_secs(5),
+                work,
+            )
+            .await?;
+        if let Some(Err(error)) = result {
+            tracing::warn!(workflow = flow, %error, "a former trigger could not be released");
+        }
+        Ok(())
+    }
+    async fn enable(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        block: &Block,
+        version: String,
+        lease: &mut Lease,
+    ) -> Result<Source> {
+        let previous = self.source(flow).await?;
+        let failures = previous
+            .as_ref()
+            .filter(|p| p.version == version)
+            .map_or(0, |p| p.failures);
+        if let Some(previous) = &previous {
+            self.release(flow, previous, lease).await?;
+        }
+        // A new configuration never inherits another one's cursor.
+        self.clear_values(flow, None).await?;
+        let webhook = block.webhook() && !callable(t);
+        let now = self.store.now_ms().await?;
+        // The address survives an edit, so a provider that only knows the URL
+        // keeps working.
+        let token = webhook.then(|| previous.and_then(|p| p.token).unwrap_or_else(random_token));
+        let mut source = Source {
+            version,
+            trigger: t.clone(),
+            status: SourceStatus::Error,
+            webhook,
+            interval: poll_every(t)
+                .unwrap_or(self.limits.poll_interval.as_millis() as u64)
+                .max(MIN_INTERVAL.as_millis() as u64),
+            next: None,
+            last: None,
+            error: None,
+            failures,
+            token,
+            created: now,
+            renew_at: None,
+            renew_error: None,
+            renew_failures: 0,
+            batch: None,
+            release: true,
+        };
+        let result = if webhook && self.public_url.is_none() {
+            source.release = false;
+            Err(config("Webhook triggers need the server's public URL"))
+        } else {
+            // Durable first: a provider may call back while it is registered.
+            source.next = Some(now);
+            let mut batch = Commit::default();
+            batch.fence(lease).put(SOURCES, flow, json!(source));
+            if let Some(token) = &source.token {
+                batch.put(TOKENS, digest(token)?, json!(flow));
+            }
+            self.store.commit(batch).await?;
+            source.next = None;
+            let hook = Hook {
+                task: "onEnable",
+                payload: Value::Null,
+                run: None,
+                token: source.token.as_deref(),
+            };
+            let work = self.call_hook(flow, t, hook, None);
+            self.holding(
+                lease,
+                self.limits.step_timeout + Duration::from_secs(5),
+                work,
+            )
+            .await?
+            .unwrap_or_else(|| Err(Failure::new("TimeoutError", "onEnable took too long")))
+        };
+        let now = self.store.now_ms().await?;
+        match result {
+            Ok((reply, _)) => {
+                source.status = SourceStatus::Enabled;
+                source.failures = 0;
+                if webhook {
+                    source.interval = self.limits.webhook_reconcile.as_millis() as u64;
+                    if let Some(expression) = block.descriptor["renew"].as_str() {
+                        source.renew_at = Some(cron(expression, "UTC")?.next(now)?);
+                    }
+                } else if poll_every(t).is_none()
+                    && let Some(asked) = reply.schedules.last()
+                {
+                    source.interval = self.asked_interval(asked, now);
+                }
+                source.next = (!callable(t)).then(|| now + source.interval);
+                tracing::info!(workflow = flow, "workflow trigger enabled");
+            }
+            Err(failure) => {
+                source.failures += 1;
+                source.next =
+                    (!permanent(&failure)).then(|| now + backoff(source.interval, source.failures));
+                tracing::warn!(workflow = flow, error = %failure, "workflow trigger could not be enabled");
+                source.error = Some(failure.message);
+            }
+        }
+        self.put_source(flow, &source, lease).await?;
+        Ok(source)
+    }
+    fn asked_interval(&self, asked: &Value, now: u64) -> u64 {
+        let floor = MIN_INTERVAL.as_millis() as u64;
+        if let Some(ms) = asked["intervalMs"].as_u64() {
+            return ms.max(floor);
+        }
+        let gap = || -> Result<u64> {
+            let text = |name: &str| asked[name].as_str().context("incomplete schedule");
+            let cron = cron(text("cronExpression")?, text("timezone")?)?;
+            let first = cron.next(now)?;
+            Ok(cron.next(first)?.saturating_sub(first))
+        };
+        gap()
+            .unwrap_or(self.limits.poll_interval.as_millis() as u64)
+            .max(floor)
+    }
+    async fn renew_source(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        block: &Block,
+        source: &mut Source,
+        lease: &mut Lease,
+    ) -> Result<()> {
+        let hook = Hook {
+            task: "onRenew",
+            payload: Value::Null,
+            run: None,
+            token: source.token.as_deref(),
+        };
+        let work = self.call_hook(flow, t, hook, None);
+        let limit = self.limits.step_timeout + Duration::from_secs(5);
+        let result = self
+            .holding(lease, limit, work)
+            .await?
+            .unwrap_or_else(|| Err(Failure::new("TimeoutError", "onRenew took too long")));
+        let now = self.store.now_ms().await?;
+        let slot = block.descriptor["renew"]
+            .as_str()
+            .map(|expression| cron(expression, "UTC")?.next(now))
+            .transpose()?;
+        match result {
+            Ok(_) => {
+                source.renew_at = slot;
+                source.renew_error = None;
+                source.renew_failures = 0;
+            }
+            // The registration may still be live, so the trigger stays on.
+            Err(failure) => {
+                source.renew_failures += 1;
+                let retry = now + backoff(60_000, source.renew_failures);
+                source.renew_at = slot.map(|at| at.min(retry));
+                source.renew_error = Some(failure.message);
+            }
+        }
+        self.put_source(flow, source, lease).await
+    }
+    /// Runs of this workflow already fill its slots and more are queued.
+    async fn saturated(&self, flow: &str) -> Result<bool> {
+        Ok(self.queued(flow).await? >= self.limits.max_queued_per_workflow)
+    }
+    async fn poll(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        source: &mut Source,
+        lease: &mut Lease,
+    ) -> Result<()> {
+        let result = self
+            .run_hook(flow, t, source, Value::Null, None, lease)
+            .await?;
+        let now = self.store.now_ms().await?;
+        source.last = Some(now);
+        match result {
+            Ok((batch, values)) => {
+                source.failures = 0;
+                source.error = None;
+                source.next = Some(now + source.interval);
+                source.batch = Some(batch);
+                self.commit_batch(flow, source, values, None, lease).await?;
+                self.fire_batch(flow, source, lease).await?;
+            }
+            Err(failure) => {
+                source.failures += 1;
+                source.next = Some(now + backoff(source.interval, source.failures));
+                tracing::warn!(workflow = flow, error = %failure, "a workflow poll failed");
+                source.error = Some(failure.message);
+                self.put_source(flow, source, lease).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn run_hook(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        source: &Source,
+        payload: Value,
+        parent: Option<Parent>,
+        lease: &mut Lease,
+    ) -> Result<std::result::Result<(Batch, Values), Failure>> {
+        let hook = Hook {
+            task: "run",
+            payload,
+            run: None,
+            token: source.token.as_deref(),
+        };
+        let work = self.call_hook(flow, t, hook, None);
+        let limit = self.limits.step_timeout + Duration::from_secs(5);
+        let done = self.holding(lease, limit, work).await?;
+        Ok(match done {
+            None => Err(Failure::new("TimeoutError", "the trigger took too long")),
+            Some(Err(failure)) => Err(failure),
+            Some(Ok((reply, values))) => match reply.value {
+                Value::Array(items) => {
+                    let batch = Batch {
+                        id: Uuid::now_v7().to_string(),
+                        items,
+                        parent,
+                    };
+                    Ok((batch, values))
+                }
+                _ => Err(Failure::new(
+                    "InvalidTriggerResult",
+                    "the trigger returned something other than a list",
+                )),
+            },
+        })
+    }
+    async fn commit_batch(
+        &self,
+        flow: &str,
+        source: &Source,
+        values: Values,
+        inbox: Option<&str>,
+        lease: &Lease,
+    ) -> Result<()> {
+        let mut commit = Commit::default();
+        commit.fence(lease).put(SOURCES, flow, json!(source));
+        for (key, value) in values {
+            match value {
+                Some(value) => commit.put(VALUES, key, value),
+                None => commit.delete(VALUES, key),
+            };
+        }
+        if let Some(key) = inbox {
+            commit.delete(INBOX, key);
+        }
+        self.store.commit(commit).await?;
+        Ok(())
+    }
+    async fn fire_batch(
+        &self,
+        flow: &str,
+        source: &mut Source,
+        lease: &mut Lease,
+    ) -> Result<Vec<String>> {
+        let Some(batch) = source.batch.clone() else {
+            return Ok(vec![]);
+        };
+        let mut runs = vec![];
+        for (index, mut item) in batch.items.into_iter().enumerate() {
+            self.renew(lease).await?;
+            let now = self.store.now_ms().await?;
+            if let Some(key) = item
+                .as_object_mut()
+                .and_then(|item| item.remove("_dedupe_key"))
+                .and_then(|key| key.as_str().map(str::to_owned))
+            {
+                let key = format!("{}/{}", digest(&flow)?, digest(&key)?);
+                let last = self.store.get(SEEN, &key).await?.value;
+                let mark = format!("{}/{index}", batch.id);
+                if last.is_some_and(|last| {
+                    last["until"].as_u64().is_some_and(|until| until > now)
+                        && last["item"] != mark.as_str()
+                }) {
+                    continue;
+                }
+                let mut commit = Commit::default();
+                commit.put(SEEN, &key, json!({"until":now+DEDUPE_MS,"item":mark}));
+                self.store.commit(commit).await?;
+            }
+            let size = serde_json::to_vec(&item)?.len();
+            if size > self.limits.input_bytes {
+                tracing::warn!(
+                    workflow = flow,
+                    size,
+                    "skipped a trigger item that is too large"
+                );
+                source.error = Some(format!("skipped an item of {size} bytes"));
+                continue;
+            }
+            let id = format!("piece/{}/{index}", batch.id);
+            let run = self
+                .admit(flow, &id, item.clone(), None, None, batch.parent.clone())
+                .await?;
+            self.previews.deliver(flow, item);
+            runs.push(run.id);
+        }
+        source.batch = None;
+        self.put_source(flow, source, lease).await?;
+        self.forget_seen(flow).await?;
+        Ok(runs)
+    }
+    async fn forget_seen(&self, flow: &str) -> Result<()> {
+        let now = self.store.now_ms().await?;
+        let mut commit = Commit::default();
+        let prefix = format!("{}/", digest(&flow)?);
+        for row in self.store.scan(SEEN, &prefix, None, 512).await? {
+            if row.value["until"].as_u64().is_none_or(|until| until <= now) {
+                commit
+                    .guard(SEEN, &row.key, row.revision)
+                    .delete(SEEN, &row.key);
+            }
+        }
+        if !commit.changes.is_empty()
+            && let Err(e) = self.store.commit(commit).await
+            && !e.is_conflict()
+        {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Whose webhook address this is.
+    pub(crate) async fn hook_owner(&self, token: &str) -> Result<Option<(String, Source)>> {
+        let Some(flow) = self.store.get(TOKENS, &digest(&token)?).await?.value else {
+            return Ok(None);
+        };
+        let flow = flow.as_str().context("invalid webhook record")?.to_owned();
+        let source = self.source(&flow).await?;
+        Ok(source
+            .filter(|s| s.token.as_deref() == Some(token) && s.webhook)
+            .map(|source| (flow, source)))
+    }
+    /// Answer a sender's probe with what the piece says. None: not a probe.
+    pub(crate) async fn handshake(&self, flow: &str, request: &Value) -> Result<Option<Value>> {
+        let Some((t, block)) = self.piece_trigger(flow) else {
+            return Ok(None);
+        };
+        let rule = &block.descriptor["handshake"];
+        let name = rule["paramName"].as_str().filter(|name| !name.is_empty());
+        let probe = match (rule["strategy"].as_str(), name) {
+            (Some("HEAD_REQUEST"), _) => request["method"] == "HEAD",
+            (Some("HEADER_PRESENT"), Some(name)) => {
+                request["headers"].get(name.to_ascii_lowercase()).is_some()
+            }
+            (Some("QUERY_PRESENT"), Some(name)) => request["queryParams"].get(name).is_some(),
+            (Some("BODY_PARAM_PRESENT"), Some(name)) => {
+                request["body"].is_object() && request["body"].get(name).is_some()
+            }
+            _ => false,
+        };
+        if !probe {
+            return Ok(None);
+        }
+        let hook = Hook {
+            task: "onHandshake",
+            payload: request.clone(),
+            run: None,
+            token: None,
+        };
+        match self.call_hook(flow, t, hook, None).await {
+            Ok((reply, _)) => Ok(Some(reply.value)),
+            Err(failure) => bail!("the trigger could not answer a probe: {failure}"),
+        }
+    }
+    /// Keep a delivery. Its sender is answered before any piece code runs, so
+    /// a slow piece can't make the sender try again.
+    pub(crate) async fn receive_hook(&self, flow: &str, payload: Value) -> Result<()> {
+        let now = self.store.now_ms().await?;
+        let waiting = self
+            .store
+            .scan(INBOX, &format!("{flow}/"), None, 1024)
+            .await?;
+        ensure!(
+            waiting.len() < self.limits.max_queued.min(1024),
+            "too many deliveries are waiting"
+        );
+        let delivery = Delivery {
+            payload,
+            attempts: 0,
+            due: now,
+        };
+        let mut commit = Commit::default();
+        commit.put(INBOX, format!("{flow}/{}", Uuid::now_v7()), json!(delivery));
+        self.store.commit(commit).await?;
+        self.sources_wake.notify_one();
+        Ok(())
+    }
+    async fn deliver_inbox(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        source: &mut Source,
+        lease: &mut Lease,
+    ) -> Result<()> {
+        let rows = self
+            .store
+            .scan(INBOX, &format!("{flow}/"), None, 32)
+            .await?;
+        for row in rows {
+            if self.saturated(flow).await? {
+                return Ok(());
+            }
+            let mut delivery: Delivery = serde_json::from_value(row.value)?;
+            let now = self.store.now_ms().await?;
+            if delivery.due > now {
+                continue;
+            }
+            match self
+                .run_hook(flow, t, source, delivery.payload.clone(), None, lease)
+                .await?
+            {
+                Ok((mut batch, values)) => {
+                    for secret in caller_secrets(&delivery.payload["headers"]) {
+                        batch.items.iter_mut().for_each(|item| secret.scrub(item));
+                    }
+                    source.last = Some(now);
+                    source.error = None;
+                    source.batch = Some(batch);
+                    self.commit_batch(flow, source, values, Some(&row.key), lease)
+                        .await?;
+                    self.fire_batch(flow, source, lease).await?;
+                }
+                Err(failure) => {
+                    delivery.attempts += 1;
+                    let give_up = delivery.attempts >= DELIVERY_ATTEMPTS || permanent(&failure);
+                    tracing::warn!(workflow = flow, error = %failure, give_up, "a webhook delivery failed");
+                    source.error = Some(failure.message);
+                    let mut commit = Commit::default();
+                    commit.fence(lease).put(SOURCES, flow, json!(source));
+                    if give_up {
+                        commit.delete(INBOX, &row.key);
+                    } else {
+                        delivery.due = now + backoff(1_000, delivery.attempts);
+                        commit.put(INBOX, &row.key, json!(delivery));
+                    }
+                    self.store.commit(commit).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Run the trigger for a call from another workflow and return its runs.
+    pub(crate) async fn deliver_now(
+        &self,
+        flow: &str,
+        payload: Value,
+        parent: Option<Parent>,
+    ) -> Result<Vec<String>> {
+        let mut lease = self.own_source(flow).await?;
+        let result = async {
+            let (t, _) = self
+                .piece_trigger(flow)
+                .context("the workflow has no callable trigger")?;
+            let mut source = self
+                .source(flow)
+                .await?
+                .filter(|s| s.status == SourceStatus::Enabled)
+                .context("the called workflow is not enabled")?;
+            self.fire_batch(flow, &mut source, &mut lease).await?;
+            let (batch, values) = self
+                .run_hook(flow, t, &source, payload, parent, &mut lease)
+                .await?
+                .map_err(|failure| anyhow::anyhow!("{failure}"))?;
+            source.batch = Some(batch);
+            self.commit_batch(flow, &source, values, None, &lease)
+                .await?;
+            self.fire_batch(flow, &mut source, &mut lease).await
+        }
+        .await;
+        self.store.release_lease(&lease).await?;
+        result
+    }
+    /// Poll without waiting for the next slot, and report what went wrong.
+    pub async fn poll_now(&self, flow: &str) -> Result<()> {
+        let (t, _) = self
+            .piece_trigger(flow)
+            .filter(|(t, _)| !callable(t))
+            .context("trigger cannot be polled")?;
+        let mut lease = self.own_source(flow).await?;
+        let result = async {
+            self.advance(flow, &mut lease).await?;
+            let mut source = self.source(flow).await?.context("trigger not enabled")?;
+            if source.status == SourceStatus::Enabled {
+                ensure!(!self.parked().await?.contains(flow), "workflow parked");
+                self.poll(flow, t, &mut source, &mut lease).await?;
+            }
+            match source.error {
+                Some(error) => bail!("{error}"),
+                None => Ok(()),
+            }
+        }
+        .await;
+        self.store.release_lease(&lease).await?;
+        result
+    }
+    /// A sample from the piece itself, without touching the live cursor.
+    pub(crate) async fn test_hook(&self, flow: &str) -> Result<Value> {
+        let (t, _) = self.piece_trigger(flow).context("no piece trigger")?;
+        let sandbox = Uuid::new_v4().to_string();
+        let hook = Hook {
+            task: "test",
+            payload: Value::Null,
+            run: None,
+            token: None,
+        };
+        let result = self.call_hook(flow, t, hook, Some(&sandbox)).await;
+        self.clear_values(flow, Some(&sandbox)).await?;
+        match result {
+            Ok((reply, _)) => Ok(reply.value),
+            Err(failure) => bail!("{failure}"),
+        }
+    }
+}

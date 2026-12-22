@@ -1,0 +1,985 @@
+use crate::{
+    Action, CORE, Call, Effect, Environment, Failure, Files, Outcome, Result, Run, Secrets,
+    Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
+    blocks::Core, digest, journal::Job, resolve,
+};
+use anyhow::{Context, bail, ensure};
+use ph_extensions::{CancellationToken, Task, async_trait};
+use ph_store::{Lease, Store};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::Notify, task::JoinSet, time::Instant};
+use uuid::Uuid;
+
+type Blocks = BTreeMap<(String, String, String), Arc<dyn Action>>;
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Limits {
+    pub lease_ms: u64,
+    /// Runs executing at once on this server.
+    pub max_parallel: usize,
+    /// Runs queued or waiting, over all workflows.
+    pub max_queued: usize,
+    /// More queued runs of one workflow are recorded as cancelled.
+    pub max_queued_per_workflow: usize,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+    pub journal_bytes: usize,
+    pub file_bytes: usize,
+    pub max_steps: usize,
+    #[serde(with = "millis", rename = "stepTimeoutMs")]
+    pub step_timeout: Duration,
+    /// How long a synchronous webhook or resume request is held.
+    #[serde(with = "millis", rename = "webhookTimeoutMs")]
+    pub webhook_timeout: Duration,
+    #[serde(with = "millis", rename = "pollIntervalMs")]
+    pub poll_interval: Duration,
+    /// Webhook triggers also poll, to find deliveries their sender dropped.
+    #[serde(with = "millis", rename = "webhookReconcileMs")]
+    pub webhook_reconcile: Duration,
+    pub retention_days: Option<u32>,
+    /// Private addresses every piece may connect to, as IPs or CIDR ranges.
+    pub allow_addresses: Vec<String>,
+    /// JavaScript heap of each piece worker.
+    pub worker_memory_mb: Option<u32>,
+}
+impl Limits {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (100..=86_400_000).contains(&self.lease_ms)
+                && (1..=1024).contains(&self.max_parallel)
+                && self.max_queued > 0
+                && self.max_queued_per_workflow > 0
+                && self.file_bytes > 0
+                && !self.webhook_timeout.is_zero()
+                && self.poll_interval >= crate::sources::MIN_INTERVAL
+                && self.webhook_reconcile >= crate::sources::MIN_INTERVAL
+                && self.max_steps > 0
+                && !self.step_timeout.is_zero()
+                && self.worker_memory_mb.is_none_or(|mb| mb >= 32),
+            "invalid workflow limits"
+        );
+        Ok(())
+    }
+}
+mod millis {
+    use super::Duration;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &Duration, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_u64(value.as_millis() as u64)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
+        u64::deserialize(from).map(Duration::from_millis)
+    }
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            lease_ms: 60_000,
+            max_parallel: 16,
+            max_queued: 1024,
+            max_queued_per_workflow: 100,
+            input_bytes: 1024 * 1024,
+            output_bytes: 1024 * 1024,
+            journal_bytes: 16 * 1024 * 1024,
+            file_bytes: 8 * 1024 * 1024,
+            max_steps: 4096,
+            step_timeout: Duration::from_secs(30),
+            webhook_timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_secs(60),
+            webhook_reconcile: Duration::from_secs(900),
+            retention_days: Some(30),
+            allow_addresses: vec![],
+            worker_memory_mb: None,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Engine {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) flows: BTreeMap<String, Workflow>,
+    pub(crate) blocks: Blocks,
+    pub(crate) piece_triggers: BTreeMap<(String, String, String), crate::pieces::Block>,
+    pub(crate) pieces: BTreeMap<(String, String), crate::pieces::Block>,
+    pub(crate) workers: Vec<ph_extensions::Node>,
+    pub(crate) secrets: Arc<dyn Secrets>,
+    pub(crate) oauth: Option<crate::oauth::Manager>,
+    pub(crate) limits: Limits,
+    pub(crate) wake: Arc<Notify>,
+    pub(crate) sources_wake: Arc<Notify>,
+    pub(crate) files: Option<Arc<dyn Files>>,
+    pub(crate) public_url: Option<String>,
+    /// The latest update of each running step. Lost with the process.
+    pub(crate) progress: Arc<Mutex<BTreeMap<String, (String, Value)>>>,
+    pub(crate) previews: crate::runtime::Previews,
+}
+pub struct Builder(pub(crate) Engine);
+impl Builder {
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        Self(Engine {
+            store,
+            flows: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            piece_triggers: BTreeMap::new(),
+            pieces: BTreeMap::new(),
+            workers: vec![],
+            secrets: Arc::new(Environment::default()),
+            oauth: None,
+            limits: Limits::default(),
+            wake: Arc::new(Notify::new()),
+            sources_wake: Arc::new(Notify::new()),
+            files: None,
+            public_url: None,
+            progress: Default::default(),
+            previews: Default::default(),
+        })
+    }
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.0.limits = limits;
+        self
+    }
+    pub fn workflow(mut self, flow: Workflow) -> Result<Self> {
+        flow.validate()?;
+        ensure!(
+            self.0.flows.insert(flow.id.clone(), flow).is_none(),
+            "duplicate workflow id"
+        );
+        Ok(self)
+    }
+    /// Where the outside world reaches this server, including any path prefix.
+    /// Resume links and webhook triggers need it.
+    pub fn public_url(mut self, url: &str) -> Result<Self> {
+        let parsed = oauth2::url::Url::parse(url)?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "invalid public URL"
+        );
+        self.0.public_url = Some(url.trim_end_matches('/').to_owned());
+        Ok(self)
+    }
+    pub fn files(mut self, files: impl Files) -> Self {
+        self.0.files = Some(Arc::new(files));
+        self
+    }
+    pub fn secrets(mut self, secrets: impl Secrets) -> Self {
+        self.0.secrets = Arc::new(secrets);
+        self
+    }
+    pub fn oauth(mut self, oauth: crate::oauth::Manager) -> Self {
+        self.0.oauth = Some(oauth);
+        self
+    }
+    pub fn action(
+        mut self,
+        piece: &str,
+        version: &str,
+        action: &str,
+        block: impl Action,
+    ) -> Result<Self> {
+        ensure!(
+            piece != CORE
+                && self
+                    .0
+                    .blocks
+                    .insert(
+                        (piece.into(), version.into(), action.into()),
+                        Arc::new(block)
+                    )
+                    .is_none(),
+            "reserved or duplicate workflow block"
+        );
+        Ok(self)
+    }
+    pub fn build(mut self) -> Result<Engine> {
+        if let Some(manager) = &self.0.oauth {
+            manager.validate(&self.0.flows)?;
+            self.0.secrets = Arc::new(crate::oauth::Provider(manager.clone(), self.0.secrets));
+        }
+        self.0.limits.validate()?;
+        for f in self.0.flows.values() {
+            crate::triggers::validate(&f.definition.trigger)?;
+            if let Some(t) = &f.definition.trigger {
+                if let Some(block) = self.0.piece_triggers.get(&(
+                    t.piece_name.clone(),
+                    t.piece_version.clone(),
+                    t.trigger_name.clone(),
+                )) {
+                    block.check(&f.id, t.reactor_connection_id.as_deref())?;
+                } else {
+                    ensure!(
+                        t.reactor_connection_id.is_none(),
+                        "unregistered Reactor trigger connection"
+                    );
+                }
+            }
+            for s in &f.definition.steps {
+                if s.skip != Some(true) {
+                    self.0.block(s)?.validate(&f.id, s)?;
+                }
+            }
+        }
+        Ok(self.0)
+    }
+}
+impl Engine {
+    pub(crate) fn block(&self, s: &Step) -> Result<Arc<dyn Action>> {
+        if s.piece_name == CORE {
+            ensure!(
+                matches!(
+                    s.action_name.as_str(),
+                    "branch"
+                        | "assert"
+                        | "router"
+                        | "loop"
+                        | "delay"
+                        | "stop"
+                        | "waitForWebhook"
+                        | "approval"
+                ),
+                "unsupported core action"
+            );
+            ensure!(
+                s.connection_id.is_none(),
+                "core steps do not take credentials"
+            );
+            Ok(Arc::new(Core(s.action_name.clone())))
+        } else {
+            self.blocks
+                .get(&(
+                    s.piece_name.clone(),
+                    s.piece_version.clone(),
+                    s.action_name.clone(),
+                ))
+                .cloned()
+                .context("unregistered workflow block or version")
+        }
+    }
+    pub async fn run(&self, flow: &str, delivery: &str, payload: Value) -> Result<Run> {
+        let r = self.fire(flow, delivery, payload).await?;
+        self.drive(&r.id).await
+    }
+    /// Wait for `work` without losing the lease. None when time ran out.
+    pub(crate) async fn holding<T>(
+        &self,
+        lease: &mut Lease,
+        timeout: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>> {
+        let work = tokio::time::timeout(timeout, work);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => return Ok(result.ok()),
+                _ = tokio::time::sleep(Duration::from_millis(self.limits.lease_ms / 3)) => {
+                    self.renew(lease).await?;
+                }
+            }
+        }
+    }
+    pub(crate) async fn renew(&self, lease: &mut Lease) -> Result<()> {
+        if lease
+            .expires_at_ms
+            .saturating_sub(self.store.now_ms().await?)
+            <= self.limits.lease_ms * 2 / 3
+        {
+            *lease = self.store.renew_lease(lease, self.limits.lease_ms).await?;
+        }
+        Ok(())
+    }
+    pub async fn drive(&self, id: &str) -> Result<Run> {
+        self.drive_until(id, &CancellationToken::new()).await
+    }
+    /// Stops between steps when `stop` is cancelled. The run stays active and
+    /// the next start goes on with it.
+    async fn drive_until(&self, id: &str, stop: &CancellationToken) -> Result<Run> {
+        let prior = self.get(id).await?;
+        if prior.status.terminal() {
+            return Ok(prior);
+        }
+        let mut lease = match self
+            .store
+            .acquire_lease(
+                &format!("workflow/run/{id}"),
+                &Uuid::new_v4().to_string(),
+                self.limits.lease_ms,
+            )
+            .await
+        {
+            Ok(lease) => lease,
+            Err(e) if e.is_conflict() => return self.get(id).await,
+            Err(e) => return Err(e.into()),
+        };
+        let result = self.execute(id, &mut lease, stop).await;
+        let release = self.store.release_lease(&lease).await;
+        let result = result?;
+        release?;
+        Ok(result)
+    }
+    async fn execute(&self, id: &str, lease: &mut Lease, stop: &CancellationToken) -> Result<Run> {
+        let mut job = self.read(id).await?;
+        if job.entry.run.status.terminal() {
+            return Ok(job.entry.run);
+        }
+        let flow = self.workflow(&job.entry.run.workflow_id)?;
+        if digest(flow)? != job.entry.run.revision {
+            bail!("workflow definition changed. Reinstall the pinned revision to recover")
+        }
+        let preview = job
+            .entry
+            .run
+            .test_step
+            .as_deref()
+            .map(|s| flow.test_definition(s))
+            .transpose()?;
+        let flow = preview.as_ref().unwrap_or(flow);
+        let now = self.store.now_ms().await?;
+        if let Some(index) = job.entry.working {
+            let step = &mut job.entry.run.steps[index];
+            if step.status == StepStatus::Running && step.effect == Effect::External {
+                step.status = StepStatus::Indeterminate;
+                step.ended_at = Some(now);
+                step.error = Some("lost reply to external action".to_owned());
+                return self
+                    .finish(
+                        job,
+                        lease,
+                        Status::Failed,
+                        Some("external action requires reconciliation".into()),
+                    )
+                    .await;
+            }
+        }
+        if self.cancelled(id).await? || job.entry.run.deadline.is_some_and(|d| d <= now) {
+            return self
+                .finish(
+                    job,
+                    lease,
+                    Status::Cancelled,
+                    Some("cancelled or deadline passed".into()),
+                )
+                .await;
+        }
+        if let Some(wait) = &job.entry.run.waiting {
+            if wait.expires_at.is_some_and(|d| d <= now) {
+                return self
+                    .finish(job, lease, Status::Failed, Some("waitpoint expired".into()))
+                    .await;
+            }
+            if !wait.resume_at.is_some_and(|t| t <= now) {
+                return Ok(job.entry.run);
+            }
+            self.resume_due(id).await?;
+            job = self.read(id).await?;
+        }
+        if !self.reserve(&mut job, lease).await? {
+            return Ok(job.entry.run);
+        }
+        let previous = if let Some(p) = &job.entry.run.previous {
+            Some(self.get(p).await?)
+        } else {
+            None
+        };
+        job.entry.run.status = Status::Running;
+        self.save(&mut job, lease).await?;
+        if !job.entry.started {
+            if let Err(failure) = self.start_trigger(&job.entry.run, lease).await? {
+                let error = format!("the trigger could not start this run: {failure}");
+                return self.finish(job, lease, Status::Failed, Some(error)).await;
+            }
+            job.entry.started = true;
+        }
+        loop {
+            if stop.is_cancelled() {
+                return Ok(job.entry.run);
+            }
+            self.renew(lease).await?;
+            let now = self.store.now_ms().await?;
+            if self.cancelled(id).await? || job.entry.run.deadline.is_some_and(|d| d <= now) {
+                return self
+                    .finish(
+                        job,
+                        lease,
+                        Status::Cancelled,
+                        Some("cancelled or deadline passed".into()),
+                    )
+                    .await;
+            }
+            let transition = self
+                .transition(&mut job, flow, previous.as_ref(), now, lease)
+                .await;
+            match transition {
+                Ok(true) => return self.finish(job, lease, Status::Succeeded, None).await,
+                Ok(false) => {}
+                Err(e) if e.downcast_ref::<ph_store::StoreError>().is_some() => return Err(e),
+                Err(e) => {
+                    return self
+                        .finish(job, lease, Status::Failed, Some(e.to_string()))
+                        .await;
+                }
+            }
+            if serde_json::to_vec(&job.entry)?.len() > self.limits.journal_bytes {
+                return self
+                    .finish(
+                        job,
+                        lease,
+                        Status::Failed,
+                        Some("run journal limit exceeded".into()),
+                    )
+                    .await;
+            }
+            if job.entry.run.paused() {
+                self.suspend(&mut job, lease).await?;
+            } else {
+                self.save(&mut job, lease).await?;
+            }
+            if job.entry.run.status == Status::Waiting {
+                return Ok(job.entry.run);
+            }
+        }
+    }
+    async fn finish(
+        &self,
+        mut job: Job,
+        lease: &Lease,
+        status: Status,
+        error: Option<String>,
+    ) -> Result<Run> {
+        let now = self.store.now_ms().await?;
+        let r = &mut job.entry.run;
+        for step in &mut r.steps {
+            if matches!(step.status, StepStatus::Running | StepStatus::Waiting) {
+                step.status = if status == Status::Cancelled {
+                    StepStatus::Skipped
+                } else {
+                    StepStatus::Failed
+                };
+                step.ended_at = Some(now);
+            }
+        }
+        r.status = status;
+        r.error = error;
+        r.finished_at = Some(now);
+        if let Some(wait) = r.waiting.as_ref() {
+            let expired =
+                wait.expires_at.is_some_and(|t| t <= now) || r.deadline.is_some_and(|t| t <= now);
+            r.resolve_wait(
+                if expired {
+                    crate::Resolution::Expired
+                } else {
+                    crate::Resolution::Cancelled
+                },
+                now,
+                None,
+            );
+        }
+        job.entry.working = None;
+        job.entry.frames.clear();
+        job.entry.resume = None;
+        self.save(&mut job, lease).await?;
+        self.wake.notify_one();
+        Ok(job.entry.run)
+    }
+    async fn transition(
+        &self,
+        job: &mut Job,
+        flow: &Workflow,
+        previous: Option<&Run>,
+        now: u64,
+        lease: &mut Lease,
+    ) -> Result<bool> {
+        let d = &flow.definition;
+        if job.entry.working.is_none() {
+            let state = &mut job.entry;
+            let current = state.frames.last_mut().context("lost workflow frame")?;
+            let Some((idx, active)) = current.ready(d) else {
+                if current.owner.is_some() {
+                    state.end_iteration(d, now)?;
+                    return Ok(false);
+                }
+                return Ok(true);
+            };
+            ensure!(
+                state.run.steps.len() < self.limits.max_steps,
+                "workflow step limit exceeded"
+            );
+            let step = &d.steps[idx];
+            let path = format!("{}{}", current.prefix, step.id);
+            let skip = step.skip == Some(true) || !active;
+            let effect = if skip {
+                Effect::Pure
+            } else {
+                self.block(step)?.effect()
+            };
+            let key = digest(&(&state.run.id, &path))?;
+            let mut input = Value::Null;
+            let mut refused = None;
+            if !skip {
+                match resolve(&current.scope, &step.config) {
+                    Ok(value) => {
+                        refused =
+                            crate::dynamic::check(&value, step.property_settings.as_deref()).err();
+                        input = value;
+                    }
+                    Err(e) => refused = Some(Failure::new("ExpressionError", e.to_string())),
+                }
+            }
+            let hash = digest(&(step, &input, &state.run.revision))?;
+            let mut entry = StepRecord {
+                step_id: step.id.clone(),
+                piece_name: step.piece_name.clone(),
+                piece_version: step.piece_version.clone(),
+                block_name: step.action_name.clone(),
+                key: step.key.clone(),
+                status: StepStatus::Running,
+                path: path.clone(),
+                input,
+                output: Value::Null,
+                port: None,
+                error: None,
+                error_name: None,
+                attempts: 0,
+                started_at: now,
+                ended_at: None,
+                effect,
+                config_hash: hash,
+                idempotency_key: key,
+            };
+            if skip {
+                entry.status = StepStatus::Skipped;
+                entry.port = active.then(|| "next".into());
+            } else if let Some(failure) = refused {
+                entry.status = StepStatus::Failed;
+                entry.port = Some("error".into());
+                entry.error = Some(failure.message);
+                entry.error_name = Some(failure.name);
+            } else if !step.is_core("loop")
+                && effect != Effect::Read
+                && let Some(old) = previous.and_then(|p| p.steps.iter().find(|r| r.path == path))
+                && old.config_hash == entry.config_hash
+                && matches!(old.status, StepStatus::Succeeded | StepStatus::Replayed)
+            {
+                entry.status = StepStatus::Replayed;
+                entry.output = old.output.clone();
+                entry.port = old.port.clone();
+            }
+            let i = state.run.steps.len();
+            let invoke = entry.status == StepStatus::Running;
+            state.run.steps.push(entry);
+            if !invoke {
+                state.completed(d, i, now)?;
+                return Ok(
+                    step.is_core("stop") && state.run.steps[i].status == StepStatus::Replayed
+                );
+            }
+            state.working = Some(i);
+        }
+        let i = job.entry.working.context("missing active step")?;
+        let step = job.entry.step(d)?;
+        let record = &mut job.entry.run.steps[i];
+        let block = self.block(step)?;
+        ensure!(record.effect == block.effect(), "registered effect changed");
+        let resumed = record.status == StepStatus::Waiting;
+        if record.attempts == 0 || (resumed && job.entry.resume.is_none()) {
+            record.attempts += 1;
+        }
+        record.status = StepStatus::Running;
+        record.error = None;
+        record.error_name = None;
+        // The intent, resolved input and stable key are durable before calling out.
+        self.save(job, lease).await?;
+        let outcome = self.invoke(job, step, block.as_ref(), lease).await?;
+        let now = self.store.now_ms().await?;
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.entry.run.id);
+        job.entry.resume = None;
+        let outcome = match outcome {
+            Ok(Outcome::Suspend {
+                waitpoint,
+                value,
+                response,
+            }) => match self.link(&job.entry.run.id, &waitpoint).await? {
+                Some(row) if row.link.usable() => {
+                    let link = row.link;
+                    let record = &mut job.entry.run.steps[i];
+                    record.status = StepStatus::Waiting;
+                    record.output = value;
+                    let mut wait = Waitpoint::new(record, link.kind, link.resume_at, now, None)?;
+                    wait.waitpoint_id = link.waitpoint;
+                    wait.expires_at = link.expires_at;
+                    wait.response = response.or(link.response);
+                    job.entry.run.waiting = Some(wait);
+                    job.entry.run.status = Status::Waiting;
+                    return Ok(false);
+                }
+                _ => Err(Failure::new(
+                    "UnknownWaitpoint",
+                    "the step waits for a waitpoint this run doesn't have",
+                )),
+            },
+            outcome => outcome,
+        };
+        let record = &mut job.entry.run.steps[i];
+        let mut stop = false;
+        match outcome {
+            Ok(Outcome::Loop) => {
+                ensure!(step.is_core("loop"), "only a core loop can own a body");
+                job.entry.begin_loop(d, i, now)?;
+                return Ok(false);
+            }
+            Ok(Outcome::Wait { kind, resume_at }) => {
+                record.status = StepStatus::Waiting;
+                job.entry.run.status = Status::Waiting;
+                job.entry.run.waiting = Some(Waitpoint::new(
+                    record,
+                    kind,
+                    resume_at,
+                    now,
+                    flow.policy.max_suspension_days,
+                )?);
+                return Ok(false);
+            }
+            Ok(Outcome::Suspend { .. }) => bail!("unhandled suspension"),
+            Ok(Outcome::Stop(value)) => {
+                record.status = StepStatus::Succeeded;
+                record.output = value;
+                stop = true;
+                job.entry.run.response.get_or_insert_default();
+            }
+            Ok(Outcome::Respond {
+                value,
+                response,
+                stop: end,
+            }) => {
+                record.status = StepStatus::Succeeded;
+                record.output = value;
+                record.port = Some("next".into());
+                stop = end;
+                // One request gets one answer.
+                job.entry.run.response.get_or_insert(response);
+            }
+            Ok(Outcome::Output { port, value }) => {
+                record.status = StepStatus::Succeeded;
+                record.output = value;
+                record.port = Some(port);
+            }
+            Err(f) => {
+                // A step test shows its failure. Only the step's own retry applies.
+                let testing = job.entry.run.test_step.is_some();
+                let default = (!testing)
+                    .then(|| flow.policy.default_retry.clone().or(block.default_retry()))
+                    .flatten();
+                let delay = step
+                    .retry
+                    .as_ref()
+                    .or(default.as_ref())
+                    .and_then(|r| r.delay(record.attempts, &f.name, &f.message));
+                record.error = Some(f.message);
+                record.error_name = Some(f.name);
+                if f.indeterminate {
+                    record.status = StepStatus::Indeterminate;
+                } else if let Some(delay) = delay {
+                    record.status = StepStatus::Waiting;
+                    let due = now.saturating_add(delay);
+                    if delay == 0 {
+                        return Ok(false);
+                    }
+                    job.entry.run.waiting = Some(Waitpoint::new(
+                        record,
+                        WaitKind::Retry,
+                        Some(due),
+                        now,
+                        None,
+                    )?);
+                    job.entry.run.status = Status::Waiting;
+                    return Ok(false);
+                } else {
+                    record.status = StepStatus::Failed;
+                    record.port = Some("error".into());
+                }
+            }
+        }
+        job.entry.completed(d, i, now)?;
+        Ok(stop)
+    }
+}
+
+impl Engine {
+    async fn invoke(
+        &self,
+        job: &Job,
+        step: &Step,
+        action: &dyn Action,
+        lease: &mut Lease,
+    ) -> Result<std::result::Result<Outcome, Failure>> {
+        let run = &job.entry.run;
+        let record = &run.steps[job.entry.working.context("missing active step")?];
+        let now = self.store.now_ms().await?;
+        let timeout = step
+            .timeout_seconds
+            .filter(|v| *v > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(self.limits.step_timeout)
+            .min(Duration::from_secs(86_400));
+        let timeout = run.deadline.map_or(timeout, |d| {
+            timeout.min(Duration::from_millis(d.saturating_sub(now)))
+        });
+        let invoke = async {
+            let secret = if let Some(id) = &step.connection_id {
+                match self
+                    .secrets
+                    .resolve(&run.workflow_id, &step.piece_name, id)
+                    .await
+                {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        return Err(Failure::new(
+                            "ConnectionUnavailable",
+                            "connection unavailable",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let services = Services {
+                engine: self,
+                flow: &run.workflow_id,
+                sandbox: run.test_step.is_some().then_some(run.id.as_str()),
+                step: Some((run, record)),
+                pending: None,
+                secret: secret.as_ref(),
+                access: action.reactor_access(),
+            };
+            let call = Call {
+                workflow_id: &run.workflow_id,
+                run_id: &run.id,
+                path: &record.path,
+                idempotency_key: &record.idempotency_key,
+                input: &record.input,
+                property_settings: step.property_settings.as_deref(),
+                attempt: record.attempts,
+                credential: secret.as_ref(),
+                resume: job.entry.resume.as_ref(),
+                now_ms: now,
+                timeout,
+                services: &services,
+            };
+            let mut outcome = action.execute(call).await;
+            if let Some(s) = &secret {
+                match &mut outcome {
+                    Ok(Outcome::Output { value, port }) => {
+                        s.scrub(value);
+                        *port = s.redact(port);
+                    }
+                    Ok(Outcome::Stop(value)) => s.scrub(value),
+                    Ok(Outcome::Suspend {
+                        value, response, ..
+                    }) => {
+                        s.scrub(value);
+                        *response = response.as_ref().map(|r| s.scrubbed(r));
+                    }
+                    Ok(Outcome::Respond {
+                        value, response, ..
+                    }) => {
+                        s.scrub(value);
+                        *response = s.scrubbed(response);
+                    }
+                    Err(f) => {
+                        f.name = s.redact(&f.name);
+                        f.message = s.redact(&f.message);
+                    }
+                    _ => {}
+                }
+            }
+            let size = match &outcome {
+                Ok(Outcome::Output { value, port }) => serde_json::to_vec(value)
+                    .map(|v| v.len() + port.len())
+                    .unwrap_or(usize::MAX),
+                Ok(Outcome::Stop(v)) => {
+                    serde_json::to_vec(v).map(|v| v.len()).unwrap_or(usize::MAX)
+                }
+                Ok(Outcome::Suspend {
+                    value, response, ..
+                }) => serde_json::to_vec(&(value, response))
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX),
+                Ok(Outcome::Respond {
+                    value, response, ..
+                }) => serde_json::to_vec(&(value, response))
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX),
+                Err(e) => e.name.len() + e.message.len(),
+                _ => 0,
+            };
+            if size > self.limits.output_bytes {
+                return Err(
+                    if matches!(record.effect, Effect::External | Effect::Idempotent) {
+                        Failure::indeterminate("action returned oversized output")
+                    } else {
+                        Failure::new("OutputLimit", "action returned oversized output")
+                    },
+                );
+            }
+            outcome
+        };
+        let done = self.holding(lease, timeout, invoke).await?;
+        Ok(done.unwrap_or_else(|| {
+            Err(if record.effect == Effect::External {
+                Failure::indeterminate("external action deadline passed")
+            } else {
+                Failure::new("TimeoutError", "action deadline passed")
+            })
+        }))
+    }
+    pub async fn tick(&self) -> Result<usize> {
+        use futures::{StreamExt, stream};
+        self.schedules().await?;
+        self.sources().await?;
+        self.callbacks().await?;
+        let due = self.due().await?;
+        let count = due.len();
+        let errors = stream::iter(due)
+            .map(|id| async move { self.drive(&id).await.map(|_| ()) })
+            .buffer_unordered(self.limits.max_parallel)
+            .filter_map(|r| async move { r.err() })
+            .collect::<Vec<_>>()
+            .await;
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        Ok(count)
+    }
+}
+#[async_trait]
+impl Task for Engine {
+    fn name(&self) -> &str {
+        "workflows"
+    }
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        tokio::join!(self.work(&stop), self.watch_sources(&stop));
+        Ok(())
+    }
+}
+/// Longest pause after repeated failures, such as an unreachable store.
+const MAX_PAUSE: Duration = Duration::from_secs(30);
+pub(crate) fn pause(failures: u32) -> Duration {
+    Duration::from_millis(500)
+        .saturating_mul(1 << failures.min(8))
+        .min(MAX_PAUSE)
+}
+/// Runs that this process drives. A long step in one never holds up another.
+#[derive(Default)]
+struct Active {
+    running: BTreeSet<String>,
+    /// Nothing to do until a slot is freed or a second has passed.
+    held: BTreeSet<String>,
+    failing: BTreeMap<String, (u32, Instant)>,
+}
+impl Engine {
+    async fn work(&self, stop: &CancellationToken) {
+        let mut jobs = JoinSet::new();
+        let mut active = Active::default();
+        let mut failures = 0;
+        let mut retention = tokio::time::interval(Duration::from_secs(3600));
+        while !stop.is_cancelled() {
+            let next = match self.dispatch(&mut active, &mut jobs, stop).await {
+                Ok(()) => {
+                    failures = 0;
+                    Duration::from_secs(1)
+                }
+                Err(error) => {
+                    failures += 1;
+                    tracing::warn!(%error, "workflows can't read their queue");
+                    pause(failures)
+                }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = self.wake.notified() => active.held.clear(),
+                _ = tokio::time::sleep(next) => active.held.clear(),
+                Some(done) = jobs.join_next() => active.finished(done),
+                _ = retention.tick() => {
+                    if let Err(error) = self.retain().await {
+                        tracing::warn!(%error, "old workflow runs could not be removed");
+                    }
+                }
+            }
+        }
+        // Each run stops after the step it is in.
+        while jobs.join_next().await.is_some() {}
+    }
+    async fn retain(&self) -> Result<()> {
+        if let Some(days) = self.limits.retention_days.filter(|n| *n > 0) {
+            let now = self.store.now_ms().await?;
+            self.expire(now.saturating_sub(u64::from(days) * 86_400_000))
+                .await?;
+        }
+        Ok(())
+    }
+    async fn dispatch(
+        &self,
+        active: &mut Active,
+        jobs: &mut JoinSet<(String, Result<Run>)>,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        self.schedules().await?;
+        self.callbacks().await?;
+        for id in self.due().await? {
+            if active.running.len() >= self.limits.max_parallel {
+                break;
+            }
+            let backing_off = active
+                .failing
+                .get(&id)
+                .is_some_and(|(_, until)| *until > Instant::now());
+            if backing_off || active.held.contains(&id) || !active.running.insert(id.clone()) {
+                continue;
+            }
+            let (engine, stop) = (self.clone(), stop.clone());
+            jobs.spawn(async move {
+                let result = engine.drive_until(&id, &stop).await;
+                (id, result)
+            });
+        }
+        Ok(())
+    }
+}
+impl Active {
+    fn finished(
+        &mut self,
+        done: std::result::Result<(String, Result<Run>), tokio::task::JoinError>,
+    ) {
+        match done {
+            Ok((id, result)) => {
+                self.running.remove(&id);
+                match result {
+                    Ok(run) => {
+                        self.failing.remove(&id);
+                        if matches!(run.status, Status::Pending | Status::Running) {
+                            self.held.insert(id);
+                        }
+                    }
+                    Err(error) => {
+                        let failures = self.failing.get(&id).map_or(1, |(n, _)| n + 1);
+                        tracing::warn!(run = id, %error, "workflow run could not continue");
+                        self.failing
+                            .insert(id, (failures, Instant::now() + pause(failures)));
+                    }
+                }
+            }
+            Err(error) => {
+                // The panicking run's name is lost, so look at all of them again.
+                tracing::error!(%error, "a workflow run crashed");
+                self.running.clear();
+            }
+        }
+    }
+}

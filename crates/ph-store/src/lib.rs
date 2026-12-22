@@ -1,0 +1,379 @@
+#![doc = include_str!("../README.md")]
+
+#[cfg(feature = "journal")]
+pub mod journal;
+mod lease;
+mod memory;
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub mod sql;
+mod validation;
+
+use async_trait::async_trait;
+pub use lease::Lease;
+pub use memory::{MemoryStore, Prepared};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+pub const MAX_PAGE: u32 = 10_000;
+/// Leave room below serde_json's recursion limit for the snapshot envelope.
+pub const MAX_JSON_DEPTH: u8 = 120;
+pub const SNAPSHOT_VERSION: u32 = 1;
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("optimistic concurrency conflict on {0}")]
+    Conflict(String),
+    #[error("document is permanently purged: {0}")]
+    Purged(String),
+    #[error("invalid storage request: {0}")]
+    Invalid(String),
+    #[error("lease expired or superseded: {0}")]
+    LeaseLost(String),
+    #[error("incompatible schema version {0}")]
+    Schema(i64),
+    #[error("storage backend failure: {0}")]
+    Backend(String),
+}
+
+impl StoreError {
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(_))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// Never written = 0. Every mutation, including a delete, increases this.
+    pub revision: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "validation::present"
+    )]
+    pub value: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub key: String,
+    pub revision: u64,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stream {
+    pub document_id: String,
+    pub branch: String,
+    pub scope: String,
+}
+
+impl Stream {
+    pub fn new(
+        document_id: impl Into<String>,
+        branch: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        Self {
+            document_id: document_id.into(),
+            branch: branch.into(),
+            scope: scope.into(),
+        }
+    }
+}
+
+/// The same operation ID may recur at a new physical index after a rewind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Append {
+    pub stream: Stream,
+    pub index: u64,
+    pub operation_id: String,
+    pub payload: Value,
+    pub source_peer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub ordinal: u64,
+    pub stream: Stream,
+    pub index: u64,
+    pub operation_id: String,
+    pub payload: Value,
+    pub source_peer: Option<String>,
+}
+
+impl Append {
+    pub fn at(self, ordinal: u64) -> Event {
+        Event {
+            ordinal,
+            stream: self.stream,
+            index: self.index,
+            operation_id: self.operation_id,
+            payload: self.payload,
+            source_peer: self.source_peer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub head: u64,
+    /// One ordinal per append, in request order.
+    pub ordinals: Vec<u64>,
+    /// One new revision per metadata update, in request order.
+    pub revisions: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Commit {
+    /// Optional database position reserved by a single purge marker.
+    pub marker_after: Option<u64>,
+    pub guards: Vec<(String, String, u64)>,
+    pub streams: Vec<(Stream, u64)>,
+    pub changes: Vec<(String, String, Option<Value>)>,
+    pub appends: Vec<Append>,
+    pub purges: Vec<String>,
+    pub fences: Vec<Lease>,
+}
+
+impl Commit {
+    pub fn guard(
+        &mut self,
+        namespace: impl Into<String>,
+        key: impl Into<String>,
+        revision: u64,
+    ) -> &mut Self {
+        self.guards.push((namespace.into(), key.into(), revision));
+        self
+    }
+    pub fn put(
+        &mut self,
+        namespace: impl Into<String>,
+        key: impl Into<String>,
+        value: Value,
+    ) -> &mut Self {
+        self.changes
+            .push((namespace.into(), key.into(), Some(value)));
+        self
+    }
+    pub fn delete(&mut self, namespace: impl Into<String>, key: impl Into<String>) -> &mut Self {
+        self.changes.push((namespace.into(), key.into(), None));
+        self
+    }
+    pub fn expect_stream(&mut self, stream: Stream, next_index: u64) -> &mut Self {
+        self.streams.push((stream, next_index));
+        self
+    }
+    pub fn append(&mut self, append: Append) -> &mut Self {
+        self.appends.push(append);
+        self
+    }
+    /// Remove history across all branches and fence future appends. The host
+    /// stages deletion of its projections in this same batch.
+    pub fn purge(&mut self, document_id: impl Into<String>) -> &mut Self {
+        self.purges.push(document_id.into());
+        self
+    }
+    /// There is no retained payload event at this position. The signed
+    /// marker is written to the host's separate tombstone namespace.
+    pub fn marker_after(&mut self, head: u64) -> &mut Self {
+        self.marker_after = Some(head);
+        self
+    }
+    pub fn fence(&mut self, lease: &Lease) -> &mut Self {
+        self.fences.push(lease.clone());
+        self
+    }
+}
+
+/// Transactionally consistent transfer image. Tombstones retain revision history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub version: u32,
+    pub head: u64,
+    pub records: Vec<StoredRecord>,
+    pub events: Vec<Event>,
+    pub purged: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRecord {
+    pub namespace: String,
+    pub key: String,
+    pub revision: u64,
+    /// None is a deletion. A present JSON null remains a live value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "validation::present"
+    )]
+    pub value: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PoolStats {
+    pub size: u32,
+    pub idle: usize,
+    pub waiting: usize,
+}
+pub trait PoolObserver: std::fmt::Debug + Send + Sync {
+    fn acquired(&self, elapsed: std::time::Duration);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reclaim {
+    Busy,
+    Unsupported(&'static str),
+    Done {
+        before: u64,
+        after: u64,
+        message: &'static str,
+    },
+}
+
+#[async_trait]
+pub trait Store: Send + Sync {
+    fn pool_stats(&self) -> Option<PoolStats> {
+        None
+    }
+    fn observe_pool(&self, _observer: std::sync::Weak<dyn PoolObserver>) {}
+    /// Give unused physical storage back to the OS. Only invoked on explicit
+    /// operator request. No record or revision is removed by this operation.
+    async fn reclaim(&self, _budget_ms: u64) -> Result<Reclaim> {
+        Ok(Reclaim::Unsupported(
+            "This store has no online disk compaction operation.",
+        ))
+    }
+    /// Release an exclusively owned external journal after the final write.
+    /// Shared connection pools keep their ordinary reference-counted lifetime.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn get(&self, namespace: &str, key: &str) -> Result<Record>;
+    /// Like a scan limited to an explicit set of keys. Only live entries,
+    /// once per key in UTF-8 byte order. Missing names and tombstones are
+    /// omitted. Use get() for the revision of a deleted key.
+    async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        for key in validation::live_keys(namespace, keys)? {
+            let record = self.get(namespace, key).await?;
+            if let Some(value) = record.value {
+                entries.push(Entry {
+                    key: key.to_owned(),
+                    revision: record.revision,
+                    value,
+                });
+            }
+        }
+        Ok(entries)
+    }
+    /// Live entries only, in UTF-8 byte order. Prefix is literal and after is exclusive.
+    async fn scan(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>>;
+    /// Inclusive stream index.
+    async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>>;
+    /// Exclusive database ordinal.
+    async fn document(
+        &self,
+        document_id: &str,
+        branch: &str,
+        after_ordinal: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>>;
+    /// Check physical history for an operation ID, including rows relocated by
+    /// conflict resolution. Use a stream guard when acting on a negative result.
+    async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let wanted = ids.iter().collect::<std::collections::BTreeSet<_>>();
+        let mut after = 0;
+        loop {
+            let page = self.document(id, branch, after, 1024).await?;
+            if page.iter().any(|e| wanted.contains(&e.operation_id)) {
+                return Ok(true);
+            }
+            if page.len() < 1024 {
+                return Ok(false);
+            }
+            after = page.last().unwrap().ordinal;
+        }
+    }
+    /// Exclusive database ordinal, independent of stream indices and remote acknowledgements.
+    async fn feed(&self, after_ordinal: u64, limit: u32) -> Result<Vec<Event>>;
+    /// A branch's events for an exact set of document IDs in (after, through],
+    /// in physical ordinal order. An empty selection yields no events. A short
+    /// page means that no matching rows remain inside that interval.
+    async fn collection(
+        &self,
+        ids: &[&str],
+        branch: &str,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let selected = validation::selected(ids, branch, after, through, limit)?;
+        let mut result = Vec::new();
+        let mut cursor = after;
+        while !selected.is_empty() && cursor < through {
+            let page = self.feed(cursor, 256).await?;
+            let done = page.len() < 256;
+            for event in page {
+                cursor = event.ordinal;
+                if cursor > through {
+                    return Ok(result);
+                }
+                if event.stream.branch == branch
+                    && selected.contains(event.stream.document_id.as_str())
+                {
+                    result.push(event);
+                    if result.len() == limit as usize {
+                        return Ok(result);
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(result)
+    }
+    /// Read the specified source positions once each, in increasing order.
+    /// Missing or purged positions are holes, never replaced by a later row.
+    async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
+        let mut events = Vec::new();
+        for n in validation::positions(ordinals)? {
+            if let Some(event) = self.feed(n - 1, 1).await?.pop().filter(|e| e.ordinal == n) {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+    async fn head(&self) -> Result<u64>;
+    async fn is_purged(&self, document_id: &str) -> Result<bool>;
+    async fn commit(&self, batch: Commit) -> Result<Receipt>;
+    async fn export(&self) -> Result<Snapshot>;
+    /// Restore a validated snapshot into an empty database.
+    async fn restore(&self, snapshot: Snapshot) -> Result<()>;
+    async fn now_ms(&self) -> Result<u64>;
+
+    async fn acquire_lease(&self, name: &str, owner: &str, ttl_ms: u64) -> Result<Lease> {
+        lease::acquire(self, name, owner, ttl_ms).await
+    }
+    async fn renew_lease(&self, lease: &Lease, ttl_ms: u64) -> Result<Lease> {
+        lease::renew(self, lease, ttl_ms).await
+    }
+    async fn release_lease(&self, lease: &Lease) -> Result<()> {
+        lease::release(self, lease).await
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ph-signing"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bs58.workspace = true
+chrono.workspace = true
+hex.workspace = true
+p256.workspace = true
+ph-wire = { path = "../ph-wire" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

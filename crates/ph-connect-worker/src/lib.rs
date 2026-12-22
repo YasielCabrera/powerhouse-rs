@@ -1,0 +1,231 @@
+//! Connect RPC protocol v4. The same dispatcher serves native test clients
+//! and Wasm workers. The JavaScript edge handles MessagePorts and Web Locks.
+pub mod attachments;
+#[cfg(target_arch = "wasm32")]
+mod browser;
+mod drives;
+mod inspection;
+mod jobs;
+mod processors;
+mod read;
+mod sync;
+mod write;
+use anyhow::{Context, Result, ensure};
+use ph_sdk::{Client, DocumentKey, Filter};
+use ph_sync::SyncManager;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Mutex};
+use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: u32 = 4;
+pub struct Service {
+    files: attachments::Reservations,
+    pub client: Client,
+    pub sync: SyncManager,
+    processors: processors::Processors,
+    analytics: ph_analytics::Analytics,
+    ports: Mutex<BTreeMap<String, ph_sync::LocalChannel>>,
+    pages: Mutex<BTreeMap<String, Page>>,
+}
+struct Page {
+    method: String,
+    args: Value,
+    client: String,
+}
+fn text(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("invalid string parameter")
+}
+fn key(identifier: &Value, branch: &Value) -> Result<DocumentKey> {
+    let key = DocumentKey::new(
+        text(identifier)?,
+        branch
+            .as_str()
+            .or_else(|| branch["branch"].as_str())
+            .unwrap_or("main"),
+    );
+    key.validate()?;
+    Ok(key)
+}
+fn scopes(view: &Value) -> Result<Option<Vec<String>>> {
+    Ok(serde_json::from_value(view["scopes"].clone())?)
+}
+fn search(args: &Value, view: &Value) -> Result<Filter> {
+    Ok(Filter {
+        branch: Some(view["branch"].as_str().unwrap_or("main").to_owned()),
+        document_type: args["type"].as_str().map(str::to_owned),
+        parent_id: args["parentId"].as_str().map(str::to_owned),
+        scopes: scopes(view)?,
+        include_deleted: false,
+    })
+}
+fn selected(args: &Value, doc: &ph_sdk::Document) -> bool {
+    args["ids"]
+        .as_array()
+        .is_none_or(|ids| ids.iter().any(|v| v == &doc.header.id))
+        && args["slugs"]
+            .as_array()
+            .is_none_or(|slugs| slugs.iter().any(|v| v == &doc.header.slug))
+}
+struct Call<'a> {
+    session: &'a str,
+    method: &'a str,
+    args: &'a Value,
+    write: bool,
+}
+impl Service {
+    pub fn new(client: Client) -> Self {
+        let sync = SyncManager::new(client.reactor().clone());
+        let analytics = ph_analytics::Analytics::new(client.reactor().clone());
+        Self {
+            files: Default::default(),
+            client,
+            sync,
+            processors: Default::default(),
+            analytics,
+            ports: Default::default(),
+            pages: Default::default(),
+        }
+    }
+    pub fn models(&self) -> Value {
+        Value::Array(
+            self.client
+                .reactor()
+                .registry()
+                .iter()
+                .map(|m| json!({"id":m.id(),"version":m.version()}))
+                .collect(),
+        )
+    }
+    pub fn forget(&self, session: &str) {
+        self.files.forget(session);
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.retain(|_, page| page.client != session);
+        }
+    }
+    fn page(&self, call: &Call<'_>, entries: Vec<Value>, slot: usize) -> Result<Value> {
+        let paging = &call.args[slot];
+        let cursor = paging["cursor"].as_str().unwrap_or_default();
+        let offset = if cursor.is_empty() {
+            0
+        } else {
+            cursor.parse::<usize>().context("InvalidCursor")?
+        };
+        let limit = paging["limit"].as_u64().unwrap_or(100) as usize;
+        ensure!((1..=10_000).contains(&limit), "invalid page size");
+        let more = offset.saturating_add(limit) < entries.len();
+        let results = entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        self.result_page(
+            call,
+            slot,
+            results,
+            more.then(|| (offset + limit).to_string()),
+        )
+    }
+    fn result_page(
+        &self,
+        call: &Call<'_>,
+        slot: usize,
+        results: Vec<Value>,
+        next: Option<String>,
+    ) -> Result<Value> {
+        let paging = &call.args[slot];
+        let cursor = paging["cursor"].as_str().unwrap_or_default();
+        let limit = paging["limit"].as_u64().unwrap_or(100);
+        let mut output = json!({"results":results,"options":{"cursor":cursor,"limit":limit}});
+        if let Some(next) = next {
+            let token = Uuid::new_v4().to_string();
+            let mut args = call.args.clone();
+            let array = args.as_array_mut().context("expected arguments")?;
+            if array.len() <= slot {
+                array.resize(slot + 1, Value::Null);
+            }
+            array[slot] = json!({"cursor":next,"limit":limit});
+            let mut pages = self
+                .pages
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cursor store unavailable"))?;
+            if pages.len() >= 1024 {
+                pages.pop_first();
+            }
+            pages.insert(
+                token.clone(),
+                Page {
+                    method: call.method.to_owned(),
+                    args,
+                    client: call.session.to_owned(),
+                },
+            );
+            output["nextToken"] = json!(token);
+            output["nextCursor"] = json!(next);
+        }
+        Ok(output)
+    }
+    pub async fn next(&self, session: &str, token: &str) -> Result<Value> {
+        let page = {
+            let mut pages = self
+                .pages
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cursor store unavailable"))?;
+            ensure!(
+                pages.get(token).is_some_and(|p| p.client == session),
+                "InvalidCursor"
+            );
+            pages.remove(token).context("InvalidCursor")?
+        };
+        self.call(session, &page.method, page.args).await
+    }
+    pub async fn call(&self, session: &str, method: &str, args: Value) -> Result<Value> {
+        ensure!(args.is_array(), "invalid RPC arguments");
+        let call = Call {
+            session,
+            method,
+            args: &args,
+            write: method.starts_with("write."),
+        };
+        let name = method
+            .strip_prefix("read.")
+            .or_else(|| method.strip_prefix("write."))
+            .unwrap_or(method);
+        if let Some(name) = name.strip_prefix("drives.") {
+            return self.drive_call(&call, name).await;
+        }
+        if let Some(name) = name.strip_prefix("sync.") {
+            return self.network(name, &args).await;
+        }
+        if let Some(name) = name.strip_prefix("inspection.") {
+            return self.inspect(name, &args).await;
+        }
+        if method == "internal.change" {
+            return self.change(&args[0], &args[1], &args[2]).await;
+        }
+        if method == "internal.analytics" {
+            return self
+                .analytics
+                .local_call(text(&args[0])?, args[1].clone(), true)
+                .await;
+        }
+        if method == "internal.processorState" {
+            let request = &args[0];
+            let key = key(&request["id"], &request["branch"])?;
+            return Ok(self
+                .client
+                .read()
+                .processor_document(&key, request["ordinal"].as_u64())
+                .await?
+                .map(ph_processors::resulting_state)
+                .unwrap_or(Value::Null));
+        }
+        if let Some(value) = self.read(&call, name).await? {
+            return Ok(value);
+        }
+        ensure!(!method.starts_with("read."), "UnknownReadMethod: {name}");
+        self.write(&call, name).await
+    }
+}

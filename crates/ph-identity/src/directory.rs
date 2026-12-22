@@ -1,0 +1,347 @@
+//! Optional, self-hosted Renown directory. Wallet issuance, profile changes and
+//! revocation share the same locked snapshot as the operator's local grants.
+//! Private keys are never accepted here.
+use crate::{
+    Claims, Credentials, IdentityError, Result, proof::check_message, verify_credential,
+    verify_issued_credential,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Enrollment {
+    pub chain_id: u64,
+    pub accounts: BTreeSet<String>,
+}
+impl Enrollment {
+    pub fn validate(&self) -> Result<()> {
+        if self.chain_id == 0
+            || self.chain_id > i32::MAX as u64
+            || self.accounts.is_empty()
+            || !self.accounts.iter().all(|a| address(a))
+        {
+            return Err(IdentityError::Subject);
+        }
+        Ok(())
+    }
+    pub(crate) fn accepts(&self, claims: &Claims) -> bool {
+        claims.network_id == "eip155"
+            && claims.chain_id == self.chain_id
+            && self.accepts_address(&claims.address)
+    }
+    fn accepts_address(&self, address: &str) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(address))
+    }
+}
+fn address(value: &str) -> bool {
+    value
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenownRecord {
+    pub document_id: String,
+    pub credential: Value,
+    pub revoked: bool,
+    claims: Claims,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserProfile {
+    pub document_id: String,
+    pub eth_address: String,
+    pub username: Option<String>,
+    pub user_image: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileUpdate {
+    pub username: Option<String>,
+    pub user_image: Option<String>,
+}
+
+#[derive(Default, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Directory {
+    records: BTreeMap<String, RenownRecord>,
+    users: BTreeMap<String, UserProfile>,
+    // Signed profile updates cannot roll a profile back to an older value
+    // even while their ten-minute signature window remains open.
+    signed: BTreeMap<String, i64>,
+}
+impl Directory {
+    pub(crate) fn empty(&self) -> bool {
+        self.records.is_empty() && self.users.is_empty() && self.signed.is_empty()
+    }
+    pub(crate) fn admits(&self, claims: &Claims, now: i64) -> bool {
+        self.records.values().any(|r| {
+            !r.revoked
+                && r.claims.same_binding(claims)
+                && verify_credential(&r.credential, now).is_ok_and(|c| claims.same_binding(&c))
+        })
+    }
+    pub(crate) fn invalidate(&mut self, matches: impl Fn(&Claims) -> bool) -> usize {
+        let mut count = 0;
+        for record in self.records.values_mut() {
+            if !record.revoked && matches(&record.claims) {
+                record.revoked = true;
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+/// A bearer has already passed HTTP admission. Recheck its binding in the
+/// same transaction as the write. Wallet signatures use the SDK message text.
+pub enum RenownAuth<'a> {
+    Bearer(&'a Claims),
+    Personal {
+        signature: &'a str,
+        timestamp: &'a str,
+    },
+}
+impl RenownAuth<'_> {
+    fn verify(
+        &self,
+        registry: &crate::credentials::Registry,
+        policy: &Enrollment,
+        account: &str,
+        now: i64,
+        message: impl FnOnce(&str) -> String,
+    ) -> Result<Option<i64>> {
+        if !policy.accepts_address(account) {
+            return Err(IdentityError::NotAdmitted);
+        }
+        match self {
+            Self::Bearer(c) => {
+                let active = registry
+                    .grants
+                    .get(&(*c).into())
+                    .is_some_and(|end| end.is_none_or(|t| now / 1000 < t))
+                    || registry.directory.admits(c, now / 1000);
+                if !active
+                    || c.expires_at.is_some_and(|t| t <= now / 1000)
+                    || !c.address.eq_ignore_ascii_case(account)
+                    || !policy.accepts(c)
+                {
+                    return Err(IdentityError::NotAdmitted);
+                }
+                Ok(None)
+            }
+            Self::Personal {
+                signature,
+                timestamp,
+            } => {
+                let instant = DateTime::parse_from_rfc3339(timestamp)
+                    .map_err(|_| IdentityError::Time)?
+                    .timestamp_millis();
+                if instant.abs_diff(now) > 600_000 {
+                    return Err(IdentityError::Time);
+                }
+                check_message(account, &message(timestamp), signature)?;
+                Ok(Some(instant))
+            }
+        }
+    }
+}
+
+impl Credentials {
+    pub fn with_directory(mut self, policy: Enrollment) -> Result<Self> {
+        policy.validate()?;
+        self.1 = Some(policy.into());
+        Ok(self)
+    }
+    fn policy(&self) -> Result<&Enrollment> {
+        self.1.as_deref().ok_or(IdentityError::NotAdmitted)
+    }
+
+    /// A repeated mutation returns its original id. A revocation is terminal
+    /// for the credential id, including across server restarts.
+    pub fn issue(&self, credential: Value, now_seconds: i64) -> Result<String> {
+        let policy = self.policy()?;
+        if credential.to_string().len() > 16 * 1024 {
+            return Err(IdentityError::Proof);
+        }
+        let claims = verify_credential(&credential, now_seconds)?;
+        if !policy.accepts(&claims) {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let id = credential["id"]
+            .as_str()
+            .ok_or(IdentityError::Proof)?
+            .to_owned();
+        if id
+            .strip_prefix("urn:uuid:")
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .is_none()
+            || credential["proof"]["created"] != credential["issuanceDate"]
+        {
+            return Err(IdentityError::Proof);
+        }
+        self.access(true, move |registry| {
+            let records = &mut registry.directory.records;
+            if let Some(r) = records.get(&id) {
+                return if r.credential == credential && !r.revoked {
+                    Ok(r.document_id.clone())
+                } else {
+                    Err(IdentityError::NotAdmitted)
+                };
+            }
+            let document_id = Uuid::new_v4().to_string();
+            records.insert(
+                id,
+                RenownRecord {
+                    document_id: document_id.clone(),
+                    credential,
+                    revoked: false,
+                    claims,
+                },
+            );
+            Ok(document_id)
+        })?
+    }
+    /// An explicit account and app key are required. There is no public
+    /// directory of every account ever used on a server.
+    pub fn records(&self, account: &str, key: &str, revoked: bool) -> Result<Vec<RenownRecord>> {
+        let policy = self.policy()?;
+        if !address(account) || key.is_empty() {
+            return Err(IdentityError::Subject);
+        }
+        self.access(false, |registry| {
+            registry
+                .directory
+                .records
+                .values()
+                .filter(|r| {
+                    r.claims.address.eq_ignore_ascii_case(account)
+                        && r.claims.app_key == key
+                        && r.claims.chain_id == policy.chain_id
+                        && (revoked || (!r.revoked && policy.accepts(&r.claims)))
+                })
+                .cloned()
+                .collect()
+        })
+    }
+    /// The original wallet proof remains valid evidence for deterministic
+    /// replay after a revocation. It can no longer open an HTTP session.
+    pub fn issued_action(&self, action: &Value) -> Result<Claims> {
+        let c = Claims::ordinary(action)?;
+        let records = self.records(&c.address, &c.app_key, true)?;
+        records
+            .iter()
+            .any(|r| {
+                verify_issued_credential(&r.credential).is_ok_and(|proof| c.same_binding(&proof))
+            })
+            .then_some(c)
+            .ok_or(IdentityError::NotAdmitted)
+    }
+    pub fn revoke_issued(&self, id: &str, auth: RenownAuth<'_>, now_ms: i64) -> Result<bool> {
+        let policy = self.policy()?;
+        self.access(true, |registry| {
+            let r = registry
+                .directory
+                .records
+                .get(id)
+                .ok_or(IdentityError::NotAdmitted)?;
+            if !policy.accepts(&r.claims) {
+                return Err(IdentityError::NotAdmitted);
+            }
+            auth.verify(registry, policy, &r.claims.address, now_ms, |t| {
+                format!("Revoke Renown credential {id} at {t}")
+            })?;
+            let r = registry
+                .directory
+                .records
+                .get_mut(id)
+                .ok_or(IdentityError::NotAdmitted)?;
+            r.revoked = true;
+            Ok(true)
+        })?
+    }
+    pub fn profiles(&self, accounts: &[String]) -> Result<Vec<UserProfile>> {
+        let policy = self.policy()?;
+        if accounts.is_empty() || accounts.len() > 100 || !accounts.iter().all(|a| address(a)) {
+            return Err(IdentityError::Subject);
+        }
+        self.access(false, |registry| {
+            accounts
+                .iter()
+                .filter(|a| policy.accepts_address(a))
+                .filter_map(|a| registry.directory.users.get(&a.to_lowercase()).cloned())
+                .collect()
+        })
+    }
+    pub fn upsert_profile(
+        &self,
+        account: &str,
+        update: ProfileUpdate,
+        auth: RenownAuth<'_>,
+        now_ms: i64,
+    ) -> Result<String> {
+        let policy = self.policy()?;
+        let account = account.to_ascii_lowercase();
+        if !address(&account)
+            || (update.username.is_none() && update.user_image.is_none())
+            || update
+                .username
+                .as_ref()
+                .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+            || update
+                .user_image
+                .as_ref()
+                .is_some_and(|s| s.len() > 256 * 1024 || s.chars().any(char::is_control))
+        {
+            return Err(IdentityError::Subject);
+        }
+        let payload = serde_json::to_vec(&update).map_err(|_| IdentityError::Subject)?;
+        let hash = hex::encode(Sha256::digest(&payload));
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms)
+            .ok_or(IdentityError::Time)?
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        self.access(true, |registry| {
+            let at = auth.verify(registry, policy, &account, now_ms, |t| {
+                format!("Update Renown profile {account} {hash} at {t}")
+            })?;
+            let directory = &mut registry.directory;
+            let latest = directory.signed.get(&account).copied().unwrap_or(i64::MIN);
+            if at.is_some_and(|t| t <= latest) {
+                return Err(IdentityError::Time);
+            }
+            directory
+                .signed
+                .insert(account.clone(), at.unwrap_or(now_ms).max(latest));
+            let profile = directory
+                .users
+                .entry(account.clone())
+                .or_insert_with(|| UserProfile {
+                    document_id: Uuid::new_v4().to_string(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    eth_address: account,
+                    username: None,
+                    user_image: None,
+                });
+            profile.updated_at = now;
+            if update.username.is_some() {
+                profile.username = update.username
+            }
+            if update.user_image.is_some() {
+                profile.user_image = update.user_image
+            }
+            Ok(profile.document_id.clone())
+        })?
+    }
+}

@@ -1,0 +1,276 @@
+use crate::{DocumentKey, Operation, digest, validate_name};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub type Supports = BTreeMap<String, Vec<u32>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub format: u32,
+    pub sequence: i64,
+    pub protocols: Supports,
+    #[serde(default)]
+    pub features: Supports,
+    pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_key: Option<String>,
+}
+
+impl Manifest {
+    pub fn new(sequence: i64, app_key: Option<String>) -> Self {
+        let mut result = Self {
+            format: 1,
+            sequence,
+            app_key,
+            revision: String::new(),
+            protocols: Supports::from([
+                ("base-reducer".into(), vec![3]),
+                ("signature".into(), vec![2]),
+            ]),
+            features: Supports::new(),
+        };
+        result.refresh();
+        result
+    }
+    fn revision(&self) -> String {
+        digest(
+            &json!({"protocols":self.protocols,"features":self.features,"sequence":self.sequence}),
+        )
+        .expect("version maps contain only integers and string keys")
+    }
+    pub fn refresh(&mut self) {
+        for versions in self
+            .protocols
+            .values_mut()
+            .chain(self.features.values_mut())
+        {
+            versions.sort_unstable();
+            versions.dedup();
+        }
+        self.revision = self.revision();
+    }
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.format >= 1 && self.sequence.abs_diff(0) <= 9_007_199_254_740_991,
+            "invalid manifest format or sequence"
+        );
+        ensure!(
+            self.revision == self.revision(),
+            "invalid manifest revision"
+        );
+        Ok(())
+    }
+    pub fn supports(&self, protocol: &str, version: u32) -> bool {
+        self.protocols
+            .get(protocol)
+            .is_some_and(|v| v.contains(&version))
+    }
+    pub fn held(&self, versions: &Value) -> Option<HoldReason> {
+        for protocol in ["base-reducer", "signature", "document-purge"] {
+            if let Some(n) = versions[protocol].as_u64() {
+                let version = u32::try_from(n).unwrap_or(u32::MAX);
+                if !self.supports(protocol, version) {
+                    return Some(HoldReason {
+                        protocol: protocol.to_string(),
+                        version,
+                        peer_supports: self.protocols.get(protocol).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldReason {
+    pub protocol: String,
+    pub version: u32,
+    pub peer_supports: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Filter {
+    pub document_id: Vec<String>,
+    pub scope: Vec<String>,
+    pub branch: String,
+}
+impl Filter {
+    pub fn all(branch: &str) -> Self {
+        Self {
+            branch: branch.into(),
+            scope: vec![],
+            document_id: vec![],
+        }
+    }
+    pub fn matches(&self, key: &DocumentKey, scope: &str) -> bool {
+        self.branch == key.branch
+            && (self.document_id.is_empty() || self.document_id.contains(&key.document_id))
+            && (self.scope.is_empty() || self.scope.iter().any(|s| s == scope))
+    }
+    pub fn check(&self) -> Result<()> {
+        validate_name(&self.branch)?;
+        for name in self.document_id.iter().chain(&self.scope) {
+            validate_name(name)?
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Touch {
+    pub id: String,
+    pub name: String,
+    pub collection_id: String,
+    pub filter: Filter,
+    pub since_timestamp_utc_ms: String,
+    pub manifest: Option<Manifest>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Touched {
+    pub success: bool,
+    pub ack_ordinal: u64,
+    pub manifest: Option<Manifest>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Coordinates {
+    pub document_id: String,
+    pub document_type: String,
+    pub branch: String,
+    pub scope: String,
+    pub ordinal: u64,
+}
+impl Coordinates {
+    pub fn key(&self) -> DocumentKey {
+        DocumentKey::new(&self.document_id, &self.branch)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Row {
+    pub context: Coordinates,
+    pub operation: Operation,
+}
+impl Row {
+    pub fn check(&self) -> Result<()> {
+        let c = &self.context;
+        ensure!(
+            c.scope == self.operation.action.scope,
+            "operation scope mismatch"
+        );
+        ensure!(c.ordinal <= i32::MAX as u64, "ordinal exceeds GraphQL Int");
+        validate_name(&c.document_type)?;
+        self.operation.validate(&c.key())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelMeta {
+    pub id: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EnvelopeType {
+    Operations,
+    Ack,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope {
+    #[serde(rename = "type")]
+    pub kind: EnvelopeType,
+    pub channel_meta: ChannelMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operations: Option<Vec<Row>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+}
+
+impl Envelope {
+    /// Wire projection shared by GraphQL and structured-clone channels.
+    pub fn transport_value(&self) -> Value {
+        let mut value = serde_json::json!(self);
+        for (index, row) in self.rows().iter().enumerate() {
+            value["operations"][index]["operation"] = crate::graphql_operation(&row.operation);
+        }
+        value
+    }
+    pub fn rows(&self) -> &[Row] {
+        self.operations.as_deref().unwrap_or_default()
+    }
+    pub fn operations(
+        channel: &str,
+        key: String,
+        dependencies: Vec<String>,
+        rows: Vec<Row>,
+    ) -> Self {
+        Self {
+            kind: EnvelopeType::Operations,
+            channel_meta: ChannelMeta { id: channel.into() },
+            operations: Some(rows),
+            key: Some(key),
+            depends_on: Some(dependencies),
+            cursor: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Refusal {
+    pub document_id: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Poll {
+    pub channel_id: String,
+    pub outbox_ack: u64,
+    pub outbox_latest: u64,
+    pub manifest_revision: Option<String>,
+    #[serde(default)]
+    pub refusals: Option<Vec<Refusal>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub envelopes: Vec<Envelope>,
+    pub ack_ordinal: u64,
+    pub has_more: bool,
+    pub manifest_revision: Option<String>,
+    pub peer_manifest_revision: Option<String>,
+    #[serde(default)]
+    pub dead_letters: Vec<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pins_capabilities_not_display_key() {
+        let mut m = Manifest::new(1, None);
+        let before = m.revision.clone();
+        m.app_key = Some("informational".into());
+        m.check().unwrap();
+        m.protocols.remove("signature");
+        assert!(m.check().is_err());
+        m.refresh();
+        assert_ne!(before, m.revision);
+        assert_eq!(m.held(&crate::protocols()).unwrap().protocol, "signature");
+    }
+}

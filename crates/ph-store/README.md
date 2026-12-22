@@ -1,0 +1,71 @@
+# Reactor storage
+
+`ph-store` commits physical document events and JSON metadata together. The Reactor owns job semantics, model checks, authorization and peer acknowledgements. A transaction can guard the inputs it used, append history, advance a cursor and save a result before the caller acknowledges a job.
+
+| Adapter | Open | Lifetime |
+| --- | --- | --- |
+| `ph_store::MemoryStore` | `MemoryStore::default()` | The last clone owns the data. Works on native and WebAssembly targets. |
+| `ph_store_sqlite::SqliteStore` | `SqliteStore::open(path).await?` | A UTF-8 SQLite file in WAL mode with full synchronization. `memory().await?` opens a temporary store. |
+| `ph_store_pg::PgStore` | `PgStore::connect(url).await?` | A UTF-8 PostgreSQL database. `from_pool(pool)` accepts a SQLx pool with a consistent search path. |
+
+The native adapters use Tokio and run migrations when they open. Give the application its own database or PostgreSQL schema. Use `sslmode=verify-full` with trusted roots for remote PostgreSQL connections.
+
+## Commit a job
+
+```rust
+use ph_store::{Append, Commit, MemoryStore, Result, Store, Stream};
+use serde_json::json;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let store: Box<dyn Store> = Box::new(MemoryStore::default());
+    let stream = Stream::new("invoice-7", "main", "global");
+    let mut batch = Commit::default();
+    batch.guard("jobs", "issue-7", 0)
+        .expect_stream(stream.clone(), 0)
+        .append(Append {
+            stream,
+            index: 0,
+            operation_id: "op-7".into(),
+            payload: json!({"action": "ISSUE"}),
+            source_peer: None,
+        })
+        .put("jobs", "issue-7", json!({"status": "committed"}));
+
+    let receipt = store.commit(batch).await?;
+    assert_eq!(receipt.ordinals, [1]);
+    assert_eq!(receipt.revisions, [1]);
+    assert_eq!(store.feed(0, 10).await?[0].operation_id, "op-7");
+    Ok(())
+}
+```
+
+## Read and retry
+
+- `get` returns revision zero for a key that has never existed. A deletion increments the revision and leaves a tombstone, so a writer that saw revision zero cannot overwrite a create and delete cycle. JSON `null` remains a live value.
+- `scan` returns live keys in UTF-8 byte order. It treats prefixes literally and starts after the supplied key. Separate pages can observe different commits. Guard a catalog key in the same batch if a decision depends on membership across a range.
+- `stream` starts at an inclusive zero-based physical index. The same operation ID can recur at another index. `document` returns all scopes on one branch. Both `document` and `feed` use an exclusive database ordinal.
+- Ordinals begin at one and follow database commit order. SQLite takes a write lock with `BEGIN IMMEDIATE`. PostgreSQL locks the clock row until commit. Writers serialize within a store. The adapters read and write affected keys and streams in batches.
+- A receipt lists ordinals in append order and revisions in metadata mutation order. A conflict rejects the full batch. Read the changed dependencies before retrying. If the connection breaks during commit, look up the guarded job result before submitting more work.
+
+## Ownership, purge and recovery
+
+Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.fence(&lease)` in each protected write. The store checks the token and expiration inside the write transaction. Renewal rotates the token. Use the returned lease for later commits and release it when the worker stops. The namespace `$ph/lease` belongs to the store.
+
+`batch.purge(document_id)` removes history across branches and permanently rejects new events for that document. It leaves the ordinal unchanged, so readers can encounter gaps. Include the corresponding metadata deletions in the same batch. The host manages external attachment bytes, old backups and peer notification.
+
+`export` materializes a consistent snapshot in memory. It includes tombstones and purge fences. Authenticate external snapshots before import. `restore` validates the version, identifiers and ordering, accepts an empty destination and revokes imported leases. A restore preserves database ordinals. A peer still tracks its own delivery positions.
+
+## Portable limits
+
+Pages contain 1 to 10,000 rows. Counters fit a signed 64-bit database integer. JSON values support up to 120 nested containers. Identifiers must be nonempty UTF-8 strings without NUL. Namespaces and scopes allow 256 bytes each, branches 512 bytes, document and operation IDs 768 bytes each, and keys, lease owners and source peers 2,048 bytes each.
+
+## Verification
+
+```sh
+cargo test -p ph-store -p ph-store-sqlite
+cargo check -p ph-store --target wasm32-unknown-unknown
+cargo test -p ph-store-pg --test postgres -- --include-ignored
+```
+
+The PostgreSQL test requires `initdb` and `pg_ctl` on `PATH` and a non-root Unix account. It starts a disposable cluster under the workspace target directory with TCP disabled, forces an immediate restart during a transaction, verifies recovery and stops the server.

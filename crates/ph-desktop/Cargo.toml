@@ -1,0 +1,67 @@
+[package]
+name = "ph-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.powerhouse.desktop]
+binary = "ph-desktop"
+identifier = "dev.powerhouse.desktop"
+productName = "Powerhouse"
+features=["webview","embedded"]
+
+[dependencies]
+zeroize="1"
+tempfile.workspace=true
+anyhow.workspace = true
+ph-runtime = { path = "../ph-runtime" }
+ph-host = { path="../ph-host",optional=true }
+ph-switchboard = {path="../ph-switchboard",default-features=false,optional=true}
+ph-sdk = { path = "../ph-sdk" }
+ph-store = { path = "../ph-store" }
+ph-wire = { path = "../ph-wire" }
+ph-model = { path = "../ph-model" }
+ph-sync = { path = "../ph-sync" }
+ph-sync-graphql = { path = "../ph-sync-graphql" }
+ph-drive = { path = "../ph-drive" }
+ph-packages = { path = "../ph-packages" }
+ph-examples = { path = "../ph-examples" }
+ph-attachments = { path = "../ph-attachments" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+futures.workspace = true
+tokio-util = {version="0.7",features=["io"]}
+mime_guess = "2"
+eframe = { version = "0.38.1", default-features = false, features = ["glow","default_fonts","system_fonts","clipboard","accesskit","x11","wayland"] }
+egui-phosphor = "0.15"
+egui_extras = { version = "0.38.1", default-features=false, features=["svg"] }
+rfd = "0.15.4"
+png = "0.18"
+dirs = "7"
+cargo-packager-resource-resolver = "0.1.2"
+url="2"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+wry = {version="0.58",optional=true}
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = {version="0.19",optional=true}
+winit = {version="0.30.13",default-features=false,features=["x11"],optional=true}
+[target.'cfg(target_os = "macos")'.dependencies]
+ph-identity={path="../ph-identity",optional=true}
+getrandom={version="0.3",optional=true}
+objc2-web-kit={version="0.3",default-features=false,features=["WKWebView","WKSnapshotConfiguration","block2","objc2-app-kit","std"],optional=true}
+objc2-app-kit={version="0.3",default-features=false,features=["NSImage","NSImageRep","NSBitmapImageRep","std"],optional=true}
+objc2-foundation={version="0.3",default-features=false,features=["NSData","NSDictionary","NSError","std"],optional=true}
+block2={version="0.6",optional=true}
+image={version="0.25",default-features=false,features=["png"],optional=true}
+[features]
+default = ["webview"]
+embedded=["dep:ph-switchboard"]
+webview = ["dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-kit","dep:objc2-foundation","dep:block2","dep:image","dep:ph-host","dep:ph-identity","dep:getrandom"]
+[dev-dependencies]
+ph-api = { path = "../ph-api" }

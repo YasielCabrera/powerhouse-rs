@@ -1,0 +1,363 @@
+use crate::{Result, Value, json};
+use anyhow::{Context, bail, ensure};
+use ph_api::RequestContext;
+use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
+mod drives;
+mod writes;
+
+fn key(args: &Value) -> Result<DocumentKey> {
+    let id = args["id"].as_str().context("missing document identifier")?;
+    Ok(DocumentKey::new(
+        id,
+        args["view"]["branch"]
+            .as_str()
+            .or(args["branch"].as_str())
+            .unwrap_or("main"),
+    ))
+}
+fn select(mut doc: Document, view: &Value) -> Value {
+    if let Some(scopes) = view["scopes"].as_array().filter(|v| !v.is_empty()) {
+        for obj in [&mut doc.state, &mut doc.initial_state] {
+            if let Some(obj) = obj.as_object_mut() {
+                obj.retain(|k, _| {
+                    matches!(k.as_str(), "auth" | "document") || scopes.iter().any(|s| s == k)
+                });
+            }
+        }
+    }
+    doc.as_ph_document()
+}
+fn page(values: Vec<Value>, paging: &Value) -> Result<Value> {
+    let cursor = paging["cursor"].as_str().unwrap_or("");
+    let from = if cursor.is_empty() {
+        0
+    } else {
+        cursor.parse::<usize>().context("invalid cursor")?
+    };
+    let limit = paging["limit"].as_u64().unwrap_or(100).min(1000) as usize;
+    ensure!(limit != 0, "invalid page limit");
+    let end = from.saturating_add(limit);
+    let mut response = json!({"results":values.iter().skip(from).take(limit).collect::<Vec<_>>(),"options":{"cursor":cursor,"limit":limit}});
+    if end < values.len() {
+        response["nextCursor"] = json!(end.to_string())
+    }
+    Ok(response)
+}
+fn contains(list: &Value, id: &str) -> bool {
+    list.as_array()
+        .is_none_or(|v| v.iter().any(|item| item == id))
+}
+fn required<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
+    args[name]
+        .as_str()
+        .with_context(|| format!("missing {name}"))
+}
+fn draft(ctx: &RequestContext, args: &Value) -> Result<Value> {
+    let options = &args["options"];
+    check_versions(options)?;
+    let version = options
+        .get("documentModelVersion")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+    let creation =
+        serde_json::from_value::<Option<ph_sdk::Creation>>(options.clone())?.unwrap_or_default();
+    ctx.draft(required(args, "model")?, version, creation)
+}
+fn check_versions(options: &Value) -> Result<()> {
+    ensure!(
+        options["signaturePolicy"].is_null() || options["signaturePolicy"] == "v2-required",
+        "unsupported signature policy"
+    );
+    if let Some(selected) = options.get("protocolVersions").filter(|v| !v.is_null()) {
+        let versions = ph_wire::protocols();
+        for (name, version) in selected.as_object().context("expected protocol versions")? {
+            ensure!(
+                versions.get(name) == Some(version),
+                "unsupported protocol version for {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn receipt(ctx: &RequestContext, h: WriteHandle) -> Result<Value> {
+    composite(ctx, h, vec![], None).await
+}
+
+async fn composite(
+    ctx: &RequestContext,
+    primary: WriteHandle,
+    others: Vec<WriteHandle>,
+    node: Option<String>,
+) -> Result<Value> {
+    let mut tokens = vec![];
+    let mut ids = vec![];
+    let mut job = Value::Null;
+    for h in std::iter::once(&primary).chain(&others) {
+        h.readable().await?.ensure_success()?;
+        let current = ctx.job(&h.id).await?;
+        if h.id == primary.id {
+            job = ph_sdk::job_info(&current);
+        }
+        tokens.push(current.consistency_token);
+        ids.push(&h.id);
+    }
+    let mut result = json!({"documentId":primary.key.document_id,"branch":primary.key.branch,"jobId":primary.id,
+        "jobIds":ids,"token":ph_sdk::WriteSet::merge_tokens(tokens)?,"job":job});
+    if let Some(id) = node {
+        result["nodeId"] = json!(id);
+    }
+    Ok(result)
+}
+fn action(item: &Value) -> Result<Action> {
+    if item.get("id").is_some() || item.get("context").is_some() {
+        return ph_wire::action_from_json(item.clone());
+    }
+    Ok(Action::scoped(
+        item["scope"].as_str().unwrap_or("global"),
+        item["type"].as_str().context("missing action type")?,
+        item["input"].clone(),
+    ))
+}
+pub(crate) async fn service(
+    ctx: &RequestContext,
+    op: &Value,
+    args: &Value,
+    write: bool,
+) -> Result<Value> {
+    ctx.valid()?;
+    if let Some(token) = args.get("consistencyToken").filter(|v| !v.is_null()) {
+        ctx.consistent(&serde_json::from_value(token.clone())?)
+            .await?;
+    }
+    let view = &args["view"];
+    ensure!(
+        view["revision"].is_null(),
+        "historical revision requires the history API"
+    );
+    let paging = &args["paging"];
+    match op.as_str().context("invalid service request")? {
+        "queryIndex" => {
+            ctx.query_index(
+                required(args, "subgraph")?,
+                required(args, "query")?,
+                &args["variables"],
+            )
+            .await
+        }
+        "resource" => {
+            ctx.resource(
+                required(args, "name")?,
+                required(args, "method")?,
+                args["input"].clone(),
+                write,
+            )
+            .await
+        }
+        "processorState" => {
+            let key = key(args)?;
+            let Some(document) = ctx
+                .processor_document(&key, args["ordinal"].as_u64())
+                .await?
+            else {
+                return Ok(Value::Null);
+            };
+            Ok(ph_processors::resulting_state(document))
+        }
+        "draft" => draft(ctx, args),
+        "signaturePolicy" => Ok(json!("v2-required")),
+        "protocolVersions" => {
+            check_versions(&args["options"])?;
+            ctx.creation_protocols(
+                args["options"]["documentType"].as_str(),
+                args["options"]["parentIdentifier"].as_str(),
+            )
+            .await
+        }
+        "modulePage" => page(
+            ctx.models()
+                .registered()
+                .filter(|m| {
+                    args["namespace"]
+                        .as_str()
+                        .is_none_or(|prefix| m.id().starts_with(prefix))
+                })
+                .map(|m| json!([m.id(), m.version()]))
+                .collect(),
+            paging,
+        ),
+        "describeModels" => {
+            let id = required(args, "type")?;
+            let models = ctx
+                .models()
+                .iter()
+                .filter(|m| m.id() == id)
+                .cloned()
+                .collect::<Vec<_>>();
+            ensure!(!models.is_empty(), "ModelUnavailable: {id}");
+            let metadata: Value = serde_json::from_slice(&ph_sdk::model::wasm::exchange(
+                Ok(&models),
+                br#"{"method":"describe"}"#,
+            ))?;
+            ensure!(
+                metadata.get("value").is_some(),
+                "model family unavailable: {}",
+                metadata["error"]
+            );
+            Ok(metadata["value"].clone())
+        }
+        "invokeModel" => {
+            let id = required(args, "type")?;
+            let version = serde_json::from_value(args["version"].clone())?;
+            let model = ctx.models().get(id, version).context("ModelUnavailable")?;
+            let mut payload = args["payload"].clone();
+            ensure!(
+                matches!(
+                    payload["method"].as_str(),
+                    Some("reduce" | "upgrade" | "scalar")
+                ),
+                "unsupported model method"
+            );
+            payload["index"] = json!(0);
+            Ok(serde_json::from_slice(&ph_sdk::model::wasm::exchange(
+                Ok(std::slice::from_ref(model)),
+                &serde_json::to_vec(&payload)?,
+            ))?)
+        }
+        "get" => Ok(select(ctx.read_document(&key(args)?, None).await?, view)),
+        "getMany" => {
+            let scopes: Option<Vec<String>> = serde_json::from_value(view["scopes"].clone())?;
+            let keys = args["ids"]
+                .as_array()
+                .context("missing ids")?
+                .iter()
+                .map(|id| key(&json!({"id":id,"view":view})))
+                .collect::<Result<Vec<_>>>()?;
+            let docs = ctx.get_many(&keys, scopes.as_deref()).await?;
+            Ok(Value::Array(
+                docs.iter().map(|d| d.as_ph_document()).collect(),
+            ))
+        }
+        "getJobStatus" => Ok(ph_sdk::job_info(&ctx.job(required(args, "id")?).await?)),
+        "find" => {
+            let search = &args["search"];
+            let filter = Filter {
+                branch: view["branch"].as_str().map(str::to_owned),
+                document_type: search["type"].as_str().map(str::to_owned),
+                parent_id: search["parentId"].as_str().map(str::to_owned),
+                ..Default::default()
+            };
+            let values = ctx
+                .find(&filter)
+                .await?
+                .into_iter()
+                .filter(|d| {
+                    contains(&search["ids"], &d.header.id)
+                        && contains(&search["slugs"], &d.header.slug)
+                })
+                .map(|d| select(d, view))
+                .collect();
+            page(values, paging)
+        }
+        "isServed" => {
+            let scopes: Option<Vec<String>> = serde_json::from_value(view["scopes"].clone())?;
+            Ok(json!(ctx.is_served(&key(args)?, scopes.as_deref()).await?))
+        }
+        "getOperations" => {
+            let mut filter: ph_sdk::OperationFilter = if args["filter"].is_object() {
+                serde_json::from_value(args["filter"].clone())?
+            } else {
+                Default::default()
+            };
+            filter.scopes = serde_json::from_value(view["scopes"].clone())?;
+            let cursor = paging["cursor"].as_str().unwrap_or("0");
+            let limit = serde_json::from_value::<Option<u32>>(paging["limit"].clone())?;
+            let result = ctx
+                .operation_page(&key(args)?, &filter, cursor, limit)
+                .await?;
+            let mut ops = result
+                .items
+                .into_iter()
+                .map(|op| json!(op))
+                .collect::<Vec<_>>();
+            for op in &mut ops {
+                ph_wire::expand_signatures(&mut op["action"])?;
+            }
+            let mut out =
+                json!({"results":ops,"options":{"cursor":cursor,"limit":limit.unwrap_or(100)}});
+            if let Some(next) = result.next_cursor {
+                out["nextCursor"] = json!(next);
+            }
+            Ok(out)
+        }
+        "relationships" => {
+            let doc = ctx.require(&key(args)?).await?;
+            let incoming = args["incoming"] == true;
+            let edges_only = args["edges"] == true;
+            let mut values = vec![];
+            let docs = if incoming {
+                ctx.find(&Filter {
+                    branch: Some(doc.header.branch.clone()),
+                    include_deleted: edges_only,
+                    ..Default::default()
+                })
+                .await?
+            } else {
+                vec![doc.clone()]
+            };
+            for origin in docs {
+                for edge in &origin.relationships {
+                    if incoming && edge.target_id != doc.header.id {
+                        continue;
+                    }
+                    if args["kind"]
+                        .as_str()
+                        .is_some_and(|k| k != edge.relationship_type)
+                    {
+                        continue;
+                    }
+                    let Some(target) = ctx
+                        .get(&DocumentKey::new(&edge.target_id, &origin.header.branch))
+                        .await?
+                    else {
+                        continue;
+                    };
+                    values.push(if edges_only {
+                        json!(edge)
+                    } else if incoming {
+                        select(origin.clone(), view)
+                    } else {
+                        select(target, view)
+                    });
+                }
+            }
+            page(values, paging)
+        }
+        "definitions" => page(
+            ctx.models()
+                .registered()
+                .filter(|m| {
+                    args["namespace"]
+                        .as_str()
+                        .is_none_or(|s| m.id().starts_with(s))
+                })
+                .map(|m| m.definition().clone())
+                .collect(),
+            paging,
+        ),
+        "execute" if write => {
+            let actions = args["actions"]
+                .as_array()
+                .context("missing actions")?
+                .iter()
+                .map(action)
+                .collect::<Result<Vec<_>>>()?;
+            receipt(ctx, ctx.submit(&key(args)?, actions).await?).await
+        }
+        "taken" if write => Ok(json!(ctx.is_taken(&key(args)?).await?)),
+        method if method.starts_with("drive.") => drives::service(ctx, method, args, write).await,
+        other if write => writes::service(ctx, other, args).await,
+        _ => bail!("FORBIDDEN: unsupported service or operation outside a mutation"),
+    }
+}

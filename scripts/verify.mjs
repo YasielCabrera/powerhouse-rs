@@ -1,0 +1,701 @@
+#!/usr/bin/env node
+// The verification profiles are additive. Each name here is a required
+// check. A missing dependency or a failing child fails the selected run.
+import { spawn } from "node:child_process";
+import { availableParallelism } from "node:os";
+import {
+  closeSync,
+  existsSync,
+  globSync,
+  mkdirSync,
+  openSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
+import { resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+process.chdir(root);
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    "no-build": { type: "boolean" },
+    "keep-going": { type: "boolean" },
+    jobs: { type: "string" },
+    help: { type: "boolean" },
+  },
+});
+const names = [
+  "build",
+  "core",
+  "interop",
+  "source",
+  "postgres",
+  "versions",
+  "browser",
+  "desktop",
+  "projects",
+];
+if (values.help) {
+  console.log(
+    "Usage: node scripts/verify.mjs [" +
+      names.join(" | ") +
+      " | all]... [--keep-going] [--no-build] [--jobs N]",
+  );
+  process.exit(0);
+}
+if (positionals.some((v) => v !== "all" && !names.includes(v)))
+  throw Error("Unknown profile. Use --help.");
+const full = positionals.includes("all");
+const profiles = new Set(
+  full ? names : positionals.length ? positionals : ["core"],
+);
+const target = resolve("target");
+const env = {
+  ...process.env,
+  CARGO_TARGET_DIR: target,
+  PH_LEDGER_TARGET: target,
+  PH_GUEST_TARGET: target,
+  APOLLO_TELEMETRY_DISABLED: "true",
+};
+if (env.PH_TS_SOURCE) env.PH_TS_SOURCE = resolve(env.PH_TS_SOURCE);
+if (!env.PLAYWRIGHT_BROWSERS_PATH && existsSync(join(target, "browsers")))
+  env.PLAYWRIGHT_BROWSERS_PATH = join(target, "browsers");
+if (profiles.has("source") || profiles.has("browser")) {
+  if (
+    !env.PH_TS_SOURCE ||
+    !existsSync(join(env.PH_TS_SOURCE, "apps/connect/src/reactor.worker.ts"))
+  )
+    throw Error(
+      "Set PH_TS_SOURCE to a Powerhouse TypeScript checkout. Only the fixtures and browser client sources are read.",
+    );
+}
+const node = process.execPath;
+const exe = (name) =>
+  join(target, "debug", name + (process.platform === "win32" ? ".exe" : ""));
+const tests = [];
+// Steps in one lane run in order. Separate lanes share no output files and
+// may overlap. Builds run before every lane. Steps that open native windows
+// or observe input run alone afterwards.
+const BUILD = "build",
+  DISPLAY = "display";
+let lane = BUILD;
+const add = (name, bin, args = [], extra = {}) =>
+  tests.push({ name, bin, args, extra, lane });
+const js = (name, path, ...args) => add(name, node, [path, ...args]);
+const cargo = (name, ...args) =>
+  add(name, "cargo", [args.shift(), "--locked", ...args]);
+const play = (name, ...args) => js(name, "interop/" + args.shift(), ...args);
+const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
+const pg = profiles.has("postgres");
+const source = profiles.has("source");
+const core = profiles.has("core");
+if (!values["no-build"]) {
+  cargo(
+    "Workspace",
+    "build",
+    "--workspace",
+    "--all-features",
+    "--examples",
+    "--bins",
+  );
+  // Link the test binaries now. A later cargo test must not replace an
+  // executable that another lane is starting.
+  if (core)
+    cargo(
+      "Workspace tests",
+      "test",
+      "--workspace",
+      "--all-features",
+      "--no-run",
+    );
+  cargo("Ledger", "build", "-p", "ledger", ...wasm);
+  cargo(
+    "Code-first models",
+    "build",
+    "-p",
+    "ph-sprint-example",
+    "-p",
+    "ph-field-notes",
+    "-p",
+    "ph-system-models",
+    "--lib",
+    "--examples",
+    ...wasm,
+  );
+  cargo(
+    "Tracker Wasm",
+    "build",
+    "-p",
+    "ph-tracker",
+    "--no-default-features",
+    ...wasm,
+  );
+  // A model is import-free. Building with the Yew editor in one Cargo
+  // invocation enables browser-only dependency features on the guest too.
+  cargo(
+    "Tracker editor",
+    "build",
+    "-p",
+    "ph-tracker-web",
+    "--no-default-features",
+    ...wasm,
+  );
+  js("QuickJS bundle", "interop/bundle.ts");
+  js("Model definitions", "interop/definitions.ts");
+}
+lane = "rust";
+if (core) {
+  js("TypeScript", "node_modules/typescript/bin/tsc", "--noEmit");
+  cargo(
+    "Rust workspace",
+    "test",
+    "--workspace",
+    "--all-features",
+    "--no-fail-fast",
+    ...(pg && source ? ["--", "--include-ignored"] : []),
+  );
+  if (!(pg && source)) {
+    cargo(
+      "Wasm guests",
+      "test",
+      "-p",
+      "ph-model-wasm",
+      "--test",
+      "artifacts",
+      "--",
+      "--ignored",
+    );
+    cargo(
+      "Host portability",
+      "test",
+      "-p",
+      "ph-packages",
+      "--features",
+      "quickjs",
+      "--test",
+      "portability",
+      "--",
+      "--ignored",
+    );
+  }
+  cargo("Proof replica", "run", "--example", "replica");
+  cargo(
+    "Many peers reconnecting",
+    "run",
+    "-p",
+    "ph-sync",
+    "--example",
+    "outage",
+    "--",
+    "8",
+    "8",
+    "5",
+  );
+  const files = globSync([
+    "interop/*.test.ts",
+    "crates/ph-*/js/*.test.mjs",
+    "crates/ph-*/tests/*.test.mjs",
+  ]).sort();
+  if (!files.length) throw Error("Missing interop tests");
+  add("JavaScript hosts and journals", node, ["--test", ...files]);
+  play("Proof journeys", "demo.ts");
+  js("Portable contract kit", "scripts/pack-contracts.mjs", "--test");
+  js("Portable model cases", "contracts/models.mjs");
+  js(
+    "Wasm model cases in TypeScript",
+    "contracts/models.mjs",
+    "--suite",
+    "contracts/models/sprint.json",
+    "--driver",
+    "wasm=" +
+      JSON.stringify([
+        node,
+        "interop/model-driver.mjs",
+        join(target, "wasm32-unknown-unknown/release/ph_sprint_example.wasm"),
+      ]),
+  );
+  js(
+    "Graceful conformance",
+    "contracts/run.mjs",
+    "--reports",
+    "target/conformance/graceful",
+  );
+  js(
+    "Crash conformance",
+    "contracts/run.mjs",
+    "--reports",
+    "target/conformance/crash",
+    "--crash",
+  );
+}
+if (pg && !(core && source)) {
+  cargo(
+    "PostgreSQL recovery and failover",
+    "test",
+    "-p",
+    "ph-store-pg",
+    "--",
+    "--include-ignored",
+  );
+  cargo(
+    "Extension databases",
+    "test",
+    "-p",
+    "ph-switchboard",
+    "--test",
+    "relational",
+    "--",
+    "--include-ignored",
+  );
+}
+lane = "peers";
+if (profiles.has("interop")) {
+  js("Live peer contracts", "contracts/live.mjs");
+  for (const script of [
+    "policy-contract.mjs",
+    "identity-contract.mjs",
+    "placement-contract.mjs",
+    "analytics-contract.mjs",
+    "priority.mjs",
+    "request-peer.ts",
+    "serve-peer.ts",
+    "attachments.ts",
+    "platform.mjs",
+    "document-drive.mjs",
+    "model-schema.mjs",
+    "reactor-api.mjs",
+    "document-changes.mjs",
+    "clients.mjs",
+    "drafts.mjs",
+    "streams.mjs",
+    "online.mjs",
+    "drive-links.mjs",
+    "protected.mjs",
+    "deployment.mjs",
+    "renown.mjs",
+    "renown-directory.mjs",
+    "licensed.mjs",
+    "mesh.mjs",
+    "cutover.mjs",
+    "hypercore.mjs",
+    "mcp.mjs",
+    "import.mjs",
+    "registry.mjs",
+    "npm.mjs",
+  ]) {
+    play(script, script);
+  }
+  if (profiles.has("desktop")) lane = DISPLAY;
+  play(
+    "Conventional package discovery",
+    "import.mjs",
+    "--discover",
+    ...(profiles.has("desktop") &&
+    ["darwin", "win32", "linux"].includes(process.platform)
+      ? ["--desktop"]
+      : []),
+  );
+  play(
+    "Portable TypeScript deployment",
+    "import.mjs",
+    "--standalone",
+    ...(profiles.has("desktop") &&
+    ["darwin", "win32", "linux"].includes(process.platform)
+      ? ["--desktop"]
+      : []),
+  );
+}
+lane = "peers";
+if (source) {
+  add("Host export and replay flags", node, ["interop/host.mjs"]);
+  add("Live host launch and stop", node, ["interop/host-run.mjs"]);
+  add("Switchboard lifecycle plugins", node, ["interop/plugins.mjs"]);
+  if (!(core && pg))
+    cargo(
+      "Authoring fixtures",
+      "test",
+      "-p",
+      "ph-model-js",
+      "--test",
+      "checkout",
+      "--",
+      "--ignored",
+    );
+  add("Workflow input contract", node, ["interop/piece-props-contract.mjs"]);
+  if (!(core && pg))
+    cargo(
+      "Published Activepieces packages",
+      "test",
+      "-p",
+      "ph-workflow",
+      "--test",
+      "activepieces",
+      "--",
+      "--ignored",
+    );
+  if (!(core && pg))
+    cargo(
+      "Powerhouse workflow pieces",
+      "test",
+      "-p",
+      "ph-switchboard",
+      "--test",
+      "workflow_pieces",
+      "--",
+      "--ignored",
+    );
+  play("Original desktop identity", "desktop-identity.mjs");
+  play("Reading list", "reading-list.mjs");
+}
+if (profiles.has("versions"))
+  play(
+    "Previous release and cross-version mesh",
+    "versions/matrix.mjs",
+    "--reuse",
+  );
+if (profiles.has("browser")) {
+  lane = BUILD;
+  if (!values["no-build"]) {
+    js("Rust browser worker", "crates/ph-connect-worker/js/build.mjs");
+    js(
+      "Original Connect tab and reference worker",
+      "crates/ph-connect-worker/tests/connect/build.mjs",
+    );
+    js(
+      "Connect production client",
+      "crates/ph-connect-worker/tests/product/build.mjs",
+    );
+  }
+  for (const browser of full
+    ? ["chromium", "firefox", "webkit"]
+    : (env.PH_BROWSER ?? "chromium").split(",")) {
+    lane = browser;
+    add(
+      browser + " worker",
+      node,
+      ["crates/ph-connect-worker/tests/browser.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " package processors",
+      node,
+      ["crates/ph-connect-worker/tests/processors.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " client compatibility",
+      node,
+      ["interop/clients.mjs", "--browser"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " wallet session",
+      node,
+      ["crates/ph-connect-worker/tests/protected.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " Connect",
+      node,
+      ["crates/ph-connect-worker/tests/connect/journey.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " Switchboard-hosted Connect",
+      node,
+      ["crates/ph-connect/tests/site.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " local document authoring",
+      node,
+      ["crates/ph-connect/tests/site.mjs", "--local"],
+      { PH_BROWSER: browser },
+    );
+    for (const host of ["connect", "cli", "desktop"]) {
+      add(
+        browser + " host export " + host,
+        node,
+        ["crates/ph-connect/tests/site.mjs", "--host", host],
+        { PH_BROWSER: browser },
+      );
+    }
+    for (const variant of [
+      "reference",
+      "owner",
+      "remote",
+      "router",
+      "in-process",
+    ]) {
+      add(
+        browser + " Connect UI " + variant,
+        node,
+        ["crates/ph-connect-worker/tests/product/journey.mjs", variant],
+        { PH_BROWSER: browser },
+      );
+    }
+  }
+  lane = "sites";
+  play("GraphiQL", "graphiql.mjs");
+  add(
+    "Standalone and compound host launch",
+    node,
+    ["interop/host-run.mjs", "--web"],
+    {
+      PH_BROWSER: full
+        ? "chromium,firefox,webkit"
+        : (env.PH_BROWSER ?? "chromium"),
+    },
+  );
+  lane = "archive";
+  add(
+    "Reusable Connect compiler archive",
+    node,
+    ["crates/ph-connect/tests/shell.mjs"],
+    {
+      PH_BROWSER: full
+        ? "chromium,firefox,webkit"
+        : (env.PH_BROWSER ?? "chromium"),
+    },
+  );
+  // Generated projects share one Cargo target and binary names.
+  lane = "projects";
+  add(
+    "Generated Rust web editors",
+    node,
+    ["crates/ph-connect/tests/rust.mjs"],
+    {
+      PH_BROWSER: full
+        ? "chromium,firefox,webkit"
+        : (env.PH_BROWSER ?? "chromium"),
+    },
+  );
+  lane = "sites";
+  add(
+    "Rust project tracker on the web",
+    node,
+    ["crates/ph-connect/tests/tracker.mjs"],
+    {
+      PH_BROWSER: full
+        ? "chromium,firefox,webkit"
+        : (env.PH_BROWSER ?? "chromium"),
+    },
+  );
+  add(
+    "Connect from approved packages",
+    node,
+    ["crates/ph-connect/tests/site.mjs", "--composed"],
+    { PH_BROWSER: "chromium" },
+  );
+  add(
+    "Connect from a conventional editors array",
+    node,
+    ["crates/ph-connect/tests/site.mjs", "--composed", "--discover"],
+    { PH_BROWSER: "chromium" },
+  );
+  add("Rust npm package in a browser", node, ["interop/npm.mjs", "--browser"], {
+    PH_BROWSER: full
+      ? "chromium,firefox,webkit"
+      : (env.PH_BROWSER ?? "chromium"),
+  });
+  play("Operations", "operations.mjs");
+}
+const desktop = profiles.has("desktop");
+lane = "projects";
+if (profiles.has("projects")) {
+  play("Typed Rust consumer", "bindings.mjs");
+  play("Generated notes", "starter.mjs");
+  if (desktop) lane = DISPLAY;
+  play(
+    "Generated tracker",
+    "tracker-starter.mjs",
+    ...(desktop ? ["--desktop"] : []),
+  );
+}
+lane = DISPLAY;
+if (desktop) {
+  const screenshot = (name) => join(target, "verification", name + ".png");
+  add("Native desktop", exe("ph-desktop"), [
+    "--smoke-test",
+    screenshot("native"),
+  ]);
+  add("Account panel", exe("ph-desktop"), [
+    "--smoke-account",
+    "--smoke-test",
+    screenshot("account"),
+  ]);
+  add("Share a document", exe("ph-desktop"), [
+    "--smoke-sharing",
+    "--smoke-test",
+    screenshot("sharing"),
+  ]);
+  add("Share in a small window", exe("ph-desktop"), [
+    "--smoke-sharing",
+    "--width",
+    "720",
+    "--height",
+    "520",
+    "--smoke-test",
+    screenshot("sharing-small"),
+  ]);
+  play("Offline tracker", "tracker.mjs");
+  if (
+    profiles.has("browser") &&
+    ["darwin", "linux", "win32"].includes(process.platform)
+  ) {
+    play("Desktop Connect and original host lifecycle", "window.mjs");
+  }
+  if (["darwin", "win32", "linux"].includes(process.platform)) {
+    js(
+      "Build React editor",
+      "crates/ph-desktop/js/bundle.mjs",
+      "./crates/ph-desktop/tests/editor.tsx",
+      "SprintEditor",
+      "lab/sprint",
+      "target/editor",
+      "--read-drive",
+    );
+    add("Embedded TypeScript editor", exe("ph-desktop"), [
+      "--package",
+      "target/editor/powerhouse.json",
+      "--smoke-test",
+      screenshot("react"),
+    ]);
+    play("Installed TypeScript desktop package", "import.mjs", "--desktop");
+  } else
+    console.info(
+      "This desktop platform supports native editors. The Wry profile runs on macOS, Windows or Linux with X11.",
+    );
+}
+if (!tests.length) throw Error("No checks selected.");
+const dir = join(target, "verification");
+mkdirSync(dir, { recursive: true });
+const report = {
+  profiles: [...profiles],
+  platform: process.platform,
+  architecture: process.arch,
+  node: process.version,
+  reference: JSON.parse(readFileSync("package.json", "utf8")).dependencies[
+    "@powerhousedao/reactor"
+  ],
+  startedAt: new Date().toISOString(),
+  steps: [],
+};
+const destination = join(dir, "verify-" + [...profiles].join("-") + ".json");
+const jobs = Number(
+  values.jobs ??
+    Math.min(5, Math.max(1, Math.floor(availableParallelism() / 3))),
+);
+if (!Number.isInteger(jobs) || jobs < 1)
+  throw Error("--jobs needs a positive integer");
+report.jobs = jobs;
+const logs = join(dir, "steps");
+mkdirSync(logs, { recursive: true });
+const running = new Set();
+for (const signal of ["SIGINT", "SIGTERM"])
+  process.once(signal, () => {
+    for (const child of running) child.kill(signal);
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  });
+const order = new Map(tests.map((test, index) => [test, index]));
+let failed = false;
+async function runStep(test, overlapped) {
+  const { name, bin, args, extra } = test;
+  const label = "[" + (order.get(test) + 1) + "/" + tests.length + "] " + name;
+  const log = join(
+    logs,
+    String(order.get(test) + 1).padStart(3, "0") +
+      "-" +
+      name.replace(/[^a-z0-9]+/gi, "-").toLowerCase() +
+      ".log",
+  );
+  if (!overlapped) console.log("\n" + label);
+  const output = overlapped ? openSync(log, "w") : undefined;
+  const begin = performance.now();
+  const status = await new Promise((done) => {
+    // An occluded native window can stop receiving redraws, including
+    // the in-window timeout. Bound this one disposable process as well.
+    const timeout = bin === exe("ph-desktop") ? 90_000 : undefined;
+    const child = spawn(bin, args, {
+      env: { ...env, ...extra },
+      stdio: overlapped ? ["ignore", output, output] : "inherit",
+      timeout,
+    });
+    running.add(child);
+    const finish = (code) => {
+      running.delete(child);
+      done(code);
+    };
+    child.on("error", (error) => {
+      console.error(error.message);
+      finish(1);
+    });
+    child.on("exit", (code, signal) => finish(signal ? 128 : (code ?? 1)));
+  });
+  if (overlapped) closeSync(output);
+  const elapsedMs = Math.round(performance.now() - begin);
+  report.steps.push({
+    name,
+    status: status ? "FAIL" : "PASS",
+    elapsedMs,
+    lane: test.lane,
+  });
+  report.complete = report.steps.length === tests.length;
+  writeFileSync(destination, JSON.stringify(report, null, 2) + "\n");
+  if (overlapped)
+    console.log(
+      (status ? "FAIL " : "PASS ") +
+        label +
+        " " +
+        Math.round(elapsedMs / 1000) +
+        "s",
+    );
+  if (status) {
+    failed = true;
+    process.exitCode = 1;
+    if (overlapped)
+      console.error(
+        readFileSync(log, "utf8").split("\n").slice(-40).join("\n"),
+      );
+    console.error("FAILED " + name + (overlapped ? " " + log : ""));
+  }
+}
+const stopped = () => failed && !values["keep-going"];
+async function runLane(steps, overlapped) {
+  for (const test of steps) {
+    if (stopped()) return;
+    await runStep(test, overlapped);
+  }
+}
+const lanes = new Map();
+for (const test of tests)
+  lanes.set(test.lane, [...(lanes.get(test.lane) ?? []), test]);
+const alone = [lanes.get(BUILD) ?? [], lanes.get(DISPLAY) ?? []];
+lanes.delete(BUILD);
+lanes.delete(DISPLAY);
+await runLane(alone[0], false);
+// Start the longest lanes first so the short ones fill the gaps.
+const pending = [...lanes.values()].sort((a, b) => b.length - a.length);
+await Promise.all(
+  Array.from({ length: Math.min(jobs, pending.length) }, async () => {
+    while (pending.length) await runLane(pending.shift(), jobs > 1);
+  }),
+);
+await runLane(alone[1], false);
+report.steps.sort(
+  (a, b) =>
+    tests.findIndex((t) => t.name === a.name) -
+    tests.findIndex((t) => t.name === b.name),
+);
+writeFileSync(destination, JSON.stringify(report, null, 2) + "\n");
+console.log(
+  "\n" +
+    report.steps.filter((s) => s.status === "PASS").length +
+    "/" +
+    tests.length +
+    " steps passed. " +
+    destination,
+);

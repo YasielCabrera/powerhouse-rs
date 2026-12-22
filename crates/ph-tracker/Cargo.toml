@@ -1,0 +1,43 @@
+[package]
+name = "ph-tracker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+default-run = "tracker"
+
+[package.metadata.powerhouse.desktop]
+binary = "tracker"
+identifier = "dev.powerhouse.project-tracker"
+productName = "Project Tracker"
+features = ["desktop"]
+
+[features]
+default = ["desktop","server"]
+desktop = ["dep:ph-desktop","dep:clap","dep:uuid","dep:anyhow"]
+server = ["dep:ph-switchboard","dep:ph-api","dep:tokio","dep:clap","dep:anyhow"]
+
+[lib]
+crate-type = ["cdylib","rlib"]
+
+[dependencies]
+ph-model = { path="../ph-model" }
+serde = { version="1", features=["derive"] }
+serde_json = "1"
+anyhow = { version="1", optional=true }
+ph-api = { path="../ph-api", optional=true }
+ph-switchboard = { path="../ph-switchboard", optional=true }
+ph-desktop = { path="../ph-desktop", default-features=false, optional=true }
+clap = { version="4", features=["derive"], optional=true }
+uuid = { version="1",features=["v4"],optional=true }
+tokio = { version="1", features=["macros","rt-multi-thread","time","signal"], optional=true }
+
+[[bin]]
+name = "tracker"
+path = "src/bin/tracker.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "service"
+path = "src/bin/service.rs"
+required-features = ["server"]

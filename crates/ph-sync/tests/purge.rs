@@ -1,0 +1,145 @@
+use anyhow::Result;
+use ph_reactor::{PurgeOptions, Reactor, Subject, validate_marker};
+use ph_sdk::{Client, GLOBAL, Propagation};
+use ph_sync::{Remote, Role, SyncManager};
+use std::time::Duration;
+const LIMIT: Duration = Duration::from_secs(6);
+fn node() -> Result<(Client, SyncManager)> {
+    let r = Reactor::memory(ph_examples::registry()?)?;
+    Ok((Client::new(r.clone()), SyncManager::new(r)))
+}
+
+#[tokio::test]
+async fn negotiated_marker_releases_a_hold_scrubs_every_copy_and_prevents_revival() -> Result<()> {
+    let (a, hub) = node()?;
+    let (b, old) = node()?;
+    let source = hub.peer(Subject::default());
+    let drive = a.create_named(ph_examples::DRIVE, "drive").await?;
+    let file = a
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Private file", None)
+        .await?;
+    let id = &file.header.id;
+    a.apply(
+        &file.key(),
+        ph_sdk::Action::new("SET_GOAL", serde_json::json!({"goal":"do not retain"})),
+    )
+    .await?;
+    let remote = Remote::drive("erase", &drive.header.id);
+    old.sync(&remote, &source, LIMIT).await?;
+    assert_eq!(
+        b.read().require(&file.key()).await?.state[GLOBAL]["goal"],
+        "do not retain"
+    );
+    let stale = b
+        .read()
+        .operations(&file.key(), &Default::default())
+        .await?;
+    assert!(a.reactor().purge(id).await.is_err());
+    a.delete(&file.key(), Propagation::Orphan).await?;
+    let options = PurgeOptions {
+        max_operations: 1,
+        ..Default::default()
+    };
+    assert!(a.reactor().purge_with(id, options.clone()).await.is_err());
+    let record = a
+        .reactor()
+        .purge_with(
+            id,
+            PurgeOptions {
+                allow_large: true,
+                ..options
+            },
+        )
+        .await?;
+    validate_marker(id, &record.marker)?;
+    assert!(record.collections.contains(&drive.header.id));
+    assert!(
+        !serde_json::to_string(&a.reactor().store().export().await?)?.contains("do not retain")
+    );
+    old.sync(&remote, &source, LIMIT).await?;
+    assert_eq!(
+        hub.load(Role::Serve, "erase").await?.holds[id]
+            .reason
+            .protocol,
+        "document-purge"
+    );
+    assert!(b.read().get(&file.key()).await?.is_some());
+    assert_eq!(hub.marker_pending(id).await?, ["serve:erase"]);
+    let new = old.with_purge_authorities([a.reactor().identity().did().into()])?;
+    let result = new.sync(&remote, &source, LIMIT).await?;
+    assert_eq!(result.received, 1);
+    assert!(b.reactor().store().is_purged(id).await?);
+    assert!(b.read().get(&file.key()).await?.is_none());
+    assert_eq!(b.reactor().marker(id).await?.unwrap().marker, record.marker);
+    assert!(
+        !serde_json::to_string(&b.reactor().store().export().await?)?.contains("do not retain")
+    );
+    assert!(hub.marker_pending(id).await?.is_empty());
+    assert!(b.reactor().ingest("stale", &stale).await.is_err());
+    assert_eq!(new.sync(&remote, &source, LIMIT).await?.received, 0);
+
+    let (c, fresh) = node()?;
+    let fresh = fresh.with_purge_authorities([a.reactor().identity().did().into()])?;
+    fresh
+        .sync(&Remote::drive("cold", &drive.header.id), &source, LIMIT)
+        .await?;
+    assert!(c.reactor().store().is_purged(id).await?);
+    assert!(c.reactor().history(&file.key()).await?.streams.is_empty());
+    assert!(c.read().get(&file.key()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_authority_never_deletes_a_live_replica_or_counts_as_verified_delivery() -> Result<()>
+{
+    let (a, hub) = node()?;
+    let (b, target) = node()?;
+    let hub = hub.with_purge_authorities([b.reactor().identity().did().into()])?;
+    let peer = hub.peer(Subject::default());
+    let target = target.with_purge_authorities([b.reactor().identity().did().into()])?;
+    let doc = a.create_named(ph_examples::DRIVE, "shared").await?;
+    let id = &doc.header.id;
+    let remote = Remote::drive("peer", id);
+    target.sync(&remote, &peer, LIMIT).await?;
+    a.delete(&doc.key(), Propagation::Orphan).await?;
+    a.reactor().purge(id).await?;
+    let result = target.sync(&remote, &peer, LIMIT).await?;
+    assert_eq!(result.rejected, 1);
+    assert!(b.read().get(&doc.key()).await?.is_some());
+    assert!(!b.reactor().store().is_purged(id).await?);
+    assert_eq!(hub.marker_pending(id).await?, ["serve:peer"]);
+    assert!(
+        hub.load(Role::Serve, "peer")
+            .await?
+            .marker_refusals
+            .contains(id)
+    );
+    assert_eq!(
+        target.load(Role::Request, "peer").await?.dead_letters[0].error_type,
+        "MARKER_REFUSED"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_to_a_trusted_peer_and_hold_while_offline() -> Result<()> {
+    let (a, hub) = node()?;
+    let (b, client) = node()?;
+    let hub = hub.with_purge_authorities([b.reactor().identity().did().into()])?;
+    let peer = hub.peer(Subject::default());
+    let doc = a.create_named(ph_examples::DRIVE, "shared").await?;
+    let remote = Remote::drive("offline", &doc.header.id);
+    client.sync(&remote, &peer, LIMIT).await?;
+    b.delete(&doc.key(), Propagation::Orphan).await?;
+    b.reactor().purge(&doc.header.id).await?;
+    assert_eq!(
+        client.marker_pending(&doc.header.id).await?,
+        ["request:offline"]
+    );
+    let exchange = client.sync(&remote, &peer, LIMIT).await?;
+    assert_eq!(exchange.pushed, 1);
+    assert!(client.marker_pending(&doc.header.id).await?.is_empty());
+    assert!(a.reactor().store().is_purged(&doc.header.id).await?);
+    Ok(())
+}

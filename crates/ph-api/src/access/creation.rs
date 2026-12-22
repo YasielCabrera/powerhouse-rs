@@ -1,0 +1,279 @@
+//! A new document may introduce both a new owner and inherited rights. The
+//! host journals those facts with the creation, but applies local permissions
+//! in its own transaction. No network import can mint a host receipt.
+use super::*;
+use opentelemetry::context::FutureExt;
+use ph_reactor::{Batch, CREATED, Plan};
+use ph_wire::DOCUMENT;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Protection {
+    creator: String,
+    parents: BTreeSet<String>,
+}
+
+impl RequestContext {
+    pub(super) fn authorize_action(
+        &self,
+        key: &DocumentKey,
+        target: &DocumentKey,
+        action: &Action,
+        creating: bool,
+        drafts: &BTreeSet<String>,
+    ) -> Result<()> {
+        if creating {
+            ensure!(
+                self.can_change(&key.document_id, "CREATE_DOCUMENT"),
+                "FORBIDDEN"
+            );
+            if target != key {
+                ensure!(
+                    action.kind == "ADD_RELATIONSHIP"
+                        && action.input["targetId"] == key.document_id,
+                    "invalid creation target"
+                );
+                ensure!(
+                    self.can_change(&target.document_id, &action.kind)
+                        && self
+                            .host
+                            .permissions
+                            .can_link(&self.subject, &target.document_id, true),
+                    "FORBIDDEN"
+                );
+            }
+        } else {
+            ensure!(
+                self.can_change(&key.document_id, &action.kind)
+                    && (target == key || self.can_change(&target.document_id, &action.kind)),
+                "FORBIDDEN"
+            );
+        }
+        if let Some((id, inherits)) = action.link_target()
+            && !(creating && id == key.document_id || drafts.contains(id))
+        {
+            ensure!(
+                self.host.permissions.can_link(&self.subject, id, inherits),
+                "FORBIDDEN"
+            );
+        }
+        Ok(())
+    }
+
+    /// Preflight folder and file changes before creating the children. The
+    /// new IDs have no local grants yet. Only ignore those specific target
+    /// lookups during preflight. Actual publication rechecks every endpoint.
+    pub async fn link_drafts(
+        &self,
+        parent: &DocumentKey,
+        changes: Vec<Action>,
+        drafts: &[serde_json::Value],
+    ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+        let key = self.require(parent).await?.key();
+        let mut pending = BTreeSet::new();
+        for draft in drafts {
+            let (child, _) = self.prepare_draft(draft)?;
+            ensure!(
+                child.branch == key.branch
+                    && child != key
+                    && pending.insert(child.document_id.clone())
+                    && !self
+                        .host
+                        .reactor
+                        .is_document_id_taken(&child.document_id)
+                        .await?,
+                "invalid or existing child"
+            );
+        }
+        let linked = changes
+            .iter()
+            .filter_map(|a| a.link_target().map(|(id, _)| id.to_owned()))
+            .collect::<BTreeSet<_>>();
+        ensure!(pending.is_subset(&linked), "draft without a relationship");
+        self.admission_with_drafts(&key, &changes, &pending).await?;
+        let mut children = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            children.push(self.create_draft(draft).await?);
+        }
+        let handle = self.submit(&key, changes).await?;
+        handle.readable().await?.ensure_applied()?;
+        Ok((handle, children))
+    }
+
+    // Match the TS batch creation grammar. Signed arbitrary histories are
+    // imported separately. A failed job keeps its own status in the batch.
+    pub(crate) async fn creation_batch(&self, mut plans: Vec<Plan>) -> Result<Batch> {
+        ensure!(
+            plans.len() == 1,
+            "A job that creates a document must be the only job in its batch"
+        );
+        let plan = plans.pop().context("empty batch")?;
+        ph_wire::validate_name(&plan.key)?;
+        ensure!(
+            plan.depends_on.is_empty()
+                && plan.scope == DOCUMENT
+                && plan.actions.iter().all(|a| a.scope == DOCUMENT),
+            "invalid creation scope or dependencies"
+        );
+        let (first, rest) = plan.actions.split_first().context("no creation")?;
+        ensure!(
+            first.kind == "CREATE_DOCUMENT",
+            "CREATE_DOCUMENT must be the first action of its job"
+        );
+        let id = first.input["documentId"]
+            .as_str()
+            .context("CREATE_DOCUMENT input needs a documentId and model")?;
+        ensure!(
+            id == plan.document_id_or_slug && first.input["model"].is_string(),
+            "CREATE_DOCUMENT names a different document or lacks a model"
+        );
+        for action in rest {
+            let allowed = match action.kind.as_str() {
+                "UPGRADE_DOCUMENT" => action.input["documentId"] == id,
+                "ADD_RELATIONSHIP" => {
+                    action.input["targetId"] == id
+                        && action.input["sourceId"]
+                            .as_str()
+                            .is_some_and(|source| !source.is_empty() && source != id)
+                }
+                _ => false,
+            };
+            ensure!(
+                allowed,
+                "A create job may only upgrade the new document and link it under parents. Invalid action {}",
+                action.kind
+            );
+        }
+        let key = DocumentKey::new(id, plan.branch.as_deref().unwrap_or("main"));
+        let handle = self.submit(&key, plan.actions).await?;
+        Ok(Batch {
+            jobs: vec![(plan.key, handle)],
+        })
+    }
+
+    pub(crate) async fn submit_creation(
+        &self,
+        key: DocumentKey,
+        actions: Vec<Action>,
+        admission: Admission,
+    ) -> Result<WriteHandle> {
+        self.valid()?;
+        let id = &key.document_id;
+        let reactor = &self.host.reactor;
+        ensure!(
+            !reactor.is_document_id_taken(id).await?,
+            "DocumentAlreadyExistsError: A document with id \"{id}\" already exists"
+        );
+        let policy = self.host.authorization()?;
+        let restricted = policy.policy() == AuthorizationPolicy::DocumentPermissions;
+        let receipt = if restricted {
+            ensure!(
+                policy.permissions(id).is_none(),
+                "DocumentAlreadyExistsError"
+            );
+            let creator = self.subject.address.clone().context("UNAUTHENTICATED")?;
+            let parents = actions
+                .iter()
+                .filter(|a| {
+                    a.scope == DOCUMENT
+                        && a.kind == "ADD_RELATIONSHIP"
+                        && a.input["targetId"] == *id
+                        && a.link_target().is_some_and(|(_, inherit)| inherit)
+                })
+                .map(|a| a.write_key(&key).document_id)
+                .collect();
+            Some(json!(Protection { creator, parents }))
+        } else {
+            None
+        };
+        let host = self.host.clone();
+        // Admission and local permission finalization survive loss of the HTTP
+        // request. The ID stays hidden from readers until both commits finish.
+        tokio::spawn(
+            async move {
+                if restricted {
+                    ensure!(
+                        host.permissions
+                            .1
+                            .write()
+                            .map_err(|_| anyhow::anyhow!("unavailable policy gate"))?
+                            .insert(key.document_id.clone()),
+                        "DocumentAlreadyExistsError"
+                    );
+                }
+                let accepted = host
+                    .reactor
+                    .accept_creation(&key, actions, admission, receipt)
+                    .await;
+                if let Err(error) = accepted {
+                    if restricted {
+                        host.publish_id(&key.document_id)?;
+                    }
+                    return Err(error);
+                }
+                let handle = accepted?;
+                host.reactor.run(&key).await?;
+                if restricted {
+                    let job = handle.wait_status(false).await?;
+                    if job.status.written() {
+                        host.apply_creation(&key.document_id).await?;
+                    }
+                    host.publish_id(&key.document_id)?;
+                }
+                Ok(handle)
+            }
+            .with_current_context(),
+        )
+        .await
+        .context("creation task interrupted")?
+    }
+}
+
+impl Host {
+    fn publish_id(&self, id: &str) -> Result<()> {
+        self.permissions
+            .1
+            .write()
+            .map_err(|_| anyhow::anyhow!("unavailable policy gate"))?
+            .remove(id);
+        Ok(())
+    }
+    async fn apply_creation(&self, id: &str) -> Result<()> {
+        let row = self.reactor.store().get(CREATED, id).await?;
+        let Some(value) = row.value else {
+            return Ok(());
+        };
+        let request: Protection = serde_json::from_value(value)?;
+        let mut batch = Commit::default();
+        batch.guard(CREATED, id, row.revision).delete(CREATED, id);
+        self.commit_permissions(batch, |auth| {
+            ensure!(
+                auth.policy() == AuthorizationPolicy::DocumentPermissions,
+                "incompatible creation receipt"
+            );
+            ensure!(
+                auth.permissions(id).is_none(),
+                "a document with these permissions already exists"
+            );
+            auth.initialize(id, &request.creator, None);
+            auth.set_parents(id, request.parents);
+            Ok(())
+        })
+        .await
+    }
+    pub(super) async fn recover_creations(&self) -> Result<()> {
+        loop {
+            let rows = self.reactor.store().scan(CREATED, "", None, 256).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                self.apply_creation(&row.key).await?;
+                self.publish_id(&row.key)?;
+            }
+        }
+        Ok(())
+    }
+}

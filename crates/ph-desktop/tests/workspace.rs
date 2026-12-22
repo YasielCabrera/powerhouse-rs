@@ -1,0 +1,210 @@
+use anyhow::Result;
+use ph_desktop::workspace::{Command, Workspace};
+use ph_runtime::{Config, Runtime};
+use ph_sdk::Action;
+use serde_json::json;
+#[tokio::test]
+async fn document_and_desktop_selection_survive_a_cold_restart() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = Config::at(tmp.path());
+    let mut ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
+    ws.demo().await?;
+    let state = ws.snapshot().await?;
+    let key = state.selected.as_ref().unwrap().key();
+    assert_eq!(state.visible.len(), 3);
+    ws.apply(Command::Execute(
+        key.clone(),
+        vec![Action::new("SET_GOAL", json!({"goal":"offline"}))],
+    ))
+    .await?;
+    ws.apply(Command::Undo(key.clone(), "global".into()))
+        .await?;
+    assert!(ws.snapshot().await?.redo);
+    ws.apply(Command::Redo(key.clone(), "global".into()))
+        .await?;
+    ws.apply(Command::Offline(true)).await?;
+    ws.close().await?;
+    let mut ws = Workspace::open(Runtime::open(config).await?).await?;
+    let snapshot = ws.snapshot().await?;
+    let doc = snapshot.selected.unwrap();
+    assert_eq!(doc.key(), key);
+    assert_eq!(doc.state["global"]["goal"], "offline");
+    assert!(snapshot.prefs.offline);
+    let id = &snapshot.folders[0].id;
+    ws.apply(Command::Move {
+        id: key.document_id.clone(),
+        folder: Some(id.clone()),
+    })
+    .await?;
+    assert_eq!(ws.snapshot().await?.visible.len(), 2);
+    let files = snapshot
+        .visible
+        .iter()
+        .find(|d| d.model == "lab/files")
+        .unwrap()
+        .key
+        .clone();
+    let file = tmp.path().join("input.txt");
+    std::fs::write(&file, "Powerhouse")?;
+    ws.apply(Command::Attach(files.clone(), file)).await?;
+    ws.apply(Command::Select(files.clone())).await?;
+    let reference =
+        ws.snapshot().await?.selected.unwrap().state["global"]["entries"][0]["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let out = tmp.path().join("out.txt");
+    ws.apply(Command::SaveAttachment(files, reference, out.clone()))
+        .await?;
+    assert_eq!(std::fs::read_to_string(out)?, "Powerhouse");
+    ws.close().await
+}
+
+#[tokio::test]
+async fn shared_drive_survives_offline_edit_restart_and_slug_reassignment() -> Result<()> {
+    use ph_api::{Api, Host, serve};
+    use ph_runtime::Peer;
+    use ph_sdk::{Client, Reactor};
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let client = Client::new(reactor.clone());
+    let drive = client.create_named(ph_examples::DRIVE, "Live").await?;
+    client.slug(&drive.key(), "release").await?;
+    let sprint = client
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Roadmap", None)
+        .await?;
+    let server = serve(Api::new(Host::open(reactor))?, "127.0.0.1:0".parse()?).await?;
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path());
+    let mut ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
+    ws.apply(Command::Connect(Peer::new(
+        "team",
+        &format!("http://{}/d/release", server.address),
+        "",
+    )))
+    .await?;
+    ws.exchange().await?;
+    ws.apply(Command::Select(sprint.key())).await?;
+    ws.apply(Command::Offline(true)).await?;
+    ws.apply(Command::Execute(
+        sprint.key(),
+        vec![Action::new("SET_GOAL", json!({"goal":"Ready"}))],
+    ))
+    .await?;
+    assert!(ws.exchange().await.is_err());
+    ws.close().await?;
+    client.slug(&drive.key(), "december").await?;
+    let other = client
+        .create_named(ph_examples::DRIVE, "Different drive")
+        .await?;
+    client.slug(&other.key(), "release").await?;
+    let mut ws = Workspace::open(Runtime::open(config).await?).await?;
+    let snapshot = ws.snapshot().await?;
+    assert!(snapshot.prefs.offline);
+    assert_eq!(snapshot.prefs.peers[0].drive, drive.header.id);
+    assert_eq!(snapshot.selected.unwrap().state["global"]["goal"], "Ready");
+    ws.apply(Command::Offline(false)).await?;
+    ws.exchange().await?;
+    assert_eq!(
+        client.read().require(&sprint.key()).await?.state["global"]["goal"],
+        "Ready"
+    );
+    assert_eq!(
+        ws.runtime
+            .client
+            .read()
+            .require(&drive.key())
+            .await?
+            .header
+            .slug,
+        "december"
+    );
+    assert!(ws.runtime.client.read().get(&other.key()).await?.is_none());
+    ws.close().await?;
+    server.stop().await
+}
+
+#[tokio::test]
+async fn failed_unlock_retains_the_session_and_successful_changes_pause_sync() -> Result<()> {
+    use ph_desktop::account::{Change, Password};
+    let tmp = tempfile::tempdir()?;
+    let config = Config::at(tmp.path());
+    let mut ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
+    ws.demo().await?;
+    let before = ws.snapshot().await?;
+    let unlock = |create, password: &str| {
+        Command::Account(Change::Unlock {
+            path: None,
+            create,
+            password: Password::new(password.to_owned()),
+        })
+    };
+    let make = unlock(true, "new private password");
+    assert!(!format!("{make:?}").contains("private password"));
+    ws.apply(make).await?;
+    let active = ws.snapshot().await?;
+    assert!(active.prefs.offline);
+    assert!(active.selected.is_none());
+    assert!(active.account.expires_at.is_some());
+    assert_eq!(active.account.did, before.account.did);
+    assert_ne!(active.account.address, before.account.address);
+    ws.apply(Command::Offline(false)).await?;
+    assert!(ws.apply(unlock(false, "incorrect")).await.is_err());
+    let kept = ws.snapshot().await?;
+    assert_eq!(kept.account.address, active.account.address);
+    assert!(!kept.prefs.offline);
+    ws.apply(Command::Account(Change::Logout)).await?;
+    ws.close().await?;
+    let mut ws = Workspace::open(Runtime::open(config).await?).await?;
+    assert!(ws.snapshot().await?.prefs.offline);
+    assert_eq!(ws.snapshot().await?.account.address, before.account.address);
+    ws.apply(unlock(false, "new private password")).await?;
+    assert_eq!(ws.snapshot().await?.account.address, active.account.address);
+    ws.close().await
+}
+
+#[tokio::test]
+async fn sharing_acts_on_the_visible_document_or_drive_and_persists() -> Result<()> {
+    use ph_desktop::sharing::Change;
+    use ph_sdk::{GLOBAL, Grant, Principal, Subject, system_models};
+    let temp = tempfile::tempdir()?;
+    let cfg = Config::at(temp.path());
+    let mut ws = Workspace::open(Runtime::open(cfg.clone()).await?).await?;
+    ws.apply(Command::New {
+        model: system_models::DRIVE.into(),
+        name: "Team".into(),
+    })
+    .await?;
+    let state = ws.snapshot().await?.sharing.unwrap();
+    assert!(state.can_protect);
+    let drive = state.key;
+    ws.apply(Command::Share(drive.clone(), Change::Protect))
+        .await?;
+    ws.apply(Command::NewProtected {
+        model: ph_examples::SPRINT.into(),
+        name: "Board".into(),
+    })
+    .await?;
+    let state = ws.snapshot().await?.sharing.unwrap();
+    assert!(state.can_share && state.protected());
+    let key = state.key;
+    assert_ne!(key, drive);
+    ws.apply(Command::Share(
+        key.clone(),
+        Change::Grant(Grant::read("view", Principal::Anyone, GLOBAL)),
+    ))
+    .await?;
+    ws.close().await?;
+    let mut ws = Workspace::open(Runtime::open(cfg).await?).await?;
+    let viewer = ws.runtime.client.as_subject(Subject::default());
+    assert!(viewer.get(&drive).await?.is_none());
+    assert!(viewer.get(&key).await?.is_some());
+    assert_eq!(
+        ws.snapshot().await?.sharing.unwrap().policy["grants"][1]["id"],
+        "view"
+    );
+    ws.apply(Command::Share(key.clone(), Change::Revoke("view".into())))
+        .await?;
+    assert!(viewer.get(&key).await?.is_none());
+    ws.close().await
+}

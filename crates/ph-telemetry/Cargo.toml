@@ -1,0 +1,21 @@
+[package]
+name = "ph-telemetry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+http = "1"
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2.5"
+opentelemetry = {version = "0.33.1", default-features=false, features=["trace","metrics"]}
+opentelemetry_sdk = {version = "0.33.1", default-features=false,features=["trace","metrics"]}
+opentelemetry-otlp = {version = "0.33.1", default-features=false, features=["http-proto","trace","metrics","reqwest-blocking-client","reqwest-rustls"]}
+ph-reactor={path="../ph-reactor"}
+ph-store={path="../ph-store"}
+ph-sync={path="../ph-sync"}
+ph-extensions={path="../ph-extensions"}
+

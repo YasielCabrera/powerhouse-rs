@@ -1,0 +1,49 @@
+use crate::models::@MODEL@::TYPE;
+use anyhow::Result;
+use ph_switchboard::{
+    extensions::{Processor, Projection},
+    runtime::Runtime,
+    sdk::{Document, model::{Value, json}},
+};
+
+/// Return the row to keep for a document, or None to keep nothing. It runs
+/// again after an undo or a late edit, so derive the row from the document
+/// alone. Change the revision in `processor` to rebuild every row.
+fn project(document: &Document) -> Result<Option<Value>> {
+    if document.header.document_type != TYPE {
+        return Ok(None);
+    }
+    Ok(document
+        .state
+        .get("global")
+        .map(|state| json!({"name": document.header.name, "state": state})))
+}
+
+pub fn processor(runtime: &Runtime) -> Result<impl Processor> {
+    Ok(Projection::new(runtime.reactor().clone(), "@PROJECT@/@FILE@", "1", project))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stores_a_row_for_each_document() -> Result<()> {
+    let mut config = ph_switchboard::Config::default();
+    config.node.memory = true;
+    config.node.examples = false;
+    config.server.port = 0;
+    let server = ph_switchboard::Builder::new(config)
+        .model(crate::models::@MODEL@::model()?)?
+        .setup(|runtime, services| {
+            services.processor(processor(runtime)?);
+            Ok(())
+        })
+        .start()
+        .await?;
+    let client = &server.app.runtime.client;
+    let document = client.create_named(TYPE, "First").await?;
+    let row = project(&document)?.expect("a visible document has a row");
+    assert_eq!(row["name"], "First");
+    let runner = &server.app.processors[0];
+    runner.catch_up().await?;
+    assert!(runner.checkpoint().await?.processed > 0);
+    server.stop().await
+}

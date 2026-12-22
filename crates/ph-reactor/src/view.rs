@@ -1,0 +1,820 @@
+use crate::execution::Head;
+use crate::{
+    ConsistencyToken, Document, DocumentKey, Edge, GROUP, Job, Reactor, Row, Subject, Targets,
+    VIEW, event_row,
+};
+use anyhow::{Context, Result, ensure};
+use ph_history::{MemberChange, grouped_targets};
+use ph_policy::{Groups, ReadGate, referenced_group_ids};
+use ph_wire::{AUTH, GLOBAL, LOCAL, parse_millis};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use web_time::Instant;
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Filter {
+    pub branch: Option<String>,
+    #[serde(rename = "type")]
+    pub document_type: Option<String>,
+    pub parent_id: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub include_deleted: bool,
+}
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OperationFilter {
+    pub scopes: Option<Vec<String>>,
+    pub action_types: Option<Vec<String>>,
+    pub since_revision: Option<u32>,
+    pub timestamp_from: Option<String>,
+    pub timestamp_to: Option<String>,
+    pub effective: bool,
+}
+
+type Permissions = std::sync::Arc<dyn Fn(&Subject, &str) -> bool + Send + Sync>;
+#[derive(Clone)]
+pub struct View {
+    pub(crate) reactor: Reactor,
+    pub subject: Subject,
+    pub(crate) permissions: Option<Permissions>,
+}
+
+/// Minimal, subject-scoped routing data from the authoritative write head.
+/// Links and group references are disclosed only for readable scopes.
+/// A signed snapshot can require additional scopes even when the document
+/// itself is visible to the caller.
+#[derive(Debug)]
+pub struct ReplicationBasis {
+    pub protocols: Value,
+    pub deleted: bool,
+    pub members: BTreeSet<String>,
+    pub scopes: BTreeSet<String>,
+    pub transferable: bool,
+}
+
+impl Reactor {
+    /// A token is a set of physical stream positions. Ordinals and logical
+    /// action counts cannot substitute for those positions after a rewind.
+    pub async fn consistent(&self, token: &ConsistencyToken) -> Result<bool> {
+        ensure!(token.version == 1, "invalid consistency token");
+        // Rewinds can write many physical occurrences for one input. A
+        // single projection read covers all coordinates for that key.
+        let mut required = BTreeMap::<DocumentKey, BTreeMap<&str, u32>>::new();
+        for c in &token.coordinates {
+            let key = DocumentKey::new(&c.document_id, &c.branch);
+            key.validate()?;
+            ph_wire::validate_name(&c.scope)?;
+            let index = required
+                .entry(key)
+                .or_default()
+                .entry(&c.scope)
+                .or_default();
+            *index = (*index).max(c.operation_index);
+            ensure!(
+                required.len() <= self.config().max_actions,
+                "invalid consistency token"
+            );
+        }
+        for (key, positions) in required {
+            ensure!(
+                !self.store().is_purged(&key.document_id).await?,
+                "DocumentPurgedError"
+            );
+            let (_, view) = self.record::<Document>(VIEW, &key.storage_key()).await?;
+            if view.is_none_or(|v| {
+                positions
+                    .iter()
+                    .any(|(scope, &index)| v.revision(scope) <= index)
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub async fn wait_for(&self, token: &ConsistencyToken) -> Result<()> {
+        let start = Instant::now();
+        let mut events = self.subscribe();
+        while !self.consistent(token).await? {
+            ensure!(
+                start.elapsed() < self.config().read_timeout,
+                "ConsistencyTimeoutError"
+            );
+            crate::wake_on(&mut events,|event|matches!(event,crate::Event::Job{key,status:crate::JobStatus::ReadReady,..}
+                if token.coordinates.iter().any(|c|c.document_id==key.document_id&&c.branch==key.branch))).await;
+        }
+        Ok(())
+    }
+
+    pub async fn groups(&self, state: &Value) -> Result<Groups> {
+        let mut groups = Groups::new();
+        if self.config().replay.auth_groups {
+            for id in referenced_group_ids(&state[AUTH]) {
+                let (_, rows) = self.record::<Vec<MemberChange>>(GROUP, &id).await?;
+                if let Some(last) = rows.and_then(|mut v| v.pop()) {
+                    groups.insert(id, last.state);
+                } else if let (_, Some(head)) = self.head(&DocumentKey::main(&id)).await?
+                    && head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+                    && !head.document.deleted()
+                {
+                    groups.insert(id, head.document.state[GLOBAL].clone());
+                }
+            }
+        }
+        Ok(groups)
+    }
+}
+
+impl View {
+    /// Apply an additional host read policy at every lookup, including
+    /// indirect grants inherited from a document referencing a group.
+    pub fn with_permissions(
+        mut self,
+        filter: impl Fn(&Subject, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let prior = self.permissions.take();
+        self.permissions = Some(std::sync::Arc::new(move |subject, id| {
+            prior.as_ref().is_none_or(|p| p(subject, id)) && filter(subject, id)
+        }));
+        self
+    }
+    /// Host-level visibility of an identifier, including a purge notification
+    /// for which no document remains. Live content must also pass `access`.
+    pub fn permitted(&self, id: &str) -> bool {
+        self.permissions
+            .as_ref()
+            .is_none_or(|filter| filter(&self.subject, id))
+    }
+    async fn serves_roster(&self, group: &str) -> Result<bool> {
+        let prefix = crate::execution::reference_key(group, "");
+        let sources = self
+            .reactor
+            .store()
+            .scan(
+                crate::REFERENCES,
+                &prefix,
+                None,
+                ph_policy::MAX_AUTH_GRANTS as u32,
+            )
+            .await?;
+        for source in sources {
+            let id = source.value.as_str().context("invalid group reference")?;
+            if !self.permitted(id) {
+                continue;
+            }
+            let (_, Some(head)) = self.reactor.head(&DocumentKey::main(id)).await? else {
+                continue;
+            };
+            if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+                || head.document.deleted()
+                || !head.groups.contains(group)
+            {
+                continue;
+            }
+            let groups = self.reactor.groups(&head.document.state).await?;
+            if self.gate(&groups).visible(&head.document.state) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Filtering a materialized view must not obscure a private scope in
+    /// the signed snapshots that a replica would have to receive.
+    pub async fn can_replicate(
+        &self,
+        key: &DocumentKey,
+        scopes: &BTreeSet<String>,
+    ) -> Result<bool> {
+        if scopes.is_empty() || !self.permitted(&key.document_id) {
+            return Ok(false);
+        }
+        let (_, Some(head)) = self.reactor.head(key).await? else {
+            return Ok(false);
+        };
+        self.transferable(key, scopes, &head).await
+    }
+    async fn transferable(
+        &self,
+        key: &DocumentKey,
+        scopes: &BTreeSet<String>,
+        head: &Head,
+    ) -> Result<bool> {
+        if let Some(needed) = &head.snapshot_scopes {
+            return Ok(needed.is_subset(scopes));
+        }
+        let history = self.reactor.history(key).await?;
+        Ok(history
+            .stream("document")
+            .iter()
+            .all(|op| may_send(scopes, op)))
+    }
+    pub fn reactor(&self) -> &Reactor {
+        &self.reactor
+    }
+    fn gate<'a>(&'a self, groups: &'a Groups) -> ReadGate<'a> {
+        let config = self.reactor.config();
+        ReadGate {
+            subject: &self.subject,
+            groups: config.replay.auth_groups.then_some(groups),
+            conditions: config.replay.auth_conditions,
+            withhold_uninitialized: config.withhold_uninitialized,
+        }
+    }
+    /// Determine readability from the latest committed state, even while
+    /// projections are behind. This prevents a stale view undoing revocation.
+    pub async fn access(&self, key: &DocumentKey) -> Result<BTreeSet<String>> {
+        if !self.permitted(&key.document_id) {
+            return Ok(BTreeSet::new());
+        }
+        let (_, head) = self.reactor.head(key).await?;
+        let Some(head) = head else {
+            return Ok(BTreeSet::new());
+        };
+        self.access_head(key, &head).await
+    }
+    async fn access_head(&self, key: &DocumentKey, head: &Head) -> Result<BTreeSet<String>> {
+        let mut scopes = BTreeSet::new();
+        let state = &head.document.state;
+        let groups = self.reactor.groups(state).await?;
+        let gate = self.gate(&groups);
+        let unprotected = !self.reactor.config().replay.auth_enforcement;
+        if unprotected || gate.visible(state) {
+            for scope in [GLOBAL, LOCAL, "document", AUTH, ph_wire::HEADER] {
+                if unprotected || gate.allows(state, scope) {
+                    scopes.insert(scope.into());
+                }
+            }
+        }
+        if self.reactor.config().replay.auth_groups
+            && head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            && key.branch == "main"
+            && !scopes.contains(GLOBAL)
+            && self.serves_roster(&key.document_id).await?
+        {
+            scopes.extend([GLOBAL.to_owned(), AUTH.to_owned(), "document".to_owned()]);
+        }
+        Ok(scopes)
+    }
+
+    async fn heads(&self, keys: &[DocumentKey]) -> Result<Vec<Head>> {
+        let keys = keys
+            .iter()
+            .filter(|key| self.permitted(&key.document_id))
+            .map(DocumentKey::storage_key)
+            .collect::<Vec<_>>();
+        let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        let result = self.reactor.store().lookup(crate::HEAD, &refs).await?;
+        self.reactor.verify_profile().await?;
+        result
+            .into_iter()
+            .map(|entry| {
+                let head: Head = serde_json::from_value(entry.value)?;
+                ensure!(
+                    head.document.key().storage_key() == entry.key,
+                    "head key mismatch"
+                );
+                Ok(head)
+            })
+            .collect()
+    }
+
+    /// Exact IDs only. A link to a missing document cannot follow a
+    /// coincidentally matching slug. A projection paused after unlinking or
+    /// revocation must never keep an old collection membership alive.
+    pub async fn replication_bases(
+        &self,
+        keys: &[DocumentKey],
+    ) -> Result<Vec<(DocumentKey, ReplicationBasis)>> {
+        let mut result = Vec::new();
+        for chunk in keys.chunks(64) {
+            for head in self.heads(chunk).await? {
+                let key = head.document.key();
+                if self.permitted(&key.document_id)
+                    && let Some(grant) = self.replication_basis(&key, &head).await?
+                {
+                    result.push((key, grant));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    async fn replication_basis(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+    ) -> Result<Option<ReplicationBasis>> {
+        let doc = &head.document;
+        if !doc.ready() {
+            return Ok(None);
+        }
+        let scopes = self.access_head(key, head).await?;
+        if scopes.is_empty() {
+            return Ok(None);
+        }
+        let mut members = BTreeSet::new();
+        if scopes.contains(ph_wire::DOCUMENT) {
+            members.extend(
+                doc.relationships
+                    .iter()
+                    .filter(|edge| {
+                        matches!(edge.relationship_type.as_str(), "child" | ph_drive::CHILD)
+                    })
+                    .map(|edge| edge.target_id.clone()),
+            );
+        }
+        if scopes.contains(AUTH) {
+            members.extend(referenced_group_ids(&doc.state[AUTH]));
+        }
+        Ok(Some(ReplicationBasis {
+            protocols: doc.header.protocol_versions.clone(),
+            deleted: doc.deleted(),
+            members,
+            transferable: self.transferable(key, &scopes, head).await?,
+            scopes,
+        }))
+    }
+
+    pub async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
+        self.get_scopes(key, None, false).await
+    }
+    pub async fn require(&self, key: &DocumentKey) -> Result<Document> {
+        self.get(key).await?.context("DocumentNotFoundError")
+    }
+    pub async fn at(
+        &self,
+        key: &DocumentKey,
+        token: &ConsistencyToken,
+    ) -> Result<Option<Document>> {
+        self.reactor.wait_for(token).await?;
+        self.get(key).await
+    }
+    pub async fn get_scopes(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+        deleted: bool,
+    ) -> Result<Option<Document>> {
+        let key = self.reactor.resolve(key).await?;
+        let (_, doc) = self
+            .reactor
+            .record::<Document>(VIEW, &key.storage_key())
+            .await?;
+        let Some(doc) = doc else { return Ok(None) };
+        if !doc.ready() || (!deleted && doc.deleted()) {
+            return Ok(None);
+        }
+        let allowed = self.access(&key).await?;
+        Ok(Self::filtered(doc, &allowed, scopes))
+    }
+    fn filtered(
+        mut doc: Document,
+        allowed: &BTreeSet<String>,
+        scopes: Option<&[String]>,
+    ) -> Option<Document> {
+        if allowed.is_empty() {
+            return None;
+        }
+        let keep = |s: &String| {
+            allowed.contains(s)
+                && (matches!(s.as_str(), "document" | AUTH | ph_wire::HEADER)
+                    || scopes.is_none_or(|v| v.is_empty() || v.contains(s)))
+        };
+        for state in [&mut doc.state, &mut doc.initial_state] {
+            if let Some(obj) = state.as_object_mut() {
+                obj.retain(|s, _| keep(s));
+            }
+        }
+        // A scope selector projects state. Already recorded stream
+        // positions remain in the header, except for unauthorized scopes.
+        doc.revisions.retain(|s, _| allowed.contains(s));
+        doc.hashes.retain(|s, _| keep(s));
+        if !keep(&"document".into()) {
+            doc.relationships.clear();
+            doc.folders = Default::default();
+        }
+        Some(doc)
+    }
+
+    /// Reconstruct the exact state after a delivered event, or the current
+    /// state when no position is supplied. Historical reads apply today's
+    /// host and scope permissions and include the final deletion event.
+    pub async fn processor_document(
+        &self,
+        key: &DocumentKey,
+        ordinal: Option<u64>,
+    ) -> Result<Option<Document>> {
+        let allowed = self.access(key).await?;
+        if allowed.is_empty() {
+            return Ok(None);
+        }
+        let mut doc = match ordinal {
+            Some(n) => self.reactor.document_through(key, n).await?,
+            None => match self.get_scopes(key, None, true).await? {
+                Some(doc) => doc,
+                None => return Ok(None),
+            },
+        };
+        for bag in [&mut doc.state, &mut doc.initial_state] {
+            if let Some(obj) = bag.as_object_mut() {
+                obj.retain(|scope, _| allowed.contains(scope));
+            }
+        }
+        doc.revisions.retain(|scope, _| allowed.contains(scope));
+        doc.hashes.retain(|scope, _| allowed.contains(scope));
+        doc.relationships
+            .retain(|edge| allowed.contains("document") && self.permitted(&edge.target_id));
+        if !allowed.contains("document") {
+            doc.folders = Default::default();
+        }
+        Ok(Some(doc))
+    }
+    pub async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let mut result = Vec::new();
+        let store = self.reactor.store();
+        // Limit the temporary view and policy data per batch. An explicit
+        // parent uses its exact edges and never scans unrelated branches.
+        if let Some(parent) = &filter.parent_id {
+            let Some(doc) = self.get(&DocumentKey::new(parent, branch)).await? else {
+                return Ok(vec![]);
+            };
+            let keys = doc
+                .relationships
+                .into_iter()
+                .map(|e| DocumentKey::new(e.target_id, branch).storage_key())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            for chunk in keys.chunks(64) {
+                let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
+                self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
+                    .await?;
+            }
+        } else {
+            let mut after = None;
+            loop {
+                let page = store.scan(VIEW, "", after.as_deref(), 64).await?;
+                let done = page.len() < 64;
+                after = page.last().map(|e| e.key.clone());
+                self.project_page(page, filter, &mut result).await?;
+                if done {
+                    break;
+                }
+            }
+        }
+        result.sort_by(|a, b| {
+            a.header
+                .created_at_utc_iso
+                .cmp(&b.header.created_at_utc_iso)
+                .then_with(|| a.header.id.cmp(&b.header.id))
+        });
+        Ok(result)
+    }
+    async fn project_page(
+        &self,
+        page: Vec<ph_store::Entry>,
+        filter: &Filter,
+        result: &mut Vec<Document>,
+    ) -> Result<()> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let mut docs = BTreeMap::new();
+        for entry in page {
+            let header = &entry.value["header"];
+            if header["branch"] != branch
+                || filter
+                    .document_type
+                    .as_ref()
+                    .is_some_and(|ty| header["documentType"] != *ty)
+            {
+                continue;
+            }
+            let doc: Document = serde_json::from_value(entry.value)?;
+            if !doc.ready() || (!filter.include_deleted && doc.deleted()) {
+                continue;
+            }
+            let key = doc.key();
+            ensure!(key.storage_key() == entry.key, "projection key mismatch");
+            docs.insert(key, doc);
+        }
+        let keys = docs.keys().cloned().collect::<Vec<_>>();
+        for head in self.heads(&keys).await? {
+            let key = head.document.key();
+            if !self.permitted(&key.document_id) {
+                continue;
+            }
+            let scopes = self.access_head(&key, &head).await?;
+            let doc = docs.remove(&key).context("unexpected projection key")?;
+            if let Some(projected) = Self::filtered(doc, &scopes, filter.scopes.as_deref()) {
+                result.push(projected);
+            }
+        }
+        Ok(())
+    }
+    pub async fn edges(
+        &self,
+        key: &DocumentKey,
+        incoming: bool,
+        kind: Option<&str>,
+    ) -> Result<Vec<Edge>> {
+        let Some(doc) = self.get(key).await? else {
+            return Ok(vec![]);
+        };
+        let id = doc.header.id.clone();
+        let docs = if incoming {
+            self.find(&Filter {
+                branch: Some(key.branch.clone()),
+                // Edges survive a source's soft delete. Its document stays
+                // hidden in related(), and access() still gates the edge.
+                include_deleted: true,
+                ..Default::default()
+            })
+            .await?
+        } else {
+            vec![doc]
+        };
+        let mut result = vec![];
+        for doc in docs {
+            for edge in doc.relationships {
+                if incoming && edge.target_id != id
+                    || kind.is_some_and(|v| v != edge.relationship_type)
+                {
+                    continue;
+                }
+                if !incoming
+                    && self
+                        .get(&DocumentKey::new(&edge.target_id, &key.branch))
+                        .await?
+                        .is_none()
+                {
+                    continue;
+                }
+                result.push(edge);
+            }
+        }
+        Ok(result)
+    }
+
+    pub async fn related(
+        &self,
+        key: &DocumentKey,
+        incoming: bool,
+        kind: Option<&str>,
+    ) -> Result<Vec<Document>> {
+        let mut docs = vec![];
+        let mut seen = BTreeSet::new();
+        for edge in self.edges(key, incoming, kind).await? {
+            let id = if incoming {
+                edge.source_id
+            } else {
+                edge.target_id
+            };
+            if seen.insert(id.clone())
+                && let Some(doc) = self.get(&DocumentKey::new(&id, &key.branch)).await?
+            {
+                docs.push(doc);
+            }
+        }
+        Ok(docs)
+    }
+
+    pub async fn operations(
+        &self,
+        key: &DocumentKey,
+        filter: &OperationFilter,
+    ) -> Result<Vec<Row>> {
+        let key = self.reactor.resolve(key).await?;
+        let allowed = self.access(&key).await?;
+        if allowed.is_empty() {
+            return Ok(vec![]);
+        }
+        let from = filter
+            .timestamp_from
+            .as_deref()
+            .map(parse_millis)
+            .transpose()?;
+        let to = filter
+            .timestamp_to
+            .as_deref()
+            .map(parse_millis)
+            .transpose()?;
+        let effective = if filter.effective {
+            Some(
+                self.reactor
+                    .replay(&key)
+                    .await?
+                    .rows
+                    .into_iter()
+                    .map(|op| ((op.action.scope.clone(), op.index), op))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        } else {
+            None
+        };
+        let mut result = vec![];
+        let mut after = 0;
+        loop {
+            let events = self
+                .reactor
+                .store()
+                .document(&key.document_id, &key.branch, after, 1024)
+                .await?;
+            let done = events.len() < 1024;
+            for event in events {
+                after = event.ordinal;
+                let mut row = event_row(&event)?;
+                if !may_send(&allowed, &row.operation) {
+                    continue;
+                }
+                if let Some(map) = &effective {
+                    let Some(op) = map.get(&(event.stream.scope, row.operation.index)) else {
+                        continue;
+                    };
+                    row.operation = op.clone();
+                }
+                let action = &row.operation.action;
+                let ms = parse_millis(&action.timestamp_utc_ms)?;
+                if filter
+                    .scopes
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty() && !v.contains(&action.scope))
+                    || filter
+                        .action_types
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty() && !v.contains(&action.kind))
+                    || filter
+                        .since_revision
+                        .is_some_and(|r| row.operation.index < r)
+                    || from.is_some_and(|t| ms < t)
+                    || to.is_some_and(|t| ms > t)
+                {
+                    continue;
+                }
+                result.push(row);
+            }
+            if done {
+                return Ok(result);
+            }
+        }
+    }
+    pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<Targets> {
+        let key = self.reactor.resolve(key).await?;
+        ensure!(
+            self.access(&key).await?.contains(scope),
+            "DocumentNotFoundError"
+        );
+        let head = self
+            .reactor
+            .head(&key)
+            .await?
+            .1
+            .context("DocumentNotFoundError")?;
+        Ok(head.targets.get(scope).cloned().unwrap_or_default())
+    }
+
+    pub async fn undo_group(
+        &self,
+        key: &DocumentKey,
+        scope: &str,
+        redo: bool,
+    ) -> Result<Vec<String>> {
+        let key = self.reactor.resolve(key).await?;
+        ensure!(
+            self.access(&key).await?.contains(scope),
+            "DocumentNotFoundError"
+        );
+        let p = self.reactor.replay(&key).await?;
+        let rows = p
+            .rows
+            .iter()
+            .filter(|o| o.action.scope == scope)
+            .collect::<Vec<_>>();
+        Ok(grouped_targets(&rows, &p.applied, redo))
+    }
+
+    /// Prepare unsigned client actions for base reducer 3. Counted UNDO and
+    /// REDO each walk rows, including preceding actions in this same batch.
+    /// The executor rechecks liveness while guarding the stream head.
+    pub async fn expand_retractions(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<crate::Action>,
+    ) -> Result<Vec<Vec<crate::Action>>> {
+        let key = self.require(key).await?.key();
+        let permitted = self.access(&key).await?;
+        let mut projection = self.reactor.replay(&key).await?;
+        let mut result = vec![];
+        let mut total = 0;
+        for action in actions {
+            let scope = &action.scope;
+            ensure!(permitted.contains(scope), "DocumentNotFoundError");
+            let mut group = vec![];
+            if matches!(action.kind.as_str(), "UNDO" | "REDO") {
+                ensure!(
+                    action.signer_key().is_none() && matches!(scope.as_str(), GLOBAL | LOCAL),
+                    "invalid retraction"
+                );
+                let count = match action.input.get("count") {
+                    None | Some(Value::Null) => 1,
+                    Some(n) => n.as_u64().context("invalid count")?,
+                };
+                ensure!(
+                    (1..=256).contains(&count) && total + count <= 256,
+                    "invalid count"
+                );
+                total += count;
+                for _ in 0..count {
+                    let rows = projection
+                        .rows
+                        .iter()
+                        .filter(|o| o.action.scope == *scope)
+                        .collect::<Vec<_>>();
+                    let targets = ph_history::targets(&rows, &projection.applied);
+                    let target = if action.kind == "UNDO" {
+                        targets.undo_target
+                    } else {
+                        targets.redo_target
+                    }
+                    .context("no applicable undo or redo target")?;
+                    let retract = crate::Action::scoped(
+                        scope,
+                        "RETRACT",
+                        serde_json::json!({"target":target}),
+                    );
+                    projection
+                        .rows
+                        .push(crate::Operation::new(&key, retract.clone()));
+                    group.push(retract);
+                }
+            } else {
+                projection.applied.insert(action.id.clone());
+                projection
+                    .rows
+                    .push(crate::Operation::new(&key, action.clone()));
+                group.push(action);
+            }
+            result.push(group);
+        }
+        Ok(result)
+    }
+    pub async fn job(&self, id: &str) -> Result<Option<Job>> {
+        self.visible_job(id, None).await
+    }
+    /// Only reuse the immutable batch ID list. Always read current job
+    /// status, purge fences and permissions through this view.
+    pub async fn job_for_handle(&self, handle: &crate::WriteHandle) -> Result<Option<Job>> {
+        let meta =
+            std::sync::Arc::ptr_eq(&self.reactor.0, &handle.reactor.0).then_some(&handle.batch);
+        self.visible_job(&handle.id, meta).await
+    }
+    async fn visible_job(&self, id: &str, meta: Option<&crate::BatchMeta>) -> Result<Option<Job>> {
+        let Some(mut job) = self.reactor.receipt(id, meta).await? else {
+            return Ok(None);
+        };
+        let key = job.key();
+        let allowed = self.access(&key).await?;
+        if allowed.is_empty() {
+            return Ok(None);
+        }
+        let mut permissions = BTreeMap::from([(key.clone(), allowed)]);
+        for coordinate in &job.consistency_token.coordinates {
+            let target = DocumentKey::new(&coordinate.document_id, &coordinate.branch);
+            if let std::collections::btree_map::Entry::Vacant(slot) = permissions.entry(target) {
+                let accepted = self.access(slot.key()).await?;
+                slot.insert(accepted);
+            }
+        }
+        if let Some(result) = &mut job.result {
+            result.operations.retain(|op| {
+                permissions
+                    .get(&op.action.write_key(&key))
+                    .is_some_and(|allowed| may_send(allowed, op))
+            });
+            result
+                .outcomes
+                .retain(|id, _| result.operations.iter().any(|op| op.id == *id));
+        }
+        job.consistency_token.coordinates.retain(|c| {
+            permissions
+                .get(&DocumentKey::new(&c.document_id, &c.branch))
+                .is_some_and(|p| p.contains(&c.scope))
+        });
+        Ok(Some(job))
+    }
+}
+
+/// Signed snapshots cannot be redacted without breaking their signatures.
+/// Withhold the row if any embedded scope is private to the recipient.
+pub fn may_send(allowed: &BTreeSet<String>, op: &ph_wire::Operation) -> bool {
+    allowed.contains(&op.action.scope)
+        && (op.action.kind != "UPGRADE_DOCUMENT"
+            || ["initialState", "state"].iter().all(|field| {
+                let state = &op.action.input[*field];
+                state.is_null()
+                    || state
+                        .as_object()
+                        .is_some_and(|s| s.keys().all(|name| allowed.contains(name)))
+            }))
+}

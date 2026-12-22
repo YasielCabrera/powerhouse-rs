@@ -1,0 +1,17 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "title":"Powerhouse contract driver",
+  "type":"object",
+  "additionalProperties":false,
+  "required":["format","name"],
+  "anyOf":[{"required":["model"]},{"required":["history"]},{"required":["client"]},{"required":["server"]}],
+  "properties":{
+    "format":{"const":"powerhouse.port/1"},
+    "name":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"},
+    "model":{"$ref":"#/$defs/argv"},
+    "history":{"$ref":"#/$defs/argv"},
+    "client":{"$ref":"#/$defs/argv"},
+    "server":{"$ref":"#/$defs/argv"}
+  },
+  "$defs":{"argv":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}}
+}

@@ -1,0 +1,89 @@
+//! A running engine for tests: routes, scheduler and a way to wait for it.
+use anyhow::{Context, Result};
+use ph_extensions::{CancellationToken, Task};
+use ph_store::{MemoryStore, Store};
+use ph_workflow::*;
+use std::{sync::Arc, time::Duration};
+
+pub fn flow(id: &str, trigger: Value, steps: Vec<Value>) -> Result<Workflow> {
+    let mut previous = "start".to_owned();
+    let mut edges = vec![];
+    for step in &steps {
+        let next = step["id"].as_str().context("step id")?;
+        edges.push(
+            json!({"id":format!("{previous}-{next}"),"from":previous,"to":next,"port":"next"}),
+        );
+        previous = next.into();
+    }
+    let trigger = if trigger.is_null() {
+        json!({"id":"start","pieceName":CORE,"pieceVersion":"1","triggerName":"manual"})
+    } else {
+        trigger
+    };
+    Ok(serde_json::from_value(
+        json!({"id":id,"definition":{"trigger":trigger,"steps":steps,"edges":edges}}),
+    )?)
+}
+pub fn memory() -> Arc<dyn Store> {
+    Arc::new(MemoryStore::default())
+}
+pub struct Server {
+    pub http: ph_api::Server,
+    pub base: String,
+    pub stop: CancellationToken,
+    pub task: tokio::task::JoinHandle<Result<()>>,
+}
+/// The routes and the scheduler of one engine, as a host runs them.
+pub async fn serve(builder: Builder) -> Result<(Engine, Server)> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let base = format!("http://127.0.0.1:{port}");
+    let engine = builder.public_url(&base)?.build()?;
+    let http = ph_api::serve_router(
+        webhooks(engine.clone()),
+        format!("127.0.0.1:{port}").parse()?,
+    )
+    .await?;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let (engine, stop) = (engine.clone(), stop.clone());
+        async move { Task::run(&engine, stop).await }
+    });
+    Ok((
+        engine,
+        Server {
+            http,
+            base,
+            stop,
+            task,
+        },
+    ))
+}
+impl Server {
+    pub async fn stop(self) -> Result<()> {
+        self.stop.cancel();
+        self.task.await??;
+        self.http.stop().await?;
+        Ok(())
+    }
+}
+pub async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Result<Option<T>>) -> Result<T> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(value) = ready().await? {
+            return Ok(value);
+        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+pub async fn ended(engine: &Engine, id: &str) -> Result<Run> {
+    let ended = until("the run to end", async || {
+        Ok(Some(engine.get(id).await?).filter(|run| run.status.terminal()))
+    });
+    match ended.await {
+        Ok(run) => Ok(run),
+        Err(e) => Err(e.context(format!("{:?}", engine.get(id).await?))),
+    }
+}

@@ -1,0 +1,373 @@
+// Resolve an installed package or local code-first project. The Rust caller
+// chooses the output files, validates the bindings and seals the manifest.
+import {
+  readFileSync,
+  statSync,
+  existsSync,
+  writeFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import {
+  join,
+  dirname,
+  resolve,
+  relative,
+  isAbsolute,
+  basename,
+} from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
+
+const request = JSON.parse(readFileSync(0, "utf8"));
+const { source, dir, sdk, recipe } = request;
+const project = createRequire(join(process.cwd(), "package.json"));
+const fallback = createRequire(join(sdk, "package.json"));
+let esbuild;
+try {
+  esbuild = project("esbuild");
+} catch {
+  esbuild = fallback("esbuild");
+}
+function file(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+function read(name) {
+  return file(name) ? JSON.parse(readFileSync(name, "utf8")) : undefined;
+}
+function packageRoot(spec) {
+  if (existsSync(spec)) {
+    const path = realpathSync(spec);
+    return file(path) ? { root: dirname(path), single: path } : { root: path };
+  }
+  if (!/^(?:@[\w.-]+\/)?[\w.-]+$/.test(spec))
+    throw Error(
+      "Expected a package directory, source file or installed npm package name",
+    );
+  for (const part of [
+    "package.json",
+    "document-models",
+    "",
+    "processors",
+    "subgraphs",
+    "editors",
+    "pieces",
+    "reactor",
+  ]) {
+    let path;
+    try {
+      path = fileURLToPath(
+        import.meta.resolve(part ? spec + "/" + part : spec),
+      );
+    } catch {
+      continue;
+    }
+    for (
+      let folder = dirname(path);
+      folder !== dirname(folder);
+      folder = dirname(folder)
+    ) {
+      if (read(join(folder, "package.json"))?.name === spec)
+        return { root: realpathSync(folder) };
+    }
+  }
+  throw Error("Package not installed in this project: " + spec);
+}
+const { root, single } = packageRoot(source);
+const pkg = single ? {} : (read(join(root, "package.json")) ?? {});
+const manifest = single
+  ? {}
+  : (read(join(root, "powerhouse.manifest.json")) ?? {});
+function entryPoint(entry, web = false) {
+  if (typeof entry === "string")
+    return entry.includes("*") || file(resolve(root, entry))
+      ? entry
+      : undefined;
+  const conditions = [
+    web ? "browser" : "node",
+    "import",
+    "default",
+    "require",
+    "source",
+    ...(web ? ["node"] : []),
+  ];
+  for (const option of Array.isArray(entry)
+    ? entry
+    : conditions.map((k) => entry?.[k])) {
+    if (!option) continue;
+    const candidate = entryPoint(option, web);
+    if (candidate) return candidate;
+  }
+}
+function choose(
+  kind,
+  explicit,
+  {
+    web = kind === "editor" || kind.startsWith("web-"),
+    dedicated = false,
+  } = {},
+) {
+  if (!explicit && single) return single;
+  const part = {
+    model: "document-models",
+    editor: "editors",
+    "web-editor": "editors",
+    "web-tools": "ai/tools",
+    "web-processor": "processors",
+    job: "jobs",
+    processor: "processors",
+    plugin: "plugins",
+    subgraph: "subgraphs",
+    piece: "pieces",
+    reactor: "reactor",
+  }[kind];
+  const normal =
+    entryPoint(pkg.exports?.["."] ?? pkg.exports, web) ??
+    pkg.module ??
+    pkg.main;
+  const candidates = explicit
+    ? [explicit]
+    : [
+        part && entryPoint(pkg.exports?.["./" + part], web),
+        ...(kind === "web-tools"
+          ? [
+              "ai/tools.ts",
+              "ai/tools.js",
+              "ai/tools.mjs",
+              "dist/browser/ai/tools.js",
+            ]
+          : []),
+        ...(part
+          ? [
+              part + "/index.ts",
+              part + "/index.js",
+              part + "/index.mjs",
+              part + "/index.tsx",
+              "dist/" +
+                (web ? "browser" : "node") +
+                "/" +
+                part +
+                "/index." +
+                (web ? "js" : "mjs"),
+            ]
+          : []),
+        ...(dedicated
+          ? []
+          : [
+              normal,
+              "index.ts",
+              "index.js",
+              "index.mjs",
+              "index.tsx",
+              "index.cjs",
+            ]),
+      ];
+  for (const name of candidates.filter(Boolean)) {
+    const selected = resolve(root, name);
+    if (!file(selected)) continue;
+    const actual = realpathSync(selected);
+    const rel = relative(root, actual);
+    if (isAbsolute(rel) || rel.startsWith("../") || rel.startsWith("..\\"))
+      throw Error("Entry escapes the selected package: " + name);
+    return actual;
+  }
+  if (!dedicated) throw Error("Cannot find " + kind + " entrypoint in " + root);
+}
+const modules = new Map();
+const externals = new Set();
+function bundleOnce(entry, name) {
+  return esbuild
+    .build({
+      ...entry,
+      absWorkingDir: root,
+      platform: "node",
+      format: "esm",
+      target: "node24",
+      bundle: true,
+      packages: "external",
+      write: false,
+      metafile: true,
+      outfile: join(dir, name),
+      banner: {
+        js: 'import { createRequire as __phRequire } from "node:module"; const require = __phRequire(import.meta.url);',
+      },
+      jsx: "automatic",
+      logLevel: "silent",
+      legalComments: "inline",
+    })
+    .catch((error) => {
+      throw Error(error.errors?.map((e) => e.text).join("\n") ?? error.message);
+    });
+}
+// The bundler gives a CommonJS module a default export only. Published
+// workflow pieces are CommonJS, so load it once to learn its other names.
+async function namedExports(path, name, contents) {
+  const probe = join(dir, "probe-" + name);
+  writeFileSync(probe, contents, { flag: "wx" });
+  const loaded = (await import(pathToFileURL(probe).href)).default;
+  rmSync(probe);
+  const names = Object.keys(Object(loaded)).filter(
+    (key) => !["default", "__esModule"].includes(key),
+  );
+  return {
+    stdin: {
+      resolveDir: dirname(path),
+      contents: [
+        `import * as all from ${JSON.stringify(path)};`,
+        "export default all.default;",
+        ...names.map(
+          (key, i) =>
+            `const e${i} = all[${JSON.stringify(key)}]; export { e${i} as ${JSON.stringify(key)} };`,
+        ),
+      ].join("\n"),
+    },
+  };
+}
+async function nodeBundle(path) {
+  if (modules.has(path)) return modules.get(path);
+  const name = "server-" + modules.size + ".mjs";
+  let result = await bundleOnce({ entryPoints: [path] }, name);
+  const main = Object.values(result.metafile.outputs).find((o) => o.entryPoint);
+  if (result.metafile.inputs[main?.entryPoint]?.format === "cjs") {
+    const [{ contents }] = result.outputFiles;
+    result = await bundleOnce(await namedExports(path, name, contents), name);
+  }
+  if (result.outputFiles.length !== 1)
+    throw Error(
+      "A server module emitted browser assets. Select a server-only entry with --recipe.",
+    );
+  for (const output of Object.values(result.metafile.outputs)) {
+    for (const imp of output.imports) if (imp.external) externals.add(imp.path);
+  }
+  writeFileSync(join(dir, name), result.outputFiles[0].contents, {
+    flag: "wx",
+  });
+  modules.set(path, name);
+  return name;
+}
+const models = [];
+const extensions = [];
+const candidates = request.discover ? await discoverEntries() : [];
+for (const item of recipe.models ?? [{ export: "" }]) {
+  const path = choose("model", item.entry);
+  if (request.connect)
+    await browserEntry(
+      choose("model", item.entry, { web: true }),
+      "model",
+      item.export,
+      { index: models.length },
+    );
+  models.push({
+    path: await nodeBundle(path),
+    export: item.export ?? "",
+    args: item.args ?? [],
+  });
+}
+for (const entry of recipe.extensions ?? []) {
+  const { kind, export: selected } = entry;
+  if (
+    !selected ||
+    ![
+      "subgraph",
+      "processor",
+      "plugin",
+      "job",
+      "editor",
+      "web-editor",
+      "web-tools",
+      "web-processor",
+      "function",
+      "piece",
+    ].includes(kind)
+  )
+    throw Error("Invalid extension " + JSON.stringify(entry));
+  const pattern =
+    kind === "piece" && /^[A-Za-z0-9_-]+$/.test(selected)
+      ? entryPoint(pkg.exports?.["./pieces/*"])?.replaceAll("*", selected)
+      : undefined;
+  const path = choose(kind, entry.entry ?? pattern);
+  const options = entry.options ?? {};
+  if (kind === "web-processor") {
+    if (
+      options.allowDispatch !== undefined &&
+      typeof options.allowDispatch !== "boolean"
+    )
+      throw Error("Expected a boolean allowDispatch");
+    await browserEntry(path, "processor", selected, options);
+    continue;
+  }
+  if (kind === "web-tools") {
+    await browserEntry(path, "aiTools", selected, options);
+    continue;
+  }
+  if (
+    kind === "web-editor" ||
+    (kind === "editor" && request.connect && !entry.separateBrowser)
+  ) {
+    await browserEntry(path, "editor", selected, options);
+    if (kind === "web-editor") continue;
+  }
+  if (kind === "piece") {
+    options.name ??= pkg.name;
+    options.version ??= pkg.version;
+    if (!options.name || !options.version)
+      throw Error("A workflow piece requires a package name and version");
+  }
+  if (kind === "editor") {
+    const types =
+      options.documentTypes ??
+      manifest.editors?.find((e) => e.id === selected || e.name === selected)
+        ?.documentTypes;
+    if (
+      !Array.isArray(types) ||
+      !types.length ||
+      types.some((t) => typeof t !== "string" || !t)
+    )
+      throw Error(
+        "Associate an editor with one or more document types: " + selected,
+      );
+    const helper = join(sdk, "crates/ph-desktop/js/bundle.mjs");
+    const { bundleEditor } = await import(pathToFileURL(helper).href);
+    const stage = join(dir, "build-" + extensions.length);
+    const candidate = await bundleEditor(path, selected, types, stage, {
+      readDrive: options.readDrive === true,
+      attachments: options.attachments === true,
+      editorId: options.editorId,
+    });
+    const output = "editor-" + extensions.length + ".js";
+    writeFileSync(join(dir, output), readFileSync(join(stage, "editor.js")), {
+      flag: "wx",
+    });
+    extensions.push({ ...read(candidate).extensions[0], path: output });
+  } else {
+    extensions.push({
+      kind,
+      path: await nodeBundle(path),
+      export: selected,
+      options,
+    });
+  }
+}
+const result = {
+  name:
+    request.name ??
+    recipe.name ??
+    pkg.name ??
+    manifest.name ??
+    basename(single ?? root),
+  version: pkg.version ?? null,
+  models,
+  extensions,
+  external: [...externals].sort(),
+};
+if (request.standalone) installOffline(result, candidates);
+if (request.discover) await resolveCandidates(candidates);
+if (!models.length && !extensions.length)
+  throw Error("No usable models or extensions selected");
+writeFileSync(join(dir, "entrypoints.json"), JSON.stringify(result), {
+  flag: "wx",
+});

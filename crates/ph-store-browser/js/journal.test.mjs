@@ -1,0 +1,163 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { PGlite } from "@electric-sql/pglite";
+import { attachJournal, openJournal } from "./pglite.mjs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+test("PGlite commits are atomic, fenced and durable on reopen", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
+  const directory = join(temp, "db");
+  let session;
+  try {
+    session = await openJournal({ directory, lock: false });
+    const base = await session.load();
+    assert.equal(base.position, "0");
+    const body = '{"id":"d","n":1234567890123456789}';
+    const delta = {
+      head: "1",
+      records: [["ns", "key", body]],
+      events: [["1", "d", body]],
+      purged: [],
+      validUntil: null,
+    };
+    assert.equal(await session.commit("0", delta), "1");
+    await assert.rejects(session.commit("0", delta), /StorageFenceLost/);
+    await assert.rejects(
+      session.commit("1", { ...delta, validUntil: "1" }),
+      /StorageFenceLost/,
+    );
+    await assert.rejects(
+      session.commit("1", { ...delta, records: [["ns", "key", "wrong"]] }),
+      /duplicate key/,
+    );
+    const saved = await session.load();
+    assert.deepEqual(saved.data, delta);
+    const binary = {
+      method: "store",
+      hash: "test",
+      header: { hash: "test", sizeBytes: 3 },
+      content: new Uint8Array([22, 23, 24]),
+    };
+    await session.binary(binary);
+    await assert.rejects(
+      session.binary({ ...binary, hash: "corrupt" }),
+      /check constraint/,
+    );
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      session.binary({ ...binary, signal: controller.signal }),
+      /abort/i,
+    );
+    await assert.rejects(
+      session.binary({ ...binary, validUntil: 1 }),
+      /SessionExpired/,
+    );
+    await session.close();
+    session = await openJournal({ directory, lock: false });
+    assert.deepEqual(await session.load(), saved);
+    assert.deepEqual(await session.binary({ method: "info" }), {
+      held: 1,
+      bytesHeld: 3,
+    });
+    const file = await session.binary({ method: "get", hash: binary.hash });
+    assert.deepEqual([...file.content], [22, 23, 24]);
+    assert.deepEqual(file.header, binary.header);
+    const replacement = await attachJournal(session.db);
+    await assert.rejects(session.binary(binary), /StorageFenceLost/);
+    await assert.rejects(
+      session.commit("1", { ...delta, events: [] }),
+      /StorageFenceLost/,
+    );
+    await replacement.commit("1", {
+      ...delta,
+      events: [],
+      records: [],
+      purged: ["d"],
+    });
+    const after = await replacement.load();
+    assert.deepEqual(after.data.events, []);
+    assert.deepEqual(after.data.purged, ["d"]);
+    replacement.detach();
+  } finally {
+    if (session && !session.db.closed) await session.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+test("unsupported schema fails without changing the owner", async () => {
+  const db = new PGlite();
+  try {
+    const first = await attachJournal(db);
+    await db.query("UPDATE ph_owner SET schema_version=77");
+    await assert.rejects(attachJournal(db), /StorageSchemaMismatch/);
+    assert.equal(
+      (await db.query("SELECT owner FROM ph_owner")).rows[0].owner,
+      first.owner,
+    );
+    first.detach();
+  } finally {
+    await db.close();
+  }
+});
+
+test("the journal waits for the backing filesystem after SQL commit", async () => {
+  const db = new PGlite();
+  await db.waitReady;
+  const session = await attachJournal(db);
+  const original = db.fs.syncToFs.bind(db.fs);
+  const transaction = db.transaction.bind(db);
+  let changed = false,
+    flushed = false;
+  const barrier = Promise.withResolvers();
+  const running = Promise.withResolvers();
+  const completed = Promise.withResolvers();
+  db.transaction = (callback) =>
+    transaction(async (tx) => {
+      const result = await callback(tx);
+      changed = true;
+      return result;
+    });
+  db.fs.syncToFs = async (...args) => {
+    if (changed) {
+      running.resolve("flushing");
+      await barrier.promise;
+      await original(...args);
+      flushed = true;
+      return;
+    }
+    return original(...args);
+  };
+  const delta = {
+    head: "0",
+    records: [["n", "key", "value"]],
+    events: [],
+    purged: [],
+  };
+  const commit = session.commit("0", delta).then((position) => {
+    completed.resolve("published");
+    return position;
+  });
+  try {
+    assert.equal(
+      await Promise.race([running.promise, completed.promise, commit]),
+      "flushing",
+    );
+    assert.equal(flushed, false);
+    barrier.resolve();
+    assert.equal(await commit, "1");
+    assert.equal(flushed, true);
+    changed = false;
+    db.fs.syncToFs = async (...args) => {
+      if (changed) throw new Error("storage interrupted");
+      return original(...args);
+    };
+    await assert.rejects(session.commit("1", delta), /storage interrupted/);
+  } finally {
+    barrier.resolve();
+    db.fs.syncToFs = original;
+    await commit.catch(() => {});
+    session.detach();
+    await db.close();
+  }
+});

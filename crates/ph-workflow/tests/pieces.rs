@@ -1,0 +1,484 @@
+//! The host side of the piece context, with a fixture piece in a real worker.
+use anyhow::{Context, Result};
+use ph_extensions::{NodeOptions, PackageEntry};
+use ph_store::Store;
+use ph_workflow::{pieces::Access, *};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+mod support;
+use support::*;
+
+const PIECE: &str = "@test/piece";
+struct Connections;
+#[async_trait]
+impl Secrets for Connections {
+    async fn resolve(&self, _: &str, _: &str, _: &str) -> Result<Secret> {
+        Secret::new(json!({"user":"ada","password":"hunter2-secret"}).to_string())
+    }
+}
+fn step(id: &str, action: &str, config: Value) -> Value {
+    json!({"id":id,"key":id,"actionName":action,"pieceName":PIECE,"pieceVersion":"1","config":config})
+}
+fn trigger(name: &str, config: Value) -> Value {
+    json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":name,"config":config})
+}
+async fn builder(store: Arc<dyn Store>) -> Result<Builder> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let options = NodeOptions {
+        project_root: root.join("../..").canonicalize()?,
+        ..Default::default()
+    };
+    let path = root.join("tests/fixtures/piece.mjs");
+    let entry = PackageEntry::trusted(
+        path.to_str().context("path")?,
+        "piece",
+        "piece",
+        json!({"name":PIECE,"version":"1","effects":{"props":"PURE","flaky":"EXTERNAL"}}),
+    );
+    let access = Access::new(BTreeMap::new(), || anyhow::bail!("no identity"));
+    Builder::new(store)
+        .secrets(Connections)
+        .piece(entry, options, access)
+        .await
+}
+#[tokio::test]
+async fn a_step_test_reports_the_first_failure() -> Result<()> {
+    let engine = builder(memory())
+        .await?
+        .workflow(flow(
+            "flaky",
+            Value::Null,
+            vec![step("a", "flaky", json!({}))],
+        )?)?
+        .build()?;
+    let started = std::time::Instant::now();
+    let test = engine.test_step("flaky", "a").await?;
+    assert_eq!(test.status, Status::Failed, "{test:?}");
+    assert_eq!(test.steps[0].attempts, 1);
+    assert_eq!(test.steps[0].error_name.as_deref(), Some("RateLimitError"));
+    assert!(started.elapsed() < Duration::from_secs(4));
+    Ok(())
+}
+#[tokio::test]
+async fn props_errors_retries_and_stored_values() -> Result<()> {
+    let store = memory();
+    let mut leak = step("leak", "leak", json!({}));
+    leak["connectionId"] = json!("login");
+    let mut dynamic = step("a", "props", json!({"name":"x","extra":{"from":""}}));
+    dynamic["propertySettings"] = json!([{"prop":"extra","schema":{
+        "from":{"displayName":"Sender","required":true}}}]);
+    let engine = builder(store.clone())
+        .await?
+        .workflow(flow(
+            "props",
+            Value::Null,
+            vec![step(
+                "a",
+                "props",
+                json!({"count":"42","on":"true","tags":[1,2],"day":"2026-02-03","name":"{{trigger.payload.name}}"}),
+            )],
+        )?)?
+        .workflow(flow("dynamic", Value::Null, vec![dynamic])?)?
+        .workflow(flow("flaky", Value::Null, vec![step("a", "flaky", json!({}))])?)?
+        .workflow(flow("leak", Value::Null, vec![leak])?)?
+        .workflow(flow(
+            "store",
+            Value::Null,
+            vec![
+                step("mine", "store", json!({"add":2})),
+                step("ours", "store", json!({"add":5,"scope":"COLLECTION"})),
+            ],
+        )?)?
+        .build()?;
+    let run = engine.run("props", "1", json!({"name":"Ada"})).await?;
+    let out = &run.steps[0].output;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    assert_eq!(out["count"], 42);
+    assert_eq!(out["on"], true);
+    assert_eq!(out["tags"], json!([1, 2]));
+    assert_eq!(out["mode"], "fast");
+    assert_eq!(out["name"], "Ada");
+    assert!(
+        out["day"].as_str().unwrap().starts_with("2026-02-03T"),
+        "{out}"
+    );
+    let run = engine.run("props", "2", json!({"name":null})).await?;
+    assert_eq!(
+        run.steps[0].error_name.as_deref(),
+        Some("PropsValidationError")
+    );
+
+    let run = engine.run("dynamic", "1", json!({})).await?;
+    assert_eq!(
+        run.steps[0].error_name.as_deref(),
+        Some("DynamicPropertiesError")
+    );
+    assert!(run.error.context("error")?.contains("Sender (from)"));
+
+    // The piece said no. That is a definite answer, so its default retry applies
+    // even though its effect is external.
+    let run = engine.run("flaky", "1", json!({})).await?;
+    assert_eq!(run.status, Status::Waiting, "{:?}", run.error);
+    assert_eq!(run.steps[0].error_name.as_deref(), Some("RateLimitError"));
+    assert_eq!(run.waiting.as_ref().unwrap().kind, WaitKind::Retry);
+
+    let run = engine.run("leak", "1", json!({})).await?;
+    let step = &run.steps[0];
+    assert_eq!(step.status, StepStatus::Failed);
+    assert_eq!(step.error.as_deref(), Some("login failed for [REDACTED]"));
+    assert!(!serde_json::to_string(&store.export().await?)?.contains("hunter2"));
+
+    for (delivery, own, shared) in [("1", 2, 5), ("2", 4, 10)] {
+        let run = engine.run("store", delivery, json!({})).await?;
+        assert_eq!(run.steps[0].output["total"], own);
+        assert_eq!(run.steps[1].output["total"], shared);
+    }
+    // A step test keeps its own values.
+    let test = engine.test_step("store", "mine").await?;
+    assert_eq!(test.steps[0].output["total"], 2, "{:?}", test.error);
+    let run = engine.run("store", "3", json!({})).await?;
+    assert_eq!(run.steps[0].output["total"], 6);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_links_and_held_answers_over_http() -> Result<()> {
+    let hook = |id: &str, steps| {
+        flow(
+            id,
+            json!({"id":"start","pieceName":CORE,"pieceVersion":"1","triggerName":"webhook",
+                "config":{"scheme":"token","secretRef":"token","responseMode":"sync"}}),
+            steps,
+        )
+    };
+    let core = |id: &str, action: &str, config: Value| json!({"id":id,"key":id,"actionName":action,"pieceName":CORE,"pieceVersion":"1","config":config});
+    let (engine, server) = serve(
+        builder(memory())
+            .await?
+            .workflow(hook("respond", vec![step("a", "respond", json!({}))])?)?
+            .workflow(hook(
+                "stop",
+                vec![
+                    step("a", "respond", json!({"stop":"yes"})),
+                    step("never", "props", json!({"name":"x"})),
+                ],
+            )?)?
+            .workflow(hook(
+                "ask",
+                vec![
+                    core("ask", "waitForWebhook", json!({"body":{"queued":true}})),
+                    core(
+                        "end",
+                        "stop",
+                        json!({"status":203,"body":{"got":"{{steps.ask.output.body.n}}"}}),
+                    ),
+                ],
+            )?)?
+            .workflow(hook(
+                "legacy",
+                vec![step("a", "wait", json!({"legacy":"yes"}))],
+            )?)?
+            .workflow(flow(
+                "early",
+                Value::Null,
+                vec![step("a", "wait", json!({"early":"yes"}))],
+            )?)?
+            .workflow(flow(
+                "delay",
+                Value::Null,
+                vec![step("a", "delay", json!({"ms":300}))],
+            )?)?,
+    )
+    .await?;
+    let http = reqwest::Client::new();
+    let secret = Connections.resolve("", "", "").await?.expose().to_owned();
+    let call = |id: &str| {
+        http.post(format!("{}/workflows/{id}/webhook", server.base))
+            .header("x-webhook-token", &secret)
+            .json(&json!({"for":id}))
+            .send()
+    };
+    let reply = call("respond").await?;
+    assert_eq!(reply.status(), 201);
+    assert_eq!(reply.headers()["x-kind"], "fixture");
+    assert_eq!(reply.headers()["content-security-policy"], "sandbox");
+    assert!(reply.headers().get("set-cookie").is_none());
+    assert_eq!(reply.json::<Value>().await?["said"], "hello");
+    assert_eq!(call("stop").await?.status(), 201);
+
+    let reply = call("ask").await?;
+    let link = reply.headers()["x-resume-webhook-url"].to_str()?.to_owned();
+    assert_eq!(
+        reply.json::<Value>().await?,
+        json!({"queued":true,"resumeUrl":link})
+    );
+    // Opening a link never uses it.
+    let page = http.get(&link).send().await?;
+    assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+    let page = page.text().await?;
+    assert!(page.contains("Confirm your response") && page.contains("/confirm?action=approve"));
+    let reply = http
+        .post(format!("{link}/sync"))
+        .json(&json!({"n":7}))
+        .send()
+        .await?;
+    assert_eq!(reply.status(), 203);
+    assert_eq!(reply.json::<Value>().await?, json!({"got":7}));
+    let again = http.post(&link).send().await?;
+    assert_eq!(again.status(), 200);
+    assert_eq!(again.json::<Value>().await?["status"], "already");
+    let unknown = http
+        .post(format!("{}/workflows/waitpoints/nothing", server.base))
+        .send()
+        .await?;
+    assert_eq!(unknown.status(), 410);
+
+    let link = call("legacy").await?.json::<Value>().await?["link"]
+        .as_str()
+        .context("no link")?
+        .to_owned();
+    assert!(link.ends_with("?action=approve"), "{link}");
+    let decided = http
+        .post(link.replace('?', "/confirm?"))
+        .header("accept", "text/html")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("reason=looks+%3Cgood%3E")
+        .send()
+        .await?;
+    assert!(decided.text().await?.contains("You approved this request."));
+    let run = until("the approved run", async || {
+        Ok(engine
+            .list(None, 100)
+            .await?
+            .into_iter()
+            .find(|r| r.workflow_id == "legacy" && r.status == Status::Succeeded))
+    })
+    .await?;
+    assert_eq!(run.steps[0].output["resumed"]["reason"], "looks <good>");
+
+    // Somebody uses the link while the step that made it is still running.
+    let run = engine.fire("early", "1", json!({})).await?;
+    let link = until("the early link", async || {
+        let stored = engine.stored_value("early", "early").await?;
+        Ok(stored.and_then(|v| v.as_str().map(str::to_owned)))
+    })
+    .await?;
+    let early = http.post(&link).json(&json!("in time")).send().await?;
+    assert_eq!(early.json::<Value>().await?["status"], "resumed");
+    let run = ended(&engine, &run.id).await?;
+    assert_eq!(run.steps[0].output["resumed"], "in time", "{:?}", run.error);
+    let run = engine.fire("delay", "1", json!({})).await?;
+    let run = ended(&engine, &run.id).await?;
+    assert_eq!(run.steps[0].output["resumed"], true, "{:?}", run.error);
+    server.stop().await
+}
+
+#[derive(Default)]
+struct Shelf(Mutex<BTreeMap<String, File>>);
+#[async_trait]
+impl Files for Shelf {
+    async fn write(&self, file: File) -> Result<String> {
+        let mut files = self.0.lock().unwrap();
+        let reference = format!("attachment://shelf/{}", files.len());
+        files.insert(reference.clone(), file);
+        Ok(reference)
+    }
+    async fn read(&self, reference: &str) -> Result<File> {
+        let files = self.0.lock().unwrap();
+        let file = files.get(reference).context("no such file")?;
+        Ok(File {
+            name: file.name.clone(),
+            mime_type: file.mime_type.clone(),
+            data: file.data.clone(),
+        })
+    }
+}
+#[tokio::test]
+async fn files_stay_with_their_run_and_private_addresses_are_refused() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let engine = builder(memory())
+        .await?
+        .files(Shelf::default())
+        .workflow(flow(
+            "own",
+            Value::Null,
+            vec![
+                step("w", "write", json!({})),
+                step("r", "read", json!({"file":"{{steps.w.output.file}}"})),
+            ],
+        )?)?
+        .workflow(flow(
+            "other",
+            Value::Null,
+            vec![step("r", "read", json!({"file":"attachment://shelf/0"}))],
+        )?)?
+        .workflow(flow(
+            "connect",
+            Value::Null,
+            vec![step(
+                "c",
+                "connect",
+                json!({"url":format!("http://{address}")}),
+            )],
+        )?)?
+        .build()?;
+    let run = engine.run("own", "1", json!({})).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    assert_eq!(run.steps[1].output["text"], "quarterly numbers");
+    assert_eq!(run.steps[1].output["name"], "report.txt");
+    let run = engine.run("other", "1", json!({})).await?;
+    assert!(run.error.context("read")?.contains("may not read"));
+    let run = engine.run("connect", "1", json!({})).await?;
+    let error = run.error.context("connected")?;
+    assert!(error.contains("127.0.0.1"), "{error}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "a piece reached a private address"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn polled_items_start_once_and_a_failed_poll_keeps_its_place() -> Result<()> {
+    let store = memory();
+    let build = |crash: Value| {
+        let store = store.clone();
+        async move {
+            builder(store)
+                .await?
+                .workflow(flow(
+                    "feed",
+                    trigger(
+                        "feed",
+                        json!({"size":2,"crash":crash,"pollEverySeconds":3600}),
+                    ),
+                    vec![step("a", "props", json!({"name":"{{trigger.payload.id}}"}))],
+                )?)?
+                .build()
+        }
+    };
+    let ids = async |engine: &Engine| -> Result<Vec<Value>> {
+        let runs = engine.list(None, 100).await?;
+        assert!(runs.iter().all(|r| r.trigger_kind == "piece"));
+        Ok(runs.iter().map(|r| r.trigger["id"].clone()).collect())
+    };
+    let engine = build(Value::Null).await?;
+    engine.tick().await?;
+    assert!(ids(&engine).await?.is_empty(), "enabling is not a poll");
+    engine.poll_now("feed").await?;
+    engine.poll_now("feed").await?;
+    assert_eq!(ids(&engine).await?, [0, 1, 2, 3].map(|n| json!(n)));
+    // A restart goes on from the same place, without enabling again.
+    let engine = build(Value::Null).await?;
+    engine.poll_now("feed").await?;
+    assert_eq!(ids(&engine).await?.len(), 6);
+    // Another configuration is another trigger, which starts over. Its first
+    // poll moves the cursor and then fails, so nothing it stored is kept.
+    let engine = build(json!("yes")).await?;
+    let error = engine.poll_now("feed").await.unwrap_err();
+    assert!(error.to_string().contains("provider is down"), "{error:#}");
+    assert_eq!(engine.stored_value("feed", "cursor").await?, Some(json!(0)));
+    assert_eq!(engine.stored_value("feed", "failed").await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> {
+    let store = memory();
+    let (engine, server) = serve(builder(store.clone()).await?.workflow(flow(
+        "hook",
+        trigger("hook", json!({})),
+        vec![step(
+            "a",
+            "props",
+            json!({"name":"{{trigger.payload.body.n}}"}),
+        )],
+    )?)?)
+    .await?;
+    let address = until("the registration", async || {
+        let stored = engine.shared_value("address").await?;
+        Ok(stored.and_then(|v| v.as_str().map(str::to_owned)))
+    })
+    .await?;
+    assert!(address.starts_with(&server.base), "{address}");
+    let http = reqwest::Client::new();
+    let probe = http.get(format!("{address}?challenge=abc")).send().await?;
+    assert_eq!(probe.text().await?, "abc");
+    let send = |signature: &'static str, n: u32| {
+        http.post(&address)
+            .header("x-signature", signature)
+            .header("authorization", "Bearer private-token")
+            .json(&json!({"n":n}))
+            .send()
+    };
+    assert_eq!(send("wrong-signature", 1).await?.status(), 200);
+    assert_eq!(send("right-signature", 2).await?.status(), 200);
+    let run = until("the delivery", async || {
+        Ok(engine
+            .list(None, 10)
+            .await?
+            .into_iter()
+            .find(|r| r.status.terminal()))
+    })
+    .await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    assert_eq!(run.trigger["body"]["n"], 2);
+    assert_eq!(run.trigger["headers"]["authorization"], "[REDACTED]");
+    assert_eq!(
+        engine.stored_value("hook", "started").await?,
+        Some(json!([run.id, 2]))
+    );
+    assert_eq!(engine.list(None, 10).await?.len(), 1);
+    let data = serde_json::to_string(&store.export().await?)?;
+    assert!(!data.contains("private-token") && !data.contains("right-signature"));
+    let bad = format!("{}/workflows/hooks/guess", server.base);
+    assert_eq!(http.post(bad).send().await?.status(), 401);
+    server.stop().await?;
+    // The workflow is gone from the configuration. The provider is told.
+    let engine = builder(store).await?.build()?;
+    engine.tick().await?;
+    assert_eq!(engine.shared_value("address").await?, Some(Value::Null));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_long_step_reports_progress_and_holds_up_nobody() -> Result<()> {
+    let (engine, server) = serve(
+        builder(memory())
+            .await?
+            .workflow(flow(
+                "slow",
+                Value::Null,
+                vec![step("a", "progress", json!({}))],
+            )?)?
+            .workflow(flow(
+                "quick",
+                Value::Null,
+                vec![step("a", "props", json!({"name":"x"}))],
+            )?)?,
+    )
+    .await?;
+    let slow = engine.fire("slow", "1", json!({})).await?;
+    until("the slow step", async || {
+        Ok(engine
+            .step_progress(&slow.id)
+            .filter(|v| v["percent"] == 40))
+    })
+    .await?;
+    let quick = engine.fire("quick", "1", json!({})).await?;
+    ended(&engine, &quick.id).await?;
+    assert!(!engine.get(&slow.id).await?.status.terminal());
+    // Stopping lets the step finish, and the next start needs no repair.
+    server.stop().await?;
+    let run = engine.get(&slow.id).await?;
+    assert_eq!(run.steps[0].output["percent"], 100);
+    assert_eq!(engine.drive(&slow.id).await?.status, Status::Succeeded);
+    Ok(())
+}

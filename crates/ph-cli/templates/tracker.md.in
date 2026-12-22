@@ -1,0 +1,83 @@
+# @PROJECT@
+
+Run `cargo run -- --demo` for an offline board. It uses a local SQLite database
+and a signing key in `.tracker`. Drag cards between columns, click to edit,
+and use the cloud menu to work offline. Use a different `--data-dir` per device.
+
+## Share a board
+
+From the project root, open two terminals. Start the server in the first.
+
+```sh
+cargo run --bin service -- --data-dir .server --starter
+```
+
+Run the printed desktop command in the second. The example binds to loopback
+with open access. Use a private development machine and test data. The server
+and the desktop hold separate databases. Use the printed URL and drive ID on
+first launch, then `cargo run` to reopen and resume. To test another client on
+the same computer, add `--data-dir .second` to the end of the join command.
+
+Open the printed GraphiQL URL and try the following query.
+
+```graphql
+query Work {
+  searchCards(text: "release") {
+    total
+    results { boardId board card { title owner stage } }
+  }
+}
+```
+
+## Open the board in Connect
+
+This project includes a Rust browser editor in `web/`. Run the next commands
+from this project with the SDK's `ph` on your path. The SDK needs its locked
+npm dependencies, `wasm32-unknown-unknown` and the matching `wasm-bindgen` CLI.
+Set `PH_CONNECT_SHELL` and `PH_CONNECT_SHELL_SHA256` to a trusted Connect shell
+archive and its digest, or set `PH_TS_SOURCE` to a prepared TypeScript checkout.
+Stop the previous server before opening the same data directory.
+
+```sh
+ph connect build . -o target/site.zip
+cargo run --bin service -- --data-dir .server --starter --connect target/site.zip
+```
+
+Open the root URL and add the remote drive from the printed join command
+using `http://127.0.0.1:4001/d/DRIVE_ID` with your own drive ID and port.
+A drive created locally in Connect has its own history. Use the shared drive
+to see edits from the native app. After the offline cache installs, stop the
+server, edit a card and restart the server with the same settings.
+
+## Make it yours
+
+Run `cargo test --all-features` after editing the model. The portable cases in `cases/board.json` cover ordering, duplicate IDs, invalid positioning and removal. Run the same cases through the Wasm adapter when shipping your model for TypeScript.
+
+- `src/lib.rs` defines `@PROJECT@/project-board`, its inputs, typed errors and reducers. Keep new operations deterministic and add a new version when evolving a published model.
+- `src/desktop` owns the native window. The Powerhouse desktop session supplies background command processing, persistence and sync.
+- `web/src` holds the Yew board and card dialog. Both editors use the same model and operation names.
+- `src/service.rs` registers the model, search projection and subgraph. The search resolver checks current authorization before returning any cards.
+- `src/search.graphql` declares the query surface. `src/bin` contains the two entry points.
+
+Run `cargo test --all-features` to exercise server behavior. Build the standalone
+model with `cargo build --lib --release --no-default-features --target wasm32-unknown-unknown`.
+Install the target with `rustup target add wasm32-unknown-unknown` first.
+The output `target/wasm32-unknown-unknown/release/@CRATE@.wasm` loads through
+`loadRustModel` in the SDK's `crates/ph-model-wasm/js/model.mjs`. TypeScript
+and Rust peers must both register the model before synchronizing a drive.
+
+Use the SDK's `ph` binary to prepare an installable package with typed
+actions and the checked board behavior. This command writes a new directory.
+
+```sh
+ph package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
+  dist/board --name @PROJECT@ --version 0.1.0 --case cases/board.json
+npm pack ./dist/board
+```
+
+Install the resulting archive and its declared peers in the TypeScript app.
+Import `ProjectBoardV1` from `@PROJECT@/document-models` or the full
+`documentModels` and `upgradeManifests` collections from `@PROJECT@`.
+
+Cargo dependencies point at the local SDK checkout. Keep that checkout available
+and pin both repositories in CI. Never commit data directories, credentials or keys.

@@ -1,0 +1,458 @@
+use anyhow::Result;
+use ph_model::{Model, Registry};
+use ph_reactor::{
+    Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, Observation, Observer,
+    Plan, Reactor,
+};
+use ph_store::{Commit, MemoryStore};
+use serde_json::json;
+use std::{
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+
+fn config() -> Config {
+    Config {
+        executors: 2,
+        projection_worker: true,
+        ..Config::default()
+    }
+}
+
+async fn sprint(reactor: &Reactor) -> Result<DocumentKey> {
+    Ok(reactor
+        .create(ph_examples::SPRINT, Creation::default())
+        .await?
+        .document()
+        .await?
+        .key())
+}
+
+fn change(goal: &str) -> Action {
+    Action::new("SET_GOAL", json!({"goal":goal}))
+}
+
+fn plan(label: &str, key: &DocumentKey, parents: &[&str]) -> Plan {
+    Plan {
+        key: label.into(),
+        document_id_or_slug: key.document_id.clone(),
+        branch: None,
+        scope: "global".into(),
+        actions: vec![change(label)],
+        depends_on: parents.iter().map(|k| k.to_string()).collect(),
+    }
+}
+
+fn counted(callback: impl Fn() + Send + Sync + 'static) -> Result<Reactor> {
+    let model = ph_examples::sprint()?;
+    let mut catalog = Registry::new();
+    catalog.register(Model::new(
+        model.definition().clone(),
+        model.version(),
+        move |state, action, ctx| {
+            callback();
+            model.reduce(state, action, ctx)
+        },
+    )?)?;
+    Reactor::builder(catalog).config(config()).build()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn independent_documents_reduce_in_parallel_under_a_shared_limit() -> Result<()> {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active = in_flight.clone();
+    let maximum = peak.clone();
+    let gate = (Mutex::new(false), Condvar::new());
+    let r = counted(move || {
+        let live = 1 + active.fetch_add(1, SeqCst);
+        maximum.fetch_max(live, SeqCst);
+        // The first reducer should be able to rendezvous with another
+        // even when all async tasks share one thread. Bound the wait so
+        // a regression in scheduling fails instead of hanging the suite.
+        let mut ready = gate.0.lock().unwrap();
+        if live >= 2 {
+            *ready = true;
+            gate.1.notify_all();
+        } else if !*ready {
+            ready = gate
+                .1
+                .wait_timeout_while(ready, Duration::from_secs(3), |r| !*r)
+                .unwrap()
+                .0;
+        }
+        drop(ready);
+        std::thread::sleep(Duration::from_millis(5));
+        active.fetch_sub(1, SeqCst);
+    })?;
+    let mut jobs = vec![];
+    for i in 0..16 {
+        jobs.push(plan(&format!("job-{i}"), &sprint(&r).await?, &[]));
+    }
+    let outcomes = r.submit_batch(jobs, Admission::Local).await?.wait().await?;
+    assert_eq!(outcomes.len(), 16);
+    for (key, job) in outcomes {
+        job.ensure_applied()?;
+        assert_eq!(
+            r.local().require(&job.key()).await?.state["global"]["goal"],
+            key
+        );
+    }
+    assert_eq!(peak.load(SeqCst), 2);
+    assert_eq!(in_flight.load(SeqCst), 0);
+    assert!(r.worker_stats().projection_worker);
+    assert_eq!(r.worker_stats().executors, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timestamp_ties_use_utf16_order_and_replay_on_older_or_damaged_checkpoints() -> Result<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let visits = calls.clone();
+    let r = counted(move || {
+        visits.fetch_add(1, SeqCst);
+    })?;
+    let key = sprint(&r).await?;
+    let slot = key.storage_key();
+    let time = ph_wire::millis_iso(ph_wire::parse_millis(&ph_wire::timestamp())? + 10_000)?;
+    let at = |id: &str| {
+        let mut a = change(id);
+        a.id = id.to_owned();
+        a.timestamp_utc_ms.clone_from(&time);
+        a
+    };
+    let mut handles = Vec::new();
+    for i in 0..48 {
+        handles.push(r.submit(&key, vec![at(&format!("tie-{i:03}"))]).await?);
+    }
+    for h in handles {
+        h.readable().await?.ensure_applied()?;
+    }
+    assert_eq!(calls.load(SeqCst), 48);
+    assert!(r.worker_stats().coalesced > 0);
+    assert_eq!(r.worker_stats().conflicts, 0);
+    let saved = r.store().get("reactor.head", &slot).await?;
+    let mut data = saved.value.unwrap();
+    assert_eq!(data["checkpoint"]["throughAction"], "tie-047");
+    // Version 1 stopped at a timestamp. Its fields must still verify, but
+    // it cannot tell whether a new event at that time is a strict suffix.
+    data["checkpoint"]
+        .as_object_mut()
+        .unwrap()
+        .remove("throughAction");
+    data["checkpoint"]["checksum"] = json!(ph_wire::state_hash(&json!([
+        1,
+        data["checkpoint"]["through"],
+        data["checkpoint"]["options"],
+        data["checkpoint"]["forward"],
+        data["document"],
+        data["targets"]
+    ]))?);
+    let mut migration = Commit::default();
+    migration
+        .guard("reactor.head", &slot, saved.revision)
+        .put("reactor.head", &slot, data);
+    r.store().commit(migration).await?;
+    assert!(r.validate_document(&key).await?.is_consistent);
+    calls.store(0, SeqCst);
+    r.submit(&key, vec![at("\u{e000}")])
+        .await?
+        .readable()
+        .await?
+        .ensure_applied()?;
+    assert_eq!(calls.swap(0, SeqCst), 49);
+    // U+1F600 follows U+E000 as a scalar and precedes it in JS UTF-16.
+    let doc = r.submit(&key, vec![at("😀")]).await?.document().await?;
+    assert_eq!(calls.swap(0, SeqCst), 50);
+    assert_eq!(doc.state["global"]["goal"], "\u{e000}");
+    assert_eq!(doc, r.replay(&key).await?.document);
+    let saved = r.store().get("reactor.head", &slot).await?;
+    let mut data = saved.value.unwrap();
+    assert_eq!(data["checkpoint"]["throughAction"], "\u{e000}");
+    data["checkpoint"]["throughAction"] = json!("a");
+    let mut damage = Commit::default();
+    damage
+        .guard("reactor.head", &slot, saved.revision)
+        .put("reactor.head", &slot, data);
+    r.store().commit(damage).await?;
+    assert!(!r.validate_document(&key).await?.is_consistent);
+    calls.store(0, SeqCst);
+    let fixed = r
+        .submit(&key, vec![at("tie-049")])
+        .await?
+        .document()
+        .await?;
+    assert_eq!(calls.load(SeqCst), 51);
+    assert_eq!(fixed, r.replay(&key).await?.document);
+    assert!(r.validate_document(&key).await?.is_consistent);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dependency_chain_returns_to_its_first_queue_and_recovers_before_publication()
+-> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let open = || {
+        Reactor::builder(ph_examples::registry()?)
+            .config(config())
+            .store(store.clone())
+            .build()
+    };
+    let r = open()?;
+    let a = sprint(&r).await?;
+    let b = sprint(&r).await?;
+    let c = sprint(&r).await?;
+    r.pause_projections();
+    let mut events = r.subscribe();
+    // "finish" was authored first, although its dependency on "start"
+    // means that it will have to arrive after it in the durable queue.
+    let time = ph_wire::parse_millis(&ph_wire::timestamp())? + 1000;
+    let mut first = plan("start", &a, &[]);
+    let mut last = plan("finish", &a, &["left", "right"]);
+    first.actions[0].timestamp_utc_ms = ph_wire::millis_iso(time + 1)?;
+    last.actions[0].timestamp_utc_ms = ph_wire::millis_iso(time)?;
+    let jobs = r
+        .submit_batch(
+            vec![
+                last,
+                plan("left", &b, &["start"]),
+                plan("right", &c, &["fail"]),
+                plan("fail", &DocumentKey::main("absent"), &["start"]),
+                first,
+            ],
+            Admission::Local,
+        )
+        .await?;
+    let mut ids = vec![];
+    let mut labels = std::collections::BTreeMap::new();
+    for (name, h) in jobs.jobs {
+        labels.insert(h.id.clone(), name.clone());
+        let j = h.wait_status(false).await?;
+        if name == "fail" {
+            assert_eq!(j.status, JobStatus::Failed);
+        } else {
+            j.ensure_applied()?;
+            assert_eq!(j.status, JobStatus::WriteReady);
+            ids.push(h.id);
+        }
+    }
+    let mut completed = vec![];
+    while let Ok(event) = events.try_recv() {
+        if let ph_reactor::Event::Job { id, status, .. } = event
+            && status.finished()
+        {
+            completed.push(labels[&id].as_str());
+        }
+    }
+    assert_eq!(completed.len(), 5);
+    assert_eq!(completed[0], "start");
+    assert_eq!(completed[4], "finish");
+    assert!(
+        completed.iter().position(|n| *n == "fail") < completed.iter().position(|n| *n == "right")
+    );
+    assert_eq!(r.local().require(&a).await?.revision("global"), 0);
+    drop(r);
+    let reopened = open()?;
+    reopened.recover().await?;
+    for id in ids {
+        assert_eq!(
+            reopened.handle(&id).await?.info().await?.status,
+            JobStatus::ReadReady
+        );
+    }
+    for (k, goal) in [(&a, "start"), (&b, "left"), (&c, "right")] {
+        let saved = reopened.local().require(k).await?;
+        assert_eq!(saved.state["global"]["goal"], goal);
+        assert_eq!(saved, reopened.replay(k).await?.document);
+    }
+    assert_eq!(reopened.queue_state().await?.total_pending, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_lists_survive_recovery_and_leave_with_the_last_job() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let open = || {
+        Reactor::builder(ph_examples::registry()?)
+            .store(store.clone())
+            .build()
+    };
+    let r = open()?;
+    let a = sprint(&r).await?;
+    let b = sprint(&r).await?;
+    let pending = r
+        .accept_batch(
+            vec![
+                plan("first", &a, &[]),
+                plan("next", &b, &["first"]),
+                plan("end", &a, &["next"]),
+            ],
+            Admission::Local,
+        )
+        .await?;
+    let ids: Vec<_> = pending.jobs.iter().map(|(_, h)| h.id.clone()).collect();
+    let info = pending.jobs[0].1.info().await?;
+    let index = info.meta.batch_id.clone();
+    assert_eq!(json!(info.meta)["batchJobIds"], json!(ids));
+    assert!(Arc::ptr_eq(
+        &info.meta.batch_job_ids,
+        &pending.jobs[1].1.info().await?.meta.batch_job_ids
+    ));
+    drop(pending);
+    drop(r);
+    let r = open()?;
+    r.recover().await?;
+    for id in &ids {
+        assert_eq!(
+            json!(r.local().wait_for_job(id).await?.meta)["batchJobIds"],
+            json!(ids)
+        );
+    }
+    for key in [&a, &b] {
+        let action = Action::scoped(
+            "document",
+            "DELETE_DOCUMENT",
+            json!({"documentId":key.document_id}),
+        );
+        r.execute(key, vec![action]).await?.ensure_applied()?;
+        r.purge(&key.document_id).await?;
+        let raw = r.store().get("reactor.batch", &index).await?;
+        if key == &a {
+            assert_eq!(raw.value.unwrap()["remaining"], 1);
+            assert!(r.job(&ids[0]).await?.is_none());
+            assert!(r.job(&ids[2]).await?.is_none());
+            assert_eq!(
+                json!(r.job(&ids[1]).await?.unwrap().meta)["batchJobIds"],
+                json!(ids)
+            );
+        } else {
+            assert!(raw.value.is_none());
+            assert!(r.job(&ids[1]).await?.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_large_batch_stores_each_job_identifier_once_in_its_index() -> Result<()> {
+    let r = Reactor::memory(ph_examples::registry()?)?;
+    let jobs = (0..512)
+        .map(|i| {
+            plan(
+                &format!("edit-{i}"),
+                &DocumentKey::main(format!("external-{i}")),
+                &[],
+            )
+        })
+        .collect();
+    let batch = r.accept_batch(jobs, Admission::Local).await?;
+    let saved = r.store().scan("reactor.job", "", None, 1024).await?;
+    assert_eq!(saved.len(), 512);
+    assert!(
+        saved
+            .iter()
+            .all(|entry| entry.value["meta"]["batchJobIds"] == json!([]))
+    );
+    let index = r.store().scan("reactor.batch", "", None, 5).await?;
+    assert_eq!(index.len(), 1);
+    assert_eq!(index[0].value["remaining"], 512);
+    let ids: Vec<_> = batch.jobs.iter().map(|(_, h)| &h.id).collect();
+    assert_eq!(index[0].value["ids"], json!(ids));
+    let bytes = serde_json::to_vec(&index[0].value)?.len()
+        + saved
+            .iter()
+            .map(|entry| serde_json::to_vec(&entry.value).unwrap().len())
+            .sum::<usize>();
+    assert!(bytes < 1024 * 512, "{bytes} bytes for 512 pending receipts");
+    assert_eq!(r.queue_state().await?.total_pending, 512);
+    Ok(())
+}
+
+#[tokio::test]
+async fn purge_cannot_remove_a_prerequisite_before_the_last_dependent_commits() -> Result<()> {
+    let r = Reactor::memory(ph_examples::registry()?)?;
+    let a = sprint(&r).await?;
+    let b = sprint(&r).await?;
+    let c = sprint(&r).await?;
+    let mut remove = plan("remove", &a, &[]);
+    remove.scope = "document".into();
+    remove.actions = vec![Action::scoped(
+        "document",
+        "DELETE_DOCUMENT",
+        json!({"documentId":a.document_id}),
+    )];
+    let batch = r
+        .accept_batch(
+            vec![
+                remove,
+                plan("run", &b, &["remove", "other"]),
+                plan("other", &c, &[]),
+            ],
+            Admission::Local,
+        )
+        .await?;
+    // Run just one predecessor. The remaining queue has an independent
+    // prerequisite, so the dependent cannot finish until recovery.
+    assert_eq!(r.run(&a).await?, 1);
+    let err = r.purge(&a.document_id).await.unwrap_err();
+    assert!(err.to_string().contains("PurgeBusyError"), "{err:#}");
+    assert!(r.marker(&a.document_id).await?.is_none());
+    r.recover().await?;
+    for info in batch.wait().await?.values() {
+        info.ensure_applied()?;
+    }
+    r.purge(&a.document_id).await?;
+    assert_eq!(r.local().require(&b).await?.state["global"]["goal"], "run");
+    Ok(())
+}
+
+/// Hold the first executed job between its commit and its publication.
+#[derive(Debug, Default)]
+struct SlowPublication(AtomicUsize);
+impl Observer for SlowPublication {
+    fn record(&self, value: Observation<'_>) {
+        if matches!(value, Observation::Executed { .. }) && self.0.fetch_add(1, SeqCst) == 0 {
+            // Let another worker take the job that this commit just woke.
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readers_hear_about_a_prerequisite_before_the_job_that_needs_it() -> Result<()> {
+    for projection_worker in [false, true] {
+        let slow = Arc::new(SlowPublication::default());
+        let reactor = Reactor::builder(ph_examples::registry()?)
+            .config(Config {
+                executors: 4,
+                projection_worker,
+                observer: Some(slow.clone()),
+                ..Config::default()
+            })
+            .build()?;
+        let first = sprint(&reactor).await?;
+        let second = sprint(&reactor).await?;
+        let mut events = reactor.subscribe();
+        slow.0.store(0, SeqCst);
+        reactor
+            .submit_batch(
+                vec![plan("one", &first, &[]), plan("two", &second, &["one"])],
+                Admission::Local,
+            )
+            .await?
+            .wait()
+            .await?;
+        let mut order = vec![];
+        while order.len() < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
+            if let Event::Document { key, .. } = event {
+                order.push(key);
+            }
+        }
+        assert_eq!(order, [first, second], "worker: {projection_worker}");
+    }
+    Ok(())
+}

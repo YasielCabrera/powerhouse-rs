@@ -1,0 +1,267 @@
+# Operate a Rust Reactor
+
+Start with a private profile on one machine. A Switchboard owns a Reactor, its signing key and its writer lease. A desktop app owns a second profile. They communicate over the Reactor GraphQL protocol. Running both processes against one data directory will fail the writer check.
+
+## Serve the local example
+
+Build the tools once from the repository root. These examples use a POSIX shell.
+
+```sh
+cargo build --locked -p ph-switchboard -p ph-cli -p ph-cutover
+export PATH="$PWD/target/debug:$PATH"
+ph-switchboard --config examples/switchboard.local.json --check
+ph-switchboard --config examples/switchboard.local.json
+```
+
+The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, stores data in `.powerhouse/example-server` and allows every caller to read and write. Keep this profile isolated. Open [GraphiQL](http://127.0.0.1:4001/graphql) to browse the composed schema or the [operations console](http://127.0.0.1:4001/admin) to inspect jobs, projections and sync. The explorer assets ship with the binary. All routes below are relative to `server.prefix`.
+
+| Path | Purpose |
+| --- | --- |
+| `/health` and `/ready` | Liveness and readiness for the loaded service |
+| `/graphql`, `/graphql/r`, `/graphql/{name}` | Composed API, Reactor API and individual subgraphs |
+| `/graphql/{name}/schema.graphql` | Schema for a named graph |
+| `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
+| `/graphql/subscriptions`, `/graphql/stream` | WebSocket and server-sent events. Named graphs have the same suffixes |
+| `/d/{drive}` | Resolve a shared drive link to its canonical ID and GraphQL endpoint |
+| `/attachments/reservations`, `/attachments/{hash}` | Reserve and upload bytes, then fetch via an authorized document reference |
+| `/metrics`, `/operations`, `/admin` | Metrics, JSON status and operator console if enabled |
+| `/api/{package}/…`, `/webhooks/{token}` | Registered HTTP handlers and webhook receivers |
+
+`--check` opens the store, loads configured packages and prepares the application without accepting HTTP traffic. It can initialize a new store and execute trusted package code. Use `ph package verify` to check files offline. Stop a running server with Ctrl-C or SIGTERM. Allow the configured drain interval for tasks and requests to finish.
+
+## Run a host
+
+Use a `ph-host-export` version 1 JSON file to transfer a host definition without executing project JavaScript. Exporting a named host executes the project's trusted `host.js` with the original TypeScript exporter. Keep that step on a prepared build machine. The following uses a project with a host named `desktop`.
+
+```sh
+export PROJECT=/absolute/path/to/my-project
+export PH_TS_SOURCE=/absolute/path/to/prepared/powerhouse-cf
+ph host export desktop --project "$PROJECT" -o desktop.json
+ph host inspect desktop.json --project-root "$PROJECT"
+ph host import desktop.json --project-root "$PROJECT" \
+  --user-data "$PWD/profiles" -o deployment
+```
+
+Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--variables settings.json` for explicit token values and `--outputs producers.json` for consumer inputs. Treat values included in a browser configuration as public. `ph host resolve expression.json` resolves a token template independently. Imported declarations do not install packages. Bind approved code-first versions with `--package`.
+
+To start the host directly, provide the JSON export or substitute the host name in its trusted project. Use `--connect site.zip --connect-sha256 HEX` for a prebuilt site or `--app PATH` to compile the host's Connect member. The [reusable shell](connect.md#reuse-the-connect-shell) also works here. Leave both options off for a server without a site. A compound host shares one HTTP origin.
+
+```sh
+ph run desktop.json --project "$PROJECT" --user-data "$PWD/profiles" --check
+ph run desktop.json --project "$PROJECT" --user-data "$PWD/profiles" --port 6411
+```
+
+In a second terminal with the same variables and working directory run the next two commands. The host name in the stop request is the name inside the export.
+
+```sh
+ph ps --project "$PROJECT" --user-data "$PWD/profiles"
+ph stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
+```
+
+The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. Use [`ph dev` and `ph build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
+
+## Enroll a client and synchronize a private drive
+
+Run this rehearsal in an empty directory with `ph` and `ph-switchboard` on your path. Use a fresh development wallet. The server remains local and only this wallet is an administrator. Read [the executable scenario](../interop/deployment.mjs) for a version with dynamic ports, denial cases and a large attachment.
+
+```sh
+umask 077
+ph --data-dir client identity create
+ph --data-dir client identity credential > client.json
+ph --data-dir server identity grant client.json
+ph --data-dir server drive create Workspace
+```
+
+`identity create` prompts for a new keystore password. Record `account.address` and `account.appKey` from the first command and `header.id` from the last one. Never send the wallet file or password to the server. To use an existing wallet, run `ph --data-dir client identity login --wallet /private/path/wallet.json`. To accept a delegation signed elsewhere for this application DID, use `identity bind credential.json`.
+
+Save the following as `team.json`. Replace the placeholder address with the wallet address, including `0x`.
+
+```json
+{
+  "node": { "dataDir": "server", "issuedCredentials": ["client.json"] },
+  "server": { "host": "127.0.0.1", "port": 4001, "prefix": "/team" },
+  "authorization": {
+    "policy": "ADMIN_ONLY",
+    "admins": ["<wallet address>"],
+    "requireAuthenticatedCaller": true,
+    "audience": "team-server"
+  },
+  "attachments": { "directory": "assets" }
+}
+```
+
+```sh
+ph-switchboard --config team.json --check
+ph-switchboard --config team.json
+```
+
+In a second terminal, select the drive ID recorded above. Use absolute paths for the data directories if the terminals start in different directories.
+
+```sh
+export DRIVE='<drive ID>'
+ph --data-dir client sync --channel team --authenticated --audience team-server \
+  "http://127.0.0.1:4001/team/d/$DRIVE"
+ph --data-dir client create lab/sprint "Release" --drive "$DRIVE"
+ph --data-dir client sync --channel team --authenticated --audience team-server \
+  "http://127.0.0.1:4001/team/d/$DRIVE"
+ph --data-dir client channels
+ph --data-dir client doctor
+```
+
+The two syncs surround a local write. The client can close between calls. Reuse the channel for the same identity, endpoint and collection. Use a new ID when changing the endpoint. To automate ongoing replication, add a `peers` array to a **separate** Switchboard with its own profile, trusted key and grants. A peer takes `id`, `url`, `drive`, `branch`, `authenticated`, `audience`, `intervalMs` and optional `documents` and `scopes` filters. Use the full `/graphql/r` URL with a canonical drive ID. Empty filters include all authorized documents or scopes in the collection.
+
+Run `ph --data-dir client token --audience team-server` for a short-lived GraphiQL credential. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
+
+### Choose the trust boundary
+
+* `OPEN` is for development. `ADMIN_ONLY` gates requests to the configured addresses. `DOCUMENT_PERMISSIONS` applies host-level permissions alongside the document's own scope grants. Set `protectedByDefault` and `requireAuthenticatedCaller` explicitly for a deployment. Scope any exemptions to exact absolute paths. Verify anonymous access fails before admitting real data.
+* A device key can sign an operation without a wallet delegation. The `actor` setting alone supplies no proof of account ownership. Separate **live caller authorization** from **historical signer evidence**. `issuedCredentials` lists signed proofs for replay. For strict attribution set `node.requireCredentials` and supply evidence for every historical signer, including the server. Test a recovery first.
+* A Renown deployment can set `PH_RENOWN_URL` for REST or `PH_RENOWN_SWITCHBOARD_URL` for GraphQL. Choose one. `PH_RENOWN_CACHE_TTL_MS` controls the lookup cache. A managed authority owns enrollment and revocation.
+* For licensed access configure `authorization.access.mode` as `licensed`, set `VETRA_GATE_URL` and provide `VETRA_GATE_TOKEN` through the configured environment. Choose the outage grace interval and test denial after expiry.
+* Treat a purge as privileged and irreversible. Only add trusted issuer keys to `authorization.purgeAuthorities` after qualifying erasure across all peers, backups and object stores. See [protected sync](../interop/protected.mjs) and the [relay test](../interop/mesh.mjs).
+
+For a self-hosted development authority, set `node.renownDirectory` to an object such as `{"chainId":1,"accounts":["<wallet address>"]}`. Choose a concrete list of accounts allowed to enroll with wallet proofs. A remote Renown authority and this local mode are mutually exclusive. When requiring a caller for all other routes, an enrollment client without an existing credential needs the exact exemption `authorization.requireAuthenticatedCallerExemptPaths: ["/graphql/renown"]`. Issuance and revocation still require proof. Inspect [the directory](../crates/ph-identity/src/directory.rs) and [the SDK rehearsal](../interop/renown-directory.mjs) before deploying. Never use a development seed or example wallet for a live account.
+
+## Match peer behavior
+
+Use `ph host protocol protocol.json` with the contents of `node.protocol` to validate a host's declaration and print its fingerprint. A fleet enabling all document features can start with this file.
+
+```json
+{
+  "featureFlags": {
+    "documentDecisions": true,
+    "authEnforcement": true,
+    "authGroups": true,
+    "authConditions": true,
+    "undoV3": true
+  },
+  "createSignaturePolicy": "v2-required",
+  "unsupportedStoredDocuments": "refuse"
+}
+```
+
+A Rust profile with `featureFlags` omitted enables the four document features. Explicit `featureFlags: {}` uses the TypeScript defaults of false for the four features. This port requires v2 signatures and base reducer 3 with undo V3. Set all the values intentionally. Compare with the peer's protocol, model inventory and replay cases before accepting traffic. Stored profiles pin the selected behavior. A mismatched fingerprint needs an explicit migration or an isolated replacement, never a silent change during restart. See [protocol validation](../crates/ph-reactor/src/protocol.rs).
+
+A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` seeds a drive once. The runtime keeps its receipt across restarts. The configured slug, ID and model selection determine whether a declaration can join an existing collection. Use `ph access --help` for scope grants and group controls. With `ph delete ID`, `--cascade` follows the `child` relationship. `--cascade-files` also follows drive membership. Other incoming references, including unreadable parents, prevent an apparent orphan from being deleted by cascade. Review the deletion plan through the SDK before choosing propagation. `--keep-slug` preserves the document's slug. Soft deletion and a signed privacy purge have different recovery properties.
+
+## Configuration and services
+
+`ph --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file. Environment settings override file settings, then command-line options win. Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
+
+* Default persistent storage is SQLite. For PostgreSQL set `node.postgresEnv` to the **name** of an environment variable holding the connection URL. Switchboard also recognizes `PH_REACTOR_DATABASE_URL` and `PH_SWITCHBOARD_DATABASE_URL`. Keep `node.dataDir` private and durable on both backends. The data directory still contains identity and other deployment state.
+* `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer.
+* `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. Disable `node.examples` for non-demo profiles. `node.systemModels` enables the code-first Reactor drive and group. The separate `node.documentDrive` family is opt-in. Install matching definitions on each peer before admitting writes.
+* `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. Set `server.origins` to explicit browser origins without paths. Only enable `trustForwardedHeaders` behind a trusted proxy that replaces incoming headers.
+* The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
+* The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+
+### Execution and service settings
+
+Set `node.workers`, `--workers` or `REACTOR_WORKERS` to size the execution pool. An omitted native limit uses available parallelism minus two, clamped to 1–8. Zero serializes execution. A positive explicit value can be at most 256. Jobs targeting the same document wait for their predecessors. `node.projectionWorker`, `--projection-worker` or `REACTOR_PROJECTION_WORKER` moves publication onto a separate task and releases the executor permit before publishing. The originating job still waits for visibility. Watch active workers, pending keys, retries and projection progress in `/operations`. Measure capacity with your real reducers and database before changing limits.
+
+The [environment adapter](../crates/ph-switchboard/src/config/environment.rs) accepts `BASE_PATH`, `PUBLIC_URL`, `AUTH_ENABLED`, `ADMINS`, `DOCUMENT_PERMISSIONS_ENABLED`, `DEFAULT_PROTECTION`, `INSPECTION_ADMIN_ENABLED`, `PH_WORKFLOWS_ENABLED` and `PH_PRIVACY_ENABLED`. Use `true` or `false` for booleans, and a comma-separated list for admins. Conflicting policy selectors fail startup. Skipping credential verification is unsupported. Privacy timings are `PH_PRIVACY_INTERVAL_MS`, `PH_PRIVACY_DEADLINE_DAYS`, `PH_PRIVACY_MARKER_GRACE_DAYS` and `PH_PRIVACY_PURGE_TIMEOUT_MINUTES`. Validation with `--check` is particularly important when reusing a TypeScript deployment environment.
+
+More TypeScript names map onto a Rust option:
+
+| Setting | Effect |
+| --- | --- |
+| `REACTOR_DB_POOL_SIZE_HOST`, `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresConnections` (default 8) and `node.postgresAcquireTimeoutMs` (default 30,000) |
+| `MAX_SKIP_THRESHOLD` | `node.maxRewind`, the most operations one late edit may reorder |
+| `PH_KEYFRAMES` | `node.keyframes`, as JSON |
+| `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
+| `PH_WORKFLOWS_*` | [`workflowLimits`](#workflow-limits-and-addresses) |
+| `MCP_ENABLED` | Turns on `mcp`. The tools stay read-only until `mcp.allowWrites` is set |
+| `RENOWN_URL`, `SWITCHBOARD_URL` | `node.renown`. `SWITCHBOARD_URL` wins when both are set |
+| `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` |
+| `LOG_LEVEL` | Log level when `RUST_LOG` is not set |
+
+A TypeScript setting with no Rust counterpart logs a warning at startup that names the setting and what to use instead. Read those warnings before moving traffic. `DATABASE_URL` is one of them: in TypeScript it selects only the read-model database.
+
+**Match the reorder limit in a mixed fleet.** TypeScript refuses a late edit that would reorder more than 1,000 operations. Rust accepts up to 50,000 by default. Set `node.maxRewind` to the TypeScript peers' limit, or raise theirs. Otherwise Rust can accept an edit that those peers refuse.
+
+### Direct S3 uploads
+
+A deployment using the TypeScript S3 settings sets `PH_ATTACHMENT_STORAGE=s3` and provides `PH_ATTACHMENT_S3_BUCKET`, `PH_ATTACHMENT_S3_ENDPOINT`, `PH_ATTACHMENT_S3_REGION`, `PH_ATTACHMENT_S3_ACCESS_KEY_ID` and `PH_ATTACHMENT_S3_SECRET_ACCESS_KEY`. Keep credentials in a secret manager. Optional settings include `PH_ATTACHMENT_S3_FORCE_PATH_STYLE`, `S3_ATTACHMENT_PREFIX`, `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` and `PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS`. Use the normal `ph-switchboard` build with the `s3` feature and configure any required bucket CORS policy for the chosen browser origins.
+
+The service issues a short-lived upload destination for a staging object. It checks the digest and size before publishing the content-addressed object. A signed download is available only through an authorized reference. Configure retention for abandoned staging data, and include the same storage settings during backup and recovery. The [S3 exercise](../scripts/verify-s3.py) uses isolated local buckets and a TypeScript SDK. Repeat it against the selected provider before relying on its policy, checksum and expiry behavior.
+
+### Additional services
+
+| Optional capability | Enable and verify |
+| --- | --- |
+| Analytics and inspection | `analytics: true` enables the analytics graph. Administrative inspection requires an administrator and a restricted policy. See [graph tests](../crates/ph-switchboard/tests). |
+| Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
+| Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. |
+| Workflow execution | Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
+| MCP | Configure `mcp` with explicit `allowedHosts`. The `/mcp` endpoint authenticates each request. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
+| AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
+
+Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections.
+
+### Workflow limits and addresses
+
+`workflowLimits` in the Switchboard settings holds the limits. The TypeScript names set the same values:
+
+| Setting | `workflowLimits` | Default |
+| --- | --- | --- |
+| `PH_WORKFLOWS_RUNS_IN_FLIGHT` | `maxParallel` | 16 |
+| `PH_WORKFLOWS_MAX_QUEUED_FIRINGS` | `maxQueuedPerWorkflow` | 100 |
+| `PH_WORKFLOWS_PIECE_MAX_FILE_BYTES` | `fileBytes` | 8 MiB |
+| `PH_WORKFLOWS_POLL_INTERVAL_MS` | `pollIntervalMs` | 1 minute |
+| `PH_WORKFLOWS_WEBHOOK_RECONCILE_MS` | `webhookReconcileMs` | 15 minutes |
+| `PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS` | `webhookTimeoutMs` | 30 seconds |
+| `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workerMemoryMb` | Node's own limit |
+| `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `allowAddresses` | None |
+| `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
+
+Pieces cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
+
+A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph. It stays the same across restarts.
+
+## Backup and recovery drill
+
+Stop the profile's writer. Keep all configuration, model packages and credentials needed to replay its history available. Use a private directory outside version control. With `team.json` from above, create a new snapshot directory.
+
+```sh
+ph --switchboard-config team.json doctor
+ph --switchboard-config team.json backup ./snapshot
+```
+
+The snapshot holds `manifest.json`, the logical store in `store.json` and all available attachment objects. The command streams and verifies bytes even for configured S3 or external file directories. A missing or corrupt object fails the operation. Treat the entire snapshot as sensitive. Checksums detect accidental corruption. Authenticate and protect the archive independently.
+
+1. Prepare a new server configuration named `recovery.json`. Set a **different, empty** data directory and attachment destination. When using PostgreSQL, also point to a separate empty database and check for URL overrides in the environment. Leave peer connections and external effects off.
+2. To recover the original application identity, restore its private `app-key.der` using the deployment's key recovery procedure **before the first start**. Restore applicable `member.json`, `credentials.json`, keystore, historical proofs, approved packages, external databases and secret keys separately. Never start two independent writers using a cloned application identity. A rehearsal can use a new key.
+3. Run the recovery commands below. The CLI verifies snapshot integrity, all file digests and a replay on a temporary store before importing the database. It refuses an occupied store. During a retry it revalidates any existing attachment before using it. `sameIdentity: false` means a different signing DID. Re-enroll a replacement identity before reconnecting.
+4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. Old backups may contain data since purged. Apply current erasure records before restoring access.
+
+```sh
+ph --switchboard-config recovery.json restore ./snapshot
+ph --switchboard-config recovery.json doctor
+ph-switchboard --config recovery.json --check
+```
+
+Logical snapshots currently serialize the complete store in memory. Budget for the snapshot and the temporary replay. Attachments are streamed independently. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
+
+## Move one collection between servers
+
+Use a quiet collection with every writer under your control. Replicate to an isolated candidate using the normal channel. Define a closed set of model versions. A minimal `scope.json` looks like this.
+
+```json
+{
+  "drive": "<canonical drive ID>",
+  "models": { "powerhouse/reactor-drive": [1], "lab/sprint": [1] },
+  "include": [],
+  "pageSize": 100
+}
+```
+
+```sh
+ph-cutover --profile scope.json \
+  --primary "$PRIMARY_REACTOR" --candidate "$CANDIDATE_REACTOR" \
+  --primary-auth-env PRIMARY_HEADER --candidate-auth-env CANDIDATE_HEADER
+```
+
+Use full GraphQL Reactor endpoints and provide complete authorization header values through the named variables. Omit the two auth options for open loopback fixtures. The CLI compares observable state, history and relationships. Its output is a checkpoint. Traffic stays where it is.
+
+For a controlled switch, route write admission through [`ph_cutover::Gate`](../crates/ph-cutover/src/lib.rs) with a separate durable journal. Fence other writers, settle tickets, freeze the current epoch, drain both peers, pause effects and compare again. Record attachment inventories, permission evidence and purge fences independently. Rehearse reverse replay before enabling writes. The gate requires that evidence and a fresh match to switch. To roll back, freeze, replay the Rust-only tail to the original endpoint, compare again and switch at the new epoch. If any check fails, keep writes frozen. See the [two-way cutover scenario](../interop/cutover.mjs).
+

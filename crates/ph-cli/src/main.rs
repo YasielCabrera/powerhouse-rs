@@ -1,0 +1,865 @@
+//! JSON-first application and administration commands. All mutation commands
+//! use the same client and admission path as the graphical application.
+mod access;
+mod assemble;
+mod backup;
+mod bindings;
+mod browser_packages;
+mod bundle;
+mod connect;
+mod generate;
+mod host;
+mod hypercore;
+mod identity;
+mod packages;
+mod project;
+mod registry;
+mod scaffold;
+mod worker;
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use ph_runtime::{Config, Peer, Runtime};
+use ph_sdk::{Action, Creation, DocumentKey, Filter, OperationFilter, Propagation};
+use ph_sync::SyncManager;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "ph",
+    about = "Powerhouse development and Reactor administration",
+    version
+)]
+struct Options {
+    /// JSON runtime configuration. Resolve relative paths from this file.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Use the server's runtime, environment and attachment storage settings.
+    #[arg(long, global = true, conflicts_with = "config")]
+    switchboard_config: Option<PathBuf>,
+    #[arg(long, global = true, env = "PH_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    memory: bool,
+    /// Load an approved code-first package manifest. Repeat for dependencies.
+    #[arg(long, global = true, value_name = "MANIFEST")]
+    package: Vec<PathBuf>,
+    /// Read the PostgreSQL URL from this environment variable.
+    #[arg(long, global = true)]
+    postgres_env: Option<String>,
+    /// Persist the Reactor in a private, append-only Hypercore directory.
+    #[arg(long, global = true)]
+    hypercore: Option<PathBuf>,
+    #[arg(long, global = true)]
+    no_examples: bool,
+    #[arg(long, default_value = "main", global = true)]
+    branch: String,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Start a host export, or an installed host.js using the original exporter.
+    Run(host::Run),
+    /// Open a host's Connect interface in a native window.
+    Dev(host::Dev),
+    /// Package a desktop host, its site and optional local services.
+    Build(host::Build),
+    /// List v2 project run records, including TypeScript hosts.
+    Ps(host::Control),
+    /// Ask an active Rust host to drain and quit.
+    Stop {
+        name: String,
+        #[command(flatten)]
+        control: host::Control,
+    },
+    /// Export a trusted TS host or turn an export into native and browser settings.
+    #[command(subcommand)]
+    Host(host::Command),
+    /// Build a native desktop distributable with cargo-packager.
+    Bundle(bundle::Options),
+    /// Build the Connect-compatible Rust WebAssembly worker and its browser assets.
+    Worker(worker::Options),
+    /// Build, package or inspect a browser application for Switchboard.
+    #[command(subcommand)]
+    Connect(connect::Command),
+    /// Generate a code-first model, SDK app, GraphQL server and native editor.
+    New {
+        path: PathBuf,
+        #[arg(long)]
+        sdk: Option<PathBuf>,
+        /// Start from a small note editor or a multi-user project tracker.
+        #[arg(long, value_enum, default_value = "notes")]
+        template: scaffold::Template,
+    },
+    /// Add a model, editor, subgraph or processor to a Rust project.
+    Generate(generate::Generate),
+    /// Manage the app DID, local wallet and signed Renown credentials.
+    #[command(subcommand)]
+    Identity(identity::Command),
+    /// List approved models, hosts, or installed module exports.
+    #[command(subcommand)]
+    Package(packages::Package),
+    /// Discover packages, pin npm releases and retrieve workflow pieces.
+    Registry(registry::Options),
+    /// Verify portable code-first behavior cases or serve the JSON Lines protocol.
+    Cases {
+        #[arg(required_unless_present = "stdio", conflicts_with = "stdio")]
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        stdio: bool,
+    },
+    /// Move a quiescent TypeScript operation log to a fresh Rust profile.
+    #[command(subcommand)]
+    Hypercore(hypercore::Command),
+    /// Open, migrate, recover and verify projections against a fresh replay.
+    Doctor,
+    /// Show model IDs and pinned versions.
+    Models,
+    /// Generate a typed Rust consumer of a registered code-first model.
+    Bindings(bindings::Options),
+    /// Print a model's code-first definition or generated GraphQL schema.
+    Inspect {
+        model: String,
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        sdl: bool,
+    },
+    /// Start Switchboard over the selected runtime.
+    Serve {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        connect: Option<PathBuf>,
+        #[arg(long, requires = "connect")]
+        connect_sha256: Option<String>,
+    },
+    Create {
+        model: String,
+        name: String,
+        /// Sign with a creator-only policy from the first revision.
+        #[arg(long)]
+        protected: bool,
+        /// Pin the initial model version. Defaults to the latest installed version.
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: Option<String>,
+        #[arg(long, requires = "drive")]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        folder: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        parent: Option<String>,
+        #[arg(long)]
+        deleted: bool,
+    },
+    Get {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+    },
+    /// Send an action or send a JSON array with --actions.
+    Apply {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(required_unless_present = "actions")]
+        kind: Option<String>,
+        #[arg(requires = "kind",value_parser=crate::json_arg)]
+        input: Option<Value>,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, conflicts_with = "kind",value_parser=crate::json_arg)]
+        actions: Option<Value>,
+        #[arg(long)]
+        group: bool,
+    },
+    Undo {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+    Redo {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+    History {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        effective: bool,
+    },
+    Upgrade {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        version: u32,
+    },
+    Rename {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        name: String,
+    },
+    Duplicate {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        name: String,
+    },
+    Delete {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        /// Also delete child documents with no other incoming references.
+        #[arg(long)]
+        cascade: bool,
+        /// Also follow drive/child placements, preserving files with other references.
+        #[arg(long, conflicts_with = "cascade")]
+        cascade_files: bool,
+        /// Reserve this document's slug even after deleting it.
+        #[arg(long)]
+        keep_slug: bool,
+    },
+    #[command(subcommand)]
+    Drive(Drive),
+    /// Manage document grants, access and group membership.
+    Access(access::Access),
+    /// Export a signed document archive to a new file.
+    Export {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        path: PathBuf,
+    },
+    /// Verify and import a signed document archive.
+    Import {
+        path: PathBuf,
+    },
+    /// Save a consistent store backup and the local attachment cache. Keys stay separate.
+    Backup {
+        path: PathBuf,
+    },
+    /// Restore a backup into an empty store after checking integrity and required models.
+    Restore {
+        path: PathBuf,
+    },
+    /// Sync a collection in both directions and report the durable positions.
+    Sync {
+        /// Shared /d/ link or GraphQL Reactor URL.
+        url: String,
+        /// Canonical drive ID. Inferred when a drive link is given.
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        authenticated: bool,
+        #[arg(long)]
+        audience: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        document: Vec<String>,
+        /// Include operations for this scope. Repeat to select several.
+        #[arg(long)]
+        scope: Vec<String>,
+    },
+    Channels,
+    Rebuild,
+    /// Print a short-lived Authorization header value (including Bearer).
+    Token {
+        #[arg(long)]
+        audience: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+    },
+}
+#[derive(Subcommand)]
+enum Drive {
+    Create {
+        name: String,
+        /// Restrict this drive from its first revision.
+        #[arg(long)]
+        protected: bool,
+    },
+    List {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        folder: Option<String>,
+    },
+    Mkdir {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        name: String,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        parent: Option<String>,
+    },
+    Add {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        folder: Option<String>,
+    },
+    Move {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        folder: Option<String>,
+    },
+    Rename {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        name: String,
+    },
+    Copy {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        folder: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Remove {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: String,
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long)]
+        delete_files: bool,
+    },
+}
+// Signed PHIDs are base64url. A leading minus sign can occur even in
+// the first position. Avoid interpreting a missing flag value as a slug.
+fn document_arg(value: &str) -> std::result::Result<String, String> {
+    if value.starts_with('-')
+        && !(value.len() == 43
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+    {
+        return Err("expected a document identifier".into());
+    }
+    Ok(value.to_owned())
+}
+impl Options {
+    fn config(&self) -> Result<ph_switchboard::Config> {
+        let mut settings = if let Some(path) = &self.switchboard_config {
+            ph_switchboard::Config::load(path)?
+        } else if let Some(path) = &self.config {
+            let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
+            cfg.resolve_paths(path.parent().unwrap_or(Path::new(".")));
+            ph_switchboard::Config {
+                node: cfg,
+                ..Default::default()
+            }
+        } else {
+            ph_switchboard::Config {
+                node: Config::default(),
+                ..Default::default()
+            }
+        };
+        if self.switchboard_config.is_some() || matches!(&self.command, Command::Serve { .. }) {
+            settings
+                .apply_environment(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))?;
+        }
+        self.override_config(&mut settings)?;
+        Ok(settings)
+    }
+    fn override_config(&self, settings: &mut ph_switchboard::Config) -> Result<()> {
+        let cfg = &mut settings.node;
+        if let Some(dir) = &self.data_dir {
+            cfg.data_dir = dir.clone();
+        }
+        if let Some(name) = &self.postgres_env {
+            cfg.postgres_env = Some(name.clone());
+        }
+        if let Some(path) = &self.hypercore {
+            cfg.hypercore = Some(path.clone());
+        }
+        if self.no_examples {
+            cfg.examples = false;
+        }
+        if self.memory {
+            cfg.memory = true;
+            cfg.postgres_env = None;
+            cfg.hypercore = None;
+        }
+        cfg.packages.extend(self.package.iter().cloned());
+        settings.validate()
+    }
+}
+fn print(value: &Value) -> Result<()> {
+    if !value.is_null() {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    }
+    Ok(())
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let options = Options::parse();
+    match &options.command {
+        Command::New {
+            path,
+            sdk,
+            template,
+        } => return print(&scaffold::create(path, sdk.as_deref(), *template)?),
+        Command::Generate(generate) => return print(&generate.run()?),
+        Command::Bundle(bundle) => {
+            return print(&bundle.build(&options.package, options.no_examples)?);
+        }
+        Command::Worker(worker) => return print(&worker.build()?),
+        Command::Connect(command) => return print(&command.run(&options.package)?),
+        Command::Run(run) => return run.start(&options).await,
+        Command::Dev(dev) => return dev.start(&options).await,
+        Command::Build(build) => return print(&build.build(&options)?),
+        Command::Ps(control) => return print(&json!(control.records()?.list()?)),
+        Command::Stop { name, control } => {
+            return print(
+                &control
+                    .records()?
+                    .stop(name, Duration::from_secs(60))
+                    .await?,
+            );
+        }
+        Command::Host(command) => return print(&command.run(&options.package)?),
+        Command::Package(pkg) => return print(&pkg.run().await?),
+        Command::Registry(options) => return print(&options.run().await?),
+        _ => {}
+    }
+    let mut settings = options.config()?;
+    let config = settings.node.clone();
+    match &options.command {
+        Command::Bindings(args) => return args.generate(config),
+        Command::Cases { paths, stdio } => {
+            let catalog = ph_runtime::Builder::new(config).catalog()?;
+            if *stdio {
+                return Ok(ph_model::cases::drive(&catalog.registry)?);
+            }
+            let results = paths
+                .iter()
+                .map(|path| -> Result<_> {
+                    let bytes =
+                        fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                    Ok(ph_model::cases::verify(&catalog.registry, &bytes)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return print(&json!(results));
+        }
+        Command::Identity(command) => return print(&command.run(&config)?),
+        Command::Serve {
+            port,
+            connect,
+            connect_sha256,
+        } => {
+            if let Some(bundle) = connect {
+                settings.server.connect = Some(ph_switchboard::Connect {
+                    bundle: bundle.clone(),
+                    sha256: connect_sha256.clone(),
+                });
+            }
+            if let Some(port) = port {
+                settings.server.port = *port;
+            }
+            let server = ph_switchboard::Switchboard::start(settings).await?;
+            print(&json!({"url":server.url(),"status":server.app.status()}))?;
+            let lost = server.lost();
+            let result = tokio::select! {_=lost.cancelled()=>Err(anyhow::anyhow!("writer lease lost")),s=ph_switchboard::shutdown_signal()=>s};
+            return result.and(server.stop().await);
+        }
+        Command::Models | Command::Inspect { .. } => {
+            let catalog = ph_runtime::Builder::new(config).catalog()?;
+            if let Command::Inspect {
+                model,
+                version,
+                sdl,
+            } = &options.command
+            {
+                let m = match version {
+                    Some(v) => catalog.registry.get(model, *v),
+                    None => catalog.registry.latest(model),
+                }
+                .context("model or version unavailable")?;
+                if *sdl {
+                    use ph_api::Subgraph;
+                    println!("{}", ph_api::ModelGraph::new(m)?.sdl());
+                    return Ok(());
+                }
+                return print(m.definition());
+            }
+            return print(&Value::Array(catalog.registry.iter().map(|m|json!({"type":m.id(),"version":m.version(),"name":m.definition()["model"]["name"]})).collect()));
+        }
+        Command::Restore { path } => {
+            return print(&backup::restore(config, &settings.attachments, path).await?);
+        }
+        Command::Hypercore(command) => return print(&command.run(config).await?),
+        _ => {}
+    }
+    let runtime = Runtime::open(config).await?;
+    let result = run(
+        &runtime,
+        options.command,
+        &options.branch,
+        &settings.attachments,
+    )
+    .await;
+    let closed = runtime.close().await;
+    let value = result?;
+    closed?;
+    print(&value)
+}
+fn json_arg(input: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(input)
+}
+fn action(v: Value, scope: &str) -> Result<Action> {
+    let mut action = Action::scoped(
+        v["scope"].as_str().unwrap_or(scope),
+        v["type"].as_str().context("missing action type")?,
+        v["input"].clone(),
+    );
+    if let Some(id) = v["id"].as_str() {
+        action.id = id.into();
+    }
+    if let Some(time) = v["timestampUtcMs"].as_str() {
+        action.timestamp_utc_ms = time.into();
+    }
+    action.validate()?;
+    Ok(action)
+}
+async fn run(
+    runtime: &Runtime,
+    command: Command,
+    branch: &str,
+    attachments: &ph_switchboard::Attachments,
+) -> Result<Value> {
+    let c = &runtime.client;
+    let r = c.reactor();
+    let key = |id: &str| DocumentKey::new(id, branch);
+    let sync = SyncManager::new(r.clone());
+    let drive = |id: &str| c.drive(&key(id));
+    let value = match command {
+        Command::Doctor => {
+            let verified = r.verify_projections().await?;
+            let channels = sync.channels().await?;
+            json!({"head":r.store().head().await?,"key":runtime.key.did(),"address":runtime.account.address,"verifiedDocuments":verified,"models":r.registry().iter().count(),"channels":channels.len(),"held":channels.iter().map(|c|c.holds.len()).sum::<usize>(),"drives":runtime.drives,"replayFingerprint":r.config().replay.fingerprint(),"featureFlags":ph_sdk::FeatureFlags::from(r.config().replay)})
+        }
+        Command::Create {
+            model,
+            name,
+            protected,
+            version,
+            drive: parent,
+            folder,
+        } => {
+            let doc = if let Some(parent) = parent {
+                let drive = drive(&parent);
+                if protected {
+                    drive
+                        .create_protected_at(&model, version, &name, folder.as_deref())
+                        .await?
+                } else {
+                    drive
+                        .create_at(&model, version, &name, folder.as_deref())
+                        .await?
+                }
+            } else {
+                let options = Creation {
+                    name,
+                    branch: branch.into(),
+                    ..Default::default()
+                };
+                let write = if protected {
+                    c.create_protected_at(&model, version, options).await?
+                } else {
+                    c.create_at(&model, version, options).await?
+                };
+                write.document().await?
+            };
+            doc.as_ph_document()
+        }
+        Command::Access(access) => access.run(c, branch).await?,
+        Command::Get { id } => c.read().require(&key(&id)).await?.as_ph_document(),
+        Command::List {
+            model,
+            parent,
+            deleted,
+        } => json!(
+            c.read()
+                .find(&Filter {
+                    document_type: model,
+                    branch: Some(branch.into()),
+                    parent_id: parent,
+                    include_deleted: deleted,
+                    ..Default::default()
+                })
+                .await?
+                .into_iter()
+                .map(|d| d.as_ph_document()["header"].clone())
+                .collect::<Vec<_>>()
+        ),
+        Command::Apply {
+            id,
+            kind,
+            input,
+            scope,
+            actions,
+            group,
+        } => {
+            let actions = if let Some(actions) = actions {
+                actions
+                    .as_array()
+                    .context("expected an array of actions")?
+                    .iter()
+                    .cloned()
+                    .map(|v| action(v, &scope))
+                    .collect::<Result<_>>()?
+            } else {
+                vec![Action::scoped(
+                    &scope,
+                    &kind.context("missing action type")?,
+                    input.unwrap_or_else(|| json!({})),
+                )]
+            };
+            let handle = if group {
+                c.group(&key(&id), actions).await?
+            } else {
+                c.execute(&key(&id), actions).await?
+            };
+            handle.document().await?.as_ph_document()
+        }
+        Command::Undo { id, scope } => c.undo(&key(&id), &scope).await?.as_ph_document(),
+        Command::Redo { id, scope } => c.redo(&key(&id), &scope).await?.as_ph_document(),
+        Command::History {
+            id,
+            scope,
+            effective,
+        } => json!(
+            c.read()
+                .operations(
+                    &key(&id),
+                    &OperationFilter {
+                        scopes: scope.map(|s| vec![s]),
+                        effective,
+                        ..Default::default()
+                    }
+                )
+                .await?
+        ),
+        Command::Upgrade { id, version } => c.upgrade(&key(&id), version).await?.as_ph_document(),
+        Command::Rename { id, name } => c.rename(&key(&id), &name).await?.as_ph_document(),
+        Command::Duplicate { id, name } => c.duplicate(&key(&id), &name).await?.as_ph_document(),
+        Command::Delete {
+            id,
+            cascade,
+            cascade_files,
+            keep_slug,
+        } => {
+            let mode = if cascade_files {
+                Propagation::CascadeFiles
+            } else if cascade {
+                Propagation::Cascade
+            } else {
+                Propagation::Orphan
+            };
+            json!({"deleted":c.delete_with_options(&key(&id),mode,keep_slug).await?})
+        }
+        Command::Drive(cmd) => match cmd {
+            Drive::Create { name, protected } => {
+                let options = Creation {
+                    name,
+                    branch: branch.into(),
+                    ..Default::default()
+                };
+                let model = ph_sdk::system_models::DRIVE;
+                let write = if protected {
+                    c.create_protected(model, options).await?
+                } else {
+                    c.create(model, options).await?
+                };
+                write.document().await?.as_ph_document()
+            }
+            Drive::List { drive: id, folder } => json!(
+                drive(&id)
+                    .listing()
+                    .await?
+                    .list(folder.as_deref().map(Some), None)
+            ),
+            Drive::Mkdir {
+                drive: id,
+                name,
+                parent,
+            } => json!(drive(&id).mkdir(&name, parent.as_deref()).await?),
+            Drive::Add {
+                drive: parent,
+                id,
+                folder,
+            } => json!(
+                drive(&parent)
+                    .add(&c.read().require(&key(&id)).await?, folder.as_deref())
+                    .await?
+            ),
+            Drive::Move {
+                drive: parent,
+                id,
+                folder,
+            } => json!(drive(&parent).move_node(&id, folder.as_deref()).await?),
+            Drive::Rename {
+                drive: parent,
+                id,
+                name,
+            } => json!(drive(&parent).rename(&id, &name).await?),
+            Drive::Copy {
+                drive: parent,
+                id,
+                folder,
+                name,
+            } => json!(
+                drive(&parent)
+                    .copy(&id, folder.as_deref(), name.as_deref())
+                    .await?
+            ),
+            Drive::Remove {
+                drive: parent,
+                id,
+                delete_files,
+            } => json!({"removed":drive(&parent).remove(&id,delete_files).await?}),
+        },
+        Command::Export { id, path } => {
+            let data = c.export(&key(&id)).await?.encode()?;
+            backup::write(&path, &data)?;
+            json!({"path":path,"bytes":data.len()})
+        }
+        Command::Import { path } => {
+            ensure!(
+                fs::metadata(&path)?.len() <= ph_sdk::MAX_ARCHIVE_BYTES,
+                "archive too large"
+            );
+            c.import_bytes(&fs::read(path)?).await?.as_ph_document()
+        }
+        Command::Sync {
+            url,
+            drive,
+            channel,
+            authenticated,
+            audience,
+            timeout,
+            document,
+            scope,
+        } => {
+            sync.recover().await?;
+            let target = Peer {
+                authenticated,
+                audience,
+                ..Peer::new("", &url, drive.as_deref().unwrap_or_default())
+            }
+            .resolve_link(runtime)
+            .await?;
+            let url = &target.url;
+            let drive = &target.drive;
+            let name = channel.unwrap_or_else(|| {
+                format!(
+                    "cli-{}",
+                    &ph_packages::sha256(
+                        format!(
+                            "{}\n{url}\n{drive}\n{branch}\n{document:?}{}",
+                            runtime.key.did(),
+                            if scope.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n{scope:?}")
+                            }
+                        )
+                        .as_bytes()
+                    )[..24]
+                )
+            });
+            let peer = Peer {
+                branch: branch.into(),
+                id: name.clone(),
+                documents: document,
+                scopes: scope,
+                ..target
+            };
+            let content = attachments
+                .enabled
+                .then(|| attachments.service(runtime))
+                .transpose()?;
+            let result = peer
+                .session(runtime, &sync, content.as_ref())?
+                .sync(Duration::from_secs(timeout))
+                .await?;
+            json!({"channel":name,"result":result})
+        }
+        Command::Channels => json!(sync.channels().await?),
+        Command::Token { seconds, audience } => {
+            json!({"token":runtime.bearer(seconds,audience.as_deref())?})
+        }
+        Command::Backup { path } => backup::save(runtime, attachments, &path).await?,
+        Command::Rebuild => json!({"rebuilt":r.rebuild_all().await?}),
+        _ => anyhow::bail!("command requires a different runtime"),
+    };
+    Ok(value)
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::*;
+    #[test]
+    fn phids_with_leading_minus_work_as_options_and_positionals() {
+        let drive = "-6B3PlG-wLmnNsnTl9uyx_mDEXP3hC-tvfOM7ZR_pQk";
+        let id = "--B3PlG-wLmnNsnTl9uyx_mDEXP3hC-tvfOM7ZR_pQk";
+        for args in [
+            vec![
+                "ph",
+                "create",
+                "lab/sprint",
+                "Field notes",
+                "--drive",
+                drive,
+            ],
+            vec!["ph", "get", id],
+            vec!["ph", "apply", drive, "SET_NAME", "{}"],
+            vec!["ph", "drive", "move", drive, id, "--folder", drive],
+            vec!["ph", "access", id, "show"],
+            vec![
+                "ph",
+                "sync",
+                "https://example.test/graphql/r",
+                drive,
+                "--document",
+                id,
+            ],
+            vec!["ph", "history", "--effective", "notes"],
+        ] {
+            Options::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        assert!(
+            Options::try_parse_from(["ph", "create", "lab/sprint", "n", "--drive", "--protected"])
+                .is_err()
+        );
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "ph-codegen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ph-model = { path = "../ph-model", features = ["binding"] }
+serde_json.workspace = true
+heck = "0.5"
+syn = {version="2",features=["full"]}
+quote = "1"
+proc-macro2 = "1"
+prettyplease = "0.2.37"
+
+[dev-dependencies]
+ph-sprint-example = { path="../ph-sprint-example" }

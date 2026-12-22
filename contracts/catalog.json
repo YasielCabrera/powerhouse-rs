@@ -1,0 +1,50 @@
+{
+  "format": "powerhouse.contract-set/1",
+  "version": "1.0.0-rc.1",
+  "reference": {
+    "package": "@powerhousedao/reactor",
+    "version": "6.3.0-dev.30",
+    "source": "9d50bea2271f1350df2ad9ae87afeef76e9be629"
+  },
+  "protocols": {
+    "definition": 1,
+    "identity": "derived-v1",
+    "serialization": "canonical-v1",
+    "scalarCoercion": "catalog-v1",
+    "base-reducer": 3,
+    "signature": 2
+  },
+  "profiles": {
+    "model": {
+      "roles": ["model"],
+      "rules": ["MODEL-OPEN-01", "MODEL-REDUCE-01", "MODEL-FAIL-01", "MODEL-UPGRADE-01", "MODEL-DISPATCH-01"],
+      "cases": [
+        { "path": "models/ledger.json", "name": "ledger-reducer-1", "steps": 8 },
+        { "path": "models/quota.json", "name": "quota-1-to-2", "steps": 8 },
+        { "path": "models/sprint.json", "name": "sprint-1", "steps": 9 }
+      ]
+    },
+    "history": {
+      "roles": ["history"],
+      "rules": ["SYNC-ACK-01", "SIG-02"],
+      "case": "ledger-01",
+      "schedules": ["graceful", "crash"],
+      "steps": 12
+    },
+    "live": {
+      "roles": ["client", "server"],
+      "rules": ["live.bootstrap","live.disconnected","live.isolation","live.reopen","live.lost-reply","live.recovery","live.progress","live.late-join"],
+      "case": "offline-edit-lost-reply",
+      "schedule": "crash",
+      "steps": 6
+    }
+  },
+  "inputs": {
+    "models/ledger.json": "5d7a03b5d3049b6689e9ba68f9981fdcccc23839376c985ac2638a6b7d308d17",
+    "models/quota.json": "9f1bcd6b872db0ea75da7dac5bcafed9eaa22f9a06122aaddd5b06e5a69843f7",
+    "models/sprint.json": "5abad8b2923bfa1caf15894af9d3f5415515a3e8827ae2a4632dc2c278d579c7",
+    "definitions/quota.json": "dcf716fc21c6e20ef90d96f88005114f04ea4f93a26810474530fa31cb6e0264",
+    "v1/manifest.json": "6b1bc7c5d2e6067f31d30a0b6d52f15d826d488827f6ac1b835ab811182fab19",
+    "live/case.json": "72450c4019b4239ca4e28a965c53868f203059eba67ee7e94c275144bd25e97c"
+  }
+}

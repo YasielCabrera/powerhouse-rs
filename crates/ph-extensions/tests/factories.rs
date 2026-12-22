@@ -1,0 +1,152 @@
+use anyhow::Result;
+use ph_api::{Host, Identity};
+use ph_extensions::{Node, NodeOptions, NodeProcessor, PackageEntry, Runner, Value, json};
+use ph_sdk::{Action, Client, Reactor, system_models};
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+async fn open(reactor: &Reactor, output: &Path) -> Result<(Runner, Node)> {
+    let options = NodeOptions {
+        project_root: root(),
+        inherit_stderr: true,
+        ..Default::default()
+    };
+    let entry = PackageEntry::trusted(
+        "./interop/processor.ts",
+        "processorFactory",
+        "processor",
+        json!({"allowDispatch":true,"config":{"output":output}}),
+    );
+    let processor = NodeProcessor::open(entry, options)
+        .await?
+        .with_host(Host::open(reactor.clone()), Identity::default())
+        .await?;
+    let node = processor.node();
+    Ok((Runner::new(reactor.clone(), processor)?, node))
+}
+fn events(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+fn goals(rows: &[Value], mode: &str) -> Vec<Value> {
+    rows.iter()
+        .filter(|r| r["event"] == "SET_GOAL" && r["mode"] == mode)
+        .map(|r| r["goal"].clone())
+        .collect()
+}
+fn set(goal: &str) -> Action {
+    Action::new("SET_GOAL", json!({"goal":goal}))
+}
+
+#[tokio::test]
+async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let output = tmp.path().join("log.jsonl");
+    let mut registry = ph_examples::registry()?;
+    system_models::register(&mut registry)?;
+    let reactor = Reactor::memory(registry)?;
+    let client = Client::new(reactor.clone());
+    let drive = client.create_named(system_models::DRIVE, "Team").await?;
+    let file = client
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Board", None)
+        .await?;
+    let other = client.create_named(ph_examples::SPRINT, "Outside").await?;
+    client.apply(&other.key(), set("unrelated")).await?;
+    client.apply(&file.key(), set("first")).await?;
+    client.apply(&file.key(), set("last")).await?;
+    let (runner, node) = open(&reactor, &output).await?;
+    runner.catch_up().await?;
+    let log = events(&output);
+    assert_eq!(goals(&log, "exact"), ["first", "last"]);
+    assert_eq!(goals(&log, "latest"), ["last", "last"]);
+    assert_eq!(goals(&log, "collapse"), ["last"]);
+    assert_eq!(goals(&log, "operations"), [Value::Null, Value::Null]);
+    assert!(goals(&log, "current").is_empty());
+    assert_eq!(log.iter().filter(|v| v["event"] == "open").count(), 1);
+    client.apply(&file.key(), set("mirror")).await?;
+    runner.catch_up().await?;
+    assert_eq!(
+        client.read().require(&file.key()).await?.state["global"]["tasks"][0]["id"],
+        "mirror"
+    );
+    assert_eq!(
+        goals(&events(&output), "operations").last().unwrap(),
+        "mirror"
+    );
+    node.close().await?;
+    assert_eq!(
+        events(&output)
+            .iter()
+            .filter(|v| v["event"] == "close")
+            .count(),
+        5
+    );
+    client.apply(&file.key(), set("offline")).await?;
+    let (runner, node) = open(&reactor, &output).await?;
+    runner.catch_up().await?;
+    assert_eq!(goals(&events(&output), "current"), ["mirror", "offline"]);
+    // Existing file histories are delivered when the file is linked later.
+    client.drive(&drive.key()).add(&other, None).await?;
+    runner.catch_up().await?;
+    assert_eq!(
+        goals(&events(&output), "exact").last().unwrap(),
+        "unrelated"
+    );
+    assert_eq!(goals(&events(&output), "current"), ["mirror", "offline"]);
+    let head = runner.checkpoint().await?.ordinal;
+    runner.reset().await?;
+    assert_eq!(
+        events(&output)
+            .iter()
+            .filter(|v| v["event"] == "clear")
+            .count(),
+        1
+    );
+    assert_eq!(runner.checkpoint().await?.ordinal, 0);
+    assert_eq!(runner.catch_up().await?.ordinal, head);
+    node.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn install_on_empty_reactor_keeps_the_original_current_boundary() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let output = tmp.path().join("log.jsonl");
+    let mut registry = ph_examples::registry()?;
+    system_models::register(&mut registry)?;
+    let reactor = Reactor::memory(registry)?;
+    let (runner, node) = open(&reactor, &output).await?;
+    assert_eq!(runner.catch_up().await?.ordinal, 0);
+    node.close().await?;
+    let client = Client::new(reactor.clone());
+    let drive = client.create_named(system_models::DRIVE, "Offline").await?;
+    let file = client
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Flight", None)
+        .await?;
+    client.apply(&file.key(), set("first edit")).await?;
+    let (runner, node) = open(&reactor, &output).await?;
+    runner.catch_up().await?;
+    assert_eq!(goals(&events(&output), "current"), ["first edit"]);
+    node.close().await?;
+    let (runner, node) = open(&reactor, &output).await?;
+    runner.reset().await?;
+    assert_eq!(
+        events(&output)
+            .iter()
+            .filter(|v| v["event"] == "clear")
+            .count(),
+        1
+    );
+    node.close().await?;
+    Ok(())
+}

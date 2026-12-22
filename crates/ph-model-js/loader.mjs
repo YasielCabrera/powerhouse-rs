@@ -1,0 +1,190 @@
+// Evaluated as an ES module in the caller's project. Only RPC may use stdout.
+import {
+  createRequire,
+  registerHooks,
+  stripTypeScriptTypes,
+} from "node:module";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isAbsolute, join, sep, relative } from "node:path";
+import { existsSync, readFileSync, statSync, realpathSync } from "node:fs";
+
+const output = process.stdout.write.bind(process.stdout);
+process.stdout.write = process.stderr.write.bind(process.stderr);
+console.log = console.info = console.debug = console.error;
+const barePackage = /^(?:@[^/:]+\/)?[^/:]+$/;
+
+function directoryEntry(path, models) {
+  const packageJson = join(path, "package.json");
+  const manifest = existsSync(packageJson)
+    ? JSON.parse(readFileSync(packageJson, "utf8"))
+    : {};
+  function select(entry) {
+    if (typeof entry === "string") return entry;
+    for (const condition of ["node", "import", "default", "require"]) {
+      if (entry?.[condition]) return select(entry[condition]);
+    }
+  }
+  const entry =
+    (models && select(manifest.exports?.["./document-models"])) ||
+    select(manifest.exports?.["."] ?? manifest.exports) ||
+    manifest.module ||
+    manifest.main;
+  if (entry) return pathToFileURL(join(path, entry)).href;
+  for (const name of models ? ["document-models/index", "index"] : ["index"]) {
+    for (const extension of [".js", ".mjs", ".ts", ".mts", ".cjs"]) {
+      const file = join(path, name + extension);
+      if (existsSync(file)) return pathToFileURL(file).href;
+    }
+  }
+  throw invalid(`No entrypoint in ${path}`);
+}
+
+function resolveEntry(specifier, models) {
+  if (!specifier) throw invalid("Missing package specifier");
+  if (specifier.startsWith("file:")) specifier = fileURLToPath(specifier);
+  if (
+    isAbsolute(specifier) ||
+    specifier.startsWith(".") ||
+    existsSync(specifier)
+  ) {
+    return statSync(specifier).isDirectory()
+      ? directoryEntry(specifier, models)
+      : pathToFileURL(specifier).href;
+  }
+  if (specifier.includes(":"))
+    throw invalid("Expected a local file or an npm name");
+  if (models && barePackage.test(specifier)) {
+    try {
+      const entry = import.meta.resolve(specifier + "/document-models");
+      if (existsSync(fileURLToPath(entry))) return entry;
+    } catch (error) {
+      if (
+        error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED" &&
+        error.code !== "ERR_MODULE_NOT_FOUND"
+      )
+        throw error;
+    }
+  }
+  return import.meta.resolve(specifier);
+}
+
+// Node does not strip types inside node_modules. Support source packages and
+// tsc-style .js specifiers without precompiling the package or writing files.
+function installSourceLoader(entry, approvedSources) {
+  const approved =
+    approvedSources &&
+    new Set(approvedSources.map((path) => realpathSync(path)));
+  const root = realpathSync(process.cwd());
+  // The host includes this directory only for a fully verified format-2
+  // dependency tree. Refuse accidental resolution from an ancestor project.
+  const standalone = approved?.has(join(root, "node_modules"));
+  function verifySource(url) {
+    if (!approved || !url.startsWith("file:")) return;
+    const path = realpathSync(fileURLToPath(url));
+    if (approved.has(path)) return;
+    const rel = relative(root, path);
+    const outside = isAbsolute(rel) || rel.startsWith(".." + sep);
+    if (standalone && (outside || !rel.startsWith("node_modules" + sep))) {
+      throw invalid("Module outside the standalone dependency tree: " + rel);
+    }
+    // Package manager dependencies use the application's trusted npm tree.
+    // Every local source file, including dynamic imports, must be declared.
+    if (!(outside ? path : rel).split(sep).includes("node_modules")) {
+      throw invalid("Unapproved local module " + rel);
+    }
+  }
+  let runtimePath;
+  for (const base of [entry, import.meta.url]) {
+    try {
+      runtimePath = import.meta.resolve("document-model", base);
+      break;
+    } catch (error) {
+      if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
+    }
+  }
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier === "document-model" ||
+          specifier === "document-model/scalars") &&
+        runtimePath
+      ) {
+        try {
+          return nextResolve(specifier, context);
+        } catch (error) {
+          if (error.code !== "ERR_MODULE_NOT_FOUND") throw error;
+          return {
+            url:
+              specifier === "document-model"
+                ? runtimePath
+                : import.meta.resolve(specifier, runtimePath),
+            shortCircuit: true,
+          };
+        }
+      }
+      if (
+        context.parentURL?.startsWith("file:") &&
+        specifier.startsWith(".") &&
+        /\.(?:m|c)?js$/.test(specifier)
+      ) {
+        const file = fileURLToPath(new URL(specifier, context.parentURL));
+        if (!existsSync(file)) {
+          for (const source of [
+            file.slice(0, -2) + "ts",
+            file.slice(0, -2) + "tsx",
+          ]) {
+            if (existsSync(source))
+              return { url: pathToFileURL(source).href, shortCircuit: true };
+          }
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      verifySource(url);
+      if (!url.startsWith("file:") || !/\.(?:[mc]?ts|tsx|jsx)$/.test(url))
+        return nextLoad(url, context);
+      const text = readFileSync(fileURLToPath(url), "utf8");
+      const jsx = url.endsWith("x");
+      const source = jsx
+        ? createRequire(import.meta.url)("esbuild").transformSync(text, {
+            format: "esm",
+            jsx: "automatic",
+            loader: url.endsWith(".tsx") ? "tsx" : "jsx",
+          }).code
+        : stripTypeScriptTypes(text, { mode: "transform", sourceUrl: url });
+      return {
+        format: url.endsWith(".cts") ? "commonjs" : "module",
+        source,
+        shortCircuit: true,
+      };
+    },
+  });
+  return runtimePath;
+}
+
+function describeExports(namespace) {
+  const entries = new Map(Object.entries(namespace));
+  // Node infers a subset of CommonJS named exports statically. Match named
+  // lookup on the runtime's actual module.exports object as well.
+  const cjs = namespace["module.exports"];
+  if (
+    cjs &&
+    cjs === namespace.default &&
+    typeof cjs === "object" &&
+    !Array.isArray(cjs)
+  ) {
+    for (const [name, value] of Object.entries(cjs))
+      if (!entries.has(name)) entries.set(name, value);
+  }
+  return Array.from(entries, ([name, value]) => ({
+    name,
+    kind: Array.isArray(value)
+      ? "array"
+      : value === null
+        ? "null"
+        : typeof value,
+    length: Array.isArray(value) ? value.length : null,
+  }));
+}

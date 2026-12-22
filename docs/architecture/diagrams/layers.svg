@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="506" viewBox="0 0 510 253" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">Application binaries compose SDK and API adapters. Sync calls Reactor ingestion and follows committed changes. The Reactor depends on pure history, model and policy code plus storage interfaces. Database and model adapters implement those interfaces.</title>
+  <rect x="0" y="0" width="510" height="253" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <text x="1" y="10" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="153.969" lengthAdjust="spacingAndGlyphs" fill="#007568">APPLICATIONS ASSEMBLE THE PIECES</text>
+  <rect x="1" y="20" width="158" height="36" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="80" y="35.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="78.726" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Native app + CLI</text>
+  <text x="80" y="48" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="8.9" textLength="40.842" lengthAdjust="spacingAndGlyphs" fill="#49636E">SDK client</text>
+  <polyline points="80,56 80,64" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <rect x="176" y="20" width="158" height="36" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="255" y="35.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="61.459" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Switchboard</text>
+  <text x="255" y="48" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="8.9" textLength="76.709" lengthAdjust="spacingAndGlyphs" fill="#49636E">HTTP and GraphQL</text>
+  <polyline points="255,56 255,64" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <rect x="351" y="20" width="158" height="36" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="430" y="35.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="78.005" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Connect worker</text>
+  <text x="430" y="48" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="8.9" textLength="86.437" lengthAdjust="spacingAndGlyphs" fill="#49636E">Optional Wasm target</text>
+  <polyline points="430,56 430,64" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="80,64 430,64" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="165,64 165,71" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polygon points="165,71 166.829,68.016 163.171,68.016" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <polyline points="428,64 428,71" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polygon points="428,71 429.829,68.016 426.171,68.016" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="1" y="73" width="329" height="38" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="165.5" y="89.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="63.558" lengthAdjust="spacingAndGlyphs" fill="#325489">SDK and API</text>
+  <text x="165.5" y="102" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.1" textLength="86.978" lengthAdjust="spacingAndGlyphs" fill="#325489">Read, write, subscribe</text>
+  <rect x="348" y="73" width="161" height="38" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="428.5" y="89.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="73.931" lengthAdjust="spacingAndGlyphs" fill="#325489">Sync + channel</text>
+  <text x="428.5" y="102" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.1" textLength="72.973" lengthAdjust="spacingAndGlyphs" fill="#325489">Request and serve</text>
+  <polyline points="165,111 165,127" fill="none" stroke="#007568" stroke-width="1.25"/>
+  <polygon points="165,127 167.091,123.59 162.909,123.59" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <polyline points="428,111 428,127" fill="none" stroke="#007568" stroke-width="1.25"/>
+  <polygon points="428,127 430.091,123.59 425.909,123.59" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <rect x="1" y="129" width="508" height="37" rx="6" fill="#123846" stroke="#123846" stroke-width="0.8"/>
+  <text x="255" y="144.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11.3" textLength="40.985" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Reactor</text>
+  <text x="255" y="157.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.6" textLength="248.774" lengthAdjust="spacingAndGlyphs" fill="#D1E5E8">Jobs, decisions, atomic commit, projections and change feed</text>
+  <polyline points="80,166 80,181" fill="none" stroke="#007568" stroke-width="1.2"/>
+  <polygon points="80,181 81.986,177.76 78.014,177.76" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <polyline points="255,166 255,181" fill="none" stroke="#007568" stroke-width="1.2"/>
+  <polygon points="255,181 256.986,177.76 253.014,177.76" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <polyline points="430,166 430,181" fill="none" stroke="#007568" stroke-width="1.2"/>
+  <polygon points="430,181 431.986,177.76 428.014,177.76" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <rect x="1" y="183" width="158" height="39" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="80" y="199.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.8" textLength="50.004" lengthAdjust="spacingAndGlyphs" fill="#00594F">Pure rules</text>
+  <text x="80" y="212.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="86.36" lengthAdjust="spacingAndGlyphs" fill="#00594F">History, policy, drives</text>
+  <rect x="176" y="183" width="158" height="39" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="255" y="199.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.8" textLength="83.311" lengthAdjust="spacingAndGlyphs" fill="#00594F">Model interfaces</text>
+  <text x="255" y="212.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="107.226" lengthAdjust="spacingAndGlyphs" fill="#00594F">Types, validators, reducers</text>
+  <rect x="351" y="183" width="158" height="39" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="430" y="199.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.8" textLength="89.932" lengthAdjust="spacingAndGlyphs" fill="#00594F">Storage interfaces</text>
+  <text x="430" y="212.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="109.204" lengthAdjust="spacingAndGlyphs" fill="#00594F">Transactions + checkpoints</text>
+  <text x="80" y="242" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.4" textLength="98.893" lengthAdjust="spacingAndGlyphs" fill="#49636E">Wire values and signing</text>
+  <text x="255" y="242" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.4" textLength="80.925" lengthAdjust="spacingAndGlyphs" fill="#49636E">Native, JS or Wasm</text>
+  <text x="430" y="242" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.4" textLength="92.99" lengthAdjust="spacingAndGlyphs" fill="#49636E">SQLite, PG or browser</text>
+</svg>

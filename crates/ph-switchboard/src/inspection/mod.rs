@@ -1,0 +1,235 @@
+//! Read-side inspection for callers and separate, opt-in controls for operators.
+mod admin;
+mod keyframes;
+mod memory;
+use crate::Config;
+pub(super) use admin::Admin;
+use anyhow::{Context, Result, bail, ensure};
+use ph_api::{FieldRequest, Host, RequestContext, Subgraph, Value, async_trait, json};
+use ph_attachments::{Service, TransferMode};
+use ph_extensions::{Monitor, Runner};
+use ph_inspector as report;
+use ph_sdk::DocumentKey;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(super) struct Inspector {
+    host: Host,
+    runners: Vec<Runner>,
+    monitor: Monitor,
+    managed: crate::packages::Packages,
+    pub memory: memory::Memory,
+    pub(super) keyframes: keyframes::Service,
+    cache: Option<Service>,
+    peers: Vec<String>,
+    kind: &'static str,
+    facts: Value,
+    limits: Arc<Mutex<BTreeMap<String, (Instant, u32)>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    let v = args[key]
+        .as_str()
+        .context("BAD_USER_INPUT: missing argument")?;
+    ph_wire::validate_name(v)?;
+    Ok(v)
+}
+impl Inspector {
+    pub(super) fn new(
+        config: &Config,
+        workflows: bool,
+        host: &Host,
+        runners: &[Runner],
+        cache: Option<Service>,
+        monitor: Monitor,
+        managed: crate::packages::Packages,
+    ) -> Self {
+        let (engine, storage) = if config.node.memory {
+            ("memory", "memory")
+        } else if config.node.postgres_env.is_some() {
+            ("postgres", "server")
+        } else if config.node.hypercore.is_some() {
+            ("hypercore", "path")
+        } else {
+            ("sqlite", "path")
+        };
+        let facts = report::facts(
+            engine,
+            storage,
+            !config.node.memory,
+            workflows,
+            false,
+            false,
+            ["graphql".to_owned()],
+        );
+        let kind = if config.attachments.bucket.is_some() {
+            "s3"
+        } else if config.node.memory && config.attachments.directory.is_none() {
+            "memory"
+        } else {
+            "filesystem"
+        };
+        let peers = config
+            .peers
+            .iter()
+            .filter(|p| p.attachments != TransferMode::Off && p.branch == "main")
+            .map(|p| p.id.clone())
+            .collect();
+        Self {
+            host: host.clone(),
+            runners: runners.to_vec(),
+            monitor,
+            keyframes: keyframes::Service::new(host.reactor.clone(), managed.priority().clone()),
+            managed,
+            memory: memory::Memory::new(config, host.reactor.clone()),
+            facts,
+            cache,
+            kind,
+            peers,
+            limits: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        }
+    }
+
+    fn limit(&self, ctx: &RequestContext) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        let permit = self
+            .slots
+            .try_acquire()
+            .context("RATE_LIMITED: busy checking integrity")?;
+        let user = ctx
+            .subject
+            .address
+            .as_deref()
+            .unwrap_or("anonymous")
+            .to_ascii_lowercase();
+        let mut limits = self.limits.lock().unwrap_or_else(|e| e.into_inner());
+        limits.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(60));
+        ensure!(
+            limits.contains_key(&user) || limits.len() < 4096,
+            "RATE_LIMITED"
+        );
+        let (_, count) = limits.entry(user).or_insert((Instant::now(), 0));
+        ensure!(*count < 20, "RATE_LIMITED: too many integrity checks");
+        *count += 1;
+        Ok(permit)
+    }
+    fn runners(&self) -> Vec<Runner> {
+        self.runners
+            .iter()
+            .cloned()
+            .chain(self.managed.runners())
+            .collect()
+    }
+    async fn processors(&self, field: &str) -> Result<Value> {
+        let head = self.host.reactor.store().head().await?;
+        let mut status = self.monitor.status();
+        status.extend(self.managed.workers());
+        ph_extensions::inspect_processors(field, "host", head, &self.runners(), |name| {
+            status
+                .get(name)
+                .is_some_and(|s| !s.running && s.failures > 0)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl Subgraph for Inspector {
+    fn name(&self) -> &str {
+        "inspection"
+    }
+    fn sdl(&self) -> &str {
+        ph_api::INSPECTION_SDL
+    }
+    fn custom_field(&self, ty: &str, _: &str) -> bool {
+        ty == "ReactorInspection"
+    }
+    async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value> {
+        ctx.valid()?;
+        let field = request.field.as_str();
+        let args = &request.arguments;
+        let r = &self.host.reactor;
+        match field {
+            "inspection" => return Ok(json!({})),
+            "info" => {
+                let mut facts = self.facts.clone();
+                if ctx.is_operator()? {
+                    facts["access"] = json!({"admin":true,"sql":false})
+                }
+                return Ok(facts);
+            }
+            "documentModels" => return Ok(report::models(ctx.models())),
+            "loadsModelsOnDemand" => return Ok(json!(false)),
+            "drives" => {
+                return report::drives(
+                    ctx.find(&report::drive_filter()).await?,
+                    &args["cursor"],
+                    &args["limit"],
+                );
+            }
+            "driveIntegrity" => {
+                let _slot = self.limit(ctx)?;
+                let key = DocumentKey::new(text(args, "driveId")?, text(args, "branch")?);
+                let drive = ctx.require(&key).await?;
+                return report::integrity(
+                    &drive,
+                    ctx.models(),
+                    |k| async move { ctx.get(&k).await },
+                )
+                .await;
+            }
+            _ => ensure!(ctx.is_operator()?, "FORBIDDEN"),
+        }
+        match field {
+            "queueState" => Ok(json!(r.queue_state().await?)),
+            "validateDocument" => {
+                let _slot = self.limit(ctx)?;
+                let key = DocumentKey::new(
+                    text(args, "documentId")?,
+                    args["branch"].as_str().unwrap_or("main"),
+                );
+                ctx.require(&key).await?;
+                Ok(json!(r.validate_document(&key).await?))
+            }
+            "storageHealth" => Ok(report::storage_health(r).await),
+            "attachmentInfo" => {
+                let Some(cache) = &self.cache else {
+                    return Ok(report::no_attachments());
+                };
+                let mut status = self.monitor.status();
+                status.extend(self.managed.workers());
+                let running = self
+                    .peers
+                    .iter()
+                    .any(|id| status.get(id).is_some_and(|s| s.running));
+                cache
+                    .inspection(self.kind, !self.peers.is_empty(), running)
+                    .await
+            }
+            "processors" | "processorTiming" | "catchUpStatus" => self.processors(field).await,
+            "catchUpPriority" => Ok(self.managed.priority().status()),
+            "memoryTelemetry" => self.memory.read(args),
+            "remotes" | "remote" | "deadLetters" => {
+                let now = r.store().now_ms().await? as i64;
+                let channels = self.host.sync.channels().await?;
+                if field == "remotes" {
+                    return Ok(Value::Array(
+                        channels.iter().map(|c| report::remote(c, now)).collect(),
+                    ));
+                }
+                let ch = report::select(&channels, text(args, "remoteName")?)?;
+                if field == "remote" {
+                    Ok(report::remote(ch, now))
+                } else {
+                    report::dead_letters(ch, &args["cursor"], &args["limit"])
+                }
+            }
+            _ => bail!("UnsupportedInspectorMethod"),
+        }
+    }
+}

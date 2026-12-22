@@ -1,0 +1,17 @@
+[package]
+name = "ph-sprint-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[example]]
+name = "board_model"
+path = "examples/board.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+ph-model = { path = "../ph-model" }
+serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,207 @@
+//! Embedded Powerhouse desktop with a native editor API.
+pub use eframe::{self, egui};
+pub use egui_phosphor::regular as icons;
+pub use ph_sdk as sdk;
+pub use smoke::capture as save_frame;
+pub use smoke::drive_test_input;
+pub mod account;
+mod dialogs;
+mod editor;
+mod editor_bridge;
+mod editor_files;
+#[doc(hidden)]
+pub use editor_bridge::EditorQuery;
+mod launch;
+pub use launch::{launch, resource_directory};
+#[cfg(feature = "embedded")]
+mod services;
+mod session;
+#[cfg(feature = "webview")]
+pub mod window;
+#[cfg(feature = "embedded")]
+pub use {ph_switchboard as switchboard, services::GraphClient};
+pub mod sharing;
+mod shell;
+mod smoke;
+pub mod theme;
+mod web;
+pub mod workspace;
+use anyhow::{Context, Result};
+pub use editor::{Editor, EditorContext};
+pub use ph_runtime::{self as runtime, Config};
+pub use session::{Commands, ModelInfo, Session, Update};
+use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
+pub use workspace::{Command, Workspace};
+
+type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
+
+/// Native application composition. Construction and registration are
+/// synchronous. The event loop must be started on the process main thread.
+pub struct Desktop {
+    #[cfg(feature = "embedded")]
+    services: Option<services::Configure>,
+    pub runtime: runtime::Builder,
+    title: String,
+    editors: BTreeMap<String, EditorFactory>,
+    demo: bool,
+    smoke: Option<PathBuf>,
+    smoke_sharing: bool,
+    initial_size: [f32; 2],
+}
+impl Desktop {
+    pub fn new(config: Config) -> Self {
+        Self {
+            #[cfg(feature = "embedded")]
+            services: None,
+            runtime: runtime::Builder::new(config),
+            title: "Powerhouse".into(),
+            editors: BTreeMap::new(),
+            demo: false,
+            smoke: None,
+            smoke_sharing: false,
+            initial_size: [1200., 780.],
+        }
+        .editor(editor::SprintEditor::default)
+        .editor(editor::LedgerEditor::default)
+        .editor(|| editor::FileEditor)
+    }
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+    pub fn window_size(mut self, width: f32, height: f32) -> Self {
+        self.initial_size = [width, height];
+        self
+    }
+    pub fn demo(mut self, enabled: bool) -> Self {
+        self.demo = enabled;
+        self
+    }
+    /// Add a Switchboard on the desktop's existing Reactor. The factory
+    /// runs on open and whenever the user changes the active account.
+    #[cfg(feature = "embedded")]
+    pub fn embedded(
+        mut self,
+        configure: impl Fn(&runtime::Runtime) -> Result<switchboard::Builder> + Send + Sync + 'static,
+    ) -> Self {
+        self.services = Some(std::sync::Arc::new(configure));
+        self
+    }
+    pub fn model(mut self, model: ph_model::Model) -> Result<Self> {
+        self.runtime.registry.register(model)?;
+        Ok(self)
+    }
+    pub fn editor<E: Editor>(mut self, create: impl Fn() -> E + 'static) -> Self {
+        let name = create().document_type().to_owned();
+        self.editors
+            .insert(name, Box::new(move || Box::new(create())));
+        self
+    }
+    pub fn smoke_test(mut self, path: PathBuf) -> Self {
+        self.runtime.config = Config {
+            packages: self.runtime.config.packages,
+            ..Config::in_memory()
+        };
+        self.demo = true;
+        self.smoke = Some(path);
+        self
+    }
+    pub fn smoke_sharing(mut self) -> Self {
+        self.smoke_sharing = true;
+        self
+    }
+    pub fn run(mut self) -> Result<()> {
+        let editors = std::mem::take(&mut self.editors);
+        let smoke = self.smoke.take();
+        let title = self.title.clone();
+        let testing = smoke.is_some();
+        let account = testing && !self.runtime.config.memory;
+        let sharing = self.smoke_sharing;
+        let (tx, rx) = mpsc::channel();
+        self.run_window(
+            async |_| Ok(()),
+            move |_, session| {
+                let web = web::Editors::new(web::approved(&session.packages)?);
+                Ok(Box::new(shell::Shell::new(
+                    session,
+                    title,
+                    editors,
+                    web,
+                    smoke.map(|p| smoke::Smoke::new(p, tx, account, sharing)),
+                )))
+            },
+        )?;
+        if testing {
+            rx.try_recv()
+                .context("the native smoke test was interrupted")??;
+        }
+        Ok(())
+    }
+    /// Replace the entire Connect shell with an application-owned native UI.
+    /// The same service owns SQLite, saved navigation, network retries and
+    /// clean shutdown. Startup runs on Tokio before the first egui frame.
+    pub fn run_window(
+        self,
+        prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
+        create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
+    ) -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
+        let (workspace, initial) = rt.block_on(async {
+            let mut ws = Workspace::open(self.runtime.open().await?).await?;
+            let start = async {
+                #[cfg(feature = "embedded")]
+                if let Some(services) = self.services {
+                    ws.host.configure = Some(services);
+                    ws.mount_services().await?;
+                }
+                if self.demo {
+                    ws.demo().await?;
+                }
+                prepare(&mut ws).await?;
+                ws.snapshot().await
+            }
+            .await;
+            match start {
+                Ok(view) => Ok((ws, view)),
+                Err(e) => {
+                    let _ = ws.close().await;
+                    Err(e)
+                }
+            }
+        })?;
+        let native = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size(self.initial_size)
+                .with_min_inner_size([720., 520.])
+                .with_title(&self.title),
+            ..Default::default()
+        };
+        #[cfg(all(feature = "webview", target_os = "linux"))]
+        let native = match web::linux_options(native, &workspace.runtime.packages) {
+            Ok(options) => options,
+            Err(error) => {
+                let _ = rt.block_on(workspace.close());
+                return Err(error);
+            }
+        };
+        let mut actor = None;
+        let result = eframe::run_native(
+            &self.title,
+            native,
+            Box::new(|cc| {
+                theme::configure(&cc.egui_ctx);
+                let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
+                actor = Some((task, session.commands.clone()));
+                create(cc, session).map_err(Into::into)
+            }),
+        );
+        if let Some((task, commands)) = actor {
+            commands.send(Command::Close);
+            rt.block_on(task)??;
+        }
+        result.map_err(|e| anyhow::anyhow!("desktop event loop: {e}"))
+    }
+}

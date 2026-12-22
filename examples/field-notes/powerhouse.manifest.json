@@ -1,0 +1,13 @@
+{
+  "name": "@lab/field-journal",
+  "documentModels": [{ "id": "lab/sprint", "name": "Sprint" }],
+  "editors": [
+    { "id": "sprint-ui", "name": "Sprint", "documentTypes": ["lab/sprint"] },
+    {
+      "id": "files-ui",
+      "name": "Files",
+      "documentTypes": ["lab/files"],
+      "attachments": true
+    }
+  ]
+}

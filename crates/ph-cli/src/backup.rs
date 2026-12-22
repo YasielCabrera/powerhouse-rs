@@ -1,0 +1,172 @@
+//! Portable logical snapshots include the current attachment content. App
+//! keys, credentials and deployment secrets are backed up independently.
+use anyhow::{Context, Result, ensure};
+use ph_attachments::Service;
+use ph_runtime::{Builder, Config, Runtime};
+use ph_store::{MemoryStore, Snapshot, Store};
+use ph_switchboard::Attachments;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Manifest {
+    version: u32,
+    store_sha256: String,
+    identity: String,
+    head: u64,
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+pub fn write(path: &Path, data: &[u8]) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn headers(snapshot: &Snapshot) -> Result<Vec<ph_attachments::Header>> {
+    let mut headers = vec![];
+    for row in &snapshot.records {
+        if row.namespace != "attachments.metadata" {
+            continue;
+        }
+        let Some(v) = row.value.as_ref() else {
+            continue;
+        };
+        let h: ph_attachments::Header = serde_json::from_value(v.clone())?;
+        ensure!(
+            h.hash == row.key
+                && h.hash.len() == 64
+                && h.hash
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "invalid attachment digest"
+        );
+        if matches!(h.status, ph_attachments::Status::Available) {
+            headers.push(h);
+        }
+    }
+    Ok(headers)
+}
+fn blob(root: &Path, hash: &str) -> PathBuf {
+    root.join("attachments/content").join(&hash[..2]).join(hash)
+}
+fn check_file(root: &Path, header: &ph_attachments::Header) -> Result<()> {
+    let path = blob(root, &header.hash);
+    let meta = fs::symlink_metadata(&path)
+        .with_context(|| format!("missing attachment {}", header.hash))?;
+    ensure!(
+        meta.is_file() && meta.len() == header.size_bytes,
+        "attachment length mismatch"
+    );
+    ensure!(
+        path.canonicalize()?.starts_with(root.canonicalize()?),
+        "attachment outside backup"
+    );
+    Ok(())
+}
+pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Result<Value> {
+    ensure!(!path.try_exists()?, "backup destination already exists");
+    let temp = tempfile::tempdir_in(parent(path))?;
+    if settings.s3.is_some() {
+        settings.service(runtime)?.sweep().await?;
+    }
+    let snapshot = runtime.store().export().await?;
+    snapshot.validate()?;
+    let store = serde_json::to_vec(&snapshot)?;
+    let manifest = Manifest {
+        version: 1,
+        store_sha256: ph_packages::sha256(&store),
+        identity: runtime.key.did().into(),
+        head: snapshot.head,
+    };
+    write(&temp.path().join("store.json"), &store)?;
+    let files = headers(&snapshot)?;
+    if !files.is_empty() {
+        let source = settings.service(runtime)?;
+        let destination =
+            Service::filesystem(runtime.reactor().clone(), temp.path().join("attachments"))?;
+        for h in &files {
+            source.copy_object_to(h, &destination).await?;
+            fs::File::open(blob(temp.path(), &h.hash))?.sync_all()?;
+        }
+    }
+    write(
+        &temp.path().join("manifest.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    ensure!(
+        !runtime.lost().is_cancelled(),
+        "lost ownership during backup"
+    );
+    fs::rename(temp.path(), path)?;
+    Ok(
+        json!({"backup":path,"head":snapshot.head,"sha256":manifest.store_sha256,"key":manifest.identity,"attachments":files.len(),"includesApplicationKey":false}),
+    )
+}
+pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Result<Value> {
+    ensure!(!config.memory, "restore requires a persistent destination");
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path.join("manifest.json"))?)?;
+    ensure!(manifest.version == 1, "unsupported backup format");
+    let data = fs::read(path.join("store.json"))?;
+    ensure!(
+        ph_packages::sha256(&data) == manifest.store_sha256,
+        "store checksum mismatch"
+    );
+    let snapshot: Snapshot = serde_json::from_slice(&data)?;
+    snapshot.validate()?;
+    ensure!(snapshot.head == manifest.head, "backup position mismatch");
+    let files = headers(&snapshot)?;
+    for h in &files {
+        check_file(path, h)?;
+    }
+    let backend = config.database().await?;
+    let current = backend.export().await?;
+    ensure!(
+        current.records.is_empty() && current.head == 0 && current.purged.is_empty(),
+        "destination store must be empty"
+    );
+    // Verify the actual recovery path on a temporary database before writing
+    // any production rows. This catches missing or changed model families.
+    let scratch = Arc::new(MemoryStore::default());
+    scratch.restore(snapshot.clone()).await?;
+    let trial = Builder::new(config.clone()).store(scratch).open().await?;
+    let same_identity = manifest.identity == trial.key.did();
+    let check = async {
+        trial.reactor().verify_projections().await?;
+        if !files.is_empty() {
+            let source = Service::filesystem(trial.reactor().clone(), path.join("attachments"))?;
+            // Validate the entire input before writing even one object.
+            for h in &files {
+                source.verify_object(h).await?;
+            }
+            let destination = settings.service(&trial)?;
+            for h in &files {
+                source.copy_object_to(h, &destination).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    trial.close().await?;
+    check?;
+    // Content addressed files are idempotent. Commit the store last, so an
+    // interruption never publishes a row referencing an incomplete copy.
+    backend.restore(snapshot).await?;
+    backend.close().await?;
+    Ok(
+        json!({"restored":path,"head":manifest.head,"sameIdentity":same_identity,"originalKey":manifest.identity,"attachments":files.len()}),
+    )
+}

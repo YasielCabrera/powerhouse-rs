@@ -1,0 +1,190 @@
+//! Shared, subject-bound services for subgraphs and package adapters.
+use crate::RequestContext;
+use anyhow::{Result, ensure};
+use ph_sdk::{Client, Creation, DocumentKey, WriteHandle};
+use serde_json::Value;
+
+impl RequestContext {
+    /// An event may contain a signed snapshot. Check every embedded scope
+    /// against current read permissions before delivering the envelope.
+    pub async fn may_deliver(&self, row: &ph_reactor::Row) -> Result<bool> {
+        self.valid()?;
+        let scopes = self.view.access(&row.context.key()).await?;
+        Ok(ph_reactor::may_send(&scopes, &row.operation))
+    }
+    pub async fn processor_document(
+        &self,
+        key: &DocumentKey,
+        ordinal: Option<u64>,
+    ) -> Result<Option<ph_sdk::Document>> {
+        self.valid()?;
+        let mut doc = self.view.processor_document(key, ordinal).await?;
+        if let Some(doc) = &mut doc {
+            doc.relationships
+                .retain(|edge| self.can_read(&edge.target_id));
+        }
+        Ok(doc)
+    }
+    /// An uncommitted, signed-identity draft. Generating a draft neither
+    /// reserves a slug nor grants permission to commit the document.
+    pub fn draft(&self, model: &str, version: Option<u32>, options: Creation) -> Result<Value> {
+        self.valid()?;
+        Client::new(self.host.reactor.clone()).new_document(model, version, options)
+    }
+
+    pub(crate) fn prepare_draft(
+        &self,
+        draft: &Value,
+    ) -> Result<(DocumentKey, Vec<ph_sdk::Action>)> {
+        self.valid()?;
+        ensure!(
+            self.host
+                .authorization()?
+                .can_create(self.subject.address.as_deref()),
+            "FORBIDDEN"
+        );
+        let prepared = Client::new(self.host.reactor.clone()).prepare_document(draft)?;
+        let creator = &draft["header"]["sig"]["publicKey"];
+        // A TypeScript newDocument with no registered creator emits an
+        // empty publicKey and two unsigned setup operations. Such a draft
+        // can neither assert an identity nor seed a protected policy.
+        let anonymous = creator.as_object().is_some_and(|key| key.is_empty())
+            && draft["operations"]["document"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2)
+            && draft["state"]["auth"] == ph_policy::default_auth();
+        ensure!(
+            anonymous
+                || creator == &self.host.reactor.identity().public_jwk()
+                || self
+                    .subject
+                    .key
+                    .as_deref()
+                    .is_some_and(|did| ph_policy::is_document_creator(creator, did)),
+            "draft creator must match the authenticated identity"
+        );
+        Ok(prepared)
+    }
+    pub async fn create_draft(&self, draft: &Value) -> Result<WriteHandle> {
+        let (key, actions) = self.prepare_draft(draft)?;
+        let handle = self
+            .submit_creation(key, actions, ph_reactor::Admission::Local)
+            .await?;
+        handle.readable().await?.ensure_applied()?;
+        Ok(handle)
+    }
+
+    pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<ph_reactor::Targets> {
+        let key = self.require(key).await?.key();
+        if !self.view.access(&key).await?.contains(scope) {
+            return Ok(Default::default());
+        }
+        self.view.targets(&key, scope).await
+    }
+
+    pub async fn is_taken(&self, key: &DocumentKey) -> Result<bool> {
+        self.valid()?;
+        if !self.can_read(&key.document_id) {
+            return Ok(false);
+        }
+        Ok(self
+            .view
+            .get_scopes(key, None, true)
+            .await?
+            .is_some_and(|doc| doc.header.id == key.document_id))
+    }
+
+    pub async fn duplicate_draft(&self, key: &DocumentKey) -> Result<Value> {
+        let doc = self.require(key).await?;
+        ensure!(
+            ["document", "auth", "global", "local"]
+                .iter()
+                .all(|scope| doc.state.get(scope).is_some()),
+            "cannot copy a partial view"
+        );
+        let copy = self.draft(
+            &doc.header.document_type,
+            Some(doc.version()),
+            Creation {
+                name: doc.header.name,
+                branch: doc.header.branch,
+                meta: Some(doc.header.meta),
+                initial_state: Some(doc.state.clone()),
+                ..Default::default()
+            },
+        )?;
+        ph_policy::verify_duplicated_policy(
+            &doc.header.id,
+            &doc.state["auth"],
+            &copy["state"]["auth"],
+        )?;
+        Ok(copy)
+    }
+
+    pub async fn wait_for_job(&self, id: &str) -> Result<ph_sdk::Job> {
+        self.job(id).await?;
+        self.view.wait_for_job(id).await?;
+        self.job(id).await
+    }
+    pub async fn describe(&self, key: &DocumentKey) -> Result<ph_sdk::WriteTargetDescription> {
+        self.valid()?;
+        self.view.describe(key).await
+    }
+    pub async fn is_served(&self, key: &DocumentKey, scopes: Option<&[String]>) -> Result<bool> {
+        self.valid()?;
+        self.view.is_served(key, scopes).await
+    }
+    pub async fn read_document(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+    ) -> Result<ph_sdk::Document> {
+        use anyhow::Context;
+        self.valid()?;
+        let mut doc = self
+            .view
+            .get_by_id_or_slug(key, scopes)
+            .await?
+            .context("DOCUMENT_NOT_FOUND")?;
+        ensure!(self.can_read(&doc.header.id), "DOCUMENT_NOT_FOUND");
+        doc.relationships
+            .retain(|edge| self.can_read(&edge.target_id));
+        Ok(doc)
+    }
+    pub async fn get_many(
+        &self,
+        keys: &[DocumentKey],
+        scopes: Option<&[String]>,
+    ) -> Result<Vec<ph_sdk::Document>> {
+        self.valid()?;
+        let mut docs = self.view.get_many(keys, scopes, None).await?;
+        for doc in &mut docs {
+            doc.relationships.retain(|e| self.can_read(&e.target_id));
+        }
+        Ok(docs)
+    }
+    pub async fn evaluate_actions(
+        &self,
+        key: &DocumentKey,
+        candidates: &[ph_sdk::ActionCandidate],
+    ) -> Result<ph_sdk::ActionEvaluations> {
+        let doc = self.require(key).await?;
+        self.view.evaluate_actions(&doc.key(), candidates).await
+    }
+
+    pub async fn evaluate(
+        &self,
+        key: &DocumentKey,
+        scope: &str,
+        kind: &str,
+        input: Option<&Value>,
+    ) -> Result<ph_policy::Decision> {
+        let doc = self.require(key).await?;
+        self.view.evaluate(&doc.key(), scope, kind, input).await
+    }
+
+    pub async fn drive_listing(&self, key: &DocumentKey) -> Result<ph_drive::Listing> {
+        let drive = self.require(key).await?;
+        ph_sdk::listing(&self.view, &drive.key()).await
+    }
+}

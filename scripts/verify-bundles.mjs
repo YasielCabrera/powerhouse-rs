@@ -1,0 +1,200 @@
+// Run with the platform installer tooling installed. Use app bundles from a
+// clean working directory, and launch package code with no Node on PATH.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  appendFileSync,
+  mkdirSync,
+  rmSync,
+  statSync,
+  copyFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+process.chdir(fileURLToPath(new URL("../", import.meta.url)));
+const debian = process.platform === "linux";
+assert(
+  debian || process.platform === "darwin",
+  "The native installer tests use macOS app bundles or Debian archives.",
+);
+const verify = resolve("target/verification");
+const root = mkdtempSync(join(tmpdir(), "ph-bundle-"));
+const env = { ...process.env, CARGO_TARGET_DIR: resolve("target") };
+if (!env.PH_CARGO_PACKAGER) {
+  const local = join(verify, "packaging/bin/cargo-packager");
+  if (statSync(local, { throwIfNoEntry: false })) env.PH_CARGO_PACKAGER = local;
+}
+const invoke = (bin, args, other = {}) =>
+  execFileSync(bin, args, {
+    env,
+    encoding: "utf8",
+    timeout: 600000,
+    stdio: ["ignore", "pipe", "inherit"],
+    ...other,
+  });
+const ph = (...args) => JSON.parse(invoke(resolve("target/debug/ph"), args));
+const run = (bin, ...args) =>
+  invoke(bin, args, {
+    cwd: root,
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: root,
+      TMPDIR: root,
+      ...(debian &&
+        Object.fromEntries(
+          [
+            "DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+            "WAYLAND_DISPLAY",
+            "GDK_BACKEND",
+            "LIBGL_ALWAYS_SOFTWARE",
+          ]
+            .filter((k) => process.env[k])
+            .map((k) => [k, process.env[k]]),
+        )),
+    },
+    timeout: 90000,
+  });
+function bundle(project, directory, binary, ...args) {
+  const result = ph(
+    "bundle",
+    project,
+    "--debug",
+    "--locked",
+    "-o",
+    join(root, directory),
+    ...args,
+  );
+  assert.equal(result.artifacts.length, 1);
+  const [app] = result.artifacts;
+  if (debian) {
+    const stage = join(root, directory, "unpacked");
+    const depends = invoke("dpkg-deb", ["--field", app, "Depends"]);
+    assert.match(depends, /libc6/);
+    assert.match(depends, /libxkbcommon/);
+    if (binary === "ph-desktop") assert.match(depends, /libwebkit2gtk-4\.1/);
+    invoke("dpkg-deb", ["--extract", app, stage]);
+    const name = join(stage, "usr/bin", binary);
+    assert(statSync(name).size > 1e6);
+    return name;
+  }
+  invoke("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+  invoke("/usr/bin/plutil", ["-lint", join(app, "Contents/Info.plist")]);
+  const name = join(app, "Contents/MacOS", binary);
+  assert(statSync(name).size > 1e6);
+  return name;
+}
+try {
+  mkdirSync(verify, { recursive: true });
+  invoke("cargo", ["build", "--locked", "-p", "ph-cli"]);
+  const wasm = [
+    "build",
+    "--locked",
+    "--release",
+    "--target",
+    "wasm32-unknown-unknown",
+    "--no-default-features",
+  ];
+  invoke("cargo", [...wasm, "-p", "ledger", "-p", "ph-tracker"]);
+  invoke("cargo", [...wasm, "-p", "ph-system-models", "--examples"]);
+  const tracker = bundle("crates/ph-tracker", "tracker", "tracker");
+  invoke(process.execPath, ["interop/tracker.mjs", tracker], {
+    stdio: "inherit",
+  });
+  const project = join(root, "source");
+  mkdirSync(project);
+  copyFileSync("interop/sprint.ts", join(project, "sprint.ts"));
+  copyFileSync(
+    "crates/ph-desktop/tests/editor.tsx",
+    join(project, "editor.tsx"),
+  );
+  const recipe = join(project, "recipe.json");
+  writeFileSync(
+    recipe,
+    JSON.stringify({
+      models: [{ entry: "sprint.ts", export: "Sprint" }],
+      extensions: [
+        {
+          kind: "editor",
+          entry: "editor.tsx",
+          export: "SprintEditor",
+          options: { documentTypes: ["lab/sprint"], readDrive: true },
+        },
+        {
+          kind: "editor",
+          entry: "editor.tsx",
+          export: "FilesEditor",
+          options: { documentTypes: ["lab/files"], attachments: true },
+        },
+      ],
+    }),
+  );
+  const approved = ph(
+    "package",
+    "import",
+    project,
+    join(root, "studio"),
+    "--name",
+    "@studio/planning",
+    "--standalone",
+    "--recipe",
+    recipe,
+  );
+  const studio = bundle(
+    "crates/ph-desktop",
+    "product",
+    "ph-desktop",
+    "--name",
+    "Planning Studio",
+    "--identifier",
+    "dev.powerhouse.rehearsal",
+    "--package",
+    approved.manifest,
+    "--node-runtime",
+    process.execPath,
+    ...(process.env.PH_NODE_LICENSE
+      ? ["--node-license", process.env.PH_NODE_LICENSE]
+      : []),
+  );
+  rmSync(project, { recursive: true, force: true });
+  rmSync(join(root, "studio"), { recursive: true, force: true });
+  const data = join(root, "workspace");
+  const capture = join(verify, "installed-desktop.png");
+  const launch = () => run(studio, "--smoke-test", capture, "--data-dir", data);
+  launch();
+  assert(statSync(capture).size > 10000);
+  launch();
+  const receipt = JSON.parse(
+    readFileSync(join(root, "product/release.json"), "utf8"),
+  );
+  const [entry] = receipt.packages;
+  assert.equal(entry.digest, approved.digest);
+  const manifest = join(data, "installed", entry.sha256, "powerhouse.json");
+  const file = JSON.parse(readFileSync(manifest, "utf8")).extensions[0].path;
+  appendFileSync(
+    join(data, "installed", entry.sha256, file),
+    "\n/* changed */\n",
+  );
+  assert.throws(
+    () =>
+      invoke(studio, ["--data-dir", data, "--smoke-test", capture], {
+        cwd: root,
+        stdio: "pipe",
+        timeout: 60000,
+      }),
+    /digest mismatch/,
+  );
+  console.log(
+    "PASS  %s, native sync, embedded Node, React, code-first TypeScript model, streamed attachments, second launch and changed package refusal",
+    debian ? "Debian archives" : "Signed local app bundles",
+  );
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}

@@ -1,0 +1,306 @@
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use headers::ETag;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Cursor, Read, Write},
+    path::Path,
+    sync::Arc,
+};
+use walkdir::WalkDir;
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+const MAX_FILES: usize = 20_000;
+const MAX_TOTAL: u64 = 512 * 1024 * 1024;
+const MAX_FILE: u64 = 128 * 1024 * 1024;
+pub(crate) const SHELL: &str = "index.html";
+const CONFIG: &str = "powerhouse.config.json";
+
+/// Reserved namespaces always belong to the API, including during SPA navigation.
+pub(crate) fn reserved(name: &str) -> bool {
+    matches!(
+        name.split('/').next().unwrap_or_default(),
+        "api"
+            | "graphql"
+            | "subscriptions"
+            | "admin"
+            | "mcp"
+            | "metrics"
+            | "operations"
+            | "health"
+            | "ready"
+            | "attachments"
+            | "attachment"
+            | "webhooks"
+            | "explorer"
+            | "workflows"
+            | "ai"
+            | "oauth"
+            | ".well-known"
+    )
+}
+
+fn validate(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 1024
+            && name.split('/').all(|s| !s.is_empty()
+                && !s.starts_with('.')
+                && !s.ends_with('.')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_~.@+".contains(&b)))
+            && !reserved(name)
+            && !name.starts_with("d/"),
+        "not a public asset path: {name}"
+    );
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, s)| s)
+        .unwrap_or_default()
+        .to_lowercase();
+    ensure!(
+        matches!(
+            ext.as_str(),
+            "html"
+                | "css"
+                | "js"
+                | "mjs"
+                | "wasm"
+                | "data"
+                | "json"
+                | "webmanifest"
+                | "xml"
+                | "txt"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "ico"
+                | "webp"
+                | "avif"
+                | "woff2"
+                | "woff"
+                | "ttf"
+                | "otf"
+                | "eot"
+                | "mp3"
+                | "mp4"
+                | "wav"
+                | "ogg"
+                | "webm"
+                | "pdf"
+                | "bin"
+        ),
+        "unknown public asset extension: {name}"
+    );
+    Ok(())
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inventory {
+    pub sha256: String,
+    pub compressed_bytes: u64,
+    pub public_bytes: u64,
+    pub files: usize,
+}
+
+pub(crate) struct Asset {
+    pub(crate) bytes: Bytes,
+    pub(crate) mime: String,
+    pub(crate) etag: ETag,
+}
+#[derive(Clone)]
+pub struct Bundle {
+    pub(crate) files: Arc<BTreeMap<String, Asset>>,
+    pub inventory: Inventory,
+    pub models: Option<Arc<crate::Catalog>>,
+}
+
+impl Bundle {
+    /// Compile-time binding to a specific loopback origin and sign-in mode.
+    pub fn desktop_policy(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(&self.files.get("desktop-host.json")?.bytes).ok()
+    }
+
+    /// Configuration as served to the browser, before origin substitution.
+    pub fn configuration(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(&self.files.get(CONFIG)?.bytes).ok()
+    }
+
+    /// Validate the complete site before making any byte public. No archive
+    /// content is ever extracted onto the server filesystem.
+    pub fn open(path: &Path, expected_sha256: Option<&str>) -> Result<Self> {
+        let (files, inventory) = read(path, expected_sha256)?;
+        ensure!(
+            !files.contains_key(crate::shell::MANIFEST),
+            "a compiler shell is not a public site"
+        );
+        let shell = files.get(SHELL).context("missing index.html")?;
+        ensure!(
+            !shell.bytes.is_empty() && std::str::from_utf8(&shell.bytes).is_ok(),
+            "invalid Connect document"
+        );
+        if let Some(settings) = files.get(CONFIG) {
+            let config: serde_json::Value = serde_json::from_slice(&settings.bytes)
+                .context("invalid Connect runtime config")?;
+            ensure!(config.is_object(), "expected public Connect config");
+        }
+        let models = files
+            .get(crate::CATALOG)
+            .map(|asset| crate::Catalog::read(&asset.bytes).map(Arc::new))
+            .transpose()
+            .context("invalid Connect model inventory")?;
+        Ok(Self {
+            models,
+            inventory,
+            files: Arc::new(files),
+        })
+    }
+}
+
+pub(crate) fn read(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(BTreeMap<String, Asset>, Inventory)> {
+    let file =
+        File::open(path).with_context(|| format!("open Connect bundle {}", path.display()))?;
+    let mut source = vec![];
+    file.take(MAX_TOTAL + 1).read_to_end(&mut source)?;
+    ensure!(source.len() as u64 <= MAX_TOTAL, "Connect bundle too large");
+    let sha256 = digest(&source);
+    ensure!(
+        expected_sha256.is_none_or(|s| s == sha256),
+        "Connect bundle digest mismatch"
+    );
+    let mut zip = ZipArchive::new(Cursor::new(&source))?;
+    ensure!(zip.len() <= MAX_FILES, "too many Connect assets");
+    let mut files = BTreeMap::new();
+    let mut public_bytes = 0;
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i)?;
+        let name = f.name().to_string();
+        validate(&name)?;
+        ensure!(
+            f.enclosed_name().is_some()
+                && f.is_file()
+                && !f.is_symlink()
+                && !f.encrypted()
+                && f.size() <= MAX_FILE
+                && f.size() <= MAX_TOTAL - public_bytes,
+            "invalid Connect asset {name}"
+        );
+        let size = f.size();
+        let mut bytes = vec![];
+        f.by_ref().take(size + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == size, "unexpected Connect asset size");
+        public_bytes += size;
+        let etag = format!(r#"W/"{}""#, digest(&bytes))
+            .parse::<ETag>()
+            .context("invalid etag")?;
+        let mime = match name.rsplit('.').next() {
+            Some("mjs" | "js") => "text/javascript".into(),
+            Some("wasm") => "application/wasm".into(),
+            Some("webmanifest") => "application/manifest+json".into(),
+            _ => mime_guess::from_path(&name)
+                .first_or_octet_stream()
+                .to_string(),
+        };
+        ensure!(
+            files
+                .insert(
+                    name,
+                    Asset {
+                        bytes: bytes.into(),
+                        etag,
+                        mime
+                    }
+                )
+                .is_none(),
+            "duplicate Connect asset"
+        );
+    }
+    let inventory = Inventory {
+        sha256,
+        compressed_bytes: source.len() as u64,
+        public_bytes,
+        files: files.len(),
+    };
+    Ok((files, inventory))
+}
+
+/// Package a dedicated public output directory, in stable order. The source
+/// checkout, runtime secrets and Reactor data must stay outside this tree.
+pub fn pack(root: &Path, output: &Path) -> Result<Inventory> {
+    write(root, output, |path| Ok(Bundle::open(path, None)?.inventory))
+}
+
+pub(crate) fn write(
+    root: &Path,
+    output: &Path,
+    check: impl FnOnce(&Path) -> Result<Inventory>,
+) -> Result<Inventory> {
+    ensure!(
+        root.is_dir() && !root.is_symlink() && !output.try_exists()?,
+        "expected public directory and unused output path"
+    );
+    let mut assets = BTreeMap::new();
+    for entry in WalkDir::new(root).follow_links(false).max_open(8) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        ensure!(
+            entry.file_type().is_file(),
+            "refusing link or special file {}",
+            entry.path().display()
+        );
+        let relative = entry.path().strip_prefix(root)?;
+        let name = relative
+            .iter()
+            .map(|s| s.to_str().context("non-UTF8 site path"))
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
+        validate(&name)?;
+        ensure!(
+            assets.len() < MAX_FILES && assets.insert(name, entry.into_path()).is_none(),
+            "too many or duplicate assets"
+        );
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    ensure!(
+        !parent.canonicalize()?.starts_with(root.canonicalize()?),
+        "keep the archive outside the public directory"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut zip = ZipWriter::new(tmp.as_file_mut());
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(3));
+    let mut remaining = MAX_TOTAL;
+    for (name, path) in assets {
+        let limit = MAX_FILE.min(remaining);
+        let file = File::open(&path)?;
+        ensure!(file.metadata()?.len() <= limit, "oversized asset {name}");
+        zip.start_file(&name, options)?;
+        let n = std::io::copy(&mut file.take(limit + 1), &mut zip)?;
+        ensure!(n <= limit, "oversized asset {name}");
+        remaining -= n;
+    }
+    zip.finish()?.flush()?;
+    tmp.as_file().sync_all()?;
+    let inventory = check(tmp.path())?;
+    tmp.persist_noclobber(output)?;
+    Ok(inventory)
+}

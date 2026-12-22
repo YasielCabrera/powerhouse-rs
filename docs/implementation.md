@@ -1,0 +1,133 @@
+# Inside the Rust implementation
+
+**Start at the boundary your application owns.** An online UI can use `ph-remote`. An offline application opens `ph-runtime` and uses `ph-sdk`. A service that accepts edits from other nodes adds `ph-switchboard`. A model author can work entirely in `ph-model`.
+
+The Cargo workspace is the implementation. The package at the repository root preserves the [original experiment](proof.md). The [contract kit](../contracts/KIT.md) is a separate distribution that a new language implementation can use independently. See [qualification](qualification.md) for the tested scope and external dependencies.
+
+## Which process owns what?
+
+```mermaid
+flowchart TB
+  subgraph A["Desktop or embedded process"]
+    Native["Native egui application"] --> SDK["Rust SDK"]
+    Editor["Approved React editor"] --> Bridge["Scoped editor session"] --> SDK
+    SDK --> Local["Local Reactor"]
+    Local --> SQLite[("SQLite")]
+    Local <--> Client["Requesting channel"]
+  end
+  subgraph B["Browser or native Connect window"]
+    UI["Connect · Yew or React"] <-->|"RPC v4"| Worker["SharedWorker · Rust Wasm"]
+    Worker --> BrowserStore[("PGlite")]
+    Worker <--> BrowserSync["Requesting channel"]
+  end
+  subgraph C["Switchboard"]
+    Entry["HTTP · GraphQL · subscriptions"] --> Access["Request context"]
+    Access --> Graphs["Reactor API and approved graphs"]
+    Access --> Server["Serving channel"]
+    Server <--> Reactor["Server Reactor"]
+    Graphs --> Reactor
+    Reactor --> Store[("PostgreSQL or SQLite")]
+    Reactor --> Projects["Processors and jobs"]
+    Access --> Blobs["Attachment service"]
+  end
+  Client <-->|"GraphQL"| Entry
+  BrowserSync <-->|"GraphQL"| Entry
+  UI -. "remote mode" .-> Entry
+  Online["Store-free Rust client"] --> Entry
+  Other["TypeScript peer"] <-->|"GraphQL"| Entry
+```
+
+Every replica owns its own signing material, physical indexes, queue, channel positions and projections. Connecting peers does not give them access to each other's database. A browser with `reactorClient: "remote"` sends requests to the server without creating a local replica. A native application can also mount subgraphs directly on its local Reactor without opening a socket.
+
+## Follow a write
+
+1. **Prepare.** A versioned model declares the state, inputs, errors, reducer and upgrade. The caller chooses a document, branch and scope. Resolve slugs and any cross-document placement first. Sign the action against the relevant previous state. A browser wallet session and a document signature serve different purposes.
+2. **Accept.** [Admission](../crates/ph-reactor/src/admission.rs) verifies the identity, target, request and policy requirements. Queue input and the pending job become durable. A caller can keep the returned handle, leave and check the same job ID later. A client that loses the reply should reconcile the original job or action before issuing another write.
+3. **Execute.** The [scheduler](../crates/ph-reactor/src/scheduler.rs) orders work per document and limits parallel jobs. [Replay](../crates/ph-history/src/replay.rs) combines received actions with local history. It recomputes decisions, skips, retractions, dispatches and model errors. A late action can invalidate an earlier projection. Checkpoints are optional accelerators. The signed history remains the replay input.
+4. **Commit.** [Execution](../crates/ph-reactor/src/execution.rs) guards the records used by the decision. The store publishes the job's event append, head and result together with durable projection work. A conflicting revision forces a fresh decision. `written()` can finish before a materialized view catches up. Inspect the outcome of each action. A committed domain rejection differs from a failed job.
+5. **Read.** [The view](../crates/ph-reactor/src/view.rs) applies the caller's permissions. A consistency token names the coordinates a read must cover. `readable()` waits for publication. `document()` additionally requires the edit to have applied. Use change notifications to invalidate caches and refresh from the authorized view after gaps. Derived search and analytics indexes have independent progress.
+
+A batch is a dependency graph of individual jobs. A job can touch several targets, for example creating a document and linking it to a parent. Do not assume that every sibling in a batch rolls back with a failed job. Check all receipts, including blocked descendants. The [scheduler tests](../crates/ph-reactor/tests/scheduler.rs) and [cross-target tests](../crates/ph-reactor/tests/targets.rs) exercise these cases.
+
+## Follow a synchronization round
+
+```mermaid
+sequenceDiagram
+  participant A as Requester
+  participant B as Responder
+  participant R as Receiving Reactor
+  A->>B: Touch collection, filters and protocol
+  B-->>A: Agreement and channel progress
+  A->>B: Push page of signed operations
+  B->>B: Persist incoming page and dependencies
+  B->>R: Submit accepted rows for replay
+  R-->>B: Durable job outcomes
+  B--xA: Acknowledgement lost
+  A->>B: Resume with last confirmed position
+  B->>B: Recognize delivered rows
+  B-->>A: Confirm durable progress
+  A->>B: Poll reverse direction
+  B-->>A: Authorized page and next position
+  A->>A: Stage, replay and advance acknowledgement
+```
+
+The two directions have separate state. A staging cursor alone cannot acknowledge application. The outbox references local events and tracks their source to avoid echoing a peer's own operations. It also skips replays, the events that only move an operation to a new position after a late edit. Unavailable dependencies can hold work while unrelated documents continue. A changed membership or permission can require backfill even when no new document edit arrived. The [mixed relay](../interop/mesh.mjs) and [live contract](../contracts/live.mjs) exercise both roles.
+
+Attachment bytes use a second transfer. The receiving peer derives references from applied operations, verifies authorization and content, then records a transfer receipt. Missing bytes remain retryable after the operation channel catches up. Neither a global hash nor knowledge of a file ID grants access.
+
+## Workspace map
+
+Each link opens the implementation. Internal database keys, service handles, scheduler choices and Rust trait names are local details. The shared contracts measure externally visible results.
+
+### Models, evidence and history
+
+| Crates | Responsibilities |
+| --- | --- |
+| [ph-wire](../crates/ph-wire) · [ph-signing](../crates/ph-signing) | Identifiers, action and operation shapes, scope coordinates, canonical bytes, checksums and v2 signature verification. |
+| [ph-model](../crates/ph-model) · [ph-model-derive](../crates/ph-model-derive) | Rust declarations, typed inputs, scalar coercion, validation issues, reductions, versions, model cases and Wasm exports. |
+| [ph-model-js](../crates/ph-model-js) · [ph-model-wasm](../crates/ph-model-wasm) | Trusted Node module host, optional QuickJS execution, Wasmi guest host, and the TypeScript adapter for Rust families. |
+| [ph-packages](../crates/ph-packages) · [ph-registry](../crates/ph-registry) · [ph-codegen](../crates/ph-codegen) | Artifact and definition pins, verified archives, npm assembly, registry lookup, integrity locks and generated typed Rust clients. |
+| [ph-history](../crates/ph-history) · [ph-policy](../crates/ph-policy) | Deterministic ordering, retractions, replay, authorization evidence, group membership and conditions. |
+| [ph-drive](../crates/ph-drive) · [ph-system-models](../crates/ph-system-models) | Drive nodes and placement, the code-first Reactor Drive and Group families and an opt-in structured Document Drive implementation. |
+
+### Storage, APIs and synchronization
+
+| Crates | Responsibilities |
+| --- | --- |
+| [ph-store](../crates/ph-store) | Store contract, transactions, revision guards, append-only events, feeds, logical snapshots, leases, journal and memory implementations. |
+| [ph-store-sqlite](../crates/ph-store-sqlite) · [ph-store-pg](../crates/ph-store-pg) | Persistent SQL adapters, migrations, guarded commits, restart, maintenance and writer takeover. |
+| [ph-store-browser](../crates/ph-store-browser) · [ph-store-hypercore](../crates/ph-store-hypercore) | PGlite journal for a browser worker and an optional trusted Node bridge to Hyperbee. Hypercore retains old blocks. |
+| [ph-reactor](../crates/ph-reactor) · [ph-sdk](../crates/ph-sdk) | Queue, execution, recovery, versioned views, jobs, token-bounded reads, typed clients, drives, groups, upgrade helpers and subscriptions. |
+| [ph-sync](../crates/ph-sync) · [ph-sync-graphql](../crates/ph-sync-graphql) | Both channel roles, holds, filters, local transport, GraphQL requests, streams and reconnect. |
+| [ph-identity](../crates/ph-identity) · [ph-runtime](../crates/ph-runtime) | Profile and wallet keys, Renown grants, enrollment, signer trust, package activation, database ownership, drive provisioning and peer sessions. |
+| [ph-attachment-core](../crates/ph-attachment-core) · [ph-attachment-sync](../crates/ph-attachment-sync) · [ph-attachments](../crates/ph-attachments) | Typed references, authorized reconciliation shared with Wasm, streaming stores, HTTP reservations, verification, retention and S3. |
+| [ph-remote](../crates/ph-remote) · [ph-router](../crates/ph-router) · [ph-cutover](../crates/ph-cutover) | Online read and signed write clients, multiple named backends, routing failures, cutover checkpoints and rollback. |
+
+### Server composition
+
+| Crates | Responsibilities |
+| --- | --- |
+| [ph-api](../crates/ph-api) · [ph-switchboard](../crates/ph-switchboard) | Composed and individual subgraphs, generated model APIs, GraphiQL, WebSocket and SSE streams, permissions, server lifecycle, management and operations UI. |
+| [ph-host](../crates/ph-host) · [ph-processors](../crates/ph-processors) · [ph-extensions](../crates/ph-extensions) | Host exports, deployment settings, run records, plugin order, durable processor checkpoints, supervision and TypeScript service adapters. |
+| [ph-analytics](../crates/ph-analytics) · [ph-inspector](../crates/ph-inspector) · [ph-telemetry](../crates/ph-telemetry) | Analytics projections, scoped diagnostic views, execution observations, metrics and optional OTLP export. |
+| [ph-workflow](../crates/ph-workflow) · [ph-secrets](../crates/ph-secrets) | Workflow definitions, execution journals, schedules, webhooks, polling triggers, subflows, waits, approved pieces, run files, OAuth and encrypted service credentials. |
+| [ph-mcp](../crates/ph-mcp) · [ph-ai](../crates/ph-ai) · [ph-privacy](../crates/ph-privacy) | Authenticated tools, model gateway, disclosure, erasure planning and purge propagation. |
+
+### Applications and evidence
+
+| Crates | Responsibilities |
+| --- | --- |
+| [ph-cli](../crates/ph-cli) · [ph-conformance](../crates/ph-conformance) | Developer and operator CLI, project scaffolding, package assembly, host commands, installers and the independent Rust contract driver. |
+| [ph-desktop](../crates/ph-desktop) · [ph-window](../crates/ph-window) | Native egui workspace, embedded Switchboard, scoped React editor child and standalone Connect application window. |
+| [ph-connect](../crates/ph-connect) · [ph-connect-worker](../crates/ph-connect-worker) · [ph-web](../crates/ph-web) | Connect site compiler and server, Rust worker and existing browser RPC, identity and file adapters, Yew editor bindings. |
+| [ph-tracker](../crates/ph-tracker) · [ph-tracker-web](../crates/ph-tracker/web) | Project board, native app, server, search index and Rust browser editor. |
+| [ledger](../crates/ledger) · [ph-examples](../crates/ph-examples) · [ph-sprint-example](../crates/ph-sprint-example) · [ph-field-notes](../examples/field-notes/models) | Lab guests, interoperable example models, versioned boards and file references. |
+
+## Where to make a change
+
+- **Model behavior** starts with a portable case. Run it on every enabled host. Publish new versions with the migration cases and the existing history chain.
+- **Reactor or store logic** starts with an observable history. Compare cold replay, interrupted jobs and the durable view. Add a storage adapter by satisfying the [store contract](../crates/ph-store/README.md) and its failure tests.
+- **Network changes** need both peer roles and an old peer. Keep tests for missing replies, stale acknowledgements, denial and replay. A change to a wire rule needs a reviewed new contract release.
+- **Application capabilities** belong behind a public client or service boundary. A resolver, processor, editor or assistant tool has only the capabilities its host exposes. Test with denied data as well as an administrator.
+
+Continue with [building an application](applications.md), [running a package across languages](packages.md) or [operating a deployment](operations.md).

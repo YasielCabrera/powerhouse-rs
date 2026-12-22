@@ -1,0 +1,120 @@
+#![cfg(unix)]
+#[path = "../../ph-store/tests/common/mod.rs"]
+mod common;
+#[path = "../../ph-store/tests/common/migration.rs"]
+mod migration;
+
+use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
+use ph_store_pg::PgStore;
+use ph_store_sqlite::SqliteStore;
+use serde_json::json;
+use std::sync::Arc;
+mod support;
+use support::Cluster;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+async fn postgres_contract() -> Result<()> {
+    let cluster = Cluster::start();
+    let url = cluster.url();
+    let (a, b) = tokio::try_join!(PgStore::connect(&url), PgStore::connect(&url))?;
+    let a = Arc::new(a);
+    let b = Arc::new(b);
+    let listeners: String = sqlx::query_scalar("SHOW listen_addresses")
+        .fetch_one(a.pool())
+        .await?;
+    assert!(listeners.is_empty(), "test cluster must be socket-only");
+    common::contract(a.clone(), b.clone()).await?;
+    let snapshot = a.export().await?;
+    let mut blocker = b.pool().begin().await?;
+    sqlx::query("LOCK TABLE ph_store_kv IN ACCESS SHARE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    assert_eq!(a.reclaim(2000).await?, ph_store::Reclaim::Busy);
+    blocker.rollback().await?;
+    // Explicitly check a connection out first, since compaction never queues.
+    drop(a.pool().acquire().await?);
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        a.reclaim(3000).await?,
+        ph_store::Reclaim::Done { .. }
+    ));
+    assert_eq!(a.export().await?, snapshot);
+
+    // Failure after inserting KV rows, appending events and applying a fence
+    // must roll back every write, including the assigned ordinal.
+    sqlx::query("ALTER TABLE ph_store_clock ADD CONSTRAINT inject_failure CHECK(head=0) NOT VALID")
+        .execute(a.pool())
+        .await?;
+    let mut change = Commit::default();
+    change
+        .put("x", "y", json!(1))
+        .append(common::append("new", "main", "global", 0))
+        .purge("two");
+    assert!(matches!(
+        a.commit(change.clone()).await,
+        Err(StoreError::Backend(_))
+    ));
+    assert_eq!(snapshot, b.export().await?);
+    sqlx::query("ALTER TABLE ph_store_clock DROP CONSTRAINT inject_failure")
+        .execute(a.pool())
+        .await?;
+    assert_eq!(a.commit(change).await?.ordinals, [snapshot.head + 1]);
+    assert!(b.is_purged("two").await?);
+    let snapshot = b.export().await?;
+
+    let local = SqliteStore::memory().await?;
+    local.restore(snapshot.clone()).await?;
+    assert_eq!(snapshot, local.export().await?);
+
+    let mut unfinished = a.pool().begin().await?;
+    for statement in [
+        "UPDATE ph_store_clock SET head=0",
+        "DELETE FROM ph_store_events",
+        "DELETE FROM ph_store_kv",
+        "DELETE FROM ph_store_purges",
+    ] {
+        sqlx::query(statement).execute(&mut *unfinished).await?;
+    }
+    assert_eq!(snapshot, b.export().await?);
+    cluster.crash_and_restart();
+    drop(unfinished);
+    a.close().await;
+    b.close().await;
+    let database = PgStore::connect(&url).await?;
+    assert_eq!(snapshot, database.export().await?);
+    let attempt = ph_store::sql::migrate(&migration::BrokenUpgrade(&database)).await;
+    assert!(matches!(attempt, Err(StoreError::Backend(_))));
+    let rollback: bool = sqlx::query_scalar("SELECT to_regclass('ph_upgrade_probe') IS NULL")
+        .fetch_one(database.pool())
+        .await?;
+    assert!(rollback);
+    ph_store::sql::migrate(&database).await?;
+    assert_eq!(snapshot, database.export().await?);
+    sqlx::query("CREATE DATABASE ph_store_copy")
+        .execute(database.pool())
+        .await?;
+    let copy = PgStore::connect(&url.replace("/postgres?", "/ph_store_copy?")).await?;
+    copy.restore(local.export().await?).await?;
+    assert_eq!(snapshot, copy.export().await?);
+    sqlx::query("UPDATE ph_store_clock SET version=3")
+        .execute(database.pool())
+        .await?;
+    assert!(matches!(
+        database.commit(Commit::default()).await,
+        Err(StoreError::Schema(3))
+    ));
+    assert!(matches!(
+        database.export().await,
+        Err(StoreError::Schema(3))
+    ));
+    assert!(matches!(
+        PgStore::connect(&url).await,
+        Err(StoreError::Schema(3))
+    ));
+    copy.close().await;
+    local.close().await;
+    database.close().await;
+    drop(cluster);
+    Ok(())
+}

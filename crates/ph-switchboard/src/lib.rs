@@ -1,0 +1,1069 @@
+//! A native Switchboard can be embedded in a Rust application or started
+//! with the bundled binary. Use the same runtime for server and desktop.
+mod background;
+mod config;
+mod inspection;
+mod metrics;
+mod package_http;
+mod packages;
+pub mod plugins;
+use plugins::{Hook, Pipeline};
+mod renown;
+mod workflows;
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    extract::Request,
+    http::{HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::IntoResponse,
+};
+pub use config::{
+    Access, AccessControl, AccessMode, Attachments, Config, Connect, Options, ServerConfig,
+};
+pub use package_http::Scope;
+pub use ph_ai as ai;
+pub use ph_analytics as analytics;
+pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
+use ph_attachments::{DownloadSigner, Routes, Service};
+pub use ph_extensions::{self as extensions, Processor, Task};
+use ph_extensions::{
+    Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, PackageEntry, Runner, Supervisor,
+};
+use ph_identity::Authorization;
+pub use ph_mcp as mcp;
+pub use ph_privacy as privacy;
+pub use ph_runtime::{self as runtime, Runtime};
+pub use ph_sdk as sdk;
+use ph_sdk::CancellationToken;
+pub use ph_secrets as secrets;
+pub use ph_workflow as workflow;
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tower_http::cors::CorsLayer;
+
+type WorkflowSetup =
+    Box<dyn FnOnce(workflow::Builder, &Runtime) -> Result<workflow::Builder> + Send>;
+type Setup = Box<dyn FnOnce(&Runtime, &mut Services<'_>) -> Result<()> + Send>;
+
+/// Register components that need a live Reactor, such as a subgraph backed
+/// by a projection. Setup finishes before schema qualification or listening.
+pub struct Services<'a> {
+    scopes: &'a mut Vec<Scope>,
+    graphs: &'a mut Vec<Arc<dyn Subgraph>>,
+    processors: &'a mut Vec<Arc<dyn Processor>>,
+    tasks: &'a mut Vec<Arc<dyn Task>>,
+}
+impl Services<'_> {
+    pub fn scope(&mut self, scope: Scope) {
+        self.scopes.push(scope)
+    }
+    pub fn graph(&mut self, graph: impl Subgraph) {
+        self.graphs.push(Arc::new(graph))
+    }
+    pub fn processor(&mut self, processor: impl Processor) {
+        self.processors.push(Arc::new(processor))
+    }
+    pub fn task(&mut self, task: impl Task) {
+        self.tasks.push(Arc::new(task))
+    }
+}
+pub struct Builder {
+    plugins: Vec<Arc<dyn plugins::Plugin>>,
+    setup: Vec<Setup>,
+    scopes: Vec<Scope>,
+    config: Config,
+    workflows: Option<WorkflowSetup>,
+    pub runtime: runtime::Builder,
+    graphs: Vec<Arc<dyn Subgraph>>,
+    processors: Vec<Arc<dyn Processor>>,
+    tasks: Vec<Arc<dyn Task>>,
+    pub javascript: NodeOptions,
+}
+impl Builder {
+    pub fn new(config: Config) -> Self {
+        Self {
+            runtime: runtime::Builder::new(config.node.clone()),
+            plugins: vec![],
+            setup: vec![],
+            scopes: vec![],
+            config,
+            workflows: None,
+            graphs: vec![],
+            processors: vec![],
+            tasks: vec![],
+            javascript: Default::default(),
+        }
+    }
+    pub fn plugin(mut self, plugin: impl plugins::Plugin) -> Self {
+        self.plugins.push(Arc::new(plugin));
+        self
+    }
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scopes.push(scope);
+        self
+    }
+    pub fn model(mut self, model: ph_sdk::model::Model) -> Result<Self> {
+        self.runtime.registry.register(model)?;
+        Ok(self)
+    }
+    pub fn setup(
+        mut self,
+        configure: impl FnOnce(&Runtime, &mut Services<'_>) -> Result<()> + Send + 'static,
+    ) -> Self {
+        self.setup.push(Box::new(configure));
+        self
+    }
+    pub fn graph(mut self, graph: impl Subgraph) -> Self {
+        self.graphs.push(Arc::new(graph));
+        self
+    }
+    pub fn processor(mut self, processor: impl Processor) -> Self {
+        self.processors.push(Arc::new(processor));
+        self
+    }
+    pub fn task(mut self, task: impl Task) -> Self {
+        self.tasks.push(Arc::new(task));
+        self
+    }
+    /// Register trusted native and Node blocks against this server's store.
+    pub fn workflows(
+        mut self,
+        setup: impl FnOnce(workflow::Builder, &Runtime) -> Result<workflow::Builder> + Send + 'static,
+    ) -> Self {
+        self.workflows = Some(Box::new(setup));
+        self
+    }
+    pub async fn prepare(mut self) -> Result<App> {
+        self.config.node = self.runtime.config.clone();
+        self.config.validate()?;
+        let pipeline =
+            Pipeline::prepare(&mut self.config, &self.javascript, &self.plugins, None).await?;
+        self.runtime.config = self.config.node.clone();
+        let result = self.prepare_with(pipeline.clone()).await;
+        if result.is_err() {
+            let _ = pipeline.close().await;
+        }
+        result
+    }
+    async fn prepare_with(mut self, pipeline: Arc<Pipeline>) -> Result<App> {
+        let telemetry = if let Some(options) = self.config.telemetry.clone() {
+            anyhow::ensure!(
+                self.runtime.reactor.observer.is_none(),
+                "the reactor already has a telemetry observer"
+            );
+            let telemetry = ph_telemetry::Telemetry::open(options).await?;
+            self.runtime.reactor.observer = Some(telemetry.observer());
+            Some(telemetry)
+        } else {
+            None
+        };
+        let result = self.assemble(telemetry.clone(), pipeline).await;
+        if result.is_err()
+            && let Some(exporter) = telemetry
+        {
+            let _ = exporter.close().await;
+        }
+        result
+    }
+    fn split(self) -> (runtime::Builder, Config, Installation) {
+        (
+            self.runtime,
+            self.config,
+            Installation {
+                setup: self.setup,
+                scopes: self.scopes,
+                workflows: self.workflows,
+                graphs: self.graphs,
+                processors: self.processors,
+                tasks: self.tasks,
+                javascript: self.javascript,
+            },
+        )
+    }
+
+    /// Install the host on a running application. The caller owns the
+    /// database, profile, peer connections and attachment cache. No socket
+    /// is opened. Close the host before changing that profile or releasing
+    /// the runtime. Install models on the original runtime builder.
+    pub async fn mount(mut self, runtime: &Runtime, cache: &Service) -> Result<Embedded> {
+        let plugins = std::mem::take(&mut self.plugins);
+        let (builder, mut config, installation) = self.split();
+        ensure!(
+            builder.registry.iter().next().is_none() && builder.backend.is_none(),
+            "install models and storage on the owning application"
+        );
+        ensure!(
+            config.peers.is_empty(),
+            "the owning application manages peers"
+        );
+        ensure!(
+            config.telemetry.is_none(),
+            "configure telemetry when creating the runtime"
+        );
+        ensure!(
+            config.attachments.directory.is_none() && config.attachments.bucket.is_none(),
+            "the owning application provides its attachment cache"
+        );
+        config.node = runtime.config.clone();
+        config.validate()?;
+        let pipeline = Pipeline::prepare(
+            &mut config,
+            &installation.javascript,
+            &plugins,
+            Some(runtime),
+        )
+        .await?;
+        let mut embedded = match installation
+            .configure(&config, runtime, Some(cache), pipeline.clone())
+            .await
+        {
+            Ok(services) => services,
+            Err(error) => {
+                let _ = pipeline.close().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = embedded.activate().await {
+            let _ = embedded.close().await;
+            return Err(error);
+        }
+        Ok(embedded)
+    }
+
+    async fn assemble(
+        self,
+        telemetry: Option<ph_telemetry::Telemetry>,
+        pipeline: Arc<Pipeline>,
+    ) -> Result<App> {
+        let (builder, config, installation) = self.split();
+        let runtime = builder.open().await?;
+        let mut composition = match installation
+            .configure(&config, &runtime, None, pipeline.clone())
+            .await
+        {
+            Ok(c) => c,
+            Err(error) => {
+                let _ = pipeline.close().await;
+                let _ = runtime.close().await;
+                return Err(error);
+            }
+        };
+        if let Some(t) = &telemetry {
+            let live = composition.managed.clone();
+            let fixed = composition.processors.clone();
+            let sampler = t.sampler(runtime.reactor().clone(), move || {
+                fixed.iter().cloned().chain(live.runners()).collect()
+            });
+            composition.tasks.push(Arc::new(sampler));
+            let exporter = t.clone();
+            composition.router =
+                composition
+                    .router
+                    .layer(middleware::from_fn(move |req: Request, next: Next| {
+                        let exporter = exporter.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let mut headers = axum::http::HeaderMap::new();
+                            if let Some(parent) = req.headers().get("traceparent") {
+                                headers.insert("traceparent", parent.clone());
+                            }
+                            exporter.request(&method, &headers, next.run(req)).await
+                        }
+                    }));
+        }
+        Ok(App {
+            telemetry,
+            runtime,
+            config,
+            services: composition,
+        })
+    }
+    pub async fn start(self) -> Result<Switchboard> {
+        self.prepare().await?.start().await
+    }
+}
+
+struct Installation {
+    setup: Vec<Setup>,
+    scopes: Vec<Scope>,
+    workflows: Option<WorkflowSetup>,
+    graphs: Vec<Arc<dyn Subgraph>>,
+    processors: Vec<Arc<dyn Processor>>,
+    tasks: Vec<Arc<dyn Task>>,
+    javascript: NodeOptions,
+}
+
+/// A running set of Switchboard services without a listener or a second
+/// database owner. The application can execute GraphQL in process.
+pub struct Embedded {
+    plugins: Arc<Pipeline>,
+    request_timeout: Duration,
+    pub connect: Option<ph_connect::Inventory>,
+    pub api: Api,
+    pub attachments: Option<Service>,
+    pub processors: Vec<Runner>,
+    graphs: Vec<NodeGraph>,
+    nodes: Vec<Node>,
+    tasks: Vec<Arc<dyn Task>>,
+    router: Router,
+    workers: Supervisor,
+    managed: packages::Packages,
+    drain: Duration,
+}
+fn extension_options(
+    base: &NodeOptions,
+    databases: &std::collections::BTreeMap<String, String>,
+    name: &str,
+) -> Result<NodeOptions> {
+    let mut options = base.clone();
+    if let Some(variable) = databases.get(name) {
+        let dsn = std::env::var(variable)
+            .with_context(|| format!("missing database environment for {name}"))?;
+        ensure!(
+            dsn.starts_with("postgres://") || dsn.starts_with("postgresql://"),
+            "invalid package database URI for {name}"
+        );
+        options
+            .environment
+            .insert("PH_EXTENSION_DATABASE_URL".into(), dsn.into());
+    }
+    Ok(options)
+}
+impl Installation {
+    async fn configure(
+        mut self,
+        config: &Config,
+        runtime: &Runtime,
+        desktop: Option<&Service>,
+        plugins: Arc<Pipeline>,
+    ) -> Result<Embedded> {
+        plugins.setup(
+            runtime,
+            &mut Services {
+                scopes: &mut self.scopes,
+                graphs: &mut self.graphs,
+                processors: &mut self.processors,
+                tasks: &mut self.tasks,
+            },
+        )?;
+        for setup in self.setup {
+            setup(
+                runtime,
+                &mut Services {
+                    scopes: &mut self.scopes,
+                    graphs: &mut self.graphs,
+                    processors: &mut self.processors,
+                    tasks: &mut self.tasks,
+                },
+            )?;
+        }
+        let Self {
+            graphs,
+            mut processors,
+            mut tasks,
+            javascript: mut options,
+            mut scopes,
+            workflows,
+            ..
+        } = self;
+        if let Some(node) = &runtime.config.node_binary {
+            options.node = node.as_os_str().to_owned();
+        }
+        let settings = &config.authorization;
+        let reactor = runtime.reactor().clone();
+        let auth = Authorization::new(
+            settings.policy,
+            settings.admins.iter().cloned(),
+            settings.protected_by_default,
+        );
+        let mut host = Host::new(reactor.clone(), auth, runtime.credentials.clone());
+        host.authority = runtime.authority.clone();
+        host.sync = host
+            .sync
+            .with_purge_authorities(settings.purge_authorities.clone())?;
+        host.audience = settings.audience.clone();
+        host.require_authenticated = settings.require_authenticated_caller;
+        host.auth_exempt_paths = settings
+            .require_authenticated_caller_exempt_paths
+            .iter()
+            .map(|p| p.trim().trim_end_matches('/').to_owned())
+            .collect();
+        if settings.access.mode == AccessMode::Licensed {
+            let cfg = &settings.access;
+            let token =
+                std::env::var(&cfg.gate_token_env).context("missing Vetra licence gate token")?;
+            host.access_gate = Some(Arc::new(ph_api::gate::VetraGate::new(
+                cfg.gate_url
+                    .as_deref()
+                    .context("missing Vetra licence gate URL")?,
+                &token,
+                ph_api::gate::Options {
+                    app_id: cfg.app_id.clone(),
+                    grace: std::time::Duration::from_millis(cfg.grace_ms),
+                    ..Default::default()
+                },
+            )?));
+        }
+        host.origins = config.server.origins.clone();
+        host.prefix = config.server.prefix.clone();
+        host.public_origin = config.server.public_url.clone();
+        host.trust_forwarded_headers = config.server.trust_forwarded_headers;
+        let hooks = package_http::WebhookStore::new(&host);
+        host.provide("webhooks", hooks.clone())?;
+        host.recover().await?;
+        let counts = config
+            .analytics
+            .then(|| ph_analytics::Analytics::document_counts(reactor.clone()));
+        if let Some(service) = &counts {
+            host.provide("analytics", service.clone())?;
+        }
+        let cache = if !config.attachments.enabled {
+            None
+        } else if let Some(service) = desktop {
+            Some(service.clone())
+        } else {
+            Some(config.attachments.service(runtime)?)
+        };
+        let attachment_routes = if let Some(service) = &cache {
+            let mut routes = Routes::new(host.clone(), service.clone());
+            routes.max_ttl_seconds = config.attachments.download_ttl_seconds;
+            let secret = std::env::var_os(&config.attachments.signing_secret_env);
+            let signer = if let Some(secret) = secret {
+                let s = secret.to_str().context("invalid signing secret encoding")?;
+                ensure!(
+                    s == s.trim() && s.chars().count() >= 32,
+                    "invalid attachment signing secret"
+                );
+                Some(DownloadSigner::new(s)?)
+            } else if config.server.host.is_loopback() {
+                Some(DownloadSigner::ephemeral())
+            } else {
+                None
+            };
+            if let Some(signer) = signer {
+                let root =
+                    config.server.public_url.as_ref().map(|base| {
+                        format!("{}{}/", base.trim_end_matches('/'), config.server.prefix)
+                    });
+                routes = routes.signed(signer, root.as_deref())?;
+            }
+            host.provide(
+                "attachments",
+                ph_attachments::PackageAttachments::new(routes.clone()),
+            )?;
+            Some(routes)
+        } else {
+            None
+        };
+        let mut builder = api::ApiBuilder::new(host.clone());
+        if config.node.renown_directory.is_some() {
+            builder.mount(Arc::new(renown::Directory(runtime.credentials.clone())))?;
+        }
+        let mut workflow_routes = None;
+        let piece_access = workflow::pieces::Access::new(
+            config.workflow_access.clone(),
+            runtime.token_provider(60, host.audience.clone()),
+        );
+        let ai_config = config.ai.as_ref().filter(|opts| {
+            if settings.policy == ph_identity::AuthorizationPolicy::Open && !opts.allow_without_auth
+            {
+                tracing::warn!("skipping AI gateway on open host");
+                false
+            } else {
+                true
+            }
+        });
+        let mut pieces = vec![];
+        for package in &runtime.packages {
+            for (i, entry) in package.extensions.iter().enumerate() {
+                if entry.kind == "piece" {
+                    ensure!(
+                        !runtime
+                            .manager
+                            .get(&package.name)
+                            .is_some_and(|p| p.managed),
+                        "workflow pieces require a fixed deployment"
+                    );
+                    pieces.push(PackageEntry::approved(package.clone(), i)?);
+                }
+            }
+        }
+        let configured = !config.workflows.is_empty() || workflows.is_some() || !pieces.is_empty();
+        ensure!(
+            !configured || config.workflow_runtime != Some(false),
+            "workflow registrations require the workflow runtime"
+        );
+        let has_flows = configured
+            || (config.workflow_runtime == Some(true)
+                && settings.policy != ph_identity::AuthorizationPolicy::Open
+                && !settings.admins.is_empty());
+        if !has_flows && config.workflow_runtime == Some(true) {
+            tracing::warn!("workflow runtime requires an authenticated administrator");
+        }
+        ensure!(
+            has_flows || config.workflow_oauth.is_none(),
+            "OAuth requires a registered workflow"
+        );
+        let vault = if has_flows || ai_config.is_some() {
+            let node = &config.node;
+            let local = (node.postgres_env.is_none() && node.hypercore.is_none())
+                .then_some(node.data_dir.as_path());
+            let key = secrets::MasterKey::load(local, node.memory)?;
+            Some(secrets::Vault::open(reactor.store().clone(), key).await?)
+        } else {
+            None
+        };
+        if let Some(options) = ai_config {
+            let gateway = ai::router(
+                options.clone(),
+                vault.clone().context("missing AI credential store")?,
+            )?;
+            scopes.push(Scope::new(ai::PACKAGE, gateway));
+        }
+        let mut workflow_nodes = vec![];
+        if has_flows {
+            ensure!(
+                !host.authorization()?.is_supreme_admin(None) && !settings.admins.is_empty(),
+                "workflows require an authenticated administrator"
+            );
+            let vault = vault.context("missing workflow credential store")?;
+            let limits = config.workflow_limits.clone();
+            let max_bytes = limits.file_bytes as u64;
+            let mut setup = workflow::Builder::new(reactor.store().clone())
+                .secrets(vault.clone())
+                .limits(limits);
+            if let Some(origin) = &host.public_origin {
+                let origin = origin.trim_end_matches('/');
+                setup = setup.public_url(&format!("{origin}{}", config.server.prefix))?;
+            }
+            if let Some(attachments) = &cache {
+                setup = setup.files(workflows::RunFiles {
+                    attachments: attachments.clone(),
+                    account: ph_sdk::Subject {
+                        address: Some(runtime.account.address.clone()),
+                        key: Some(runtime.key.did().to_owned()),
+                    },
+                    max_bytes,
+                });
+            }
+            for entry in pieces {
+                setup = setup
+                    .piece(entry, options.clone(), piece_access.clone())
+                    .await?;
+            }
+            for flow in &config.workflows {
+                setup = setup.workflow(flow.clone())?;
+            }
+            if let Some(configure) = workflows {
+                setup = configure(setup, runtime)?;
+            }
+            let oauth = match &config.workflow_oauth {
+                Some(settings) => Some(
+                    workflow::oauth::Manager::open(
+                        settings.clone(),
+                        reactor.store().clone(),
+                        vault.clone(),
+                        host.public_origin.as_deref(),
+                        &config.server.prefix,
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            if let Some(manager) = &oauth {
+                setup = setup.oauth(manager.clone());
+            }
+            let engine = setup.build()?;
+            workflow_nodes.extend(engine.piece_workers());
+            processors.extend(engine.document_triggers().await?);
+            builder.mount(Arc::new(workflow::RuntimeGraph::new(
+                engine.clone(),
+                vault,
+                workflow::RuntimeOptions {
+                    auth_enforcement: reactor.config().replay.auth_enforcement,
+                    auth_conditions: reactor.config().replay.auth_conditions,
+                    identity: Some((
+                        Some(runtime.account.address.clone()),
+                        runtime.key.did().to_owned(),
+                    )),
+                    public_url: host.public_origin.clone(),
+                    prefix: config.server.prefix.clone(),
+                },
+            )))?;
+            let mut routes = workflow::webhooks(engine.clone());
+            if let Some(manager) = oauth {
+                routes = routes.merge(manager.router());
+            }
+            workflow_routes = Some(routes);
+            builder.mount(Arc::new(engine.clone()))?;
+            tasks.push(Arc::new(engine));
+        }
+        if let Some(options) = &config.privacy {
+            let secret = std::env::var("PH_PRIVACY_DEPLOYMENT_SECRET")
+                .context("privacy requires PH_PRIVACY_DEPLOYMENT_SECRET")?;
+            let service = ph_privacy::Privacy::new(
+                host.clone(),
+                ph_privacy::Secret::new(secret)?,
+                options.clone(),
+            )?;
+            builder.mount(Arc::new(service.clone()))?;
+            tasks.push(Arc::new(service));
+        }
+        if config.server.model_graphs {
+            for model in reactor.registry().iter() {
+                if reactor
+                    .registry()
+                    .latest(model.id())
+                    .is_some_and(|m| m.version() == model.version())
+                {
+                    builder.mount(Arc::new(ModelGraph::new(model)?))?;
+                }
+            }
+        }
+        if config.server.drive_nodes {
+            builder.mount(Arc::new(ph_api::DriveGraph))?;
+        }
+        for graph in graphs {
+            builder.mount(graph)?;
+        }
+        let contributed = plugins.ready(&host).await?;
+        for group in &contributed {
+            for graph in &group.graphs {
+                builder.mount(Arc::new(graph.clone()))?;
+            }
+        }
+        let mut graphs = vec![];
+        let mut nodes = workflow_nodes;
+        let mut runners = processors
+            .into_iter()
+            .map(|p| Runner::shared(reactor.clone(), p))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(counts) = counts {
+            if let Some(projection) = counts.processor() {
+                runners.push(Runner::new(reactor.clone(), projection)?);
+            }
+            builder.mount(Arc::new(counts))?;
+        }
+        for package in &runtime.packages {
+            if runtime
+                .manager
+                .get(&package.name)
+                .is_some_and(|p| p.managed)
+            {
+                continue;
+            }
+            let options = extension_options(&options, &config.extension_databases, &package.name)?;
+            for index in 0..package.extensions.len() {
+                let entry = PackageEntry::approved(package.clone(), index)?;
+                match entry.kind() {
+                    "subgraph" => {
+                        let graph =
+                            NodeGraph::open_with(entry, options.clone(), Some(host.clone()))
+                                .await?;
+                        builder.mount(Arc::new(graph.clone()))?;
+                        graphs.push(graph);
+                    }
+                    "processor" => {
+                        let processor =
+                            NodeProcessor::open_with(entry, options.clone(), Some(host.clone()))
+                                .await?
+                                .with_host(host.clone(), Default::default())
+                                .await?;
+                        nodes.push(processor.node());
+                        runners.push(Runner::new(reactor.clone(), processor)?);
+                    }
+                    "job" => tasks.push(Arc::new(NodeTask::open(entry, options.clone()).await?)),
+                    // Browser and CLI entrypoints are activated by those hosts.
+                    "editor" | "app" | "function" | "piece" | "plugin" => {}
+                    kind => anyhow::bail!("unsupported extension {kind} in {}", package.name),
+                }
+            }
+        }
+        let workers = Supervisor::default();
+        let priority = extensions::Priority::default();
+        if !runners.is_empty() || !config.node.catalog.is_empty() {
+            tasks.push(Arc::new(priority.clone()));
+            runners = runners
+                .into_iter()
+                .map(|r| r.controlled_by(priority.clone()))
+                .collect();
+        }
+        let site = if let Some(site) = config.server.connect.clone() {
+            let bundle = tokio::task::spawn_blocking(move || {
+                ph_connect::Bundle::open(&site.bundle, site.sha256.as_deref())
+            })
+            .await??;
+            if let Some(catalog) = &bundle.models {
+                if let Some(browser) = &catalog.replay_fingerprint {
+                    let server = reactor.config().replay.fingerprint();
+                    ensure!(
+                        browser == &server,
+                        "Connect and Switchboard disagree on replay settings (browser={browser:?}, server={server:?})"
+                    );
+                }
+                catalog.check(&reactor.registry())?;
+            }
+            Some(bundle)
+        } else {
+            None
+        };
+        let managed = packages::Packages::new(
+            config,
+            runtime,
+            options,
+            priority.clone(),
+            host.clone(),
+            site.as_ref().and_then(|s| s.models.clone()),
+        );
+        let fixed = package_http::Catalog::with_plugins(&nodes, &graphs, &contributed)?;
+        managed.reserve_http(fixed.owners(&scopes))?;
+        managed.restore(&mut builder).await?;
+        builder.mount(Arc::new(managed.clone()))?;
+        let inspection = inspection::Inspector::new(
+            config,
+            workflow_routes.is_some(),
+            &host,
+            &runners,
+            cache.clone(),
+            workers.monitor(),
+            managed.clone(),
+        );
+        if config.server.inspection {
+            builder.mount(Arc::new(inspection.clone()))?;
+        }
+        if config.server.inspection_admin {
+            tasks.push(Arc::new(inspection.memory.clone()));
+            tasks.push(Arc::new(inspection.keyframes.clone()));
+            builder.mount(Arc::new(inspection::Admin(inspection)))?;
+        }
+        let api = builder.build()?;
+        piece_access.attach(&api)?;
+        let mut router = ph_api::router(api.clone()).merge(package_http::router(
+            &host,
+            fixed,
+            managed.clone(),
+            hooks,
+            scopes,
+        )?);
+        if let Some(options) = &config.mcp {
+            router = router.merge(mcp::router(host.clone(), options.clone()));
+        }
+        if let Some(hooks) = workflow_routes {
+            router = router.merge(hooks);
+        }
+        let attachments = if let Some(routes) = attachment_routes {
+            let service = routes.service.clone();
+            router = router.merge(ph_attachments::router(routes));
+            tasks.push(Arc::new(background::Sweeper(service.clone())));
+            Some(service)
+        } else {
+            None
+        };
+        let declared = if desktop.is_none() {
+            runtime.declared_peers().await?
+        } else {
+            vec![]
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for peer in config.peers.iter().chain(&declared) {
+            ensure!(ids.insert(&peer.id), "duplicate peer id");
+            let session = peer.session(runtime, &host.sync, attachments.as_ref())?;
+            host.sync
+                .register(
+                    &session.remote,
+                    ph_sync::Transport::source(&session.transport),
+                )
+                .await?;
+            tasks.push(Arc::new(background::Follower {
+                session,
+                interval: Duration::from_millis(peer.interval_ms),
+            }));
+        }
+        for proc in &runners {
+            proc.checkpoint().await?;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for name in tasks
+            .iter()
+            .map(|t| t.name())
+            .chain(runners.iter().map(Runner::name))
+        {
+            ensure!(
+                !name.is_empty() && names.insert(name),
+                "invalid or duplicate worker {name}"
+            );
+        }
+        managed.bind(&api, names.into_iter().map(str::to_owned).collect())?;
+        if config.server.metrics {
+            router = metrics::mount(
+                router,
+                api.clone(),
+                runners.clone(),
+                config.server.host.is_loopback(),
+                workers.monitor(),
+                runtime,
+                managed.clone(),
+            );
+        }
+        let connect = if let Some(bundle) = site {
+            let inventory = bundle.inventory.clone();
+            router = ph_connect::mount(router, bundle);
+            Some(inventory)
+        } else {
+            None
+        };
+        let lost = runtime.lost();
+        let cancelled = host.shutdown.clone();
+        let timeout = Duration::from_secs(config.server.request_seconds);
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let unavailable = lost.is_cancelled() || cancelled.is_cancelled();
+            let controller = priority.clone();
+            async move {
+                if unavailable && req.uri().path() != "/health" {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "starting").into_response();
+                }
+                let started = std::time::Instant::now();
+                let result = match tokio::time::timeout(timeout, next.run(req)).await {
+                    Ok(response) => response,
+                    Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+                };
+                controller.request(started.elapsed());
+                result
+            }
+        }));
+        if !config.server.origins.is_empty() {
+            let origins = config
+                .server
+                .origins
+                .iter()
+                .map(|v| v.parse::<HeaderValue>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            router = router.layer(
+                CorsLayer::new()
+                    .allow_origin(origins)
+                    .allow_methods([
+                        Method::GET,
+                        Method::HEAD,
+                        Method::POST,
+                        Method::DELETE,
+                        Method::PUT,
+                        Method::PATCH,
+                    ])
+                    .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+                    .expose_headers([
+                        header::CONTENT_DISPOSITION,
+                        header::RETRY_AFTER,
+                        header::HeaderName::from_static("attachment-metadata"),
+                        header::HeaderName::from_static("attachment-pending"),
+                    ]),
+            );
+        }
+        if !config.server.prefix.is_empty() {
+            router = Router::new().nest(&config.server.prefix, router);
+        }
+        Ok(Embedded {
+            plugins,
+            request_timeout: Duration::from_secs(config.server.request_seconds),
+            drain: config.drain(),
+            connect,
+            api,
+            workers,
+            managed,
+            attachments,
+            graphs,
+            nodes,
+            processors: runners,
+            tasks,
+            router,
+        })
+    }
+}
+impl Attachments {
+    /// Open the same content store for HTTP, peer sync and offline recovery.
+    pub fn service(&self, runtime: &Runtime) -> Result<Service> {
+        let a = self;
+        ensure!(
+            a.bucket.is_none() || a.directory.is_none(),
+            "select one attachment backend"
+        );
+        let r = runtime.reactor().clone();
+        let mut service = if let Some(bucket) = &a.bucket {
+            #[cfg(feature = "s3")]
+            {
+                if let Some(config) = &a.s3 {
+                    Service::s3_with_config(r, bucket, config)?
+                } else {
+                    Service::s3(r, bucket)?
+                }
+            }
+            #[cfg(not(feature = "s3"))]
+            anyhow::bail!("rebuild with s3 to use bucket {bucket}")
+        } else if runtime.config.memory && a.directory.is_none() {
+            Service::memory(r)
+        } else {
+            Service::filesystem(
+                r,
+                a.directory
+                    .clone()
+                    .unwrap_or_else(|| runtime.config.data_dir.join("attachments")),
+            )?
+        };
+        service.max_bytes = a.max_bytes;
+        service.ttl_seconds = a.reservation_ttl_seconds;
+        Ok(service)
+    }
+}
+impl Embedded {
+    pub fn plugin_names(&self) -> Vec<&str> {
+        self.plugins.names()
+    }
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+    pub fn monitor(&self) -> extensions::Monitor {
+        self.workers.monitor()
+    }
+    async fn activate(&mut self) -> Result<()> {
+        self.plugins.observe(Hook::OnDrivesReady).await?;
+        for runner in &self.processors {
+            runner.catch_up().await?;
+            self.workers.start(runner.clone())?;
+        }
+        for task in &self.tasks {
+            self.workers.mount(task.clone())?;
+        }
+        self.managed.start();
+        Ok(())
+    }
+    pub async fn close(mut self) -> Result<()> {
+        let mut result = self.plugins.close().await;
+        self.api.host.shutdown.cancel();
+        result = result.and(self.managed.stop().await);
+        result = result.and(self.workers.stop(self.drain).await);
+        for graph in self.graphs {
+            result = result.and(graph.close().await);
+        }
+        for node in self.nodes {
+            result = result.and(node.close().await);
+        }
+        result
+    }
+}
+
+pub struct App {
+    pub telemetry: Option<ph_telemetry::Telemetry>,
+    pub runtime: Runtime,
+    pub config: Config,
+    pub services: Embedded,
+}
+impl std::ops::Deref for App {
+    type Target = Embedded;
+    fn deref(&self) -> &Self::Target {
+        &self.services
+    }
+}
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.services
+    }
+}
+impl App {
+    pub fn status(&self) -> Value {
+        let mut workers = self.workers.status();
+        workers.extend(self.managed.workers());
+        let replay = self.runtime.reactor().config().replay;
+        json!({"appKey":self.runtime.key.did(),"subgraphs":self.api.routes(),"workers":workers,"connect":self.connect,
+            "plugins":self.plugin_names(),
+            "workflowRuntime":if self.api.routes().iter().any(|name|name=="workflow-runtime") {"active"}
+                else if self.config.workflow_runtime==Some(true) {"requires-administrator"} else {"disabled"},
+            "execution":self.runtime.reactor().worker_stats(),
+            "drives":self.runtime.drives,
+            "featureFlags":ph_runtime::FeatureFlags::from(replay),"replayFingerprint":replay.fingerprint(),
+            "packages":self.runtime.manager.packages().iter().map(|p|&p.name).collect::<Vec<_>>(),
+            "models":self.runtime.reactor().registry().iter().map(|m|json!({"id":m.id(),"version":m.version()})).collect::<Vec<_>>()})
+    }
+    pub async fn start(mut self) -> Result<Switchboard> {
+        let starting = async {
+            self.services.activate().await?;
+            api::serve_router(self.router(), self.config.address()).await
+        }
+        .await;
+        match starting {
+            Ok(server) => Ok(Switchboard { app: self, server }),
+            Err(e) => {
+                let _ = self.close().await;
+                Err(e)
+            }
+        }
+    }
+    pub async fn close(self) -> Result<()> {
+        let mut result = self.services.close().await;
+        result = result.and(self.runtime.close().await);
+        if let Some(exporter) = self.telemetry {
+            result = result.and(exporter.close().await);
+        }
+        result
+    }
+}
+pub struct Switchboard {
+    pub app: App,
+    server: api::Server,
+}
+impl Switchboard {
+    pub async fn start(config: Config) -> Result<Self> {
+        Builder::new(config).start().await
+    }
+    pub fn address(&self) -> SocketAddr {
+        self.server.address
+    }
+    pub fn url(&self) -> String {
+        format!("http://{}{}", self.address(), self.app.config.server.prefix)
+    }
+    pub fn lost(&self) -> CancellationToken {
+        self.app.runtime.lost()
+    }
+    pub async fn stop(self) -> Result<()> {
+        self.app.api.host.shutdown.cancel();
+        let server = tokio::time::timeout(self.app.config.drain(), self.server.stop())
+            .await
+            .context("HTTP drain timed out")
+            .and_then(|v| v);
+        server.and(self.app.close().await)
+    }
+}
+
+/// Wait for interactive exit or the same stop request used by host-core.
+/// The listener only notifies the caller. It always gets to drain services.
+pub async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut stop = signal(SignalKind::terminate())?;
+        tokio::select! {_=stop.recv()=>{}, result=tokio::signal::ctrl_c()=>result?}
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = format!(r"\\.\pipe\ph-stop-{}", std::process::id());
+        match ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(name)
+        {
+            Ok(pipe) => {
+                tokio::select! {result=pipe.connect()=>result?,result=tokio::signal::ctrl_c()=>result?}
+            }
+            Err(e) => {
+                tracing::warn!(%e,"stop channel unavailable");
+                tokio::signal::ctrl_c().await?;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}

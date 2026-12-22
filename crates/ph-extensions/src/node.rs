@@ -1,0 +1,426 @@
+mod connection;
+mod http;
+mod listeners;
+use crate::{Result, Value, json};
+use anyhow::{Context, bail, ensure};
+use connection::Connection;
+pub use http::{ByteStream, HttpReply};
+pub(crate) use listeners::Listeners;
+use ph_api::RequestContext;
+pub use ph_model_js::NodeOptions;
+use ph_packages::VerifiedPackage;
+use std::{process::Stdio, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+};
+
+/// Services a workflow gives one piece call. The worker holds no handle to
+/// them, and none outlives the call.
+#[async_trait::async_trait]
+pub trait PieceHost: Send + Sync {
+    async fn call(&self, method: &str, arguments: Value) -> Result<Value>;
+}
+#[derive(Default)]
+pub struct PieceCall<'a> {
+    pub arguments: Value,
+    pub context: Option<&'a RequestContext>,
+    pub write: bool,
+    pub host: Option<&'a dyn PieceHost>,
+    pub timeout: Option<Duration>,
+}
+/// What a single request may reach while it runs.
+#[derive(Default)]
+pub(crate) struct Scope<'a> {
+    context: Option<&'a RequestContext>,
+    write: bool,
+    transfer: Option<&'a mut http::Transfer>,
+    listeners: Option<&'a Listeners>,
+    piece: Option<&'a dyn PieceHost>,
+}
+
+/// An operator-approved entrypoint. Reverify immutable artifacts before
+/// every cold worker start, including restarts caused by a trapped extension.
+#[derive(Clone)]
+pub struct PackageEntry {
+    pub(crate) specifier: String,
+    pub(crate) export: String,
+    pub(crate) kind: String,
+    pub(crate) options: Value,
+    pub(crate) package: Option<Arc<VerifiedPackage>>,
+}
+impl PackageEntry {
+    pub fn approved(package: Arc<VerifiedPackage>, index: usize) -> Result<Self> {
+        let entry = package
+            .extensions
+            .get(index)
+            .context("missing package extension")?;
+        Ok(Self {
+            specifier: entry
+                .path
+                .to_str()
+                .context("invalid extension path")?
+                .to_owned(),
+            export: entry.export.clone(),
+            kind: entry.kind.clone(),
+            options: entry.options.clone(),
+            package: Some(package),
+        })
+    }
+    /// Set a host-controlled option on top of the package's own.
+    pub fn option(mut self, name: &str, value: Value) -> Self {
+        if !self.options.is_object() {
+            self.options = json!({});
+        }
+        self.options[name] = value;
+        self
+    }
+    /// Explicit development use only. No path in a received document is
+    /// ever passed here. Importing JavaScript executes trusted application code.
+    pub fn trusted(specifier: &str, export: &str, kind: &str, options: Value) -> Self {
+        Self {
+            specifier: specifier.to_owned(),
+            export: export.to_owned(),
+            kind: kind.to_owned(),
+            options,
+            package: None,
+        }
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub fn options(&self) -> &Value {
+        &self.options
+    }
+    /// Override only the settings passed to the plugin factory. Execution
+    /// capabilities come from the approved manifest itself.
+    pub fn plugin_config(mut self, config: &serde_json::Map<String, Value>) -> Result<Self> {
+        ensure!(self.kind == "plugin", "expected a plugin export");
+        if self.options.is_null() {
+            self.options = json!({});
+        }
+        ensure!(self.options.is_object(), "invalid plugin options");
+        self.options["config"] = json!(config);
+        Ok(self)
+    }
+    pub fn export(&self) -> &str {
+        &self.export
+    }
+    pub fn specifier(&self) -> &str {
+        &self.specifier
+    }
+}
+pub async fn execute_package(
+    specifier: &str,
+    export: &str,
+    args: Vec<Value>,
+    options: NodeOptions,
+) -> Result<Value> {
+    let entry = PackageEntry::trusted(specifier, export, "function", Value::Null);
+    invoke(entry, args, options).await
+}
+pub async fn invoke(entry: PackageEntry, args: Vec<Value>, options: NodeOptions) -> Result<Value> {
+    ensure!(entry.kind() == "function", "expected a function export");
+    let node = Node::open(entry, options).await?;
+    let value = node
+        .request(json!({"method":"invoke","args":args}), None, false)
+        .await?;
+    node.close().await?;
+    Ok(value)
+}
+
+impl Connection {
+    async fn start(
+        entry: &PackageEntry,
+        options: &NodeOptions,
+        host: Option<&ph_api::Host>,
+    ) -> Result<(Arc<Self>, Value)> {
+        let mut approved = options.approved_sources.clone();
+        let mut cwd = options.project_root.as_path();
+        if let Some(package) = &entry.package {
+            package.recheck()?;
+            approved = Some(package.approved_paths());
+            cwd = package.directory();
+        }
+        ensure!(
+            (1024..=256 * 1024 * 1024).contains(&options.max_frame_bytes) && options.heap_mb >= 16,
+            "invalid resource limit"
+        );
+        let module = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            ph_model_js::SOURCE_LOADER,
+            include_str!("../http.mjs"),
+            include_str!("../../ph-model-wasm/js/materialize.mjs"),
+            include_str!("../../ph-attachments/js/streams.mjs"),
+            include_str!("../analytics.mjs"),
+            include_str!("../services.mjs"),
+            include_str!("../processor-session.mjs"),
+            include_str!("../processor.mjs"),
+            include_str!("../piece-props.mjs"),
+            include_str!("../piece-context.mjs"),
+            include_str!("../piece.mjs"),
+            include_str!("../plugin.mjs"),
+            include_str!("../extension.mjs")
+        );
+        let source = if entry.kind == "function" {
+            module
+        } else {
+            format!(
+                "{}\nrun({});",
+                include_str!("../transport.mjs"),
+                serde_json::to_string(&module)?
+            )
+        };
+        let mut child = Command::new(&options.node)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(&options.environment)
+            .args([
+                "--input-type=module",
+                "--experimental-import-meta-resolve",
+                "--disable-warning=ExperimentalWarning",
+            ])
+            .arg(format!("--max-old-space-size={}", options.heap_mb))
+            .arg("--eval")
+            .arg(ph_model_js::NODE_BOOTSTRAP)
+            .arg(source.len().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if options.inherit_stderr {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true)
+            .spawn()
+            .context("could not start Node extension worker")?;
+        let mut stdin = child.stdin.take().context("extension input")?;
+        stdin.write_all(source.as_bytes()).await?;
+        let stdout = child.stdout.take().context("extension output")?;
+        let session = Self::spawn(
+            entry.package.as_ref().map(|p| p.name.clone()),
+            child,
+            stdin,
+            stdout,
+            options.max_frame_bytes,
+        );
+        let setup = host.map(|h| h.request(Default::default()));
+        let description = session
+            .exchange(
+                json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,
+            "export":entry.export,"options":entry.options,"approvedSources":approved,
+            "package":entry.package.as_ref().map(|p|&p.name),"prefix":host.map(|h|&h.prefix),
+            "key":host.map(|h|h.reactor.identity().did()),"publicOrigin":host.and_then(|h|h.public_origin.as_deref())}),
+                setup.as_ref(),
+                false,None,
+            )
+            .await?;
+        Ok((session, description))
+    }
+}
+struct Worker {
+    setup: Option<ph_api::Host>,
+    entry: PackageEntry,
+    options: NodeOptions,
+    description: Value,
+    live: Mutex<Option<Arc<Connection>>>,
+    closing: ph_sdk::CancellationToken,
+}
+#[derive(Clone)]
+pub struct Node(Arc<Worker>);
+impl Node {
+    pub async fn open(entry: PackageEntry, options: NodeOptions) -> Result<Self> {
+        Self::open_with(entry, options, None).await
+    }
+    pub(crate) async fn open_with(
+        entry: PackageEntry,
+        options: NodeOptions,
+        setup: Option<ph_api::Host>,
+    ) -> Result<Self> {
+        let (session, description) = tokio::time::timeout(
+            options.timeout,
+            Connection::start(&entry, &options, setup.as_ref()),
+        )
+        .await
+        .context("extension startup deadline")??;
+        Ok(Self(Arc::new(Worker {
+            setup,
+            entry,
+            options,
+            description,
+            live: Mutex::new(Some(session)),
+            closing: Default::default(),
+        })))
+    }
+    pub fn description(&self) -> &Value {
+        &self.0.description
+    }
+    /// Call a block using only the per-call Reactor facade and services granted
+    /// by the workflow host. The entry itself was resolved when mounting the
+    /// package. The step's own deadline replaces the package default.
+    pub async fn piece(&self, call: PieceCall<'_>) -> Result<Value> {
+        let mut request = call.arguments;
+        ensure!(
+            self.0.entry.kind() == "piece" && request.is_object(),
+            "expected an installed workflow piece"
+        );
+        request["method"] = json!("piece");
+        request["reactor"] = json!(call.context.is_some());
+        let scope = Scope {
+            context: call.context,
+            write: call.write,
+            piece: call.host,
+            ..Default::default()
+        };
+        self.request_in(
+            request,
+            scope,
+            call.timeout.unwrap_or(self.0.options.timeout),
+        )
+        .await
+    }
+    pub fn package(&self) -> Option<&str> {
+        self.0.entry.package.as_ref().map(|p| p.name.as_str())
+    }
+    pub async fn handle_http(
+        &self,
+        ctx: &RequestContext,
+        method: &str,
+        mut input: Value,
+        write: bool,
+    ) -> Result<Value> {
+        ensure!(
+            matches!(method, "http" | "webhook" | "webhookPolicy"),
+            "invalid route method"
+        );
+        input["method"] = json!(method);
+        if method == "http" {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use futures::StreamExt;
+            let mut response = self.stream_http(ctx.clone(), input, write, None).await?;
+            let mut bytes = vec![];
+            while let Some(chunk) = response.body.next().await {
+                let data = chunk?;
+                ensure!(
+                    bytes.len() + data.len() <= 8 * 1024 * 1024,
+                    "use stream_http for a large response"
+                );
+                bytes.extend_from_slice(&data);
+            }
+            response.head["body"] = json!(STANDARD.encode(bytes));
+            return Ok(response.head);
+        }
+        self.request(input, Some(ctx), write).await
+    }
+    pub(crate) async fn independent(&self) -> Result<Self> {
+        let worker = Self::open_with(
+            self.0.entry.clone(),
+            self.0.options.clone(),
+            self.0.setup.clone(),
+        )
+        .await?;
+        ensure!(
+            worker.description() == self.description(),
+            "extension changed on restart"
+        );
+        Ok(worker)
+    }
+    async fn connection(&self) -> Result<Arc<Connection>> {
+        let mut live = self.0.live.lock().await;
+        ensure!(!self.0.closing.is_cancelled(), "extension has retired");
+        if let Some(connection) = live.as_ref().filter(|c| c.alive()) {
+            return Ok(connection.clone());
+        }
+        ensure!(
+            self.0.entry.kind() != "plugin",
+            "lifecycle plugin stopped, restart the host"
+        );
+        let (connection, desc) =
+            Connection::start(&self.0.entry, &self.0.options, self.0.setup.as_ref()).await?;
+        ensure!(desc == self.0.description, "extension changed on restart");
+        *live = Some(connection.clone());
+        Ok(connection)
+    }
+    pub(crate) async fn request(
+        &self,
+        request: Value,
+        ctx: Option<&RequestContext>,
+        write: bool,
+    ) -> Result<Value> {
+        let scope = Scope {
+            context: ctx,
+            write,
+            ..Default::default()
+        };
+        self.request_in(request, scope, self.0.options.timeout)
+            .await
+    }
+    async fn request_in(
+        &self,
+        request: Value,
+        scope: Scope<'_>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        tokio::time::timeout(timeout, async {
+            let worker = self.connection().await?;
+            tokio::select! {
+                result=worker.exchange_in(request,scope)=>result,
+                _=self.0.closing.cancelled()=>bail!("extension has retired"),
+            }
+        })
+        .await
+        .context("extension deadline exceeded")?
+    }
+    /// Waiting for a subscription event can legitimately take hours. Check
+    /// the same process and the caller's session while its next() is pending.
+    /// A hung JS event loop still has the normal per-request deadline.
+    pub(crate) async fn next_event(
+        &self,
+        ctx: &RequestContext,
+        stream: u64,
+        feeds: &Listeners,
+    ) -> Result<Value> {
+        let timeout = self.0.options.timeout;
+        let worker = tokio::time::timeout(timeout, self.connection())
+            .await
+            .context("extension unavailable")??;
+        let heartbeat = async {
+            loop {
+                tokio::time::sleep(timeout.min(Duration::from_secs(2))).await;
+                ctx.valid()?;
+                let pong = tokio::time::timeout(
+                    timeout,
+                    worker.exchange(json!({"method":"ping"}), Some(ctx), false, None),
+                )
+                .await
+                .context("subscription worker is unresponsive")??;
+                ensure!(pong == true, "invalid subscription heartbeat");
+            }
+        };
+        tokio::select! {
+            result=worker.exchange_in(json!({"method":"next","stream":stream}),Scope {
+                context: Some(ctx),
+                listeners: Some(feeds),
+                ..Default::default()
+            })=>result,
+            err=heartbeat=>err,
+            _=self.0.closing.cancelled()=>bail!("extension has retired"),
+        }
+    }
+    pub async fn close(&self) -> Result<()> {
+        self.0.closing.cancel();
+        let mut live = self.0.live.lock().await;
+        if let Some(session) = live.take().filter(|s| s.alive()) {
+            let result = tokio::time::timeout(
+                self.0.options.timeout.min(Duration::from_secs(5)),
+                session.exchange(json!({"method":"close"}), None, false, None),
+            )
+            .await;
+            session.finish().await;
+            result.context("extension did not drain")??;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,384 @@
+//! Waitpoints a step creates while it runs, and the public links that resume
+//! them. A link can be used before its step has paused, so a delivery that
+//! comes early is kept and applied when the run starts waiting.
+use crate::{Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest, json};
+use anyhow::{Context, bail, ensure};
+use ph_store::Commit;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub(crate) const LINKS: &str = "workflow.links";
+const TOKENS: &str = "workflow.links.tokens";
+/// Failures of called workflows still to be reported to their callers.
+pub(crate) const CALLBACKS: &str = "workflow.callbacks";
+
+/// What a run answers the HTTP request it holds with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunResponse {
+    pub status: Option<u16>,
+    #[serde(deserialize_with = "headers")]
+    pub headers: BTreeMap<String, String>,
+    pub body: Value,
+}
+fn headers<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    let map = Option::<BTreeMap<String, Value>>::deserialize(input)?.unwrap_or_default();
+    Ok(map
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let text = match value {
+                Value::String(text) => text,
+                Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            Some((name.to_ascii_lowercase(), text))
+        })
+        .collect())
+}
+
+pub struct WaitRequest {
+    pub kind: WaitKind,
+    pub resume_at: Option<u64>,
+    pub expires_at: Option<u64>,
+    /// Sent to the request the run holds once it pauses.
+    pub response: Option<RunResponse>,
+    pub token: Option<String>,
+}
+pub struct CreatedWaitpoint {
+    pub id: String,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum LinkState {
+    Open,
+    /// Used, possibly before its run was ready for it.
+    Consumed,
+    Closed,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Link {
+    pub run: String,
+    pub waitpoint: String,
+    pub path: String,
+    leg: u32,
+    pub kind: WaitKind,
+    pub resume_at: Option<u64>,
+    pub expires_at: Option<u64>,
+    pub response: Option<RunResponse>,
+    /// Only digests are kept. A copy of the store can't resume a run.
+    tokens: Vec<String>,
+    state: LinkState,
+    early: Option<Value>,
+}
+pub(crate) struct StoredLink {
+    pub key: String,
+    pub revision: u64,
+    pub link: Link,
+}
+#[derive(Debug)]
+pub enum Answer {
+    /// `leg` is the part of the run that this delivery starts.
+    Resumed {
+        run: Box<Run>,
+        leg: u32,
+    },
+    /// Somebody already used this link.
+    Already,
+    /// The run ended, or the link expired.
+    Gone,
+    Unknown,
+}
+fn token_key(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+pub(crate) fn random_token() -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    // Two v4 identifiers carry 244 random bits from the system generator.
+    URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
+}
+
+impl Link {
+    pub fn usable(&self) -> bool {
+        self.state != LinkState::Closed
+    }
+    pub fn used(&self) -> bool {
+        self.state == LinkState::Consumed || self.early.is_some()
+    }
+    /// The run may go on with this delivery: it waits for this link, or the
+    /// step that sent the link has finished successfully.
+    fn resumes(&self, run: &Run) -> bool {
+        run.waiting
+            .as_ref()
+            .is_some_and(|w| w.waitpoint_id == self.waitpoint)
+            || run
+                .steps
+                .iter()
+                .any(|s| s.path == self.path && s.status == StepStatus::Succeeded)
+    }
+    pub fn pending(&self, run: &Run) -> Option<Value> {
+        self.early.clone().filter(|_| self.resumes(run))
+    }
+    pub fn consumed(mut self) -> Result<Value> {
+        self.state = LinkState::Consumed;
+        self.early = None;
+        Ok(serde_json::to_value(self)?)
+    }
+}
+impl Services<'_> {
+    /// Durable before the URL is handed out. Asking again in the same step
+    /// returns the same waitpoint, so a retry can't leave two of them.
+    pub async fn create_waitpoint(&self, wait: WaitRequest) -> Result<CreatedWaitpoint> {
+        let (run, step) = self.step.context("only a workflow step can wait")?;
+        ensure!(run.test_step.is_none(), "a step test can't wait");
+        let flow = self.engine.workflow(self.flow)?;
+        let now = self.engine.store.now_ms().await?;
+        let limit = flow
+            .policy
+            .max_suspension_days
+            .map(|days| now.saturating_add(days.saturating_mul(86_400_000)));
+        if wait.kind == WaitKind::Delay {
+            let at = wait.resume_at.context("a delay needs a resume time")?;
+            ensure!(
+                limit.is_none_or(|end| at <= end),
+                "the delay is longer than this workflow's maxSuspensionDays"
+            );
+        }
+        let token = wait.token.unwrap_or_else(random_token);
+        ensure!((32..=256).contains(&token.len()), "invalid resume token");
+        let url = match self.resume_url(&token) {
+            // A delay resumes by itself, so it doesn't need an address.
+            Err(_) if wait.kind == WaitKind::Delay => String::new(),
+            url => url?,
+        };
+        let hash = token_key(&token);
+        for _ in 0..8 {
+            let existing = self.engine.links(&run.id).await?.into_iter().find(|row| {
+                row.link.path == step.path && row.link.leg == run.leg && row.link.usable()
+            });
+            let (key, revision, mut link) = match existing {
+                Some(mut row) => {
+                    row.link.kind = wait.kind.clone();
+                    row.link.resume_at = wait.resume_at;
+                    row.link.response = wait.response.clone();
+                    (row.key, row.revision, row.link)
+                }
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let link = Link {
+                        run: run.id.clone(),
+                        waitpoint: id.clone(),
+                        path: step.path.clone(),
+                        leg: run.leg,
+                        kind: wait.kind.clone(),
+                        resume_at: wait.resume_at,
+                        expires_at: wait.expires_at.into_iter().chain(limit).min(),
+                        response: wait.response.clone(),
+                        tokens: vec![],
+                        state: LinkState::Open,
+                        early: None,
+                    };
+                    (format!("{}/{id}", run.id), 0, link)
+                }
+            };
+            link.tokens.push(hash.clone());
+            let id = link.waitpoint.clone();
+            let mut batch = Commit::default();
+            batch
+                .guard(LINKS, &key, revision)
+                .put(LINKS, &key, serde_json::to_value(link)?)
+                .put(TOKENS, &hash, json!(key));
+            match self.engine.store.commit(batch).await {
+                Ok(_) => return Ok(CreatedWaitpoint { id, url }),
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("waitpoint is busy")
+    }
+}
+impl Engine {
+    pub(crate) async fn links(&self, run: &str) -> Result<Vec<StoredLink>> {
+        self.store
+            .scan(LINKS, &format!("{run}/"), None, 1024)
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok(StoredLink {
+                    link: serde_json::from_value(row.value)?,
+                    key: row.key,
+                    revision: row.revision,
+                })
+            })
+            .collect()
+    }
+    pub(crate) async fn link(&self, run: &str, waitpoint: &str) -> Result<Option<StoredLink>> {
+        let key = format!("{run}/{waitpoint}");
+        let row = self.store.get(LINKS, &key).await?;
+        row.value
+            .map(|value| {
+                Ok(StoredLink {
+                    key,
+                    revision: row.revision,
+                    link: serde_json::from_value(value)?,
+                })
+            })
+            .transpose()
+    }
+    pub(crate) async fn link_for_token(&self, token: &str) -> Result<Option<StoredLink>> {
+        let Some(key) = self.store.get(TOKENS, &token_key(token)).await?.value else {
+            return Ok(None);
+        };
+        let (run, waitpoint) = key
+            .as_str()
+            .and_then(|key| key.split_once('/'))
+            .context("invalid link record")?;
+        self.link(run, waitpoint).await
+    }
+    pub(crate) async fn remove_links(&self, run: &str, batch: &mut Commit) -> Result<()> {
+        for row in self.links(run).await? {
+            for token in row.link.tokens {
+                batch.delete(TOKENS, token);
+            }
+            batch.delete(LINKS, row.key);
+        }
+        Ok(())
+    }
+    /// Use a resume link. Safe to repeat: the first delivery wins.
+    pub async fn answer(&self, token: &str, payload: Value) -> Result<Answer> {
+        match self.link_for_token(token).await? {
+            Some(row) => {
+                self.answer_waitpoint(&row.link.run, &row.link.waitpoint, payload)
+                    .await
+            }
+            None => Ok(Answer::Unknown),
+        }
+    }
+    pub(crate) async fn answer_waitpoint(
+        &self,
+        run: &str,
+        waitpoint: &str,
+        payload: Value,
+    ) -> Result<Answer> {
+        ensure!(
+            serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
+            "resume payload too large"
+        );
+        for _ in 0..32 {
+            let Some(row) = self.link(run, waitpoint).await? else {
+                return Ok(Answer::Unknown);
+            };
+            match row.link.state {
+                LinkState::Consumed => return Ok(Answer::Already),
+                LinkState::Closed => return Ok(Answer::Gone),
+                LinkState::Open if row.link.early.is_some() => return Ok(Answer::Already),
+                LinkState::Open => {}
+            }
+            let now = self.store.now_ms().await?;
+            if !self.contains_run(run).await? || row.link.expires_at.is_some_and(|at| at <= now) {
+                return Ok(Answer::Gone);
+            }
+            let job = self.read(run).await?;
+            let state = &job.entry.run;
+            if state.status.terminal() {
+                return Ok(Answer::Gone);
+            }
+            let next = state.leg + 1;
+            let result = if state.waiting.is_some() && row.link.resumes(state) {
+                self.resume_with(job, &row, payload.clone()).await
+            } else if state.paused() {
+                // A step that failed after sending its link can't be resumed.
+                return Ok(Answer::Gone);
+            } else {
+                self.keep_early(job, &row, payload.clone()).await
+            };
+            match result {
+                Ok(run) => {
+                    return Ok(Answer::Resumed {
+                        run: Box::new(run),
+                        leg: next,
+                    });
+                }
+                Err(e) if crate::journal::conflict(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        bail!("waitpoint is busy")
+    }
+    async fn keep_early(
+        &self,
+        job: crate::journal::Job,
+        row: &StoredLink,
+        payload: Value,
+    ) -> Result<Run> {
+        let mut link = row.link.clone();
+        link.early = Some(payload);
+        let mut batch = Commit::default();
+        batch
+            .guard(crate::journal::RUNS, &link.run, job.revision)
+            .guard(LINKS, &row.key, row.revision)
+            .put(LINKS, &row.key, serde_json::to_value(&link)?);
+        self.store.commit(batch).await?;
+        Ok(job.entry.run)
+    }
+    /// Tell the caller of a failed workflow. Recorded with the failure itself,
+    /// so a crash in between only delays the message.
+    pub(crate) async fn callbacks(&self) -> Result<()> {
+        for row in self.store.scan(CALLBACKS, "", None, 128).await? {
+            let text = |name: &str| row.value[name].as_str().context("invalid callback");
+            let answer = self
+                .answer_waitpoint(
+                    text("run")?,
+                    text("waitpoint")?,
+                    row.value["payload"].clone(),
+                )
+                .await?;
+            tracing::debug!(?answer, "reported a failed workflow call");
+            let mut batch = Commit::default();
+            batch.delete(CALLBACKS, row.key);
+            self.store.commit(batch).await?;
+        }
+        Ok(())
+    }
+}
+impl Run {
+    /// Waiting for something other than its own next attempt.
+    pub(crate) fn paused(&self) -> bool {
+        self.waiting
+            .as_ref()
+            .is_some_and(|w| w.kind != WaitKind::Retry)
+    }
+    /// The answer this leg gave: its own response, else what its waitpoint
+    /// sends while the run is paused.
+    pub fn held_response(&self) -> Option<&RunResponse> {
+        self.response
+            .as_ref()
+            .or_else(|| self.waiting.as_ref()?.response.as_ref())
+    }
+}
+pub(crate) fn failure_callback(run: &Run) -> Result<Option<(String, Value)>> {
+    let Some((parent, waitpoint)) = run
+        .parent
+        .as_ref()
+        .and_then(|p| Some((&p.run_id, p.waitpoint_id.as_ref()?)))
+    else {
+        return Ok(None);
+    };
+    if !run.status.terminal() || run.status == Status::Succeeded {
+        return Ok(None);
+    }
+    let message = run.error.as_deref().unwrap_or("the called workflow failed");
+    let body = json!({"status":"error","data":{"message":message,"runId":run.id}});
+    Ok(Some((
+        digest(&(parent, waitpoint))?,
+        json!({"run":parent,"waitpoint":waitpoint,"payload":{"body":body,"headers":{},"queryParams":{}}}),
+    )))
+}

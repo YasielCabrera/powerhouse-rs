@@ -1,0 +1,85 @@
+use ph_model::{DomainError, Model, ModelBuilder, ModelType, Result};
+use serde::{Deserialize, Serialize};
+
+pub const TYPE: &str = "@PROJECT@/note";
+
+#[derive(Default, Serialize, Deserialize, ModelType)]
+pub struct Note {
+    pub text: String,
+    pub pinned: bool,
+}
+
+#[derive(Serialize, Deserialize, ModelType)]
+pub struct SetText {
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, ModelType)]
+pub struct SetPinned {
+    pub pinned: bool,
+}
+
+pub fn model() -> Result<Model> {
+    ModelBuilder::new(TYPE, "Note", 1, Note::default())
+        .description("A shared note with a pin")
+        .global::<SetText>("content", "setText", |state, input, _| {
+            if input.text.chars().count() > 8192 {
+                return Err(DomainError::new("TEXT_TOO_LONG", "TextTooLong"));
+            }
+            state.text = input.text;
+            Ok(())
+        })
+        .error("setText", "TextTooLong", "TEXT_TOO_LONG")
+        .global::<SetPinned>("content", "setPinned", |state, input, _| {
+            state.pinned = input.pinned;
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+    use ph_sdk::{Action, Client, Reactor, Registry};
+
+    #[cfg(feature="desktop")]
+    #[tokio::test]
+    async fn desktop_reads_the_local_subgraph() -> anyhow::Result<()> {
+        use ph_desktop::{Config, Workspace, switchboard};
+        let rt = ph_runtime::Builder::new(Config::in_memory()).model(model()?)?.open().await?;
+        let mut ws = Workspace::open(rt).await?;
+        ws.embed(|_| Ok(switchboard::Builder::new(Default::default()).graph(crate::subgraphs::notes::graph()))).await?;
+        let note = ws.runtime.client.create_named(TYPE, "Playbook").await?;
+        ws.runtime.client.apply(&note.key(), Action::new("SET_PINNED", ph_model::json!({"pinned":true}))).await?;
+        let reply = ws.graphql().execute("notes","{noteStats{count pinned}}").await?;
+        assert!(reply.errors.is_empty(), "{:?}",reply.errors);
+        assert_eq!(reply.data.into_json()?["noteStats"],ph_model::json!({"count":1,"pinned":1}));
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn undo_survives_replay() -> anyhow::Result<()> {
+        let mut registry = Registry::new();
+        registry.register(model()?)?;
+        let c = Client::new(Reactor::memory(registry)?);
+        let doc = c.create_named(TYPE, "Release notes").await?;
+        let key = doc.key();
+        let set = Action::new("SET_TEXT", ph_model::json!({"text": "Hello"}));
+        assert_eq!(c.apply(&key, set).await?.state["global"]["text"], "Hello");
+        c.undo(&key, "global").await?;
+        assert_eq!(c.read().require(&key).await?.state["global"]["text"], "");
+        let current = c.redo(&key, "global").await?;
+        assert_eq!(c.reactor().replay(&key).await?.document.state, current.state);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn portable_cases() -> Result<()> {
+    let mut registry = ph_model::Registry::new();
+    registry.register(model()?)?;
+    ph_model::cases::verify(&registry, include_bytes!("../../cases/note.json"))?;
+    Ok(())
+}
+

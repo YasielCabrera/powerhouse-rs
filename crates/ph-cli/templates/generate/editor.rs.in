@@ -1,0 +1,25 @@
+use crate::models::@MODEL@::TYPE;
+use ph_desktop::{Editor, EditorContext, egui};
+
+#[derive(Default)]
+struct @NAME@Editor;
+
+impl Editor for @NAME@Editor {
+    fn document_type(&self) -> &str {
+        TYPE
+    }
+    // Send a change with ctx.dispatch_input("ACTION", json!({...})). The
+    // next frame receives the resulting document.
+    fn show(&mut self, ui: &mut egui::Ui, ctx: &EditorContext<'_>) {
+        for (field, value) in ctx.state().as_object().into_iter().flatten() {
+            ui.horizontal(|ui| {
+                ui.strong(field);
+                ui.label(value.as_str().map_or_else(|| value.to_string(), str::to_owned));
+            });
+        }
+    }
+}
+
+pub fn editor() -> impl Editor {
+    @NAME@Editor
+}

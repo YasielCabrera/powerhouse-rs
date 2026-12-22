@@ -1,0 +1,831 @@
+use crate::{Host, Identity, ReactorGraph, RequestContext};
+use anyhow::{Context, Result, ensure};
+use async_graphql::{
+    Error, ErrorExtensions, Request, Response,
+    dynamic::{
+        self as gql, Field, FieldFuture, FieldValue, ResolverContext, SubscriptionFieldFuture,
+        TypeRef,
+    },
+};
+use async_graphql_parser::{
+    parse_schema,
+    types::{
+        BaseType, FieldDefinition, InputValueDefinition, Type, TypeDefinition, TypeKind,
+        TypeSystemDefinition,
+    },
+};
+use async_graphql_value::{ConstValue, Name};
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    pin::Pin,
+    sync::{Arc, RwLock, Weak},
+};
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldRequest {
+    pub parent_type: String,
+    pub field: String,
+    pub arguments: Value,
+    pub parent: Value,
+    pub selection: Value,
+}
+pub type Events = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'static>>;
+
+#[async_trait]
+pub trait Subgraph: Send + Sync + 'static {
+    /// Route component, for instance `projects` in `/graphql/projects`.
+    fn name(&self) -> &str;
+    fn sdl(&self) -> &str;
+    /// Publish the code-first document types and federation service SDL
+    /// in this standalone endpoint.
+    fn document_catalog(&self) -> bool {
+        false
+    }
+    fn concrete_type(&self, _abstract_name: &str, value: &Value) -> Option<String> {
+        value["__typename"].as_str().map(str::to_owned)
+    }
+    fn custom_field(&self, _parent_type: &str, _field: &str) -> bool {
+        false
+    }
+    async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value>;
+    async fn subscribe(&self, _ctx: RequestContext, request: FieldRequest) -> Result<Events> {
+        anyhow::bail!("unsupported subscription {}", request.field)
+    }
+}
+
+type Lifetimes = BTreeMap<String, ph_sdk::CancellationToken>;
+type Graphs = BTreeMap<String, Arc<dyn Subgraph>>;
+#[derive(Clone)]
+pub struct Api {
+    pub host: Host,
+    compiled: Arc<RwLock<Compiled>>,
+    updates: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A mounted management subgraph needs a weak reference to its schema owner
+/// so dropping the server also drops all approved package workers.
+#[derive(Clone)]
+pub struct WeakApi {
+    host: Host,
+    compiled: Weak<RwLock<Compiled>>,
+    updates: Arc<tokio::sync::Mutex<()>>,
+}
+impl WeakApi {
+    pub fn upgrade(&self) -> Option<Api> {
+        Some(Api {
+            host: self.host.clone(),
+            compiled: self.compiled.upgrade()?,
+            updates: self.updates.clone(),
+        })
+    }
+}
+pub struct GraphChange {
+    target: Arc<RwLock<Compiled>>,
+    replacement: Compiled,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+impl GraphChange {
+    /// This is infallible once preparation succeeds. Call after the durable
+    /// catalog transaction, with no await or cancellation point in between.
+    pub fn publish(self) -> u64 {
+        let revision = self.replacement.revision;
+        let mut current = self.target.write().unwrap_or_else(|e| e.into_inner());
+        for (route, old) in &current.graphs {
+            if !self
+                .replacement
+                .graphs
+                .get(route)
+                .is_some_and(|next| Arc::ptr_eq(old, next))
+            {
+                current.lifetimes[route].cancel();
+            }
+        }
+        *current = self.replacement;
+        revision
+    }
+}
+struct Compiled {
+    lifetimes: Lifetimes,
+    graphs: Graphs,
+    schemas: BTreeMap<String, gql::Schema>,
+    revision: u64,
+}
+pub struct ApiBuilder {
+    host: Host,
+    graphs: Graphs,
+}
+
+impl ApiBuilder {
+    pub fn new(host: Host) -> Self {
+        let mut graphs = Graphs::new();
+        graphs.insert("r".into(), Arc::new(ReactorGraph));
+        graphs.insert("auth".into(), Arc::new(crate::AuthGraph));
+        graphs.insert("system".into(), Arc::new(crate::SystemGraph));
+        Self { host, graphs }
+    }
+    pub fn graph(mut self, subgraph: impl Subgraph) -> Result<Self> {
+        self.mount(Arc::new(subgraph))?;
+        Ok(self)
+    }
+    pub fn mount(&mut self, subgraph: Arc<dyn Subgraph>) -> Result<()> {
+        let name = subgraph.name();
+        validate_route(name)?;
+        ensure!(
+            !self.graphs.contains_key(name),
+            "subgraph already mounted: {name}"
+        );
+        self.graphs.insert(name.to_owned(), subgraph);
+        Ok(())
+    }
+    pub fn build(self) -> Result<Api> {
+        let compiled = Compiled::new(
+            self.graphs,
+            1,
+            Default::default(),
+            &self.host.reactor.registry(),
+        )?;
+        Ok(Api {
+            host: self.host,
+            compiled: Arc::new(RwLock::new(compiled)),
+            updates: Default::default(),
+        })
+    }
+}
+
+fn validate_route(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() < 128
+            && !matches!(
+                name,
+                "r" | "auth" | "system" | "subscriptions" | "explorer" | "stream"
+            )
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid or reserved subgraph route"
+    );
+    Ok(())
+}
+impl Api {
+    pub fn new(host: Host) -> Result<Self> {
+        ApiBuilder::new(host).build()
+    }
+    pub fn routes(&self) -> Vec<String> {
+        self.compiled
+            .read()
+            .map(|c| c.graphs.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+    pub fn schema(&self, route: &str) -> Result<gql::Schema> {
+        self.compiled
+            .read()
+            .map_err(|_| anyhow::anyhow!("schema unavailable"))?
+            .schemas
+            .get(route)
+            .cloned()
+            .context("SubgraphNotFoundError")
+    }
+    /// Return the source validated at mount time. Reprinting an SDL through
+    /// the dynamic registry can lose escaping in quoted deprecation reasons.
+    pub fn source(&self, route: &str) -> Result<String> {
+        Ok(self
+            .compiled
+            .read()
+            .map_err(|_| anyhow::anyhow!("schema unavailable"))?
+            .graphs
+            .get(route)
+            .context("SubgraphNotFoundError")?
+            .sdl()
+            .to_owned())
+    }
+    pub async fn execute(
+        &self,
+        route: &str,
+        identity: Identity,
+        request: impl Into<Request>,
+    ) -> Result<Response> {
+        if let Err(err) = self.host.admit_graphql(&identity, route, "").await {
+            return Ok(Response::from_errors(vec![
+                async_graphql::ServerError::new(err.to_string(), None),
+            ]));
+        }
+        self.execute_admitted(route, identity, request.into(), None)
+            .await
+    }
+    pub(crate) async fn execute_admitted(
+        &self,
+        route: &str,
+        identity: Identity,
+        request: Request,
+        origin: Option<String>,
+    ) -> Result<Response> {
+        let mut ctx = self.host.request(identity);
+        ctx.origin = origin;
+        Ok(self.schema(route)?.execute(request.data(ctx)).await)
+    }
+    pub fn downgrade(&self) -> WeakApi {
+        WeakApi {
+            host: self.host.clone(),
+            compiled: Arc::downgrade(&self.compiled),
+            updates: self.updates.clone(),
+        }
+    }
+    pub fn replace(&self, graph: Arc<dyn Subgraph>) -> Result<u64> {
+        Ok(self
+            .prepare(&[], vec![graph], true, &self.host.reactor.registry())?
+            .publish())
+    }
+    pub fn remove(&self, name: &str) -> Result<u64> {
+        Ok(self.stage(&[name.to_string()], vec![])?.publish())
+    }
+    /// Compile every standalone route and the aggregate before any of them
+    /// go live. Reject route capture by a second package.
+    pub fn stage(&self, remove: &[String], add: Vec<Arc<dyn Subgraph>>) -> Result<GraphChange> {
+        self.stage_with_models(remove, add, &self.host.reactor.registry())
+    }
+    /// Validate model discovery and new route schemas together, before
+    /// publishing the staged package registry.
+    pub fn stage_with_models(
+        &self,
+        remove: &[String],
+        add: Vec<Arc<dyn Subgraph>>,
+        registry: &ph_model::Registry,
+    ) -> Result<GraphChange> {
+        self.prepare(remove, add, false, registry)
+    }
+    fn prepare(
+        &self,
+        remove: &[String],
+        add: Vec<Arc<dyn Subgraph>>,
+        replace: bool,
+        registry: &ph_model::Registry,
+    ) -> Result<GraphChange> {
+        let guard = self
+            .updates
+            .clone()
+            .try_lock_owned()
+            .context("another schema update is in progress")?;
+        let (mut graphs, revision, mut lifetimes) = {
+            let current = self
+                .compiled
+                .read()
+                .map_err(|_| anyhow::anyhow!("schema unavailable"))?;
+            (
+                current.graphs.clone(),
+                current.revision,
+                current.lifetimes.clone(),
+            )
+        };
+        let validate = |name: &str| -> Result<()> {
+            validate_route(name)?;
+            ensure!(
+                !matches!(
+                    name,
+                    "inspection"
+                        | "inspection-admin"
+                        | "packages"
+                        | "workflows"
+                        | "privacy"
+                        | "analytics"
+                ),
+                "reserved subgraph route"
+            );
+            Ok(())
+        };
+        for name in remove {
+            validate(name)?;
+            ensure!(graphs.remove(name).is_some(), "SubgraphNotFoundError");
+        }
+        for graph in add {
+            let name = graph.name().to_owned();
+            validate(&name)?;
+            ensure!(
+                replace || !graphs.contains_key(&name),
+                "subgraph already mounted: {name}"
+            );
+            if !graphs
+                .get(&name)
+                .is_some_and(|prior| Arc::ptr_eq(prior, &graph))
+            {
+                lifetimes.remove(&name);
+            }
+            graphs.insert(name, graph);
+        }
+        let replacement = Compiled::new(graphs, revision + 1, lifetimes, registry)?;
+        Ok(GraphChange {
+            target: self.compiled.clone(),
+            replacement,
+            _guard: guard,
+        })
+    }
+}
+
+impl Compiled {
+    fn new(
+        graphs: Graphs,
+        revision: u64,
+        mut lifetimes: Lifetimes,
+        registry: &ph_model::Registry,
+    ) -> Result<Self> {
+        lifetimes.retain(|route, _| graphs.contains_key(route));
+        for route in graphs.keys() {
+            lifetimes.entry(route.clone()).or_default();
+        }
+        let mut schemas = BTreeMap::new();
+        for (route, g) in &graphs {
+            let discovery = g
+                .document_catalog()
+                .then(|| crate::discovery::Discovery::new(g.as_ref(), registry))
+                .transpose()?;
+            schemas.insert(route.clone(), compile([g.clone()], &lifetimes, discovery)?);
+        }
+        schemas.insert(
+            String::new(),
+            compile(graphs.values().cloned(), &lifetimes, None)?,
+        );
+        Ok(Self {
+            graphs,
+            lifetimes,
+            schemas,
+            revision,
+        })
+    }
+}
+
+fn type_ref(ty: &Type) -> TypeRef {
+    let inner = match &ty.base {
+        BaseType::Named(name) => TypeRef::named(name.to_string()),
+        BaseType::List(value) => TypeRef::List(Box::new(type_ref(value))),
+    };
+    if ty.nullable {
+        inner
+    } else {
+        TypeRef::NonNull(Box::new(inner))
+    }
+}
+
+fn deprecated(
+    directives: &[async_graphql_parser::Positioned<async_graphql_parser::types::ConstDirective>],
+) -> Option<Option<&str>> {
+    let directive = directives
+        .iter()
+        .find(|v| v.node.name.node.as_str() == "deprecated")?;
+    Some(
+        directive
+            .node
+            .arguments
+            .iter()
+            .find_map(|(key, arg)| match &arg.node {
+                ConstValue::String(s) if key.node.as_str() == "reason" => Some(s.as_str()),
+                _ => None,
+            }),
+    )
+}
+
+fn input(arg: &InputValueDefinition) -> gql::InputValue {
+    let mut v = gql::InputValue::new(arg.name.node.to_string(), type_ref(&arg.ty.node));
+    if let Some(default) = &arg.default_value {
+        v = v.default_value(default.node.clone())
+    }
+    if let Some(description) = &arg.description {
+        v = v.description(&description.node)
+    }
+    if let Some(reason) = deprecated(&arg.directives) {
+        v = v.deprecation(reason);
+    }
+    v
+}
+
+fn selection(field: async_graphql::SelectionField<'_>) -> Value {
+    let mut result = vec![];
+    for f in field.selection_set() {
+        let args: serde_json::Map<_, _> = f
+            .arguments()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+        result.push(
+            json!({"name":f.name(),"alias":f.alias(),"arguments":args,"selection":selection(f)}),
+        );
+    }
+    Value::Array(result)
+}
+
+fn context(
+    ctx: &ResolverContext<'_>,
+    parent: &str,
+    field: &str,
+) -> async_graphql::Result<(RequestContext, FieldRequest)> {
+    let context = ctx.data::<RequestContext>()?.clone();
+    context.valid().map_err(graphql_error)?;
+    let arguments: serde_json::Map<_, _> = ctx
+        .args
+        .iter()
+        .map(|(n, v)| (n.to_string(), json!(v.as_value())))
+        .collect();
+    Ok((
+        context,
+        FieldRequest {
+            parent_type: parent.into(),
+            field: field.into(),
+            arguments: Value::Object(arguments),
+            parent: ctx
+                .parent_value
+                .downcast_ref::<Value>()
+                .cloned()
+                .unwrap_or_default(),
+            selection: selection(ctx.field()),
+        },
+    ))
+}
+
+pub(crate) fn graphql_error(error: anyhow::Error) -> Error {
+    let message = format!("{error:#}");
+    let code = [
+        "BAD_USER_INPUT",
+        "PEER_PROTOCOL_UNSUPPORTED",
+        "AUTH_EVALUATION_UNSUPPORTED",
+        "INTERNAL_SERVER_ERROR",
+        "DOCUMENT_NOT_FOUND",
+        "UNAUTHENTICATED",
+        "FORBIDDEN",
+        "SIGNED_ACTION_REQUIRED",
+        "MALFORMED_STORED_OPERATION",
+        "ChannelOwnerMismatchError",
+        "DocumentNotFoundError",
+        "InvalidSignatureError",
+        "UpgradePreconditionFailedError",
+        "DowngradeNotSupportedError",
+        "DocumentPurgedError",
+        "DocumentNotDeletedError",
+        "GroupInUseError",
+        "ErasureRequestNotFoundError",
+        "ConsistencyTimeoutError",
+        "DocumentAlreadyExistsError",
+        "ModelUnavailable",
+        "ActionDeniedError",
+        "ReducerError",
+    ]
+    .into_iter()
+    .find(|s| message.contains(s))
+    .unwrap_or("INTERNAL_SERVER_ERROR");
+    let code = match code {
+        "DOCUMENT_NOT_FOUND" | "DocumentNotFoundError" => "NOT_FOUND",
+        "ModelUnavailable" => "INTERNAL_SERVER_ERROR",
+        "ReducerError" => "OPERATION_REJECTED",
+        other => other,
+    };
+    Error::new(message).extend_with(|_, e| e.set("code", code))
+}
+
+#[derive(Default)]
+struct Catalog {
+    objects: BTreeSet<String>,
+    enums: BTreeSet<String>,
+    abstracts: BTreeMap<String, Arc<dyn Subgraph>>,
+}
+impl Catalog {
+    fn field(&self, ty: &TypeRef, value: Value) -> async_graphql::Result<FieldValue<'static>> {
+        if value.is_null() {
+            return Ok(FieldValue::value(ConstValue::Null));
+        }
+        match ty {
+            TypeRef::NonNull(inner) => self.field(inner, value),
+            TypeRef::List(inner) => {
+                let Value::Array(list) = value else {
+                    return Err(Error::new("expected list"));
+                };
+                Ok(FieldValue::list(
+                    list.into_iter()
+                        .map(|item| self.field(inner, item))
+                        .collect::<async_graphql::Result<Vec<_>>>()?,
+                ))
+            }
+            TypeRef::Named(name) if self.abstracts.contains_key(name.as_ref()) => {
+                let ty = self.abstracts[name.as_ref()]
+                    .concrete_type(name, &value)
+                    .ok_or_else(|| Error::new("missing abstract type discriminator"))?;
+                Ok(FieldValue::owned_any(value).with_type(ty))
+            }
+            TypeRef::Named(name) if self.objects.contains(name.as_ref()) => {
+                Ok(FieldValue::owned_any(value))
+            }
+            TypeRef::Named(name) if self.enums.contains(name.as_ref()) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| Error::new("expected enum name"))?;
+                Ok(FieldValue::value(ConstValue::Enum(Name::new(text))))
+            }
+            _ => Ok(FieldValue::value(ConstValue::from_json(value)?)),
+        }
+    }
+}
+
+fn field(
+    parent: String,
+    def: &FieldDefinition,
+    graph: Arc<dyn Subgraph>,
+    catalog: Arc<Catalog>,
+) -> Field {
+    let name = def.name.node.to_string();
+    let ty = type_ref(&def.ty.node);
+    let custom =
+        matches!(parent.as_str(), "Query" | "Mutation") || graph.custom_field(&parent, &name);
+    let mut field = Field::new(name.clone(), ty.clone(), move |ctx| {
+        let graph = graph.clone();
+        let parent = parent.clone();
+        let name = name.clone();
+        let ty = ty.clone();
+        let catalog = catalog.clone();
+        FieldFuture::new(async move {
+            let value = if custom {
+                let result = async {
+                    let (session, request) = context(&ctx, &parent, &name)?;
+                    graph
+                        .resolve(&session, request)
+                        .await
+                        .map_err(graphql_error)
+                }
+                .await;
+                match result {
+                    Ok(value) => value,
+                    Err(err) if !matches!(ty, TypeRef::NonNull(_)) => {
+                        ctx.add_error(ctx.set_error_path(err.into_server_error(ctx.item.pos)));
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                ctx.parent_value
+                    .try_downcast_ref::<Value>()?
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if value.is_null() {
+                Ok(None)
+            } else {
+                Ok(Some(catalog.field(&ty, value)?))
+            }
+        })
+    });
+    if let Some(description) = &def.description {
+        field = field.description(&description.node);
+    }
+    for arg in &def.arguments {
+        field = field.argument(input(&arg.node));
+    }
+    if let Some(reason) = deprecated(&def.directives) {
+        field = field.deprecation(reason);
+    }
+    field
+}
+
+fn subscription(
+    def: &FieldDefinition,
+    graph: Arc<dyn Subgraph>,
+    catalog: Arc<Catalog>,
+    lifetime: ph_sdk::CancellationToken,
+) -> gql::SubscriptionField {
+    let name = def.name.node.to_string();
+    let ty = type_ref(&def.ty.node);
+    let mut field = gql::SubscriptionField::new(name.clone(), ty.clone(), move |ctx| {
+        let graph = graph.clone();
+        let name = name.clone();
+        let ty = ty.clone();
+        let catalog = catalog.clone();
+        let lifetime = lifetime.clone();
+        SubscriptionFieldFuture::new(async move {
+            let (session, request) = context(&ctx, "Subscription", &name)?;
+            // Retire only the affected package when a schema changes.
+            // An already running query may finish against its old snapshot.
+            let stream = tokio::select! {
+                biased;
+                _=session.host.shutdown.cancelled()=>return Err(Error::new("SERVER_SHUTDOWN")),
+                _=lifetime.cancelled()=>return Err(Error::new("SUBGRAPH_RETIRED")),
+                result=graph.subscribe(session.clone(),request)=>result.map_err(graphql_error)?,
+            };
+            let stream = stream
+                .take_until(lifetime.cancelled_owned())
+                .take_until(session.host.shutdown.clone().cancelled_owned());
+            Ok(stream.map(move |result| {
+                session.valid().map_err(graphql_error)?;
+                catalog.field(&ty, result.map_err(graphql_error)?)
+            }))
+        })
+    });
+    for arg in &def.arguments {
+        field = field.argument(input(&arg.node));
+    }
+    field
+}
+
+type Definition = (TypeDefinition, Arc<dyn Subgraph>);
+
+fn compile(
+    graphs: impl IntoIterator<Item = Arc<dyn Subgraph>>,
+    lifetimes: &Lifetimes,
+    discovery: Option<crate::discovery::Discovery>,
+) -> Result<gql::Schema> {
+    let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
+    let mut catalog = Catalog::default();
+    let service = discovery.as_ref().map(|d| d.service());
+    for graph in graphs.into_iter().chain(service) {
+        let parsed = parse_schema(graph.sdl())
+            .with_context(|| format!("invalid {} schema", graph.name()))?;
+        for item in parsed.definitions {
+            let TypeSystemDefinition::Type(ty) = item else {
+                continue;
+            };
+            let def = ty.node;
+            let name = def.name.node.to_string();
+            match &def.kind {
+                TypeKind::Object(_) => {
+                    catalog.objects.insert(name.clone());
+                }
+                TypeKind::Interface(_) | TypeKind::Union(_) => {
+                    catalog.abstracts.insert(name.clone(), graph.clone());
+                }
+                TypeKind::Enum(_) => {
+                    catalog.enums.insert(name.clone());
+                }
+                _ => (),
+            }
+            let entries = definitions.entry(name.clone()).or_default();
+            if let Some((existing, _)) = entries.first() {
+                if matches!(
+                    (&def.kind, &existing.kind),
+                    (TypeKind::Scalar, TypeKind::Scalar)
+                ) {
+                    continue;
+                }
+                if name == "Revision"
+                    && let (TypeKind::Object(a), TypeKind::Object(b)) = (&def.kind, &existing.kind)
+                {
+                    let shape = |object: &async_graphql_parser::types::ObjectType| {
+                        object
+                            .fields
+                            .iter()
+                            .map(|f| (f.node.name.node.to_string(), f.node.ty.node.to_string()))
+                            .collect::<Vec<_>>()
+                    };
+                    ensure!(shape(a) == shape(b), "incompatible Revision types");
+                    continue;
+                }
+                ensure!(
+                    matches!(
+                        (&def.kind, &existing.kind),
+                        (TypeKind::Object(_), TypeKind::Object(_))
+                    ) && (def.extend
+                        || matches!(name.as_str(), "Query" | "Mutation" | "Subscription")),
+                    "duplicate GraphQL type {name}"
+                );
+            }
+            entries.push((def, graph.clone()));
+        }
+    }
+    let catalog = Arc::new(catalog);
+    let mut schema = gql::Schema::build(
+        "Query",
+        definitions.contains_key("Mutation").then_some("Mutation"),
+        definitions
+            .contains_key("Subscription")
+            .then_some("Subscription"),
+    )
+    .extension(crate::paths::Paths)
+    .extension(crate::unions::UnionFragments)
+    .limit_depth(32)
+    .limit_complexity(20_000)
+    .limit_recursive_depth(64)
+    .limit_directives(64);
+    if let Some(discovery) = discovery {
+        schema = schema.extension(discovery);
+    }
+    if !definitions.contains_key("Query") {
+        schema = schema.register(gql::Object::new("Query").field(Field::new(
+            "_ready",
+            TypeRef::named_nn("Boolean"),
+            |_| FieldFuture::from_value(Some(true.into())),
+        )));
+    }
+    for (name, entries) in definitions {
+        let def = &entries[0].0;
+        match &def.kind {
+            TypeKind::Scalar => {
+                if !matches!(name.as_str(), "String" | "Int" | "ID" | "Float" | "Boolean") {
+                    schema = schema.register(gql::Scalar::new(name));
+                }
+            }
+            TypeKind::Enum(items) => {
+                let mut en = gql::Enum::new(&name);
+                if let Some(description) = &def.description {
+                    en = en.description(&description.node);
+                }
+                for v in &items.values {
+                    let mut item = gql::EnumItem::new(v.node.value.node.to_string());
+                    if let Some(description) = &v.node.description {
+                        item = item.description(&description.node);
+                    }
+                    if let Some(reason) = deprecated(&v.node.directives) {
+                        item = item.deprecation(reason);
+                    }
+                    en = en.item(item)
+                }
+                schema = schema.register(en);
+            }
+            TypeKind::Union(union) => {
+                let mut u = gql::Union::new(name);
+                if let Some(description) = &def.description {
+                    u = u.description(&description.node);
+                }
+                for item in &union.members {
+                    u = u.possible_type(item.node.to_string());
+                }
+                schema = schema.register(u);
+            }
+            TypeKind::InputObject(object) => {
+                let mut input_type = gql::InputObject::new(name);
+                if let Some(description) = &def.description {
+                    input_type = input_type.description(&description.node);
+                }
+                for f in &object.fields {
+                    input_type = input_type.field(input(&f.node));
+                }
+                schema = schema.register(input_type);
+            }
+            TypeKind::Interface(interface) => {
+                let mut iface = gql::Interface::new(name);
+                if let Some(description) = &def.description {
+                    iface = iface.description(&description.node);
+                }
+                for f in &interface.fields {
+                    let mut sf = gql::InterfaceField::new(
+                        f.node.name.node.to_string(),
+                        type_ref(&f.node.ty.node),
+                    );
+                    if let Some(description) = &f.node.description {
+                        sf = sf.description(&description.node);
+                    }
+                    for arg in &f.node.arguments {
+                        sf = sf.argument(input(&arg.node));
+                    }
+                    iface = iface.field(sf);
+                }
+                schema = schema.register(iface);
+            }
+            TypeKind::Object(_) => {
+                let mut names = BTreeSet::new();
+                let mut obj = gql::Object::new(&name);
+                if let Some(description) = &def.description {
+                    obj = obj.description(&description.node);
+                }
+                let mut sub = gql::Subscription::new(&name);
+                if let Some(description) = &def.description {
+                    sub = sub.description(&description.node);
+                }
+                for (def, graph) in &entries {
+                    let TypeKind::Object(object) = &def.kind else {
+                        unreachable!()
+                    };
+                    for interface in &object.implements {
+                        obj = obj.implement(interface.node.to_string());
+                    }
+                    for f in &object.fields {
+                        ensure!(
+                            names.insert(f.node.name.node.to_string()),
+                            "duplicate GraphQL field {name}.{}",
+                            f.node.name.node
+                        );
+                        if name == "Subscription" {
+                            sub = sub.field(subscription(
+                                &f.node,
+                                graph.clone(),
+                                catalog.clone(),
+                                lifetimes[graph.name()].clone(),
+                            ));
+                        } else {
+                            obj = obj.field(field(
+                                name.clone(),
+                                &f.node,
+                                graph.clone(),
+                                catalog.clone(),
+                            ));
+                        }
+                    }
+                }
+                if name == "Subscription" {
+                    schema = schema.register(sub);
+                } else {
+                    schema = schema.register(obj);
+                }
+            }
+        }
+    }
+    Ok(schema.finish()?)
+}

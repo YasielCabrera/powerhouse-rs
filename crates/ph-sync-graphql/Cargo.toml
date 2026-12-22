@@ -1,0 +1,38 @@
+[package]
+name = "ph-sync-graphql"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+ph-wire = { path = "../ph-wire" }
+ph-sync = { path = "../ph-sync" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+http = "1"
+url = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio-tungstenite = { version="0.29",features=["rustls-tls-webpki-roots"] }
+async-stream.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tokio-util = { version="0.7", features=["rt"] }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-streams = "0.5"
+web-sys = { version = "0.3", features = [
+    "Response", "RequestInit", "ReadableStream", "Headers", "AbortSignal",
+    "RequestRedirect", "RequestCache", "RequestCredentials"
+] }
+[dev-dependencies]
+ph-sdk = { path="../ph-sdk" }
+ph-examples = { path="../ph-examples" }
+ph-store-sqlite = { path="../ph-store-sqlite" }

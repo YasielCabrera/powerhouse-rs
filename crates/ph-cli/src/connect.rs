@@ -1,0 +1,318 @@
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use ph_connect::{Bundle, Shell, pack};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Command as Process,
+};
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Prepare a reusable Connect shell from a trusted checkout.
+    Shell {
+        #[arg(long, env = "PH_TS_SOURCE")]
+        source: PathBuf,
+        #[arg(long)]
+        sdk: Option<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Compile a code-first project with the Connect UI and Rust worker.
+    Build {
+        /// App with web/Cargo.toml or app.tsx, a public configuration and code-first models.
+        project: PathBuf,
+        /// Prepared Powerhouse TypeScript checkout, opened read-only.
+        #[arg(long, env = "PH_TS_SOURCE")]
+        source: Option<PathBuf>,
+        /// Reuse a trusted shell without reading a TypeScript checkout.
+        #[arg(long, env = "PH_CONNECT_SHELL")]
+        shell: Option<PathBuf>,
+        /// Require an exact SHA-256 of the reusable shell archive.
+        #[arg(long, requires = "shell", env = "PH_CONNECT_SHELL_SHA256")]
+        shell_sha256: Option<String>,
+        /// Rust SDK checkout with npm dependencies installed.
+        #[arg(long)]
+        sdk: Option<PathBuf>,
+        /// Override the project's public powerhouse.config.json.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Use the existing browser Wasm artifacts.
+        #[arg(long)]
+        no_build: bool,
+        /// Include a prebuilt code-first Rust model package. Repeat to compose packages.
+        #[arg(long, value_name = "PACKAGE.wasm")]
+        wasm: Vec<PathBuf>,
+        /// A fresh Connect bundle, e.g. ./web.zip.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Pack a dedicated public web distribution without invoking Node.
+    Pack {
+        directory: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Validate a package without starting a server.
+    Inspect {
+        bundle: PathBuf,
+        /// Inspect a reusable shell instead of a deployable site.
+        #[arg(long)]
+        shell: bool,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+}
+
+pub(crate) fn sdk_root(sdk: &Option<PathBuf>) -> Result<PathBuf> {
+    Ok(sdk
+        .clone()
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .canonicalize()?)
+}
+
+fn compiler(
+    sdk: &Path,
+    source: Option<&Path>,
+    shell: Option<&Path>,
+    script: &str,
+    arguments: &[&std::ffi::OsStr],
+) -> Result<()> {
+    let mut command = Process::new("node");
+    command
+        .arg(script)
+        .args(arguments)
+        .current_dir(sdk)
+        .env_remove("PH_TS_SOURCE")
+        .env_remove("PH_CONNECT_SHELL_DIRECTORY");
+    if let Some(dir) = shell {
+        command.env("PH_CONNECT_SHELL_DIRECTORY", dir);
+    } else {
+        let root = source
+            .context("set --shell or --source")?
+            .canonicalize()
+            .context("missing Powerhouse source checkout")?;
+        command.env("PH_TS_SOURCE", root);
+    }
+    let result = command
+        .output()
+        .with_context(|| format!("starting {script}"))?;
+    ensure!(
+        result.status.success(),
+        "{script} failed\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+impl Command {
+    pub fn run(&self, manifests: &[PathBuf]) -> Result<Value> {
+        Ok(match self {
+            Self::Pack { directory, output } => json!(pack(directory, output)?),
+            Self::Shell {
+                source,
+                sdk,
+                output,
+            } => {
+                ensure!(!output.try_exists()?, "output file already exists");
+                let tmp = tempfile::tempdir()?;
+                compiler(
+                    &sdk_root(sdk)?,
+                    Some(source),
+                    None,
+                    "crates/ph-connect/js/shell.mjs",
+                    &[tmp.path().as_os_str()],
+                )?;
+                json!(Shell::pack(tmp.path(), output)?)
+            }
+            Self::Inspect {
+                bundle,
+                sha256,
+                shell: true,
+            } => {
+                let artifact = Shell::open(bundle, sha256.as_deref())?;
+                json!({"manifest":artifact.info,"inventory":artifact.inventory})
+            }
+            Self::Inspect {
+                bundle,
+                sha256,
+                shell: false,
+            } => {
+                json!(Bundle::open(bundle, sha256.as_deref())?.inventory)
+            }
+            Self::Build {
+                project,
+                source,
+                shell,
+                shell_sha256,
+                sdk,
+                no_build,
+                wasm,
+                settings,
+                output,
+            } => {
+                ensure!(!output.try_exists()?, "output file already exists");
+                let sdk = sdk_root(sdk)?;
+                let project = project.canonicalize().context("missing Connect project")?;
+                let kit = shell
+                    .as_ref()
+                    .map(|p| Shell::open(p, shell_sha256.as_deref())?.materialize())
+                    .transpose()?;
+                let step = |script: &str, arguments: &[&std::ffi::OsStr]| -> Result<()> {
+                    compiler(
+                        &sdk,
+                        source.as_deref(),
+                        kit.as_ref().map(|d| d.path()),
+                        script,
+                        arguments,
+                    )
+                };
+                if !*no_build {
+                    step(
+                        "crates/ph-connect-worker/js/build.mjs",
+                        &["--runtime-only".as_ref()],
+                    )?;
+                    let result = Process::new("cargo")
+                        .args([
+                            "build",
+                            "--locked",
+                            "--target-dir",
+                            "target",
+                            "-p",
+                            "ph-system-models",
+                            "--examples",
+                            "--release",
+                            "--target",
+                            "wasm32-unknown-unknown",
+                        ])
+                        .current_dir(&sdk)
+                        .status()?;
+                    ensure!(result.success(), "platform model build failed");
+                }
+                let settings = settings
+                    .clone()
+                    .unwrap_or_else(|| project.join("powerhouse.config.json"))
+                    .canonicalize()
+                    .context("missing public Connect config")?;
+                let tmp = tempfile::tempdir()?;
+                let mut packages = Vec::new();
+                let web = project.join("web");
+                let rust_ui = web.join("Cargo.toml").is_file();
+                let mut root = project.join("models");
+                if rust_ui && !root.join("Cargo.toml").is_file() {
+                    root = project.clone();
+                }
+                if root.join("Cargo.toml").try_exists()? {
+                    packages.push(project_wasm(&root, *no_build)?);
+                }
+                for path in wasm {
+                    ensure!(
+                        path.is_file() && path.extension().is_some_and(|ext| ext == "wasm"),
+                        "expected a Wasm package at {}",
+                        path.display()
+                    );
+                    packages.push(path.canonicalize()?);
+                }
+                let inputs = tempfile::tempdir()?;
+                // Materialize all five booleans before the TS config builder can
+                // insert its own defaults. The UI, Wasm owner and inventory all
+                // consume this single normalization.
+                let mut public: Value = serde_json::from_slice(&std::fs::read(&settings)?)?;
+                let connect = public
+                    .get_mut("connect")
+                    .and_then(Value::as_object_mut)
+                    .context("missing Connect settings")?;
+                let mut protocol = connect
+                    .get("reactor")
+                    .map(|v| serde_json::from_value::<ph_sdk::Protocol>(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                let replay = protocol.resolve()?;
+                protocol.feature_flags = Some(replay.into());
+                connect.insert("reactor".into(), json!(protocol));
+                let settings = inputs.path().join("settings.json");
+                std::fs::write(&settings, serde_json::to_vec(&public)?)?;
+                let approval =
+                    crate::browser_packages::prepare(manifests, &packages, inputs.path())?;
+                let mut args = vec![
+                    project.as_os_str(),
+                    tmp.path().as_os_str(),
+                    settings.as_os_str(),
+                    approval.path.as_os_str(),
+                ];
+                let editor;
+                if rust_ui {
+                    editor = project_wasm(&web, *no_build)?;
+                    args.push(editor.as_os_str());
+                }
+                step("crates/ph-connect/js/build.mjs", &args)?;
+                approval.check(tmp.path(), replay)?;
+                json!(pack(tmp.path(), output)?)
+            }
+        })
+    }
+}
+
+fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
+    let (package, target) = crate::project::package(root, true)?;
+    let name = package["targets"]
+        .as_array()
+        .and_then(|targets| {
+            targets.iter().find(|t| {
+                t["crate_types"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|v| v == "cdylib"))
+                    && !t["kind"]
+                        .as_array()
+                        .is_some_and(|k| k.iter().any(|v| v == "example"))
+            })
+        })
+        .and_then(|lib| lib["name"].as_str())
+        .with_context(|| format!("{} needs a cdylib library", root.display()))?;
+    if !skip {
+        let result = Process::new("cargo")
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--lib",
+                "--no-default-features",
+                "--release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .status()?;
+        ensure!(result.success(), "Wasm build failed in {}", root.display());
+    }
+    target
+        .join("wasm32-unknown-unknown/release")
+        .join(format!("{name}.wasm"))
+        .canonicalize()
+        .with_context(|| format!("missing {name}.wasm, run ph connect build without --no-build"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn equal_crate_names_in_different_projects_never_share_a_guest() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for label in ["alpha", "beta"] {
+            let project = tmp.path().join(label).join("tiny");
+            crate::scaffold::create(&project, None, crate::scaffold::Template::Notes)?;
+            for (folder, stem) in [("", "tiny"), ("web", "tiny_web")] {
+                let path = project
+                    .join("target/wasm32-unknown-unknown/release")
+                    .join(format!("{stem}.wasm"));
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, label)?;
+                let resolved = project_wasm(&project.join(folder), true)?;
+                assert_eq!(std::fs::read_to_string(resolved)?, label);
+            }
+        }
+        Ok(())
+    }
+}

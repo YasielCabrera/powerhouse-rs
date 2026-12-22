@@ -1,0 +1,13 @@
+[package]
+name = "ph-policy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_json_canonicalizer = "0.3"
+thiserror = "2"
+base64 = "0.22"
+bs58 = "0.5"

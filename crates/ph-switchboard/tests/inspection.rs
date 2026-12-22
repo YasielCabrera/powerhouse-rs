@@ -1,0 +1,296 @@
+use anyhow::{Result, ensure};
+use ph_identity::AuthorizationPolicy;
+use ph_runtime::{AppKey, Claims, now};
+use ph_switchboard::{Config, Switchboard};
+use serde_json::{Value, json};
+
+struct Graph {
+    url: String,
+    bearer: String,
+}
+impl Graph {
+    async fn send(&self, route: &str, q: &str, auth: bool) -> Result<Value> {
+        let r = reqwest::Client::new()
+            .post(format!("{}/graphql{route}", self.url))
+            .json(&json!({"query":q}));
+        let resp = if auth {
+            r.bearer_auth(self.bearer.trim_start_matches("Bearer "))
+        } else {
+            r
+        }
+        .send()
+        .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+    async fn query(&self, q: &str) -> Result<Value> {
+        let v = self.send("", q, true).await?;
+        ensure!(v["errors"].is_null(), "GraphQL failure: {v}");
+        Ok(v["data"].clone())
+    }
+}
+
+#[tokio::test]
+async fn inspection_http_access_load_feedback_live_telemetry_and_replay() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.data_dir = temp.path().into();
+    config.server.port = 0;
+    config.analytics = true;
+    config.server.inspection_admin = true;
+    assert!(config.validate().is_err());
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    config.authorization.protected_by_default = true;
+    let address = "0x0000000000000000000000000000000000001234";
+    config.authorization.admins = vec![address.into()];
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: address.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    let bearer = key.bearer(address, "eip155", 1, now(), 120, None)?;
+    config.node.credentials()?.grant(&claims, None)?;
+    let sb = Switchboard::start(config.clone()).await?;
+    let g = Graph {
+        url: sb.url(),
+        bearer,
+    };
+    let info=g.send("/inspection",r#"{inspection{info{storage{engine durable} access{admin sql}} documentModels{documentType name supportedVersions}}}"#,false).await?;
+    let fields = &info["data"]["inspection"];
+    assert_eq!(fields["info"]["storage"]["engine"], "sqlite", "{info}");
+    assert!(fields["info"]["access"].is_null());
+    assert!(fields["documentModels"].as_array().unwrap().len() >= 4);
+    assert!(
+        !g.send(
+            "/inspection",
+            "{inspection{processors{processorId}}}",
+            false
+        )
+        .await?["errors"]
+            .is_null()
+    );
+    let forbidden = g
+        .send("/inspection-admin", "{inspectionAdmin{processors}}", false)
+        .await?;
+    assert!(!forbidden["errors"].is_null());
+    let controls = g
+        .query("{inspectionAdmin{processors catchUpPriority memoryTelemetry keyframes}}")
+        .await?;
+    assert_eq!(controls["inspectionAdmin"]["processors"], true);
+    assert_eq!(controls["inspectionAdmin"]["catchUpPriority"], true);
+    let app = g
+        .query(r#"mutation {Sprint{createDocument(name:"Budget",slug:"budget"){id}}}"#)
+        .await?;
+    let id = &app["Sprint"]["createDocument"]["id"];
+    let response=g.query(r#"{inspection {info{access{admin sql}} loadsModelsOnDemand
+       queueState{isPaused totalPending totalExecuting}
+       attachmentInfo{present storeKind hasReplicator held bytesHeld}
+       validateDocument(documentId:"budget"){documentId isConsistent keyframeIssues snapshotIssues streamOrderIssues}
+       processors{processorId lastOrdinal phase clearable status}
+       processorTiming{head headKnown processors {processorId total{ordinalsAdvanced live{pages opsDelivered}}}}
+       storageHealth{healthy} catchUpStatus catchUpPriority{mode level settings{slots}}
+       remotes{remoteName}
+    }}"#).await?;
+    let inspect = &response["inspection"];
+    assert_eq!(inspect["info"]["access"], json!({"admin":true,"sql":false}));
+    assert_eq!(inspect["validateDocument"]["documentId"], *id);
+    assert_eq!(inspect["validateDocument"]["isConsistent"], true);
+    assert_eq!(inspect["attachmentInfo"]["storeKind"], "filesystem");
+    assert_eq!(inspect["storageHealth"]["healthy"], true);
+    assert_eq!(inspect["processorTiming"]["headKnown"], true);
+    assert_eq!(inspect["catchUpPriority"]["mode"], "dynamic");
+    assert_eq!(inspect["processors"].as_array().unwrap().len(), 1);
+    let processor = &inspect["processors"][0]["processorId"];
+    assert!(
+        g.send(
+            "",
+            r#"mutation{inspectionSetCatchUpPriority(mode:"dynamic",level:3)}"#,
+            true
+        )
+        .await?["errors"]
+            .is_array()
+    );
+    g.query(
+        r#"mutation{inspectionSetCatchUpPriority(mode:"fixed",level:2)
+       inspectionSetMemoryTelemetry(enabled:true,intervalMs:100,outputs:["memory","file"])}"#,
+    )
+    .await?;
+    let q = r#"mutation{inspectionRerunProcessor(processorId:ID,clear:true,fromOrdinal:0)}"#
+        .replace("ID", &processor.to_string());
+    g.query(&q).await?;
+    let mut final_state = Value::Null;
+    for _ in 0..30 {
+        let value = g
+            .query(
+                r#"{inspection {catchUpPriority{mode level settings{slots pageSize pauseMs giveWay}}
+           processorTiming{head processors {lastOrdinal window{replay{opsDelivered}}}}
+           memoryTelemetry{enabled outputs summary file samples}}}"#,
+            )
+            .await?;
+        final_state = value["inspection"].clone();
+        if final_state["memoryTelemetry"]["samples"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    let t = &final_state["processorTiming"];
+    assert_eq!(t["head"], t["processors"][0]["lastOrdinal"]);
+    assert!(
+        t["processors"][0]["window"]["replay"]["opsDelivered"]
+            .as_f64()
+            .unwrap()
+            > 0.,
+        "{t}"
+    );
+    assert_eq!(final_state["catchUpPriority"]["settings"]["pauseMs"], 20);
+    let mem = &final_state["memoryTelemetry"];
+    assert!(mem["samples"][0]["rss"].as_u64().unwrap() > 0);
+    assert!(mem["summary"]["rssMbPerMin"].is_number());
+    let log = std::fs::read_to_string(mem["file"].as_str().unwrap())?;
+    assert!(!log.contains("Budget") && !log.contains(address));
+    g.query("mutation{inspectionSetMemoryTelemetry(enabled:false)}")
+        .await?;
+    config.node.credentials()?.revoke(&claims)?;
+    assert!(
+        g.query("{inspection{queueState{totalPending}}}")
+            .await
+            .is_err()
+    );
+    sb.stop().await
+}
+
+#[tokio::test]
+async fn online_maintenance_obeys_auth_cancellation_priority_and_retention() -> Result<()> {
+    use ph_sdk::{Action, Propagation};
+    use std::time::Duration;
+    let temp = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.server.port = 0;
+    config.server.inspection_admin = true;
+    config.node.data_dir = temp.path().into();
+    config.node.keyframes = serde_json::from_value(json!({"default":{"interval":1}}))?;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    let addr = "0x0000000000000000000000000000000000004321";
+    config.authorization.admins = vec![addr.into()];
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: addr.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    config.node.credentials()?.grant(&claims, None)?;
+    let rt = ph_runtime::Runtime::open(config.node.clone()).await?;
+    let live = rt
+        .client
+        .create_named(ph_examples::SPRINT, "Current")
+        .await?
+        .key();
+    let gone = rt
+        .client
+        .create_named(ph_examples::SPRINT, "Old")
+        .await?
+        .key();
+    for doc in [&live, &gone] {
+        for i in 0..5 {
+            rt.client
+                .apply(
+                    doc,
+                    Action::new("SET_GOAL", json!({"goal":format!("Step {i}")})),
+                )
+                .await?;
+        }
+    }
+    rt.client.delete(&gone, Propagation::Orphan).await?;
+    let before = rt.reactor().keyframes(&live).await?;
+    assert!(before.len() >= 4);
+    let log = rt.store().feed(0, 512).await?;
+    rt.close().await?;
+    config.node.keyframes = serde_json::from_value(json!({"default":{"interval":1,"keep":1}}))?;
+    let sb = Switchboard::start(config).await?;
+    let g = Graph {
+        url: sb.url(),
+        bearer: key.bearer(addr, "eip155", 1, now(), 120, None)?,
+    };
+    let dry = "mutation{inspectionStartKeyframeCleanup(dryRun:true){id dryRun state}}";
+    let run = "mutation{inspectionStartKeyframeCleanup(dryRun:false){id state}}";
+    let reclaim = "mutation{inspectionReclaimKeyframeSpace{state message}}";
+    let status = "{inspectionKeyframeCleanup{id dryRun state parked documentsTotal documentsSeen totals{rows bytes removableRows removedRows} types{documentType interval keep} reasons{reason rows} topStreams{scope branch reason removableBytes} error}}";
+    async fn until(
+        g: &Graph,
+        query: &str,
+        key: &str,
+        test: impl Fn(&Value) -> bool,
+    ) -> Result<Value> {
+        for _ in 0..100 {
+            let result = g.query(query).await?[key].clone();
+            if test(&result) {
+                return Ok(result);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        anyhow::bail!("maintenance deadline exceeded: {key}")
+    }
+    let topic = "inspectionKeyframeCleanup";
+    assert!(g.send("/inspection-admin", dry, false).await?["errors"].is_array());
+    assert_eq!(
+        g.query("{inspectionAdmin{keyframes}}").await?["inspectionAdmin"]["keyframes"],
+        true
+    );
+    g.query(r#"mutation{inspectionSetCatchUpPriority(mode:"fixed",level:0)}"#)
+        .await?;
+    assert_eq!(
+        g.query(run).await?["inspectionStartKeyframeCleanup"]["state"],
+        "running"
+    );
+    until(&g, status, topic, |r| r["parked"] == true).await?;
+    assert!(g.query(reclaim).await.is_err());
+    assert!(g.query(run).await.is_err());
+    g.query("mutation{inspectionCancelKeyframeCleanup}").await?;
+    until(&g, status, topic, |r| r["state"] == "cancelled").await?;
+    g.query(r#"mutation{inspectionSetCatchUpPriority(mode:"fixed",level:5)}"#)
+        .await?;
+    g.query(dry).await?;
+    let plan = until(&g, status, topic, |r| r["state"] == "done").await?;
+    assert_eq!(plan["documentsSeen"], 2);
+    assert_eq!(plan["totals"]["removedRows"], 0);
+    assert!(plan["totals"]["removableRows"].as_f64().unwrap() > 4.);
+    assert_eq!(plan["reasons"].as_array().unwrap().len(), 2);
+    let r = sb.app.runtime.reactor();
+    assert_eq!(r.keyframes(&live).await?.len(), before.len());
+    g.query(run).await?;
+    let done = until(&g, status, topic, |r| r["state"] == "done").await?;
+    assert_eq!(
+        done["totals"]["removedRows"],
+        plan["totals"]["removableRows"]
+    );
+    assert!(r.keyframes(&gone).await?.is_empty());
+    assert_eq!(
+        r.keyframes(&live)
+            .await?
+            .iter()
+            .filter(|e| e.scope == "global")
+            .count(),
+        1
+    );
+    g.query(reclaim).await?;
+    let compact = until(
+        &g,
+        "{inspectionKeyframeReclaim{state durationMs tableBytesBefore tableBytesAfter message}}",
+        "inspectionKeyframeReclaim",
+        |r| r["state"] != "running",
+    )
+    .await?;
+    assert_eq!(compact["state"], "done", "{compact}");
+    assert_eq!(r.store().feed(0, 512).await?, log);
+    assert_eq!(r.verify_projections().await?, 2);
+    sb.stop().await
+}

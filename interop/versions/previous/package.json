@@ -1,0 +1,36 @@
+{
+  "name": "powerhouse-rs-previous-peer",
+  "version": "0.0.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24.2.0"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.3.15",
+    "@powerhousedao/reactor": "6.3.0-dev.29",
+    "@powerhousedao/reactor-api": "6.3.0-dev.29",
+    "@powerhousedao/shared": "6.3.0-dev.29",
+    "@renown/sdk": "6.3.0-dev.29",
+    "document-model": "6.3.0-dev.29",
+    "graphql": "^16.12.0",
+    "viem": "2.50.4",
+    "ws": "8.23.4",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "@graphql-tools/utils": "12.1.0",
+    "@hono/node-server": "2.1.13",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@opentelemetry/core": "2.12.2",
+    "cross-spawn": "7.1.2",
+    "deepmerge-ts": "8.0.3",
+    "kysely": "0.28.21",
+    "minimatch@>=7": "11.0.20",
+    "semver@>=7": "7.8.6",
+    "tmp": "0.2.7",
+    "uuid@<11.1.1": "11.1.1",
+    "ws": "8.23.4",
+    "glob": "14.0.9"
+  }
+}

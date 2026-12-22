@@ -1,0 +1,205 @@
+//! A checkpoint permits forward-only evaluation of a strict suffix. It is a
+//! cache. The signed log is always sufficient to reconstruct it. No wall-clock
+//! ordering shortcut is valid across a model upgrade or a group dependency.
+use crate::{Delta, Document, Evidence, History, Projection, Replay, ReplayOptions, Targets};
+use anyhow::{Context, Result};
+use ph_wire::{Action, DocumentKey, GLOBAL, LOCAL, compare_ids, parse_millis, state_hash};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Checkpoint {
+    through: i64,
+    /// Maximum action ID at this millisecond in the shared UTF-16 order.
+    /// Older checkpoints lack the tie-breaker and require a later timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through_action: Option<String>,
+    options: ReplayOptions,
+    /// A RETRACT received before its target can rewrite a future append.
+    forward: BTreeMap<String, BTreeSet<String>>,
+    checksum: String,
+}
+impl Checkpoint {
+    pub fn matches(&self, options: ReplayOptions) -> bool {
+        self.options == options
+    }
+    fn sum(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
+        if let Some(last) = &self.through_action {
+            return state_hash(&json!([
+                2,
+                self.through,
+                last,
+                self.options,
+                self.forward,
+                doc,
+                targets
+            ]));
+        }
+        state_hash(&json!([
+            1,
+            self.through,
+            self.options,
+            self.forward,
+            doc,
+            targets
+        ]))
+    }
+    fn cover(&mut self, action: &Action) -> Result<()> {
+        let time = parse_millis(&action.timestamp_utc_ms)?;
+        if time > self.through
+            || (time == self.through
+                && self
+                    .through_action
+                    .as_ref()
+                    .is_some_and(|previous| compare_ids(&action.id, previous).is_gt()))
+        {
+            self.through = time;
+            self.through_action = Some(action.id.clone());
+        }
+        Ok(())
+    }
+    /// Construct only from a complete replay with current group evidence.
+    pub fn from_projection(p: &Projection, options: ReplayOptions) -> Result<Option<Self>> {
+        if !p.document.ready()
+            || p.document.deleted()
+            || p.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            || p.rows
+                .iter()
+                .any(|r| r.action.kind == "UPGRADE_DOCUMENT" && r.action.input["fromVersion"] != 0)
+        {
+            return Ok(None);
+        }
+        let mut checkpoint = Self {
+            through: i64::MIN,
+            through_action: None,
+            options,
+            forward: BTreeMap::new(),
+            checksum: String::new(),
+        };
+        for op in &p.rows {
+            checkpoint.cover(&op.action)?;
+            if op.action.kind == "RETRACT"
+                && let Some(target) = op.action.input["target"].as_str()
+            {
+                checkpoint
+                    .forward
+                    .entry(op.action.scope.clone())
+                    .or_default()
+                    .insert(target.into());
+            }
+        }
+        for op in &p.rows {
+            if let Some(ids) = checkpoint.forward.get_mut(&op.action.scope) {
+                ids.remove(&op.action.id);
+            }
+        }
+        checkpoint.forward.retain(|_, v| !v.is_empty());
+        checkpoint.checksum = checkpoint.sum(&p.document, &p.targets)?;
+        Ok(Some(checkpoint))
+    }
+    pub fn valid(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> bool {
+        self.sum(doc, targets).is_ok_and(|v| v == self.checksum)
+    }
+    /// Compare a stored checkpoint to a full rebuild. A v1 checkpoint has
+    /// no action ID suffix. Its checksum still covers the complete v1
+    /// fields, the rebuilt document and the retraction targets.
+    pub fn agrees_with(
+        &self,
+        current: &Self,
+        doc: &Document,
+        targets: &BTreeMap<String, Targets>,
+    ) -> bool {
+        self == current
+            || (self.through_action.is_none()
+                && self.through == current.through
+                && self.options == current.options
+                && self.forward == current.forward
+                && self.valid(doc, targets))
+    }
+    pub fn can_append(&self, options: ReplayOptions, actions: &[Action]) -> bool {
+        self.options == options
+            && !actions.is_empty()
+            && actions.iter().all(|a| {
+                matches!(a.scope.as_str(), GLOBAL | LOCAL)
+                    && !matches!(
+                        a.kind.as_str(),
+                        "RETRACT"
+                            | "UNDO"
+                            | "REDO"
+                            | "CREATE_DOCUMENT"
+                            | "UPGRADE_DOCUMENT"
+                            | "DELETE_DOCUMENT"
+                    )
+                    && parse_millis(&a.timestamp_utc_ms).is_ok_and(|t| {
+                        t > self.through
+                            || (t == self.through
+                                && self
+                                    .through_action
+                                    .as_ref()
+                                    .is_some_and(|last| compare_ids(&a.id, last).is_gt()))
+                    })
+                    && !self
+                        .forward
+                        .get(&a.scope)
+                        .is_some_and(|ids| ids.contains(&a.id))
+            })
+    }
+}
+/// A prepared suffix only contains new physical rows and their observations.
+pub struct Suffix {
+    pub delta: Delta,
+    pub projection: Projection,
+    pub next: Checkpoint,
+}
+impl Replay<'_> {
+    /// The caller must verify that the operation IDs are absent in every
+    /// physical stream of this document and guard the head and affected
+    /// stream revisions on commit. Group-dependent heads use full replay.
+    pub fn append_new(
+        &self,
+        checkpoint: &Checkpoint,
+        doc: &Document,
+        targets: &BTreeMap<String, Targets>,
+        actions: &[Action],
+        evidence: &Evidence,
+    ) -> Result<Option<Suffix>> {
+        self.options.check()?;
+        if !checkpoint.can_append(self.options, actions)
+            || !checkpoint.valid(doc, targets)
+            || !evidence.groups.is_empty()
+        {
+            return Ok(None);
+        }
+        let key: DocumentKey = doc.key();
+        let mut delta = History::default().plan(&key, actions.to_vec(), 0)?;
+        let mut revisions = doc.revisions.clone();
+        let mut next = checkpoint.clone();
+        for row in &mut delta.rows {
+            let scope = &row.action.scope;
+            row.index = doc
+                .revision(scope)
+                .checked_add(row.index)
+                .context("stream overflow")?;
+            revisions.insert(
+                scope.clone(),
+                row.index.checked_add(1).context("stream overflow")?,
+            );
+            next.cover(&row.action)?;
+        }
+        let projection = self.reduce_ordered(
+            doc.clone(),
+            delta.rows.iter().collect(),
+            revisions,
+            targets.clone(),
+            evidence,
+        )?;
+        next.checksum = next.sum(&projection.document, &projection.targets)?;
+        Ok(Some(Suffix {
+            delta,
+            projection,
+            next,
+        }))
+    }
+}

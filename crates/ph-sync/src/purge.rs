@@ -1,0 +1,255 @@
+use crate::{Channel, DeadLetter, Hold, Role, SyncManager, state::Pointer};
+use anyhow::{Result, ensure};
+use ph_reactor::PurgeRecord;
+use ph_wire::{DOCUMENT, HoldReason, Refusal};
+use std::{collections::BTreeSet, sync::Arc};
+
+impl SyncManager {
+    /// Accept network erasure only under an explicit app-key trust policy.
+    /// A normal app key or authenticated API request alone is insufficient.
+    pub fn with_purge_authorities(
+        mut self,
+        keys: impl IntoIterator<Item = String>,
+    ) -> Result<Self> {
+        let keys: BTreeSet<_> = keys.into_iter().collect();
+        for key in &keys {
+            ph_wire::validate_name(key)?;
+            ensure!(
+                key.starts_with("did:key:z") && key.len() > 16,
+                "invalid purge authority"
+            );
+        }
+        let enabled = !keys.is_empty();
+        let mut manifest = (*self.manifest).clone();
+        if enabled != manifest.supports("document-purge", 1) {
+            if enabled {
+                manifest.protocols.insert("document-purge".into(), vec![1]);
+                manifest.features.insert("marker-refusal".into(), vec![1]);
+            } else {
+                manifest.protocols.remove("document-purge");
+                manifest.features.remove("marker-refusal");
+            }
+            manifest.sequence = manifest
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("manifest overflow"))?;
+            manifest.refresh();
+            manifest.check()?;
+        }
+        self.manifest = Arc::new(manifest);
+        self.purge_authorities = Arc::new(keys);
+        Ok(self)
+    }
+
+    fn relevant(&self, ch: &Channel, record: &PurgeRecord) -> bool {
+        let id = record.document_id();
+        ch.filter.branch == "main"
+            && record.source_peer.as_ref() != Some(&ch.storage_key())
+            && (ch.filter.document_id.is_empty() || ch.filter.document_id.iter().any(|d| d == id))
+            && (record.collections.contains(&ch.drive)
+                || ch.visible.contains_key(id)
+                || ch.created.contains(id))
+            && (ch.role != Role::Serve || self.access.read(&ch.owner, id))
+    }
+
+    /// Used by the erasure scheduler to retain the channel and permission
+    /// rows until each eligible peer confirms, or a host grace period ends.
+    pub async fn marker_pending(&self, id: &str) -> Result<Vec<String>> {
+        let Some(record) = self.reactor.marker(id).await? else {
+            anyhow::bail!("PurgeMarkerNotFoundError")
+        };
+        Ok(self
+            .channels()
+            .await?
+            .iter()
+            .filter(|ch| self.relevant(ch, &record) && !ch.marker_acks.contains_key(id))
+            .map(Channel::storage_key)
+            .collect())
+    }
+
+    pub(crate) async fn queue_markers(&self, ch: &mut Channel) -> Result<()> {
+        // Marker pointers are separate from the purged event stream. A peer
+        // created after erasure needs the marker even with no new log event.
+        let mut allowed = BTreeSet::new();
+        for record in self.reactor.markers().await? {
+            let id = record.document_id();
+            ch.dead_letters
+                .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
+            ch.catch_up.remove(id);
+            ch.refused.remove(id);
+            if ch.marker_acks.contains_key(id) || !self.relevant(ch, &record) {
+                continue;
+            }
+            let supports = ch
+                .peer
+                .as_ref()
+                .and_then(|m| m.protocols.get("document-purge"))
+                .cloned()
+                .unwrap_or_default();
+            if !supports.contains(&1) || ch.marker_refusals.contains(id) {
+                ch.holds.insert(
+                    id.into(),
+                    Hold {
+                        remote_name: ch.name.clone(),
+                        document_id: id.into(),
+                        branch: "main".into(),
+                        reason: HoldReason {
+                            protocol: "document-purge".into(),
+                            version: 1,
+                            peer_supports: supports,
+                        },
+                        held_at_utc_ms: ph_wire::timestamp(),
+                    },
+                );
+                continue;
+            }
+            ch.holds.remove(id);
+            allowed.insert(id.to_owned());
+        }
+        ch.outbox.retain(|p| !p.marker || allowed.contains(&p.id));
+        let queued: BTreeSet<_> = ch
+            .outbox
+            .iter()
+            .filter(|p| p.marker)
+            .map(|p| p.id.clone())
+            .collect();
+        for id in allowed.difference(&queued) {
+            if ch.outbox.len() >= self.max_buffered {
+                break;
+            }
+            let local = self
+                .reactor
+                .marker(id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing marker"))?;
+            let ordinal = (ch.progress.allocated + 1).max(local.ordinal);
+            ensure!(ordinal <= i32::MAX as u64, "ChannelOrdinalOverflowError");
+            ch.progress.allocated = ordinal;
+            ch.outbox.push_back(Pointer {
+                marker: true,
+                source: 0,
+                ordinal,
+                id: id.clone(),
+                scope: DOCUMENT.into(),
+                sent: false,
+            });
+        }
+        Ok(())
+    }
+    pub(crate) fn refuse_marker(&self, ch: &mut Channel, id: &str, op: &str) {
+        ch.dead_letters.retain(|d| d.document_id != id);
+        ch.dead_letters.push(DeadLetter {
+            document_id: id.to_owned(),
+            branch: "main".into(),
+            job_id: op.into(),
+            error_type: "MARKER_REFUSED".into(),
+            error: "Marker refused by receiver".into(),
+            operation_count: 1,
+            scopes: vec![DOCUMENT.into()],
+        });
+        if ch.role == Role::Request
+            && ch.peer.as_ref().is_some_and(|m| {
+                m.features
+                    .get("marker-refusal")
+                    .is_some_and(|s| s.contains(&1))
+            })
+            && !ch
+                .refusals
+                .iter()
+                .any(|r| r.document_id == id && r.kind.as_deref() == Some("marker"))
+        {
+            ch.refusals.push(Refusal {
+                document_id: id.into(),
+                branch: "main".into(),
+                kind: Some("marker".into()),
+            });
+        }
+    }
+}
+
+impl SyncManager {
+    /// Has every previously-bound peer had a chance to consume this delete?
+    /// Never substitute the feed high-water mark for the peer's own ack.
+    pub async fn delete_pending(&self, id: &str) -> Result<Vec<String>> {
+        let mut pending = Vec::new();
+        for ch in self.channels().await? {
+            if ch.drive != id
+                && !ch.visible.contains_key(id)
+                && !ch.created.contains(id)
+                && !ch.holds.contains_key(id)
+            {
+                continue;
+            }
+            let mut after = 0;
+            let mut last = 0;
+            loop {
+                let events = self
+                    .reactor
+                    .store()
+                    .document(id, &ch.filter.branch, after, 256)
+                    .await?;
+                let done = events.len() < 256;
+                for event in events {
+                    after = event.ordinal;
+                    if event.payload["operation"]["action"]["type"] == "DELETE_DOCUMENT"
+                        && event.source_peer.as_ref() != Some(&ch.storage_key())
+                    {
+                        last = after;
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            if last > ch.progress.scanned
+                || ch.outbox.iter().any(|p| p.id == id)
+                || ch.holds.contains_key(id)
+                || ch.catch_up.contains_key(id)
+            {
+                pending.push(ch.storage_key());
+            }
+        }
+        Ok(pending)
+    }
+    /// Scrub a staged page without losing unrelated work, its dependency
+    /// edges or the recorded high-water mark. Safe to repeat after a crash.
+    pub async fn scrub_purged(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.reactor.store().is_purged(id).await?,
+            "erasure fence missing"
+        );
+        for ch in self.channels().await? {
+            let key = ch.storage_key();
+            let _guard = self.lock(&key).await;
+            let Some(mut current) = self.maybe(ch.role, &ch.id).await?.1 else {
+                continue;
+            };
+            let pending = self.reactor.store().get(crate::INBOX, &key).await?;
+            let mut commit = ph_store::Commit::default();
+            if let Some(raw) = pending.value {
+                let mut stored: Vec<crate::Envelope> = serde_json::from_value(raw)?;
+                for envelope in &mut stored {
+                    if let Some(rows) = &mut envelope.operations {
+                        rows.retain(|row| row.context.document_id != id);
+                        if rows.is_empty() {
+                            envelope.kind = crate::EnvelopeType::Ack;
+                        }
+                    }
+                }
+                current.staged = stored.iter().filter(|e| !e.rows().is_empty()).count();
+                commit.guard(crate::INBOX, &key, pending.revision).put(
+                    crate::INBOX,
+                    &key,
+                    serde_json::to_value(stored)?,
+                );
+            }
+            current.outbox.retain(|p| p.id != id || p.marker);
+            current
+                .dead_letters
+                .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
+            current.catch_up.remove(id);
+            self.save(&mut current, commit).await?;
+        }
+        Ok(())
+    }
+}

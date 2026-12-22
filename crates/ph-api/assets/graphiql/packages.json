@@ -1,0 +1,22 @@
+[
+  {
+    "name": "react",
+    "version": "18.3.1",
+    "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ=="
+  },
+  {
+    "name": "react-dom",
+    "version": "18.3.1",
+    "integrity": "sha512-5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw=="
+  },
+  {
+    "name": "graphiql",
+    "version": "4.1.2",
+    "integrity": "sha512-rNlzQIAzm6i2KBXmVQWBgLvt0TloxFVB2d18bukvdsvjEuFDHsKx5IVOomL1W1o5WW+tE54+ioHb2AEKzO2cUg=="
+  },
+  {
+    "name": "@graphiql/plugin-explorer",
+    "version": "4.0.6",
+    "integrity": "sha512-TppIi92YPER3v70nlF01KTQrq9AiYqkZicSd1hpU7aqGmbqw/pLwBNLUEcfENBoJtw574Qxjswb01+GaYK0Tzw=="
+  }
+]

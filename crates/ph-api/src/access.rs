@@ -1,0 +1,685 @@
+use anyhow::{Context, Result, ensure};
+use ph_identity::{Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel};
+use ph_reactor::{Action, Admission, Document, DocumentKey, Reactor, Subject, View, WriteHandle};
+use ph_store::Commit;
+use ph_sync::{Access, SyncManager};
+use serde_json::json;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+mod creation;
+
+const POLICY: &str = "switchboard.authorization";
+
+/// A narrow request-scoped service for package hosts. Implementations must
+/// check their own access policy and reject mutations in read-only calls.
+#[async_trait::async_trait]
+pub trait PackageService: Send + Sync + 'static {
+    async fn call(
+        &self,
+        ctx: &RequestContext,
+        method: &str,
+        input: serde_json::Value,
+        write: bool,
+    ) -> Result<serde_json::Value>;
+}
+fn seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+#[derive(Clone, Default)]
+pub struct Identity {
+    pub(crate) claims: Option<Claims>,
+    remote: Option<ph_identity::RemoteGrant>,
+}
+impl Identity {
+    pub fn subject(&self) -> Subject {
+        self.claims
+            .as_ref()
+            .map(Claims::subject)
+            .unwrap_or_default()
+    }
+    pub fn claims(&self) -> Option<&Claims> {
+        self.claims.as_ref()
+    }
+}
+#[derive(Clone)]
+struct Permissions(
+    Arc<RwLock<Authorization>>,
+    Arc<RwLock<std::collections::BTreeSet<String>>>,
+    Option<ph_reactor::ParentIndex>,
+);
+impl Permissions {
+    fn ready(&self, id: &str) -> bool {
+        self.1.read().is_ok_and(|pending| !pending.contains(id))
+    }
+}
+impl Permissions {
+    fn decide(
+        &self,
+        id: &str,
+        decision: impl FnOnce(
+            &Authorization,
+            Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+        ) -> bool,
+    ) -> bool {
+        if !self.ready(id) {
+            return false;
+        }
+        let Ok(auth) = self.0.read() else {
+            return false;
+        };
+        match &self.2 {
+            None => decision(&auth, None),
+            Some(index) => index.check(id, |parents| decision(&auth, Some(parents))),
+        }
+    }
+    fn snapshot(&self) -> Result<Authorization> {
+        self.0
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| anyhow::anyhow!("authorization unavailable"))
+    }
+}
+impl Access for Permissions {
+    fn read(&self, actor: &Subject, id: &str) -> bool {
+        self.decide(id, |auth, parents| {
+            auth.access_via(id, actor.address.as_deref(), PermissionLevel::Read, parents)
+        })
+    }
+    fn write(&self, actor: &Subject, id: &str, op: &str) -> bool {
+        self.decide(id, |auth, parents| {
+            auth.can_mutate_via(id, op, actor.address.as_deref(), parents)
+        })
+    }
+    fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
+        let needed = if inherits {
+            PermissionLevel::Write
+        } else {
+            PermissionLevel::Read
+        };
+        self.decide(id, |auth, parents| {
+            auth.access_via(id, actor.address.as_deref(), needed, parents)
+        })
+    }
+}
+
+/// Common state for request, subscription and attachment authorization.
+#[derive(Clone)]
+pub struct Host {
+    services: std::collections::BTreeMap<String, Arc<dyn PackageService>>,
+    pub reactor: Reactor,
+    pub sync: SyncManager,
+    pub credentials: Credentials,
+    pub authority: Option<ph_identity::Authority>,
+    pub audience: Option<String>,
+    pub require_authenticated: bool,
+    /// Exact HTTP GraphQL paths, including any mount prefix.
+    pub auth_exempt_paths: std::collections::BTreeSet<String>,
+    pub access_gate: Option<Arc<dyn crate::gate::AccessGate>>,
+    pub shutdown: ph_sdk::CancellationToken,
+    pub origins: Vec<String>,
+    pub prefix: String,
+    pub public_origin: Option<String>,
+    /// Only enable behind a proxy which overwrites the forwarded headers.
+    pub trust_forwarded_headers: bool,
+    permissions: Permissions,
+    policy_lock: Arc<tokio::sync::Mutex<()>>,
+}
+impl Host {
+    pub fn open(reactor: Reactor) -> Self {
+        Self::new(
+            reactor,
+            Authorization::new(AuthorizationPolicy::Open, [], false),
+            Credentials::default(),
+        )
+    }
+    pub fn new(reactor: Reactor, authorization: Authorization, credentials: Credentials) -> Self {
+        let links = (authorization.policy() == AuthorizationPolicy::DocumentPermissions)
+            .then(|| reactor.parent_index());
+        let permissions = Permissions(
+            Arc::new(RwLock::new(authorization)),
+            Default::default(),
+            links,
+        );
+        let sync = SyncManager::new(reactor.clone()).with_access(Arc::new(permissions.clone()));
+        Self {
+            reactor,
+            services: Default::default(),
+            sync,
+            credentials,
+            authority: None,
+            audience: None,
+            require_authenticated: false,
+            auth_exempt_paths: Default::default(),
+            access_gate: None,
+            shutdown: ph_sdk::CancellationToken::new(),
+            origins: vec![],
+            prefix: String::new(),
+            public_origin: None,
+            trust_forwarded_headers: false,
+            permissions,
+            policy_lock: Arc::default(),
+        }
+    }
+    pub fn audience(mut self, audience: impl Into<String>) -> Self {
+        self.audience = Some(audience.into());
+        self
+    }
+    pub fn provide(&mut self, name: &str, service: impl PackageService) -> Result<()> {
+        ensure!(
+            !name.is_empty() && !self.services.contains_key(name),
+            "invalid or duplicate package service"
+        );
+        self.services.insert(name.into(), Arc::new(service));
+        Ok(())
+    }
+    /// Local-only convenience. A remote authority never falls through
+    /// to the local grant file when it is unavailable or denies a key.
+    pub fn authenticate(&self, header: Option<&str>) -> Result<Identity> {
+        ensure!(
+            header.is_none() || self.authority.is_none(),
+            "remote identity requires authenticate_request"
+        );
+        Ok(Identity {
+            claims: self.credentials.authenticate_optional(
+                header,
+                seconds(),
+                self.audience.as_deref(),
+            )?,
+            remote: None,
+        })
+    }
+    pub fn websocket_identity(&self, params: &serde_json::Value) -> Result<Identity> {
+        self.authenticate(ph_identity::websocket_authorization(params)?)
+    }
+    pub async fn authenticate_request(&self, header: Option<&str>) -> Result<Identity> {
+        if let (Some(authority), Some(header)) = (&self.authority, header) {
+            let (claims, remote) = authority
+                .authenticate(header, seconds(), self.audience.as_deref())
+                .await?;
+            Ok(Identity {
+                claims: Some(claims),
+                remote: Some(remote),
+            })
+        } else {
+            self.authenticate(header)
+        }
+    }
+    pub fn invalidate_credential(
+        &self,
+        address: &str,
+        chain_id: Option<u64>,
+        app: Option<&str>,
+    ) -> Result<usize> {
+        match &self.authority {
+            Some(authority) => Ok(authority.invalidate(address, chain_id, app)?),
+            None => Ok(self.credentials.invalidate(address, chain_id, app)?),
+        }
+    }
+    fn current(&self, identity: &Identity) -> Result<bool> {
+        let Some(claims) = identity.claims() else {
+            return Ok(true);
+        };
+        match (&self.authority, &identity.remote) {
+            (Some(authority), Some(grant)) => Ok(grant.is_current(authority, claims, seconds())),
+            (None, None) => Ok(self.credentials.is_authorized(claims, seconds())?),
+            _ => Ok(false),
+        }
+    }
+    pub fn requires_identity(&self) -> bool {
+        self.require_authenticated || self.access_gate.is_some()
+    }
+    /// Authenticate the bearer first. Admission additionally checks an
+    /// operator's caller requirement and the currently configured gate.
+    pub async fn admit(&self, identity: &Identity) -> Result<()> {
+        let Some(c) = identity.claims() else {
+            ensure!(!self.requires_identity(), "UNAUTHENTICATED");
+            return Ok(());
+        };
+        if let (Some(authority), Some(grant)) = (&self.authority, &identity.remote) {
+            grant.refresh(authority, c, seconds()).await?;
+        }
+        ensure!(self.current(identity)?, "UNAUTHENTICATED");
+        if let Some(gate) = &self.access_gate {
+            let account = c.address.to_ascii_lowercase();
+            let admin = self
+                .permissions
+                .0
+                .read()
+                .is_ok_and(|a| a.admins().contains(&account));
+            ensure!(
+                admin || gate.check(&account).await.allowed,
+                crate::gate::NO_LICENCE
+            );
+            ensure!(self.current(identity)?, "UNAUTHENTICATED");
+        }
+        Ok(())
+    }
+    pub(crate) async fn admit_graphql(
+        &self,
+        identity: &Identity,
+        route: &str,
+        suffix: &str,
+    ) -> Result<()> {
+        if identity.claims().is_none() && !self.auth_exempt_paths.is_empty() {
+            let mut path = format!("{}/graphql", self.prefix);
+            if !route.is_empty() {
+                path.push('/');
+                path.push_str(route)
+            }
+            path.push_str(suffix);
+            if self.auth_exempt_paths.contains(&path) {
+                return Ok(());
+            }
+        }
+        self.admit(identity).await
+    }
+    pub fn authorization(&self) -> Result<Authorization> {
+        let mut auth = self.permissions.snapshot()?;
+        if let Some(links) = &self.permissions.2 {
+            auth.replace_parents(links.snapshot()?);
+        }
+        Ok(auth)
+    }
+    pub fn request(&self, identity: Identity) -> RequestContext {
+        let subject = identity.subject();
+        let permissions = self.permissions.clone();
+        let view = self
+            .reactor
+            .view(subject.clone())
+            .with_permissions(move |subject, id| permissions.read(subject, id));
+        RequestContext {
+            host: self.clone(),
+            origin: None,
+            indexes: None,
+            models: self.reactor.registry(),
+            identity,
+            subject,
+            view,
+        }
+    }
+    pub async fn recover(&self) -> Result<()> {
+        let record = self.reactor.store().get(POLICY, "current").await?;
+        if let Some(value) = record.value {
+            let conf = self.authorization()?;
+            let previous: Authorization = serde_json::from_value(value)?;
+            ensure!(
+                conf.policy() == previous.policy()
+                    && conf.admins() == previous.admins()
+                    && conf.default_protection() == previous.default_protection(),
+                "stored host policy differs from configuration, migrate permissions explicitly"
+            );
+            *self
+                .permissions
+                .0
+                .write()
+                .map_err(|_| anyhow::anyhow!("authorization unavailable"))? = previous;
+        }
+        self.reactor.load_parents().await?;
+        self.reactor.recover().await?;
+        self.recover_creations().await?;
+        self.sync.recover_channels().await?;
+        Ok(())
+    }
+    pub async fn edit_permissions(&self, update: impl FnOnce(&mut Authorization)) -> Result<()> {
+        self.change_permissions(|auth| {
+            update(auth);
+            Ok(())
+        })
+        .await
+    }
+    async fn change_permissions<T>(
+        &self,
+        update: impl FnOnce(&mut Authorization) -> Result<T>,
+    ) -> Result<T> {
+        self.commit_permissions(Commit::default(), update).await
+    }
+    async fn commit_permissions<T>(
+        &self,
+        mut batch: Commit,
+        update: impl FnOnce(&mut Authorization) -> Result<T>,
+    ) -> Result<T> {
+        let lock = self.policy_lock.clone().lock_owned().await;
+        let record = self.reactor.store().get(POLICY, "current").await?;
+        let mut current = if let Some(value) = record.value {
+            serde_json::from_value(value)?
+        } else {
+            self.permissions.snapshot()?
+        };
+        let result = update(&mut current)?;
+        batch
+            .guard(POLICY, "current", record.revision)
+            .put(POLICY, "current", json!(current));
+        // A disconnected caller must not leave revoked access in the live
+        // cache after the store has accepted the revocation.
+        let host = self.clone();
+        tokio::spawn(async move {
+            let _lock = lock;
+            host.reactor.store().commit(batch).await?;
+            *host
+                .permissions
+                .0
+                .write()
+                .map_err(|_| anyhow::anyhow!("authorization unavailable"))? = current;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("permission update stopped")??;
+        Ok(result)
+    }
+}
+
+#[derive(Clone)]
+pub struct RequestContext {
+    pub(crate) origin: Option<String>,
+    indexes: Option<(crate::WeakApi, std::collections::BTreeSet<String>)>,
+    models: Arc<ph_sdk::Registry>,
+    pub(crate) host: Host,
+    pub(crate) identity: Identity,
+    pub subject: Subject,
+    pub(crate) view: View,
+}
+
+impl RequestContext {
+    /// Grant this call read-only access to explicitly named index subgraphs.
+    pub fn with_indexes(
+        mut self,
+        api: crate::WeakApi,
+        routes: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.indexes = Some((api, routes));
+        self
+    }
+    pub async fn query_index(
+        &self,
+        route: &str,
+        query: &str,
+        variables: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        use async_graphql_parser::types::OperationType;
+        self.valid()?;
+        let (weak, allowed) = self.indexes.as_ref().context("index queries not granted")?;
+        ensure!(
+            !route.is_empty() && allowed.contains(route),
+            "index not granted"
+        );
+        let document = async_graphql_parser::parse_query(query)?;
+        let mut operations = document.operations.iter();
+        ensure!(
+            operations
+                .next()
+                .is_some_and(|(_, op)| op.node.ty == OperationType::Query)
+                && operations.next().is_none(),
+            "expected one read-only query"
+        );
+        let api = weak.upgrade().context("index unavailable")?;
+        let mut req = async_graphql::Request::new(query);
+        if !variables.is_null() {
+            ensure!(variables.is_object(), "invalid variables");
+            req = req.variables(async_graphql::Variables::from_json(variables.clone()));
+        }
+        let result = api.execute(route, self.identity.clone(), req).await?;
+        self.valid()?;
+        Ok(serde_json::to_value(result)?)
+    }
+    /// The caller's Origin for same-origin return URLs. This is supplied by
+    /// the request and must never serve as proof of identity.
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+    pub async fn resource(
+        &self,
+        name: &str,
+        method: &str,
+        input: serde_json::Value,
+        write: bool,
+    ) -> Result<serde_json::Value> {
+        self.valid()?;
+        let resource = self
+            .host
+            .services
+            .get(name)
+            .with_context(|| format!("package service {name} is unavailable"))?;
+        resource.call(self, method, input, write).await
+    }
+    /// Public identity and read facade for application subgraphs. No bearer
+    /// tokens, raw store or server credentials cross this boundary.
+    pub fn user(&self) -> Option<&Claims> {
+        self.identity.claims()
+    }
+    /// Advertise reducer selection independently from the signing policy.
+    /// A compatibility hint for an unknown family cannot admit a write.
+    pub async fn creation_protocols(
+        &self,
+        model: Option<&str>,
+        parent: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let available = model.is_none_or(|id| self.models().latest(id).is_some());
+        let document = match parent {
+            Some(parent) => self.get(&DocumentKey::main(parent)).await?,
+            None => None,
+        };
+        self.host
+            .sync
+            .creation_protocols(&self.view, available, document.as_ref())
+            .await
+    }
+    pub fn models(&self) -> &ph_sdk::Registry {
+        &self.models
+    }
+    pub async fn operations(
+        &self,
+        key: &DocumentKey,
+        filter: &ph_sdk::OperationFilter,
+    ) -> Result<Vec<ph_sdk::reactor::Row>> {
+        let document = self.require(key).await?;
+        self.view.operations(&document.key(), filter).await
+    }
+    pub async fn operation_page(
+        &self,
+        key: &DocumentKey,
+        filter: &ph_sdk::OperationFilter,
+        cursor: &str,
+        limit: Option<u32>,
+    ) -> Result<ph_reactor::OperationPage> {
+        let doc = self.require(key).await?;
+        self.view
+            .operation_page(&doc.key(), filter, cursor, limit)
+            .await
+    }
+    pub async fn job(&self, id: &str) -> Result<ph_sdk::Job> {
+        self.valid()?;
+        let job = self.view.job(id).await?.context("JOB_NOT_FOUND")?;
+        ensure!(self.can_read(&job.document_id), "JOB_NOT_FOUND");
+        Ok(job)
+    }
+    pub async fn consistent(&self, token: &ph_sdk::ConsistencyToken) -> Result<()> {
+        self.valid()?;
+        for coord in &token.coordinates {
+            ensure!(self.can_read(&coord.document_id), "DOCUMENT_NOT_FOUND");
+        }
+        self.host.reactor.wait_for(token).await
+    }
+    pub fn valid(&self) -> Result<()> {
+        ensure!(self.host.current(&self.identity)?, "UNAUTHENTICATED");
+        Ok(())
+    }
+    pub fn can_read(&self, id: &str) -> bool {
+        self.valid().is_ok() && self.host.permissions.read(&self.subject, id)
+    }
+    pub fn can_change(&self, id: &str, operation: &str) -> bool {
+        self.valid().is_ok()
+            && if operation == "CREATE_DOCUMENT" {
+                self.host
+                    .permissions
+                    .decide(id, |a, _| a.can_create(self.subject.address.as_deref()))
+            } else {
+                self.host.permissions.write(&self.subject, id, operation)
+            }
+    }
+    pub fn can_admin(&self, id: &str) -> Result<bool> {
+        self.valid()?;
+        Ok(self
+            .host
+            .authorization()?
+            .can_manage(id, self.subject.address.as_deref()))
+    }
+    pub fn is_admin(&self) -> Result<bool> {
+        self.valid()?;
+        Ok(self
+            .host
+            .authorization()?
+            .is_supreme_admin(self.subject.address.as_deref()))
+    }
+    /// Server management endpoints require a verified administrator even
+    /// when ordinary document operations are open to everyone.
+    pub fn is_operator(&self) -> Result<bool> {
+        self.valid()?;
+        let authorization = self.host.authorization()?;
+        Ok(self.user().is_some()
+            && !authorization.is_supreme_admin(None)
+            && authorization.is_supreme_admin(self.subject.address.as_deref()))
+    }
+    pub async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
+        let k = self.host.reactor.resolve(key).await?;
+        if !self.can_read(&k.document_id) {
+            return Ok(None);
+        }
+        let Some(mut value) = self.view.get(&k).await? else {
+            return Ok(None);
+        };
+        value.relationships.retain(|e| self.can_read(&e.target_id));
+        Ok(Some(value))
+    }
+    pub async fn require(&self, key: &DocumentKey) -> Result<Document> {
+        self.get(key).await?.context("DOCUMENT_NOT_FOUND")
+    }
+    pub async fn find(&self, filter: &ph_sdk::Filter) -> Result<Vec<Document>> {
+        self.valid()?;
+        if let Some(parent) = &filter.parent_id {
+            self.require(&DocumentKey::new(
+                parent,
+                filter.branch.as_deref().unwrap_or("main"),
+            ))
+            .await?;
+        }
+        let mut docs = self.view.find(filter).await?;
+        docs.retain(|doc| self.can_read(&doc.header.id));
+        for doc in &mut docs {
+            doc.relationships
+                .retain(|edge| self.can_read(&edge.target_id));
+        }
+        Ok(docs)
+    }
+    pub async fn create(&self, model: &str, options: ph_sdk::Creation) -> Result<Document> {
+        let handle = self.create_handle(model, options).await?;
+        self.require(&handle.key).await
+    }
+    pub async fn create_handle(
+        &self,
+        model: &str,
+        options: ph_sdk::Creation,
+    ) -> Result<WriteHandle> {
+        self.valid()?;
+        ensure!(
+            self.host
+                .authorization()?
+                .can_create(self.subject.address.as_deref()),
+            "FORBIDDEN"
+        );
+        let registry = self.host.reactor.registry();
+        let model = registry.latest(model).context("ModelUnavailable")?;
+        let draft = options.prepare(model, self.host.reactor.identity())?;
+        let handle = self
+            .submit_creation(draft.key, draft.actions, Admission::Local)
+            .await?;
+        let job = handle.readable().await?;
+        job.ensure_applied()?;
+        Ok(handle)
+    }
+    pub async fn grant(&self, id: &str, user: &str, level: PermissionLevel) -> Result<()> {
+        self.manage(id, |p, actor| {
+            p.grant_by(id, user, level, actor, &ph_wire::timestamp());
+            Ok(())
+        })
+        .await
+    }
+    pub async fn revoke(&self, id: &str, user: &str) -> Result<()> {
+        self.manage(id, |p, _| {
+            p.revoke(id, user);
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn manage<T>(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut Authorization, &str) -> Result<T>,
+    ) -> Result<T> {
+        self.host
+            .change_permissions(|p| {
+                self.valid()?;
+                let actor = self.subject.address.as_deref().context("UNAUTHENTICATED")?;
+                ensure!(p.can_manage(id, Some(actor)), "FORBIDDEN");
+                update(p, actor)
+            })
+            .await
+    }
+    pub(crate) async fn admission(
+        &self,
+        key: &DocumentKey,
+        actions: &[Action],
+    ) -> Result<Admission> {
+        self.admission_with_drafts(key, actions, &Default::default())
+            .await
+    }
+    async fn admission_with_drafts(
+        &self,
+        key: &DocumentKey,
+        actions: &[Action],
+        drafts: &std::collections::BTreeSet<String>,
+    ) -> Result<Admission> {
+        self.valid()?;
+        let signed = actions.iter().all(|a| a.signer_key().is_some());
+        let creating = actions.first().is_some_and(|a| a.kind == "CREATE_DOCUMENT");
+        for action in actions {
+            let target = action.write_key(key);
+            self.authorize_action(key, &target, action, creating, drafts)?;
+            if signed && let Some(claims) = self.identity.claims() {
+                ensure!(claims.matches_action(&json!(action)), "UNAUTHENTICATED");
+            }
+        }
+        if signed {
+            return Ok(Admission::Client(self.subject.clone()));
+        }
+        // The host signing key must never become a caller's policy key.
+        ensure!(
+            actions.iter().all(|a| a.signer_key().is_none()
+                && a.scope != "auth"
+                && a.write_key(key) == *key
+                && a.kind != "CREATE_DOCUMENT"),
+            "SIGNED_ACTION_REQUIRED"
+        );
+        if let Some(doc) = self.get(key).await? {
+            ensure!(doc.state["auth"]["version"] == 0, "SIGNED_ACTION_REQUIRED");
+        } else {
+            anyhow::bail!("DOCUMENT_NOT_FOUND")
+        }
+        Ok(Admission::Local)
+    }
+    pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
+        let key = self.host.reactor.resolve(key).await?;
+        let admission = self.admission(&key, &actions).await?;
+        if actions.iter().any(|a| a.kind == "CREATE_DOCUMENT") {
+            return self.submit_creation(key, actions, admission).await;
+        }
+        self.host.reactor.submit_as(&key, actions, admission).await
+    }
+    pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<Document> {
+        let h = self.submit(key, actions).await?;
+        h.readable().await?.ensure_applied()?;
+        self.require(&h.key).await
+    }
+}

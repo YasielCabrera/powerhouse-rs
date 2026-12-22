@@ -1,0 +1,331 @@
+// Exercise the installed Powerhouse shell, sign-in assets, packaged Node
+// helper, Rust service, Connect worker and GraphQL client. A disposable
+// browser replaces the OS command IPC with a test bridge. Only the official
+// helper creates credentials and only the packaged Rust process serves data.
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import {
+  mkdtempSync,
+  readFileSync,
+  mkdirSync,
+  rmSync,
+  realpathSync,
+} from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  launch,
+  browserName,
+} from "../crates/ph-connect-worker/tests/launch.mjs";
+
+const bundle = realpathSync(resolve(process.argv[2]));
+const read = (file) => JSON.parse(readFileSync(file));
+const { shell } = read(join(bundle, "release.json"));
+assert.equal(shell.runtime, "tauri");
+const app = join(bundle, shell.installer);
+execFileSync("codesign", ["--verify", "--strict", "--deep", app]);
+const root = mkdtempSync(join(tmpdir(), "ph-desktop-"));
+const binaries = join(app, "Contents/MacOS"),
+  stack = join(app, "Contents/Resources/stack"),
+  node = join(binaries, "node"),
+  launcher = join(stack, "node_modules/@powerhousedao/ph-run/dist/cli.mjs"),
+  origin = "http://127.0.0.1:" + shell.connectPort;
+const credentialsPath = join(root, "local/.ph/.credentials.json"),
+  keyPath = join(root, "local-key.json");
+mkdirSync(dirname(credentialsPath), { recursive: true });
+const env = {
+  PATH: "/usr/bin:/bin",
+  HOME: root,
+  TMPDIR: root,
+  PH_DESKTOP_ROOT: root,
+  PH_WIN_DATA_DIR: join(root, "local/pglite"),
+  PH_WIN_CONNECT_PORT: String(shell.connectPort),
+};
+let application, exited, service, closed, browser, account, did;
+const waitFor = async (path, label, processExit) => {
+  for (let i = 0; i < 380; i++) {
+    const response = await Promise.race([
+      fetch(origin + path, { signal: AbortSignal.timeout(1500) }).catch(
+        () => undefined,
+      ),
+      processExit.then(() => {
+        throw Error(label + " exited");
+      }),
+    ]);
+    if (response?.ok) return response;
+    await delay(100);
+  }
+  throw Error(label + " was not ready");
+};
+const stopApp = async () => {
+  if (!application) return;
+  application.kill("SIGTERM");
+  const timeout = setTimeout(() => application?.kill("SIGKILL"), 6000);
+  try {
+    await exited;
+  } finally {
+    clearTimeout(timeout);
+    application = null;
+  }
+};
+function supervisor(admin = account) {
+  const child = spawn(node, [launcher, "run", "desktop"], {
+    cwd: stack,
+    env: {
+      ...env,
+      PH_USER_DATA_DIR: join(root, "local"),
+      PH_STOP_ON_STDIN: "1",
+      ...(admin ? { ADMINS: admin, RENOWN_SOURCE: "kept" } : {}),
+    },
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  return child;
+}
+async function start() {
+  service = supervisor();
+  service.stderr.pipe(process.stderr, { end: false });
+  closed = once(service, "exit");
+  await waitFor("/ready", "Rust service", closed);
+}
+async function stop() {
+  if (!service) return;
+  service.stdin.end("stop\n");
+  const limit = setTimeout(() => service?.kill("SIGKILL"), 14000);
+  try {
+    assert.equal((await closed)[0], 0);
+  } finally {
+    clearTimeout(limit);
+    service = null;
+  }
+  await assert.rejects(fetch(origin + "/ready"));
+}
+function helper(command, input) {
+  return JSON.parse(
+    execFileSync(node, [join(stack, "local-key.mjs"), command], {
+      input: JSON.stringify(input) + "\n",
+      encoding: "utf8",
+      env,
+      cwd: stack,
+      timeout: 60000,
+    }),
+  );
+}
+async function signIn(page) {
+  await page.exposeFunction("desktopCommand", async (name, args) => {
+    if (name === "desktop_state")
+      return {
+        appName: "Field Notes",
+        root,
+        rootLocked: true,
+        rootMissing: false,
+        syncedFolder: null,
+        identities: [],
+        hasLocalKey: false,
+        oldData: false,
+        settingsError: null,
+        renownUrl: origin,
+        renownSwitchboardUrl: origin + "/graphql/renown",
+        chainId: 1,
+      };
+    if (name === "local_create") {
+      const result = helper("create", { keyPath, password: args.password });
+      assert.equal(result.ok, true);
+      account = result.address;
+      return;
+    }
+    if (name === "local_unlock") {
+      assert.equal(args.appName, "connect");
+      did = args.appDid;
+      const input = {
+        keyPath,
+        credentialsPath,
+        chainId: 1,
+        appDid: did,
+        appName: args.appName,
+      };
+      assert.equal(
+        helper("sign", { ...input, password: "intentionally incorrect" }).code,
+        "WRONG_PASSWORD",
+      );
+      const reply = helper("sign", { ...input, password: args.password });
+      assert(reply.ok);
+      assert.equal(reply.address, account);
+      return { credential: reply.credential };
+    }
+    if (name === "start_stack") {
+      assert.equal(args.identity, "local");
+      return;
+    }
+    throw Error("Unexpected desktop request " + name);
+  });
+  await page.addInitScript(() => {
+    if (location.pathname !== "/sign-in.html") return;
+    window.__TAURI_INTERNALS__ = {
+      async invoke(name, args) {
+        const response = await window.desktopCommand(name, args);
+        if (name === "start_stack") window.ready = true;
+        return response;
+      },
+    };
+  });
+  await page.goto(origin + "/sign-in.html");
+  await page.locator("#local").click();
+  const password = randomBytes(24).toString("hex");
+  for (const id of ["password", "repeat"])
+    await page.locator("#" + id).fill(password);
+  await page.locator("#create").click();
+  await page.waitForFunction(() => window.ready === true, undefined, {
+    timeout: 60000,
+  });
+  assert.match(did, /^did:key:/);
+  assert(read(credentialsPath)[account.toLowerCase() + "|1|" + did]);
+  console.log(
+    "PASS published sign-in page, wrong-password refusal and local wallet delegation",
+  );
+}
+async function denied() {
+  const wrong = supervisor("0x" + "11".repeat(20));
+  let error = "";
+  wrong.stderr.on("data", (chunk) => (error += chunk));
+  const timer = setTimeout(() => wrong.stdin.end(), 8000);
+  try {
+    const [exit] = await once(wrong, "exit");
+    assert.notEqual(exit, 0);
+    assert.match(error, /missing active desktop delegation/);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function enter(page) {
+  await page.goto(origin + "/");
+  await page.waitForFunction(() => !!window.ph?.reactorClient?.read);
+  if (shell.signIn) {
+    const { address, key } = await page.evaluate(() => ({
+      address: window.ph.renown.user?.address,
+      key: window.ph.renown.did,
+    }));
+    assert.equal(address?.toLowerCase(), account.toLowerCase());
+    assert.equal(key, did);
+  }
+}
+const gql = (page, query) =>
+  page.evaluate(async (query) => {
+    const token = await window.ph.renown.getBearerToken();
+    const result = await fetch("/graphql/r", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + token,
+      },
+      body: JSON.stringify({ query }),
+    });
+    if (!result.ok) throw Error("GraphQL denied " + result.status);
+    const payload = await result.json();
+    if (payload.errors) throw Error(payload.errors[0].message);
+    return payload.data;
+  }, query);
+try {
+  await assert.rejects(
+    fetch(origin + "/ready"),
+    "The desktop test needs an unused port",
+  );
+  application = spawn(join(binaries, shell.binary), [], {
+    cwd: root,
+    env,
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  exited = once(application, "exit");
+  const response = await waitFor(
+    shell.signIn ? "/sign-in.html" : "/ready",
+    "installed shell",
+    exited,
+  );
+  if (shell.signIn) assert.match(await response.text(), /sign-in/);
+  else assert.equal(await response.text(), "OK");
+  console.log(
+    "PASS installed shell ready without project access",
+    shell.signIn ? "sign-in" : "guest",
+  );
+  browser = await launch(browserName, join(root, "browser"), {
+    loopbackOnly: true,
+  });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(40000);
+  page.on("pageerror", (error) => console.error(error.message.slice(0, 180)));
+  if (!shell.signIn) {
+    await enter(page);
+    await stopApp();
+    for (let n = 0; n < 80; n++) {
+      const live = await fetch(origin + "/ready", {
+        signal: AbortSignal.timeout(2000),
+      }).catch(() => null);
+      if (!live) break;
+      await delay(100);
+    }
+    await assert.rejects(fetch(origin + "/ready"));
+    console.log(
+      "PASS original supervisor launched the installed Rust service and closed the listener on exit",
+    );
+  } else {
+    await signIn(page);
+    await stopApp();
+    await denied();
+    await start();
+    assert.equal(
+      (
+        await fetch(origin + "/graphql/r", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: '{"query":"{__typename}"}',
+        })
+      ).status,
+      401,
+    );
+    const mode = await (await fetch(origin + "/api/ph-desktop/session")).json();
+    assert.equal(mode.local, true);
+    console.log(
+      "PASS profile mismatch rejected and signed-in service refused a guest write context",
+    );
+    await enter(page);
+    const value = await gql(
+      page,
+      'mutation{renameDocument(documentIdOrSlug:"powerhouse",name:"Travel log"){id name}}',
+    );
+    assert.equal(value.renameDocument.name, "Travel log");
+    const id = value.renameDocument.id;
+    await page.waitForFunction(async (id) => {
+      try {
+        return (
+          (await window.ph.reactorClient.read.get(id)).header.name ===
+          "Travel log"
+        );
+      } catch {
+        return false;
+      }
+    }, id);
+    console.log(
+      "PASS authenticated mutation visible in the Rust browser worker",
+      browserName,
+    );
+    await page.goto("about:blank");
+    await stop();
+    await start();
+    await enter(page);
+    const state = await gql(
+      page,
+      '{document(idOrSlug:"powerhouse"){document{id name}}}',
+    );
+    assert.deepEqual(state.document.document, { id, name: "Travel log" });
+    console.log(
+      "PASS controlled service restart, persistent identity and the original document",
+    );
+  }
+} finally {
+  await browser?.close();
+  await stopApp();
+  await stop();
+  rmSync(root, { force: true, recursive: true });
+}

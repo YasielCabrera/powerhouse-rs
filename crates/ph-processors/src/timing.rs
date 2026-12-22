@@ -1,0 +1,207 @@
+//! Reader-visible processor timing. The 60 second window stores aggregate
+//! counters, never effects, document identifiers or input payloads.
+use crate::{Value, json};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counters {
+    batches: u64,
+    ops_delivered: u64,
+    ops_scanned: u64,
+    ops_matched: u64,
+    pages: u64,
+    handler_ms: f64,
+    max_batch_ms: f64,
+    read_ms: f64,
+    lookup_ms: f64,
+    fill_ms: f64,
+    slot_wait_ms: f64,
+    pause_ms: f64,
+    errors: u64,
+}
+impl Counters {
+    fn add(&mut self, v: &Self) {
+        self.batches += v.batches;
+        self.ops_delivered += v.ops_delivered;
+        self.ops_scanned += v.ops_scanned;
+        self.ops_matched += v.ops_matched;
+        self.pages += v.pages;
+        self.handler_ms += v.handler_ms;
+        self.max_batch_ms = self.max_batch_ms.max(v.max_batch_ms);
+        self.read_ms += v.read_ms;
+        self.lookup_ms += v.lookup_ms;
+        self.fill_ms += v.fill_ms;
+        self.slot_wait_ms += v.slot_wait_ms;
+        self.pause_ms += v.pause_ms;
+        self.errors += v.errors;
+    }
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Horizon {
+    live: Counters,
+    replay: Counters,
+    ordinals_advanced: u64,
+    busy_ms: f64,
+}
+impl Horizon {
+    fn add(&mut self, h: &Self) {
+        self.live.add(&h.live);
+        self.replay.add(&h.replay);
+        self.ordinals_advanced += h.ordinals_advanced;
+        self.busy_ms += h.busy_ms;
+    }
+}
+
+pub(crate) struct Measurement {
+    start: Instant,
+    c: Counters,
+    types: BTreeMap<String, (usize, f64)>,
+    pub from: u64,
+    pub to: u64,
+    pub replay: bool,
+}
+impl Measurement {
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.start.elapsed()
+    }
+    pub fn new(replay: bool, wait: f64) -> Self {
+        Self {
+            start: Instant::now(),
+            from: 0,
+            to: 0,
+            replay,
+            c: Counters {
+                slot_wait_ms: wait,
+                ..Default::default()
+            },
+            types: BTreeMap::new(),
+        }
+    }
+    pub fn read(&mut self, start: Instant, count: usize) {
+        self.c.pages += 1;
+        self.c.ops_scanned += count as u64;
+        self.c.read_ms += start.elapsed().as_secs_f64() * 1000.0;
+    }
+    pub fn processed(&mut self, ty: &str, start: Instant, ok: bool) {
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        self.c.batches += 1;
+        self.c.ops_matched += 1;
+        self.c.ops_delivered += u64::from(ok);
+        self.c.handler_ms += elapsed;
+        self.c.max_batch_ms = self.c.max_batch_ms.max(elapsed);
+        let totals = self.types.entry(ty.to_owned()).or_default();
+        totals.0 += 1;
+        totals.1 += elapsed;
+    }
+}
+
+#[derive(Default)]
+struct State {
+    since: u64,
+    total: Horizon,
+    recent: VecDeque<(u64, Horizon)>,
+    types: BTreeMap<String, (usize, f64)>,
+    last_batch: Option<Value>,
+    last_error: Option<u64>,
+    run_from: u64,
+}
+#[derive(Default, Clone)]
+pub(crate) struct Timing(Arc<Mutex<State>>);
+impl Timing {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn restart(&self, from: u64) {
+        let mut s = self.state();
+        s.run_from = from;
+        s.last_error = None;
+    }
+    pub fn record(&self, mut m: Measurement, ok: bool) {
+        let mut s = self.state();
+        let at = now();
+        if s.since == 0 {
+            s.since = at
+        }
+        if !ok {
+            m.c.errors += 1;
+            s.last_error = Some(at)
+        } else {
+            s.last_error = None
+        }
+        let elapsed = m.start.elapsed().as_secs_f64() * 1000.0;
+        if m.c.batches > 0 {
+            s.last_batch = Some(
+                json!({"atUtcMs":at,"path":if m.replay{"replay"}else{"live"},"ops":m.c.ops_delivered,
+                "ms":elapsed,"fromOrdinal":m.from,"toOrdinal":m.to}),
+            );
+        }
+        for (ty, (ops, ms)) in m.types {
+            let v = s.types.entry(ty).or_default();
+            v.0 += ops;
+            v.1 += ms;
+        }
+        let mut h = Horizon {
+            ordinals_advanced: m.to.saturating_sub(m.from),
+            busy_ms: elapsed,
+            ..Default::default()
+        };
+        if m.replay {
+            h.replay = m.c
+        } else {
+            h.live = m.c
+        }
+        s.total.add(&h);
+        let sec = at / 1000;
+        if let Some((last, bucket)) = s.recent.back_mut()
+            && *last == sec
+        {
+            bucket.add(&h)
+        } else {
+            s.recent.push_back((sec, h))
+        }
+        while s.recent.len() > 60 {
+            s.recent.pop_front();
+        }
+    }
+    pub fn snapshot(&self, name: &str, ordinal: u64, head: u64) -> Value {
+        let state = self.state();
+        let at = now();
+        let mut w = Horizon::default();
+        for (_, bucket) in state
+            .recent
+            .iter()
+            .filter(|(sec, _)| (at / 1000).saturating_sub(*sec) < 60)
+        {
+            w.add(bucket);
+        }
+        let secs = (at.saturating_sub(state.since) as f64 / 1000.0).clamp(1.0, 60.0);
+        let ops = (w.live.ops_delivered + w.replay.ops_delivered) as f64 / secs;
+        let rate = w.ordinals_advanced as f64 / secs;
+        let lag = head.saturating_sub(ordinal);
+        let phase = if lag == 0 { "live" } else { "replay" };
+        let types = state
+            .types
+            .iter()
+            .map(|(ty, (n, ms))| json!({"documentType":ty,"ops":n,"handlerMs":ms}))
+            .collect::<Vec<_>>();
+        json!({"processorId":name,"name":name,"factoryId":name,"driveId":"","driveLabel":"","phase":phase,
+            "lastOrdinal":ordinal,"queueDepth":{"tasks":u64::from(lag>0),"ops":lag},"ordinalsBehind":lag,
+            "opsPerSecond":ops,"ordinalsPerSecond":rate,"etaMs":(rate>0.0).then(||lag as f64*1000.0/rate),
+            "sinceUtcMs":(state.since>0).then_some(state.since),"total":state.total,"window":w,"windowMs":60000,
+            "lastBatch":state.last_batch,"byDocumentType":types,"runFrom":state.run_from,
+            "lastErrorTimestampUtcMs":state.last_error})
+    }
+}

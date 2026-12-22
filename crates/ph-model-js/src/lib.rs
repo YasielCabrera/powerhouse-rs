@@ -1,0 +1,176 @@
+//! Synchronous execution of trusted code-first npm, JS and TS packages.
+//!
+//! A worker runs with the invoking user's permissions. Resource limits bound
+//! the RPC channel and V8 heap; they do not sandbox a package's filesystem,
+//! network, subprocesses or environment.
+#[cfg(feature = "quickjs")]
+mod quickjs;
+mod worker;
+#[cfg(feature = "quickjs")]
+pub use quickjs::{QuickJsOptions, load_bundle};
+
+use ph_model::{Model, ModelError, Registry, Result, Transition, Value, json};
+use serde::Deserialize;
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
+use worker::Worker;
+
+#[derive(Clone, Debug)]
+pub struct NodeOptions {
+    /// Resolution root for relative paths, npm exports and document-model.
+    pub project_root: PathBuf,
+    pub node: OsString,
+    /// Per call, including the initial import and inspection.
+    pub timeout: Duration,
+    pub max_frame_bytes: usize,
+    pub heap_mb: u32,
+    pub inherit_stderr: bool,
+    /// Explicit application-approved environment in addition to PATH.
+    pub environment: BTreeMap<OsString, OsString>,
+    /// When supplied, local module imports must be in this list. Installed
+    /// node_modules are still trusted. This check is not a filesystem sandbox.
+    pub approved_sources: Option<Vec<PathBuf>>,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            project_root: ".".into(),
+            node: "node".into(),
+            timeout: Duration::from_secs(10),
+            max_frame_bytes: 16 * 1024 * 1024,
+            heap_mb: 256,
+            inherit_stderr: false,
+            environment: BTreeMap::new(),
+            approved_sources: None,
+        }
+    }
+}
+
+/// Public exports of the exact entrypoint. Array lengths help discover grouped exports.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+pub struct Export {
+    pub name: String,
+    pub kind: String,
+    pub length: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct Descriptor {
+    definition: Value,
+    version: u32,
+    from: Option<u32>,
+}
+
+impl NodeOptions {
+    pub fn inspect(&self, specifier: &str) -> Result<Vec<Export>> {
+        let worker = Worker::start(self)?;
+        let response = worker.call(json!({
+            "method":"inspect", "specifier":specifier,
+            "approvedSources":self.approved_sources
+        }))?;
+        serde_json::from_value(response)
+            .map_err(|e| ModelError::Host(format!("invalid export listing: {e}")))
+    }
+
+    /// Load one chosen export, or discover all code-first modules when `export`
+    /// is empty. Selected factories may return a promise.
+    pub fn load(&self, specifier: &str, export: &str) -> Result<Vec<Model>> {
+        self.load_with(specifier, export, &[])
+    }
+
+    /// Supply positional JSON arguments to a selected package factory.
+    pub fn load_with(&self, specifier: &str, export: &str, args: &[Value]) -> Result<Vec<Model>> {
+        if specifier.is_empty() {
+            return Err(ModelError::Invalid("empty package specifier".into()));
+        }
+        if !args.is_empty() && export.trim().is_empty() {
+            return Err(ModelError::Invalid(
+                "factory arguments need a named export".into(),
+            ));
+        }
+        let worker = Arc::new(Worker::start(self)?);
+        let descriptions = worker.call(json!({
+            "method": "open", "specifier": specifier, "export": export,
+            "args":args, "approvedSources":self.approved_sources
+        }))?;
+        bind(descriptions, move |request| worker.call(request))
+    }
+}
+
+/// Bind a synchronous code-first host, including the browser worker.
+pub fn bind(
+    descriptions: Value,
+    call: impl Fn(Value) -> Result<Value> + Send + Sync + 'static,
+) -> Result<Vec<Model>> {
+    let worker = Arc::new(call);
+    let descriptions: Vec<Descriptor> = serde_json::from_value(descriptions)
+        .map_err(|e| ModelError::Host(format!("invalid model listing: {e}")))?;
+    if descriptions.is_empty() {
+        return Err(ModelError::Invalid("no code-first exports".into()));
+    }
+    let mut models = Vec::new();
+    let mut registry = Registry::new();
+    for (index, item) in descriptions.into_iter().enumerate() {
+        let execution = worker.clone();
+        let validation = worker.clone();
+        let scalars = worker.clone();
+        let mut model = Model::new(
+            item.definition,
+            item.version,
+            move |state, action, context| {
+                let response = execution(json!({
+                    "method": "reduce", "index": index, "state": state, "action": action,
+                    "context": context
+                }))?;
+                serde_json::from_value::<Transition>(response)
+                    .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))
+            },
+        )?
+        .with_host_input_validation()
+        .with_input_validator(move |operation, input| {
+            let result = validation(json!({
+                "method":"validateInput", "index":index,
+                "creator":operation["creatorKey"], "input":input
+            }))?;
+            if result != true {
+                return Err(ModelError::Host("invalid validator response".into()));
+            }
+            Ok(())
+        })
+        .with_package_validator(move |checks| {
+            let accepted = scalars(json!({
+                "method":"validateScalars", "index":index, "checks":checks
+            }))?;
+            accepted
+                .as_bool()
+                .ok_or_else(|| ModelError::Host("invalid scalar response".into()))
+        })?;
+        if let Some(previous) = item.from {
+            let migration = worker.clone();
+            model = model.with_upgrade(previous, move |document, action| {
+                migration(json!({
+                    "method": "upgrade", "index": index, "document": document, "action": action
+                }))
+            });
+        }
+        registry.register(model.clone())?;
+        models.push(model);
+    }
+    models.sort_by(|a, b| (a.id(), a.version()).cmp(&(b.id(), b.version())));
+    Ok(models)
+}
+
+pub fn inspect(specifier: &str) -> Result<Vec<Export>> {
+    NodeOptions::default().inspect(specifier)
+}
+
+pub fn load(specifier: &str, export: &str) -> Result<Vec<Model>> {
+    NodeOptions::default().load(specifier, export)
+}
+
+/// Common ES module loader used by trusted model and extension workers.
+pub const SOURCE_LOADER: &str = include_str!("../loader.mjs");
+
+/// Launch Node with `--input-type=module --eval <bootstrap> <source.len()>`
+/// and write the embedded module to stdin before starting the RPC protocol.
+pub const NODE_BOOTSTRAP: &str = include_str!("../bootstrap.mjs");

@@ -1,0 +1,40 @@
+[package]
+name = "ph-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+url = "2.5"
+anyhow.workspace = true
+async-trait.workspace = true
+ph-wire = { path = "../ph-wire" }
+ph-reactor = { path = "../ph-reactor" }
+ph-model = { path = "../ph-model" }
+ph-sdk = { path = "../ph-sdk" }
+ph-sync = { path = "../ph-sync" }
+ph-sync-graphql = { path = "../ph-sync-graphql" }
+ph-attachments = { path = "../ph-attachments" }
+ph-identity = { path = "../ph-identity", features = ["renown-http","wallet"] }
+ph-packages = { path = "../ph-packages" }
+ph-signing = { path = "../ph-signing" }
+ph-examples = { path = "../ph-examples" }
+ph-system-models = { path = "../ph-system-models" }
+ph-store = { path = "../ph-store" }
+ph-store-hypercore = { path = "../ph-store-hypercore" }
+ph-store-sqlite = { path = "../ph-store-sqlite" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+ph-store-pg = { path = "../ph-store-pg", optional = true }
+[features]
+default = ["postgres","quickjs"]
+postgres = ["dep:ph-store-pg"]
+quickjs = ["ph-packages/quickjs"]
+[dev-dependencies]
+tempfile.workspace = true

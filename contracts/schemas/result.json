@@ -1,0 +1,39 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "title":"Powerhouse compatibility evidence index",
+  "type":"object",
+  "required":["format","version","catalog","startedAt","ports","profiles","requiredRules","status","checks"],
+  "properties":{
+    "format":{"const":"powerhouse.qualification/1"},
+    "version":{"type":"string","minLength":1},
+    "catalog":{"$ref":"#/$defs/digest"},
+    "startedAt":{"type":"string","format":"date-time"},
+    "finishedAt":{"type":"string","format":"date-time"},
+    "ports":{"$ref":"#/$defs/list"},
+    "profiles":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["model","history","live"]}},
+    "requiredRules":{"$ref":"#/$defs/list"},
+    "status":{"$ref":"#/$defs/status"},
+    "checks":{
+      "type":"array",
+      "items":{
+        "type":"object","required":["name","status","evidence"],
+        "properties":{
+          "name":{"type":"string","minLength":1},
+          "status":{"$ref":"#/$defs/status"},
+          "evidence":{"type":"array","items":{"type":"object","required":["file","status"],
+            "properties":{
+              "file":{"type":"string","minLength":1},
+              "sha256":{"$ref":"#/$defs/digest"},
+              "status":{"enum":["PASS","FAIL","ERROR"]}
+            }
+          }}
+        }
+      }
+    }
+  },
+  "$defs":{
+    "digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+    "list":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+    "status":{"enum":["INCOMPLETE","PASS","FAIL"]}
+  }
+}

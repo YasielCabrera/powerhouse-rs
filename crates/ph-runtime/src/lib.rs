@@ -1,0 +1,491 @@
+//! One startup and recovery path for native applications, CLI and Switchboard.
+//! Server transport is deliberately outside the embedded runtime.
+mod authority;
+pub use authority::{Renown, Source as RenownSource};
+mod account;
+pub mod drives;
+pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
+mod management;
+pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credential};
+mod network;
+mod owner;
+mod registry;
+use anyhow::{Context, Result, ensure};
+pub use management::{Approved, Installed, PackageChange, PackageManager};
+pub use network::{Peer, PeerSession, SyncReport};
+pub use ph_attachments::{self as attachments, TransferMode};
+use ph_identity::IssuedCredentials;
+pub use ph_identity::{AppKey, Claims, Credentials};
+pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
+pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
+pub use ph_store::{Snapshot, Store};
+pub use registry::{Catalog, Packages, load_packages};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Config {
+    pub data_dir: PathBuf,
+    #[serde(skip)]
+    pub project_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<DriveDeclaration>,
+    /// An optional host-selected Node runtime for executable package models.
+    #[serde(skip)]
+    pub node_binary: Option<PathBuf>,
+    /// Name of an environment variable containing a PostgreSQL URL.
+    pub postgres_env: Option<String>,
+    /// Exclusive append-only Hyperbee directory. Requires the Node reference adapter.
+    pub hypercore: Option<PathBuf>,
+    pub memory: bool,
+    pub examples: bool,
+    pub system_models: bool,
+    /// Opt in to the standalone executable code-first DocumentDrive model.
+    /// Peers must explicitly install the same family.
+    pub document_drive: bool,
+    pub packages: Vec<PathBuf>,
+    /// Optional, operator-approved manifests that are available on demand.
+    pub catalog: Vec<Approved>,
+    pub actor: Option<String>,
+    pub app_name: String,
+    pub chain_id: u32,
+    pub network_id: String,
+    pub lease_ms: u64,
+    pub rebuild: bool,
+    pub renown: Option<Renown>,
+    /// Opt into hosting the SDK's credential and profile API on this node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renown_directory: Option<ph_identity::Enrollment>,
+    pub issued_credentials: Vec<PathBuf>,
+    pub require_credentials: bool,
+    pub withhold_uninitialized: bool,
+    pub protocol: Protocol,
+    pub keyframes: ph_reactor::keyframes::Settings,
+    /// Local execution limits do not participate in the replay fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
+    pub projection_worker: bool,
+    /// Most PostgreSQL connections this process may hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres_connections: Option<u32>,
+    /// Longest wait for a free PostgreSQL connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres_acquire_timeout_ms: Option<u64>,
+    /// Refuse a late edit that would reorder more operations than this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_rewind: Option<usize>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            data_dir: ".powerhouse".into(),
+            project_root: None,
+            drives: vec![],
+            postgres_env: None,
+            node_binary: None,
+            hypercore: None,
+            memory: false,
+            examples: true,
+            system_models: true,
+            document_drive: false,
+            packages: vec![],
+            catalog: vec![],
+            actor: None,
+            app_name: "Powerhouse".into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            lease_ms: 30_000,
+            rebuild: false,
+            renown: None,
+            renown_directory: None,
+            issued_credentials: vec![],
+            require_credentials: false,
+            withhold_uninitialized: false,
+            protocol: Protocol::default(),
+            keyframes: Default::default(),
+            workers: None,
+            projection_worker: false,
+            postgres_connections: None,
+            postgres_acquire_timeout_ms: None,
+            max_rewind: None,
+        }
+    }
+}
+impl Config {
+    pub fn at(path: impl AsRef<Path>) -> Self {
+        Self {
+            data_dir: path.as_ref().into(),
+            ..Default::default()
+        }
+    }
+    pub fn in_memory() -> Self {
+        Self {
+            memory: true,
+            ..Default::default()
+        }
+    }
+    pub fn resolve_paths(&mut self, base: &Path) {
+        self.project_root = Some(base.canonicalize().unwrap_or_else(|_| base.to_owned()));
+        self.data_dir = base.join(&self.data_dir);
+        for path in self
+            .packages
+            .iter_mut()
+            .chain(self.catalog.iter_mut().map(|p| &mut p.manifest))
+            .chain(self.issued_credentials.iter_mut())
+            .chain(self.hypercore.iter_mut())
+        {
+            *path = base.join(&*path)
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        if let Some(directory) = &self.renown_directory {
+            directory.validate()?;
+            ensure!(
+                self.renown.is_none(),
+                "choose a remote or local Renown authority"
+            );
+        }
+        self.protocol.resolve()?;
+        self.keyframes.validate()?;
+        ensure!(
+            self.workers.is_none_or(|n| n <= 256),
+            "expected 0..256 workers"
+        );
+        ensure!(
+            self.postgres_connections
+                .is_none_or(|n| (1..=1024).contains(&n))
+                && self.postgres_acquire_timeout_ms.is_none_or(|n| n > 0),
+            "expected 1..1024 PostgreSQL connections and a positive wait"
+        );
+        ensure!(
+            self.max_rewind.is_none_or(|n| n > 0),
+            "maxRewind must be positive"
+        );
+        ensure!(
+            [
+                self.memory,
+                self.postgres_env.is_some(),
+                self.hypercore.is_some()
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+                <= 1,
+            "select one database"
+        );
+        ensure!(
+            self.hypercore
+                .as_ref()
+                .is_none_or(|p| !p.as_os_str().is_empty()),
+            "missing Hypercore directory"
+        );
+        ensure!(
+            self.postgres_env.as_ref().is_none_or(
+                |v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            ),
+            "expected an environment variable name for PostgreSQL"
+        );
+        ensure!(
+            !self.app_name.is_empty()
+                && !self.network_id.is_empty()
+                && (1..=i32::MAX as u32).contains(&self.chain_id),
+            "invalid signer settings"
+        );
+        ensure!(
+            self.actor.as_deref().is_none_or(|s| s.len() == 42
+                && s.starts_with("0x")
+                && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)),
+            "expected a 20-byte account address"
+        );
+        ensure!(
+            !self.data_dir.as_os_str().is_empty(),
+            "missing data directory"
+        );
+        Ok(())
+    }
+    pub fn directory(&self) -> Result<()> {
+        if !self.memory && !self.data_dir.exists() {
+            let mut dir = std::fs::DirBuilder::new();
+            dir.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir.mode(0o700);
+            }
+            dir.create(&self.data_dir)?;
+        }
+        Ok(())
+    }
+    pub fn identity(&self) -> Result<(AppKey, Claims)> {
+        self.validate()?;
+        self.directory()?;
+        let key = if self.memory {
+            AppKey::generate()
+        } else {
+            AppKey::open_or_create(self.data_dir.join("app-key.der"))?
+        };
+        let claims = self.account(&key)?;
+        Ok((key, claims))
+    }
+    fn account(&self, key: &AppKey) -> Result<Claims> {
+        if !self.memory
+            && let Some(proof) = self.profile().read()?
+        {
+            let claims = verify_issued_credential(&proof)?;
+            self.check_binding(key, &claims)?;
+            return Ok(claims);
+        }
+        Ok(self.local_account(key))
+    }
+    fn local_account(&self, key: &AppKey) -> Claims {
+        // A private local account label, not an assertion of wallet ownership.
+        // No peer accepts its address without separate credential evidence.
+        let address = self.actor.clone().unwrap_or_else(|| {
+            format!(
+                "0x{}",
+                hex::encode(&Sha256::digest(key.did().as_bytes())[..20])
+            )
+        });
+        Claims {
+            address,
+            app_key: key.did().into(),
+            network_id: self.network_id.clone(),
+            chain_id: self.chain_id.into(),
+            expires_at: None,
+        }
+    }
+    pub fn credentials(&self) -> Result<Credentials> {
+        self.directory()?;
+        let credentials = if self.memory {
+            Credentials::default()
+        } else {
+            Credentials::open_or_create(self.data_dir.join("credentials.json"))?
+        };
+        Ok(match &self.renown_directory {
+            Some(policy) => credentials.with_directory(policy.clone())?,
+            None => credentials,
+        })
+    }
+    /// For offline restore and migration tools. Application code should use
+    /// Runtime::open so every commit includes a live ownership fence.
+    pub async fn database(&self) -> Result<Arc<dyn Store>> {
+        self.validate()?;
+        self.directory()?;
+        if self.memory {
+            return Ok(Arc::new(ph_store::MemoryStore::default()));
+        }
+        if let Some(path) = &self.hypercore {
+            return Ok(Arc::new(ph_store_hypercore::open(path).await?));
+        }
+        if let Some(name) = &self.postgres_env {
+            #[cfg(feature = "postgres")]
+            {
+                let url = std::env::var(name)
+                    .with_context(|| format!("missing database URL in {name}"))?;
+                let mut limits = ph_store_pg::PoolLimits::default();
+                if let Some(count) = self.postgres_connections {
+                    limits.max_connections = count;
+                }
+                if let Some(ms) = self.postgres_acquire_timeout_ms {
+                    limits.acquire_timeout = std::time::Duration::from_millis(ms);
+                }
+                return Ok(Arc::new(
+                    ph_store_pg::PgStore::connect_with(&url, limits)
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!("PostgreSQL connection or migrations failed")
+                        })?,
+                ));
+            }
+            #[cfg(not(feature = "postgres"))]
+            anyhow::bail!("rebuild with the postgres feature to use {name}");
+        }
+        Ok(Arc::new(
+            ph_store_sqlite::SqliteStore::open(self.data_dir.join("reactor.sqlite3")).await?,
+        ))
+    }
+}
+pub struct Runtime {
+    pub client: Client,
+    pub drives: DriveReport,
+    pub packages: Packages,
+    pub manager: PackageManager,
+    pub credentials: Credentials,
+    pub authority: Option<ph_identity::Authority>,
+    pub key: AppKey,
+    pub account: Claims,
+    pub config: Config,
+    owner: owner::Owner,
+    session: CancellationToken,
+}
+impl Runtime {
+    pub async fn open(config: Config) -> Result<Self> {
+        Builder::new(config).open().await
+    }
+    pub fn reactor(&self) -> &Reactor {
+        self.client.reactor()
+    }
+    pub fn store(&self) -> &Arc<dyn Store> {
+        self.reactor().store()
+    }
+    pub fn lost(&self) -> CancellationToken {
+        self.owner.lost()
+    }
+    pub fn bearer(&self, duration: u64, audience: Option<&str>) -> Result<String> {
+        self.token_provider(duration, audience.map(str::to_owned))()
+    }
+    pub async fn close(self) -> Result<()> {
+        self.session.cancel();
+        let drained = self.reactor().recover().await;
+        let released = self.owner.close().await;
+        drained?;
+        released?;
+        Ok(())
+    }
+}
+pub struct Builder {
+    pub config: Config,
+    pub registry: Registry,
+    pub loader: ph_packages::PackageLoader,
+    pub backend: Option<Arc<dyn Store>>,
+    pub reactor: ph_reactor::Config,
+}
+impl Builder {
+    pub fn new(config: Config) -> Self {
+        let mut loader = ph_packages::PackageLoader::default();
+        if let (Some(runtime), Some(node)) = (&config.node_binary, loader.node.as_mut()) {
+            node.node = runtime.as_os_str().to_owned();
+        }
+        Self {
+            config,
+            registry: Registry::new(),
+            loader,
+            backend: None,
+            reactor: Default::default(),
+        }
+    }
+    pub fn model(mut self, m: ph_model::Model) -> Result<Self> {
+        self.registry.register(m)?;
+        Ok(self)
+    }
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.backend = Some(store);
+        self
+    }
+    pub fn catalog(&self) -> Result<Catalog> {
+        load_packages(&self.config, self.registry.clone(), &self.loader)
+    }
+    pub async fn open(self) -> Result<Runtime> {
+        self.config.validate()?;
+        let mut cfg = self.config;
+        cfg.drives = cfg.resolve_drives()?;
+        cfg.document_drive |= cfg
+            .drives
+            .iter()
+            .any(|d| d.model() == ph_system_models::document_drive::ID);
+        let registry = self.registry;
+        let loader = self.loader.clone();
+        let source = cfg.clone();
+        let catalog =
+            tokio::task::spawn_blocking(move || load_packages(&source, registry, &loader))
+                .await??;
+        let (key, account) = cfg.identity()?;
+        let credentials = cfg.credentials()?;
+        let authority = cfg.renown.as_ref().map(Renown::authority).transpose()?;
+        let historical = IssuedCredentials::default();
+        for file in &cfg.issued_credentials {
+            let json: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            if let Some(items) = json.as_array() {
+                for item in items {
+                    historical.record(item)?;
+                }
+            } else {
+                historical.record(&json)?;
+            }
+        }
+        let backend = if let Some(store) = self.backend {
+            store
+        } else {
+            cfg.database().await?
+        };
+        let owner = owner::Owner::acquire(backend, cfg.lease_ms)
+            .await
+            .context("could not acquire the writer lease")?;
+        let session = CancellationToken::new();
+        let startup = async {
+            let (catalog, manager) =
+                PackageManager::restore(&cfg, catalog, self.loader, owner.store()).await?;
+            let strict = cfg.require_credentials;
+            let mut settings = self.reactor;
+            if cfg.protocol.feature_flags.is_some() {
+                settings.replay = cfg.protocol.resolve()?;
+            }
+            settings.keyframes = cfg.keyframes.clone();
+            if let Some(workers) = cfg.workers {
+                settings.executors = workers.max(1);
+            }
+            settings.projection_worker |= cfg.projection_worker;
+            if let Some(limit) = cfg.max_rewind {
+                settings.max_rewind = limit;
+            }
+            settings.withhold_uninitialized |= cfg.withhold_uninitialized;
+            let trust = authority::Trust {
+                local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
+                strict,
+                historical,
+                remote: authority.clone(),
+            };
+            let reactor = Reactor::builder(catalog.registry)
+                .identity(cfg.signing_identity(&key, &account))
+                .config(settings)
+                .trust(Arc::new(trust))
+                .store(owner.store())
+                .build()?;
+            let reactor = cfg.session(&reactor, &key, &account, &session);
+            reactor.verify_profile().await?;
+            ph_sdk::validate_history(reactor.store().as_ref(), &reactor.registry()).await?;
+            reactor.recover().await?;
+            if cfg.rebuild {
+                reactor.rebuild_all().await?;
+            }
+            let client = Client::new(reactor);
+            let drives = cfg.provision(&client).await?;
+            Ok::<_, anyhow::Error>((client, catalog.packages, manager, drives))
+        }
+        .await;
+        let (client, packages, manager, drives) = match startup {
+            Ok(client) => client,
+            Err(e) => {
+                let _ = owner.close().await;
+                return Err(e);
+            }
+        };
+        Ok(Runtime {
+            owner,
+            session,
+            client,
+            drives,
+            config: cfg,
+            key,
+            account,
+            credentials,
+            authority,
+            packages,
+            manager,
+        })
+    }
+}

@@ -1,0 +1,1 @@
+The `privacy.graphql` interface comes from `packages/reactor-privacy/src/subgraph/schema.ts` in powerhouse-cf commit `9d50bea2271f1350df2ad9ae87afeef76e9be629`. The upstream package declares [AGPL-3.0-only](../../ph-api/schema/LICENSE). The resolver implementation is native Rust.

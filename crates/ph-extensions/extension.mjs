@@ -1,0 +1,633 @@
+// Combined with ph-model-js/loader.mjs in the project directory. Only a
+// per-call capability is sent to JavaScript. There is no exported DB handle.
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  parentPort,
+  workerData,
+  receiveMessageOnPort,
+} from "node:worker_threads";
+const invalid = (message) => new TypeError(message);
+const local = new AsyncLocalStorage();
+const pending = new Map();
+const active = new Map();
+const listeners = new Map();
+const subscriptions = new Map();
+async function closeSubscription(stream) {
+  const active = subscriptions.get(stream);
+  subscriptions.delete(stream);
+  for (const [id, listener] of listeners)
+    if (listener.stream === stream) listeners.delete(id);
+  active?.controller.abort();
+  await active?.iterator?.return?.();
+}
+let sequence = 0,
+  component,
+  graph,
+  config;
+function send(packet) {
+  // A reducer may be holding an Immer draft. Serialize it while the draft
+  // is still valid. Structured clone rejects proxies and class accessors.
+  const line =
+    JSON.stringify(packet, (_, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    ) + "\n";
+  if (parentPort)
+    return parentPort.postMessage({
+      line,
+      sync: packet.sync,
+      call: packet.call,
+    });
+  output(line);
+}
+function synchronous(method, args) {
+  const request = local.getStore();
+  if (!request?.active || !workerData?.replies)
+    throw new Error("No active model service");
+  const call = ++sequence;
+  const wake = new Int32Array(workerData.shared);
+  const expected = Atomics.load(wake, 0);
+  send({ id: request.id, call, method, args, sync: true });
+  if (Atomics.wait(wake, 0, expected, 30_000) === "timed-out")
+    throw new Error("Model host timed out");
+  const response = receiveMessageOnPort(workerData.replies)?.message;
+  if (response?.id !== request.id || response.call !== call)
+    throw new Error("Invalid model reply");
+  if (response.error) throw new Error(response.error);
+  return response.value;
+}
+function call(method, args = {}) {
+  const request = local.getStore();
+  if (!request?.active || request.controller.signal.aborted)
+    throw new Error("No active request");
+  const call = ++sequence;
+  const entry = { id: request.id, method };
+  const reply = new Promise((resolve, reject) =>
+    Object.assign(entry, { resolve, reject }),
+  );
+  entry.settled = reply.catch(() => {});
+  pending.set(call, entry);
+  send({ id: request.id, call, method, args });
+  return reply;
+}
+// Wait for this request's outstanding host calls, whatever their outcome.
+async function drainCalls() {
+  const id = local.getStore().id;
+  const mine = () => [...pending.values()].filter((item) => item.id === id);
+  while (mine().length)
+    await Promise.allSettled(mine().map((item) => item.settled));
+}
+async function paged(method, args) {
+  const result = await call(method, args);
+  if (result.nextCursor)
+    result.next = () =>
+      paged(method, {
+        ...args,
+        paging: { ...result.options, cursor: result.nextCursor },
+      });
+  return result;
+}
+let modelRuntime;
+async function modules(type) {
+  const request = local.getStore();
+  const cache = (request.families ??= new Map());
+  if (cache.has(type)) return cache.get(type);
+  const [metadata, runtime, scalars, zod] = await Promise.all([
+    call("describeModels", { type }),
+    import(modelRuntime ?? "document-model"),
+    import(
+      modelRuntime
+        ? import.meta.resolve("document-model/scalars", modelRuntime)
+        : "document-model/scalars"
+    ),
+    import("zod"),
+  ]);
+  const invoke = (payload, errors) => {
+    if (payload.method === "describe") return metadata;
+    const { value, error } = synchronous("invokeModel", {
+      type,
+      version: metadata.models[payload.index].version,
+      payload,
+    });
+    if (error) {
+      if (error.kind === "domain" && errors?.has(error.code))
+        throw new (errors.get(error.code))(error.message);
+      throw Object.assign(new Error(error.message), {
+        kind: error.kind,
+        errorCode: error.code,
+      });
+    }
+    return value;
+  };
+  const { documentModels } = materializeHostModels(invoke, {
+    ...runtime,
+    defineScalar: scalars.defineScalar,
+    z: zod.z,
+  });
+  cache.set(type, documentModels);
+  return documentModels;
+}
+async function modelAt(type, version) {
+  const family = await modules(type);
+  const module =
+    version === undefined
+      ? family.at(-1)
+      : family.find((m) => m.version === version);
+  if (!module)
+    throw new Error("ModelUnavailable: " + type + " version " + version);
+  return module;
+}
+async function modelPage(namespace, paging) {
+  const page = await call("modulePage", { namespace, paging });
+  const results = [];
+  for (const [type, version] of page.results)
+    results.push(await modelAt(type, version));
+  if (page.nextCursor)
+    page.next = () =>
+      modelPage(namespace, { ...page.options, cursor: page.nextCursor });
+  return { ...page, results };
+}
+const read = {
+  subscribe(search, callback, view) {
+    if (typeof callback !== "function")
+      throw new TypeError("A document listener needs a callback");
+    const listener = ++sequence;
+    synchronous("events.open", { listener, search: search ?? {}, view });
+    listeners.set(listener, { callback, stream: local.getStore().stream });
+    return () => {
+      if (!listeners.delete(listener)) return;
+      if (local.getStore()?.live && local.getStore().active)
+        synchronous("events.close", { listener });
+    };
+  },
+  drives: Object.freeze({
+    getNode: (id, node) => call("drive.get", { id, node }),
+    listNodes: (id, parent, paging) =>
+      paged("drive.list", { id, parent, paging }),
+  }),
+  getDocumentModelModules: modelPage,
+  getDocumentModelModule: (type) => modelAt(type),
+  getDocumentModelModuleForDocument: (doc) =>
+    modelAt(doc.header.documentType, doc.state.document?.version),
+  newDocument: (model, options) => call("draft", { model, options }),
+  getCreateSignaturePolicy: () => call("signaturePolicy"),
+  getCreateProtocolVersions: (options) => call("protocolVersions", { options }),
+  waitForJob: async (job, signal) => {
+    let info = await read.getJobStatus(typeof job === "string" ? job : job.id);
+    while (["PENDING", "RUNNING", "PROCESSING"].includes(info.status)) {
+      signal?.throwIfAborted();
+      await new Promise((r) => setTimeout(r, 20));
+      info = await read.getJobStatus(info.id);
+    }
+    return info;
+  },
+  get: (id, view, _, consistencyToken) =>
+    call("get", { id, view, consistencyToken }),
+  getMany: (ids, view, _, consistencyToken) =>
+    call("getMany", { ids, view, consistencyToken }),
+  resolveIdOrSlug: async (...args) => (await read.get(...args)).header.id,
+  getJobStatus: (id) => call("getJobStatus", { id }),
+  find: (search, view, paging, _, consistencyToken) =>
+    paged("find", { search, view, paging, consistencyToken }),
+  isServed: (id, view) => call("isServed", { id, view }),
+  getOperations: (id, view, filter, paging) =>
+    paged("getOperations", { id, view, filter, paging }),
+  getDefinitions: (namespace, paging) =>
+    paged("definitions", { namespace, paging }),
+};
+for (const direction of ["Incoming", "Outgoing"]) {
+  for (const edges of [true, false]) {
+    read["get" + direction + (edges ? "RelationshipEdges" : "Relationships")] =
+      (id, kind, view, paging, _, consistencyToken) =>
+        paged("relationships", {
+          id,
+          kind,
+          view,
+          paging,
+          consistencyToken,
+          incoming: direction === "Incoming",
+          edges,
+        });
+  }
+}
+Object.freeze(read);
+async function handle(commit) {
+  const receipt = await commit;
+  return {
+    jobId: receipt.jobId,
+    jobIds: receipt.jobIds ?? (receipt.jobId ? [receipt.jobId] : []),
+    documentId: receipt.documentId,
+    branch: receipt.branch,
+    ...(receipt.nodeId ? { nodeId: receipt.nodeId } : {}),
+    written: Promise.resolve(receipt),
+    readable: Promise.resolve(receipt),
+    document: (view, signal) =>
+      read.get(
+        receipt.documentId,
+        { branch: receipt.branch, ...view },
+        signal,
+        receipt.token,
+      ),
+  };
+}
+async function batch(request) {
+  const { jobs } = await call("batch", request);
+  const handles = Object.create(null),
+    receipts = Object.create(null);
+  for (const [key, job] of Object.entries(jobs)) {
+    const receipt = (receipts[key] = {
+      jobId: job.id,
+      documentId: job.documentId,
+      branch: job.branch,
+      token: job.consistencyToken,
+      job,
+    });
+    handles[key] = await handle(receipt);
+    if (job.status === "FAILED") {
+      const failed = Promise.reject(new Error(job.error ?? "Failed job"));
+      failed.catch(() => {});
+      handles[key].written = handles[key].readable = failed;
+      handles[key].document = () => failed;
+    }
+  }
+  const ready = Promise.all(Object.values(handles).map((h) => h.readable)).then(
+    () => receipts,
+  );
+  ready.catch(() => {});
+  return { handles, jobs, written: ready, readable: ready };
+}
+const write = Object.freeze({
+  drives: Object.freeze({
+    create: (input) => handle(call("drive.create", { input })),
+    addFile: (id, document, parent) =>
+      handle(call("drive.addFile", { id, document, parent })),
+    addFolder: (id, name, parent) =>
+      handle(call("drive.addFolder", { id, name, parent })),
+    removeNode: (id, node) => handle(call("drive.remove", { id, node })),
+    renameNode: (id, node, name) =>
+      handle(call("drive.rename", { id, node, name })),
+    setPreferredEditorOnNode: (id, editor) =>
+      handle(call("editor", { id, editor })),
+    moveNode: (id, node, parent) =>
+      handle(call("drive.move", { id, node, parent })),
+    copyNode: (id, node, parent, _, options) =>
+      handle(call("drive.copy", { id, node, parent, options })),
+  }),
+  isDocumentIdTaken: (id) => call("taken", { id }),
+  describe: (id, branch) => call("describe", { id, branch }),
+  evaluateActions: (id, branch, candidates, subject) =>
+    call("evaluate", { id, branch, candidates, subject }),
+  create: (document, parentIdentifier) =>
+    handle(call("create", { document, options: { parentIdentifier } })),
+  createEmpty: (model, options) => handle(call("create", { model, options })),
+  upgradeDocument: (id, version, options) =>
+    handle(call("upgrade", { id, version, options })),
+  execute: (id, branch, actions) =>
+    handle(call("execute", { id, branch, actions })),
+  executeBatch: batch,
+  loadBatch: (request) => call("loadBatch", request),
+  undo: (id, scope, branch) => handle(call("undo", { id, scope, branch })),
+  redo: (id, scope, branch) => handle(call("redo", { id, scope, branch })),
+  undoRedoTargets: (id, scope, view) => call("targets", { id, scope, view }),
+  undoRedoAvailability: async (id, scope, branch) => {
+    const { undoTarget, redoTarget } = await call("targets", {
+      id,
+      scope,
+      branch,
+    });
+    return { canUndo: !!undoTarget, canRedo: !!redoTarget };
+  },
+  rename: (id, name, branch) => handle(call("rename", { id, name, branch })),
+  setPreferredEditor: (id, editor, branch) =>
+    handle(call("editor", { id, editor, branch })),
+  addRelationship: (id, target, kind, metadata, branch) =>
+    handle(
+      call("relationship", {
+        id,
+        target,
+        kind,
+        metadata,
+        branch,
+        mutation: "ADD_RELATIONSHIP",
+      }),
+    ),
+  updateRelationship: (id, target, kind, metadata, branch) =>
+    handle(
+      call("relationship", {
+        id,
+        target,
+        kind,
+        metadata,
+        branch,
+        mutation: "UPDATE_RELATIONSHIP",
+      }),
+    ),
+  removeRelationship: (id, target, kind, branch) =>
+    handle(
+      call("relationship", {
+        id,
+        target,
+        kind,
+        branch,
+        mutation: "REMOVE_RELATIONSHIP",
+      }),
+    ),
+  moveRelationship: async (id, destination, target, kind, branch) => {
+    const { removed, added } = await call("moveRelationship", {
+      id,
+      destination,
+      target,
+      kind,
+      branch,
+    });
+    return { removed: await handle(removed), added: await handle(added) };
+  },
+  deleteDocument: async (id, propagate) =>
+    handle((await call("delete", { ids: [id], propagate }))[0]),
+  deleteDocuments: async (ids, propagate) =>
+    Promise.all((await call("delete", { ids, propagate })).map(handle)),
+});
+const clients = Object.freeze({
+  read,
+  get write() {
+    if (!local.getStore()?.write)
+      throw new Error("FORBIDDEN: write client requires a mutation");
+    return write;
+  },
+});
+function select(source, path) {
+  let value = source;
+  for (const part of path.split(".")) {
+    if (!part || !Object.hasOwn(value, part))
+      throw new Error("Missing export " + path);
+    value = value[part];
+  }
+  return value;
+}
+async function initialize(req) {
+  const entry = resolveEntry(req.specifier, false);
+  modelRuntime = installSourceLoader(entry, req.approvedSources);
+  const module = await import(entry);
+  component = select(module, req.export);
+  config = req.options ?? {};
+  if (req.kind === "piece") {
+    if (config.guardNetwork !== false)
+      guardNetwork(config.allowAddresses ?? []);
+    installHostFetch();
+    return describePiece(component);
+  }
+  if (req.kind === "plugin") return openPlugin(req);
+  httpScope = createScope(req);
+  await openServices(req);
+  if (req.kind === "subgraph") {
+    const services = {
+      options: config,
+      path: config.path ?? "",
+      ...(config.arguments ?? {}),
+      readClient: read,
+      reactorClient: fullClient(),
+      ...packageServices(),
+    };
+    if (typeof component === "function") {
+      graph = /^class\s/.test(Function.prototype.toString.call(component))
+        ? new component(services)
+        : await component(services);
+    } else graph = component;
+    if (!graph?.name || !graph.resolvers || !(graph.typeDefs ?? graph.sdl))
+      throw new Error("Expected a named subgraph, typeDefs and resolvers");
+    await graph.onSetup?.();
+    return { ...describeGraph(graph, entry), http: httpInventory() };
+  }
+  if (["processor", "job"].includes(req.kind)) {
+    if (/^class\s/.test(Function.prototype.toString.call(component)))
+      component = new component(config);
+    await component.onSetup?.();
+  }
+  if (
+    req.kind === "processor" &&
+    req.key &&
+    (req.export === "processorFactory" ||
+      config.factory ||
+      config.mode === "factory")
+  ) {
+    await prepareFactory({
+      app: config.processorApp ?? "switchboard",
+      key: req.key,
+    });
+  }
+  return {
+    name: config.name ?? component?.name ?? req.export,
+    kind: typeof component,
+    http: httpInventory(),
+  };
+}
+async function dispatch({ request: q, user, write }) {
+  const args = q.args ?? [];
+  switch (q.method) {
+    case "open":
+      return initialize(q);
+    case "ping":
+      return true;
+    case "notify": {
+      const listener = listeners.get(q.listener);
+      if (listener && listener.stream === q.stream)
+        await listener.callback(q.event);
+      return true;
+    }
+    case "piece":
+      return q.task === "connection"
+        ? checkPieceAuth(component, q.context)
+        : invokePiece(component, q, write);
+    case "plugin":
+      return runPlugin(q);
+    case "pluginInventory":
+      return pluginInventory();
+    case "http":
+      return runRoute(q, user);
+    case "webhookPolicy":
+      return hookPolicy(q);
+    case "webhook":
+      return runWebhook(q);
+    case "close":
+      listeners.clear();
+      await Promise.all([...subscriptions.keys()].map(closeSubscription));
+      await closePlugin();
+      await processorLifecycle("onDisconnect");
+      await (graph ?? component)?.onDisconnect?.();
+      await closeServices();
+      return true;
+    case "invoke":
+      if (typeof component !== "function") return component;
+      return await component(...args);
+    case "deliver":
+      return deliver(q);
+    case "openDrive":
+      return openDrive(q);
+    case "purgeProcessor":
+      return processorLifecycle("onPurge", q.id);
+    case "clearProcessor":
+      return processorLifecycle("clear");
+    case "process": {
+      const fn =
+        typeof component === "function" ? component : component.process;
+      if (!fn) throw new Error("Missing processor callback");
+      return (await fn.call(component, q.delivery, q.state, config)) ?? q.state;
+    }
+    case "tick": {
+      const fn = typeof component === "function" ? component : component.run;
+      return fn.call(component, config);
+    }
+    case "unsubscribe":
+      await closeSubscription(q.stream);
+      return true;
+    case "next": {
+      const subscription = subscriptions.get(q.stream);
+      if (!subscription?.iterator) throw new Error("No live subscription");
+      const { iterator, resolver, parameters, field } = subscription;
+      const { done, value } = await iterator.next();
+      if (done) {
+        subscriptions.delete(q.stream);
+        return { done: true };
+      }
+      const data = resolver.resolve
+        ? await resolver.resolve(value, ...parameters)
+        : (value?.[field] ?? value);
+      return { done: false, value: data };
+    }
+    case "resolve":
+    case "subscribe": {
+      const f = q.field;
+      const sourceGraph = q.pluginGraph
+        ? pluginGraphs.get(q.pluginGraph)
+        : graph;
+      const resolver = sourceGraph?.resolvers[f.parentType]?.[f.field];
+      if (!resolver)
+        throw new Error("Unknown field " + f.parentType + "." + f.field);
+      const ctx = {
+        user: user ?? undefined,
+        clients,
+        headers: {},
+        signal: local.getStore().controller.signal,
+      };
+      const info = {
+        fieldName: f.field,
+        parentType: { name: f.parentType },
+        operation: {
+          operation: write
+            ? "mutation"
+            : q.method === "subscribe"
+              ? "subscription"
+              : "query",
+        },
+        selection: f.selection,
+        fieldNodes: [
+          {
+            kind: "Field",
+            name: { kind: "Name", value: f.field },
+            selectionSet: selectionSet(f.selection),
+          },
+        ],
+      };
+      const parameters = [f.arguments, ctx, info];
+      if (q.method === "subscribe") {
+        if (!Number.isSafeInteger(q.stream) || subscriptions.has(q.stream))
+          throw new Error("Invalid subscription stream");
+        const slot = {
+          controller: local.getStore().controller,
+          resolver,
+          parameters,
+          field: f.field,
+        };
+        subscriptions.set(q.stream, slot);
+        try {
+          const source = await (resolver.subscribe ?? resolver)(
+            f.parent,
+            ...parameters,
+          );
+          slot.iterator = source[Symbol.asyncIterator]();
+          if (slot.controller.signal.aborted) {
+            await slot.iterator.return?.();
+            throw new Error("Subscription cancelled");
+          }
+          return true;
+        } catch (error) {
+          await closeSubscription(q.stream);
+          throw error;
+        }
+      }
+      return await (resolver.resolve ?? resolver)(f.parent, ...parameters);
+    }
+    default:
+      throw new Error("Unknown host method");
+  }
+}
+function selectionSet(value) {
+  return {
+    kind: "SelectionSet",
+    selections: (value ?? []).map((item) => ({
+      kind: "Field",
+      name: { kind: "Name", value: item.name },
+      alias: item.alias ? { kind: "Name", value: item.alias } : undefined,
+      selectionSet: item.selection?.length
+        ? selectionSet(item.selection)
+        : undefined,
+    })),
+  };
+}
+const input = parentPort ?? createInterface({ input: process.stdin });
+input.on(parentPort ? "message" : "line", (packet) => {
+  const envelope = parentPort ? packet : JSON.parse(packet);
+  const { id, call } = envelope;
+  if (envelope.cancel) {
+    const scope = active.get(id);
+    if (scope) {
+      scope.controller.abort();
+      for (const [seq, pc] of pending) {
+        if (pc.id !== id) continue;
+        pending.delete(seq);
+        if (pc.method === "http.read") pc.resolve(null);
+        else pc.reject(new Error("Request cancelled"));
+      }
+    }
+    return;
+  }
+  if (call !== undefined) {
+    const pc = pending.get(call);
+    if (!pc && (!active.has(id) || active.get(id).controller.signal.aborted))
+      return;
+    if (!pc || pc.id !== id) throw new Error("Unexpected service response");
+    pending.delete(call);
+    if (envelope.error) pc.reject(new Error(envelope.error));
+    else pc.resolve(envelope.value);
+    return;
+  }
+  const scope = {
+    id,
+    stream: envelope.request.stream,
+    live: ["subscribe", "next", "notify"].includes(envelope.request.method),
+    write: envelope.write,
+    active: true,
+    controller: new AbortController(),
+  };
+  active.set(id, scope);
+  local.run(scope, async () => {
+    try {
+      const value = await dispatch(envelope);
+      for (const [seq, pc] of pending) {
+        if (pc.id === id && pc.method === "http.read") {
+          pending.delete(seq);
+          pc.resolve(null);
+        }
+      }
+      if ([...pending.values()].some((item) => item.id === id))
+        throw new Error("Unawaited service call");
+      send({ id, value: value ?? null });
+    } catch (error) {
+      send({ id, error: String(error?.message ?? error).slice(0, 2048) });
+    } finally {
+      scope.active = false;
+      active.delete(id);
+      for (const [seq, pc] of pending) if (pc.id === id) pending.delete(seq);
+    }
+    if (envelope.request.method === "close") input.close();
+  });
+});

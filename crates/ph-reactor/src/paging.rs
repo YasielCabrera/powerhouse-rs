@@ -1,0 +1,110 @@
+//! Per-stream operation cursors used by the read client, browser RPC and
+//! GraphQL. Storage ordinals are private to a replica, even after rejoin.
+use crate::{DocumentKey, Operation, OperationFilter, View};
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
+
+#[derive(Debug)]
+pub struct OperationPage {
+    pub items: Vec<Operation>,
+    pub next_cursor: Option<String>,
+    pub has_previous: bool,
+}
+
+fn offset(value: &str) -> Result<u32> {
+    if value.is_empty() {
+        return Ok(0);
+    }
+    value
+        .parse()
+        .context("BAD_USER_INPUT: invalid operation cursor")
+}
+
+impl View {
+    /// Each scope advances independently. A sparse action filter resumes at
+    /// the physical index after its last match, never at a result row count.
+    pub async fn operation_page(
+        &self,
+        key: &DocumentKey,
+        filter: &OperationFilter,
+        cursor: &str,
+        limit: Option<u32>,
+    ) -> Result<OperationPage> {
+        ensure!(cursor.len() <= 4096, "BAD_USER_INPUT: oversized cursor");
+        ensure!(
+            limit.is_none_or(|n| (1..=10000).contains(&n)),
+            "BAD_USER_INPUT: invalid page size"
+        );
+        let composite = cursor
+            .strip_prefix("c:")
+            .map(serde_json::from_str::<BTreeMap<String, String>>)
+            .transpose()
+            .context("BAD_USER_INPUT: invalid composite cursor")?;
+        let start = if composite.is_some() {
+            0
+        } else {
+            offset(cursor)?
+        };
+        let key = self.reactor.resolve(key).await?;
+        let mut scopes = BTreeMap::new();
+        // Determine which streams participate before applying action and time
+        // filters. A cursor can only narrow a previously authorized view.
+        let visible = self.access(&key).await?;
+        if let Some(head) = self.reactor.head(&key).await?.1 {
+            for scope in head.document.revisions.keys() {
+                if !visible.contains(scope)
+                    || filter.scopes.as_ref().is_some_and(|s| !s.contains(scope))
+                {
+                    continue;
+                }
+                let position = if let Some(parts) = &composite {
+                    let Some(v) = parts.get(scope) else { continue };
+                    offset(v)?
+                } else {
+                    start
+                };
+                scopes.insert(scope.clone(), (position, Vec::new()));
+            }
+        }
+        let multi = composite.is_some() || scopes.len() > 1;
+        for row in self.operations(&key, filter).await? {
+            let op = row.operation;
+            if let Some((start, stream)) = scopes.get_mut(&op.action.scope)
+                && op.index >= *start
+            {
+                stream.push(op);
+            }
+        }
+        let mut active = BTreeMap::new();
+        let mut items = Vec::new();
+        for (scope, (_, mut ops)) in scopes {
+            ops.sort_by_key(|op| op.index);
+            if let Some(limit) = limit.map(|n| n as usize)
+                && ops.len() > limit
+            {
+                ops.truncate(limit);
+                let last = ops.last().context("missing operation")?.index;
+                active.insert(
+                    scope,
+                    last.checked_add(1)
+                        .context("operation cursor overflow")?
+                        .to_string(),
+                );
+            }
+            items.extend(ops);
+        }
+        items.sort_by_key(|op| op.index);
+        let next_cursor = if active.is_empty() {
+            None
+        } else if multi {
+            Some(format!("c:{}", serde_json::to_string(&active)?))
+        } else {
+            active.into_values().next()
+        };
+        Ok(OperationPage {
+            items,
+            next_cursor,
+            has_previous: !matches!(cursor, "" | "0"),
+        })
+    }
+}

@@ -1,0 +1,34 @@
+use @CRATE@::models::{self, note::TYPE};
+use ph_runtime::{Builder, Config};
+use ph_sdk::{Action, Filter};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut config = Config::at(".notes");
+    config.examples = false;
+    config.document_drive = true;
+    let mut builder = Builder::new(config);
+    for model in models::all()? {
+        builder = builder.model(model)?;
+    }
+    let runtime = builder.open().await?;
+    let result = async {
+        let client = &runtime.client;
+        let filter = Filter {
+            document_type: Some(TYPE.into()),
+            ..Default::default()
+        };
+        let existing = client.read().find(&filter).await?;
+        let note = match existing.into_iter().next() {
+            Some(note) => note,
+            None => client.create_named(TYPE, "Release notes").await?,
+        };
+        let text = std::env::args().nth(1).unwrap_or_else(|| "Hello from Rust".into());
+        let action = Action::new("SET_TEXT", ph_model::json!({"text": text}));
+        let current = client.apply(&note.key(), action).await?;
+        println!("{}", current.as_ph_document());
+        Ok(())
+    }.await;
+    runtime.close().await?;
+    result
+}

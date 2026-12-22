@@ -1,0 +1,183 @@
+# Build and distribute a desktop app
+
+Start with [Project Tracker](../crates/ph-tracker) for a full Rust application, or [Powerhouse](../crates/ph-desktop) for a document workspace with replaceable editors. Both persist signed edits locally. They can synchronize a drive with Rust or TypeScript Switchboard and continue working while disconnected.
+
+![Project Tracker with cards in three columns](images/tracker.png)
+
+## Start two clients
+
+Use three terminals in the SDK checkout. Start the service first.
+
+```sh
+cargo run --locked -p ph-tracker --bin service -- --data-dir .server --starter
+```
+
+1. Copy the printed join command into the second terminal. It contains the actual drive ID and GraphQL endpoint.
+2. Run that command in the third terminal with `--data-dir .second` appended. Each client needs its own directory, key, SQLite database and sync positions.
+3. Use the cloud menu in the first window to go offline. Create a card and move it. Close that window, then edit a different card in the other window.
+4. Reopen the first profile with `cargo run --locked -p ph-tracker`. Confirm the offline card survived. Reconnect and check the two changes in both windows.
+5. Open [GraphiQL](http://127.0.0.1:4001/graphql) on the service and run `{ searchCards { total results { board card { title stage } } } }`.
+
+For a single local board use `cargo run --locked -p ph-tracker -- --demo` in an empty profile. For the general workspace use `cargo run --locked -p ph-desktop -- --demo`. Desktop profile paths default to `.tracker` and `.powerhouse-desktop` during development. The demo flag seeds an empty profile once. Use a new directory to try a clean installation.
+
+## Choose how much UI to own
+
+| Integration | Code you own | Where to start |
+| --- | --- | --- |
+| A native document editor | An egui widget, draft handling and user actions | [Generated note editor](../crates/ph-cli/templates/editor.rs.in) |
+| A whole native window | Navigation, layout, commands, conflict display and keyboard interaction | [Tracker window](../crates/ph-tracker/src/desktop/mod.rs) and [board](../crates/ph-tracker/src/desktop/board.rs) |
+| A React editor inside the native workspace | An approved browser bundle with a declared document type | [Field Notes checklist](../examples/field-notes/app.tsx) and [file editor](../examples/field-notes/files.tsx) |
+| A full Connect window | A site ZIP or a Powerhouse desktop host, with optional per-user Switchboard | [Connect in a desktop window](#open-connect-in-a-desktop-window) |
+| An independent application using its own UI toolkit | A Tokio runtime, client calls, subscriptions and orderly shutdown | [Application guide](applications.md#use-an-embedded-or-remote-reactor) |
+| The same application in a browser | A Yew or React editor and a Connect configuration | [Connect guide](connect.md) |
+
+Use `ph new ../notes` to start a model and editor, or `ph new --template tracker ../planner` for a full application. Both projects depend on the selected SDK checkout. Keep the checkout available to Cargo and pin the application and SDK revisions together.
+
+`Desktop::model` registers a native code-first model. `Desktop::editor` accepts a factory. Implement `Editor::document_type` and `Editor::show`. Read `ctx.document` and submit edits through `ctx.dispatch_input`. Keep the revision that the user began editing so a remote change can trigger a choice to keep the draft or reload the document.
+
+For a custom application use `Desktop::run_window` on the main thread. Its startup callback receives an open `Workspace`. The window factory receives a `Session`. The background task owns storage, sync, credentials and the command queue. Use the session to send commands and render snapshots. Avoid blocking the render thread on a database query. On exit the session stops network tasks and releases the store lease. See [session handling](../crates/ph-desktop/src/session.rs) and [the workspace commands](../crates/ph-desktop/src/workspace.rs).
+
+## Share documents and files
+
+In Powerhouse, create a drive and add a document to it. In the connection dialog paste the drive link, or supply the `/graphql/r` endpoint and the drive ID. Use offline mode before moving between networks. A saved connection resumes on the next launch. A document outside the selected collection stays local. For authentication and credential enrollment follow the [private drive example](operations.md#enroll-a-client-and-synchronize-a-private-drive).
+
+The account panel supports a local encrypted wallet, an existing Web3 keystore or a delegation for the profile's application key. Wallet login requires a persistent profile. Changing accounts puts the workspace offline and resets the current selection. Explicitly reconnect as the new user. Keep backups of the application key, encrypted wallet and its recovery material separately. Document exports exclude these keys.
+
+Create a private document or use the sharing panel to manage scope permissions and group grants. Host permissions and the signed document policy each apply independently. Use the native attachment editor to add or save files. Uploading bytes and signing the action containing the typed `AttachmentRef` are distinct operations. The attachment cache synchronizes separately. Reconnect to fetch missing bytes. A document archive does not include its referenced binaries. Use [profile backups](operations.md#backup-and-recovery-drill) to preserve both.
+
+## Load an existing TypeScript package
+
+The following example runs an actual TypeScript model and two React editors. The native Files model and other example models remain enabled. The package supplies Sprint. Prepare a new output directory on macOS, Windows or a Linux desktop with X11 or XWayland.
+
+```sh
+npm ci --ignore-scripts
+cargo build --locked -p ph-cli -p ph-desktop
+export PATH="$PWD/target/debug:$PATH"
+ph package import ./examples/field-notes target/journal \
+  --discover --standalone --node-project "$PWD"
+ph package verify target/journal/powerhouse.json
+ph-desktop --data-dir target/journal-data --demo \
+  --package target/journal/powerhouse.json
+```
+
+Open **Desktop beta**, edit the sprint goal and add a task. Open **Release files**, add a file and download it. Reopen the same directory with the same package. Use the editor selector to switch to the native editor. The selection is remembered per model. An editor switch invalidates calls still queued for the previous editor.
+
+- Node hosts the trusted server-side TypeScript model. [Wry](https://docs.rs/wry/0.58.2/wry/) embeds the client in the OS webview. Build `ph-desktop` with `--no-default-features` for native widgets alone. In that build import the model and register a native editor.
+- The bridge uses the Powerhouse React providers. It supports the selected document, typed action creators, dispatch callbacks and rejection details, history pages, evaluation and undo information. Use explicit `readDrive: true` in an editor recipe to expose readable siblings in the active drive. A sibling is never a write target.
+- The editor's `attachments: true` option enables `useAttachments()`. The native host binds each transfer to the active document and session. It rechecks typed references on reads and opens a native save dialog for downloads. The editor receives no filesystem path, key or public signing URL.
+- A webview has no Node runtime, direct database connection or general network service. Access, identity and document administration stay in the shell. Port plugins that depend on private Connect internals to the documented hooks, or run them in the [browser application](connect.md). Only bundle reviewed code.
+
+## Run local subgraphs and processors
+
+For an application that owns the UI and the database, enable the `embedded` feature. The desktop workspace mounts the Switchboard services on the already open Reactor. This path needs no HTTP listener, second signing key or second database writer.
+
+```sh
+cargo run --locked -p ph-desktop --features embedded -- \
+  --embedded --data-dir target/local-workspace --demo
+```
+
+Supply `--services service.json` for a Switchboard configuration including the node profile. Add `--package path/to/powerhouse.json` to load approved models, processors and subgraphs. Register local models on `Desktop`. The callback passed to `Desktop::embedded` receives the active runtime and returns a `ph_desktop::switchboard::Builder` with custom graphs or processors. Use `Workspace::embed` to compose these services directly.
+
+The session and editor context expose a `GraphClient`. Call `execute("planning", query)` or `subscribe("planning", query)` for public data. Use `authenticated` or `subscribe_authenticated` when acting as the active account. Check GraphQL response errors separately from transport errors. Execute futures on the workspace executor. The session invalidates old handles across account changes and drains services before closing the store. See the [integration test](../crates/ph-desktop/tests/embedded.rs) with a real TypeScript processor and graph.
+
+## Open Connect in a desktop window
+
+Use this path for an existing Connect project or for a Rust web editor that shares a UI with the browser. [Build a site](connect.md#build-an-offline-board) first. The following runs a local site and its worker. Add `--services settings.json` to serve a Switchboard on the same loopback address.
+
+```sh
+cargo build --locked -p ph-cli -p ph-window
+export PATH="$PWD/target/debug:$PATH"
+ph connect build examples/field-notes -o target/field-site.zip
+ph-window --connect target/field-site.zip --data-dir target/field-profile
+```
+
+Create a local drive, choose **Add new**, add a **Sprint**, then reopen the same profile. The Rust launcher chooses a free port on first launch, records it under the profile and reuses it. A busy port, a competing instance or a changed installed asset stops startup. Keep the profile, its window data and the webview's application data together. The worker and the optional Switchboard have separate stores. Connect a drive to replicate between them. The embedded-service API above is the option for sharing one database.
+
+The window permits only its own `http://127.0.0.1:PORT` origin and denies requests for new windows. Treat every bundled script and dependency as trusted. On macOS 14 and later the launcher selects a WebKit data store by profile directory. A private per-origin key file in the profile lets the dedicated identity worker wrap its signing key without persisting a structured clone of a `CryptoKey`. The native bootstrap passes the wrapping material to the fixed worker before the UI starts. No HTTP endpoint exports it. The origin's IndexedDB holds the sealed identity. Back up the profile securely. Moving or deleting either part can leave a profile inaccessible.
+
+For an existing desktop host use a [portable host export](operations.md#run-a-host) or the name of a trusted project host. The site compiler takes the host settings and optional application code. `ph run` is headless. `ph dev` owns a native window alongside its member services. Closing it drains the host. `ph stop` requests the same shutdown. A development host on an explicitly ephemeral port gets a new web origin on the next run. Use a fixed port to retain development edits.
+
+```sh
+ph dev desktop.json --app examples/field-notes --user-data target/dev --check
+ph dev desktop.json --app examples/field-notes --user-data target/dev --port 6411
+ph build desktop.json --app examples/field-notes --locked -o target/desktop-install
+```
+
+The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. This native window ignores sign-in gates, update feeds, tray integration and file associations. Use Connect's in-app sign-in here, or [the Powerhouse shell](#keep-the-powerhouse-shell) when a project depends on those features.
+
+To package a previously built site independently, run the following command after installing the packager. A `--window FILE` contains the window object alone. `--services FILE` includes a local service. Supply package manifests explicitly with `--package` for the server. The launcher assigns per-user storage and rejects external file paths in the distributed service configuration. Review all public assets, extension settings and service inputs for sensitive values before distribution.
+
+```sh
+ph bundle crates/ph-window --locked --connect target/field-site.zip \
+  --name "Field Notes" --identifier org.example.field-notes \
+  -o target/field-window-install
+```
+
+## Keep the Powerhouse shell
+
+A TypeScript desktop project may already rely on `app.json` features such as the sign-in page, loading artwork, file associations or signed updates. Add `--tauri` to build that project around the published `ph-desktop-shell` crate. The shell keeps its own windows and sign-in. Rust Switchboard and the Rust browser worker replace the Node services behind it.
+
+| | `ph build` | `ph build --tauri` |
+| --- | --- | --- |
+| Window | `ph-window`, built in this repository | The published Tauri shell |
+| Node in the installer | Only with `--node-runtime` | Always. The shell starts its services through a Node sidecar, and sign-in uses Powerhouse's local-key helper |
+| `app.json` | Name, identifier, icon and window | The complete file |
+| Address | Chosen on first launch | Fixed at build time by `--port` or the host's `connect` port |
+
+```sh
+npm ci --ignore-scripts
+ph build desktop.json --project ../my-project --app examples/field-notes \
+  --tauri --port 6420 --locked -o target/shell-install
+```
+
+The build reads `hosts/<host>/app.json` and leaves the source project unchanged. It works in a temporary staging directory and never runs the project's npm scripts. A precompiled `--connect` site must use the same port and sign-in setting, otherwise the build stops. The SDK pins the shell's Cargo dependencies. A project that selects its own shell source needs `--shell-lock FILE`. Keep the installed app on a real path, because Tauri refuses to find its resources through a symbolic link.
+
+With `signIn` enabled, the shell creates or unlocks the wallet key and stores a credential for the browser's app key. Rust Switchboard starts only when that credential matches the selected account, chain and app name. A mismatch stops startup. GraphQL requests without a bearer token receive HTTP 401.
+
+To produce updates, add `updates` with a public key and endpoints to `app.json`. Set `TAURI_SIGNING_PRIVATE_KEY`, its password and `PH_DESKTOP_RELEASE_URL`, then pass `--sign-updates`. The output's `updates` directory holds the signed archive and the platform feed. Upload them yourself. The CLI never publishes, and it withholds the signing key from builds without that flag.
+
+On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory and checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and signed updates. The update check uses a disposable key and a loopback feed. It refuses a changed archive, installs a newer version over an older one, restarts the app and reads the same document back. Untested are Windows and Linux builds of this shell.
+
+## Platform requirements
+
+The Rust UI uses [eframe](https://docs.rs/eframe/latest/eframe/). On macOS install the Xcode command line tools. On Windows provide a working Rust MSVC toolchain and WebView2. On Linux native editors work under X11 or Wayland. Wry requires X11 or XWayland, GTK 3 and WebKitGTK 4.1. A complete Connect site also needs an engine with the browser capabilities in the [Connect guide](connect.md). On Debian the development dependencies for a full workspace build include the following packages.
+
+```sh
+sudo apt-get install build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+  libgtk-3-dev libxdo-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri \
+  libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcb1-dev libxi-dev \
+  libxcursor-dev libxrandr-dev fonts-dejavu-core
+```
+
+## Package an application
+
+Install [cargo-packager](https://docs.rs/cargo-packager/0.11.8/cargo_packager/) and the target platform's build tools. Build on the target OS. From the SDK checkout, with `ph` on the path, use a new directory for each release.
+
+```sh
+cargo install cargo-packager --version 0.11.8 --locked
+ph bundle crates/ph-tracker --locked -o target/tracker-install
+ph bundle crates/ph-desktop --locked -o target/workspace-install
+```
+
+For a generated project run `cargo test --all-features` once to create its lockfile, then run `ph bundle . --locked` inside the project. The CLI reads `[package.metadata.powerhouse.desktop]` in [Cargo.toml](../crates/ph-tracker/Cargo.toml). Set `binary` to an application target and `identifier` to a stable reverse domain name. `productName` controls the product label. An optional `features` array selects an explicit feature set. Set `packages` to project-relative manifest paths for reusable builds. Call `ph_desktop::launch` with `option_env!("PH_DESKTOP_BUNDLE")` in the binary as in [the application entry](../crates/ph-desktop/src/main.rs).
+
+`--debug` selects a rehearsal build. The CLI uses dedicated Cargo profiles and writes the installer and `release.json` to the destination. Use `--name`, `--identifier` and `--icon` to override branding. The icon must be a square SVG or PNG. An installed app defaults to the platform's local data directory under the identifier. Changing the identifier selects a new profile. `--data-dir` overrides it.
+
+To ship the Field Notes example with a local copy of Node, use the standalone manifest from above. Choose the matching platform binary and its license.
+
+```sh
+ph --package target/journal/powerhouse.json bundle crates/ph-desktop \
+  --name "Field Notes" --identifier dev.example.field-notes --locked \
+  --node-runtime "$(node -p 'process.execPath')" \
+  --node-license /path/to/node/LICENSE -o target/field-notes-install
+```
+
+The application embeds the receipts for the approved package archives and optional Node executable. On launch it verifies the resources, installs each package into a digest-specific directory in the user profile and checks it again on subsequent launches. A changed cache fails startup. Preserve user data, inspect the change and restore from an approved release. Never repair a cache by changing its recorded digest.
+
+| Host | Default format | Other CLI choices | Test coverage |
+| --- | --- | --- | --- |
+| macOS | `app` | `dmg` | Local Apple Silicon app launch and restart |
+| Linux | `deb` | `appimage`, `pacman` | Debian 12 arm64, X11, native tracker and workspace with React editor |
+| Windows | `nsis` | `wix` | Requires testing on the target system |
+
+The macOS bundle uses an ad hoc signature for local use. Public release requires the publisher's [distribution signing and notarization](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac) and dependency license review. The CLI neither publishes the installer nor supplies a signing identity. Run `npm run test:bundles` on macOS with the packaging tools available. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.

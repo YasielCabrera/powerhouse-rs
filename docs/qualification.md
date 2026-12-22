@@ -1,0 +1,112 @@
+# Compatibility and verification
+
+**This is a code-first development build.** Its reference is the Powerhouse TypeScript API at `6.3.0-dev.30` and the [source checkout](https://github.com/powerhouse-inc/powerhouse/tree/9d50bea2271f1350df2ad9ae87afeef76e9be629) used for authoring, host and Connect fixtures. A second, [isolated installation](../interop/versions/previous/package.json) exercises mixed peers on `6.3.0-dev.29`. The suite checks behavior on named surfaces. A package with new runtime assumptions needs its own acceptance cases.
+
+Use the [implementation map](implementation.md) to find a component, [the package guide](packages.md) to install code, and [the independent contract kit](../contracts/KIT.md) to evaluate a port. All source and generated work for these tests lives in the Rust repository or in private temporary directories. The reference checkout is a read-only input.
+
+## What is compared?
+
+| Area | Evidence and limits |
+| --- | --- |
+| Model authoring | [Unmodified declaration fixtures](../crates/ph-model-js/tests/checkout.rs), [reading list upgrade](../interop/reading-list.mjs), [Rust-to-npm package](../interop/npm.mjs) and [portable model cases](../contracts/models). Includes version migration, nested inputs, typed failures, defaults, signals and omissions. A definition by itself supplies no executable behavior. |
+| Local Reactor | [Job and view tests](../crates/ph-reactor/tests), [commit interruption and failover](../crates/ph-store-pg/tests/crash.rs) and [PGlite journal tests](../crates/ph-store-browser/tests). Check guarded commits, cold replay, queue recovery, projections, stale owners, independent scopes and concurrent jobs. |
+| Peer protocol | [Live pairings](../contracts/live.mjs), [relay](../interop/mesh.mjs) and [mixed releases](../interop/versions/matrix.mjs). Real Rust and TypeScript processes, dropped replies, abrupt restarts, late joins, rewind, channel acknowledgements, deletion and signed purge. |
+| Authorization | [2,364 policy comparisons](../interop/policy-contract.mjs), [identity](../interop/identity-contract.mjs), [protected drives](../interop/protected.mjs) and [Renown enrollment](../interop/renown-directory.mjs). Covers group evidence, denial, revocation and later backfill. Tests use controlled authorities. |
+| Reactor GraphQL | [Live HTTP comparison](../interop/reactor-api.mjs) checks 86 operations or error scenarios and 122 schema declarations. [Model graphs](../interop/model-schema.mjs) compare 183 declarations across Sprint, Board, Reactor Drive and Reactor Group. These are counts at the pinned reference. |
+| Clients and streams | [42 client observations](../interop/client-cases.mjs), [draft interchange](../interop/drafts.mjs), [signed online client](../interop/online.mjs), [SSE and WebSocket delivery](../interop/streams.mjs) and [change ordering](../interop/document-changes.mjs). A store-free client requires connectivity. |
+| Drives and files | [Platform models](../interop/platform.mjs), [placement ordering](../interop/placement-contract.mjs), [typed file access](../interop/attachments.ts), [offline browser files](../crates/ph-connect/tests/files.mjs) and [backup/restore](../interop/deployment.mjs). Attachment availability is separate from document visibility. |
+| Switchboard and extensions | [Server integration tests](../crates/ph-switchboard/tests), [host plugins](../interop/plugins.mjs), [registry](../interop/registry.mjs), [package import](../interop/import.mjs) and [GraphiQL](../interop/graphiql.mjs). Local fixtures stand in for commercial gates, provider accounts and public registries. |
+| Optional services | [Analytics comparisons](../interop/analytics-contract.mjs), [workflow pieces](../crates/ph-switchboard/tests/workflow_pieces.rs), [five published Activepieces packages](../crates/ph-workflow/tests/activepieces.rs), [the piece input contract](../interop/piece-props-contract.mjs), [MCP](../interop/mcp.mjs), [AI gateway](../crates/ph-switchboard/tests/ai.rs), [privacy](../crates/ph-privacy) and [routing](../crates/ph-router). Verify the specific adapters, provider behavior and operational policy needed by a deployment. |
+| Connect | [Original UI](../crates/ph-connect-worker/tests/product/journey.mjs), [worker switching](../crates/ph-connect-worker/tests/connect/journey.mjs), [wallet sessions](../crates/ph-connect-worker/tests/protected.mjs), [offline site](../crates/ph-connect/tests/site.mjs) and [Rust editors](../crates/ph-connect/tests/rust.mjs). Includes the TypeScript worker control, in-process control, Rust worker, router and online paths in Chromium, Firefox and WebKit. |
+| Native applications | [Tracker](../interop/tracker.mjs), [embedded graphs](../crates/ph-desktop/tests/embedded.rs), [desktop Connect](../interop/window.mjs), [installer checks](../scripts/verify-bundles.mjs), [the Powerhouse shell around Rust services](../scripts/verify-tauri.mjs) and [generated applications](../interop/tracker-starter.mjs). The native tracker, native workspace, OS webview and Powerhouse shell exercise distinct paths. The shell's sign-in runs its real page, helper and Rust service. A Playwright browser stands in for the shell's window and command bridge. |
+
+### Boundaries to preserve
+
+- Only structured code-first models are in scope. The default system registry includes Reactor Drive and Reactor Group. The optional `node.documentDrive` implements the structured declaration with new Rust behavior. The matching TypeScript authoring corpus supplies a shape with stub reducers. Its [interop test](../interop/document-drive.mjs) runs that behavior in both native Rust and a TypeScript-hosted Rust Wasm guest. It does not establish independent reducer parity. The model-authoring meta document has no qualified code-first port here.
+- Rust and TypeScript share wire behavior through GraphQL. They do not generally share database files, internal class instances, package loaders, React components or a process scheduler. Transfer a collection via sync and [rehearse rollback](operations.md#move-one-collection-between-servers). Only use a logical backup with a compatible Rust store and deployment.
+- Node is required for Node-based packages, the optional Hypercore bridge and the reference tools. A React editor or browser app needs a web engine. Code relying on undocumented host objects, custom native modules or another runtime's build hooks needs an adapter. Use [approved exports](packages.md#mount-a-package-with-several-roles), lock dependencies and test the actual package. The Node host executes trusted code.
+- The main rehearsal platform is macOS on Apple Silicon. Debian 12 arm64 under X11 was exercised for the native workspace, React editor and staged Debian installs. Windows installer execution, public signing, notarization, live cloud credentials, operating-system auto-update and long-duration production load remain separate release checks. WebKit in Playwright and the macOS OS webview are distinct targets.
+- All shipped examples use development data. The security cases exercise expected authorization decisions. They do not constitute an independent security assessment, compliance certification or proof of erasure from downstream backups.
+
+## Reproduce the checks
+
+Use a clean SDK checkout, Node 24 with npm, a current Rust stable toolchain, the Wasm target and the [desktop prerequisites](desktop.md#platform-requirements). Run commands from the SDK root. The full Cargo build includes native UI dependencies even if the display tests are not selected.
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm ci --ignore-scripts
+npm run check
+npm test
+npm run test:contracts
+```
+
+`npm run check` runs TypeScript checking, formatting checks and workspace Clippy with all features and targets. `npm test` builds the binaries, examples and Wasm guests, runs Rust tests and JavaScript host tests, exercises the original proof and runs portable model and history checks. `npm run test:contracts` includes the live client/server matrix and independently audits the reports. The [test runner](../scripts/verify.mjs) records exit status and elapsed time for every selected step in `target/verification/verify-*.json`. Require `complete: true` and every selected status to be `PASS`. A partial run cannot qualify an omitted profile.
+
+| Profile | Extra setup |
+| --- | --- |
+| `build` | Compile the workspace, model guests, Rust web editor, QuickJS bundle and definitions. |
+| `core` | Includes model hosts, store contracts, local Reactor, portable cases and intentional failure controls. |
+| `interop` | Launches loopback peers with isolated stores. Standalone npm imports use the cache populated by `npm ci`. |
+| `source` | Set `PH_TS_SOURCE` to a prepared TypeScript checkout. Include installed dependencies, `packages/host-core/dist` and the built `clis/ph-run/dist` runners. |
+| `postgres` | Put PostgreSQL server tools including `initdb`, `pg_ctl` and `pg_basebackup` on `PATH`. The Unix crash tests create temporary clusters. Run as an unprivileged user. PostgreSQL 18 was used in the rehearsal. |
+| `versions` | npm obtains a second dependency set under `target/peers/previous`. The workspace installation remains unchanged. |
+| `browser` | Include the source profile prerequisites, generated Connect routes and styles, original offline resources, the matching wasm-bindgen CLI and Playwright browser engines. |
+| `desktop` | A graphical login session or an X11 display with a window manager. Combining with `browser` adds the real Connect window. |
+| `projects` | Cargo and enough build space for independent temporary workspaces. Combining with `desktop` opens generated native apps as well. |
+
+Use `npm run verify -- core interop projects` for a subset. Add `--keep-going` for a complete failure inventory. Use `--no-build` only with matching existing artifacts. After the builds, independent steps run side by side and write to `target/verification/steps`. Steps that open native windows run alone at the end. The default uses one lane per three cores, up to five. Set `--jobs 1` for one step at a time, for example to rule out load as the cause of a timeout. For the full run prepare external inputs once.
+
+```sh
+export PH_TS_SOURCE=/absolute/path/to/prepared/powerhouse-cf
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/target/browsers"
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+node node_modules/playwright-core/cli.js install chromium firefox webkit
+npm run verify -- all --keep-going
+```
+
+`WASM_BINDGEN` can point to a matching binary. `CHROME_PATH` selects an installed Chromium executable. `PH_BROWSER=firefox` selects one engine in the browser-only profile. The full run selects all three. Check [the pinned CLI lookup](../crates/ph-connect-worker/js/bindgen.mjs) after a dependency update.
+
+### Release rehearsals
+
+Run these separately from the workspace suite. The installer checks build dedicated Cargo profiles. Install cargo-packager first. The S3 check requires `uv` and uses [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html) on loopback. It verifies actual multipart transfers, direct staged upload, canonical object keys, download and backup restoration in separate buckets. It never contacts AWS.
+
+```sh
+cargo install cargo-packager --version 0.11.8 --locked
+npm run test:bundles
+npm run test:s3
+npm run test:window:bundle
+npm run test:tauri
+```
+
+The last two need macOS and `PH_TS_SOURCE`. The window check uses an app bundle, the TypeScript desktop export fixture and compiled browser assets from the full build. It starts the installed binary without access to Node on the shell path, reopens a document and verifies changed settings fail startup. The Tauri check builds [three installers](desktop.md#keep-the-powerhouse-shell) and signs an update with a disposable key. Use a new output directory for each manual package. Preserve `release.json` alongside the installation.
+
+For repeatable local measurements, the [write/replay example](../crates/ph-switchboard/examples/measure.rs) checks the state and hash after reopening SQLite and catching up a second GraphQL peer. The [burst example](../crates/ph-reactor/examples/burst.rs) checks queued writes to one document and a set of independent documents, including reducer calls and replay.
+
+```sh
+cargo run --release --locked -p ph-switchboard --example measure -- --edits 512
+cargo run --release --locked -p ph-switchboard --example measure -- --edits 512 --growing
+cargo run --release --locked -p ph-reactor --example burst -- 64
+cargo run --release --locked -p ph-sync --example collection -- 512
+cargo run --release --locked -p ph-sync --example collection -- 128 62
+cargo run --release --locked -p ph-sync --example outage -- 24 16 7
+```
+
+The [collection example](../crates/ph-sync/examples/collection.rs) replicates a drive from SQLite into an independent memory peer. It checks initial delivery, an idle round and an incremental edit. The first argument adds documents outside the drive for a second measurement. The optional second argument adds siblings inside the drive to both measurements. Each result counts server-side pool acquisitions, including durable channel updates. The count differs from the number of SQL statements.
+
+The [outage example](../crates/ph-sync/examples/outage.rs) lets many peers edit one document offline and then reconnects them all to one SQLite host. The arguments are peers, edits per peer and how often a reply is lost after the host handled the request. It fails if an edit is missing, repeated or in a different order on any peer. On an Apple Silicon Mac, with every peer sharing the same processor:
+
+| Peers × edits | Reply lost every | Reconnect round | Rows received in it |
+| --- | --- | --- | --- |
+| 12 × 16 | never | 1.5 s | 1,280 |
+| 24 × 8 | never | 2.5 s | 2,448 |
+| 24 × 16 | 7 requests | 5.0 s | 2,944 |
+| 48 × 8 | never | 9.9 s | 9,584 |
+| 48 × 16 | 7 requests | 30 s | 7,632 |
+
+A late edit sorts before edits the host already holds, so the host appends that whole tail to its log again. The server sends each peer only the late edit, because peers order operations themselves. The host still does the reordering work, so the cost of one push grows with the edits made since the late one.
+
+Compare the same machine, build profile, persistence settings, payload distribution and peer count. Set operational limits against the target workload. The examples are small regression checks and do not predict production throughput.
+
+## Add another port
+
+Distribute a reviewed [kit](../contracts/KIT.md) with `npm run contracts:pack -- --output target/bundles/my-kit.zip`. Retain the independent archive and inventory digests. A new implementation supplies executable commands speaking the specified JSON Lines protocol. It does not link the TypeScript or Rust runtimes. Record the implementation revision, protocol, store and model versions with each report. A complete two-port candidate run currently expects six model reports, four history reports and all four live peer pairings. New capabilities need new cases. Never rewrite expected values simply to make a port pass.

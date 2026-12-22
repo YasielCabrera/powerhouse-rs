@@ -1,0 +1,167 @@
+//! One workflow calling another, as Activepieces' subflows piece does it. Its
+//! requests go to an address that only this host answers.
+use crate::{
+    Answer, Engine, Parent, Result, Services, Value, Workflow, json,
+    services::HOST_ORIGIN,
+    sources::{SourceStatus, callable},
+};
+use anyhow::Context;
+
+const PARENT_RUN: &str = "ap-parent-run-id";
+const FAIL_PARENT: &str = "ap-fail-parent-on-failure";
+
+fn reply(status: u16, body: Value) -> Value {
+    json!({"status":status,"body":body})
+}
+fn message(status: u16, text: impl Into<String>) -> Value {
+    reply(status, json!({"message":text.into()}))
+}
+impl Engine {
+    /// Workflows in the caller's drive that start with a Callable Flow trigger.
+    fn callable_from<'a>(&'a self, caller: &str) -> Result<impl Iterator<Item = &'a Workflow>> {
+        let drive = self.workflow(caller)?.drive_id.as_deref();
+        Ok(self.flows.values().filter(move |flow| {
+            flow.drive_id.as_deref() == drive
+                && flow.definition.trigger.as_ref().is_some_and(callable)
+        }))
+    }
+    pub(crate) fn callable_flows(&self, caller: &str, a: &Value) -> Result<Value> {
+        let wanted = a["externalIds"].as_array();
+        let data = self
+            .callable_from(caller)?
+            .filter(|flow| wanted.is_none_or(|ids| ids.iter().any(|id| id == &flow.id)))
+            .map(|flow| {
+                let t = flow.definition.trigger.as_ref();
+                json!({"id":flow.id,"externalId":flow.id,"status":"ENABLED","version":{
+                    "id":format!("{}@{}",flow.id,flow.version.unwrap_or(1)),
+                    "displayName":flow.definition.name.as_deref().unwrap_or(&flow.id),
+                    "trigger":{"type":"PIECE_TRIGGER","settings":{
+                        "pieceName":t.map(|t|&t.piece_name),"pieceVersion":t.map(|t|&t.piece_version),
+                        "triggerName":t.map(|t|&t.trigger_name),
+                        "input":t.map(|t|&t.config).filter(|c|c.is_object()).cloned().unwrap_or(json!({}))}}}})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"data":data}))
+    }
+    pub(crate) async fn host_request(&self, from: &Services<'_>, a: &Value) -> Result<Value> {
+        let path = a["path"].as_str().context("missing path")?;
+        let url = oauth2::url::Url::parse(HOST_ORIGIN)?.join(path)?;
+        let parts = url
+            .path_segments()
+            .map(|parts| parts.collect::<Vec<_>>())
+            .unwrap_or_default();
+        let headers = &a["headers"];
+        let text = a["body"].as_str().filter(|body| !body.is_empty());
+        let body = text.map_or(Value::Null, |text| {
+            serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+        });
+        match (a["method"].as_str(), parts.as_slice()) {
+            (Some("POST"), ["v1", "waitpoints", token]) => {
+                let payload = json!({"body":body,"headers":headers,"queryParams":{}});
+                let status = match self.answer(token, payload).await? {
+                    Answer::Resumed { .. } => "resumed",
+                    Answer::Already => "already",
+                    Answer::Gone | Answer::Unknown => "gone",
+                };
+                Ok(reply(
+                    200,
+                    json!({"status":status,"discarded":status=="gone"}),
+                ))
+            }
+            (Some("POST"), ["v1", "webhooks", target]) => {
+                self.call_flow(from, target, headers, body).await
+            }
+            (method, _) => Ok(message(
+                404,
+                format!("Nothing is served at {} {path}", method.unwrap_or("GET")),
+            )),
+        }
+    }
+    async fn call_flow(
+        &self,
+        from: &Services<'_>,
+        target: &str,
+        headers: &Value,
+        body: Value,
+    ) -> Result<Value> {
+        let target = percent(target);
+        let Some(flow) = self
+            .callable_from(from.flow)?
+            .find(|flow| flow.id == target)
+            .filter(|_| from.sandbox.is_none())
+        else {
+            return Ok(message(
+                404,
+                format!("No workflow \"{target}\" is callable from here"),
+            ));
+        };
+        let run = from.step.map(|(run, _)| run);
+        if let (Some(run), Some(claimed)) = (run, headers[PARENT_RUN].as_str())
+            && claimed != run.id
+        {
+            return Ok(message(403, "A run can only call on its own behalf"));
+        }
+        let enabled = self
+            .source(&flow.id)
+            .await?
+            .is_some_and(|s| s.status == SourceStatus::Enabled);
+        if !enabled {
+            return Ok(message(
+                409,
+                format!("Workflow \"{}\" is not enabled", flow.id),
+            ));
+        }
+        let mut input = match body {
+            Value::Object(_) => body,
+            data => json!({"data":data}),
+        };
+        let callback = input["callbackUrl"]
+            .as_str()
+            .and_then(|url| Some((url.to_owned(), self.callback_token(url)?)));
+        if let Some((_, token)) = &callback {
+            input["callbackUrl"] = json!(format!("{HOST_ORIGIN}/v1/waitpoints/{token}"));
+        }
+        let mut waitpoint_id = None;
+        if let (Some(run), Some((_, token))) = (run, &callback)
+            && headers[FAIL_PARENT] == "true"
+            && let Some(row) = self.link_for_token(token).await?
+            && row.link.run == run.id
+        {
+            waitpoint_id = Some(row.link.waitpoint);
+        }
+        let mut called = json!({"data":input["data"]});
+        if !input["callbackUrl"].is_null() {
+            called["callbackUrl"] = input["callbackUrl"].clone();
+        }
+        let payload = json!({"method":"POST","path":format!("/v1/webhooks/{}",flow.id),
+            "headers":headers,"queryParams":{},"body":called});
+        let parent = run.map(|run| Parent {
+            run_id: run.id.clone(),
+            waitpoint_id,
+        });
+        Ok(match self.deliver_now(&flow.id, payload, parent).await {
+            Ok(runs) => reply(200, json!({"runId":runs.first()})),
+            Err(error) => message(500, error.to_string()),
+        })
+    }
+    /// The token of a resume URL that this host handed out.
+    fn callback_token(&self, url: &str) -> Option<String> {
+        let local = format!("{HOST_ORIGIN}/v1/waitpoints/");
+        let public = self
+            .public_url
+            .as_ref()
+            .map(|base| format!("{base}/workflows/waitpoints/"));
+        let rest = url
+            .strip_prefix(&local)
+            .or_else(|| url.strip_prefix(public.as_deref()?))?;
+        let token = rest.split(['/', '?', '#']).next()?;
+        (!token.is_empty()).then(|| token.to_owned())
+    }
+}
+fn percent(segment: &str) -> String {
+    let escaped = segment.replace('+', "%2B").replace('&', "%26");
+    oauth2::url::form_urlencoded::parse(format!("v={escaped}").as_bytes())
+        .next()
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default()
+}

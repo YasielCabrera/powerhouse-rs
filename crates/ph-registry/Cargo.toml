@@ -1,0 +1,22 @@
+[package]
+name = "ph-registry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+futures.workspace = true
+url = { version = "2", features=["serde"] }
+semver = "1"
+ssri = {version="9", default-features=false}
+tar = { version="0.4", default-features=false }
+flate2 = "1"
+
+[dev-dependencies]
+axum.workspace = true

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="456" viewBox="0 0 510 228" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">A client sends local ordinal four. The push reply is lost. After restart it learns that four was processed and receives separate work at position thirty-seven. It saves before acknowledging thirty-seven.</title>
+  <rect x="0" y="0" width="510" height="228" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <rect x="1" y="1" width="134" height="27" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="68" y="18.064" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.8" textLength="74.207" lengthAdjust="spacingAndGlyphs" fill="#00594F">Client  /  local 4</text>
+  <rect x="375" y="1" width="134" height="27" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="442" y="18.064" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.8" textLength="79.272" lengthAdjust="spacingAndGlyphs" fill="#325489">Server  /  row 37</text>
+  <polyline points="68,28 68,222" fill="none" stroke="#B4C9CD" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <polyline points="442,28 442,222" fill="none" stroke="#B4C9CD" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <text x="255" y="46" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.9" textLength="163.187" lengthAdjust="spacingAndGlyphs" fill="#007568">Push the signed edit at local ordinal 4</text>
+  <polyline points="68,51 442,51" fill="none" stroke="#007568" stroke-width="1.12"/>
+  <polygon points="442,51 438.59,48.909 438.59,53.091" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <circle cx="68" cy="51" r="2.6" fill="#007568" stroke="none" stroke-width="1"/>
+  <text x="255" y="71" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.9" textLength="123.854" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Push response lost in transit</text>
+  <polyline points="442,76 98,76" fill="none" stroke="#A0461B" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <polyline points="93,79 99,73" fill="none" stroke="#A0461B" stroke-width="1.8"/>
+  <polyline points="93,73 99,79" fill="none" stroke="#A0461B" stroke-width="1.8"/>
+  <circle cx="442" cy="76" r="2.6" fill="#A0461B" stroke="none" stroke-width="1"/>
+  <rect x="0" y="85" width="510" height="24" rx="4" fill="#FDEDE1" stroke="none" stroke-width="1"/>
+  <text x="13" y="101" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="9.3" textLength="114.483" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Restart with edit 4 pending</text>
+  <text x="497" y="101" text-anchor="end" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="9.3" textLength="144.001" lengthAdjust="spacingAndGlyphs" fill="#A0461B">The server has committed the edit</text>
+  <text x="255" y="127" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.9" textLength="200.089" lengthAdjust="spacingAndGlyphs" fill="#007568">Re-touch the channel and poll before retrying</text>
+  <polyline points="68,132 442,132" fill="none" stroke="#007568" stroke-width="1.12"/>
+  <polygon points="442,132 438.59,129.909 438.59,134.091" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <circle cx="68" cy="132" r="2.6" fill="#007568" stroke="none" stroke-width="1"/>
+  <text x="255" y="152" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.9" textLength="209.613" lengthAdjust="spacingAndGlyphs" fill="#325489">ackOrdinal = 4     +     a different server edit at 37</text>
+  <polyline points="442,157 68,157" fill="none" stroke="#325489" stroke-width="1.12"/>
+  <polygon points="68,157 71.41,159.091 71.41,154.909" fill="#325489" stroke="#325489" stroke-width="0.6"/>
+  <circle cx="442" cy="157" r="2.6" fill="#325489" stroke="none" stroke-width="1"/>
+  <rect x="0" y="166" width="510" height="24" rx="4" fill="#DEF4EC" stroke="none" stroke-width="1"/>
+  <text x="13" y="182" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="9.3" textLength="147.312" lengthAdjust="spacingAndGlyphs" fill="#00594F">Persist the page and both positions</text>
+  <text x="497" y="182" text-anchor="end" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="9.3" textLength="66.049" lengthAdjust="spacingAndGlyphs" fill="#00594F">One logical edit</text>
+  <text x="255" y="209" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.9" textLength="233.868" lengthAdjust="spacingAndGlyphs" fill="#007568">Next poll confirms processed server work through 37</text>
+  <polyline points="68,214 442,214" fill="none" stroke="#007568" stroke-width="1.12"/>
+  <polygon points="442,214 438.59,211.909 438.59,216.091" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <circle cx="68" cy="214" r="2.6" fill="#007568" stroke="none" stroke-width="1"/>
+</svg>

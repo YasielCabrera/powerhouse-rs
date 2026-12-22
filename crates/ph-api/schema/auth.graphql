@@ -1,0 +1,134 @@
+# Auth Subgraph Schema
+# Contains all document permission and authorization related types
+
+scalar DateTime
+
+# Permission levels for documents
+enum DocumentPermissionLevel {
+  # Can fetch and read the document
+  READ
+  # Can push updates and modify the document
+  WRITE
+  # Can manage document permissions and settings
+  ADMIN
+}
+
+# Document permission entry
+type DocumentPermissionEntry {
+  documentId: String!
+  userAddress: String!
+  permission: DocumentPermissionLevel!
+  grantedBy: String!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+}
+
+# Operation user permission entry
+type OperationUserPermission {
+  documentId: String!
+  operationType: String!
+  userAddress: String!
+  grantedBy: String!
+  createdAt: DateTime!
+}
+
+# Combined document access info
+type DocumentAccessInfo {
+  documentId: String!
+  permissions: [DocumentPermissionEntry!]!
+}
+
+# Operation permissions info
+type OperationPermissionsInfo {
+  documentId: String!
+  operationType: String!
+  userPermissions: [OperationUserPermission!]!
+}
+
+# Document protection info
+type DocumentProtectionInfo {
+  documentId: String!
+  protected: Boolean!
+  ownerAddress: String
+}
+
+type Query {
+  # Get permissions for a document (requires ADMIN permission or global admin)
+  documentAccess(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+  ): DocumentAccessInfo!
+
+  # Get protection status for a document (requires ADMIN permission or global admin)
+  documentProtection(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+  ): DocumentProtectionInfo!
+
+  # Get all documents the current user has explicit access to
+  userDocumentPermissions: [DocumentPermissionEntry!]!
+
+  # Get operation permissions for a document and operation type
+  # (requires ADMIN permission or global admin)
+  operationPermissions(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    operationType: String!
+  ): OperationPermissionsInfo!
+
+  # Check if the current user can execute a specific operation on a document
+  canExecuteOperation(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    operationType: String!
+  ): Boolean!
+}
+
+type Mutation {
+  # Set document protection status (requires ADMIN permission or global admin)
+  setDocumentProtection(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    protected: Boolean!
+  ): DocumentProtectionInfo!
+
+  # Transfer document ownership (requires ADMIN permission or global admin)
+  transferDocumentOwnership(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    newOwnerAddress: String!
+  ): DocumentProtectionInfo!
+
+  # Grant a user permission on a document (requires ADMIN permission or global admin)
+  grantDocumentPermission(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    userAddress: String!
+    permission: DocumentPermissionLevel!
+  ): DocumentPermissionEntry!
+
+  # Revoke a user's permission on a document (requires ADMIN permission or global admin)
+  revokeDocumentPermission(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    userAddress: String!
+  ): Boolean!
+
+  # --- Operation Permissions ---
+
+  # Grant a user permission to execute an operation on a document
+  grantOperationPermission(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    operationType: String!
+    userAddress: String!
+  ): OperationUserPermission!
+
+  # Revoke a user's permission to execute an operation
+  revokeOperationPermission(
+    documentIdOrSlug: String
+    documentId: String @deprecated(reason: "Use documentIdOrSlug.")
+    operationType: String!
+    userAddress: String!
+  ): Boolean!
+}

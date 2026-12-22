@@ -1,0 +1,660 @@
+//! Durable admission, delivery deduplication, concurrency slots and waits.
+use crate::{
+    Answer, Concurrency, Engine, Journal, OnFailure, Parent, Result, Run, Status, Value, WaitKind,
+    Workflow, digest, json,
+    links::{CALLBACKS, LINKS, StoredLink, failure_callback},
+};
+use anyhow::{Context, bail, ensure};
+use ph_store::{Commit, Lease};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+const POOL: &str = "workflow.scheduler";
+pub(crate) const RUNS: &str = "workflow.runs";
+const CLAIMS: &str = "workflow.claims";
+const CANCEL: &str = "workflow.cancel";
+pub(crate) const QUEUE_FULL: &str = "too many runs of this workflow are queued";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Pool {
+    pending: Vec<(String, String)>,
+    active: BTreeMap<String, String>,
+    waiting: BTreeMap<String, Option<u64>>,
+    parked: BTreeSet<String>,
+}
+impl Pool {
+    fn remove(&mut self, id: &str) {
+        self.active.remove(id);
+        self.pending.retain(|(k, _)| k != id);
+        self.waiting.remove(id);
+    }
+    fn busy(&self, id: &str) -> usize {
+        self.active.values().filter(|s| s.as_str() == id).count()
+    }
+}
+
+pub(crate) struct Job {
+    pub entry: Journal,
+    pub(crate) revision: u64,
+}
+impl Engine {
+    pub(crate) async fn delivered(&self, flow: &str, delivery: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .get(CLAIMS, &digest(&(flow, delivery))?)
+            .await?
+            .value
+            .is_some())
+    }
+    /// Purge a source document's event and any dependent run, including
+    /// suspended runs. The pool update and claim release must be atomic.
+    pub(crate) async fn forget_document(&self, flow: &str, document: &str) -> Result<()> {
+        let mut after = None;
+        loop {
+            let rows = self.store.scan(RUNS, "", after.as_deref(), 128).await?;
+            let done = rows.len() < 128;
+            let mut batch = Commit::default();
+            let (revision, mut pool) = self.pool().await?;
+            for row in rows {
+                after = Some(row.key.clone());
+                let job: Journal = serde_json::from_value(row.value)?;
+                if job.run.workflow_id == flow && job.run.trigger["documentId"] == document {
+                    pool.remove(&row.key);
+                    self.remove_links(&row.key, &mut batch).await?;
+                    self.clear_files(&row.key).await?;
+                    batch
+                        .guard(RUNS, &row.key, row.revision)
+                        .delete(RUNS, &row.key)
+                        .delete(CLAIMS, &job.claim)
+                        .delete(CANCEL, &row.key);
+                }
+            }
+            if !batch.changes.is_empty() {
+                batch
+                    .guard(POOL, "slots", revision)
+                    .put(POOL, "slots", json!(pool));
+                self.store.commit(batch).await?;
+            }
+            if done {
+                break;
+            }
+        }
+        self.discard_samples(flow, document).await
+    }
+    async fn pool(&self) -> Result<(u64, Pool)> {
+        let row = self.store.get(POOL, "slots").await?;
+        Ok((
+            row.revision,
+            row.value
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+        ))
+    }
+    pub(crate) async fn read(&self, id: &str) -> Result<Job> {
+        let row = self.store.get(RUNS, id).await?;
+        Ok(Job {
+            entry: serde_json::from_value(row.value.context("workflow run not found")?)?,
+            revision: row.revision,
+        })
+    }
+    pub async fn get(&self, id: &str) -> Result<Run> {
+        Ok(self.read(id).await?.entry.run)
+    }
+    pub(crate) async fn contains_run(&self, id: &str) -> Result<bool> {
+        Ok(self.store.get(RUNS, id).await?.value.is_some())
+    }
+    pub async fn waiting_for(&self, waitpoint: &str) -> Result<Option<Run>> {
+        for id in self.pool().await?.1.waiting.keys() {
+            let run = self.get(id).await?;
+            if run
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.waitpoint_id == waitpoint)
+            {
+                return Ok(Some(run));
+            }
+        }
+        Ok(None)
+    }
+    pub async fn list(&self, after: Option<&str>, limit: u32) -> Result<Vec<Run>> {
+        self.store
+            .scan(RUNS, "", after, limit)
+            .await?
+            .into_iter()
+            .map(|v| Ok(serde_json::from_value::<Journal>(v.value)?.run))
+            .collect()
+    }
+    pub fn workflow(&self, id: &str) -> Result<&Workflow> {
+        self.flows.get(id).context("workflow not registered")
+    }
+    /// A source must reuse the same delivery id following a lost response.
+    pub async fn fire(&self, id: &str, delivery: &str, payload: Value) -> Result<Run> {
+        self.admit(id, delivery, payload, None, None, None).await
+    }
+    pub(crate) async fn preview(
+        &self,
+        id: &str,
+        step: &str,
+        payload: Value,
+        outputs: Value,
+    ) -> Result<Run> {
+        let delivery = format!("test/{}", Uuid::new_v4());
+        self.admit(id, &delivery, payload, None, Some((step, outputs)), None)
+            .await
+    }
+    pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
+        let prev = self.get(prior).await?;
+        ensure!(prev.status.terminal(), "run is still active");
+        ensure!(prev.test_step.is_none(), "rerun a preview using testStep");
+        ensure!(
+            !prev
+                .steps
+                .iter()
+                .any(|r| r.status == crate::StepStatus::Indeterminate),
+            "indeterminate step requires reconciliation"
+        );
+        self.admit(
+            &prev.workflow_id,
+            delivery,
+            prev.trigger,
+            Some(prior.to_string()),
+            None,
+            None,
+        )
+        .await
+    }
+    pub(crate) async fn admit(
+        &self,
+        id: &str,
+        delivery: &str,
+        payload: Value,
+        previous: Option<String>,
+        test: Option<(&str, Value)>,
+        parent: Option<Parent>,
+    ) -> Result<Run> {
+        ensure!(
+            !delivery.trim().is_empty() && delivery.len() <= 2048,
+            "missing delivery identifier"
+        );
+        ensure!(
+            serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
+            "workflow input too large"
+        );
+        let flow = self.workflow(id)?;
+        let claim = digest(&(id, delivery))?;
+        let now = self.store.now_ms().await?;
+        let run_id = Uuid::now_v7().to_string();
+        let policy = &flow.policy;
+        let deadline = policy
+            .run_timeout_seconds
+            .filter(|v| *v > 0)
+            .map(|n| now.saturating_add(n.saturating_mul(1000)));
+        for _ in 0..32 {
+            let prior = self.store.get(CLAIMS, &claim).await?;
+            if let Some(v) = prior.value {
+                let stored = self
+                    .get(v.as_str().context("invalid delivery claim")?)
+                    .await?;
+                ensure!(
+                    stored.trigger == payload && stored.previous == previous,
+                    "delivery reused with different input"
+                );
+                return Ok(stored);
+            }
+            let (revision, mut pool) = self.pool().await?;
+            ensure!(
+                !pool.parked.contains(id) || previous.is_some(),
+                "workflow parked"
+            );
+            let queued = pool.pending.iter().filter(|(_, w)| w == id).count();
+            let refused = if policy.concurrency == Concurrency::Singleton
+                && (pool.busy(id) > 0 || queued > 0)
+            {
+                Some("SINGLETON workflow is busy")
+            } else if previous.is_none() && queued >= self.limits.max_queued_per_workflow {
+                Some(QUEUE_FULL)
+            } else {
+                None
+            };
+            if refused.is_none() {
+                ensure!(
+                    pool.pending.len() + pool.waiting.len() < self.limits.max_queued,
+                    "workflow queue full"
+                );
+                pool.pending.push((run_id.clone(), id.to_owned()));
+            }
+            let run = Run {
+                id: run_id.clone(),
+                workflow_id: id.to_owned(),
+                workflow_name: flow
+                    .definition
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| id.to_owned()),
+                drive_id: flow.drive_id.clone(),
+                workflow_version: flow.version.unwrap_or(1),
+                trigger_kind: if previous.is_some() {
+                    "rerun"
+                } else if delivery.starts_with("webhook/") {
+                    "webhook"
+                } else if delivery.starts_with("schedule/") {
+                    "schedule"
+                } else if delivery.starts_with("test/") {
+                    "test"
+                } else if delivery.starts_with("reactor/") {
+                    delivery.split('/').nth(1).unwrap_or("document-event")
+                } else if delivery.starts_with("piece/") {
+                    "piece"
+                } else {
+                    "manual"
+                }
+                .into(),
+                revision: digest(flow)?,
+                status: if refused.is_some() {
+                    Status::Cancelled
+                } else {
+                    Status::Pending
+                },
+                fired_at: now,
+                deadline,
+                finished_at: refused.map(|_| now),
+                steps: vec![],
+                error: refused.map(str::to_owned),
+                trigger: payload.clone(),
+                test_step: test.as_ref().map(|(s, _)| s.to_string()),
+                waiting: None,
+                waitpoints: vec![],
+                previous: previous.clone(),
+                response: None,
+                leg: 0,
+                parent: parent.clone(),
+            };
+            let journal = if let Some((step, outputs)) = &test {
+                let one = flow.test_definition(step)?;
+                let mut journal = Journal::new(run.clone(), claim.clone(), &one.definition)?;
+                journal.frames[0].scope["steps"] = outputs.clone();
+                journal
+            } else {
+                Journal::new(run.clone(), claim.clone(), &flow.definition)?
+            };
+            let mut b = Commit::default();
+            b.guard(POOL, "slots", revision)
+                .guard(CLAIMS, &claim, prior.revision)
+                .guard(RUNS, &run_id, 0)
+                .put(POOL, "slots", json!(pool))
+                .put(CLAIMS, &claim, json!(run_id))
+                .put(RUNS, &run_id, serde_json::to_value(journal)?);
+            match self.store.commit(b).await {
+                Ok(_) => {
+                    self.wake.notify_one();
+                    return Ok(run);
+                }
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("workflow admission busy")
+    }
+    pub(crate) async fn queued(&self, id: &str) -> Result<usize> {
+        let (_, pool) = self.pool().await?;
+        Ok(pool.pending.iter().filter(|(_, flow)| flow == id).count())
+    }
+    pub async fn parked(&self) -> Result<BTreeSet<String>> {
+        Ok(self.pool().await?.1.parked)
+    }
+    pub async fn unpark(&self, id: &str) -> Result<()> {
+        self.workflow(id)?;
+        let (rev, mut pool) = self.pool().await?;
+        pool.parked.remove(id);
+        let mut b = Commit::default();
+        b.guard(POOL, "slots", rev).put(POOL, "slots", json!(pool));
+        self.store.commit(b).await?;
+        self.wake.notify_one();
+        Ok(())
+    }
+    pub async fn resume(&self, id: &str, waitpoint: &str, payload: Value) -> Result<Run> {
+        if self.link(id, waitpoint).await?.is_some() {
+            return match self.answer_waitpoint(id, waitpoint, payload).await? {
+                Answer::Resumed { run, .. } => Ok(*run),
+                Answer::Already => bail!("this waitpoint was already resolved"),
+                Answer::Gone | Answer::Unknown => bail!("no pending waitpoint"),
+            };
+        }
+        for _ in 0..32 {
+            let job = self.read(id).await?;
+            let run = &job.entry.run;
+            let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
+            ensure!(
+                matches!(waiting.kind, WaitKind::Approval | WaitKind::Webhook)
+                    && waitpoint == waiting.waitpoint_id,
+                "invalid waitpoint"
+            );
+            ensure!(
+                serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
+                "resume payload too large"
+            );
+            let payload = if waiting.kind == WaitKind::Approval {
+                run.approval_payload(&payload, self.store.now_ms().await?)?
+            } else {
+                payload.clone()
+            };
+            match self.requeue(job, Some(payload), None).await {
+                Err(e) if conflict(&e) => continue,
+                result => return result,
+            }
+        }
+        bail!("workflow resume busy")
+    }
+    pub(crate) async fn resume_with(
+        &self,
+        job: Job,
+        link: &StoredLink,
+        payload: Value,
+    ) -> Result<Run> {
+        self.requeue(job, Some(payload), Some(link)).await
+    }
+    /// Continue a run whose delay or retry pause has ended.
+    pub(crate) async fn resume_due(&self, id: &str) -> Result<()> {
+        for _ in 0..32 {
+            let job = self.read(id).await?;
+            // Somebody else may have resumed it a moment ago.
+            let Some(waiting) = &job.entry.run.waiting else {
+                return Ok(());
+            };
+            let now = self.store.now_ms().await?;
+            ensure!(
+                waiting.resume_at.is_some_and(|due| due <= now),
+                "waitpoint not due"
+            );
+            let payload = (waiting.kind != WaitKind::Retry)
+                .then(|| json!({"body":{},"headers":{},"queryParams":{}}));
+            let link = self
+                .link(id, &waiting.waitpoint_id)
+                .await?
+                .filter(|row| row.link.usable());
+            match self.requeue(job, payload, link.as_ref()).await {
+                Ok(_) => return Ok(()),
+                Err(e) if conflict(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        bail!("workflow resume busy")
+    }
+    /// One attempt. The caller reads the run again after a conflict.
+    async fn requeue(
+        &self,
+        mut job: Job,
+        payload: Option<Value>,
+        link: Option<&StoredLink>,
+    ) -> Result<Run> {
+        let now = self.store.now_ms().await?;
+        let (revision, mut pool) = self.pool().await?;
+        let run = &job.entry.run;
+        let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
+        ensure!(
+            run.deadline.is_none_or(|d| d > now),
+            "workflow deadline passed"
+        );
+        ensure!(
+            waiting.expires_at.is_none_or(|t| now < t),
+            "waitpoint expired"
+        );
+        job.entry.resumed(payload, now);
+        let run = job.entry.run.clone();
+        pool.remove(&run.id);
+        pool.pending.push((run.id.clone(), run.workflow_id.clone()));
+        let mut b = Commit::default();
+        b.guard(POOL, "slots", revision)
+            .guard(RUNS, &run.id, job.revision)
+            .put(POOL, "slots", json!(pool))
+            .put(RUNS, &run.id, serde_json::to_value(&job.entry)?);
+        if let Some(row) = link {
+            b.guard(LINKS, &row.key, row.revision).put(
+                LINKS,
+                &row.key,
+                row.link.clone().consumed()?,
+            );
+        }
+        self.store.commit(b).await?;
+        self.wake.notify_one();
+        Ok(run)
+    }
+    pub async fn cancel(&self, id: &str) -> Result<()> {
+        let job = self.read(id).await?;
+        if !job.entry.run.status.terminal() {
+            let mut batch = Commit::default();
+            batch
+                .guard(RUNS, id, job.revision)
+                .put(CANCEL, id, json!(true));
+            self.store.commit(batch).await?;
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+    pub(crate) async fn cancelled(&self, id: &str) -> Result<bool> {
+        Ok(self.store.get(CANCEL, id).await?.value.is_some())
+    }
+    pub(crate) async fn due(&self) -> Result<Vec<String>> {
+        let pool = self.pool().await?.1;
+        let now = self.store.now_ms().await?;
+        let mut due = pool.active.into_keys().collect::<Vec<_>>();
+        due.extend(pool.pending.into_iter().map(|p| p.0));
+        for (id, at) in pool.waiting {
+            if at.is_some_and(|t| t <= now) || self.cancelled(&id).await? {
+                due.push(id)
+            }
+        }
+        Ok(due)
+    }
+    pub(crate) async fn reserve(&self, job: &mut Job, lease: &Lease) -> Result<bool> {
+        let r = &job.entry.run;
+        let flow = self.workflow(&r.workflow_id)?;
+        let name = &r.workflow_id;
+        let limit = match flow.policy.concurrency {
+            Concurrency::Parallel => flow.policy.max_parallel_runs.unwrap_or(usize::MAX),
+            _ => 1,
+        };
+        for _ in 0..32 {
+            let (rev, mut pool) = self.pool().await?;
+            if pool.active.get(&r.id) == Some(name) {
+                return Ok(true);
+            }
+            let ahead = pool
+                .pending
+                .iter()
+                .take_while(|(id, _)| id != &r.id)
+                .filter(|(_, w)| w == name)
+                .count();
+            if pool.busy(name).saturating_add(ahead) >= limit
+                || pool.active.len() >= self.limits.max_parallel
+                || (pool.parked.contains(name) && r.previous.is_none())
+            {
+                return Ok(false);
+            }
+            pool.remove(&r.id);
+            pool.active.insert(r.id.clone(), name.to_owned());
+            let mut b = Commit::default();
+            b.fence(lease)
+                .guard(POOL, "slots", rev)
+                .put(POOL, "slots", json!(pool));
+            match self.store.commit(b).await {
+                Ok(_) => return Ok(true),
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("workflow slots busy")
+    }
+    pub(crate) async fn save(&self, job: &mut Job, lease: &Lease) -> Result<()> {
+        ensure!(
+            self.checkpoint(job, lease, &[]).await?,
+            "workflow checkpoint busy"
+        );
+        Ok(())
+    }
+    /// Pause a run. A delivery that came before the pause resumes it at once,
+    /// so nobody has to send it again.
+    pub(crate) async fn suspend(&self, job: &mut Job, lease: &Lease) -> Result<()> {
+        for _ in 0..32 {
+            let links = self.links(&job.entry.run.id).await?;
+            let early = links
+                .iter()
+                .find_map(|row| Some((row, row.link.pending(&job.entry.run)?)));
+            let Some((row, payload)) = early else {
+                if self.checkpoint(job, lease, &links).await? {
+                    return Ok(());
+                }
+                continue;
+            };
+            let now = self.store.now_ms().await?;
+            let mut entry = job.entry.clone();
+            entry.resumed(Some(payload), now);
+            entry.run.status = Status::Running;
+            let mut b = Commit::default();
+            b.fence(lease)
+                .guard(RUNS, &entry.run.id, job.revision)
+                .guard(LINKS, &row.key, row.revision)
+                .put(RUNS, &entry.run.id, serde_json::to_value(&entry)?)
+                .put(LINKS, &row.key, row.link.clone().consumed()?);
+            match self.store.commit(b).await {
+                Ok(receipt) => {
+                    job.entry = entry;
+                    job.revision = receipt.revisions[0];
+                    return Ok(());
+                }
+                Err(e) if e.is_conflict() && self.owns(job).await? => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("workflow checkpoint busy")
+    }
+    async fn owns(&self, job: &Job) -> Result<bool> {
+        Ok(self.store.get(RUNS, &job.entry.run.id).await?.revision == job.revision)
+    }
+    /// False when one of `links` changed first.
+    async fn checkpoint(&self, job: &mut Job, lease: &Lease, links: &[StoredLink]) -> Result<bool> {
+        let run = &job.entry.run;
+        let encoded = serde_json::to_value(&job.entry)?;
+        for _ in 0..32 {
+            let mut b = Commit::default();
+            b.fence(lease)
+                .guard(RUNS, &run.id, job.revision)
+                .put(RUNS, &run.id, encoded.clone());
+            for row in links {
+                b.guard(LINKS, &row.key, row.revision);
+            }
+            if run.status.terminal() && run.parent.is_some() {
+                // Written by the Callable Flow trigger when the run started.
+                let key = format!("callableFlow_{}", run.id);
+                b.delete(
+                    crate::services::VALUES,
+                    self.value_key(&run.workflow_id, &key)?,
+                );
+            }
+            if let Some((key, callback)) = failure_callback(run)? {
+                b.put(CALLBACKS, key, callback);
+            }
+            if run.status.terminal() || run.status == Status::Waiting {
+                let (rev, mut pool) = self.pool().await?;
+                pool.remove(&run.id);
+                if run.status == Status::Waiting {
+                    let due = run
+                        .waiting
+                        .as_ref()
+                        .and_then(|w| w.resume_at)
+                        .into_iter()
+                        .chain(run.waiting.as_ref().and_then(|w| w.expires_at))
+                        .chain(run.deadline)
+                        .min();
+                    pool.waiting.insert(run.id.clone(), due);
+                } else {
+                    if run.status == Status::Failed
+                        && run.test_step.is_none()
+                        && self.workflow(&run.workflow_id)?.policy.on_failure == OnFailure::Park
+                    {
+                        pool.parked.insert(run.workflow_id.clone());
+                    }
+                    b.delete(CANCEL, &run.id);
+                }
+                b.guard(POOL, "slots", rev).put(POOL, "slots", json!(pool));
+            }
+            match self.store.commit(b).await {
+                Ok(receipt) => {
+                    job.revision = receipt.revisions[0];
+                    return Ok(true);
+                }
+                Err(e) if e.is_conflict() && self.owns(job).await? => {
+                    for row in links {
+                        if self.store.get(LINKS, &row.key).await?.revision != row.revision {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
+    /// Remove terminal runs and their delivery claims together. The caller
+    /// chooses the deduplication horizon through the retention cutoff.
+    pub async fn expire(&self, before: u64) -> Result<usize> {
+        let mut after = None;
+        let mut count = 0;
+        loop {
+            let rows = self.store.scan(RUNS, "", after.as_deref(), 256).await?;
+            let last = rows.len() < 256;
+            let mut batch = Commit::default();
+            for row in rows {
+                let job: Journal = serde_json::from_value(row.value)?;
+                if job.run.finished_at.is_some_and(|t| t < before) && job.run.status.terminal() {
+                    self.remove_links(&row.key, &mut batch).await?;
+                    self.clear_files(&row.key).await?;
+                    batch
+                        .guard(RUNS, &row.key, row.revision)
+                        .delete(CLAIMS, &job.claim)
+                        .delete(RUNS, &row.key);
+                    count += 1;
+                }
+                after = Some(row.key);
+            }
+            if !batch.changes.is_empty() {
+                self.store.commit(batch).await?;
+            }
+            if last {
+                return Ok(count);
+            }
+        }
+    }
+}
+pub(crate) fn conflict(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ph_store::StoreError>()
+        .is_some_and(ph_store::StoreError::is_conflict)
+}
+impl Journal {
+    /// End the current wait. A retry stays in the same leg, because it goes on
+    /// serving the request that the first attempt held.
+    fn resumed(&mut self, payload: Option<Value>, now: u64) {
+        let run = &mut self.run;
+        let (kind, actor) = match &run.waiting {
+            Some(wait) => (
+                Some(wait.kind.clone()),
+                payload
+                    .as_ref()
+                    .filter(|_| wait.kind == WaitKind::Approval)
+                    .and_then(|v| v["body"]["decidedBy"].as_str())
+                    .map(str::to_owned),
+            ),
+            None => (None, None),
+        };
+        run.status = Status::Pending;
+        if kind != Some(WaitKind::Retry) {
+            run.leg += 1;
+            run.response = None;
+        }
+        run.resolve_wait(crate::Resolution::Consumed, now, actor);
+        // A stored null reads back as no payload, which would repeat the wait.
+        self.resume = payload.map(|p| if p.is_null() { json!({}) } else { p });
+    }
+}

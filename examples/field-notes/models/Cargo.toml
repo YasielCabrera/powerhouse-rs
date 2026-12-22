@@ -1,0 +1,12 @@
+[package]
+name = "ph-field-notes"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+ph-model = { path = "../../../crates/ph-model" }
+serde.workspace = true

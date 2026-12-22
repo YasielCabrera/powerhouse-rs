@@ -1,0 +1,26 @@
+query Poll($channelId: String!, $outboxAck: Int!, $outboxLatest: Int!, $manifestRevision: String, $refusals: [SyncRefusalInput!]) {
+  pollSyncEnvelopes(channelId: $channelId, outboxAck: $outboxAck, outboxLatest: $outboxLatest, manifestRevision: $manifestRevision, refusals: $refusals) {
+    ackOrdinal hasMore manifestRevision peerManifestRevision
+    deadLetters { documentId error errorType jobId branch scopes operationCount }
+    envelopes {
+      type channelMeta { id } key dependsOn
+      cursor { remoteName cursorOrdinal lastSyncedAtUtcMs }
+      operations {
+        context { documentId documentType branch scope ordinal }
+        operation {
+          id index skip timestampUtcMs hash error deniedReason
+          action {
+            id type input scope timestampUtcMs
+            context {
+              signer {
+                app { key name }
+                user { address chainId networkId }
+                signatures
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

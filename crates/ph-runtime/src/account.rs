@@ -1,0 +1,144 @@
+//! Keep app signing keys local. A new delegation switches the SDK's
+//! session without replacing the store or changing existing signatures.
+use super::{
+    AppKey, CancellationToken, Claims, Client, Config, Profile, Reactor, Runtime, Wallet, now,
+    verify_credential,
+};
+use anyhow::{Result, ensure};
+use ph_signing::{Identity, User};
+use serde_json::Value;
+use std::path::PathBuf;
+
+impl Config {
+    pub fn profile_path(&self) -> PathBuf {
+        self.data_dir.join("member.json")
+    }
+    pub fn profile(&self) -> Profile {
+        Profile::at(self.profile_path())
+    }
+    pub fn wallet_path(&self) -> PathBuf {
+        self.data_dir.join("wallet.json")
+    }
+    pub(super) fn check_binding(&self, key: &AppKey, claims: &Claims) -> Result<()> {
+        ensure!(
+            claims.app_key == key.did(),
+            "credential was issued to another app key"
+        );
+        ensure!(
+            claims.chain_id == self.chain_id as u64 && claims.network_id == self.network_id,
+            "credential network differs from this profile"
+        );
+        ensure!(
+            self.actor
+                .as_ref()
+                .is_none_or(|a| a.eq_ignore_ascii_case(&claims.address)),
+            "account differs from the configured actor"
+        );
+        Ok(())
+    }
+    pub fn activate(&self, key: &AppKey, proof: &Value) -> Result<Claims> {
+        ensure!(!self.memory, "sign-in requires a persistent profile");
+        self.check_binding(key, &verify_credential(proof, now())?)?;
+        self.profile()
+            .activate(proof, key.did(), now())
+            .map_err(Into::into)
+    }
+    pub fn delegate(&self, key: &AppKey, wallet: &Wallet, days: u32) -> Result<Value> {
+        Ok(wallet.delegate(key.did(), &self.app_name, self.chain_id.into(), days)?)
+    }
+    pub(super) fn signing_identity(&self, key: &AppKey, account: &Claims) -> Identity {
+        Identity::from_key(
+            key.signing_key(),
+            &self.app_name,
+            User {
+                address: account.address.clone(),
+                chain_id: self.chain_id as i32,
+                network_id: self.network_id.clone(),
+            },
+        )
+    }
+    pub(super) fn session(
+        &self,
+        reactor: &Reactor,
+        key: &AppKey,
+        account: &Claims,
+        session: &CancellationToken,
+    ) -> Reactor {
+        let cancel = session.clone();
+        let identity = self.signing_identity(key, account);
+        let expires = account.expires_at;
+        let member = (!self.memory).then(|| self.profile_path());
+        let stamp = || {
+            member
+                .as_ref()
+                .and_then(|file| std::fs::metadata(file).and_then(|m| m.modified()).ok())
+        };
+        let opened = stamp();
+        reactor.with_author(identity, move || {
+            ensure!(!cancel.is_cancelled(), "session ended");
+            ensure!(
+                expires.is_none_or(|t| t > now()),
+                "wallet delegation expired, please sign in again"
+            );
+            if let Some(file) = &member {
+                let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+                ensure!(
+                    modified == opened,
+                    "profile changed, restart to use the current identity"
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Runtime {
+    fn switch_account(&mut self, account: Claims) {
+        self.session.cancel();
+        self.session = CancellationToken::new();
+        let reactor = self
+            .config
+            .session(self.reactor(), &self.key, &account, &self.session);
+        self.client = Client::new(reactor);
+        self.account = account;
+    }
+    pub fn sign_in(&mut self, proof: &Value) -> Result<()> {
+        let account = self.config.activate(&self.key, proof)?;
+        self.switch_account(account);
+        Ok(())
+    }
+    /// End this app's use of the wallet. Server credentials, documents,
+    /// the app key and versioned remote history are independent.
+    pub fn sign_out(&mut self) -> Result<()> {
+        if !self.config.memory {
+            self.config.profile().deactivate()?;
+        }
+        self.switch_account(self.config.local_account(&self.key));
+        Ok(())
+    }
+    pub fn token_provider(
+        &self,
+        lifetime: u64,
+        audience: Option<String>,
+    ) -> impl Fn() -> Result<String> + Send + Sync + use<> {
+        let guard = self.reactor().clone();
+        let key = self.key.clone();
+        let account = self.account.clone();
+        move || {
+            guard.check_author()?;
+            let now = now();
+            let lifetime = account.expires_at.map_or(lifetime, |expiry| {
+                lifetime.min(expiry.saturating_sub(now).max(0) as u64)
+            });
+            ensure!(lifetime > 0, "credential expired");
+            Ok(key.bearer(
+                &account.address,
+                &account.network_id,
+                account.chain_id,
+                now,
+                lifetime,
+                audience.as_deref(),
+            )?)
+        }
+    }
+}

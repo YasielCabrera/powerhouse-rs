@@ -1,0 +1,275 @@
+import {
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { resolve, join } from "node:path";
+import { compose, observe } from "./packages.mjs";
+import { web } from "./web.mjs";
+import { buildClient } from "./client.mjs";
+import { packWorker } from "../../ph-connect-worker/js/package.mjs";
+import { offline } from "./offline.mjs";
+import {
+  buildRuntimeConfig,
+  connectRuntimeConfigSchema,
+} from "@powerhousedao/shared/connect";
+
+const quote = JSON.stringify;
+const [project, directory, settings, approved, binary] = process.argv.slice(2);
+const root = process.env.PH_TS_SOURCE;
+const shell = process.env.PH_CONNECT_SHELL_DIRECTORY;
+if ((!root && !shell) || !project || !directory || !settings)
+  throw Error(
+    "Expected Connect shell or source, project, output and public settings",
+  );
+const out = resolve(directory);
+const file = (name) => join(out, name);
+// A full Powerhouse project config may contain private backend settings.
+// Only publish the official Connect projection and validate its runtime fields.
+const rawConfig = JSON.parse(readFileSync(settings, "utf8"));
+const config = buildRuntimeConfig(
+  {
+    ...rawConfig,
+    connect: connectRuntimeConfigSchema.parse(rawConfig.connect),
+  },
+  rawConfig.localPackage,
+);
+const namespace = config.connect?.instance?.namespace;
+if (!/^[A-Za-z0-9._-]{1,128}$/.test(namespace ?? ""))
+  throw Error("Set connect.instance.namespace in the public configuration");
+const instance = config.connect.instance;
+const storeless = instance.reactorClient === "remote";
+// Only explicitly selected public fields go into a wallet-enabled owner.
+const identity = rawConfig.rustRenown;
+const desktop = rawConfig.rustDesktop;
+if (
+  desktop &&
+  (identity ||
+    !Number.isInteger(desktop.connectPort) ||
+    desktop.connectPort < 1 ||
+    desktop.connectPort > 65535 ||
+    typeof desktop.signIn !== "boolean")
+)
+  throw Error(
+    "Set the desktop port and sign-in policy separately from rustRenown",
+  );
+let wallet;
+if (identity) {
+  const authority = config.connect.renown?.switchboardUrl;
+  const offlineSeconds = identity.offlineSeconds ?? 0;
+  const peers = identity.peers ?? [{ url: "${origin}/graphql/r" }];
+  if (
+    storeless ||
+    !authority ||
+    !Number.isSafeInteger(offlineSeconds) ||
+    offlineSeconds < 0 ||
+    offlineSeconds > 604800 ||
+    !Array.isArray(peers)
+  )
+    throw Error("Set the worker Renown endpoint, peers and offline window");
+  const valid = (value) => {
+    if (typeof value !== "string") throw Error("Expected Renown endpoint");
+    const address = new URL(
+      value.replace(/^\$\{origin\}(?=\/)/, "https://localhost"),
+    );
+    if (
+      address.hash ||
+      address.search ||
+      address.username ||
+      address.password ||
+      address.protocol !== "https:"
+    )
+      throw Error("Use a secure Renown endpoint");
+    return value;
+  };
+  wallet = {
+    authority: valid(authority),
+    peers: peers.map(({ url, audience }) => {
+      if (audience !== undefined && (typeof audience !== "string" || !audience))
+        throw Error("Expected a peer audience");
+      return { url: valid(url), audience };
+    }),
+    offlineSeconds,
+  };
+}
+if (
+  (!storeless && instance.reactorWorker === false) ||
+  !["worker", "router", "remote", undefined].includes(instance.reactorClient)
+)
+  throw Error("Select worker, router or remote mode for this deployment");
+instance.reactorWorker = !storeless;
+instance.reactorClient ??= "worker";
+const drives = config.connect.drives?.defaultDrives ?? [];
+// Local configured IDs name the seed. The Rust worker creates a signed
+// document and stores the one-time receipt. Only remote links go to the UI.
+const localDrives = drives
+  .filter((d) => d.local === true)
+  .map((d) => ({
+    slug: d.id,
+    id: d.id,
+    name: d.name ?? d.id,
+    icon: d.icon,
+    preferredEditor: d.app,
+    ...rawConfig.rustLocalDrives?.[d.id],
+  }));
+if (storeless && (localDrives.length || !instance.remoteBackends?.length))
+  throw Error("A remote Connect site needs a Switchboard and no local drives");
+if (new Set(localDrives.map((d) => d.slug)).size !== localDrives.length)
+  throw Error("Duplicate browser drive");
+if (localDrives.length)
+  config.connect.drives.defaultDrives = drives.filter((d) => !d.local);
+const localAttachments = instance.reactorClient === "worker";
+const input = (name) => join(project, name);
+const models = input("models.mjs"),
+  app = input("app.tsx"),
+  worker = input("worker.mjs");
+const temp = mkdtempSync(resolve("target/browser/build-"));
+const local = (name) => join(temp, name + ".mjs");
+const example = (name) =>
+  resolve(
+    "target/wasm32-unknown-unknown/release/examples",
+    name + "_model.wasm",
+  );
+const wasm = resolve("crates/ph-model-wasm/js/model.mjs");
+try {
+  const packages = compose({ approved, local, models, wasm });
+  if (storeless && packages.some((p) => p.processors?.length))
+    throw Error("A remote-only site cannot run local processors");
+  const names = new Set(packages.map((p) => p.name));
+  config.packages = [
+    ...config.packages.filter((p) => !names.has(p.packageName)),
+    ...packages.map((p) => ({
+      packageName: p.name,
+      provider: "local",
+      ...(p.version ? { version: p.version } : {}),
+    })),
+  ];
+  // Share exactly one approved model list across the editor and owner.
+  writeFileSync(
+    local("models"),
+    `
+    import {documentModels} from "./project.mjs";
+    import {inspectDocumentModelDefinition} from "document-model";
+    import {loadRustModel} from ${quote(wasm)};
+    import drive from ${quote(example("reactor_drive"))};
+    import structuredDrive from ${quote(example("document_drive"))};
+    import group from ${quote(example("reactor_group"))};
+    export {documentModels};
+    export {approvedModels} from "./project.mjs";
+    export const baseDocumentModels=[...documentModels];
+    for (const extra of [drive,group,structuredDrive]){
+      const model=loadRustModel(extra);
+      if(!documentModels.some(m=>m.documentModel.global.id===model.documentModel.global.id))baseDocumentModels.push(model);
+    }
+    for(const model of baseDocumentModels)if(inspectDocumentModelDefinition(model).kind!=="structured")throw Error("Code-first models required");
+    export const baseDocumentModelsMap=Object.fromEntries(baseDocumentModels.map(m=>[m.documentModel.global.id,m]));
+  `,
+  );
+  const types = await observe({ approved, local });
+  // The official drive explorer is available even when the project has
+  // no local editor. Other editors can come from approved packages.
+  const editors = await web({ project, binary, local, temp, types });
+  writeFileSync(
+    local("app"),
+    `
+    import {GenericDriveExplorer} from "@powerhousedao/powerhouse-vetra-packages/editors";
+    ${editors}
+    ${
+      existsSync(app)
+        ? `
+      import {editors as applicationEditors} from ${quote(app)};
+      export * from ${quote(app)};
+    `
+        : `
+      const applicationEditors=[];
+      export const manifest={name:${quote(namespace)},category:"app"};
+    `
+    }
+    import {baseDocumentModels} from "./models.mjs";
+    import {application,dependencies} from "./project.mjs";
+    const provided=new Set(dependencies.flatMap(p=>p.documentModels));
+    export const documentModels=baseDocumentModels.filter(m=>!provided.has(m));
+    export const upgradeManifests=application.upgradeManifests;
+    export const editors=[GenericDriveExplorer,...applicationEditors,...nativeEditors];
+  `,
+  );
+  writeFileSync(
+    local("owner"),
+    `
+    import * as models from "./project.mjs";
+    import {processors} from "./processors.mjs";
+    ${desktop ? `import {desktopProfile} from ${quote(resolve("crates/ph-connect-worker/js/desktop.mjs"))};` : ""}
+    ${wallet ? `import {renownWallet} from ${quote(resolve("crates/ph-connect-worker/js/renown.mjs"))};` : ""}
+    ${existsSync(worker) ? `import configure from ${quote(worker)};` : "const configure=()=>({});"}
+    export default async function project(context) {
+      const options=await configure(context);
+      ${desktop ? `await desktopProfile(${quote({ connectPort: desktop.connectPort, signIn: desktop.signIn })},options);` : ""}
+      ${
+        wallet
+          ? `if(options.wallet||options.keyProvider||options.user)throw Error("Choose one Connect identity provider");
+      options.wallet=renownWallet(${quote(wallet)});`
+          : ""
+      }
+      return {...options,processors:[...(options.processors??[]),...processors],protocol:${quote(config.connect.reactor)},documentDrive:true,localDrives:${quote(localDrives)},storage:${instance.storage === "memory" ? ' {...options.storage,directory:"memory://"}' : "options.storage"},localAttachments:${localAttachments},catalog:models.documentModels.length?{...options.catalog,project:{load:async()=>models}}:options.catalog,packages:[...new Set([...(models.documentModels.length?["project"]:[]),...(options.packages??[])])]};
+    }
+  `,
+  );
+  mkdirSync(out, { recursive: true });
+  await buildClient({
+    root,
+    shell,
+    out,
+    common: local("app"),
+    models: local("models"),
+    bundled: local("register"),
+    localAttachments,
+    profileNamespace: wallet ? namespace : undefined,
+    production: true,
+  });
+  if (!storeless) await packWorker(local("owner"), file("__reactor_worker__"));
+  writeFileSync(
+    file("bootstrap.js"),
+    storeless || desktop
+      ? 'await import("/main.js");'
+      : `
+    import {prepareConnect} from "/__reactor_worker__/prepare.js";
+    await prepareConnect({namespace:${quote(namespace)}});
+    await import("/main.js");
+  `,
+  );
+  mkdirSync(file("__vendor__"));
+  writeFileSync(
+    file("__vendor__/shared-deps.js"),
+    "export const imports={}, versions={};\n",
+  );
+  writeFileSync(
+    file("powerhouse.config.json"),
+    JSON.stringify(config, null, 2) + "\n",
+  );
+  if (desktop)
+    writeFileSync(
+      file("desktop-host.json"),
+      quote({ connectPort: desktop.connectPort, signIn: desktop.signIn }),
+    );
+  const manifest = {
+    name: "Powerhouse Connect",
+    short_name: "Connect",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    ...(existsSync(input("manifest.webmanifest"))
+      ? JSON.parse(readFileSync(input("manifest.webmanifest"), "utf8"))
+      : {}),
+  };
+  writeFileSync(file("manifest.webmanifest"), quote(manifest));
+  if (existsSync(input("icon.png")))
+    copyFileSync(input("icon.png"), file("icon.png"));
+  if (config.connect?.app?.offline)
+    await offline({ root, shell, out, manifest });
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}

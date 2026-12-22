@@ -1,0 +1,166 @@
+# Write a Powerhouse application in Rust
+
+A generated project is a normal Cargo workspace. You can build the model without the UI or server, embed it in your own application, or ship it as a Wasm guest. The model is the shared decision point. The editor proposes actions and a subgraph answers questions about the resulting documents.
+
+## Start with a running example
+
+From the SDK checkout, build the CLI once. Keep it on the current shell's path.
+
+```sh
+cargo build --locked -p ph-cli
+export PATH="$PWD/target/debug:$PATH"
+ph new ../team-notes
+cd ../team-notes
+cargo test --all-features
+cargo run -- "Design review"
+cargo run --features desktop --bin desktop
+```
+
+Choose a new lowercase project name. Use `ph new ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest pins paths to the SDK. Keep the SDK revision alongside your application's lockfile and adjust the paths when moving machines.
+
+The first command-line edit creates a note. Later runs edit the same note. The desktop opens the same SQLite profile in `.notes`, so quit the command-line app before launching it. Open the note, change the text, pin it, then undo and redo. The server has its own `.server` profile. To synchronize notes, create a drive and work inside it. An unlinked document stays outside the drive collection.
+
+| In your project | What to change | Complete source |
+| --- | --- | --- |
+| `src/models/note.rs` | State, inputs, version, operations, domain errors | [Note model](../crates/ph-cli/templates/note.rs.in) |
+| `cases/note.json` | Expected observations after each action | [Portable cases](../crates/ph-cli/templates/note.json.in) |
+| `src/bin/example.rs` | Store setup, queries, writes and graceful close | [Headless app](../crates/ph-cli/templates/example.rs.in) |
+| `src/editors/note.rs` | Native widgets, draft and conflict handling | [Editor](../crates/ph-cli/templates/editor.rs.in) |
+| `src/subgraphs/notes.rs` | Caller-scoped queries and schema | [Note statistics](../crates/ph-cli/templates/notes.rs.in) |
+| `src/bin/desktop.rs` | Window title, profile directory and embedded services | [Desktop entry point](../crates/ph-cli/templates/desktop.rs.in) |
+| `src/bin/switchboard.rs` | Server settings and shutdown | [Server](../crates/ph-cli/templates/switchboard.rs.in) |
+| `web/src/editors/note.rs` | Yew editor for the same model in Connect | [Rust web UI](../crates/ph-cli/templates/web.rs.in) |
+
+### Add to an existing project
+
+`ph generate` adds one module to the project in the current directory. Pass `--project PATH` to work elsewhere.
+
+```sh
+ph generate model task
+ph generate editor task --model task
+ph generate web-editor task --model task
+ph generate subgraph task-stats --model task
+ph generate processor task-index --model task
+cargo test --all-features
+```
+
+| Kind | Starting point |
+| --- | --- |
+| `model` | A titled document with one operation, a domain error and portable cases in `cases/task.json`. Set the document type with `--type team/task`. The default is `PROJECT/task`. |
+| `editor` | A native view of the document's state |
+| `web-editor` | A Yew view of the document's state for Connect, in `web/src/editors` |
+| `subgraph` | A count of the documents the caller can read, with a server test |
+| `processor` | One stored row per document, with a test that runs it in a server |
+
+Every kind has its own directory in `src`, except `web-editor`, which writes to the `web` crate. The `mod.rs` there is an index of the files beside it, and the binaries install the whole index. The command never overwrites a module. It also refuses to change an index without its first-line marker, so a hand-written index stays yours. Run `ph generate index` after you delete or rename a module.
+
+`--model` can be left out while the project has one model. The `editor` kind covers the native desktop app and `web-editor` covers Connect. A model needs one of each to open in both. The index in `web/src/editors` calls `export_editors!`. If your `web/src/lib.rs` already calls it, the command refuses to add a second call. A tracker project starts without these directories. The first `ph generate` there creates one and prints the line to add to `src/lib.rs`.
+
+## Model an edit
+
+Derive `ModelType` and Serde traits on state and input records. `ModelBuilder` converts each declaration into a structured specification, validator and executable reducer. This operation is part of the generated note model.
+
+```rust
+.global::<SetText>("content", "setText", |state, input, _| {
+    if input.text.chars().count() > 8192 {
+        return Err(DomainError::new("TEXT_TOO_LONG", "TextTooLong"));
+    }
+    state.text = input.text;
+    Ok(())
+})
+.error("setText", "TextTooLong", "TEXT_TOO_LONG")
+```
+
+The creator key is `setText` and the wire action is `SET_TEXT`. Keep calculations deterministic. An action already carries its identity and time. Put outside input into the action before signing it. Perform network, file and database effects in host services after commit.
+
+- Use `.local_state(...)` and `.local::<Input>(...)` for per-device preferences. The scope has its own history. Choose explicit shared scopes on a replication channel when local preferences should stay on one device. An empty scope filter selects every eligible scope.
+- Declare operation errors and handle them in the UI. `Client::dispatch` returns model rejections alongside the current document. `apply` and `WriteHandle::document` require the operations to have applied.
+- Keep a published version available. A new version can add `upgrade_from` for the previous version, then use `family` and `export_models!`. Install the entire chain at each peer before upgrading a document. A version change is a signed operation. An old write handle cannot silently switch a generated binding to a new version.
+- The [board family](../crates/ph-sprint-example/src/board.rs) demonstrates v1 to v2 migration, a tagged union, a custom scalar, enum defaults, nested inputs, a local selection and a child-document signal. See the [model API](../crates/ph-model/README.md) for more detail.
+
+## Use an embedded or remote Reactor
+
+For native code, build a `ph_runtime::Config` with a distinct data directory for each instance. Turn off example models in your own application. The runtime opens the store, verifies the local model catalog and resumes durable work. Adapt the generated example with this client flow.
+
+```rust
+let mut config = ph_runtime::Config::at(".notes");
+config.examples = false;
+let runtime = ph_runtime::Builder::new(config).model(model()?)?.open().await?;
+let result = async {
+    let client = &runtime.client;
+    let drive = client.create_named("powerhouse/reactor-drive", "Reviews").await?;
+    let note = client.drive(&drive.key()).create(TYPE, "Design review", None).await?;
+    let action = ph_sdk::Action::new("SET_PINNED", ph_model::json!({"pinned": true}));
+    let handle = client.execute(&note.key(), vec![action]).await?;
+    let saved = handle.document().await?;
+    anyhow::ensure!(saved.state["global"]["pinned"] == true);
+    Ok::<_, anyhow::Error>(drive.header.id)
+}.await;
+runtime.close().await?;
+let drive_id = result?;
+```
+
+This example creates a new drive on each run. Reuse its ID for subsequent edits. When you need to display a pending change, retain the handle. Wait for `written()` to observe the persisted job or `readable()` for the read boundary. Inspect rejected outcomes before treating a write as successful. A subscription can signal a removal or a gap. On a gap, refresh the authorized view and resume from durable state.
+
+For dashboards without an offline store, see the [online Rust client](../crates/ph-remote/examples/online.rs). It exercises the GraphQL client against both server implementations. A remote client needs a reachable endpoint.
+
+### Send a signed edit without a local database
+
+`ph-remote` can talk to an existing Switchboard. Supply a `ph_remote::Client` configured for the server's `/graphql/r` endpoint and the application's `Identity`. This example uses the Sprint model on a peer where that signer can write.
+
+```rust
+async fn set_goal(
+    peer: &ph_remote::Client,
+    signer: ph_remote::Identity,
+    document_id: &str,
+    goal: &str,
+) -> anyhow::Result<ph_remote::Document> {
+    let writer = peer.writer()
+        .signed_by(signer)
+        .timeout(std::time::Duration::from_secs(10));
+    let key = ph_remote::DocumentKey::main(document_id);
+    let action = ph_remote::Action::new("SET_GOAL", serde_json::json!({"goal": goal}));
+    let pending = writer.submit(&key, vec![action]).await?;
+    pending.written().await?.ensure_applied()?;
+    pending.document().await
+}
+```
+
+A bearer credential authenticates the caller. The action signature proves the origin of the edit. Configure both when required. The [remote writer](../crates/ph-remote/src/commands.rs) resolves a slug to its canonical identity and signs against the current scope. For several signed actions in one submission, use `with_models(registry)` with the exact model versions. It computes intermediate states before sending. On a timeout after admission, use the job ID and read the result before submitting anything new.
+
+Use `writer.new_document(&model, creation, parent)` to make a draft, then `writer.create(&draft, parent)` to persist it. A caller can also bring a draft from the TypeScript client. Use `writer.drive(id)` for folders, file placement, move and detach. The [live client example](../crates/ph-remote/examples/online.rs) includes subscriptions, signed batches, undo and redo, a version upgrade and drive edits. A remote client cannot write while disconnected. Use an embedded `Runtime` and a `Peer` for offline work.
+
+## Register a subgraph
+
+Run `cargo run --features server --bin switchboard` in the notes project. In [GraphiQL](http://127.0.0.1:4001/graphql), try this query.
+
+```graphql
+query Notes { noteStats { count pinned } }
+```
+
+The same operation works on `/graphql/notes`. The two counts start at zero in an empty server profile. A local note becomes visible after it has joined the synchronized drive. [The generated app test](../interop/starter.mjs) creates a note through the API and uses the generated `Note` mutations to pin and edit it.
+
+For your own graph, implement `ph_api::Subgraph` and return its route name, schema and resolver. Register it with `ph_switchboard::Builder::graph`. Resolve through `RequestContext` so the active caller determines what can be read or changed. A server-side index alone cannot authorize a result. Restart after changing compiled native code. Dynamically mounted packages use the staged schema replacement path.
+
+## Build a complete desktop app
+
+For a smaller application, implement `ph_desktop::Editor`, register a factory with `Desktop::editor` and provide a model through `Desktop::model`. Keep unsaved text in editor state. `ctx.dispatch_input` sends an action through the client command channel. Check for incoming edits while a draft is open. The generated note editor offers a deliberate choice before replacing a concurrent edit.
+
+For a custom window, create a tracker project from the SDK checkout.
+
+```sh
+ph new --template tracker ../team-planner
+cd ../team-planner
+cargo test --all-features
+cargo run --bin team-planner-service -- --data-dir .server --starter
+```
+
+Run the service's printed join command in the project directory. Use `cargo run` to reopen later. The example uses a native [window and session](../crates/ph-tracker/src/desktop/mod.rs), [board widgets](../crates/ph-tracker/src/desktop/board.rs) and [dialogs](../crates/ph-tracker/src/desktop/dialogs.rs). Test moving a card between columns while offline, closing the app, reopening it, and reconnecting. A second device should see the new stage. The [desktop integration test](../interop/tracker.mjs) repeats this with a TypeScript host.
+
+The [Rust service](../crates/ph-tracker/src/service.rs) registers both a `Projection` processor and the [search graph](../crates/ph-tracker/src/search.graphql). It builds the search index from committed documents. Its resolver first finds documents visible to the caller and uses cached entries only when revisions match. A just-edited document still appears correctly while the index catches up.
+
+For a custom [processor](../crates/ph-processors/src/processor.rs), stage local writes in the supplied commit so the rows and cursor advance together. For external effects, use the delivery's idempotency key. A crash can cause redelivery. Recompute derived data on `correction` and erase it when the event is absent. Bump the processor revision when a change requires a rebuild.
+
+## Ship and test
+
+Run the generated project's portable cases with `cargo test --all-features`. Build the guest with `cargo build --release --lib --no-default-features --target wasm32-unknown-unknown` after installing the target. The generated README gives the exact package export command. Continue with [publishing and consuming models](packages.md), [hosting and backups](operations.md), and [compatibility qualification](qualification.md).

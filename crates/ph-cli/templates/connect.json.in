@@ -1,0 +1,20 @@
+{
+  "packages": [],
+  "packageRegistryUrl": null,
+  "connect": {
+    "instance": {
+      "namespace": "@PROJECT@",
+      "reactorClient": "worker",
+      "reactorWorker": true
+    },
+    "app": {
+      "offline": true,
+      "studioMode": false,
+      "workflowsEnabled": false,
+      "cookieBanner": false
+    },
+    "drives": { "defaultDrives": [] },
+    "packages": { "externalEnabled": false, "liveReload": false },
+    "ai": { "assistantEnabled": false }
+  }
+}

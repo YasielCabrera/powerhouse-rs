@@ -1,0 +1,22 @@
+[package]
+name = "ph-secrets"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ph-store = { path = "../ph-store" }
+ph-identity = { path = "../ph-identity" }
+base64.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+zeroize.workspace = true
+aes-gcm = { version="0.10", features=["zeroize"] }
+[dev-dependencies]
+tempfile.workspace=true
+tokio.workspace=true

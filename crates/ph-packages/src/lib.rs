@@ -1,0 +1,216 @@
+//! Locally approved, digest-pinned model packages.
+//!
+//! The deployment manifest and its directory are operator-controlled. Never
+//! install paths named by remote documents. Node packages and their imported
+//! dependencies run as trusted code. Deploy their complete dependency tree
+//! read-only and pin relevant files (including the lockfile) as artifacts.
+pub mod archive;
+mod capture;
+mod manifest;
+mod node_tree;
+pub use node_tree::NodeTree;
+pub mod npm;
+pub use capture::Capture;
+mod verify;
+pub use manifest::{Artifact, Binding, ExtensionEntry, ModelPin, PackageManifest, sha256};
+pub use verify::{Extension, VerifiedPackage, verify};
+
+use ph_model::{Model, ModelError, Registry, Result};
+use ph_model_js::NodeOptions;
+use ph_model_wasm::WasmOptions;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InstalledModel {
+    pub id: String,
+    pub version: u32,
+}
+
+type Factory = Arc<dyn Fn() -> Result<Vec<Model>> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct PackageLoader {
+    /// Set to None to disallow Node execution.
+    pub node: Option<NodeOptions>,
+    /// Set to None to disallow Wasm execution.
+    pub wasm: Option<WasmOptions>,
+    #[cfg(feature = "quickjs")]
+    pub quickjs: Option<ph_model_js::QuickJsOptions>,
+    factories: BTreeMap<String, Factory>,
+}
+
+impl Default for PackageLoader {
+    fn default() -> Self {
+        Self {
+            node: Some(NodeOptions::default()),
+            wasm: Some(WasmOptions::default()),
+            #[cfg(feature = "quickjs")]
+            quickjs: Some(ph_model_js::QuickJsOptions::default()),
+            factories: BTreeMap::new(),
+        }
+    }
+}
+
+impl PackageLoader {
+    /// Bind compiled application code by name. An executable path in a
+    /// manifest can never load a native shared library.
+    pub fn register_native(
+        &mut self,
+        name: impl Into<String>,
+        factory: impl Fn() -> Result<Vec<Model>> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let name = name.into();
+        if name.trim().is_empty() || self.factories.contains_key(&name) {
+            return Err(ModelError::Invalid(format!(
+                "invalid or duplicate native factory {name}"
+            )));
+        }
+        self.factories.insert(name, Arc::new(factory));
+        Ok(())
+    }
+
+    pub fn install(
+        &self,
+        registry: &mut Registry,
+        manifest_path: &Path,
+    ) -> Result<Vec<InstalledModel>> {
+        self.install_verified(registry, &verify(manifest_path)?)
+    }
+
+    /// Stage every model, dependency and upgrade check against a clone. No
+    /// failed installation publishes partial registry changes.
+    pub fn install_verified(
+        &self,
+        registry: &mut Registry,
+        package: &VerifiedPackage,
+    ) -> Result<Vec<InstalledModel>> {
+        for pin in package.requires() {
+            let required = registry.get(&pin.id, pin.version).ok_or_else(|| {
+                ModelError::Unavailable(format!("missing dependency {} v{}", pin.id, pin.version))
+            })?;
+            if &ModelPin::new(required)? != pin {
+                return Err(ModelError::Invalid(format!(
+                    "dependency mismatch for {} v{}",
+                    pin.id, pin.version
+                )));
+            }
+        }
+        for pin in package.models() {
+            if registry.get(&pin.id, pin.version).is_some() {
+                return Err(ModelError::Invalid(format!(
+                    "duplicate {} v{}",
+                    pin.id, pin.version
+                )));
+            }
+        }
+        package.recheck()?;
+        let mut draft = registry.clone();
+        let mut installed = Vec::new();
+        for binding in &package.manifest.models {
+            let models = self.bind(package, binding)?;
+            let actual = models
+                .iter()
+                .map(ModelPin::new)
+                .collect::<Result<BTreeSet<_>>>()?;
+            let pins = binding.provides().iter().cloned().collect::<BTreeSet<_>>();
+            if actual != pins || models.len() != pins.len() {
+                return Err(ModelError::Invalid(format!(
+                    "loaded model identities or definitions differ from approval, expected {pins:?}, received {actual:?}"
+                )));
+            }
+            for model in models {
+                installed.push(InstalledModel {
+                    id: model.id().to_owned(),
+                    version: model.version(),
+                });
+                draft.register(model)?;
+            }
+        }
+        let affected = installed
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut previous = BTreeMap::new();
+        for model in draft.iter().filter(|model| affected.contains(model.id())) {
+            let predecessor = previous.insert(model.id(), model.version());
+            if model.upgrade_from() != predecessor
+                || predecessor.is_some_and(|v| v + 1 != model.version())
+            {
+                return Err(ModelError::Unavailable(format!(
+                    "incomplete upgrade chain at {} v{}",
+                    model.id(),
+                    model.version()
+                )));
+            }
+        }
+        package.recheck()?;
+        installed.sort();
+        *registry = draft;
+        Ok(installed)
+    }
+
+    fn bind(&self, package: &VerifiedPackage, binding: &Binding) -> Result<Vec<Model>> {
+        match binding {
+            Binding::Node {
+                path, export, args, ..
+            } => {
+                let mut node = self
+                    .node
+                    .clone()
+                    .ok_or_else(|| ModelError::Unavailable("Node host disabled".into()))?;
+                node.project_root = package.root.clone();
+                node.approved_sources = Some(package.approved_paths());
+                node.load_with(&format!("./{path}"), export, args)
+            }
+            Binding::Wasm {
+                path, definition, ..
+            } => {
+                let wasm = self
+                    .wasm
+                    .as_ref()
+                    .ok_or_else(|| ModelError::Unavailable("Wasm host disabled".into()))?;
+                let bytes = package.bytes(path)?;
+                match definition {
+                    Some(file) => {
+                        let definition =
+                            serde_json::from_slice(package.bytes(file)?).map_err(|e| {
+                                ModelError::Invalid(format!("invalid approved definition: {e}"))
+                            })?;
+                        Ok(vec![wasm.load(bytes, definition)?])
+                    }
+                    None => wasm.load_all(bytes),
+                }
+            }
+            #[cfg(feature = "quickjs")]
+            Binding::QuickJs { path, .. } => {
+                let quickjs = self
+                    .quickjs
+                    .as_ref()
+                    .ok_or_else(|| ModelError::Unavailable("QuickJS host disabled".into()))?;
+                let bundle = std::str::from_utf8(package.bytes(path)?)
+                    .map_err(|e| ModelError::Invalid(format!("invalid JavaScript bundle: {e}")))?;
+                quickjs.load(bundle)
+            }
+            #[cfg(not(feature = "quickjs"))]
+            Binding::QuickJs { .. } => Err(ModelError::Unavailable("QuickJS host disabled".into())),
+            Binding::Native { factory, .. } => {
+                let factory = self.factories.get(factory).ok_or_else(|| {
+                    ModelError::Unavailable(format!("unregistered native factory {factory}"))
+                })?;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory()))
+                    .map_err(|_| ModelError::Host("native factory panicked".into()))?
+            }
+        }
+    }
+}
+
+/// Install a manifest explicitly trusted by the caller. Use `PackageLoader`
+/// to disable individual hosts or supply compiled Rust factories.
+pub fn install(registry: &mut Registry, manifest_path: &Path) -> Result<Vec<InstalledModel>> {
+    PackageLoader::default().install(registry, manifest_path)
+}

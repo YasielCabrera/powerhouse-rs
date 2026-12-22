@@ -1,0 +1,19 @@
+[package]
+name = "ph-ai"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures.workspace=true
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+zeroize.workspace = true
+ph-secrets = { path = "../ph-secrets" }
+ph-api = { path = "../ph-api" }
+tokio.workspace = true
+async-stream.workspace = true
+regex = "1"

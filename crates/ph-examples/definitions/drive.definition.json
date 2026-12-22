@@ -1,0 +1,120 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "lab/drive",
+    "graphQLName": "DocumentDrive",
+    "name": "DocumentDrive",
+    "description": "Disposable parent for the interop collection",
+    "extension": "labdrive",
+    "author": {
+      "name": "Powerhouse Rust Lab",
+      "website": null
+    }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "DocumentDriveState",
+          "description": null,
+          "fields": [
+            {
+              "key": "name",
+              "name": "name",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "DocumentDriveState",
+            "required": true
+          },
+          "initialValue": {
+            "name": "Rust lab"
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type DocumentDriveState {\n  name: String!\n}\n",
+            "initialValue": "{\"name\":\"Rust lab\"}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": null,
+          "initialValue": {},
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "",
+            "initialValue": "{}",
+            "examples": []
+          }
+        }
+      },
+      "modules": [
+        {
+          "id": "09d95e89-737f-5c48-b5a4-fd6e0366c3b8",
+          "key": "settings",
+          "name": "settings",
+          "description": null,
+          "operations": [
+            {
+              "id": "73e039ce-5b8d-5233-8a16-e69b624dea70",
+              "key": "renameDrive",
+              "name": "RENAME_DRIVE",
+              "description": null,
+              "actionType": "RENAME_DRIVE",
+              "creatorKey": "renameDrive",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "RenameDriveInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "name",
+                    "name": "name",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}

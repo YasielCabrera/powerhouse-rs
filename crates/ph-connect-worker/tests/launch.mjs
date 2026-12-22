@@ -1,0 +1,58 @@
+import { chromium, firefox, webkit } from "playwright-core";
+import { existsSync } from "node:fs";
+import { createServer } from "node:net";
+import { once } from "node:events";
+const engines = { chromium, firefox, webkit };
+export const browserName = process.env.PH_BROWSER ?? "chromium";
+export async function launch(
+  name = browserName,
+  profile,
+  { loopbackOnly = false } = {},
+) {
+  const engine = engines[name];
+  if (!Object.hasOwn(engines, name))
+    throw Error("PH_BROWSER must be chromium, firefox or webkit");
+  const installed =
+    name === "chromium"
+      ? [
+          process.env.CHROME_PATH,
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/usr/bin/google-chrome",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+        ].find((p) => p && existsSync(p))
+      : undefined;
+  const options = {
+    executablePath: installed,
+    headless: true,
+  };
+  // Page routes alone do not intercept the service worker's requests.
+  // Reject external connections here, including ENS lookups for test wallets.
+  const sink = loopbackOnly
+    ? createServer((socket) => socket.destroy())
+    : undefined;
+  if (sink) {
+    sink.listen(0, "127.0.0.1");
+    await once(sink, "listening");
+    sink.unref();
+    options.proxy = {
+      server: "http://127.0.0.1:" + sink.address().port,
+      bypass: "127.0.0.1,localhost",
+    };
+  }
+  try {
+    const client = profile
+      ? await engine.launchPersistentContext(profile, {
+          ...options,
+          viewport: { width: 1240, height: 825 },
+        })
+      : await engine.launch(options);
+    if (sink)
+      client.once(profile ? "close" : "disconnected", () => sink.close());
+    if (!profile) console.log("Browser", name, client.version());
+    return client;
+  } catch (error) {
+    sink?.close();
+    throw error;
+  }
+}

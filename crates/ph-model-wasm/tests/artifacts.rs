@@ -1,0 +1,131 @@
+//! These tests consume real cdylib artifacts built separately for wasm32.
+use ph_model::{DomainError, ModelError, Value, json};
+use ph_model_wasm::{load, load_embedded};
+use std::{env, fs, path::PathBuf};
+
+fn target(name: &str) -> PathBuf {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+}
+
+#[test]
+#[ignore = "build ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn native_and_wasm_dispatch_are_interchangeable() {
+    let wasm = fs::read(
+        target("PH_GUEST_TARGET").join("wasm32-unknown-unknown/release/ph_sprint_example.wasm"),
+    )
+    .unwrap();
+    let native = ph_sprint_example::model().unwrap();
+    let model = load_embedded(&wasm).unwrap();
+    assert_eq!(model.definition(), native.definition());
+    let mut state = native.initial("global").clone();
+    for (kind, input) in [
+        ("RENAME_SPRINT", json!({"name":"✅".repeat(3000)})),
+        ("ADD_TASK", json!({"id":"x","title":"Proof"})),
+        ("ADD_TASK", json!({"id":"x","title":"Duplicate"})),
+        ("COMPLETE_TASK", json!({"id":"x"})),
+    ] {
+        let action = json!({"type":kind,"scope":"global","input":input});
+        let expected = native.reduce(&state, &action, &Value::Null);
+        let next = model.reduce(&state, &action, &Value::Null);
+        assert_eq!(next, expected);
+        if let Ok(next) = next {
+            state = next.state;
+        }
+    }
+    assert_eq!(state["tasks"][0]["done"], true);
+    let mut wrong = model.definition().clone();
+    wrong["model"]["description"] = json!("Different");
+    assert!(load(&wasm, wrong).is_err());
+}
+
+#[test]
+#[ignore = "build the ledger guest and its materialized definition first"]
+fn runs_the_existing_ledger_guest_and_approved_definition() {
+    let target = target("PH_LEDGER_TARGET");
+    let ledger = fs::read(target.join("wasm32-unknown-unknown/release/ledger.wasm")).unwrap();
+    let definition =
+        serde_json::from_slice(&fs::read(target.join("ledger.definition.json")).unwrap()).unwrap();
+    let mut malformed: Value =
+        serde_json::from_slice(&fs::read(target.join("ledger.definition.json")).unwrap()).unwrap();
+    malformed["specifications"][0]["modules"][0]["operations"][0]["input"]["fields"][0]["type"]["name"] =
+        json!("Boolean");
+    assert!(
+        matches!(load(&ledger,malformed),Err(ModelError::Host(message)) if message.contains("signature"))
+    );
+    let model = load(&ledger, definition).unwrap();
+    let add =
+        json!({"type":"ADD_ENTRY","scope":"global","input":{"id":"a","label":"Work","points":42}});
+    let next = model
+        .reduce(model.initial("global"), &add, &Value::Null)
+        .unwrap();
+    assert_eq!(next.state["total"], 42);
+    assert_eq!(
+        model.reduce(&next.state, &add, &Value::Null).unwrap_err(),
+        ModelError::Domain(DomainError::new("REDUCER_ERROR", "duplicate entry id"))
+    );
+}
+
+#[test]
+#[ignore = "build the board_model Wasm example first"]
+fn a_versioned_guest_validates_nested_types_dispatches_and_upgrades() {
+    let bytes = fs::read(
+        target("PH_GUEST_TARGET").join("wasm32-unknown-unknown/release/examples/board_model.wasm"),
+    )
+    .unwrap();
+    let mut registry = ph_model::Registry::new();
+    registry
+        .register_all(ph_model_wasm::load_all(&bytes).unwrap())
+        .unwrap();
+    let old = registry.get("lab/board", 1).unwrap();
+    let new = registry.get("lab/board", 2).unwrap();
+    assert_eq!(old.definition(), new.definition());
+    let state = json!({"global":{"title":"Preserve"},"local":{},"document":{"version":1}});
+    let next = registry.migrate(old.id(), 1, 2, &state).unwrap();
+    assert_eq!(
+        next["global"],
+        json!({"title":"Preserve","items":[],"budget":0.0,"history":[]})
+    );
+    assert_eq!(next["local"], json!({"selected":null,"filters":[]}));
+    let mut action = json!({"id":"op-1","type":"ADD_ITEM","scope":"global","input":{"item":{
+        "id":"x","title":" ","status":"PLANNED","dueAt":null
+    }}});
+    assert!(matches!(
+        new.reduce(&next["global"], &action, &Value::Null),
+        Err(ModelError::Invalid(_))
+    ));
+    assert!(matches!(
+        new.validate_input("global", "ADD_ITEM", &action["input"]),
+        Err(ModelError::Invalid(_))
+    ));
+    action["input"]["item"]["title"] = json!("Work");
+    new.validate_input("global", "ADD_ITEM", &action["input"])
+        .unwrap();
+    action["input"]["item"]
+        .as_object_mut()
+        .unwrap()
+        .remove("status");
+    let transition = new.reduce(&next["global"], &action, &Value::Null).unwrap();
+    assert_eq!(transition.state["items"][0]["status"], "PLANNED");
+    assert_eq!(
+        transition.state["history"],
+        json!([{"__typename":"ItemAdded","source":"op-1","item":"x"}])
+    );
+    let mut invalid = transition.state.clone();
+    invalid["items"][0]["title"] = json!(" ");
+    assert!(!new.accepts_scalar("ItemTitle", &json!(" ")).unwrap());
+    assert!(matches!(
+        new.validate("global", &invalid),
+        Err(ModelError::Invalid(_))
+    ));
+    assert_eq!(
+        transition.dispatches,
+        vec![
+            json!({"type":"CREATE_CHILD_DOCUMENT","input":{"id":"x","documentType":"lab/sprint"}})
+        ]
+    );
+    let select = json!({"type":"SELECT_ITEM","scope":"local","input":{"id":"x"}});
+    let local = new.reduce(&next["local"], &select, &Value::Null).unwrap();
+    assert_eq!(local.state["selected"], "x");
+}

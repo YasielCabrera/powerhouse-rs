@@ -1,0 +1,56 @@
+# @PROJECT@
+
+This app uses one Rust code-first note model for a desktop editor, a Switchboard node and a Wasm package. The generated Cargo manifest points to the Powerhouse checkout used at creation time. Change those dependency paths together if you move it.
+
+## Start locally
+
+Run `cargo test --all-features` and `cargo run -- "First draft"`. A second run uses the same note. Then run `cargo run --features desktop --bin desktop`. The desktop app shares the `.notes` database with the example. Run them one at a time. Create a drive, open it, and create a Note inside it to share it.
+
+For the server run `cargo run --features server --bin switchboard`. It listens on loopback with a separate `.server` directory. Open [GraphiQL](http://127.0.0.1:4001/graphql) and run `{ noteStats { count pinned } }`. Inspect the schema for generated note queries and mutations. Connect from the desktop sync settings using `http://127.0.0.1:4001/graphql/r` and the drive ID. Stop with Ctrl+C. Configure authentication and public origins before exposing a server to a network.
+
+## Add a module
+
+```sh
+ph generate model task
+ph generate editor task --model task
+ph generate subgraph task-stats --model task
+ph generate processor task-index --model task
+cargo test --all-features
+```
+
+Each command adds working code to the matching directory in `src` and refreshes the `mod.rs` index there. The binaries install every indexed module, so the desktop app and the server include it in the next build. Existing files are never overwritten. After you delete or rename a module by hand, run `ph generate index`.
+
+## Change the application
+
+In the native editor, **Count notes** queries `NoteStats` on the open local database, even offline. The standalone server uses the same resolver. The editor schedules the request on the background runtime and asks egui to repaint once it has the result.
+
+- In `src/models/note.rs` add fields and declare typed operations. Once history is shared, retain the old version and supply an upgrade.
+- Add behavior examples to `cases/note.json`. The Rust tests check every state transition. The Powerhouse `contracts/models.mjs` runner accepts that same file and the Wasm build.
+- In `src/editors/note.rs` edit the UI. Send an action to change the document.
+- In `web/src/lib.rs` edit the Yew component for Connect. The component receives the current note and a signed dispatcher. Styles live in `web/style.css`.
+- In `src/subgraphs/notes.rs` add queries using the caller's request context.
+- Run `rustup target add wasm32-unknown-unknown` and `cargo build --release --lib --no-default-features --target wasm32-unknown-unknown` to create `target/wasm32-unknown-unknown/release/@CRATE@.wasm`. A JavaScript host can load this guest with the SDK's `ph-model-wasm/js` adapter.
+- Back up each application key separately from exported documents. Keep both runtime directories private.
+
+## Run in a browser
+
+Install the SDK’s Node dependencies, the `wasm32-unknown-unknown` target and the matching `wasm-bindgen-cli`. Set `PH_TS_SOURCE` to the prepared TypeScript checkout containing Connect. Run these commands from this project after `cargo test` has created the lockfile.
+
+```sh
+ph connect build . -o site.zip
+PH_CONNECT_BUNDLE=site.zip cargo run --features server --bin switchboard
+```
+
+Open the root URL to create a local drive and note. To share an existing drive on this server, set `connect.drives.defaultDrives` in `powerhouse.config.json` to `[{"url":"${origin}/d/DRIVE_ID"}]` with the desired ID and build a fresh ZIP. Keep `${origin}` literal. The CLI compiles the model and editor separately. The model runs without host imports and the editor needs browser APIs.
+
+## Distribute the model
+
+With the SDK's `ph` executable on your path, run this after the Wasm build.
+
+```sh
+ph package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
+  dist/notes --name @PROJECT@ --version 0.1.0 --case cases/note.json
+npm pack ./dist/notes
+```
+
+Use `NoteV1` from `@PROJECT@/document-models` in TypeScript. The TypeScript consumer needs the runtime peers listed in the generated package. The Rust host loads `dist/notes/powerhouse.json`. Keep the output directory immutable and select a new path for the next release.

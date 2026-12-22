@@ -1,0 +1,222 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "sprint-1",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "lab/sprint",
+        "version": 1
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "",
+          "tasks": []
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "SET_GOAL",
+        "input": {
+          "goal": "Release • 東京"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "Release • 東京",
+          "tasks": []
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "SET_GOAL",
+        "input": {
+          "goal": 12
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "Release • 東京",
+          "tasks": []
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "invalid"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_TASK",
+        "input": {
+          "id": "task-a",
+          "title": "Cut 1.0"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "Release • 東京",
+          "tasks": [
+            {
+              "id": "task-a",
+              "title": "Cut 1.0",
+              "done": false
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_TASK",
+        "input": {
+          "id": "task-a",
+          "title": "Cut 1.0"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "Release • 東京",
+          "tasks": [
+            {
+              "id": "task-a",
+              "title": "Cut 1.0",
+              "done": false
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "DUPLICATE_TASK"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "COMPLETE_TASK",
+        "input": {
+          "id": "absent"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "Release • 東京",
+          "tasks": [
+            {
+              "id": "task-a",
+              "title": "Cut 1.0",
+              "done": false
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "MISSING_TASK"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "COMPLETE_TASK",
+        "input": {
+          "id": "task-a"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "Release • 東京",
+          "tasks": [
+            {
+              "id": "task-a",
+              "title": "Cut 1.0",
+              "done": true
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "RENAME_SPRINT",
+        "input": {
+          "name": "Q4"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "Q4",
+          "goal": "Release • 東京",
+          "tasks": [
+            {
+              "id": "task-a",
+              "title": "Cut 1.0",
+              "done": true
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "lab/sprint",
+        "version": 1
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "name": "",
+          "goal": "",
+          "tasks": []
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+//! Runtime-composed GraphQL schemas for Reactor and application subgraphs.
+/// Snapshot of the public schema served by the reference Reactor subgraph.
+pub const REACTOR_SDL: &str = include_str!("../schema/reactor.graphql");
+pub const INSPECTION_SDL: &str = concat!(
+    "scalar JSONObject\n",
+    include_str!("../schema/inspection.graphql")
+);
+pub const INSPECTION_ADMIN_SDL: &str = include_str!("../schema/inspection-admin.graphql");
+pub const PACKAGES_SDL: &str = include_str!("../schema/packages.graphql");
+
+mod access;
+mod administration;
+mod clients;
+mod discovery;
+mod drives;
+mod engine;
+pub mod gate;
+mod http;
+mod models;
+mod paths;
+mod reactor;
+mod unions;
+pub use access::{Host, Identity, PackageService, RequestContext};
+pub use administration::{AuthGraph, SystemGraph};
+pub use anyhow::Result;
+pub use async_graphql::{Request, Response};
+pub use async_trait::async_trait;
+pub use drives::DriveGraph;
+pub use engine::{Api, ApiBuilder, Events, FieldRequest, GraphChange, Subgraph, WeakApi};
+pub use http::{Server, router, serve, serve_router};
+pub use models::ModelGraph;
+pub use ph_sdk as sdk;
+pub use reactor::ReactorGraph;
+pub use serde_json::{Value, json};

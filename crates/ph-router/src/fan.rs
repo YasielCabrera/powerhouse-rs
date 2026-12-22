@@ -1,0 +1,237 @@
+use crate::{
+    Backend, Changes, DocumentKey, Error, Failure, Filter, Request, Result, Router, Value, cap,
+    client::DOCUMENT, json,
+};
+use anyhow::{Context, ensure};
+use futures::{StreamExt, stream};
+use lru::LruCache;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+const PREFIX: &str = "router:v1:";
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Cursor {
+    pub backend: String,
+    pub cursor: String,
+}
+pub fn encode_cursor(items: &[Cursor]) -> Result<String> {
+    Ok(format!("{PREFIX}{}", serde_json::to_string(items)?))
+}
+pub fn decode_cursor(s: &str) -> Result<Vec<Cursor>> {
+    ensure!(s.len() <= 1024 * 1024, Error::InvalidCursor);
+    let cursors: Vec<Cursor> =
+        serde_json::from_str(s.strip_prefix(PREFIX).context(Error::InvalidCursor)?)
+            .map_err(|_| Error::InvalidCursor)?;
+    let mut names = BTreeSet::new();
+    ensure!(
+        !cursors.is_empty()
+            && cursors
+                .iter()
+                .all(|c| !c.backend.is_empty() && names.insert(&c.backend)),
+        Error::InvalidCursor
+    );
+    Ok(cursors)
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Strict,
+    Tolerant,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub results: Vec<Value>,
+    pub next_cursor: Option<String>,
+    pub failures: Vec<Failure>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendPage {
+    items: Vec<Value>,
+    has_next_page: bool,
+    cursor: Option<String>,
+}
+fn filter_args(f: &Filter) -> Value {
+    json!({"search":{"type":f.document_type,"parentId":f.parent_id},"view":{"branch":f.branch.as_deref().unwrap_or("main"),"scopes":f.scopes}})
+}
+
+impl Router {
+    fn participants(&self, cursor: Option<&str>) -> Result<Vec<Cursor>> {
+        match cursor.filter(|s| !s.is_empty()) {
+            None => Ok(self
+                .backends
+                .iter()
+                .map(|b| Cursor {
+                    backend: b.name.clone(),
+                    cursor: String::new(),
+                })
+                .collect()),
+            Some(s) if !s.starts_with(PREFIX) && self.backends.len() == 1 => Ok(vec![Cursor {
+                backend: self.primary().name.clone(),
+                cursor: s.to_owned(),
+            }]),
+            Some(s) => decode_cursor(s),
+        }
+    }
+    async fn page_for(
+        &self,
+        c: &Cursor,
+        query: &Request,
+        limit: u32,
+    ) -> Result<(&Backend, BackendPage)> {
+        let b = self.backend(&c.backend)?;
+        let mut query = query.clone();
+        query.variables["paging"] = json!({"cursor":c.cursor,"limit":limit});
+        let reply = tokio::time::timeout(self.options.probe_timeout, b.execute(&query))
+            .await
+            .context("read timeout")??;
+        let page: BackendPage = serde_json::from_value(reply)?;
+        ensure!(
+            !page.has_next_page
+                || page
+                    .cursor
+                    .as_deref()
+                    .is_some_and(|k| !k.is_empty() && k != c.cursor),
+            "backend returned a non-advancing cursor"
+        );
+        Ok((b, page))
+    }
+    async fn merge(
+        &self,
+        request: Request,
+        branch: &str,
+        limit: u32,
+        cursor: Option<&str>,
+        mode: Mode,
+    ) -> Result<Page> {
+        ensure!((1..=10_000).contains(&limit), "invalid page limit");
+        let who = self.participants(cursor)?;
+        let responses = stream::iter(who.iter())
+            .map(|c| self.page_for(c, &request, limit))
+            .buffered(self.backends.len())
+            .collect::<Vec<_>>()
+            .await;
+        let mut next = vec![];
+        let mut results = vec![];
+        let mut seen = BTreeMap::new();
+        let mut failures = vec![];
+        let mut answers = 0;
+        for (cursor, result) in who.into_iter().zip(responses) {
+            let (backend, page) = match result {
+                Ok(r) => r,
+                Err(err) => {
+                    failures.push(Failure {
+                        backend: cursor.backend,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            answers += 1;
+            for item in page.items {
+                if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                    let key = DocumentKey::new(id, branch);
+                    if let Some(&i) = seen.get(id) {
+                        if self.cached(&key).is_some_and(|b| b.name == backend.name) {
+                            results[i] = item;
+                        }
+                        continue;
+                    }
+                    seen.insert(id.to_owned(), results.len());
+                    if request.field == "findDocuments" && self.cached(&key).is_none() {
+                        self.remember(&key, backend);
+                    }
+                }
+                results.push(item);
+            }
+            if let Some(value) = page.cursor.filter(|s| page.has_next_page && !s.is_empty()) {
+                next.push(Cursor {
+                    backend: backend.name.clone(),
+                    cursor: value,
+                });
+            }
+        }
+        if !failures.is_empty() && (mode == Mode::Strict || answers == 0) {
+            return Err(Error::Partial(failures).into());
+        }
+        Ok(Page {
+            results,
+            next_cursor: if next.is_empty() {
+                None
+            } else {
+                Some(encode_cursor(&next)?)
+            },
+            failures,
+        })
+    }
+    /// Like the TypeScript router, limit applies per participating backend.
+    pub async fn find(
+        &self,
+        filter: &Filter,
+        limit: u32,
+        cursor: Option<&str>,
+        mode: Mode,
+    ) -> Result<Page> {
+        ensure!(
+            !filter.include_deleted,
+            "GraphQL find does not return deleted documents"
+        );
+        let query = format!(
+            "query Find($search:SearchFilterInput,$view:ViewFilterInput,$paging:PagingInput){{findDocuments(search:$search,view:$view,paging:$paging){{items{{{DOCUMENT}}}hasNextPage cursor}}}}"
+        );
+        self.merge(
+            Request::new("findDocuments", query, filter_args(filter)),
+            filter.branch.as_deref().unwrap_or("main"),
+            limit,
+            cursor,
+            mode,
+        )
+        .await
+    }
+    pub async fn models(
+        &self,
+        namespace: Option<&str>,
+        limit: u32,
+        cursor: Option<&str>,
+        mode: Mode,
+    ) -> Result<Page> {
+        let query = "query Models($ns:String,$paging:PagingInput){documentModels(namespace:$ns,paging:$paging){items{id name namespace version specification}hasNextPage cursor}}";
+        self.merge(
+            Request::new("documentModels", query, json!({"ns":namespace})),
+            "main",
+            limit,
+            cursor,
+            mode,
+        )
+        .await
+    }
+
+    /// Subscriptions remain bound to the original credentials. Stream errors
+    /// are visible so callers know to re-fetch after a disconnect or lag.
+    pub async fn watch(&self, filter: &Filter) -> Result<Changes> {
+        let q = format!(
+            "subscription Watch($search:SearchFilterInput,$view:ViewFilterInput){{documentChanges(search:$search,view:$view){{type documents{{{DOCUMENT}}}context{{parentId childId}}}}}}"
+        );
+        let request = Request::new("documentChanges", q, filter_args(filter));
+        let mut sources = vec![];
+        for backend in self.backends.iter() {
+            ensure!(backend.available(), "backend {} down", backend.name);
+            let stream = backend.endpoint.subscribe(&request).await?;
+            let name = backend.name.clone();
+            sources.push(stream.map(move |event| (name.clone(), event)));
+        }
+        let mut events = stream::select_all(sources);
+        let mut seen = LruCache::new(cap(self.options.subscription_capacity)?);
+        Ok(Box::pin(async_stream::try_stream! {
+            while let Some((source,event))=events.next().await {
+                let event=event.with_context(||format!("subscription failed on {source}"))?;
+                let id=Sha256::digest(serde_json::to_vec(&event)?);
+                if seen.get(&id).is_some_and(|s:&String|s!=&source){continue}
+                seen.put(id,source.clone());
+                yield json!({"backend":source,"event":event});
+            }
+        }))
+    }
+}

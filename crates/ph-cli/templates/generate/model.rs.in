@@ -1,0 +1,37 @@
+use ph_model::{DomainError, Model, ModelBuilder, ModelType, Result};
+use serde::{Deserialize, Serialize};
+
+pub const TYPE: &str = "@TYPE@";
+
+#[derive(Default, Serialize, Deserialize, ModelType)]
+pub struct @NAME@ {
+    pub title: String,
+}
+
+#[derive(Serialize, Deserialize, ModelType)]
+pub struct SetTitle {
+    pub title: String,
+}
+
+pub fn model() -> Result<Model> {
+    ModelBuilder::new(TYPE, "@NAME@", 1, @NAME@::default())
+        .description("@TITLE@")
+        .global::<SetTitle>("content", "setTitle", |state, input, _| {
+            if input.title.trim().is_empty() {
+                return Err(DomainError::new("EMPTY_TITLE", "EmptyTitle"));
+            }
+            state.title = input.title;
+            Ok(())
+        })
+        .error("setTitle", "EmptyTitle", "EMPTY_TITLE")
+        .build()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn portable_cases() -> Result<()> {
+    let mut registry = ph_model::Registry::new();
+    registry.register(model()?)?;
+    ph_model::cases::verify(&registry, include_bytes!("../../cases/@FILE@.json"))?;
+    Ok(())
+}

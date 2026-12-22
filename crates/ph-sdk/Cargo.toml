@@ -1,0 +1,31 @@
+[package]
+name = "ph-sdk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ph-store = {path="../ph-store"}
+serde_json_canonicalizer.workspace = true
+hex.workspace = true
+sha2.workspace = true
+anyhow.workspace = true
+async-stream.workspace = true
+futures.workspace = true
+ph-wire = { path = "../ph-wire" }
+ph-reactor = { path = "../ph-reactor" }
+ph-model = { path = "../ph-model", features=["binding"] }
+ph-drive = { path = "../ph-drive" }
+ph-policy = { path = "../ph-policy" }
+ph-system-models = { path = "../ph-system-models" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+tokio = { version = "1", features = ["sync", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio.workspace = true
+ph-examples = { path = "../ph-examples" }

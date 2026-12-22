@@ -1,0 +1,326 @@
+//! Host-core v2 run records. A record is an observation, never permission to
+//! signal a PID. A native host can also receive a stop through its own lease.
+use super::{Export, Value};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Reactor,
+    Compound,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Member {
+    pub host: String,
+    pub runner_module: String,
+    pub kind: Kind,
+    pub verb: String,
+    pub outputs: serde_json::Map<String, Value>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Record {
+    pub version: u8,
+    pub host: String,
+    pub project_name: String,
+    pub kind: Kind,
+    pub verb: String,
+    pub pid: u32,
+    pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<serde_json::Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<BTreeMap<String, Member>>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+fn valid(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+impl Record {
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() <= 8 * 1024 * 1024, "record exceeds 8 MiB");
+        let r: Self = serde_json::from_slice(bytes)?;
+        ensure!(
+            r.version == 2 && valid(&r.host) && !r.verb.is_empty() && r.pid != 0,
+            "invalid v2 host record"
+        );
+        for v in r.members.iter().flat_map(|m| m.values()) {
+            ensure!(
+                !v.runner_module.is_empty() && !v.host.is_empty() && !v.verb.is_empty(),
+                "invalid v2 host member"
+            );
+        }
+        Ok(r)
+    }
+    fn session(&self) -> Option<Uuid> {
+        self.extra.get("rustSession")?.as_str()?.parse().ok()
+    }
+    pub fn live(&self) -> bool {
+        let pid = Pid::from_u32(self.pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let Some(process) = system.process(pid) else {
+            return false;
+        };
+        // Same five-second rounding allowance as host-core's PID reuse probe.
+        ph_wire::parse_millis(&self.started_at).is_ok_and(|ms| {
+            process.start_time().saturating_mul(1000) <= ms.saturating_add(5000).max(0) as u64
+        })
+    }
+    pub fn status(&self, project: &str) -> &'static str {
+        if !self.live() {
+            "stale"
+        } else if self.project_name != project {
+            "foreign"
+        } else {
+            "live"
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Records {
+    dir: PathBuf,
+    project: String,
+}
+impl Records {
+    /// Pass the project root or PH_USER_DATA_DIR. Both contain a .ph tree.
+    pub fn new(base: &Path, project: &str) -> Self {
+        Self {
+            dir: base.join(".ph/run"),
+            project: project.to_owned(),
+        }
+    }
+    fn path(&self, name: &str) -> Result<PathBuf> {
+        ensure!(valid(name), "invalid host name");
+        Ok(self.dir.join(format!("{name}.json")))
+    }
+    pub fn get(&self, name: &str) -> Result<Option<Record>> {
+        let path = self.path(name)?;
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(m) => ensure!(
+                m.is_file() && m.len() <= 8 * 1024 * 1024,
+                "unsafe run record"
+            ),
+        }
+        let r = Record::read(&fs::read(path)?)?;
+        ensure!(r.host == name, "host name mismatch");
+        Ok(Some(r))
+    }
+    pub fn list(&self) -> Result<BTreeMap<String, Value>> {
+        let mut entries = BTreeMap::new();
+        if !self.dir.try_exists()? {
+            return Ok(entries);
+        }
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            if let Some(host) = name.to_str().and_then(|s| s.strip_suffix(".json"))
+                && let Ok(Some(r)) = self.get(host)
+            {
+                entries.insert(
+                    host.to_owned(),
+                    json!({"status":r.status(&self.project),"record":r}),
+                );
+            }
+        }
+        Ok(entries)
+    }
+    /// Take a process lock before preparing the server or running seeders.
+    pub fn claim(&self, name: &str) -> Result<Lease> {
+        self.path(name)?;
+        fs::create_dir_all(&self.dir)?;
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join(format!(".{name}.lock")))?;
+        file.try_lock()
+            .context("host already starting or running")?;
+        if let Some(r) = self.get(name)? {
+            ensure!(r.project_name == self.project, "foreign run record");
+            ensure!(!r.live(), "host already running");
+        }
+        Ok(Lease {
+            records: self.clone(),
+            name: name.to_owned(),
+            session: Uuid::new_v4(),
+            _lock: file,
+            published: false,
+        })
+    }
+    fn stop_file(&self, name: &str, session: Uuid) -> PathBuf {
+        self.dir.join(format!(".{name}.{session}.stop"))
+    }
+    /// Only address the exact native launch. A delayed request cannot
+    /// affect a later instance or an unrelated process using the same PID.
+    pub async fn stop(&self, name: &str, timeout: Duration) -> Result<Value> {
+        let r = self.get(name)?.context("host is not running")?;
+        ensure!(r.project_name == self.project, "foreign run record");
+        let session = r.session().context("use the owning host's stop command")?;
+        ensure!(r.live(), "stale run record");
+        let flag = self.stop_file(name, session);
+        match File::create_new(&flag) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        let done = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.get(name)?.and_then(|r| r.session()) != Some(session) {
+                let _ = fs::remove_file(&flag);
+                return Ok(json!({"host":name,"status":"stopped","pid":r.pid}));
+            }
+            if tokio::time::Instant::now() >= done {
+                bail!("host has not finished draining");
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+}
+pub struct Lease {
+    records: Records,
+    name: String,
+    session: Uuid,
+    _lock: File,
+    published: bool,
+}
+impl Lease {
+    /// Publish only after every advertised service is listening.
+    pub fn publish(
+        &mut self,
+        export: &Export,
+        server: Option<&Value>,
+        browser: Option<&Value>,
+    ) -> Result<Record> {
+        self.publish_host(export, server, browser, false)
+    }
+
+    /// The desktop dev verb owns a window while its member services
+    /// continue to run under the ordinary headless verb.
+    pub fn publish_host(
+        &mut self,
+        export: &Export,
+        server: Option<&Value>,
+        browser: Option<&Value>,
+        desktop: bool,
+    ) -> Result<Record> {
+        ensure!(
+            !self.published
+                && self.name == export.host.name
+                && self.records.project == export.project.name,
+            "run record owner mismatch"
+        );
+        let mut active = BTreeMap::new();
+        for (key, host, member) in export.members()? {
+            let module = member.module()?;
+            let data = match module {
+                "@powerhousedao/ph-cli/runners/switchboard" => server,
+                "@powerhousedao/ph-cli/runners/connect" => browser,
+                _ => bail!("unsupported runner {module}"),
+            }
+            .and_then(Value::as_object)
+            .context("missing service output")?;
+            active.insert(
+                key,
+                Member {
+                    host,
+                    runner_module: module.into(),
+                    kind: Kind::Reactor,
+                    verb: "run".into(),
+                    outputs: data.clone(),
+                },
+            );
+        }
+        let (kind, outputs, members) = if export.host.children.is_some() {
+            (Kind::Compound, None, Some(active))
+        } else {
+            (
+                Kind::Reactor,
+                Some(active.into_values().next().context("empty host")?.outputs),
+                None,
+            )
+        };
+        let record = Record {
+            version: 2,
+            host: self.name.clone(),
+            project_name: self.records.project.clone(),
+            kind,
+            verb: if desktop { "dev" } else { "run" }.into(),
+            pid: std::process::id(),
+            started_at: ph_wire::timestamp(),
+            outputs,
+            members,
+            extra: [("rustSession".to_owned(), json!(self.session.to_string()))]
+                .into_iter()
+                .collect(),
+        };
+        let path = self.records.path(&self.name)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.records.dir)?;
+        serde_json::to_writer(&mut tmp, &record)?;
+        writeln!(tmp)?;
+        tmp.as_file().sync_all()?;
+        if let Some(existing) = self.records.get(&self.name)? {
+            ensure!(
+                existing.project_name == self.records.project && !existing.live(),
+                "host ownership changed during startup"
+            );
+            if let Some(old) = existing.session() {
+                let _ = fs::remove_file(self.records.stop_file(&self.name, old));
+            }
+            tmp.persist(path)?;
+        } else {
+            tmp.persist_noclobber(path)?;
+        }
+        self.published = true;
+        Ok(record)
+    }
+    pub async fn requested(&self) {
+        let path = self.records.stop_file(&self.name, self.session);
+        loop {
+            if path.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.published
+            && let Ok(Some(current)) = self.records.get(&self.name)
+            && current.session() == Some(self.session)
+            && current.pid == std::process::id()
+            && let Ok(path) = self.records.path(&self.name)
+        {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(self.records.stop_file(&self.name, self.session));
+    }
+}

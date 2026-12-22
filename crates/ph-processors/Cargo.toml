@@ -1,0 +1,26 @@
+[package]
+name = "ph-processors"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+ph-sdk = { path = "../ph-sdk" }
+ph-store = { path = "../ph-store" }
+ph-wire = { path = "../ph-wire" }
+ph-drive = { path = "../ph-drive" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+web-time = "1"
+tokio = {version="1",features=["sync","macros","rt"]}
+
+[target.'cfg(not(target_arch="wasm32"))'.dependencies]
+tokio = {version="1",features=["time"]}
+
+[target.'cfg(target_arch="wasm32")'.dependencies]
+gloo-timers = {version="0.3",features=["futures"]}

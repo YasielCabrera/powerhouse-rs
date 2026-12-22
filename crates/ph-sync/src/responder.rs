@@ -1,0 +1,146 @@
+use crate::{Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport};
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use ph_reactor::Subject;
+use ph_store::Commit;
+use serde_json::json;
+
+#[derive(Clone)]
+pub struct LocalPeer {
+    pub manager: SyncManager,
+    pub subject: Subject,
+}
+#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl Transport for LocalPeer {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.manager.touch(&self.subject, input).await
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+        self.manager
+            .push(&self.subject, &envelopes, revision.as_deref())
+            .await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        self.manager.poll(&self.subject, input).await
+    }
+}
+impl SyncManager {
+    pub fn peer(&self, subject: Subject) -> LocalPeer {
+        LocalPeer {
+            manager: self.clone(),
+            subject,
+        }
+    }
+    fn authorize(&self, ch: &Channel, subject: &Subject) -> Result<()> {
+        ensure!(self.access.read(subject, &ch.drive), "Forbidden");
+        ensure!(ch.owner == *subject, "ChannelOwnerMismatchError");
+        Ok(())
+    }
+    pub async fn touch(&self, subject: &Subject, input: Touch) -> Result<Touched> {
+        let _guard = self.lock(&Role::Serve.key(&input.id)).await;
+        let requested = Channel::new(Role::Serve, &input, subject.clone())?;
+        ensure!(self.access.read(subject, &requested.drive), "Forbidden");
+        let (revision, existing) = self.maybe(Role::Serve, &input.id).await?;
+        if let Some(ch) = &existing {
+            self.authorize(ch, subject)?;
+            ensure!(
+                ch.collection_id == requested.collection_id && ch.filter == requested.filter,
+                "ChannelBindingMismatchError"
+            );
+        }
+        let mut channel = existing.unwrap_or(requested);
+        channel.revision = revision;
+        channel.negotiate(input.manifest)?;
+        self.save(&mut channel, Commit::default()).await?;
+        self.resume_inbox(&mut channel).await?;
+        Ok(Touched {
+            success: true,
+            ack_ordinal: channel.progress.processed,
+            manifest: Some(self.manifest().clone()),
+        })
+    }
+    pub async fn push(
+        &self,
+        subject: &Subject,
+        envelopes: &[Envelope],
+        peer_manifest_revision: Option<&str>,
+    ) -> Result<bool> {
+        let id = &envelopes
+            .first()
+            .context("EmptyEnvelopesError")?
+            .channel_meta
+            .id;
+        let _guard = self.lock(&Role::Serve.key(id)).await;
+        let mut channel = self.load(Role::Serve, id).await?;
+        self.authorize(&channel, subject)?;
+        ensure!(
+            peer_manifest_revision == Some(&self.manifest().revision),
+            "PEER_PROTOCOL_UNSUPPORTED: re-touch required"
+        );
+        self.accept_page(&mut channel, envelopes).await?;
+        Ok(true)
+    }
+    pub async fn poll(&self, subject: &Subject, input: Poll) -> Result<Page> {
+        let _guard = self.lock(&Role::Serve.key(&input.channel_id)).await;
+        let mut channel = self.load(Role::Serve, &input.channel_id).await?;
+        self.authorize(&channel, subject)?;
+        ensure!(
+            input.outbox_latest >= input.outbox_ack,
+            "processed position exceeds received position"
+        );
+        let mut result = Page {
+            envelopes: vec![],
+            ack_ordinal: channel.progress.processed,
+            has_more: false,
+            manifest_revision: Some(self.manifest().revision.clone()),
+            peer_manifest_revision: channel.peer.as_ref().map(|m| m.revision.clone()),
+            dead_letters: vec![],
+        };
+        if input.manifest_revision != result.peer_manifest_revision {
+            // A stale request can learn both revisions, never advance mail.
+            return Ok(result);
+        }
+        channel.ack(input.outbox_ack)?;
+        channel.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
+        for refusal in input.refusals.into_iter().flatten().take(128) {
+            if refusal.kind.as_deref() == Some("marker") {
+                if refusal.branch == "main"
+                    && (channel.marker_acks.remove(&refusal.document_id).is_some()
+                        || channel
+                            .outbox
+                            .iter()
+                            .any(|p| p.marker && p.id == refusal.document_id))
+                {
+                    channel.marker_refusals.insert(refusal.document_id);
+                }
+                continue;
+            }
+            if refusal.branch == channel.filter.branch
+                && (channel.visible.contains_key(&refusal.document_id)
+                    || channel.holds.contains_key(&refusal.document_id))
+            {
+                channel.refused.insert(refusal.document_id);
+            }
+        }
+        for letter in &channel.dead_letters {
+            if self.access.read(subject, &letter.document_id)
+                && (letter.error_type == "MARKER_REFUSED"
+                    || !self
+                        .reactor
+                        .view(subject.clone())
+                        .access(&ph_wire::DocumentKey::new(
+                            &letter.document_id,
+                            &letter.branch,
+                        ))
+                        .await?
+                        .is_empty())
+            {
+                result.dead_letters.push(json!(letter));
+            }
+        }
+        (result.envelopes, result.has_more) = self.outgoing(&mut channel).await?;
+        self.save(&mut channel, Commit::default()).await?;
+        Ok(result)
+    }
+}

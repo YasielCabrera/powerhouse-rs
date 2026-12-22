@@ -1,0 +1,179 @@
+use anyhow::Result;
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+    routing::get,
+};
+use ph_connect::{Bundle, mount, pack};
+use std::fs;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn serve_exact_assets_and_html_routes_while_preserving_the_api() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("site");
+    fs::create_dir_all(dir.join("__reactor_worker__"))?;
+    fs::write(dir.join("index.html"), "Connect shell")?;
+    fs::write(dir.join("__reactor_worker__/runtime.wasm"), "wasm")?;
+    fs::write(dir.join("powerhouse.config.json"), r#"{"connect":{}}"#)?;
+    let path = temp.path().join("one.zip");
+    let inventory = pack(&dir, &path)?;
+    assert_eq!(inventory.files, 3);
+    assert_eq!(
+        inventory.sha256,
+        pack(&dir, &temp.path().join("two.zip"))?.sha256
+    );
+    assert!(pack(&dir, &path).is_err());
+    assert!(Bundle::open(&path, Some("invalid")).is_err());
+    let bundle = Bundle::open(&path, Some(&inventory.sha256))?;
+    fs::remove_file(&path)?;
+    let api = Router::new()
+        .route("/", get(|| async { "Explorer" }))
+        .route("/d/{id}", get(|| async { "Discovery" }))
+        .route("/graphql", get(|| async { "GraphiQL" }));
+    let app = mount(api, bundle);
+    let request = |path: &str, accept: &str| {
+        app.clone().oneshot(
+            Request::get(path)
+                .header(header::ACCEPT, accept)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for (url, accept, text) in [
+        ("/", "*/*", "Connect shell"),
+        ("/d/demo", "application/json", "Discovery"),
+        ("/d/demo", "text/html;q=0,application/json", "Discovery"),
+        ("/d/demo", "text/html", "Connect shell"),
+        ("/d/demo/document?theme=dark", "text/html", "Connect shell"),
+        ("/graphql", "text/html", "GraphiQL"),
+        ("/settings", "text/html", "Connect shell"),
+    ] {
+        let reply = request(url, accept).await?;
+        assert_eq!(reply.status(), StatusCode::OK, "{url}");
+        assert_eq!(
+            axum::body::to_bytes(reply.into_body(), 100).await?,
+            text,
+            "{url}"
+        );
+    }
+    for path in [
+        "/graphql/missing",
+        "/__reactor_worker__/secret",
+        "/secret.js",
+        "/api/not-found",
+        "/attachments/example",
+        "/.env",
+    ] {
+        assert_eq!(
+            request(path, "text/html").await?.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let uri = "/__reactor_worker__/runtime.wasm?v=1";
+    let asset = request(uri, "*/*").await?;
+    assert_eq!(asset.headers()[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(asset.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let cached = app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header(header::IF_NONE_MATCH, &asset.headers()[header::ETAG])
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        axum::body::to_bytes(cached.into_body(), 1)
+            .await?
+            .is_empty()
+    );
+    let head = app.oneshot(Request::head(uri).body(Body::empty())?).await?;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert!(axum::body::to_bytes(head.into_body(), 1).await?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reject_nonpublic_input_before_publishing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("site.zip");
+    let root = temp.path().join("web");
+    fs::create_dir_all(root.join("api"))?;
+    assert!(pack(&root, &output).is_err());
+    fs::write(root.join("index.html"), "home")?;
+    for path in [
+        ".env",
+        "api/secret.js",
+        "database.db",
+        "app-key.der",
+        "powerhouse.config.json",
+    ] {
+        fs::write(root.join(path), "sensitive")?;
+        assert!(pack(&root, &output).is_err());
+        assert!(!output.exists());
+        fs::remove_file(root.join(path))?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("index.html"), root.join("copy.html"))?;
+        assert!(pack(&root, &output).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()> {
+    use ph_connect::Shell;
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("src");
+    let target = dir.path().join("shell.zip");
+    fs::create_dir(&src)?;
+    for name in [
+        "connect.js",
+        "generic.js",
+        "workbox.js",
+        "style.css",
+        "template.html",
+        "chunk-A2345YMY.js",
+        "asset-BROOM567.woff2",
+        "NOTICE.txt",
+        "LICENSE.txt",
+    ] {
+        fs::write(src.join(name), name)?;
+    }
+    let manifest = serde_json::json!({"format":"ph-connect-shell","license":"AGPL-3.0-only",
+        "schemaVersion":1,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
+    fs::write(src.join("ph-shell.json"), manifest.to_string())?;
+    let record = Shell::pack(&src, &target)?;
+    let batch = Shell::open(&target, Some(&record.sha256))?;
+    assert_eq!(batch.info.version, "1.0.0");
+    let scratch = batch.materialize()?;
+    assert_eq!(
+        fs::read_to_string(scratch.path().join("connect.js"))?,
+        "connect.js"
+    );
+    assert!(Shell::open(&target, Some(&"b".repeat(64))).is_err());
+    assert!(Bundle::open(&target, None).is_err());
+    let invalid = dir.path().join("invalid.zip");
+    fs::create_dir(src.join("nested"))?;
+    for name in [
+        "index.html",
+        "powerhouse.config.json",
+        "server.key",
+        "app.js",
+        "nested/connect.js",
+    ] {
+        fs::write(src.join(name), "private")?;
+        assert!(Shell::pack(&src, &invalid).is_err());
+        assert!(!invalid.exists());
+        fs::remove_file(src.join(name))?;
+    }
+    let mut wrong = manifest;
+    wrong["rpc"] = 3.into();
+    fs::write(src.join("ph-shell.json"), wrong.to_string())?;
+    assert!(Shell::pack(&src, &invalid).is_err());
+    Ok(())
+}

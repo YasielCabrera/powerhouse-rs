@@ -1,0 +1,541 @@
+use super::*;
+use anyhow::bail;
+use ph_reactor::{Action, Admission, Creation, Job, Plan};
+use ph_sdk::{Relationship, WriteHandle};
+use ph_wire::action_from_json;
+
+fn action(value: Value) -> Result<Action> {
+    if value["id"].is_string() && value["timestampUtcMs"].is_string() {
+        return action_from_json(value);
+    }
+    ensure!(
+        value.pointer("/context/signer").is_none(),
+        "InvalidSignatureError"
+    );
+    let mut action = Action::scoped(
+        value["scope"].as_str().unwrap_or("global"),
+        id(&value, &["type"])?,
+        value["input"].clone(),
+    );
+    if let Some(id) = value["id"].as_str() {
+        action.id = id.into()
+    }
+    if let Some(stamp) = value["timestampUtcMs"].as_str() {
+        action.timestamp_utc_ms = stamp.into()
+    }
+    Ok(action)
+}
+pub(super) async fn resolve(
+    ctx: &RequestContext,
+    field: &str,
+    args: &Value,
+    selection: &Value,
+) -> Result<Value> {
+    match field {
+        "touchChannel" => Ok(json!(
+            ctx.host
+                .sync
+                .touch(&ctx.subject, serde_json::from_value(args["input"].clone())?)
+                .await?
+        )),
+        "pushSyncEnvelopes" => {
+            let envelopes: Vec<ph_wire::Envelope> =
+                serde_json::from_value(args["envelopes"].clone())?;
+            Ok(json!(
+                ctx.host
+                    .sync
+                    .push(
+                        &ctx.subject,
+                        &envelopes,
+                        args["peerManifestRevision"].as_str()
+                    )
+                    .await?
+            ))
+        }
+        "createDocument" | "createEmptyDocument" => create(ctx, args).await,
+        "execute" | "executeAsync" | "mutateDocument" | "mutateDocumentAsync" => {
+            let key = key(args, &["documentIdOrSlug", "documentIdentifier"])?;
+            let actions = args["actions"]
+                .as_array()
+                .context("missing actions")?
+                .iter()
+                .cloned()
+                .map(action)
+                .collect::<Result<Vec<_>>>()?;
+            let handle = ctx.submit(&key, actions).await.map_err(|e| {
+                if e.to_string().contains("DOCUMENT_NOT_FOUND")
+                    || e.to_string().contains("DocumentNotFoundError")
+                {
+                    e.context("INTERNAL_SERVER_ERROR: Failed to execute actions")
+                } else {
+                    e
+                }
+            })?;
+            if field == "mutateDocumentAsync" {
+                return Ok(json!(handle.id));
+            }
+            if field == "executeAsync" {
+                let job = ctx.job(&handle.id).await?;
+                return Ok(ph_sdk::graphql_job(&job));
+            }
+            // A reducer rejection is a recorded outcome. The generic
+            // multi-action mutation reads back the document even then.
+            handle
+                .readable()
+                .await
+                .context("INTERNAL_SERVER_ERROR: Failed to execute actions")?;
+            Ok(gql_document(&ctx.require(&handle.key).await?))
+        }
+        "executeBatch" => batch(ctx, args, selection).await,
+        "renameDocument" | "setPreferredEditor" => {
+            let k = key(args, &["documentIdOrSlug", "documentIdentifier"])?;
+            let action = if field == "renameDocument" {
+                Action::new("SET_NAME", json!({"name":args["name"]}))
+            } else {
+                Action::new(
+                    "SET_PREFERRED_EDITOR",
+                    json!({"preferredEditor":args["preferredEditor"]}),
+                )
+            };
+            Ok(gql_document(&ctx.execute(&k, vec![action]).await?))
+        }
+        "addRelationship" | "removeRelationship" | "updateRelationship" | "moveRelationship" => {
+            relationship(ctx, field, args).await
+        }
+        "deleteDocument" | "deleteDocuments" => {
+            let ids = if field == "deleteDocument" {
+                vec![id(args, &["idOrSlug", "identifier"])?.to_owned()]
+            } else {
+                serde_json::from_value(
+                    args.get("idsOrSlugs")
+                        .or_else(|| args.get("identifiers"))
+                        .cloned()
+                        .context("missing document ids")?,
+                )?
+            };
+            ctx.delete(ids, args["propagate"] == "CASCADE").await?;
+            Ok(true.into())
+        }
+        _ => bail!("unknown mutation {field}"),
+    }
+}
+
+async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
+    let parent = args["parentIdOrSlug"]
+        .as_str()
+        .or(args["parentIdentifier"].as_str())
+        .map(DocumentKey::main);
+    let fresh;
+    let doc = if let Some(kind) = args["documentType"].as_str() {
+        fresh = ctx.draft(kind, None, Creation::default())?;
+        &fresh
+    } else {
+        &args["document"]
+    };
+    let header = &doc["header"];
+    ensure!(
+        header.is_object(),
+        "Invalid document: missing or invalid header"
+    );
+    let stream = doc["operations"].as_object();
+    let mut actions = vec![];
+    for rows in stream.into_iter().flat_map(|o| o.values()) {
+        for op in rows.as_array().context("invalid operations")? {
+            actions.push(action_from_json(op["action"].clone())?);
+        }
+    }
+    let created = if actions.iter().any(|a| a.signer_key().is_some()) {
+        // Signed imports retain the original actions and their signatures.
+        // Mixed signed/unsigned lists must fail through normal admission.
+        let key = DocumentKey::new(
+            id(header, &["id"])?,
+            header["branch"].as_str().unwrap_or("main"),
+        );
+        ensure!(
+            actions.first().is_some_and(
+                |a| a.kind == "CREATE_DOCUMENT" && a.input["model"] == header["documentType"]
+            ),
+            "missing CREATE_DOCUMENT"
+        );
+        let link = placement(ctx, parent.as_ref(), header).await?;
+        let job = ctx.submit(&key, actions).await?.readable().await?;
+        job.ensure_applied()?;
+        if let Some((parent, changes)) = link {
+            ctx.execute(&parent, changes).await?;
+        }
+        ctx.require(&key).await?
+    } else {
+        ensure!(
+            doc["state"]["auth"] == ph_policy::default_auth(),
+            "SIGNED_ACTION_REQUIRED"
+        );
+        store_draft(ctx, doc, parent.as_ref()).await?
+    };
+    Ok(gql_document(&created))
+}
+
+// Model-specific and generic creation have the same placement rules.
+async fn placement(
+    ctx: &RequestContext,
+    parent: Option<&DocumentKey>,
+    header: &Value,
+) -> Result<Option<(DocumentKey, Vec<Action>)>> {
+    use ph_sdk::system_models::{DRIVE, document_drive};
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    let doc = ctx.require(parent).await?;
+    let key = doc.key();
+    let child = id(header, &["id"])?;
+    let changes = match doc.header.document_type.as_str() {
+        DRIVE | document_drive::ID => ph_sdk::DriveLayout::read(&doc)?.attach(
+            child,
+            header["name"].as_str().unwrap_or_default(),
+            id(header, &["documentType"])?,
+            None,
+        )?,
+        _ => vec![Relationship::new(&key, child, "child").action("ADD_RELATIONSHIP")],
+    };
+    ensure!(
+        changes
+            .iter()
+            .all(|action| ctx.can_change(&key.document_id, &action.kind)),
+        "FORBIDDEN"
+    );
+    Ok(Some((key, changes)))
+}
+
+pub(crate) async fn store_draft(
+    ctx: &RequestContext,
+    draft: &Value,
+    parent: Option<&DocumentKey>,
+) -> Result<Document> {
+    let child = if let Some((key, changes)) = placement(ctx, parent, &draft["header"]).await? {
+        let (_, mut children) = ctx
+            .link_drafts(&key, changes, std::slice::from_ref(draft))
+            .await?;
+        children.pop().context("missing child receipt")?
+    } else {
+        ctx.create_draft(draft).await?
+    };
+    ctx.require(&child.key).await
+}
+
+async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
+    let kind = id(args, &["relationshipType"])?;
+    let target = ctx
+        .require(&key(args, &["targetIdOrSlug", "targetIdentifier"])?)
+        .await?;
+    if field == "moveRelationship" {
+        let from = ctx
+            .require(&key(
+                args,
+                &["sourceParentIdOrSlug", "sourceParentIdentifier"],
+            )?)
+            .await?;
+        let to = ctx
+            .require(&key(
+                args,
+                &["targetParentIdOrSlug", "targetParentIdentifier"],
+            )?)
+            .await?;
+        ensure!(from.key() != to.key(), "source and destination must differ");
+        let (removed, added) = ctx
+            .move_relationship(&from.key(), &to.key(), &target.key(), kind)
+            .await?;
+        let source = ctx.require(&removed.key).await?;
+        let destination = ctx.require(&added.key).await?;
+        return Ok(json!({"source":gql_document(&source),"target":gql_document(&destination)}));
+    }
+    let source = key(args, &["sourceIdOrSlug", "sourceIdentifier"])?;
+    let mutation = match field {
+        "addRelationship" => "ADD_RELATIONSHIP",
+        "removeRelationship" => "REMOVE_RELATIONSHIP",
+        _ => "UPDATE_RELATIONSHIP",
+    };
+    let result = ctx
+        .relationship(
+            &source,
+            &target.key(),
+            kind,
+            mutation,
+            args.get("metadata").cloned(),
+        )
+        .await?;
+    Ok(gql_document(&ctx.require(&result.key).await?))
+}
+
+impl RequestContext {
+    pub async fn check_actions(&self, key: &DocumentKey, actions: &[Action]) -> Result<()> {
+        let key = self.require(key).await?.key();
+        self.admission(&key, actions).await.map(drop)
+    }
+    /// Resolve both endpoints under the caller, then update inherited access.
+    pub async fn relationship(
+        &self,
+        source: &DocumentKey,
+        target: &DocumentKey,
+        kind: &str,
+        mutation: &str,
+        metadata: Option<Value>,
+    ) -> Result<WriteHandle> {
+        ensure!(
+            source.branch == target.branch,
+            "relationship branch mismatch"
+        );
+        ensure!(
+            matches!(
+                mutation,
+                "ADD_RELATIONSHIP" | "UPDATE_RELATIONSHIP" | "REMOVE_RELATIONSHIP"
+            ),
+            "invalid relationship action"
+        );
+        let source = self.require(source).await?;
+        let target = self.require(target).await?;
+        let mut edge = Relationship::new(&source.key(), &target.header.id, kind);
+        edge.metadata = metadata;
+        let h = self
+            .submit(&source.key(), vec![edge.action(mutation)])
+            .await?;
+        h.readable().await?.ensure_applied()?;
+        Ok(h)
+    }
+    /// Preflight removal before attaching a second parent. The two parent
+    /// streams have separate receipts, just like the TypeScript client.
+    pub async fn move_relationship(
+        &self,
+        from: &DocumentKey,
+        to: &DocumentKey,
+        target: &DocumentKey,
+        kind: &str,
+    ) -> Result<(WriteHandle, WriteHandle)> {
+        ensure!(
+            from.branch == to.branch && to.branch == target.branch,
+            "relationship branch mismatch"
+        );
+        let from = self.require(from).await?;
+        let to = self.require(to).await?;
+        let target = self.require(target).await?;
+        ensure!(from.key() != to.key(), "source and destination must differ");
+        let previous = from
+            .relationships
+            .iter()
+            .find(|e| e.target_id == target.header.id && e.relationship_type == kind)
+            .context("relationship not found")?;
+        let remove =
+            Relationship::new(&from.key(), &target.header.id, kind).action("REMOVE_RELATIONSHIP");
+        self.admission(&from.key(), std::slice::from_ref(&remove))
+            .await?;
+        let added = self
+            .relationship(
+                &to.key(),
+                &target.key(),
+                kind,
+                "ADD_RELATIONSHIP",
+                Some(previous.metadata.clone()),
+            )
+            .await?;
+        let removed = self
+            .relationship(
+                &from.key(),
+                &target.key(),
+                kind,
+                "REMOVE_RELATIONSHIP",
+                None,
+            )
+            .await?;
+        Ok((removed, added))
+    }
+    /// Delete through the same preflight, relationship cleanup and propagation
+    /// rules as a GraphQL request. Each document still has its own job.
+    pub async fn delete(&self, ids: Vec<String>, cascade: bool) -> Result<()> {
+        self.delete_handles(ids, cascade).await.map(drop)
+    }
+    pub async fn delete_handles(
+        &self,
+        ids: Vec<String>,
+        cascade: bool,
+    ) -> Result<Vec<WriteHandle>> {
+        Ok(self.delete_jobs(ids, cascade).await?.0)
+    }
+
+    /// The first group follows the requested root order. The second holds
+    /// descendant deletions and parent cleanup jobs from the same batch.
+    pub async fn delete_jobs(
+        &self,
+        ids: Vec<String>,
+        cascade: bool,
+    ) -> Result<(Vec<WriteHandle>, Vec<WriteHandle>)> {
+        let mut roots = Vec::with_capacity(ids.len());
+        for id in ids {
+            roots.push(self.require(&DocumentKey::main(id)).await?.key());
+        }
+        let mode = if cascade {
+            ph_sdk::Propagation::Cascade
+        } else {
+            ph_sdk::Propagation::Orphan
+        };
+        let plans = ph_sdk::deletion_plan(&self.view, &roots, mode, false).await?;
+        let (deletes, mut related) = delete(self, plans).await?;
+        let mut by_id = std::collections::BTreeMap::new();
+        for h in deletes {
+            by_id.insert(h.key.clone(), h);
+        }
+        let mut handles = vec![];
+        for root in &roots {
+            handles.push(by_id.get(root).context("missing root deletion")?.clone());
+        }
+        for key in roots {
+            by_id.remove(&key);
+        }
+        related.extend(by_id.into_values());
+        Ok((handles, related))
+    }
+    /// Remove a drive subtree after preflighting all branch, file and folder jobs.
+    pub async fn delete_nodes(
+        &self,
+        drive: &DocumentKey,
+        node: &str,
+    ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+        let drive = self.require(drive).await?;
+        ensure!(drive.header.branch == "main", "expected a main drive");
+        let listing = self.drive_listing(&drive.key()).await?;
+        let plans = ph_sdk::removal_plan(&self.view, &drive, &listing, node).await?;
+        let (mut removed, mut updated) = delete(self, plans).await?;
+        let idx = updated
+            .iter()
+            .position(|h| h.key == drive.key())
+            .context("missing drive cleanup job")?;
+        let primary = updated.remove(idx);
+        removed.extend(updated);
+        Ok((primary, removed))
+    }
+
+    pub async fn expand_retractions(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+    ) -> Result<Vec<Vec<Action>>> {
+        let key = self.require(key).await?.key();
+        self.view.expand_retractions(&key, actions).await
+    }
+}
+
+async fn delete(
+    ctx: &RequestContext,
+    plans: Vec<Plan>,
+) -> Result<(Vec<WriteHandle>, Vec<WriteHandle>)> {
+    if plans.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let batch = ctx.submit_batch(plans).await?;
+    for job in batch.wait().await?.values() {
+        job.ensure_applied()?;
+    }
+    let (mut receipts, mut parents) = (vec![], vec![]);
+    for (name, h) in batch.jobs {
+        if name.starts_with("delete:") {
+            receipts.push(h);
+        } else {
+            parents.push(h);
+        }
+    }
+    receipts.reverse();
+    parents.reverse();
+    Ok((receipts, parents))
+}
+
+impl RequestContext {
+    pub async fn submit_batch(&self, plans: Vec<Plan>) -> Result<ph_reactor::Batch> {
+        if plans
+            .iter()
+            .any(|p| p.actions.iter().any(|a| a.kind == "CREATE_DOCUMENT"))
+        {
+            return self.creation_batch(plans).await;
+        }
+        let ctx = self;
+        let mut signed = None;
+        for plan in &plans {
+            let k = ctx
+                .host
+                .reactor
+                .resolve(&DocumentKey::new(
+                    &plan.document_id_or_slug,
+                    plan.branch.as_deref().unwrap_or("main"),
+                ))
+                .await?;
+            let is_signed = matches!(
+                ctx.admission(&k, &plan.actions).await?,
+                Admission::Client(_)
+            );
+            ensure!(
+                signed.is_none_or(|s| s == is_signed),
+                "mixed client and server signers"
+            );
+            signed = Some(is_signed);
+        }
+        let admission = if signed == Some(true) {
+            Admission::Client(ctx.subject.clone())
+        } else {
+            Admission::Local
+        };
+        ctx.host.reactor.submit_batch(plans, admission).await
+    }
+}
+
+fn id_lists(selection: &Value) -> usize {
+    selection
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|field| {
+            if field["name"] == "batchJobIds" {
+                1
+            } else {
+                id_lists(&field["selection"])
+            }
+        })
+        .sum()
+}
+
+async fn batch(ctx: &RequestContext, args: &Value, selection: &Value) -> Result<Value> {
+    let plans: Vec<Plan> = serde_json::from_value(args["jobs"].clone())?;
+    // The optional list of all job IDs, repeated in every result, can
+    // dwarf a small request. Budget its wire size before admitting a write.
+    // UUIDs use 36 bytes plus quotes and a separator in the JSON array.
+    let copies = id_lists(selection);
+    let ids_bytes = plans
+        .len()
+        .saturating_mul(plans.len())
+        .saturating_mul(39)
+        .saturating_mul(copies);
+    ensure!(
+        ids_bytes <= ctx.host.reactor.config().max_job_bytes,
+        "BAD_USER_INPUT: requested batchJobIds exceeds the job byte limit, omit batchJobIds or use smaller batches"
+    );
+    let batch = ctx.submit_batch(plans).await?;
+    let result = batch.wait().await?;
+    let mut jobs = vec![];
+    for (name, handle) in &batch.jobs {
+        let job: &Job = &result[name];
+        let mut response = job.clone();
+        if job.status.written() {
+            if let Some(visible) = ctx
+                .view
+                .job_for_handle(handle)
+                .await?
+                .filter(|j| ctx.can_read(&j.document_id))
+            {
+                response = visible
+            } else {
+                response.result = None;
+                response.consistency_token.coordinates.clear();
+            }
+        }
+        if copies == 0 {
+            response.meta.batch_job_ids = Default::default();
+        }
+        jobs.push(json!({"key":name,"job":ph_sdk::graphql_job(&response)}));
+    }
+    Ok(json!({"jobs":jobs}))
+}

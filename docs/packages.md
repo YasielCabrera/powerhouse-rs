@@ -1,0 +1,240 @@
+# Use the same models in Rust and TypeScript
+
+A code-first declaration describes data and actions. Its executable supplies the behavior. Install an implementation on each peer before synchronizing. Share signed operations over the network. Keep executable selection in local deployment configuration.
+
+Start in the SDK checkout. The commands below use new output paths. Preserve existing releases and use a fresh path on the next run.
+
+```sh
+npm ci --ignore-scripts
+rustup target add wasm32-unknown-unknown
+cargo build --locked -p ph-cli -p ph-switchboard -p ph-desktop
+export PATH="$PWD/target/debug:$PATH"
+```
+
+| Package author | Consumer | How it runs |
+| --- | --- | --- |
+| TypeScript | Rust | A trusted Node worker imports the package. A compatible self-contained model can instead run inside QuickJS. |
+| Rust | TypeScript | A generated ESM package materializes the Rust declaration with `document-model` and calls the Wasm reducer. |
+| Rust | Rust | Register the model directly or load a reviewed Wasm package with Wasmi. |
+| Another port | Any | Supply an equivalent executable and compare the model cases and signed traces with the [shared contracts](../contracts/README.md). |
+
+## Locate and pin a published package
+
+`ph registry` resolves a project registry, `PH_REGISTRY_URL` or an explicit `--registry URL`. The following example uses a project-specific release stream. Replace the example origin and package names before running it. For a public registry omit `--token-env`. The flag takes the name of a variable that contains a registry token.
+
+```sh
+export PH_REGISTRY_URL=https://registry.example.org
+ph registry --token-env TEAM_REGISTRY_TOKEN search planning --facets
+ph registry --token-env TEAM_REGISTRY_TOKEN lookup team/board
+ph registry --token-env TEAM_REGISTRY_TOKEN info @team/boards
+ph registry --token-env TEAM_REGISTRY_TOKEN lock @team/boards@1.2.0 -o board.lock.json
+ph registry --token-env TEAM_REGISTRY_TOKEN fetch board.lock.json target/board-source
+ph registry --token-env TEAM_REGISTRY_TOKEN outdated board.lock.json
+```
+
+The registry client can also query `whoami`, `pieces`, `piece` and `piece-versions`. Add `--piece` to `lock` for a workflow piece release. Review the origin, version, tarball and integrity in the generated lock. An additional public asset prefix needs `--asset-base URL` and never receives the registry token. For a local tarball use `fetch LOCK DIRECTORY --offline CACHE.tgz`. The [registry test](../interop/registry.mjs) uses a local authenticated registry, a real npm archive, an offline installation and tamper controls.
+
+A successful fetch verifies and extracts the files. It neither installs package dependencies nor runs lifecycle scripts. Review the artifact and prepare its locked dependencies before using it as an import source. The second lock created by `ph package import` describes the compiled model and extension artifacts that the host may actually execute.
+
+## Import a TypeScript model
+
+```sh
+ph package exports ./interop/sprint.ts
+ph package models ./interop/sprint.ts --export Sprint
+ph package import ./interop/sprint.ts target/team-sprint --name @team/sprint
+ph package verify target/team-sprint/powerhouse.json
+ph --no-examples --package target/team-sprint/powerhouse.json cases contracts/models/sprint.json
+```
+
+The native examples include `lab/sprint`, so disable them to exercise the imported implementation. A passing case report here means the TypeScript reducer ran in the Rust host. Start the model on both desktop and server with the same `--package` flag and different data directories.
+
+The importer accepts a source file, directory or installed npm name. For example, substitute a previously installed `@company/project` for the source argument. It understands conditional exports and the standard `./document-models` entry. Use `--select` to narrow discovery. A factory needing arguments can be selected in a recipe. An imported family must expose its historical members and upgrade manifest.
+
+By default the bundler compiles local imports and reports external dependencies. Keep the output under a project that can resolve those dependencies at runtime. Preserve the package manager lockfile and the actual installed dependency tree. The default manifest covers listed artifacts. An unlisted dependency is outside that digest. Review and deploy the complete tree read-only.
+
+## Move a package to another machine
+
+Use `--standalone` to build a directory that includes the npm dependencies needed by the approved model and server extensions. Start with a reviewed `package.json` and `package-lock.json` and populate the local npm cache with `npm ci --ignore-scripts` in that project. Run from the SDK checkout for this example.
+
+```sh
+ph package import ./interop/sprint.ts target/sprint-release \
+  --name @team/sprint --standalone
+ph package verify target/sprint-release/powerhouse.json
+ph --no-examples --package target/sprint-release/powerhouse.json cases contracts/models/sprint.json
+```
+
+Copy **the entire directory**, including hidden files inside `node_modules`, to the same OS and CPU architecture. The receiving host needs a compatible Node runtime and Rust binaries. The project checkout, npm cache and build tools can stay on the build machine. Compare the reported `digest` with the one you recorded independently at release time. You can also pin this value in the runtime's `catalog`. Keep package and manifest files immutable while in use.
+
+The importer detects static bare imports and adds model host dependencies. It invokes npm offline with scripts and bin links disabled. Use `--node-project DIR` to choose a separate runtime dependency project and repeat `--with-dependency NAME` for dynamically loaded dependencies. For example, an extension using the analytics service may need `@powerhousedao/analytics-engine-core` and `luxon`. The attachment client uses `@powerhousedao/reactor-attachments`. A database-backed extension may also need `kysely`, `@powerhousedao/reactor` and `pg` or `@electric-sql/pglite`.
+
+Standalone builds use a registry-only npm lockfile version 2 or 3. Workspace links, lifecycle build steps, unpinned downloads and dynamic dependencies absent from the chosen lockfile require a different build or a prepared application project. Avoid including private registry information in a public artifact. Inspect the output and licenses before redistributing it. Source code runs with the privileges of the Node account.
+
+Format 2 pins the npm metadata and the full installed dependency tree. The host checks paths and file hashes, refuses links and blocks falling back to a parent project's modules through the host loader. Additional files can change Node resolution and also fail verification. This check detects deployment drift. It cannot sandbox a trusted plugin. The [relocation test](../interop/import.mjs) removes the source package, loads the release on a fresh path and checks that changes block startup.
+
+## Generate Rust bindings
+
+```sh
+ph --no-examples --package target/team-sprint/powerhouse.json \
+  bindings lab/sprint --version 1 --output target/sprint.rs
+ph --no-examples --package target/team-sprint/powerhouse.json \
+  bindings lab/sprint --version 1 --output target/sprint.rs --check
+```
+
+In an application, emit the file to `src/sprint.rs` and add `pub mod sprint;`. The generated code expects `ph-sdk`, `serde` with `derive` and `serde_json`. Open a runtime with the same approved package. The following code takes a `&ph_sdk::Client` from that runtime.
+
+```rust
+let doc = sprint::Handle::create(client, ph_sdk::Creation {
+    name: "Launch".into(),
+    ..Default::default()
+}).await?;
+let updated = doc.send(sprint::Command::SetGoal(sprint::input::SetGoalInput {
+    goal: "Ship the desktop editor".into()
+})).await?;
+assert_eq!(updated.global.goal, "Ship the desktop editor");
+```
+
+The generated module contains a state type for each scope, typed inputs and a command enum. `Field::Missing` omits a nullable input, `Field::Null` explicitly clears it, and `Field::Value(x)` supplies a value. A required input with a default uses `Option` so the default can be applied. Numeric `Int` fields use `serde_json::Number`. Custom scalar predicates still run in the active model. Unknown representations use JSON values.
+
+A binding checks the document type, version and digest of its particular specification. A later family member does not invalidate an unchanged older specification. The Reactor checks the bound version again when executing the queued command. Reopen the upgraded document with its new binding. Use `submit` for a durable handle or `dispatch` to examine individual model rejections. See the [complete typed client](../interop/typed-client/main.rs) and [its build test](../interop/bindings.mjs).
+
+## Export an npm package
+
+This versioned example includes migrations, a custom scalar, nested records, enum defaults, a union, local state and child signals.
+
+```sh
+cargo build --locked -p ph-sprint-example --example board_model \
+  --release --target wasm32-unknown-unknown
+ph package export-npm target/wasm32-unknown-unknown/release/examples/board_model.wasm \
+  target/team-board --name @team/board --version 1.2.0
+ph package verify target/team-board/powerhouse.json
+npm pack ./target/team-board --pack-destination target
+```
+
+`ph package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. No registry upload occurs.
+
+In the consuming npm project, install the archive with the declared runtime peers. The reference build uses `document-model@6.3.0-dev.30` and `zod@4.6.7`. Provide both model sources and upgrade manifests when building the Reactor.
+
+```ts
+import { documentModels, upgradeManifests } from "@team/board/reactor";
+import { BoardV2 } from "@team/board/document-models";
+
+builder.withDocumentModelSources([...documentModels]);
+builder.withUpgradeManifests(upgradeManifests);
+const edit = BoardV2.actions.renameBoard({ title: "Release" });
+```
+
+The package root also supplies `manifest` and `editors`. The `./document-models` entry exports individual `BoardV1` and `BoardV2` modules. Each named export has typed state and action creators. The [npm integration test](../interop/npm.mjs) packs the output, installs it offline, checks consumer types including intentional compile errors, calls the actual TypeScript package loader and exchanges a signed edit.
+
+Browser bundles include the guest bytes. They do not fetch an executable from a peer. The browser must permit WebAssembly compilation. Native consumers can use `--package target/team-board/powerhouse.json` directly. The Wasmi host uses per-call fuel and memory limits. Node and browser WebAssembly rely on trusted input and their host's resource controls.
+
+## Mount a package with several roles
+
+Use `ph package import` with the roles your host will use. This example loads a separate graph, processor and callable function alongside the sprint model.
+
+```sh
+ph package import ./interop/extensions.ts target/team-graphs \
+  --name @team/graphs --no-models --subgraph Planning \
+  --processor countActions --function add
+ph package call target/team-graphs/powerhouse.json add '[2,5]'
+ph-switchboard --memory --no-examples --check \
+  --package target/team-sprint/powerhouse.json \
+  --package target/team-graphs/powerhouse.json
+```
+
+The callable returns `7`. Omit `--check` to serve the package. Replace `--memory` with `--data-dir PATH` for persistent storage. A single package can also provide all the entries through separate exports. See [the installed-package test](../interop/import.mjs).
+
+| Role | Host behavior | Example |
+| --- | --- | --- |
+| Model | Validation, one-row reduction, errors, upgrades and ordered dispatches in the original code | [Family](../crates/ph-model-js/tests/fixtures/family.ts) |
+| Subgraph | Resolver calls carry the authenticated request, scoped Reactor operations, cancellation and a deadline | [Graph and services](../interop/extensions.ts) |
+| Processor | Registered factory, filters, committed events, correction and recovery | [Processor](../interop/processor.ts) |
+| Host plugin | Ordered transforms, contributions, lifecycle hooks, HTTP handlers and late graphs | [Plugin](../interop/plugin.ts) |
+| Browser package | Connect models, editors, drive apps, tools and opt-in processor factories | [Field Notes](../examples/field-notes) |
+| Job | Supervised host task with shutdown handling | [Worker](../crates/ph-extensions/extension.mjs) |
+| Workflow piece | Approved metadata, inputs, connection and per-piece Reactor permissions | [Piece bridge](../crates/ph-extensions/piece.mjs) |
+| Editor | Bundle a React editor and use the selected document through the desktop bridge | [Sprint editor](../crates/ph-desktop/tests/editor.tsx) |
+| Function | Select an explicitly approved named export with serializable arguments and result | [Package CLI](../crates/ph-cli/src/packages.rs) |
+
+Use `--recipe recipe.json` for multiple files or additional options. For example, this recipe builds only an editor. Relative paths resolve under the selected source package.
+
+```json
+{
+  "models": [],
+  "extensions": [{
+    "kind": "editor",
+    "entry": "editor.tsx",
+    "export": "SprintEditor",
+    "options": { "documentTypes": ["lab/sprint"], "readDrive": true }
+  }]
+}
+```
+
+For a model factory use a `models` entry such as `{"entry":"src/index.ts","export":"create","args":[]}`. A piece can use `{"kind":"piece","entry":"pieces/reactor/index.ts","export":"reactor","options":{"name":"@powerhousedao/piece-reactor","version":"6.3.0-dev.30"}}`. A role grants access to its documented host interface. A plugin that reaches into private application objects needs an adapter.
+
+### Discover conventional exports
+
+`--discover` opts into importing conventional subgraphs, processor factories, editor arrays and other declared extensions. `--connect` additionally prepares browser entries. The following imports [Field Notes](../examples/field-notes) with its TypeScript model, two editors, browser processor and assistant tool declarations. It leaves dependencies in the SDK checkout.
+
+```sh
+ph package import ./examples/field-notes target/journal-web --discover --connect
+ph package verify target/journal-web/powerhouse.json
+```
+
+Use a receiving Connect project without a duplicate `lab/sprint` registration. Register `lab/files` there too for the Files editor. Supply `--package target/journal-web/powerhouse.json` before `connect build`. Browser-only exports use the package's browser branch. The server loads its Node or source export. For an explicit subset select `--editor Editor=team/board`, `--web-editor Editor=team/board`, `--web-tools tools` or `--web-processor processorFactory` with the corresponding export names. Browser processors cannot dispatch by default. Review any explicit permission to issue new actions.
+
+The Node host implements the shared read, write, job, drive and change-subscription operations through its scoped client. The [client comparisons](../interop/clients.mjs) call the same [cases](../interop/client-cases.mjs) through a real TypeScript Reactor, the Rust Node bridge and the browser RPC client. Check each operation a package needs, including the shape of errors and its token-bounded reads. Native JS methods cannot synchronously return Rust service objects.
+
+### Use a published workflow piece
+
+Activepieces packages run without changes. Install the exact version with your package manager, then import the piece by its export name:
+
+```sh
+npm install --save-exact @activepieces/piece-http@0.13.8
+ph package import @activepieces/piece-http target/http-piece --no-models --piece http
+```
+
+Start Switchboard with `--package target/http-piece/powerhouse.json`. A step selects the piece with `pieceName`, `pieceVersion` and `actionName`. Import again after you change the version, because a step names the version it was written for.
+
+Some actions have fields that depend on other fields, such as the body of an HTTP request. Put the resolved fields in the step's `propertySettings`. The engine uses them to refuse a missing required field and to open the files of a form upload. The [engine tests](../crates/ph-workflow/tests/activepieces.rs) and [server test](../crates/ph-switchboard/tests/workflow_pieces.rs) run five published packages. [Workflow limits and addresses](operations.md#workflow-limits-and-addresses) covers network access.
+
+### Mount a lifecycle plugin
+
+For a trusted plugin with a `default` export, use `ph package import SOURCE OUTPUT --no-models --plugin default` or choose a named export and configuration in a recipe. Use `hostPlugins` in Switchboard settings to select registered modules and override their configuration. An empty list disables package plugins. If the list is absent, the host activates the statically approved plugin exports.
+
+```json
+{
+  "models": [],
+  "extensions": [{
+    "kind": "plugin",
+    "entry": "src/inbox.ts",
+    "export": "default",
+    "options": {
+      "module": "@team/inbox",
+      "config": { "title": "Team inbox" }
+    }
+  }]
+}
+```
+
+The [plugin adapter](../crates/ph-extensions/plugin.mjs) composes contributions and handles `transformServerOptions`, `onReadModelsRegistering`, `onHttpMounting`, `onReactorReady`, `onSubgraphsRegistering`, `onDrivesReady` and `onShutdown`. A transform can select public fields such as port, model subgraphs, inspection, metrics, MCP and analytics. Unsupported changes fail startup. Register Fetch handlers under the package prefix, use the supplied clients for authorized operations and register late graphs through the graph manager. See [the real host-core comparison](../interop/plugins.mjs) and the [Rust trait](../crates/ph-switchboard/src/plugins.rs).
+
+A trusted Node module still runs as an operating-system process with the permissions of its account. The service adapters restrict exposed host operations. They do not sandbox arbitrary imports or isolate a malicious module from its environment. Keep private credentials and files away from untrusted code and do not enable automatic installation from a peer. Code requiring an Express application, an internal TypeScript database handle, native add-ons or an undeclared service needs an appropriate host or adapter. Running a package's CLI is a separate capability from hosting every extension in that package.
+
+## Other JavaScript entry points
+
+```sh
+ph package invoke graphql isType '[null]'
+ph package run typescript --bin tsc -- --version
+```
+
+Use `invoke` for a trusted exported function with JSON-compatible inputs and output. Use `run` for a program or installed npm bin with its own terminal, environment and process exit status. The CLI uses `tsx` for TypeScript entry points when it is installed. No package name from synchronized data can launch a process. Direct invocation and inspection execute code. `ph package verify` checks the artifact files without executing them.
+
+A self-contained synchronous model can run without Node at application runtime. To prepare the Sprint bundle, use the CLI built with QuickJS support.
+
+```sh
+node crates/ph-model-js/bundle.mjs ./interop/sprint.ts Sprint target/sprint.quick.js
+ph package lock @team/sprint-embedded quickjs sprint.quick.js --root target --output embedded.json
+ph --no-examples --package target/embedded.json cases contracts/models/sprint.json
+```
+
+QuickJS has no general Node or DOM environment. Use the [Node host](../crates/ph-model-js/README.md) for server dependencies, the desktop bridge for a browser editor and the [Wasm host](../crates/ph-model-wasm/README.md) for compatible Rust guests. A process boundary, a content digest and a declaration each serve a different purpose. None makes unknown npm code safe to execute.

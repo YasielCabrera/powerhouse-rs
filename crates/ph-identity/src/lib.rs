@@ -1,0 +1,80 @@
+//! Renown transport identity, account-to-key grants and delegated signing proof.
+//! Verifying the signed carrier alone authenticates a key. Admission must also
+//! verify that a trusted account authority has granted the key its claim.
+#![forbid(unsafe_code)]
+#![doc = include_str!("../README.md")]
+
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+mod authority;
+mod authorization;
+mod bearer;
+mod credentials;
+mod delegation;
+mod directory;
+pub use directory::{Enrollment, ProfileUpdate, RenownAuth, RenownRecord, UserProfile};
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+mod http;
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+pub use authority::{Authority, RemoteGrant};
+mod key;
+#[cfg(not(target_arch = "wasm32"))]
+pub use key::store::LockedFile;
+mod proof;
+#[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
+mod wallet;
+#[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
+pub use wallet::{Profile, Wallet};
+mod renown;
+
+pub use authorization::{
+    Authorization, AuthorizationPolicy, DocumentPermissions, GrantRecord, PermissionLevel,
+};
+pub use bearer::{Claims, verify_bearer, websocket_authorization};
+pub use credentials::{Credentials, IssuedCredentials};
+pub use delegation::{Delegation, delegation_binding, verify_delegated_action, verify_delegation};
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+pub use http::RenownClient;
+pub use key::AppKey;
+pub use proof::{verify_credential, verify_issued_credential};
+pub use renown::{
+    RenownSource, switchboard_credentials_query, verify_issued_response, verify_renown_response,
+};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum IdentityError {
+    #[error("invalid authentication carrier")]
+    Carrier,
+    #[error("invalid P-256 application key")]
+    Key,
+    #[error("invalid signature")]
+    Signature,
+    #[error("credential is not valid at the requested time")]
+    Time,
+    #[error("invalid credential subject")]
+    Subject,
+    #[error("credential audience mismatch")]
+    Audience,
+    #[error("no active credential for this identity")]
+    NotAdmitted,
+    #[error("credential proof does not bind this app to this account")]
+    Proof,
+    #[error("invalid delegated action")]
+    Delegation,
+    #[error("credential file must be a regular owner-only file")]
+    Permissions,
+    #[error("credential store unavailable")]
+    Unavailable,
+    #[error("invalid or unsupported Web3 V3 keystore")]
+    Keystore,
+    #[error("unable to unlock the wallet")]
+    Unlock,
+    #[error("the wallet already exists")]
+    AlreadyExists,
+    #[error("invalid Renown endpoint")]
+    Endpoint,
+    #[error("credential I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, IdentityError>;

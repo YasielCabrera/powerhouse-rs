@@ -1,0 +1,378 @@
+//! An embedded Reactor. All mutable authority lives in a `Store`. The
+//! in-process event bus is a wake-up hint, never a durability boundary.
+//!
+//! Use `Reactor::submit` for application writes, `Reactor::submit_as` for a
+//! previously authenticated caller, and `Reactor::ingest` for peer traffic.
+//! `View` binds the read policy to a subject everywhere it is used.
+mod admission;
+mod catalog;
+pub use catalog::ModelUpdate;
+mod batch;
+mod client;
+mod deletion;
+pub use client::{
+    ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,
+};
+pub use deletion::{DeleteTarget, Propagation};
+mod execution;
+mod inspection;
+mod jobs;
+mod scheduler;
+pub use scheduler::WorkerStats;
+pub mod keyframes;
+mod maintenance;
+mod paging;
+mod parents;
+pub use parents::ParentIndex;
+mod protocol;
+pub use paging::OperationPage;
+pub use protocol::{FeatureFlags, Protocol};
+mod purge;
+mod telemetry;
+pub use telemetry::{Observation, Observer};
+mod view;
+pub use admission::{Admission, SignerTrust, check_signature};
+use anyhow::{Result, ensure};
+pub use batch::{Batch, LoadPlan, Plan};
+pub use execution::{Dispatch, event_row, is_replay};
+pub use inspection::{QueueEntry, QueueState, Validation};
+pub use jobs::{BatchMeta, Job, JobStatus, Outcome, ResultSet, WriteHandle};
+pub use ph_history::{
+    Created, Creation, Document, DriveLayout, Edge, Evidence, Header, History, Projection,
+    ReplayOptions, Targets, detach_file,
+};
+pub use ph_model::Registry;
+pub use ph_policy::Subject;
+use ph_signing::Identity;
+use ph_store::{Entry, StoreError};
+pub use ph_store::{MemoryStore, Store};
+pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation, Row};
+pub use purge::{PURGE_ACTION, PurgeCandidate, PurgeOptions, PurgeRecord, validate_marker};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use tokio::sync::broadcast;
+pub use view::{Filter, OperationFilter, ReplicationBasis, View, may_send};
+
+const HEAD: &str = "reactor.head";
+const VIEW: &str = "reactor.view";
+const QUEUE: &str = "reactor.queue";
+const JOB: &str = "reactor.job";
+const BATCH: &str = "reactor.batch";
+const INPUT: &str = "reactor.input";
+const PROJECT: &str = "reactor.project";
+const GROUP: &str = "reactor.group";
+const REFERENCES: &str = "reactor.auth-references";
+const GROUP_DIRTY: &str = "reactor.group-dirty";
+const SLUG: &str = "reactor.slug";
+/// The marker and erasure commit together. Extension projections consume the
+/// keys to remove derived data even after an offline purge.
+pub const PURGED: &str = "reactor.purged";
+/// Local post-commit receipts for applications creating a new document.
+/// Never included in snapshots sent to peers. The consumer deletes a receipt
+/// in the same transaction as the host work it records.
+pub const CREATED: &str = "reactor.created";
+const ADMISSIONS: &str = "reactor.admissions";
+const MAX_TRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub replay: ReplayOptions,
+    pub keyframes: keyframes::Settings,
+    pub observer: Option<Arc<dyn Observer>>,
+    pub max_rewind: usize,
+    pub max_actions: usize,
+    pub max_job_bytes: usize,
+    pub queue_capacity: usize,
+    pub executors: usize,
+    /// Publish committed snapshots on a separate serial work queue.
+    pub projection_worker: bool,
+    pub read_timeout: Duration,
+    pub withhold_uninitialized: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            replay: ReplayOptions::default(),
+            keyframes: Default::default(),
+            observer: None,
+            max_rewind: 50_000,
+            max_actions: 4096,
+            max_job_bytes: 16 * 1024 * 1024,
+            queue_capacity: 8192,
+            executors: scheduler::default_limit(),
+            projection_worker: false,
+            read_timeout: Duration::from_secs(30),
+            withhold_uninitialized: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Change {
+    Created,
+    Updated,
+    Deleted,
+    ParentAdded,
+    ParentRemoved,
+    ChildAdded,
+    ChildRemoved,
+}
+#[derive(Debug, Clone)]
+pub enum Event {
+    SignatureRefused {
+        key: DocumentKey,
+        scope: String,
+        action_id: String,
+        path: &'static str,
+        code: &'static str,
+    },
+    Job {
+        id: String,
+        key: DocumentKey,
+        status: JobStatus,
+    },
+    Document {
+        key: DocumentKey,
+        change: Change,
+        related: Option<String>,
+    },
+    Purged {
+        id: String,
+        document_type: String,
+        /// True if a remote marker removed a still-live document. A local
+        /// purge after a soft delete must not emit a second delete.
+        applied_deletion: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct Reactor(Arc<Inner>, Arc<LocalAuthor>);
+struct LocalAuthor {
+    identity: Identity,
+    check: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+struct Inner {
+    store: Arc<dyn Store>,
+    registry: std::sync::RwLock<Arc<Registry>>,
+    model_gate: tokio::sync::RwLock<()>,
+    trust: Option<Arc<dyn SignerTrust>>,
+    config: Config,
+    events: broadcast::Sender<Event>,
+    projections: AtomicBool,
+    queue_paused: AtomicBool,
+    scheduler: Arc<scheduler::Scheduler>,
+    profile_checked: AtomicBool,
+    parents: std::sync::OnceLock<ParentIndex>,
+}
+
+pub struct Builder {
+    store: Arc<dyn Store>,
+    registry: Registry,
+    identity: Option<Identity>,
+    trust: Option<Arc<dyn SignerTrust>>,
+    config: Config,
+}
+
+impl Builder {
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = store;
+        self
+    }
+    pub fn identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+    pub fn trust(mut self, trust: Arc<dyn SignerTrust>) -> Self {
+        self.trust = Some(trust);
+        self
+    }
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+    pub fn build(self) -> Result<Reactor> {
+        self.config.replay.check()?;
+        self.config.keyframes.validate()?;
+        ensure!(
+            self.config.max_actions > 0
+                && self.config.queue_capacity > 0
+                && self.config.max_job_bytes > 0,
+            "empty job limit"
+        );
+        ensure!(
+            (1..=256).contains(&self.config.executors),
+            "expected 1..256 executor workers"
+        );
+        Ok(Reactor(
+            Arc::new(Inner {
+                store: self.store,
+                registry: std::sync::RwLock::new(Arc::new(self.registry)),
+                model_gate: Default::default(),
+                trust: self.trust,
+
+                events: broadcast::channel(1024).0,
+                projections: AtomicBool::new(true),
+                queue_paused: AtomicBool::new(false),
+                scheduler: scheduler::Scheduler::new(self.config.executors),
+                config: self.config,
+                profile_checked: AtomicBool::new(false),
+                parents: Default::default(),
+            }),
+            Arc::new(LocalAuthor {
+                identity: self.identity.unwrap_or_else(Identity::ephemeral),
+                check: None,
+            }),
+        ))
+    }
+}
+
+impl Reactor {
+    pub fn builder(registry: Registry) -> Builder {
+        Builder {
+            store: Arc::new(MemoryStore::default()),
+            registry,
+            identity: None,
+            trust: None,
+            config: Config::default(),
+        }
+    }
+    pub fn memory(registry: Registry) -> Result<Self> {
+        Self::builder(registry).build()
+    }
+    /// Raw host access for trusted adapters. Never expose a store over a public endpoint.
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.0.store
+    }
+    pub fn identity(&self) -> &Identity {
+        &self.1.identity
+    }
+    /// Reuse the executor, projections and event stream under a fresh
+    /// application session. Handles issued to an earlier session keep
+    /// their own guard, including its revocation state.
+    pub fn with_author(
+        &self,
+        identity: Identity,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(
+            self.0.clone(),
+            Arc::new(LocalAuthor {
+                identity,
+                check: Some(Arc::new(check)),
+            }),
+        )
+    }
+    pub fn check_author(&self) -> Result<()> {
+        if let Some(check) = &self.1.check {
+            check()?;
+        }
+        Ok(())
+    }
+    pub fn config(&self) -> &Config {
+        &self.0.config
+    }
+    pub fn subject(&self) -> Subject {
+        Subject {
+            key: Some(self.identity().did().into()),
+            address: Some(self.identity().user().address.clone()),
+        }
+    }
+    pub fn view(&self, subject: Subject) -> View {
+        View {
+            reactor: self.clone(),
+            subject,
+            permissions: None,
+        }
+    }
+    pub fn local(&self) -> View {
+        self.view(self.subject())
+    }
+    /// Carries identifiers only. Re-read through the current caller's View on each delivery.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.events.subscribe()
+    }
+    pub(crate) fn emit(&self, event: Event) {
+        let kind = match &event {
+            Event::SignatureRefused { path, code, .. } => {
+                self.observe(Observation::SignatureRefused { path, code });
+                "signature-refused"
+            }
+            Event::Job { id, status, .. } => {
+                self.observe(Observation::Job {
+                    id,
+                    status: *status,
+                });
+                "job"
+            }
+            Event::Document { .. } => "document",
+            Event::Purged { .. } => "purged",
+        };
+        self.observe(Observation::Event(kind));
+        let _ = self.0.events.send(event);
+    }
+    pub fn pause_projections(&self) {
+        self.0.projections.store(false, Ordering::Release)
+    }
+    pub fn projections_enabled(&self) -> bool {
+        self.0.projections.load(Ordering::Acquire)
+    }
+    pub async fn resume_projections(&self) -> Result<()> {
+        self.0.projections.store(true, Ordering::Release);
+        self.project_pending().await
+    }
+    async fn entries(&self, namespace: &str) -> Result<Vec<Entry>> {
+        let mut result: Vec<Entry> = vec![];
+        loop {
+            let page = self
+                .store()
+                .scan(namespace, "", result.last().map(|e| e.key.as_str()), 512)
+                .await?;
+            let done = page.len() < 512;
+            result.extend(page);
+            if done {
+                return Ok(result);
+            }
+        }
+    }
+    async fn record<T: DeserializeOwned>(&self, ns: &str, key: &str) -> Result<(u64, Option<T>)> {
+        let r = self.store().get(ns, key).await?;
+        Ok((r.revision, r.value.map(serde_json::from_value).transpose()?))
+    }
+}
+
+async fn wait_tick() {
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::time::sleep(Duration::from_millis(8)).await;
+    #[cfg(target_arch = "wasm32")]
+    gloo_timers::future::TimeoutFuture::new(8).await;
+}
+
+// Subscribe before the first durable read. A lagged receiver or an event
+// from another process always falls back to the same authoritative lookup.
+async fn wake_on(events: &mut broadcast::Receiver<Event>, matches: impl Fn(Event) -> bool) {
+    let fallback = wait_tick();
+    tokio::pin!(fallback);
+    loop {
+        tokio::select! { biased;
+            _=&mut fallback=>return,
+            message=events.recv()=>match message{
+                Ok(event)=>if matches(event){return},
+                Err(_)=>return,
+            }
+        }
+    }
+}
+
+fn conflict(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<StoreError>()
+        .is_some_and(StoreError::is_conflict)
+}
+fn over_limit() -> anyhow::Error {
+    anyhow::anyhow!("ReactorBusyError: retry budget exceeded")
+}

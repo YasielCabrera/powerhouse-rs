@@ -1,0 +1,30 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "@PROJECT@-@FILE@",
+  "steps": [
+    {
+      "send": { "op": "open", "documentType": "@TYPE@", "version": 1 },
+      "expect": {
+        "version": 1,
+        "global": { "title": "" },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "SET_TITLE",
+        "input": { "title": "First draft" }
+      },
+      "expect": {
+        "version": 1,
+        "global": { "title": "First draft" },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "node": {
+    "dataDir": "../.powerhouse/example-server",
+    "examples": true,
+    "systemModels": true
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 4001,
+    "modelGraphs": true,
+    "metrics": true
+  },
+  "authorization": { "policy": "OPEN" },
+  "attachments": { "enabled": true },
+  "analytics": true
+}

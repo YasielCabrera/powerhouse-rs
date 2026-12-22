@@ -1,0 +1,13 @@
+//! One library for the desktop app, the server and the Wasm package.
+//! `ph generate` adds modules and keeps the index in each directory current.
+pub mod models;
+
+#[cfg(feature = "desktop")]
+pub mod editors;
+#[cfg(any(feature = "server", feature = "desktop"))]
+pub mod processors;
+#[cfg(any(feature = "server", feature = "desktop"))]
+pub mod subgraphs;
+
+// This same library is also a self-describing code-first Wasm guest.
+ph_model::export_models!(models::all);

@@ -1,0 +1,21 @@
+[package]
+name = "ph-store-pg"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ph-store = { path = "../ph-store", features = ["sql"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "tls-rustls-ring-webpki", "runtime-tokio"] }
+
+[dev-dependencies]
+anyhow.workspace = true
+ph-store = { path = "../ph-store", features = ["test-hooks"] }
+ph-reactor = { path = "../ph-reactor" }
+ph-examples = { path = "../ph-examples" }
+ph-signing = { path = "../ph-signing" }
+serde.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde_json = "1"
+tempfile = "3"
+ph-store-sqlite = { path = "../ph-store-sqlite" }

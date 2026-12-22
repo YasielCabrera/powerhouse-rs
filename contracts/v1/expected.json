@@ -1,0 +1,67 @@
+{
+  "valid": {
+    "validation": "accepted",
+    "signatureChecks": [true, true, true]
+  },
+  "observed": {
+    "state": {
+      "entries": [{ "id": "a", "label": "x", "points": 2 }],
+      "title": "",
+      "total": 2
+    },
+    "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+    "history": [
+      {
+        "type": "CREATE_DOCUMENT",
+        "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+        "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+        "scope": "document",
+        "index": 0,
+        "error": null,
+        "deniedReason": null
+      },
+      {
+        "type": "UPGRADE_DOCUMENT",
+        "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+        "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+        "scope": "document",
+        "index": 1,
+        "error": null,
+        "deniedReason": null
+      },
+      {
+        "type": "ADD_ENTRY",
+        "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+        "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+        "scope": "global",
+        "index": 0,
+        "error": null,
+        "deniedReason": null
+      }
+    ],
+    "received": 6,
+    "acked": 0,
+    "pushed": 0,
+    "pending": 0,
+    "refused": 0
+  },
+  "altered": {
+    "signatureChecks": [true, true, false],
+    "validation": "rejected",
+    "errorClass": "InvalidSignatureError",
+    "code": "HASH_MISMATCH",
+    "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+    "path": "load",
+    "route": "SIGNATURE_REFUSED"
+  },
+  "protected": {
+    "state": { "title": "", "total": 0, "entries": [] },
+    "hash": "CDCW+GM7ndLFT17U07U1XLjke2Q=",
+    "received": 6,
+    "pending": 0,
+    "refused": 0,
+    "acked": 0,
+    "pushed": 0,
+    "invalidEffect": false
+  }
+}

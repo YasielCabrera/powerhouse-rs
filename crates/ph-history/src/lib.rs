@@ -1,0 +1,16 @@
+//! Pure, deterministic operations on v3 history. Stream indexes are local.
+//! Network input provides actions, never the receiver's rewind or verdict.
+mod checkpoint;
+mod document;
+mod draft;
+mod placement;
+pub use checkpoint::Checkpoint;
+pub use placement::{DriveLayout, detach_file};
+mod replay;
+mod retraction;
+pub use document::{Created, Creation, Document, Edge, Header, model_at};
+pub use replay::{Evidence, MemberChange, Projection, Replay, ReplayOptions, SubjectBindings};
+mod stream;
+
+pub use retraction::{Retractions, Targets, grouped_targets, is_content, is_header, targets};
+pub use stream::{Delta, History, genesis_rank, merged_order, positional};

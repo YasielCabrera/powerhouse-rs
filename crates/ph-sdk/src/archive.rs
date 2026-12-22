@@ -1,0 +1,169 @@
+use crate::{Admission, Client, Document, DocumentKey, OperationFilter, WriteHandle};
+use anyhow::{Context, Result, ensure};
+use ph_wire::{Operation, expand_signatures, normalize_signatures};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Read, Write},
+};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+pub struct Archive {
+    pub header: Value,
+    pub initial_state: Value,
+    pub state: Option<Value>,
+    pub operations: BTreeMap<String, Vec<Operation>>,
+}
+
+impl Archive {
+    pub fn key(&self) -> Result<DocumentKey> {
+        let key = DocumentKey::new(
+            self.header["id"]
+                .as_str()
+                .context("missing archive document id")?,
+            self.header["branch"].as_str().unwrap_or("main"),
+        );
+        key.validate()?;
+        Ok(key)
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut operations = json!(self.operations);
+        for rows in operations.as_object_mut().unwrap().values_mut() {
+            for row in rows.as_array_mut().unwrap() {
+                expand_signatures(&mut row["action"])?;
+            }
+        }
+        for (name, value) in [
+            ("header.json", &self.header),
+            ("state.json", &self.initial_state),
+            (
+                "current-state.json",
+                self.state.as_ref().unwrap_or(&self.initial_state),
+            ),
+            ("operations.json", &operations),
+        ] {
+            archive.start_file(name, SimpleFileOptions::default())?;
+            archive.write_all(&serde_json::to_vec_pretty(value)?)?;
+        }
+        Ok(archive.finish()?.into_inner())
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 <= MAX_ARCHIVE_BYTES,
+            "document archive too large"
+        );
+        let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        ensure!(archive.len() <= 16, "unexpected archive entries");
+        let mut remaining = MAX_ARCHIVE_BYTES;
+        let mut files = BTreeMap::new();
+        for i in 0..archive.len() {
+            let file = archive.by_index(i)?;
+            let name = file.name().to_string();
+            if !matches!(
+                name.as_str(),
+                "header.json" | "state.json" | "current-state.json" | "operations.json"
+            ) {
+                continue;
+            }
+            ensure!(
+                file.size() <= remaining && !files.contains_key(&name),
+                "duplicate or oversized archive member"
+            );
+            let mut raw = vec![];
+            file.take(remaining + 1).read_to_end(&mut raw)?;
+            remaining = remaining
+                .checked_sub(raw.len() as u64)
+                .context("document archive too large")?;
+            files.insert(name, serde_json::from_slice::<Value>(&raw)?);
+        }
+        let mut operations = files.remove("operations.json").context("missing history")?;
+        for (scope, rows) in operations.as_object_mut().context("invalid operations")? {
+            for row in rows.as_array_mut().context("invalid operation stream")? {
+                ensure!(row["action"]["scope"] == *scope, "action scope mismatch");
+                normalize_signatures(&mut row["action"])?;
+            }
+        }
+        let value = Self {
+            header: files.remove("header.json").context("missing header")?,
+            initial_state: files
+                .remove("state.json")
+                .context("missing initial state")?,
+            state: files.remove("current-state.json"),
+            operations: serde_json::from_value(operations)?,
+        };
+        let key = value.key()?;
+        for row in value.operations.values().flatten() {
+            row.validate(&key)?;
+        }
+        Ok(value)
+    }
+}
+impl Client {
+    pub async fn export(&self, key: &DocumentKey) -> Result<Archive> {
+        let view = self.read();
+        let doc = view.require(key).await?;
+        ensure!(
+            view.can_export(&doc).await?,
+            "cannot export restricted document"
+        );
+        let rows = view
+            .operations(&doc.key(), &OperationFilter::default())
+            .await?;
+        let mut operations = BTreeMap::<String, Vec<Operation>>::new();
+        for row in rows {
+            operations
+                .entry(row.context.scope)
+                .or_default()
+                .push(row.operation);
+        }
+        let mut header = json!(doc.header);
+        header["revision"] = json!(doc.revisions);
+        ensure!(
+            view.can_export(&doc).await?
+                && doc
+                    .revisions
+                    .iter()
+                    .all(|(s, r)| operations.get(s).map(Vec::len).unwrap_or(0) == *r as usize),
+            "document changed during export"
+        );
+        Ok(Archive {
+            header,
+            initial_state: doc.initial_state,
+            state: Some(doc.state),
+            operations,
+        })
+    }
+    pub async fn import(&self, archive: Archive) -> Result<WriteHandle> {
+        let key = archive.key()?;
+        let document_type = archive.header["documentType"]
+            .as_str()
+            .context("missing document type")?
+            .to_owned();
+        let mut actions = vec![];
+        for (scope, mut stream) in archive.operations {
+            stream.sort_by_key(|op| op.index);
+            for op in stream {
+                op.validate(&key)?;
+                ensure!(op.action.scope == scope, "operation stream mismatch");
+                actions.push(op.action);
+            }
+        }
+        // The current-state file is a cache. Only signed operations establish
+        // content, creation protocol, policy, relationships and model version.
+        self.reactor()
+            .submit_as(
+                &key,
+                actions,
+                Admission::Peer {
+                    channel: "archive".into(),
+                    document_type,
+                },
+            )
+            .await
+    }
+    pub async fn import_bytes(&self, bytes: &[u8]) -> Result<Document> {
+        self.import(Archive::decode(bytes)?).await?.document().await
+    }
+}

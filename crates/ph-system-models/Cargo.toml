@@ -1,0 +1,26 @@
+[package]
+name = "ph-system-models"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ph-model = { path = "../ph-model" }
+ph-policy = { path = "../ph-policy" }
+serde.workspace = true
+serde_json.workspace = true
+
+[[example]]
+name = "reactor_drive_model"
+path = "examples/reactor_drive_model.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "reactor_group_model"
+path = "examples/reactor_group_model.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "document_drive_model"
+path = "examples/document_drive_model.rs"
+crate-type = ["cdylib"]

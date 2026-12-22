@@ -1,0 +1,143 @@
+//! Recoverable bidirectional channels. Outgoing mail references immutable
+//! local events. An incoming page is durably staged before invoking Reactor.
+//! Acknowledgements are advanced only after durable job completion.
+mod inbox;
+mod local;
+pub use local::{LocalChannel, LocalMessage};
+mod outbox;
+mod purge;
+mod repair;
+pub use repair::Repair;
+mod requester;
+mod responder;
+mod state;
+use anyhow::{Result, ensure};
+pub use inbox::{ProgressReceipt, ordered};
+use ph_reactor::{Reactor, Subject};
+pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
+pub use requester::{Exchange, Remote, Transport};
+pub use responder::LocalPeer;
+pub use state::{Channel, ChannelInfo, DeadLetter, Hold, Progress, Role};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+const STATE: &str = "sync.channel";
+const INBOX: &str = "sync.inbox";
+
+/// Host ACLs are independent of document policy and signature verification.
+pub trait Access: Send + Sync {
+    fn read(&self, actor: &Subject, id: &str) -> bool;
+    fn write(&self, actor: &Subject, id: &str, operation: &str) -> bool;
+    fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
+        if inherits {
+            self.write(actor, id, "ADD_RELATIONSHIP")
+        } else {
+            self.read(actor, id)
+        }
+    }
+    fn allow_operation(
+        &self,
+        actor: &Subject,
+        key: &ph_wire::DocumentKey,
+        action: &ph_wire::Action,
+    ) -> bool {
+        let target = action.write_key(key);
+        self.write(actor, &key.document_id, &action.kind)
+            && (target == *key || self.write(actor, &target.document_id, &action.kind))
+            && action
+                .link_target()
+                .is_none_or(|(id, inherits)| self.can_link(actor, id, inherits))
+    }
+}
+struct Open;
+impl Access for Open {
+    fn read(&self, _: &Subject, _: &str) -> bool {
+        true
+    }
+    fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
+        true
+    }
+}
+
+#[derive(Clone)]
+pub struct SyncManager {
+    reactor: Reactor,
+    manifest: Arc<Manifest>,
+    access: Arc<dyn Access>,
+    purge_authorities: Arc<BTreeSet<String>>,
+    locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
+    page_size: usize,
+    max_buffered: usize,
+}
+impl SyncManager {
+    pub fn new(reactor: Reactor) -> Self {
+        let manifest = Manifest::new(1, Some(reactor.identity().did().into()));
+        Self {
+            reactor,
+            manifest: Arc::new(manifest),
+            access: Arc::new(Open),
+            purge_authorities: Arc::default(),
+            locks: Arc::default(),
+            page_size: 128,
+            max_buffered: 8192,
+        }
+    }
+    pub fn with_page_size(mut self, size: usize) -> Self {
+        self.page_size = size.clamp(1, 1024);
+        self
+    }
+    pub fn with_access(mut self, access: Arc<dyn Access>) -> Self {
+        self.access = access;
+        self
+    }
+    pub fn with_manifest(mut self, manifest: Manifest) -> Result<Self> {
+        manifest.check()?;
+        ensure!(
+            !manifest.supports("document-purge", 1) || !self.purge_authorities.is_empty(),
+            "configure trusted purge authorities first"
+        );
+        self.manifest = Arc::new(manifest);
+        Ok(self)
+    }
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    pub fn reactor(&self) -> &Reactor {
+        &self.reactor
+    }
+    async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
+        let mutex = {
+            let mut locks = self.locks.lock().await;
+            locks.retain(|_, v| v.strong_count() > 0);
+            match locks.get(key).and_then(Weak::upgrade) {
+                Some(m) => m,
+                None => {
+                    let m = Arc::new(Mutex::new(()));
+                    locks.insert(key.into(), Arc::downgrade(&m));
+                    m
+                }
+            }
+        };
+        mutex.lock_owned().await
+    }
+    pub async fn recover(&self) -> Result<usize> {
+        self.reactor.recover().await?;
+        self.recover_channels().await
+    }
+    /// Resume durable inboxes after the embedding host has recovered its
+    /// Reactor and installed the current authorization state.
+    pub async fn recover_channels(&self) -> Result<usize> {
+        let states = self.channels().await?;
+        let mut count = 0;
+        for channel in states {
+            let _guard = self.lock(&channel.storage_key()).await;
+            let mut state = self.load(channel.role, &channel.id).await?;
+            if self.resume_inbox(&mut state).await? {
+                count += 1
+            }
+        }
+        Ok(count)
+    }
+}

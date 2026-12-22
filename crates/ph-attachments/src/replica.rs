@@ -1,0 +1,173 @@
+//! Replicate bytes only after the signed operation stream is acknowledged.
+//! Transfer receipts never count as channel acknowledgements. Missing bytes
+//! remain retryable across restarts, even after the operations have settled.
+use crate::{Error, Fetch, Remote, Service, Status};
+use anyhow::Result;
+use ph_attachment_sync::{Outcome, Transport};
+pub use ph_attachment_sync::{TransferMode, TransferReport};
+use ph_sdk::DocumentKey;
+use ph_sync::Channel;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone)]
+pub struct Replica {
+    service: Service,
+    remote: Remote,
+    mode: TransferMode,
+    budget: usize,
+}
+
+impl Service {
+    /// The boolean marks a reference signed by this particular application.
+    /// A remote action containing a known hash cannot prompt this app to
+    /// upload bytes from its cache to another peer.
+    pub async fn applied_references(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, bool>> {
+        crate::applied_references(&self.reactor, key, scopes).await
+    }
+}
+
+impl Replica {
+    pub fn new(service: Service, remote: Remote, mode: TransferMode) -> Self {
+        Self {
+            service,
+            remote,
+            mode,
+            budget: 32,
+        }
+    }
+    pub fn with_budget(mut self, max_requests: usize) -> Self {
+        self.budget = max_requests.clamp(1, 1024);
+        self
+    }
+    pub async fn reconcile(&self, channel: &Channel) -> Result<TransferReport> {
+        let report = ph_attachment_sync::reconcile(
+            &self.service.reactor,
+            channel,
+            self,
+            self.mode,
+            self.budget,
+        )
+        .await?;
+        let mut map = self
+            .service
+            .replication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 4096 && !map.contains_key(&channel.id) {
+            map.pop_first();
+        }
+        map.insert(channel.id.clone(), report);
+        Ok(report)
+    }
+}
+#[async_trait::async_trait]
+impl Transport for Replica {
+    fn origin(&self) -> &str {
+        self.remote.origin()
+    }
+    fn authenticated(&self) -> bool {
+        self.remote.authenticated()
+    }
+    async fn cached(&self, digest: &str) -> Result<bool> {
+        match self.service.stat(digest).await {
+            Ok(h) => Ok(h.status == Status::Available),
+            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::Missing)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    async fn exchange(&self, document_id: &str, digest: &str, upload: bool) -> Result<Outcome> {
+        let _active = Active::new(&self.service.fetching);
+        if upload {
+            self.remote
+                .push_for(&self.service, digest, Some(document_id))
+                .await?;
+            return Ok(Outcome::Uploaded);
+        }
+        Ok(
+            match self
+                .remote
+                .pull(
+                    &self.service,
+                    &self.service.reactor.subject(),
+                    document_id,
+                    digest,
+                )
+                .await?
+            {
+                Fetch::Stored(_) | Fetch::Cached(_) => Outcome::Downloaded,
+                Fetch::Pending { retry_after, .. } => Outcome::Pending(retry_after),
+            },
+        )
+    }
+}
+use std::sync::atomic::{AtomicUsize, Ordering};
+struct Active<'a>(&'a AtomicUsize);
+impl<'a> Active<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+impl Service {
+    /// Aggregate only. No filenames, digests or credentials reach the inspector.
+    pub async fn inspection(
+        &self,
+        kind: &str,
+        replicator: bool,
+        running: bool,
+    ) -> Result<serde_json::Value> {
+        let mut after = None;
+        let mut count = 0_u64;
+        let mut bytes = 0_u64;
+        let mut missed = 0_u64;
+        loop {
+            let page = self
+                .reactor
+                .store()
+                .scan(crate::HEADER, "", after.as_deref(), 500)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in &page {
+                let h: crate::Header = serde_json::from_value(row.value.clone())?;
+                match h.status {
+                    Status::Available => {
+                        count += 1;
+                        bytes = bytes.saturating_add(h.size_bytes)
+                    }
+                    Status::Evicted => missed += 1,
+                    Status::Pending => (),
+                }
+            }
+            after = page.last().map(|r| r.key.clone());
+            if page.len() < 500 {
+                break;
+            }
+        }
+        let stats = self.replication.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = stats.values().map(|r| r.pending).sum::<usize>();
+        let failures = stats.values().map(|r| r.failed).sum::<usize>();
+        let seen = stats
+            .values()
+            .map(|r| r.cached + r.downloaded + r.uploaded + r.pending + r.failed)
+            .sum::<usize>();
+        Ok(
+            json!({"present":true,"storeKind":kind,"hasReplicator":replicator,
+            "replicatorRunning":running,"backlogScanned":!stats.is_empty(),"refsSeen":seen,"held":count,"bytesHeld":bytes,
+            "fetching":self.fetching.load(Ordering::Relaxed),"queued":pending,"pendingFetches":pending,
+            "waiting":pending,"notFound":missed,"failed":failures,
+            "lastError":(failures>0).then_some("transfer failed")}),
+        )
+    }
+}

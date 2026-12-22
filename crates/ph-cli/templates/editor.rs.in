@@ -1,0 +1,79 @@
+use crate::models::note::TYPE;
+use ph_desktop::{Editor, EditorContext, egui};
+use ph_model::json;
+
+#[derive(Default)]
+struct NoteEditor {
+    draft: Option<String>,
+    original: String,
+    pending: Option<std::sync::mpsc::Receiver<String>>,
+    summary: Option<String>,
+}
+
+impl Editor for NoteEditor {
+    fn document_type(&self) -> &str {
+        TYPE
+    }
+    fn show(&mut self, ui: &mut egui::Ui, ctx: &EditorContext<'_>) {
+        let text = ctx.state()["text"].as_str().unwrap_or_default();
+        let mut pinned = ctx.state()["pinned"].as_bool().unwrap_or_default();
+        if ui.checkbox(&mut pinned, "Pin note").changed() {
+            ctx.dispatch_input("SET_PINNED", json!({"pinned": pinned}));
+        }
+        if self.draft.is_none() {
+            self.original = text.to_owned();
+        }
+        let draft = self.draft.get_or_insert_with(|| text.to_owned());
+        ui.add(egui::TextEdit::multiline(draft).desired_rows(12).desired_width(f32::INFINITY));
+        let changed = *draft != self.original;
+        let conflict = self.original != text && changed;
+        if conflict {
+            ui.label("Another edit arrived while you were writing.");
+            ui.label(text);
+        }
+        let valid = draft.chars().count() <= 8192;
+        if !valid {
+            ui.label("Notes can contain up to 8192 characters.");
+        }
+        let label = if conflict { "Replace incoming edit" } else { "Save note" };
+        let save = ui.add_enabled(changed && valid, egui::Button::new(label)).clicked();
+        if save {
+            ctx.dispatch_input("SET_TEXT", json!({"text": draft}));
+        }
+        if save || !changed || ui.button("Discard draft").clicked() {
+            self.draft = None;
+        }
+        ui.separator();
+        // Run the same subgraph the server exposes without blocking a frame.
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(summary) => { self.summary = Some(summary); self.pending = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.pending.is_none(), egui::Button::new("Count notes")).clicked() {
+                let task = ctx.graphql.execute("notes", "{noteStats{count pinned}}");
+                let repaint = ui.ctx().clone();
+                let (send, receive) = std::sync::mpsc::channel();
+                self.pending = Some(receive);
+                ctx.executor.spawn(async move {
+                    let result = task.await.and_then(|r| {
+                        anyhow::ensure!(r.errors.is_empty(), "{:?}", r.errors);
+                        let data = r.data.into_json()?;
+                        let stats = &data["noteStats"];
+                        Ok(format!("{} notes · {} pinned", stats["count"], stats["pinned"]))
+                    });
+                    let _ = send.send(result.unwrap_or_else(|e| e.to_string()));
+                    repaint.request_repaint();
+                });
+            }
+            if let Some(summary) = &self.summary { ui.label(summary); }
+        });
+    }
+}
+
+pub fn editor() -> impl Editor {
+    NoteEditor::default()
+}

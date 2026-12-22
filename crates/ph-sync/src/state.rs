@@ -1,0 +1,427 @@
+use crate::{Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch};
+use anyhow::{Context, Result, ensure};
+use ph_store::Commit;
+use ph_wire::{HoldReason, Refusal, validate_name};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Request,
+    Serve,
+}
+impl Role {
+    pub fn key(self, id: &str) -> String {
+        format!(
+            "{}:{id}",
+            match self {
+                Self::Request => "request",
+                Self::Serve => "serve",
+            }
+        )
+    }
+}
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Progress {
+    /// Rejected attempts. No refused payload is retained or forwarded.
+    pub signature_refusals: u64,
+    /// Highest inbound wire position durably received.
+    pub seen: u64,
+    /// Recoverable decision, advertised to the other peer on the next poll.
+    pub processed: u64,
+    /// Remote confirmation for locally emitted work.
+    pub acknowledged: u64,
+    /// Highest outgoing wire position sent at least once.
+    pub emitted: u64,
+    /// Source database ordinal scanned, possibly ahead of emitted work.
+    pub scanned: u64,
+    pub allocated: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Hold {
+    pub remote_name: String,
+    pub document_id: String,
+    pub branch: String,
+    pub reason: HoldReason,
+    pub held_at_utc_ms: String,
+}
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeadLetter {
+    pub document_id: String,
+    pub error: String,
+    pub error_type: String,
+    pub job_id: String,
+    pub branch: String,
+    pub scopes: Vec<String>,
+    pub operation_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Pointer {
+    #[serde(default)]
+    pub marker: bool,
+    pub source: u64,
+    pub ordinal: u64,
+    pub id: String,
+    pub scope: String,
+    pub sent: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub role: Role,
+    pub id: String,
+    /// Only a restored requester may negotiate a new transport id. Its
+    /// storage key remains stable for channel locks and echo suppression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replacement_id: Option<String>,
+    pub name: String,
+    pub collection_id: String,
+    pub drive: String,
+    pub filter: Filter,
+    pub owner: Subject,
+    pub peer: Option<Manifest>,
+    #[serde(default)]
+    pub peer_received_at: Option<i64>,
+    /// Last authenticated poll with mutually current manifests.
+    #[serde(default)]
+    pub last_exchange_at: Option<i64>,
+    #[serde(default)]
+    pub staged: usize,
+    #[serde(default)]
+    pub progress: Progress,
+    #[serde(default)]
+    pub holds: BTreeMap<String, Hold>,
+    #[serde(default)]
+    pub dead_letters: Vec<DeadLetter>,
+    #[serde(skip)]
+    tracked_letters: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub refusals: Vec<Refusal>,
+    #[serde(default)]
+    pub marker_acks: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub marker_refusals: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) outbox: VecDeque<Pointer>,
+    #[serde(default)]
+    pub(crate) visible: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) refused: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) catch_up: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(crate) created: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(skip)]
+    pub(crate) revision: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_id: Option<String>,
+    pub name: String,
+    pub role: Role,
+    pub collection_id: String,
+    pub progress: Progress,
+    pub pending: usize,
+    #[serde(default)]
+    pub staged: usize,
+    pub held: usize,
+    pub failed: usize,
+    pub peer_manifest_revision: Option<String>,
+}
+impl Channel {
+    pub fn transport_id(&self) -> &str {
+        self.replacement_id.as_deref().unwrap_or(&self.id)
+    }
+    /// Port transports are scoped to the owning process. A new browser
+    /// session retires these saved queues before it opens new links.
+    pub fn is_local_port(&self) -> bool {
+        self.role == Role::Request && self.source.as_ref().is_some_and(|s| s.starts_with("port:"))
+    }
+    /// Check a persisted channel's endpoint without exposing it in reports.
+    pub fn matches_source(&self, source: &str) -> bool {
+        self.role == Role::Request && self.source.as_deref() == Some(source)
+    }
+    /// Last negotiated document set. Byte transfer and other side effects
+    /// must recheck current permissions before acting on these candidates.
+    pub fn candidates(&self) -> impl Iterator<Item = (&str, &BTreeSet<String>)> {
+        self.visible
+            .iter()
+            .map(|(id, scopes)| (id.as_str(), scopes))
+    }
+    pub fn storage_key(&self) -> String {
+        self.role.key(&self.id)
+    }
+    pub fn info(&self) -> ChannelInfo {
+        ChannelInfo {
+            id: self.id.clone(),
+            replacement_id: self.replacement_id.clone(),
+            name: self.name.clone(),
+            role: self.role,
+            collection_id: self.collection_id.clone(),
+            progress: self.progress.clone(),
+            pending: self.outbox.len(),
+            staged: self.staged,
+            held: self.holds.len(),
+            failed: self.dead_letters.len(),
+            peer_manifest_revision: self.peer.as_ref().map(|m| m.revision.clone()),
+        }
+    }
+    pub(crate) fn new(role: Role, t: &Touch, owner: Subject) -> Result<Self> {
+        validate_name(&t.id)?;
+        validate_name(&t.name)?;
+        let (drive, branch) = ph_drive::parse_collection(&t.collection_id)?;
+        let mut filter = t.filter.clone();
+        // Connect leaves the filter branch empty to select the entire
+        // collection. Its collection id still pins the replication branch.
+        if filter.branch.is_empty() {
+            filter.branch = branch.into();
+        }
+        filter.check()?;
+        ensure!(filter.branch == branch, "InvalidCollectionError");
+        ensure!(
+            t.filter.document_id.len() <= 4096 && t.filter.scope.len() <= 128,
+            "filter exceeds limits"
+        );
+        Ok(Self {
+            role,
+            id: t.id.clone(),
+            replacement_id: None,
+            name: t.name.clone(),
+            collection_id: t.collection_id.clone(),
+            drive: drive.into(),
+            filter,
+            owner,
+            peer: None,
+            peer_received_at: None,
+            last_exchange_at: None,
+            staged: 0,
+            progress: Progress::default(),
+            outbox: VecDeque::new(),
+            visible: BTreeMap::new(),
+            holds: BTreeMap::new(),
+            dead_letters: vec![],
+            tracked_letters: Default::default(),
+            refused: BTreeSet::new(),
+            refusals: vec![],
+            marker_acks: BTreeMap::new(),
+            marker_refusals: BTreeSet::new(),
+            catch_up: BTreeMap::new(),
+            created: BTreeSet::new(),
+            source: None,
+            revision: 0,
+        })
+    }
+    pub(crate) fn negotiate(&mut self, manifest: Option<Manifest>) -> Result<()> {
+        if let Some(m) = &manifest {
+            m.check()?;
+            if let Some(old) = &self.peer {
+                ensure!(m.sequence >= old.sequence, "stale peer manifest");
+                ensure!(
+                    m.sequence != old.sequence || m.revision == old.revision,
+                    "conflicting peer manifest"
+                );
+            }
+        }
+        if self.peer.as_ref().map(|m| &m.revision) != manifest.as_ref().map(|m| &m.revision) {
+            self.refused.clear();
+            self.marker_refusals.clear();
+            self.holds.clear();
+        }
+        self.peer = manifest;
+        self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
+        Ok(())
+    }
+    pub(crate) fn ack(&mut self, ordinal: u64) -> Result<()> {
+        ensure!(
+            ordinal <= self.progress.emitted,
+            "acknowledgement exceeds emitted work for {:?} (received {ordinal}, emitted {}, acknowledged {}, allocated {}, scanned {})",
+            self.role,
+            self.progress.emitted,
+            self.progress.acknowledged,
+            self.progress.allocated,
+            self.progress.scanned
+        );
+        if ordinal <= self.progress.acknowledged {
+            return Ok(());
+        }
+        for item in self
+            .outbox
+            .iter()
+            .filter(|p| p.marker && p.sent && p.ordinal <= ordinal)
+        {
+            self.marker_acks.insert(item.id.clone(), item.ordinal);
+        }
+        self.outbox
+            .retain(|item| !item.sent || item.ordinal > ordinal);
+        self.progress.acknowledged = ordinal;
+        Ok(())
+    }
+}
+impl SyncManager {
+    pub(crate) async fn maybe(&self, role: Role, id: &str) -> Result<(u64, Option<Channel>)> {
+        validate_name(id)?;
+        let r = self.reactor.store().get(STATE, &role.key(id)).await?;
+        let mut channel: Option<Channel> = r.value.map(serde_json::from_value).transpose()?;
+        if let Some(ch) = &mut channel {
+            ch.revision = r.revision;
+            ch.track_letters();
+        }
+        Ok((r.revision, channel))
+    }
+    pub async fn load(&self, role: Role, id: &str) -> Result<Channel> {
+        self.maybe(role, id).await?.1.context("Channel not found")
+    }
+    pub(crate) async fn save(&self, state: &mut Channel, mut batch: Commit) -> Result<()> {
+        let key = state.storage_key();
+        batch
+            .guard(STATE, &key, state.revision)
+            .put(STATE, &key, json!(state));
+        let receipt = self.reactor.store().commit(batch).await?;
+        if self.reactor.config().observer.is_some() {
+            let count = state
+                .dead_letters
+                .iter()
+                .filter(|d| !state.tracked_letters.contains(&d.job_id))
+                .map(|d| d.operation_count)
+                .sum();
+            if count > 0 {
+                self.reactor
+                    .observe(ph_reactor::Observation::DeadLetters(count));
+            }
+            state.track_letters();
+        }
+        state.revision = *receipt
+            .revisions
+            .last()
+            .context("missing channel revision")?;
+        Ok(())
+    }
+    pub async fn channels(&self) -> Result<Vec<Channel>> {
+        let mut result = vec![];
+        let mut after = None;
+        loop {
+            let page = self
+                .reactor
+                .store()
+                .scan(STATE, "", after.as_deref(), 512)
+                .await?;
+            let done = page.len() < 512;
+            for entry in page {
+                let mut channel: Channel = serde_json::from_value(entry.value)?;
+                after = Some(entry.key);
+                channel.revision = entry.revision;
+                channel.track_letters();
+                result.push(channel)
+            }
+            if done {
+                return Ok(result);
+            }
+        }
+    }
+    pub async fn remove(&self, role: Role, id: &str) -> Result<()> {
+        let key = role.key(id);
+        let _guard = self.lock(&key).await;
+        let (revision, _) = self.maybe(role, id).await?;
+        let mut batch = Commit::default();
+        batch
+            .guard(STATE, &key, revision)
+            .delete(STATE, &key)
+            .delete(INBOX, &key);
+        self.reactor.store().commit(batch).await?;
+        Ok(())
+    }
+    /// The TypeScript create selector negotiates the reducer independently
+    /// of the signature policy. An unavailable model can return a hint, but
+    /// creation still requires a registered code-first version.
+    pub async fn creation_protocols(
+        &self,
+        view: &ph_reactor::View,
+        available: bool,
+        parent: Option<&ph_reactor::Document>,
+    ) -> Result<Value> {
+        let mut base = if available { 3 } else { 2 };
+        if let Some(doc) = parent {
+            let channels = self.channels().await?;
+            if !channels.is_empty() {
+                let mut ids = BTreeSet::from([doc.header.id.clone()]);
+                for rel in view.edges(&doc.key(), true, None).await? {
+                    if matches!(rel.relationship_type.as_str(), "child" | ph_drive::CHILD) {
+                        ids.insert(rel.source_id);
+                    }
+                }
+                if channels.iter().any(|ch| {
+                    ids.contains(&ch.drive)
+                        && ch.peer.as_ref().is_none_or(|p| {
+                            !p.protocols
+                                .get("base-reducer")
+                                .is_some_and(|v| v.contains(&3))
+                        })
+                }) {
+                    base = 2;
+                }
+            }
+        }
+        Ok(json!({"base-reducer":base}))
+    }
+    /// Baselines describe a peer that announced nothing. They never enable
+    /// running a model against a protocol outside our own manifest.
+    pub fn agreement_basis(&self) -> Value {
+        json!({"local":self.manifest(),"legacy":{"protocols":{"base-reducer":[1,2],"signature":[2],"document-purge":[]},"features":{"marker-refusal":[]}},"wanted":ph_wire::protocols()})
+    }
+    pub async fn agreement(&self, collection: &str) -> Result<Value> {
+        let basis = self.agreement_basis();
+        let mut members = vec![];
+        let mut limits = BTreeMap::<String, Vec<String>>::new();
+        for ch in self
+            .channels()
+            .await?
+            .into_iter()
+            .filter(|c| c.collection_id == collection)
+        {
+            let peer = ch.peer.as_ref();
+            let support = peer
+                .map(|p| json!(p))
+                .unwrap_or_else(|| basis["legacy"].clone());
+            for (protocol, n) in basis["wanted"].as_object().unwrap() {
+                if !support["protocols"][protocol]
+                    .as_array()
+                    .is_some_and(|v| v.contains(n))
+                {
+                    limits
+                        .entry(protocol.clone())
+                        .or_default()
+                        .push(ch.name.clone())
+                }
+            }
+            members.push(json!({"remoteName":ch.name,"announced":peer.is_some(),
+                "protocols":support["protocols"],
+                "features":support["features"]}));
+        }
+        let limited: Vec<_> = limits
+            .into_iter()
+            .map(|(protocol, names)| json!({"protocol":protocol,"remoteNames":names}))
+            .collect();
+        Ok(
+            json!({"collectionId":collection,"local":self.manifest(),"members":members,"limitedBy":limited}),
+        )
+    }
+}
+
+impl Channel {
+    fn track_letters(&mut self) {
+        self.tracked_letters = self.dead_letters.iter().map(|d| d.job_id.clone()).collect();
+    }
+}

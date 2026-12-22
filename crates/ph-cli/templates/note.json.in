@@ -1,0 +1,82 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "@PROJECT@-note",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "@PROJECT@/note",
+        "version": 1
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "text": "",
+          "pinned": false
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "SET_TEXT",
+        "input": {
+          "text": "Approval"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "text": "Approval",
+          "pinned": false
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "SET_PINNED",
+        "input": {
+          "pinned": "true"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "text": "Approval",
+          "pinned": false
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "invalid"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "SET_PINNED",
+        "input": {
+          "pinned": true
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "text": "Approval",
+          "pinned": true
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    }
+  ]
+}

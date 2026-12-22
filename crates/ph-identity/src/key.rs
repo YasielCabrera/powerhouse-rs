@@ -1,0 +1,201 @@
+use crate::{IdentityError, Result};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::{
+    ecdsa::{SigningKey, VerifyingKey},
+    elliptic_curve::rand_core::OsRng,
+    pkcs8::{DecodePrivateKey, EncodePrivateKey},
+};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// Application signing material. Only the public DID and JWK are exportable
+/// as JSON. Hosts can inject their own protected signing key at startup.
+#[derive(Clone)]
+pub struct AppKey {
+    key: SigningKey,
+    did: String,
+}
+
+impl AppKey {
+    pub fn generate() -> Self {
+        Self::from_signing_key(SigningKey::random(&mut OsRng))
+    }
+
+    pub fn from_signing_key(key: SigningKey) -> Self {
+        let point = key.verifying_key().to_encoded_point(true);
+        let did = format!(
+            "did:key:z{}",
+            bs58::encode([&[0x80, 0x24], point.as_bytes()].concat()).into_string()
+        );
+        Self { key, did }
+    }
+
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    pub fn signing_key(&self) -> SigningKey {
+        self.key.clone()
+    }
+
+    pub fn public_jwk(&self) -> Value {
+        let point = self.key.verifying_key().to_encoded_point(false);
+        let bytes = point.as_bytes();
+        json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": URL_SAFE_NO_PAD.encode(&bytes[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&bytes[33..]),
+            "ext": true,
+            "key_ops": ["verify"]
+        })
+    }
+
+    /// Load a PKCS#8 key or create it, atomically, in a trusted directory.
+    /// Existing malformed or inaccessible files are never silently replaced.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load(path.as_ref(), false)
+    }
+
+    /// Atomically replace the key. Hosts separately revoke the previous DID
+    /// in the account registry and reconnect sessions using it.
+    pub fn rotate(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load(path.as_ref(), true)
+    }
+
+    fn load(path: &Path, rotate: bool) -> Result<Self> {
+        let file = store::LockedFile::acquire(path)?;
+        if let Some(bytes) = file.read(4096)? {
+            let key = SigningKey::from_pkcs8_der(&bytes).map_err(|_| IdentityError::Key)?;
+            if !rotate {
+                return Ok(Self::from_signing_key(key));
+            }
+        }
+        let fresh = Self::generate();
+        let bytes = fresh.key.to_pkcs8_der().map_err(|_| IdentityError::Key)?;
+        file.write(bytes.as_bytes())?;
+        Ok(fresh)
+    }
+}
+
+pub(crate) fn verifying_key(did: &str) -> Result<VerifyingKey> {
+    let encoded = did
+        .strip_prefix("did:key:z")
+        .filter(|encoded| encoded.len() <= 48)
+        .ok_or(IdentityError::Key)?;
+    let mut bytes = [0; 35];
+    let count = bs58::decode(encoded)
+        .onto(&mut bytes[..])
+        .map_err(|_| IdentityError::Key)?;
+    if count != bytes.len() || bytes[..2] != [0x80, 0x24] || !matches!(bytes[2], 2 | 3) {
+        return Err(IdentityError::Key);
+    }
+    VerifyingKey::from_sec1_bytes(&bytes[2..]).map_err(|_| IdentityError::Key)
+}
+
+pub(crate) mod store {
+    use crate::{IdentityError, Result};
+    use std::{
+        fs::{File, OpenOptions},
+        io::{ErrorKind, Read, Write},
+        path::{Path, PathBuf},
+    };
+    use tempfile::NamedTempFile;
+    use zeroize::Zeroizing;
+
+    /// Serialize read-modify-write cycles using a stable sibling lock. Replacing
+    /// the contents atomically leaves the lock inode untouched.
+    pub struct LockedFile<'a> {
+        path: &'a Path,
+        _guard: File,
+    }
+
+    impl<'a> LockedFile<'a> {
+        pub fn acquire(path: &'a Path) -> Result<Self> {
+            let mut lock_name = path.as_os_str().to_os_string();
+            lock_name.push(".lock");
+            let guard = open(&PathBuf::from(lock_name), true)?;
+            guard.lock()?;
+            Ok(Self {
+                path,
+                _guard: guard,
+            })
+        }
+
+        pub fn read(&self, max_bytes: u64) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            let file = match open(self.path, false) {
+                Ok(file) => file,
+                Err(IdentityError::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(other) => return Err(other),
+            };
+            let size = file.metadata()?.len();
+            if size > max_bytes {
+                return Err(IdentityError::Unavailable);
+            }
+            let mut bytes = Zeroizing::new(Vec::with_capacity(size as usize + 1));
+            file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(IdentityError::Unavailable);
+            }
+            Ok(Some(bytes))
+        }
+
+        pub fn write(&self, bytes: &[u8]) -> Result<()> {
+            let parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut tmp = NamedTempFile::new_in(parent)?;
+            tmp.write_all(bytes)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(self.path).map_err(|e| e.error)?;
+            #[cfg(unix)]
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        }
+    }
+
+    fn open(path: &Path, create: bool) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(create).create(create);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT prevents following Windows symlinks.
+            options.custom_flags(0x00200000);
+        }
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(IdentityError::Permissions);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(IdentityError::Permissions);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o077 != 0
+                || meta.uid() != rustix::process::geteuid().as_raw()
+                || meta.nlink() != 1
+            {
+                return Err(IdentityError::Permissions);
+            }
+        }
+        Ok(file)
+    }
+}

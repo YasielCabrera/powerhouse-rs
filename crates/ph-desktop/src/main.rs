@@ -1,0 +1,97 @@
+use anyhow::Result;
+use clap::Parser;
+use ph_desktop::{Config, Desktop};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(version, about = "Powerhouse desktop • local-first document workspace")]
+struct Options {
+    /// Run package subgraphs, processors and tasks without binding a port.
+    #[cfg(feature = "embedded")]
+    #[arg(long)]
+    embedded: bool,
+    /// Switchboard JSON for the in-process services, including the node profile.
+    #[cfg(feature = "embedded")]
+    #[arg(long, conflicts_with = "config")]
+    services: Option<PathBuf>,
+    #[arg(long, env = "PH_USER_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[arg(long)]
+    package: Vec<PathBuf>,
+    /// Seed a real project in an empty workspace.
+    #[arg(long)]
+    demo: bool,
+    #[arg(long)]
+    memory: bool,
+    #[arg(long)]
+    no_examples: bool,
+    /// Use a disposable store, drive egui and write a screenshot after undo and redo.
+    #[arg(long, value_name = "PNG")]
+    smoke_test: Option<PathBuf>,
+    /// Check the native account controls in a fresh disposable workspace.
+    #[arg(long, requires = "smoke_test")]
+    smoke_account: bool,
+    /// Exercise a real private policy and wallet grant in a disposable workspace.
+    #[arg(long, requires = "smoke_test", conflicts_with = "smoke_account")]
+    smoke_sharing: bool,
+    /// Runtime JSON, with paths resolved relative to the file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long, default_value_t = 1200)]
+    width: u16,
+    #[arg(long, default_value_t = 780)]
+    height: u16,
+}
+fn main() -> Result<()> {
+    let args = Options::parse();
+    #[cfg(feature = "embedded")]
+    let services = args
+        .services
+        .as_deref()
+        .map(ph_desktop::switchboard::Config::load)
+        .transpose()?;
+    #[cfg(feature = "embedded")]
+    let service_profile = services.as_ref().map(|cfg| cfg.node.clone());
+    #[cfg(not(feature = "embedded"))]
+    let service_profile: Option<Config> = None;
+    let explicit_profile = args.config.is_some() || service_profile.is_some();
+    let config = if let Some(path) = args.config {
+        let mut config: Config = serde_json::from_slice(&std::fs::read(&path)?)?;
+        config.resolve_paths(path.parent().unwrap_or(std::path::Path::new(".")));
+        config
+    } else {
+        service_profile.unwrap_or_else(|| Config::at(".powerhouse-desktop"))
+    };
+    let data_dir = args
+        .data_dir
+        .or_else(|| explicit_profile.then(|| config.data_dir.clone()));
+    let (mut config, title) = ph_desktop::launch(
+        config,
+        "Powerhouse",
+        data_dir,
+        option_env!("PH_DESKTOP_BUNDLE"),
+    )?;
+    config.memory |= args.memory;
+    config.examples &= !args.no_examples;
+    config.packages.extend(args.package);
+    let disposable = args.smoke_account.then(tempfile::tempdir).transpose()?;
+    let mut app = Desktop::new(config)
+        .title(title)
+        .demo(args.demo)
+        .window_size(args.width.into(), args.height.into());
+    #[cfg(feature = "embedded")]
+    if args.embedded || services.is_some() {
+        let config = services.unwrap_or_default();
+        app = app.embedded(move |_| Ok(ph_desktop::switchboard::Builder::new(config.clone())));
+    }
+    if let Some(output) = args.smoke_test {
+        app = app.smoke_test(output);
+        if args.smoke_sharing {
+            app = app.smoke_sharing();
+        }
+        if let Some(dir) = &disposable {
+            app.runtime.config = Config::at(dir.path());
+        }
+    }
+    app.run()
+}

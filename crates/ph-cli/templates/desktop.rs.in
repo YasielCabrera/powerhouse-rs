@@ -1,0 +1,22 @@
+use @CRATE@::{editors, models, processors, subgraphs};
+use ph_desktop::{Config, Desktop, switchboard};
+
+fn main() -> anyhow::Result<()> {
+    let config = Config {
+        examples: false,
+        document_drive: true,
+        ..Config::at(".notes")
+    };
+    let (config, title) = ph_desktop::launch(
+        config, "Notes", std::env::var_os("PH_USER_DATA_DIR").map(Into::into),
+        option_env!("PH_DESKTOP_BUNDLE"),
+    )?;
+    let mut desktop = Desktop::new(config).title(title).embedded(|_| {
+        let services = switchboard::Builder::new(Default::default());
+        Ok(processors::install(subgraphs::install(services)))
+    });
+    for model in models::all()? {
+        desktop = desktop.model(model)?;
+    }
+    editors::install(desktop).run()
+}

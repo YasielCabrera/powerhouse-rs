@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="318" viewBox="0 0 510 159" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">A command creates a job. The executor commits a conditional append. A projection coordinator advances the read frontier. Sync and processors follow the durable feed independently.</title>
+  <rect x="0" y="0" width="510" height="159" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <text x="1" y="11" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="57.001" lengthAdjust="spacingAndGlyphs" fill="#007568">01  ACCEPTED</text>
+  <rect x="1" y="22" width="146" height="46" rx="6" fill="#F2F7F7" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="74" y="42.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11.5" textLength="69.161" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Write handle</text>
+  <text x="74" y="55" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.5" textLength="72.01" lengthAdjust="spacingAndGlyphs" fill="#49636E">Durable job + IDs</text>
+  <polyline points="148,45 179,45" fill="none" stroke="#007568" stroke-width="1.5"/>
+  <polygon points="179,45 174.993,42.543 174.993,47.457" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <text x="182" y="11" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="52.029" lengthAdjust="spacingAndGlyphs" fill="#007568">02  WRITTEN</text>
+  <rect x="182" y="22" width="146" height="46" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="255" y="42.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11.5" textLength="81.501" lengthAdjust="spacingAndGlyphs" fill="#00594F">Commit receipt</text>
+  <text x="255" y="55" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.5" textLength="75.905" lengthAdjust="spacingAndGlyphs" fill="#00594F">Log + feed + token</text>
+  <polyline points="329,45 360,45" fill="none" stroke="#007568" stroke-width="1.5"/>
+  <polygon points="360,45 355.993,42.543 355.993,47.457" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <text x="363" y="11" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="57.222" lengthAdjust="spacingAndGlyphs" fill="#007568">03  READABLE</text>
+  <rect x="363" y="22" width="146" height="46" rx="6" fill="#123846" stroke="#123846" stroke-width="0.8"/>
+  <text x="436" y="42.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11.5" textLength="86.986" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Authorized view</text>
+  <text x="436" y="55" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.5" textLength="106.153" lengthAdjust="spacingAndGlyphs" fill="#D1E5E8">Required views caught up</text>
+  <text x="164" y="34" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="8" textLength="14.336" lengthAdjust="spacingAndGlyphs" fill="#49636E">Run</text>
+  <text x="345" y="34" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="8" textLength="20.216" lengthAdjust="spacingAndGlyphs" fill="#49636E">Index</text>
+  <polyline points="255,69 255,91" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polyline points="74,91 436,91" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polyline points="74,91 74,107" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="74,107 76.091,103.59 71.909,103.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="1" y="109" width="146" height="38" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="74" y="125.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.7" textLength="62.552" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Remote sync</text>
+  <text x="74" y="138" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="81.99" lengthAdjust="spacingAndGlyphs" fill="#49636E">Per-peer checkpoint</text>
+  <polyline points="255,91 255,107" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="255,107 257.091,103.59 252.909,103.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="182" y="109" width="146" height="38" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="255" y="125.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.7" textLength="62.691" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Search index</text>
+  <text x="255" y="138" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="86.59" lengthAdjust="spacingAndGlyphs" fill="#49636E">Processor checkpoint</text>
+  <polyline points="436,91 436,107" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="436,107 438.091,103.59 433.909,103.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="363" y="109" width="146" height="38" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="436" y="125.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.7" textLength="52.034" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Subscriber</text>
+  <text x="436" y="138" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="87.612" lengthAdjust="spacingAndGlyphs" fill="#49636E">Event + catch-up read</text>
+  <circle cx="255" cy="91" r="2.5" fill="#00594F" stroke="none" stroke-width="1"/>
+</svg>

@@ -4,10 +4,10 @@
 mod embedded;
 mod model;
 mod replica;
-pub mod signing;
+pub use ph_signing as signing;
 mod store;
 mod sync;
-mod wire;
+pub use ph_wire as wire;
 
 pub use model::Model;
 pub use replica::Replica;

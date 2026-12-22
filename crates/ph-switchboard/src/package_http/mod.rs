@@ -1,0 +1,469 @@
+//! Package-owned HTTP scopes over the same request authorization as GraphQL.
+//! A dynamic catalog is compiled before it is published with a package.
+mod hooks;
+use super::{Host, Node, NodeGraph, extensions, packages::Packages};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{OriginalUri, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::StreamExt;
+use ph_api::{RequestContext, Value, json};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+pub use hooks::WebhookStore;
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const DEFAULT_BODY: usize = 1024 * 1024;
+
+/// A Rust package mounts an ordinary Axum router beneath /api/<npm name>.
+/// A verified RequestContext is available as an Axum Extension.
+pub struct Scope {
+    name: String,
+    router: Router,
+    auth: Auth,
+}
+impl Scope {
+    pub fn new(name: impl Into<String>, router: Router) -> Self {
+        Self {
+            name: name.into(),
+            router,
+            auth: Auth::Renown,
+        }
+    }
+    pub fn public(mut self) -> Self {
+        self.auth = Auth::Public;
+        self
+    }
+    pub fn optional(mut self) -> Self {
+        self.auth = Auth::Optional;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Auth {
+    Public,
+    Renown,
+    #[serde(rename = "renown-optional")]
+    Optional,
+    Custom,
+}
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Spec {
+    index: usize,
+    path: String,
+    methods: Vec<String>,
+    auth: Auth,
+    max_body_bytes: usize,
+    prefix: bool,
+    body: String,
+}
+#[derive(Deserialize)]
+struct Inventory {
+    owner: String,
+    hooks: Vec<String>,
+    routes: Vec<Spec>,
+}
+#[derive(Clone)]
+struct Endpoint {
+    node: Node,
+    spec: Arc<Spec>,
+}
+#[derive(Default)]
+pub(crate) struct Catalog {
+    owners: BTreeSet<String>,
+    routes: BTreeMap<String, matchit::Router<Endpoint>>,
+    hooks: BTreeMap<(String, String), Node>,
+}
+
+fn valid_namespace(name: &str) -> bool {
+    let parts = name
+        .strip_prefix('@')
+        .unwrap_or(name)
+        .split('/')
+        .collect::<Vec<_>>();
+    parts.len() == if name.starts_with('@') { 2 } else { 1 }
+        && parts.iter().all(|part| {
+            part.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+}
+fn template(value: &str) -> Result<String> {
+    let mut out = String::new();
+    for part in value.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        if let Some(name) = part.strip_prefix(':').or_else(|| part.strip_prefix('*')) {
+            ensure!(
+                name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !name.is_empty(),
+                "invalid route parameter"
+            );
+            out.push('{');
+            if part.starts_with('*') {
+                out.push('*');
+            }
+            out.push_str(name);
+            out.push('}');
+        } else {
+            ensure!(
+                !matches!(part, "." | "..") && !part.contains(['?', '#', '\\', '%', '{', '}']),
+                "invalid route path"
+            );
+            out.push_str(part);
+        }
+    }
+    Ok(out)
+}
+
+impl Catalog {
+    pub(super) fn owners(&self, scopes: &[Scope]) -> BTreeSet<String> {
+        self.owners
+            .iter()
+            .cloned()
+            .chain(scopes.iter().map(|s| s.name.clone()))
+            .collect()
+    }
+    pub fn from_nodes(nodes: &[Node], graphs: &[NodeGraph]) -> Result<Self> {
+        Self::with_plugins(nodes, graphs, &[])
+    }
+    pub fn with_plugins(
+        nodes: &[Node],
+        graphs: &[NodeGraph],
+        plugins: &[extensions::PluginServices],
+    ) -> Result<Self> {
+        let mut catalog = Self::default();
+        let entries = nodes
+            .iter()
+            .cloned()
+            .chain(graphs.iter().map(NodeGraph::node))
+            .filter_map(|node| {
+                node.description()
+                    .get("http")
+                    .cloned()
+                    .map(|http| (node, http))
+            })
+            .chain(plugins.iter().map(|p| (p.worker.clone(), p.http.clone())));
+        for (node, value) in entries {
+            let inventory: Inventory = serde_json::from_value(value)?;
+            if inventory.routes.is_empty() && inventory.hooks.is_empty() {
+                continue;
+            }
+            let name = inventory.owner;
+            ensure!(
+                valid_namespace(&name) && node.package() == Some(&name),
+                "invalid package HTTP owner"
+            );
+            catalog.owners.insert(name.clone());
+            for hook in inventory.hooks {
+                ensure!(
+                    valid_namespace(&hook)
+                        && catalog
+                            .hooks
+                            .insert((name.clone(), hook), node.clone())
+                            .is_none(),
+                    "invalid or duplicate webhook registration"
+                );
+            }
+            for route in inventory.routes {
+                ensure!(
+                    (route.body == "stream" || route.max_body_bytes <= MAX_BODY)
+                        && matches!(route.body.as_str(), "parsed" | "none" | "raw" | "stream"),
+                    "invalid body mode or request limit above 8 MiB"
+                );
+                let path = format!("/{name}{}", template(&route.path)?);
+                let endpoint = Endpoint {
+                    node: node.clone(),
+                    spec: Arc::new(route),
+                };
+                for method in &endpoint.spec.methods {
+                    let table = catalog.routes.entry(method.clone()).or_default();
+                    table
+                        .insert(path.clone(), endpoint.clone())
+                        .context("conflicting package routes")?;
+                    if endpoint.spec.prefix {
+                        table
+                            .insert(format!("{path}/{{*__path}}"), endpoint.clone())
+                            .context("conflicting package prefix")?;
+                    }
+                }
+            }
+        }
+        Ok(catalog)
+    }
+    fn lookup(&self, method: &str, path: &str) -> Option<(Endpoint, Value)> {
+        let found = self.routes.get(method)?.at(path).ok()?;
+        let mut params = json!({});
+        for (k, v) in found.params.iter() {
+            params[k] = json!(percent_encoding::percent_decode_str(v).decode_utf8().ok()?);
+        }
+        Some((found.value.clone(), params))
+    }
+}
+
+#[derive(Clone)]
+struct Web {
+    host: Host,
+    fixed: Arc<Catalog>,
+    managed: Packages,
+    hooks: WebhookStore,
+}
+impl Web {
+    fn catalog(&self, owner: &str) -> Option<Arc<Catalog>> {
+        if self.fixed.owners.contains(owner) {
+            return Some(self.fixed.clone());
+        }
+        self.managed.http(owner)
+    }
+}
+async fn context(host: &Host, headers: &HeaderMap, auth: Auth) -> Result<(RequestContext, bool)> {
+    if matches!(auth, Auth::Public | Auth::Custom) {
+        return Ok((host.request(Default::default()), false));
+    }
+    let enabled = host.authorization()?.policy() != ph_identity::AuthorizationPolicy::Open;
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let raw = values.next().map(|v| v.to_str()).transpose()?;
+    ensure!(values.next().is_none(), "duplicate authorization");
+    let identity = host.authenticate_request(raw).await?;
+    host.admit(&identity).await?;
+    ensure!(
+        !enabled || auth == Auth::Optional || identity.claims().is_some(),
+        "UNAUTHENTICATED"
+    );
+    Ok((host.request(identity), enabled))
+}
+
+pub(super) fn router(
+    host: &Host,
+    fixed: Catalog,
+    managed: Packages,
+    hooks: WebhookStore,
+    scopes: Vec<Scope>,
+) -> Result<Router> {
+    let mut native = Router::new();
+    let mut names = BTreeSet::new();
+    for Scope { name, router, auth } in scopes {
+        ensure!(
+            valid_namespace(&name)
+                && names.insert(name.clone())
+                && !fixed.owners.contains(&name)
+                && managed.http(&name).is_none(),
+            "invalid or duplicate native package HTTP owner {name}"
+        );
+        let anchor = host.clone();
+        let layer = from_fn(move |mut req: Request, next: Next| {
+            let host = anchor.clone();
+            async move {
+                let Ok((ctx, _)) = context(&host, req.headers(), auth).await else {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                };
+                req.extensions_mut().insert(ctx);
+                next.run(req).await
+            }
+        });
+        let bound = router.layer(layer);
+        native = native.nest(&format!("/{name}"), bound.clone());
+        if let Some(rest) = name.strip_prefix('@') {
+            native = native.nest(&format!("/%40{rest}"), bound);
+        }
+    }
+    let state = Web {
+        host: host.clone(),
+        fixed: Arc::new(fixed),
+        managed,
+        hooks,
+    };
+    let dynamic = Router::new()
+        .route("/{*rest}", any(route))
+        .with_state(state.clone());
+    let api = native.merge(dynamic);
+    let hooks = Router::new()
+        .route("/webhooks/{token}", any(hooks::receive))
+        .with_state(state);
+    Ok(hooks.nest("/api", api))
+}
+
+async fn route(
+    State(web): State<Web>,
+    OriginalUri(original): OriginalUri,
+    req: Request,
+) -> Response {
+    let Some(api_path) = original
+        .path()
+        .strip_prefix(&format!("{}/api/", web.host.prefix))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let path = format!("/{}", api_path.trim_end_matches('/'));
+    let path = path
+        .strip_prefix("/%40")
+        .map_or(path.clone(), |v| format!("/@{v}"));
+    let mut parts = path.trim_start_matches('/').split('/');
+    let owner = match parts.next() {
+        Some(org) if org.starts_with('@') => format!("{org}/{}", parts.next().unwrap_or_default()),
+        Some(v) => v.into(),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Some(table) = web.catalog(&owner) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let method = req.method().clone();
+    let Some((endpoint, params)) = table.lookup(method.as_str(), &path).or_else(|| {
+        if method == Method::HEAD {
+            table.lookup("GET", &path)
+        } else {
+            None
+        }
+    }) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let spec = endpoint.spec;
+    let (parts, stream) = req.into_parts();
+    let Ok((ctx, enabled)) = context(&web.host, &parts.headers, spec.auth).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error":"Authentication required"})),
+        )
+            .into_response();
+    };
+    let write = !matches!(method, Method::GET | Method::HEAD);
+    let headers = plain_headers(&parts.headers, spec.auth == Auth::Custom);
+    let mut upload: Option<ph_extensions::ByteStream> = None;
+    let body = if write && spec.body == "stream" {
+        upload = Some(Box::pin(
+            stream.into_data_stream().map(|p| p.map_err(Into::into)),
+        ));
+        String::new()
+    } else if write && spec.body != "none" {
+        let Ok(bytes) = to_bytes(stream, spec.max_body_bytes).await else {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({"error":"Payload too large"})),
+            )
+                .into_response();
+        };
+        STANDARD.encode(bytes)
+    } else {
+        String::new()
+    };
+    let Some((origin, proto, host)) = origin(&web.host, &parts.headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let prefix = &web.host.prefix;
+    let full = original.path_and_query().map_or("/", |v| v.as_str());
+    let input = json!({"index":spec.index,"params":params,"verb":method.as_str(),"url":format!("{origin}{full}"),
+        "path":full,"headers":headers,"body":body,"authEnabled":enabled,"transport":{"host":host,"proto":proto,"prefix":prefix,"baseUrl":format!("{origin}{prefix}")}});
+    match endpoint
+        .node
+        .stream_http(ctx, input, write, upload)
+        .await
+        .and_then(|reply| {
+            let (builder, empty) = response_head(&reply.head, method == Method::HEAD)?;
+            let body = if empty {
+                Body::empty()
+            } else {
+                Body::from_stream(reply.body)
+            };
+            Ok(builder.body(body)?)
+        }) {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"Internal server error"})),
+        )
+            .into_response(),
+    }
+}
+
+fn origin(host: &Host, headers: &HeaderMap) -> Option<(String, String, String)> {
+    let url = if let Some(value) = &host.public_origin {
+        url::Url::parse(value).ok()?
+    } else {
+        let authority = headers
+            .get(header::HOST)?
+            .to_str()
+            .ok()?
+            .parse::<axum::http::uri::Authority>()
+            .ok()?;
+        url::Url::parse(&format!("http://{authority}")).ok()?
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let base = url.origin().ascii_serialization();
+    let authority = base.split_once("://")?.1.to_owned();
+    Some((base, url.scheme().into(), authority))
+}
+fn plain_headers(headers: &HeaderMap, custom: bool) -> Value {
+    let mut values = json!({});
+    for (name, v) in headers {
+        if !custom
+            && matches!(
+                name.as_str(),
+                "authorization" | "cookie" | "proxy-authorization"
+            )
+        {
+            continue;
+        }
+        if let Ok(value) = v.to_str() {
+            values[name.as_str()] = json!(value);
+        }
+    }
+    values
+}
+fn response_head(v: &Value, head: bool) -> Result<(axum::http::response::Builder, bool)> {
+    let status = StatusCode::from_u16(u16::try_from(
+        v["status"].as_u64().context("invalid response status")?,
+    )?)?;
+    ensure!(!status.is_informational(), "unsupported response status");
+    let mut response = Response::builder().status(status);
+    let headers = serde_json::from_value::<Vec<(String, String)>>(
+        v.get("headers").cloned().unwrap_or(json!([])),
+    )?;
+    for (name, value) in headers {
+        let name = HeaderName::try_from(name)?;
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "transfer-encoding"
+                | "content-length"
+                | "upgrade"
+                | "keep-alive"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+        ) {
+            continue;
+        }
+        response = response.header(name, HeaderValue::try_from(value)?);
+    }
+    Ok((response, head || matches!(status.as_u16(), 204 | 205 | 304)))
+}
+fn reply(v: &Value, head: bool) -> Result<Response> {
+    let (response, empty) = response_head(v, head)?;
+    let bytes = if empty {
+        vec![]
+    } else {
+        STANDARD.decode(v["body"].as_str().unwrap_or(""))?
+    };
+    ensure!(bytes.len() <= MAX_BODY, "response too large");
+    Ok(response.body(Body::from(bytes))?)
+}

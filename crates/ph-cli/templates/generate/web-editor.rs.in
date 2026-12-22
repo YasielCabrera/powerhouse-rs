@@ -1,0 +1,29 @@
+pub use @CRATE@::models::@MODEL@::TYPE;
+use ph_web::EditorProps;
+use yew::prelude::*;
+
+/// Documents remember which editor to open by this id.
+pub const ID: &str = "@PROJECT@-@FILE@";
+pub const NAME: &str = "@TITLE@";
+
+// Read the state into the model's own type with props.document.global. Send
+// a change with props.dispatch.send("ACTION", &Input { ... }).await, and the
+// component renders again with the resulting document.
+#[function_component]
+pub fn Editor(props: &EditorProps) -> Html {
+    let state = &props.document.state["global"];
+    let fields = state.as_object().into_iter().flatten();
+    html! {
+        <article>
+            <h2>{&props.document.header.name}</h2>
+            <dl>
+                {for fields.map(|(name, value)| html! {
+                    <>
+                        <dt>{name}</dt>
+                        <dd>{value.as_str().map_or_else(|| value.to_string(), str::to_owned)}</dd>
+                    </>
+                })}
+            </dl>
+        </article>
+    }
+}

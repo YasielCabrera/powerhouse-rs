@@ -1,0 +1,178 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "quota-1-to-2",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "example/quota",
+        "version": 1
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "minutes": 10
+        },
+        "local": {
+          "visible": false
+        },
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "LOG_MINUTES",
+        "input": {
+          "minutes": 2
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "minutes": 8
+        },
+        "local": {
+          "visible": false
+        },
+        "dispatches": [
+          {
+            "type": "COPY_CHILD_DOCUMENT",
+            "input": {
+              "id": "case-0",
+              "newId": "entry-unsigned"
+            }
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "TOGGLE_QUOTA",
+        "input": {}
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "minutes": 8
+        },
+        "local": {
+          "visible": true
+        },
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "LOG_MINUTES",
+        "input": {
+          "minutes": 11
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "minutes": 8
+        },
+        "local": {
+          "visible": true
+        },
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "QUOTA_EXCEEDED"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "upgrade",
+        "version": 2
+      },
+      "expect": {
+        "version": 2,
+        "global": {
+          "minutes": 8,
+          "label": "example/quota"
+        },
+        "local": {
+          "visible": true
+        },
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "LOG_MINUTES",
+        "input": {
+          "minutes": 1
+        }
+      },
+      "expect": {
+        "version": 2,
+        "global": {
+          "minutes": 7,
+          "label": "example/quota"
+        },
+        "local": {
+          "visible": true
+        },
+        "dispatches": [
+          {
+            "type": "COPY_CHILD_DOCUMENT",
+            "input": {
+              "id": "case-3",
+              "newId": "entry-unsigned"
+            }
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "TOGGLE_QUOTA",
+        "input": {}
+      },
+      "expect": {
+        "version": 2,
+        "global": {
+          "minutes": 7,
+          "label": "example/quota"
+        },
+        "local": {
+          "visible": false
+        },
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "example/quota",
+        "version": 2
+      },
+      "expect": {
+        "version": 2,
+        "global": {
+          "minutes": 10,
+          "label": "Initial"
+        },
+        "local": {
+          "visible": false
+        },
+        "dispatches": [],
+        "error": null
+      }
+    }
+  ]
+}

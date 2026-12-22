@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="346" viewBox="0 0 510 173" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">One signed scenario passes through TypeScript, Rust and a future language adapter. Each output is compared with a reviewed expectation. A separate run connects real peers.</title>
+  <rect x="0" y="0" width="510" height="173" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <text x="0" y="11" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="40.613" lengthAdjust="spacingAndGlyphs" fill="#007568">01   INPUT</text>
+  <text x="180" y="11" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="92.03" lengthAdjust="spacingAndGlyphs" fill="#007568">02   SAME COMMANDS</text>
+  <text x="374" y="11" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="51.204" lengthAdjust="spacingAndGlyphs" fill="#007568">03   VERDICT</text>
+  <rect x="1" y="48" width="126" height="48" rx="6" fill="#123846" stroke="#123846" stroke-width="0.8"/>
+  <text x="64" y="69.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11.2" textLength="79.677" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Signed scenario</text>
+  <text x="64" y="82" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="88.67" lengthAdjust="spacingAndGlyphs" fill="#D1E5E8">Clock + delivery order</text>
+  <polyline points="153,71 153,38" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="347,71 347,38" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="153,38 178,38" fill="none" stroke="#49636E" stroke-width="1"/>
+  <polygon points="178,38 174.76,36.014 174.76,39.986" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="180" y="24" width="141" height="28" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="250.5" y="41.498" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="84.365" lengthAdjust="spacingAndGlyphs" fill="#325489">TypeScript driver</text>
+  <polyline points="321,38 347,38" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="153,71 178,71" fill="none" stroke="#49636E" stroke-width="1"/>
+  <polygon points="178,71 174.76,69.014 174.76,72.986" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="180" y="57" width="141" height="28" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="250.5" y="74.498" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="53.7" lengthAdjust="spacingAndGlyphs" fill="#00594F">Rust driver</text>
+  <polyline points="321,71 347,71" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="153,71 153,104" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="347,71 347,104" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="153,104 178,104" fill="none" stroke="#49636E" stroke-width="1"/>
+  <polygon points="178,104 174.76,102.014 174.76,105.986" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="180" y="90" width="141" height="28" rx="6" fill="#F2F7F7" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="250.5" y="107.498" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="87.121" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Future port driver</text>
+  <polyline points="321,104 347,104" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="127,71 153,71" fill="none" stroke="#49636E" stroke-width="1.05"/>
+  <polyline points="347,71 372,71" fill="none" stroke="#49636E" stroke-width="1"/>
+  <polygon points="372,71 368.59,68.909 368.59,73.091" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="374" y="48" width="135" height="48" rx="6" fill="#FDEDE1" stroke="#EEC7AC" stroke-width="0.8"/>
+  <text x="441.5" y="69.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="95.359" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Compare each step</text>
+  <text x="441.5" y="82" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.2" textLength="93.178" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Reviewed expectations</text>
+  <rect x="0" y="131" width="510" height="40" rx="5" fill="#F2F7F7" stroke="none" stroke-width="1"/>
+  <text x="13" y="155" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="41.973" lengthAdjust="spacingAndGlyphs" fill="#00594F">ALSO RUN</text>
+  <text x="85" y="155" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.5" textLength="50.463" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Real client</text>
+  <polyline points="148,151 196,151" fill="none" stroke="#007568" stroke-width="1.2"/>
+  <polygon points="196,151 192.59,148.909 192.59,153.091" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <polygon points="148,151 151.41,153.091 151.41,148.909" fill="#007568" stroke="#007568" stroke-width="0.6"/>
+  <text x="210" y="155" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.5" textLength="53.897" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Real server</text>
+  <polyline points="277,140 277,162" fill="none" stroke="#C8D9DB" stroke-width="0.9"/>
+  <text x="292" y="155" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="10.4" textLength="176.894" lengthAdjust="spacingAndGlyphs" fill="#00594F">Verify public behavior after reconnect</text>
+</svg>

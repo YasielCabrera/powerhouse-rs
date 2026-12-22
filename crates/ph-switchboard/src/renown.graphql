@@ -1,0 +1,106 @@
+scalar PHID
+
+type Query {
+  renownCredentials(input: RenownCredentialsInput!): [RenownCredentialRow!]!
+  renownUsers(input: RenownUsersInput!): [RenownUserRow!]!
+}
+
+type Mutation {
+  renown_issueCredential(input: RenownCredential_InitInput!, username: String, userImage: String, userDocId: PHID): String!
+  renown_upsertProfile(address: String!, username: String, userImage: String, signature: String, timestamp: String): String!
+  renown_revokeCredential(credentialId: String!, signature: String, timestamp: String): Boolean!
+}
+
+input RenownCredentialsInput {
+  driveId: String
+  ethAddress: String!
+  did: String!
+  includeRevoked: Boolean
+}
+
+input RenownUsersInput {
+  driveId: String
+  ethAddresses: [String!]!
+}
+
+input RenownCredential_InitInput {
+  id: String!
+  context: [String!]!
+  type: [String!]!
+  issuer: RenownIssuerInput!
+  credentialSubject: RenownSubjectInput!
+  credentialSchema: RenownSchemaInput!
+  issuanceDate: String!
+  expirationDate: String!
+  proof: RenownProofInput!
+}
+
+input RenownIssuerInput {
+  id: String!
+  ethereumAddress: String!
+}
+
+input RenownSubjectInput {
+  id: String!
+  app: String!
+}
+
+input RenownSchemaInput {
+  id: String!
+  type: String!
+}
+
+input RenownProofInput {
+  type: String!
+  created: String!
+  verificationMethod: String!
+  proofPurpose: String!
+  proofValue: String!
+  ethereumAddress: String!
+  eip712: RenownTypedDataInput!
+}
+
+input RenownTypedDataInput {
+  domain: RenownDomainInput!
+  primaryType: String!
+}
+
+input RenownDomainInput {
+  version: String!
+  chainId: Int!
+}
+
+type RenownCredentialRow {
+  documentId: String!
+  credentialId: String!
+  context: [String!]!
+  type: [String!]!
+  issuerId: String!
+  issuerEthereumAddress: String!
+  issuanceDate: String!
+  expirationDate: String
+  credentialSubjectId: String!
+  credentialSubjectApp: String!
+  credentialStatusId: String
+  credentialStatusType: String
+  credentialSchemaId: String!
+  credentialSchemaType: String!
+  proofVerificationMethod: String!
+  proofEthereumAddress: String!
+  proofCreated: String!
+  proofPurpose: String!
+  proofType: String!
+  proofValue: String!
+  proofEip712Domain: String!
+  proofEip712PrimaryType: String!
+  revoked: Boolean!
+}
+
+type RenownUserRow {
+  documentId: String!
+  username: String
+  ethAddress: String!
+  userImage: String
+  createdAt: String!
+  updatedAt: String!
+}

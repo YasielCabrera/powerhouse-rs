@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="432" viewBox="0 0 510 216" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">A TypeScript browser and a native Rust application connect to Rust Switchboard. Either server language can serve either client. Each participant has its own event store.</title>
+  <rect x="0" y="0" width="510" height="216" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <rect x="0.65" y="1" width="146.7" height="162" rx="8" fill="#F1F6FE" stroke="#ADC4E5" stroke-width="0.8"/>
+  <text x="12" y="18" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="61.855" lengthAdjust="spacingAndGlyphs" fill="#325489">BROWSER  /  TS</text>
+  <text x="12" y="37" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="13.6" textLength="52.047" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Connect</text>
+  <text x="12" y="51" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="10" textLength="68.7" lengthAdjust="spacingAndGlyphs" fill="#49636E">Editor + worker</text>
+  <polyline points="74,57 74,71" fill="none" stroke="#325489" stroke-width="1.25"/>
+  <rect x="10" y="70" width="128" height="39" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="74" y="86.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="54.571" lengthAdjust="spacingAndGlyphs" fill="#325489">TS Reactor</text>
+  <text x="74" y="99.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="8.9" textLength="40.014" lengthAdjust="spacingAndGlyphs" fill="#325489">Local peer</text>
+  <polyline points="74,109 74,122" fill="none" stroke="#325489" stroke-width="1.25"/>
+  <rect x="10" y="122" width="128" height="29" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="74" y="139.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10" textLength="64.29" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Browser store</text>
+  <rect x="181.65" y="1" width="146.7" height="162" rx="8" fill="#EEF9F5" stroke="#A5D7C9" stroke-width="0.8"/>
+  <text x="193" y="18" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="63.266" lengthAdjust="spacingAndGlyphs" fill="#00594F">SERVER  /  RUST</text>
+  <text x="193" y="37" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="13.6" textLength="78.853" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Switchboard</text>
+  <text x="193" y="51" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="10" textLength="82.98" lengthAdjust="spacingAndGlyphs" fill="#49636E">Gateway + identity</text>
+  <polyline points="255,57 255,71" fill="none" stroke="#00594F" stroke-width="1.25"/>
+  <rect x="191" y="70" width="128" height="39" rx="6" fill="#007568" stroke="#007568" stroke-width="0.8"/>
+  <text x="255" y="86.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="64.955" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Rust Reactor</text>
+  <text x="255" y="99.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="8.9" textLength="48.843" lengthAdjust="spacingAndGlyphs" fill="#DFF7EF">Serving peer</text>
+  <polyline points="255,109 255,122" fill="none" stroke="#00594F" stroke-width="1.25"/>
+  <rect x="191" y="122" width="128" height="29" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="255" y="139.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10" textLength="53.99" lengthAdjust="spacingAndGlyphs" fill="#102F3B">PostgreSQL</text>
+  <rect x="362.65" y="1" width="146.7" height="162" rx="8" fill="#EEF9F5" stroke="#A5D7C9" stroke-width="0.8"/>
+  <text x="374" y="18" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="8.5" textLength="63.053" lengthAdjust="spacingAndGlyphs" fill="#00594F">NATIVE  /  RUST</text>
+  <text x="374" y="37" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="13.6" textLength="72.529" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Application</text>
+  <text x="374" y="51" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="10" textLength="41.64" lengthAdjust="spacingAndGlyphs" fill="#49636E">Rust SDK</text>
+  <polyline points="436,57 436,71" fill="none" stroke="#00594F" stroke-width="1.25"/>
+  <rect x="372" y="70" width="128" height="39" rx="6" fill="#007568" stroke="#007568" stroke-width="0.8"/>
+  <text x="436" y="86.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="64.955" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Rust Reactor</text>
+  <text x="436" y="99.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="8.9" textLength="40.014" lengthAdjust="spacingAndGlyphs" fill="#DFF7EF">Local peer</text>
+  <polyline points="436,109 436,122" fill="none" stroke="#00594F" stroke-width="1.25"/>
+  <rect x="372" y="122" width="128" height="29" rx="6" fill="#FFFFFF" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="436" y="139.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10" textLength="30.9" lengthAdjust="spacingAndGlyphs" fill="#102F3B">SQLite</text>
+  <polyline points="139,89.5 189,89.5" fill="none" stroke="#102F3B" stroke-width="1.4"/>
+  <polygon points="189,89.5 185.078,87.096 185.078,91.904" fill="#102F3B" stroke="#102F3B" stroke-width="0.6"/>
+  <polygon points="139,89.5 142.922,91.904 142.922,87.096" fill="#102F3B" stroke="#102F3B" stroke-width="0.6"/>
+  <polyline points="320,89.5 370,89.5" fill="none" stroke="#102F3B" stroke-width="1.4"/>
+  <polygon points="370,89.5 366.078,87.096 366.078,91.904" fill="#102F3B" stroke="#102F3B" stroke-width="0.6"/>
+  <polygon points="320,89.5 323.922,91.904 323.922,87.096" fill="#102F3B" stroke="#102F3B" stroke-width="0.6"/>
+  <rect x="0" y="175" width="510" height="40" rx="6" fill="#102F3B" stroke="none" stroke-width="1"/>
+  <text x="13" y="191" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.8" textLength="69.044" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">GraphQL sync</text>
+  <text x="13" y="205" text-anchor="start" font-family="ui-monospace, monospace" font-weight="400" font-size="9.1" textLength="54.6" lengthAdjust="spacingAndGlyphs" fill="#85E2C6">/graphql/r</text>
+  <polyline points="118,183 118,207" fill="none" stroke="#5D7B82" stroke-width="0.9"/>
+  <text x="131" y="191" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="10.1" textLength="251.379" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Exchange signed operations over independent channels.</text>
+  <text x="131" y="205" text-anchor="start" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.7" textLength="212.799" lengthAdjust="spacingAndGlyphs" fill="#E2F4F2">Either TypeScript or Rust may serve the collection.</text>
+</svg>

@@ -1,0 +1,441 @@
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+mod common;
+use common::{fixture, payload, statement};
+use ph_identity::{
+    AppKey, Claims, Credentials, IdentityError, IssuedCredentials, delegation_binding,
+    verify_bearer, verify_credential, verify_delegated_action, verify_delegation,
+    verify_issued_credential,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    sync::{Arc, Barrier},
+    thread,
+};
+
+const NOW: i64 = 1_800_000_000;
+const WALLET: &str = "0x0011223344556677889900aaBBccDDeeFF112233";
+
+fn account(key: &AppKey) -> Claims {
+    Claims {
+        address: WALLET.into(),
+        network_id: "eip155".into(),
+        chain_id: 1,
+        app_key: key.did().into(),
+        expires_at: None,
+    }
+}
+
+#[test]
+fn app_key_reopens_and_rotates_without_implicit_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.p8");
+    let key = AppKey::open_or_create(&path).unwrap();
+    assert_eq!(key.did(), AppKey::open_or_create(&path).unwrap().did());
+    assert_eq!(key.did(), AppKey::from_signing_key(key.signing_key()).did());
+    let jwk = key.public_jwk();
+    assert!(jwk.get("d").is_none());
+    assert!(ph_policy::is_document_creator(&jwk, key.did()));
+    let creds = Credentials::default();
+    let user = account(&key);
+    creds.grant(&user, Some(NOW + 60)).unwrap();
+    let replacement = AppKey::rotate(&path).unwrap();
+    assert_ne!(key.did(), replacement.did());
+    assert_eq!(
+        replacement.did(),
+        AppKey::open_or_create(&path).unwrap().did()
+    );
+    assert!(!creds.is_authorized(&account(&replacement), NOW).unwrap());
+    let changed = creds.replace_key(&user, replacement.did()).unwrap();
+    assert!(!creds.is_authorized(&user, NOW).unwrap());
+    assert!(creds.is_authorized(&changed, NOW).unwrap());
+    assert!(!creds.is_authorized(&changed, NOW + 60).unwrap());
+    assert!(creds.replace_key(&user, key.did()).is_err());
+}
+
+#[test]
+fn simultaneous_openers_use_one_key_and_preserve_registry_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.p8");
+    let db = dir.path().join("accounts.json");
+    let barrier = Arc::new(Barrier::new(6));
+    let workers: Vec<_> = (1..=6)
+        .map(|chain_id| {
+            let path = path.clone();
+            let db = db.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                let key = AppKey::open_or_create(&path).unwrap();
+                let mut claims = account(&key);
+                claims.chain_id = chain_id;
+                Credentials::open_or_create(db)
+                    .unwrap()
+                    .grant(&claims, None)
+                    .unwrap();
+                claims
+            })
+        })
+        .collect();
+    let callers: Vec<_> = workers.into_iter().map(|job| job.join().unwrap()).collect();
+    let registry = Credentials::open_or_create(&db).unwrap();
+    for claims in &callers {
+        assert_eq!(callers[0].app_key, claims.app_key);
+        assert!(registry.is_authorized(claims, NOW).unwrap());
+    }
+    assert_eq!(
+        registry
+            .invalidate(&WALLET.to_lowercase(), Some(1), None)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        registry
+            .invalidate(WALLET, None, Some(&callers[0].app_key))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+fn malformed_or_missing_store_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.p8");
+    let key = AppKey::open_or_create(&path).unwrap();
+    fs::write(&path, b"broken key").unwrap();
+    assert!(AppKey::open_or_create(&path).is_err());
+    assert!(AppKey::rotate(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"broken key");
+    let path = dir.path().join("registry.json");
+    let db = Credentials::open_or_create(&path).unwrap();
+    let user = account(&key);
+    db.grant(&user, None).unwrap();
+    fs::write(&path, br#"{"version":99,"grants":[]}"#).unwrap();
+    assert!(db.is_authorized(&user, NOW).is_err());
+    assert!(db.grant(&user, None).is_err());
+    fs::remove_file(&path).unwrap();
+    assert!(db.is_authorized(&user, NOW).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_files_refuse_unsafe_modes_and_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.p8");
+    AppKey::open_or_create(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let other = dir.path().join("other.p8");
+    symlink(&path, &other).unwrap();
+    assert!(AppKey::open_or_create(&other).is_err());
+    assert!(AppKey::rotate(&other).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        AppKey::open_or_create(&path),
+        Err(IdentityError::Permissions)
+    ));
+    assert!(matches!(
+        AppKey::rotate(&path),
+        Err(IdentityError::Permissions)
+    ));
+}
+
+#[test]
+fn carrier_signature_and_authority_are_independent() {
+    let key = AppKey::generate();
+    let caller = account(&key);
+    let header = key.bearer(WALLET, "eip155", 1, NOW, 60, None).unwrap();
+    let candidate = verify_bearer(&header, NOW, None).unwrap();
+    assert_eq!(candidate.subject(), caller.subject());
+    let registry = Credentials::default();
+    assert!(matches!(
+        registry.authenticate(&header, NOW, None),
+        Err(IdentityError::NotAdmitted)
+    ));
+    let mut wrong = caller.clone();
+    wrong.chain_id = 42;
+    registry.grant(&wrong, None).unwrap();
+    assert!(!registry.is_authorized(&caller, NOW).unwrap());
+    wrong = caller.clone();
+    wrong.network_id = "other".into();
+    registry.grant(&wrong, None).unwrap();
+    assert!(!registry.is_authorized(&caller, NOW).unwrap());
+    wrong = caller.clone();
+    wrong.app_key = AppKey::generate().did().into();
+    registry.grant(&wrong, None).unwrap();
+    assert!(!registry.is_authorized(&caller, NOW).unwrap());
+    let mut lower = caller.clone();
+    lower.address = lower.address.to_lowercase();
+    registry.grant(&lower, Some(NOW + 30)).unwrap();
+    assert_eq!(
+        registry.authenticate(&header, NOW + 29, None).unwrap(),
+        candidate
+    );
+    assert!(!registry.is_authorized(&candidate, NOW + 30).unwrap());
+    registry.grant(&caller, None).unwrap();
+    assert!(!registry.is_authorized(&candidate, NOW + 60).unwrap());
+    assert!(registry.revoke(&caller).unwrap());
+    assert!(!registry.revoke(&caller).unwrap());
+    assert!(!registry.is_authorized(&candidate, NOW).unwrap());
+}
+
+#[test]
+fn revocation_is_observed_by_existing_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bindings.json");
+    let writer = Credentials::open_or_create(&path).unwrap();
+    let subscriber = Credentials::open_or_create(&path).unwrap();
+    let user = account(&AppKey::generate());
+    writer.grant(&user, None).unwrap();
+    assert!(subscriber.is_authorized(&user, NOW).unwrap());
+    writer.revoke(&user).unwrap();
+    assert!(!subscriber.is_authorized(&user, NOW).unwrap());
+}
+
+#[test]
+fn websocket_rechecks_do_not_treat_bad_authorization_as_anonymous() {
+    let client = AppKey::generate();
+    let user = account(&client);
+    let header = client.bearer(WALLET, "eip155", 1, NOW, 60, None).unwrap();
+    let db = Credentials::default();
+    assert_eq!(
+        db.authenticate_websocket(&json!({}), NOW, None).unwrap(),
+        None
+    );
+    let params = json!({"authorization":header});
+    assert!(db.authenticate_websocket(&params, NOW, None).is_err());
+    db.grant(&user, None).unwrap();
+    let connected = db
+        .authenticate_websocket(&params, NOW, None)
+        .unwrap()
+        .unwrap();
+    assert!(db.is_authorized(&connected, NOW + 1).unwrap());
+    db.revoke(&user).unwrap();
+    assert!(!db.is_authorized(&connected, NOW + 2).unwrap());
+    for bad in [
+        json!({"authorization":false}),
+        json!({"authorization":"malformed"}),
+        json!({"Authorization":header,"authorization":header}),
+        json!([]),
+    ] {
+        assert!(db.authenticate_websocket(&bad, NOW, None).is_err());
+    }
+}
+
+#[test]
+fn jwt_dates_audience_and_shape_are_enforced() {
+    let key = AppKey::generate();
+    let header = key
+        .bearer(WALLET, "eip155", 1, NOW, 30, Some("host"))
+        .unwrap();
+    assert!(verify_bearer(&header, NOW, Some("host")).is_ok());
+    for (time, audience) in [
+        (NOW, None),
+        (NOW, Some("other")),
+        (NOW - 1, Some("host")),
+        (NOW + 30, Some("host")),
+    ] {
+        assert!(verify_bearer(&header, time, audience).is_err());
+    }
+    assert!(key.bearer(WALLET, "eip155", 1, NOW, 0, None).is_err());
+    assert!(
+        key.bearer(WALLET, "eip155", 1, NOW, u64::MAX, None)
+            .is_err()
+    );
+    assert!(key.bearer("", "eip155", 1, NOW, 1, None).is_err());
+    assert!(key.bearer(WALLET, "eip155", 0, NOW, 1, None).is_err());
+    let (prefix, token) = header.split_once(' ').unwrap();
+    let parts: Vec<_> = token.split('.').collect();
+    let mut edit = payload(token);
+    edit["vc"]["credentialSubject"]["address"] = json!("0xother");
+    let changed = URL_SAFE_NO_PAD.encode(edit.to_string());
+    for invalid in [
+        String::new(),
+        token.to_string(),
+        format!("Basic {token}"),
+        format!("{prefix}  {token}"),
+        format!("{header}\n"),
+        format!("{header}="),
+        format!("{header}."),
+        format!("Bearer {}.{changed}.{}", parts[0], parts[2]),
+        format!(
+            "Bearer {}.{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"{"typ":"JWT","alg":"none"}"#),
+            parts[1],
+            parts[2]
+        ),
+        format!("Bearer {}", "a".repeat(16 * 1024 + 1)),
+    ] {
+        assert!(verify_bearer(&invalid, NOW, Some("host")).is_err());
+    }
+}
+
+#[test]
+fn sdk_proofs_support_omitted_domain_and_reject_changed_claims() {
+    let data = fixture();
+    let now = data["now"].as_i64().unwrap();
+    let header = data["bearer"].as_str().unwrap();
+    let proof = &payload(statement(&data["action"]))["prf"];
+    let granted = verify_credential(proof, now).unwrap();
+    let mut omitted = proof.clone();
+    omitted["proof"].as_object_mut().unwrap().remove("eip712");
+    assert_eq!(verify_credential(&omitted, now).unwrap(), granted);
+    let registry = Credentials::default();
+    registry.grant_credential(proof, now).unwrap();
+    let caller = registry.authenticate(header, now, Some("reactor")).unwrap();
+    assert!(caller.same_binding(&granted));
+    let undated = registry
+        .authenticate(data["undated"].as_str().unwrap(), now, None)
+        .unwrap();
+    assert!(undated.same_binding(&caller));
+    assert!(undated.expires_at.is_none());
+    assert!(
+        !registry
+            .is_authorized(&undated, granted.expires_at.unwrap())
+            .unwrap()
+    );
+    assert!(verify_credential(proof, granted.expires_at.unwrap()).is_err());
+    assert_eq!(verify_issued_credential(proof).unwrap(), granted);
+    for (path, value) in [
+        ("/proof/eip712/domain/chainId", json!(137)),
+        ("/proof/eip712/domain/version", json!("2")),
+        ("/proof/proofValue", json!("0x00")),
+        ("/issuer/ethereumAddress", json!(WALLET)),
+        ("/credentialSubject/id", json!(AppKey::generate().did())),
+        ("/credentialSubject/app", json!("changed")),
+        ("/issuanceDate", json!("malformed")),
+        ("/id", json!("urn:uuid:changed")),
+    ] {
+        let mut changed = proof.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(
+            verify_issued_credential(&changed).is_err(),
+            "accepted changed {path}"
+        );
+    }
+}
+
+#[test]
+fn current_transport_and_issued_proof_replay_have_separate_lifetimes() {
+    let data = fixture();
+    let mut action = data["action"].clone();
+    let proof = &payload(statement(&action))["prf"];
+    let issued = IssuedCredentials::default();
+    let person = verify_issued_credential(proof).unwrap();
+    assert!(!person.matches_action(&action));
+    // Emulate the caller's already-verified ordinary action identity.
+    action["context"]["signer"]["app"]["key"] = json!(person.app_key);
+    action["context"]["signer"]["signatures"] = json!([]);
+    assert!(!person.matches_action(&action));
+    action["context"]["signer"]["signatures"] =
+        json!([["100", person.app_key, "v2:hash", "", "signature"]]);
+    assert!(person.matches_action(&action));
+    assert!(issued.authorize_action(&action).is_err());
+    issued.record(proof).unwrap();
+    assert!(
+        issued
+            .authorize_action(&action)
+            .unwrap()
+            .same_binding(&person)
+    );
+    let transport = Credentials::default();
+    assert!(
+        transport
+            .authorize_action(&action, data["now"].as_i64().unwrap())
+            .is_err()
+    );
+    action["context"]["signer"]["user"]["chainId"] = json!(10);
+    assert!(issued.authorize_action(&action).is_err());
+}
+
+#[test]
+fn delegated_actions_bind_signer_resource_environment_and_time() {
+    let data = fixture();
+    let action = &data["action"];
+    let host = data["environment"].as_str().unwrap();
+    let proof = verify_delegated_action(action, Some(host))
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.environment, host);
+    assert_eq!(proof.person, action["context"]["signer"]["user"]["address"]);
+    assert!(proof.subject_did.starts_with("did:pkh:eip155:1:"));
+    assert_eq!(proof.resource, "sample/workflow:123");
+    assert_eq!(
+        verify_delegated_action(action, None).unwrap(),
+        Some(proof.clone())
+    );
+    assert!(verify_delegated_action(action, Some("wrong-host")).is_err());
+    let jwt = statement(action);
+    assert!(verify_bearer(&format!("Bearer {jwt}"), proof.issued_at, None).is_err());
+    let mut signer = verify_issued_credential(&payload(jwt)["prf"]).unwrap();
+    signer.app_key = proof.delegate.clone();
+    let check = |when| verify_delegation(jwt, &signer, "PUBLISH_WORKFLOW", when, None);
+    assert!(check(proof.issued_at - 301).is_err());
+    assert!(check(proof.issued_at - 300).is_ok());
+    assert!(check(proof.expires_at - 1).is_ok());
+    assert!(check(proof.expires_at).is_err());
+    let tuples = &action["context"]["signer"]["signatures"];
+    assert_eq!(tuples[1][3], delegation_binding(jwt));
+    let mut wire = action.clone();
+    wire["context"]["signer"]["signatures"] = Value::Array(
+        tuples
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tuple| {
+                Value::String(
+                    tuple
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|field| field.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        verify_delegated_action(&wire, Some(host)).unwrap(),
+        Some(proof)
+    );
+}
+
+#[test]
+fn malformed_or_stripped_delegations_never_fall_back_to_ordinary_trust() {
+    let data = fixture();
+    let action = &data["action"];
+    let tuples = &action["context"]["signer"]["signatures"];
+    for (path, value) in [
+        ("/type", json!("DELETE_DOCUMENT")),
+        ("/context/signer/user/address", json!(WALLET)),
+        ("/context/signer/user/networkId", json!("other")),
+        ("/context/signer/user/chainId", json!(10)),
+        ("/context/signer/app/key", json!(AppKey::generate().did())),
+        ("/context/signer/signatures/0/1", json!("other")),
+        ("/context/signer/signatures/0/3", json!("changed")),
+        ("/context/signer/signatures/1/3", json!("")),
+        ("/context/signer/signatures/1/0", json!("invalid")),
+        ("/context/signer/signatures", json!([tuples[1]])),
+        ("/context/signer/signatures", json!([tuples[0]])),
+        (
+            "/context/signer/signatures",
+            json!([tuples[0], tuples[0], tuples[1]]),
+        ),
+        ("/context/signer/signatures", json!(["malformed"])),
+    ] {
+        let mut changed = action.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(
+            verify_delegated_action(&changed, None).is_err(),
+            "accepted changed {path}"
+        );
+    }
+    let mut ordinary = action.clone();
+    ordinary["context"]["signer"]["signatures"] = json!([tuples[1]]);
+    ordinary["context"]["signer"]["signatures"][0][3] = json!("");
+    assert_eq!(verify_delegated_action(&ordinary, None).unwrap(), None);
+}

@@ -1,0 +1,179 @@
+use super::*;
+use ph_sync::{Remote, Role, Transport};
+use ph_sync_graphql::Graphql;
+use std::time::Duration;
+
+pub(crate) fn remote(config: &Value) -> Result<Remote> {
+    let id = text(&config["id"])?;
+    let collection = config["collectionId"]
+        .as_str()
+        .map(ph_drive::parse_collection)
+        .transpose()?;
+    let branch = config["filter"]["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| config["branch"].as_str())
+        .or_else(|| collection.map(|(_, b)| b))
+        .unwrap_or("main");
+    let drive = config["drive"]
+        .as_str()
+        .or_else(|| collection.map(|(d, _)| d))
+        .context("missing drive ID")?;
+    ensure!(
+        collection.is_none_or(|parts| parts == (drive, branch)),
+        "InvalidCollectionError"
+    );
+    let mut remote = Remote::branch(id, drive, branch);
+    if let Some(name) = config["name"].as_str() {
+        remote.name = name.into();
+    }
+    if config["filter"].is_object() {
+        remote.filter = serde_json::from_value(config["filter"].clone())?;
+    }
+    Ok(remote)
+}
+impl Service {
+    async fn port(&self, op: &str, args: &Value) -> Result<Value> {
+        let lock = || {
+            self.ports
+                .lock()
+                .map_err(|_| anyhow::anyhow!("port registry unavailable"))
+        };
+        if op == "prune" {
+            let live: std::collections::BTreeSet<_> = lock()?.keys().cloned().collect();
+            for ch in self.sync.channels().await? {
+                if ch.is_local_port() && !live.contains(&ch.id) {
+                    self.sync.remove(Role::Request, &ch.id).await?;
+                }
+            }
+            return Ok(Value::Null);
+        }
+        if op == "open" {
+            let meta = &args[0];
+            let target = remote(meta)?;
+            let link = ph_sync::LocalChannel::open(
+                &self.sync,
+                &target,
+                text(&meta["local"]["peerId"])?,
+                text(&meta["local"]["channelName"])?,
+            )
+            .await?;
+            let hello = link.hello().await?;
+            lock()?.insert(target.id, link);
+            return Ok(json!([hello.transport_value()]));
+        }
+        let id = text(&args[0])?;
+        let link = lock()?.get(id).context("LocalPeerNotFound")?.clone();
+        let messages = match op {
+            "receive" => {
+                link.receive(serde_json::from_value(args[1].clone())?)
+                    .await?
+            }
+            "resend" => vec![link.resend().await?],
+            "flush" => link.flush().await?,
+            "close" => {
+                self.sync.remove(Role::Request, id).await?;
+                lock()?.remove(id);
+                return Ok(Value::Null);
+            }
+            _ => anyhow::bail!("UnknownLocalPeerMethod"),
+        };
+        Ok(Value::Array(
+            messages
+                .iter()
+                .map(ph_sync::LocalMessage::transport_value)
+                .collect(),
+        ))
+    }
+    pub(crate) async fn network(&self, name: &str, args: &Value) -> Result<Value> {
+        if let Some(op) = name.strip_prefix("port.") {
+            return self.port(op, args).await;
+        }
+        let config = &args[0];
+        Ok(match name {
+            "recover" => {
+                self.sync.recover().await?;
+                Value::Null
+            }
+            "register" | "exchange" => {
+                let target = remote(config)?;
+                let mut peer = Graphql::new(text(&config["url"])?)?;
+                if let Some(auth) = args[1].as_str() {
+                    let auth = auth.to_owned();
+                    peer = peer.authenticated(move || Ok(auth.clone()));
+                }
+                if name == "register" {
+                    json!(self.sync.register(&target, peer.source()).await?.info())
+                } else {
+                    let limit = Duration::from_secs(20);
+                    if args[2] == true {
+                        json!(self.sync.sync_after_restore(&target, &peer, limit).await?)
+                    } else {
+                        json!(self.sync.sync(&target, &peer, limit).await?)
+                    }
+                }
+            }
+            "remove" => {
+                self.sync.remove(Role::Request, text(config)?).await?;
+                Value::Null
+            }
+            "channels" => json!(
+                self.sync
+                    .channels()
+                    .await?
+                    .iter()
+                    .map(|c| c.info())
+                    .collect::<Vec<_>>()
+            ),
+            "listHolds" => json!(
+                self.sync
+                    .channels()
+                    .await?
+                    .into_iter()
+                    .flat_map(|c| c.holds.into_values())
+                    .filter(|h| {
+                        config["remoteName"]
+                            .as_str()
+                            .is_none_or(|n| n == h.remote_name)
+                            && config["documentId"]
+                                .as_str()
+                                .is_none_or(|id| id == h.document_id)
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            "agreement" => self.sync.agreement(text(config)?).await?,
+            "basis" => self.sync.agreement_basis(),
+            "setPeerManifest" => {
+                self.sync
+                    .set_peer_manifest(
+                        Role::Request,
+                        text(config)?,
+                        serde_json::from_value(args[1].clone())?,
+                    )
+                    .await?;
+                Value::Null
+            }
+            "details" => {
+                let ch = self.sync.load(Role::Request, text(config)?).await?;
+                let peer = ch
+                    .peer_received_at
+                    .map(|ts| json!({"receivedAtUtcMs":ts,"manifest":ch.peer}));
+                json!({"info":ch.info(),"peer":peer,"deadLetters":ch.dead_letters})
+            }
+            "reset" | "retry" | "clear" => {
+                let action = match name {
+                    "reset" => ph_sync::Repair::Rebuild,
+                    "retry" => ph_sync::Repair::Retry(text(&args[1])?),
+                    _ => ph_sync::Repair::ClearDiagnostic(text(&args[1])?),
+                };
+                json!(
+                    self.sync
+                        .repair(Role::Request, text(config)?, action)
+                        .await?
+                )
+            }
+            "manifest" => json!(self.sync.manifest()),
+            _ => anyhow::bail!("UnknownSyncMethod: {name}"),
+        })
+    }
+}

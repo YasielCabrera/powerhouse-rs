@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="280" viewBox="0 0 510 140" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">HTTP and WebSocket clients enter through the same identity and authorization boundary. The Reactor subgraph handles commands, reads and sync. Package subgraphs use the same client. Attachments have a separate byte store.</title>
+  <rect x="0" y="0" width="510" height="140" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <rect x="1" y="1" width="508" height="30" rx="6" fill="#123846" stroke="#123846" stroke-width="0.8"/>
+  <text x="255" y="19.498" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="352.842" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">HTTP and WebSocket entry    /    request identity, owner and access policy</text>
+  <polyline points="80,31 80,46" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="80,46 81.882,42.931 78.118,42.931" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="1" y="48" width="158" height="39" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="80" y="64.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="85.362" lengthAdjust="spacingAndGlyphs" fill="#00594F">Reactor subgraph</text>
+  <text x="80" y="77.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9" textLength="88.254" lengthAdjust="spacingAndGlyphs" fill="#00594F">Reads, writes and sync</text>
+  <polyline points="80,87 80,103" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="80,103 81.882,99.931 78.118,99.931" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <polyline points="255,31 255,46" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="255,46 256.882,42.931 253.118,42.931" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="176" y="48" width="158" height="39" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="255" y="64.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="92.337" lengthAdjust="spacingAndGlyphs" fill="#325489">Package subgraphs</text>
+  <text x="255" y="77.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9" textLength="76.617" lengthAdjust="spacingAndGlyphs" fill="#325489">Models and queries</text>
+  <polyline points="255,87 255,103" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="255,103 256.882,99.931 253.118,99.931" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <polyline points="430,31 430,46" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="430,46 431.882,42.931 428.118,42.931" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="351" y="48" width="158" height="39" rx="6" fill="#FDEDE1" stroke="#EEC7AC" stroke-width="0.8"/>
+  <text x="430" y="64.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="95.241" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Attachment service</text>
+  <text x="430" y="77.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9" textLength="76.707" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Authorized content</text>
+  <polyline points="430,87 430,103" fill="none" stroke="#49636E" stroke-width="1.1"/>
+  <polygon points="430,103 431.882,99.931 428.118,99.931" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="1" y="105" width="333" height="32" rx="6" fill="#F2F7F7" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="167.5" y="124.498" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="151.326" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Reactor services  +  PostgreSQL</text>
+  <rect x="351" y="105" width="158" height="32" rx="6" fill="#F2F7F7" stroke="#C8D9DB" stroke-width="0.8"/>
+  <text x="430" y="124.498" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="10.6" textLength="50.064" lengthAdjust="spacingAndGlyphs" fill="#102F3B">Byte store</text>
+</svg>

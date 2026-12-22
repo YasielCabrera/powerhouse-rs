@@ -1,0 +1,121 @@
+.ph-board {
+  --ink:#202a2b;
+  --soft:#556668;
+  --green:#116252;
+  --line:#dbe3e1;
+  --muted:#f1f4f3;
+  --panel:#fff;
+  background:var(--panel);
+  color:var(--ink);
+  min-height:100%;
+  padding:clamp(16px,3.2vw,48px);
+  font:14px/1.45 system-ui,sans-serif;
+  container-type:inline-size;
+}
+.ph-board :is(h2,h3,p) {margin:0}
+.ph-board :is(input,select,textarea) {
+  display:block;
+  min-width:0;
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:9px 12px;
+  font:400 14px/20px system-ui,sans-serif;
+  color:var(--ink);
+  appearance:auto;
+}
+.ph-board textarea {resize:vertical}
+.ph-board button {
+  display:inline-flex;
+  justify-content:center;
+  align-items:center;
+  gap:6px;
+  color:var(--ink);
+  background:var(--muted);
+  border:none;
+  padding:10px 14px;
+  border-radius:8px;
+  font:550 14px/20px system-ui,sans-serif;
+  cursor:pointer;
+}
+.ph-board button:hover:not(:disabled) {background:#e5ebe9}
+.ph-board :is(button,input,select,textarea):focus-visible {outline:2px solid #137b6a;outline-offset:2px}
+.ph-board button:disabled {opacity:.68;cursor:default}
+.ph-board button.ph-primary {background:var(--green);color:white}
+.ph-board button.ph-primary span {font-size:20px;font-weight:400}
+.ph-board button.ph-primary:hover:not(:disabled) {background:#0c4f42}
+.ph-board button.ph-chip[aria-pressed=true] {background:#ffe8d8;color:#93420a}
+.ph-board button.ph-text {color:var(--green);background:none;text-decoration:underline}
+.ph-board header,.ph-board h3,.ph-board footer,.ph-board .ph-bar,.ph-board .ph-progress,.ph-board .ph-meta,.ph-board .ph-author {display:flex;align-items:center;gap:10px}
+.ph-board header {justify-content:space-between;margin-bottom:24px;flex-wrap:wrap}
+.ph-board header div {min-width:0}
+.ph-board .ph-kicker {display:block;font-weight:560;color:var(--green);margin-bottom:3px}
+.ph-board h2 {font-size:clamp(25px,2.8vw,34px);line-height:1.2;font-weight:640;letter-spacing:-.035em;overflow-wrap:anywhere}
+.ph-board .ph-bar {flex-wrap:wrap;margin-bottom:24px}
+.ph-board .ph-bar input {width:min(32%,18rem)}
+.ph-board .ph-bar select {max-width:16rem}
+.ph-board .ph-progress {font-size:13px;color:var(--soft);font-variant-numeric:tabular-nums;margin-left:auto}
+.ph-board progress {width:86px;height:6px;accent-color:var(--green);border-radius:6px;border:0;overflow:hidden;background:var(--line)}
+.ph-board progress::-webkit-progress-bar {background:var(--line)}
+.ph-board progress::-webkit-progress-value {background:var(--green);border-radius:6px}
+.ph-board .ph-lanes {display:grid;gap:clamp(12px,1.3vw,22px);grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch}
+.ph-board section {border-radius:13px;background:#f3f5f5;padding:10px 12px 14px;min-width:0;--color:#748388}
+.ph-board section.active {--color:#cf8930}
+.ph-board section.done {--color:#25917c}
+.ph-board h3 {font-size:16px;font-weight:625;padding:1px 2px 10px;line-height:1.2;letter-spacing:-.01em}
+.ph-board h3 i {display:block;width:9px;height:9px;border-radius:50%;background:var(--color)}
+.ph-board h3 span {font-size:13px;font-weight:500;color:var(--soft);font-variant-numeric:tabular-nums}
+.ph-board h3 button {margin-left:auto;background:none;font-size:20px;line-height:32px;width:32px;height:32px;font-weight:420;color:var(--soft)}
+.ph-board .ph-card {
+  text-align:left;
+  flex-direction:column;
+  align-items:stretch;
+  overflow-wrap:anywhere;
+  width:100%;
+  background:var(--panel);
+  box-shadow:0 1px 2px #1c312c0b;
+  border:1px solid #dfe5e3;
+  border-radius:10px;
+  padding:16px;
+  gap:6px;
+  font-weight:400;
+}
+.ph-board .ph-card+.ph-card {margin-top:10px}
+.ph-board .ph-card:hover:not(:disabled) {border-color:#98b2ac;background:var(--panel);box-shadow:0 3px 8px #192d2910}
+.ph-board .ph-card:active {cursor:grabbing}
+.ph-board .ph-card strong {font-weight:610;font-size:16px;line-height:1.3;letter-spacing:-.012em}
+.ph-board .ph-description {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--soft);font-size:13px}
+.ph-board .ph-meta,.ph-board .ph-author {color:var(--soft);font-weight:450;font-size:12px;gap:8px}
+.ph-board .ph-meta {margin-bottom:5px}
+.ph-board .ph-priority {background:#eef1f2;color:#536365;padding:1px 7px;border-radius:5px;font-size:12px;font-weight:540}
+.ph-board .high {background:#ffeddf;color:#954113}
+.ph-board .low {background:#ebf1fe;color:#385887}
+.ph-board .ph-author {margin-top:9px;font-size:13px}
+.ph-board .ph-author span {display:grid;place-items:center;flex-shrink:0;background:#dff0eb;color:#1d6656;border-radius:50%;width:26px;height:26px;font-size:11px;font-weight:600}
+.ph-board .ph-empty {color:var(--soft);font-size:13px;text-align:center;padding:22px 12px;border:1px dashed #bfcdca;border-radius:10px}
+.ph-board dialog {margin:auto;max-width:min(32rem,94vw);max-height:94dvh;width:100%;overflow:auto;background:white;color:var(--ink);border-radius:16px;border:none;padding:clamp(18px,3vw,28px);box-shadow:0 12px 64px #0f2a2745}
+.ph-board dialog::backdrop {background:#162d2b50}
+.ph-board dialog h3 {font-size:21px;margin-bottom:10px}
+.ph-board dialog h3 button {font-size:24px}
+.ph-board dialog fieldset {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;border:none;padding:0;margin:0;min-width:0}
+.ph-board dialog label {font-weight:550;min-width:0;font-size:13px}
+.ph-board dialog .ph-wide {grid-column:1/-1}
+.ph-board dialog :is(input,select,textarea) {margin-top:5px;width:100%}
+.ph-board footer {justify-content:flex-end;margin-top:20px;flex-wrap:wrap}
+.ph-board button.ph-delete {margin-right:auto;color:#9c3627;background:none}
+.ph-board button.ph-danger {background:#ab3325;color:white}
+.ph-board button.ph-danger:hover:not(:disabled) {background:#912318}
+.ph-board [role=alert] {margin-block:12px;background:#fff2e3;color:#8b3b0b;padding:10px;border-radius:8px}
+@container (width < 760px) {
+  .ph-board .ph-lanes {grid-template-columns:1fr}
+  .ph-board .ph-progress {margin-left:0}
+  .ph-board .ph-bar input,.ph-board .ph-bar select {flex:1 0 140px}
+  .ph-board header {margin-bottom:20px}
+}
+@media(max-width:540px) {
+  .ph-board dialog fieldset {grid-template-columns:1fr;gap:12px}
+  .ph-board dialog :is(input,select,textarea) {font-size:16px}
+  .ph-board .ph-progress {width:100%;justify-content:space-between}
+  .ph-board progress {width:50%}
+  .ph-board header .ph-primary {padding-inline:12px}
+}

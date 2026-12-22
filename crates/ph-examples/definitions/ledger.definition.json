@@ -1,0 +1,274 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "lab/points-ledger",
+    "graphQLName": "PointsLedger",
+    "name": "PointsLedger",
+    "description": "Rust document model",
+    "extension": "points",
+    "author": {
+      "name": "Powerhouse Rust Lab",
+      "website": null
+    }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "PointsLedgerState",
+          "description": null,
+          "fields": [
+            {
+              "key": "entries",
+              "name": "entries",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": true,
+                "item": {
+                  "kind": "named",
+                  "name": "PointsLedgerEntry",
+                  "required": true
+                }
+              }
+            },
+            {
+              "key": "title",
+              "name": "title",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "total",
+              "name": "total",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": true
+              }
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "name": "PointsLedgerEntry",
+          "description": null,
+          "fields": [
+            {
+              "key": "id",
+              "name": "id",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "label",
+              "name": "label",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "points",
+              "name": "points",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": true
+              }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "PointsLedgerState",
+            "required": true
+          },
+          "initialValue": {
+            "entries": [],
+            "title": "",
+            "total": 0
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type PointsLedgerState {\n  entries: [PointsLedgerEntry!]!\n  title: String!\n  total: Int!\n}\n\ntype PointsLedgerEntry {\n  id: String!\n  label: String!\n  points: Int!\n}\n",
+            "initialValue": "{\"entries\":[],\"title\":\"\",\"total\":0}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": null,
+          "initialValue": {},
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "",
+            "initialValue": "{}",
+            "examples": []
+          }
+        }
+      },
+      "modules": [
+        {
+          "id": "d7469908-e5e1-5ae9-a57b-e624f522d0ba",
+          "key": "operations",
+          "name": "operations",
+          "description": null,
+          "operations": [
+            {
+              "id": "a972ed0e-8194-5a07-81f8-8b0bebe06a8f",
+              "key": "setTitle",
+              "name": "SET_TITLE",
+              "description": null,
+              "actionType": "SET_TITLE",
+              "creatorKey": "setTitle",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "SetTitleInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "title",
+                    "name": "title",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "2e091faf-a167-5052-9af6-f828c6b34d90",
+              "key": "addEntry",
+              "name": "ADD_ENTRY",
+              "description": null,
+              "actionType": "ADD_ENTRY",
+              "creatorKey": "addEntry",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "AddEntryInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  },
+                  {
+                    "key": "label",
+                    "name": "label",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  },
+                  {
+                    "key": "points",
+                    "name": "points",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "Int",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "4ef869c6-5fd6-53bf-8975-33ccdeccce6d",
+              "key": "removeEntry",
+              "name": "REMOVE_ENTRY",
+              "description": null,
+              "actionType": "REMOVE_ENTRY",
+              "creatorKey": "removeEntry",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "RemoveEntryInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Signed GraphQL operation in the captured ledger case",
+  "type": "object",
+  "required": ["id","index","skip","timestampUtcMs","action","hash"],
+  "properties": {
+    "id":{"type":"string","pattern":"^[0-9a-f]{32}$"},
+    "index":{"type":"integer","minimum":0},
+    "skip":{"type":"integer","minimum":0},
+    "timestampUtcMs":{"type":"string","format":"date-time"},
+    "hash":{"type":"string"},
+    "error":{"type":["string","null"]},
+    "deniedReason":{"type":["string","null"]},
+    "action":{
+      "type":"object",
+      "required":["id","type","input","scope","timestampUtcMs","context"],
+      "properties":{
+        "id":{"type":"string","minLength":1},
+        "type":{"type":"string","minLength":1},
+        "scope":{"type":"string","minLength":1},
+        "input":{"type":"object"},
+        "timestampUtcMs":{"type":"string","format":"date-time"},
+        "context":{
+          "type":"object",
+          "required":["signer"],
+          "properties":{
+            "signer":{
+              "type":"object","required":["app","user","signatures"],
+              "properties":{
+                "app":{"type":"object","required":["key"],"properties":{"key":{"type":"string","pattern":"^did:key:"}}},
+                "user":{"type":"object","required":["address","networkId","chainId"]},
+                "signatures":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

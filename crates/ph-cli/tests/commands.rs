@@ -1,0 +1,153 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+fn invoke(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ph"))
+        .arg("--data-dir")
+        .arg(dir)
+        .args(args)
+        .env_remove("PH_DATA_DIR")
+        .output()
+        .unwrap()
+}
+fn ph(dir: &Path, args: &[&str]) -> Value {
+    let out = invoke(dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+#[test]
+fn restart_apply_restore_and_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("source");
+    let dest = root.path().join("destination");
+    let backup = root.path().join("backup");
+    let path = backup.to_str().unwrap();
+    let parent = ph(&db, &["drive", "create", "Workspace"]);
+    let drive = parent["header"]["id"].as_str().unwrap();
+    let doc = ph(&db, &["create", "lab/sprint", "Roadmap", "--drive", drive]);
+    let id = doc["header"]["id"].as_str().unwrap();
+    let doc = ph(&db, &["apply", id, "SET_GOAL", r#"{"goal":"Ship"}"#]);
+    assert_eq!(doc["state"]["global"]["goal"], "Ship");
+    assert_eq!(doc["header"]["revision"]["global"], 1);
+    assert_eq!(ph(&db, &["undo", id])["state"]["global"]["goal"], "");
+    assert_eq!(ph(&db, &["redo", id])["state"]["global"]["goal"], "Ship");
+    let edits = r#"[{"type":"ADD_TASK","input":{"id":"task","title":"Review"}},{"type":"COMPLETE_TASK","input":{"id":"task"}}]"#;
+    let doc = ph(&db, &["apply", id, "--actions", edits, "--group"]);
+    assert_eq!(doc["state"]["global"]["tasks"][0]["done"], true);
+    assert!(
+        ph(&db, &["undo", id])["state"]["global"]["tasks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    ph(&db, &["redo", id]);
+    assert_eq!(ph(&db, &["drive", "list", drive])[0]["id"], id);
+    let report = ph(&db, &["doctor"]);
+    assert_eq!(report["verifiedDocuments"], 2);
+    let info = ph(&db, &["backup", path]);
+    assert_eq!(info["head"], report["head"]);
+    assert!(!backup.join("app-key.der").exists());
+    assert!(!invoke(&db, &["restore", path]).status.success());
+    assert!(!invoke(&db, &["backup", path]).status.success());
+    let source = fs::read(backup.join("store.json")).unwrap();
+    fs::write(backup.join("store.json"), b"{}").unwrap();
+    assert!(!invoke(&dest, &["restore", path]).status.success());
+    fs::write(backup.join("store.json"), source).unwrap();
+    let report = ph(&dest, &["restore", path]);
+    assert_eq!(report["sameIdentity"], false);
+    assert_eq!(ph(&dest, &["doctor"])["head"], info["head"]);
+    assert_eq!(ph(&dest, &["get", id])["state"], doc["state"]);
+    let archive = root.path().join("sprint.phzip");
+    let export = archive.to_str().unwrap();
+    ph(&db, &["export", id, export]);
+    assert!(!invoke(&db, &["export", id, export]).status.success());
+    let recovered = ph(&root.path().join("import"), &["import", export]);
+    assert_eq!(recovered["state"]["global"], doc["state"]["global"]);
+}
+
+#[test]
+fn signed_access_and_group_management_survive_independent_processes() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path();
+    let root = ph(db, &["drive", "create", "Team", "--protected"]);
+    let drive = root["header"]["id"].as_str().unwrap();
+    let team = ph(
+        db,
+        &[
+            "create",
+            "powerhouse/reactor-group",
+            "Reviewers",
+            "--protected",
+        ],
+    );
+    let group = team["header"]["id"].as_str().unwrap();
+    let file = ph(
+        db,
+        &[
+            "create",
+            "lab/sprint",
+            "Plan",
+            "--drive",
+            drive,
+            "--protected",
+        ],
+    );
+    let id = file["header"]["id"].as_str().unwrap();
+    let owner = &root["state"]["auth"]["creator"];
+    assert!(owner.as_str().unwrap().starts_with("did:key:"));
+    assert_eq!(file["state"]["auth"]["creator"], *owner);
+    ph(db, &["access", group, "add-member", "0xAB"]);
+    assert_eq!(ph(db, &["access", group, "members"])[0], "0xAB");
+    assert!(
+        !invoke(
+            db,
+            &[
+                "access", id, "allow", "review", "--anyone", "--group", group
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !invoke(db, &["access", id, "allow", "review"])
+            .status
+            .success()
+    );
+    ph(
+        db,
+        &[
+            "access",
+            id,
+            "allow",
+            "review",
+            "--group",
+            group,
+            "--role",
+            "editor",
+            "--operation",
+            "SET_GOAL",
+        ],
+    );
+    ph(db, &["access", id, "move", "review", "0"]);
+    let rules = ph(db, &["access", id, "show"]);
+    let grant = &rules["policy"]["grants"][0];
+    assert_eq!(
+        grant["capability"],
+        serde_json::json!({"can":"execute","scope":"global","operation":["SET_GOAL"]})
+    );
+    assert_eq!(grant["principal"]["group"], group);
+    ph(db, &["access", id, "revoke", "review"]);
+    ph(db, &["access", group, "remove-member", "0xab"]);
+    assert_eq!(ph(db, &["access", group, "members"]), serde_json::json!([]));
+    ph(db, &["access", id, "revoke", "owner"]);
+    assert!(!invoke(db, &["get", id]).status.success());
+    ph(db, &["access", id, "restore-owner"]);
+    assert_eq!(ph(db, &["get", id])["state"]["auth"], file["state"]["auth"]);
+}

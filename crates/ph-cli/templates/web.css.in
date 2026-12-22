@@ -1,0 +1,34 @@
+.ph-note {
+  width: min(100%, 48rem);
+  margin: 0 auto;
+  padding: clamp(18px, 5%, 52px);
+  font: 14px/1.5 system-ui, sans-serif;
+  color: #203032;
+}
+.ph-note header, .ph-note footer, .ph-note button {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+.ph-note header { justify-content: space-between; color: #116455; font-weight: 600; }
+.ph-note h2 { margin: 1rem 0; font: 600 clamp(24px, 4vw, 34px)/1.15 Georgia, serif; overflow-wrap: anywhere; }
+.ph-note textarea {
+  width: 100%;
+  min-height: 45vh;
+  padding: .75rem 0;
+  resize: vertical;
+  border: solid #d6dede;
+  border-width: 1px 0;
+  font: 17px/1.75 system-ui, sans-serif;
+  background: white;
+  color: inherit;
+}
+.ph-note footer { margin-top: 1rem; flex-wrap: wrap; }
+.ph-note footer span { color: #536769; margin-right: auto; font-variant-numeric: tabular-nums; }
+.ph-note button { background: #eff4f3; padding: .55rem .9rem; border-radius: .55rem; font-weight: 550; color: #22564e; }
+.ph-note .apply, .ph-note button[aria-pressed=true] { background: #14554a; color: white; }
+.ph-note button:not(:disabled):hover { filter: brightness(.94); }
+.ph-note button:disabled { opacity: .65; }
+.ph-note :focus-visible { outline: 2px solid #14816b; outline-offset: 3px; }
+.ph-note [role=alert] { color: #86390e; padding: .8rem; background: #fff4e7; margin: .8rem 0; border-radius: .55rem; }
+.ph-note aside p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; margin: .45rem 0; }

@@ -1,0 +1,306 @@
+#![doc=include_str!("../README.md")]
+extern crate self as ph_model;
+mod author;
+#[cfg(feature = "binding")]
+mod binding;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cases;
+mod contract;
+mod input_issues;
+mod naming;
+mod presentation;
+mod registry;
+mod scalar;
+mod types;
+mod values;
+pub mod wasm;
+#[cfg(feature = "binding")]
+pub use binding::{ModelPin, ModelVersion, valid_digest};
+
+pub use author::{Empty, Example, ModelBuilder, OperationInfo, ReducerContext, Signal};
+pub use contract::definition_id;
+pub use ph_model_derive::ModelType;
+pub use registry::{Registry, family};
+pub use scalar::{Representation, Scalar};
+pub use serde_json::{Value, json};
+pub use types::{ModelType, Record, TypeSet, Usage, compact_type};
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[error("{message}")]
+pub struct DomainError {
+    pub code: String,
+    pub message: String,
+}
+
+impl DomainError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ModelError {
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("model host failed: {0}")]
+    Host(String),
+    #[error("model unavailable: {0}")]
+    Unavailable(String),
+}
+
+pub type Result<T> = std::result::Result<T, ModelError>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transition {
+    pub state: Value,
+    #[serde(default)]
+    pub dispatches: Vec<Value>,
+}
+
+impl Transition {
+    pub fn new(state: Value) -> Self {
+        Self {
+            state,
+            dispatches: vec![],
+        }
+    }
+}
+
+type InputValidator = dyn Fn(&Value, &Value) -> Result<()> + Send + Sync;
+type StateValidator = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
+type Reducer = dyn Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Sync;
+pub(crate) type Migration = dyn Fn(&Value, &Value) -> Result<Value> + Send + Sync;
+
+#[derive(Clone)]
+pub struct Model {
+    definition: Arc<Value>,
+    index: usize,
+    contract: Arc<contract::Contract>,
+    reducer: Arc<Reducer>,
+    validates_input: bool,
+    input_validator: Option<Arc<InputValidator>>,
+    state_validator: Option<Arc<StateValidator>>,
+    pub(crate) upgrade: Option<(u32, Arc<Migration>)>,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model")
+            .field("id", &self.id())
+            .field("version", &self.version())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Model {
+    /// Bind an inspected structured definition to one executable version.
+    pub fn new(
+        definition: Value,
+        version: u32,
+        reduce: impl Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let (index, contract) = contract::Contract::compile(&definition, version)?;
+        let model = Self {
+            definition: Arc::new(definition),
+            index,
+            contract: Arc::new(contract),
+            reducer: Arc::new(reduce),
+            validates_input: false,
+            input_validator: None,
+            state_validator: None,
+            upgrade: None,
+        };
+        for scope in ["global", "local"] {
+            model.validate(scope, model.initial(scope))?;
+        }
+        Ok(model)
+    }
+
+    /// For trusted adapters which run the authoring runtime's input validator.
+    /// This keeps package coercions, defaults and error messages intact.
+    /// Action type, scope, and state checks still run at this boundary.
+    pub fn with_host_input_validation(mut self) -> Self {
+        self.validates_input = true;
+        self
+    }
+
+    /// Supply the runtime's validator for explicit input checks and action
+    /// creation. The callback receives the declared operation and its input.
+    pub fn with_input_validator(
+        mut self,
+        validate: impl Fn(&Value, &Value) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.input_validator = Some(Arc::new(validate));
+        self
+    }
+
+    /// Apply executable state checks when accepting external snapshots.
+    /// Reducers deserialize their own drafts during execution.
+    pub fn with_state_validator(
+        mut self,
+        validate: impl Fn(&str, &Value) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        self.state_validator = Some(Arc::new(validate));
+        for scope in ["global", "local"] {
+            self.validate(scope, self.initial(scope))?;
+        }
+        Ok(self)
+    }
+
+    /// Bind a host's executable scalar predicates. Each scope validation
+    /// batches package-defined fields in one exchange, including nested lists.
+    pub fn with_package_validator(
+        mut self,
+        validate: impl Fn(&[(&str, &Value)]) -> Result<bool> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.contract).external = Some(Arc::new(validate));
+        for scope in ["global", "local"] {
+            self.contract
+                .validate_scope(self.specification(), scope, self.initial(scope))?;
+        }
+        Ok(self)
+    }
+
+    /// The reducer receives a full document and the signed upgrade action.
+    pub fn with_upgrade(
+        mut self,
+        from: u32,
+        upgrade: impl Fn(&Value, &Value) -> Result<Value> + Send + Sync + 'static,
+    ) -> Self {
+        self.upgrade = Some((from, Arc::new(upgrade)));
+        self
+    }
+
+    pub fn id(&self) -> &str {
+        &self.contract.id
+    }
+
+    pub fn version(&self) -> u32 {
+        self.contract.version
+    }
+
+    pub fn upgrade_from(&self) -> Option<u32> {
+        self.upgrade.as_ref().map(|(version, _)| *version)
+    }
+
+    pub fn initial(&self, scope: &str) -> &Value {
+        &self.specification()["state"][scope]["initialValue"]
+    }
+
+    pub fn definition(&self) -> &Value {
+        &self.definition
+    }
+
+    pub fn specification(&self) -> &Value {
+        &self.definition["specifications"][self.index]
+    }
+
+    pub fn operation(&self, action_type: &str) -> Option<&Value> {
+        let (module, operation) = self.contract.operations.get(action_type)?;
+        Some(&self.specification()["modules"][*module]["operations"][*operation])
+    }
+
+    /// Construct an action from its wire type or creator key. The caller
+    /// supplies the id and timestamp, keeping replay independent of clocks.
+    pub fn action(
+        &self,
+        key: &str,
+        input: impl Serialize,
+        id: &str,
+        timestamp_utc_ms: &str,
+    ) -> Result<Value> {
+        let op = self
+            .operation(key)
+            .or_else(|| {
+                self.contract
+                    .operations
+                    .keys()
+                    .find_map(|kind| self.operation(kind).filter(|op| op["creatorKey"] == key))
+            })
+            .ok_or_else(|| ModelError::Invalid(format!("unknown operation or creator {key}")))?;
+        if id.is_empty() || timestamp_utc_ms.is_empty() {
+            return Err(ModelError::Invalid(
+                "action id and timestamp are required".into(),
+            ));
+        }
+        let input = serde_json::to_value(input).map_err(|e| ModelError::Invalid(e.to_string()))?;
+        self.check_input(op, &input)?;
+        Ok(
+            json!({"id":id,"timestampUtcMs":timestamp_utc_ms,"scope":op["scope"],"type":op["actionType"],"input":input}),
+        )
+    }
+
+    /// Validate a catalog or package scalar, including its native predicate.
+    pub fn accepts_scalar(&self, name: &str, value: &Value) -> Result<bool> {
+        self.contract.accepts_scalar(name, value)
+    }
+
+    pub fn validate(&self, scope: &str, state: &Value) -> Result<()> {
+        self.contract
+            .validate_scope(self.specification(), scope, state)?;
+        if let Some(validate) = &self.state_validator {
+            return catch_host(|| validate(scope, state));
+        }
+        Ok(())
+    }
+
+    pub fn validate_input(&self, scope: &str, action_type: &str, input: &Value) -> Result<()> {
+        let op = self.scoped_operation(scope, action_type)?;
+        self.check_input(op, input)
+    }
+
+    fn check_input(&self, op: &Value, input: &Value) -> Result<()> {
+        if let Some(validate) = &self.input_validator {
+            return catch_host(|| validate(op, input));
+        }
+        self.contract.validate_input(&op["input"], input)
+    }
+
+    fn scoped_operation(&self, scope: &str, action_type: &str) -> Result<&Value> {
+        let op = self
+            .operation(action_type)
+            .ok_or_else(|| ModelError::Invalid(format!("undeclared operation {action_type}")))?;
+        if op["scope"] != scope {
+            return Err(ModelError::Invalid(format!(
+                "{action_type} has no {scope} operation"
+            )));
+        }
+        Ok(op)
+    }
+
+    /// Inputs and outputs are scoped states. Context may carry the complete
+    /// document header, state, and operation when the host has them.
+    pub fn reduce(&self, state: &Value, action: &Value, context: &Value) -> Result<Transition> {
+        let scope = contract::field(action, "scope")?;
+        let kind = contract::field(action, "type")?;
+        let op = self.scoped_operation(scope, kind)?;
+        if !self.validates_input {
+            self.contract
+                .validate_input(&op["input"], &action["input"])?;
+        }
+        // The typed reducer decodes the input and draft below. Explicit
+        // preflight validators would decode them a second time on every row.
+        self.contract
+            .validate_scope(self.specification(), scope, state)?;
+        let result = catch_host(|| (self.reducer)(state, action, context))?;
+        self.contract
+            .validate_scope(self.specification(), scope, &result.state)
+            .map_err(|err| ModelError::Host(format!("invalid {scope} reducer output: {err}")))?;
+        Ok(result)
+    }
+}
+
+fn catch_host<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| ModelError::Host("model code panicked".into()))?
+}

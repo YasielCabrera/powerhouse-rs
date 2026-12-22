@@ -1,0 +1,33 @@
+[package]
+name = "ph-privacy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bs58.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+hex.workspace = true
+ph-api = { path = "../ph-api" }
+ph-extensions = { path = "../ph-extensions" }
+ph-identity = { path = "../ph-identity" }
+ph-sdk = { path = "../ph-sdk" }
+ph-store = { path = "../ph-store" }
+ph-sync = { path = "../ph-sync" }
+ph-policy = { path = "../ph-policy" }
+ph-wire = { path = "../ph-wire" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ph-examples = {path="../ph-examples"}
+ph-store-sqlite = {path="../ph-store-sqlite"}
+tempfile.workspace = true

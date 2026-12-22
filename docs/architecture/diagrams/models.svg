@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title" width="1020" height="360" viewBox="0 0 510 180" stroke-linejoin="round" stroke-linecap="round">
+  <title id="title">TypeScript declarations and Rust types both produce a structured Powerhouse definition. A registry binds each version to approved code that can run natively, in Wasm or through a JavaScript host.</title>
+  <rect x="0" y="0" width="510" height="180" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+  <rect x="1" y="1" width="238" height="38" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="120" y="17.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="114.422" lengthAdjust="spacingAndGlyphs" fill="#325489">TypeScript declaration</text>
+  <text x="120" y="30" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9" textLength="144.288" lengthAdjust="spacingAndGlyphs" fill="#325489">defineDocumentModel + materialize</text>
+  <rect x="271" y="1" width="238" height="38" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="390" y="17.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="82.599" lengthAdjust="spacingAndGlyphs" fill="#00594F">Rust declaration</text>
+  <text x="390" y="30" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9" textLength="151.254" lengthAdjust="spacingAndGlyphs" fill="#00594F">Typed state + explicit operation names</text>
+  <polyline points="120,39 120,56" fill="none" stroke="#49636E" stroke-width="1.2"/>
+  <polygon points="120,56 122.091,52.59 117.909,52.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <polyline points="390,39 390,56" fill="none" stroke="#49636E" stroke-width="1.2"/>
+  <polygon points="390,56 392.091,52.59 387.909,52.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="1" y="58" width="508" height="43" rx="6" fill="#123846" stroke="#123846" stroke-width="0.8"/>
+  <text x="255" y="76.8" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11.8" textLength="134.166" lengthAdjust="spacingAndGlyphs" fill="#FFFFFF">Approved model registry</text>
+  <text x="255" y="89.5" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="10" textLength="325.61" lengthAdjust="spacingAndGlyphs" fill="#D1E5E8">Type + version   /   structured definition   /   implementation + upgrade chain</text>
+  <polyline points="80,101 80,119" fill="none" stroke="#49636E" stroke-width="1.2"/>
+  <polygon points="80,119 82.091,115.59 77.909,115.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="1" y="121" width="158" height="42" rx="6" fill="#E7EFFC" stroke="#B3CAEA" stroke-width="0.8"/>
+  <text x="80" y="139.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="76.538" lengthAdjust="spacingAndGlyphs" fill="#325489">JavaScript host</text>
+  <text x="80" y="152" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.3" textLength="108.559" lengthAdjust="spacingAndGlyphs" fill="#325489">Node or approved QuickJS</text>
+  <polyline points="255,101 255,119" fill="none" stroke="#49636E" stroke-width="1.2"/>
+  <polygon points="255,119 257.091,115.59 252.909,115.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="176" y="121" width="158" height="42" rx="6" fill="#FDEDE1" stroke="#EEC7AC" stroke-width="0.8"/>
+  <text x="255" y="139.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="56.144" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Wasm host</text>
+  <text x="255" y="152" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.3" textLength="95.251" lengthAdjust="spacingAndGlyphs" fill="#A0461B">Versioned portable ABI</text>
+  <polyline points="430,101 430,119" fill="none" stroke="#49636E" stroke-width="1.2"/>
+  <polygon points="430,119 432.091,115.59 427.909,115.59" fill="#49636E" stroke="#49636E" stroke-width="0.6"/>
+  <rect x="351" y="121" width="158" height="42" rx="6" fill="#DEF4EC" stroke="#A5DACB" stroke-width="0.8"/>
+  <text x="430" y="139.3" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="800" font-size="11" textLength="57.97" lengthAdjust="spacingAndGlyphs" fill="#00594F">Native host</text>
+  <text x="430" y="152" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="400" font-size="9.3" textLength="84.918" lengthAdjust="spacingAndGlyphs" fill="#00594F">Rust implementation</text>
+  <text x="255" y="176" text-anchor="middle" font-family="Lato, Arial, sans-serif" font-weight="700" font-size="9.3" textLength="266.133" lengthAdjust="spacingAndGlyphs" fill="#49636E">All hosts run the same model cases for the versions they provide.</text>
+</svg>

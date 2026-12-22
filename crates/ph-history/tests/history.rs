@@ -1,0 +1,100 @@
+use ph_history::{History, Retractions, grouped_targets, positional, targets};
+use ph_wire::{Action, DocumentKey, Operation};
+use serde_json::json;
+
+fn make(id: &str, target: Option<&str>) -> Action {
+    let mut a = if let Some(target) = target {
+        Action::new("RETRACT", json!({"target":target}))
+    } else {
+        Action::new("APPEND", json!({"id":id}))
+    };
+    a.id = id.into();
+    a.timestamp_utc_ms = "2025-01-01T00:00:00.001Z".into();
+    a
+}
+
+fn insert(h: &mut History, a: Action) -> anyhow::Result<()> {
+    for row in h.plan(&DocumentKey::main("d"), vec![a], 20)?.rows {
+        h.push(row)?
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_rewinds_keep_one_occurrence_even_on_redelivery() {
+    let mut h = History::default();
+    for id in ["h", "e", "g", "a", "e", "f", "c", "b", "d", "h"] {
+        insert(&mut h, make(id, None)).unwrap();
+    }
+    assert_eq!(
+        h.effective()
+            .iter()
+            .map(|op| op.action.id.as_str())
+            .collect::<String>(),
+        "abcdefgh"
+    );
+    assert!(h.stream("global").iter().any(|r| r.skip > 2));
+    let mut edited = make("h", None);
+    edited.input = json!({"bad":true});
+    assert!(insert(&mut h, edited).is_err());
+}
+
+#[test]
+fn targets_follow_forward_references_cycles_and_retracted_retractions() {
+    let mut h = History::default();
+    for (id, reference) in [
+        ("a", Some("d")),
+        ("b", Some("c")),
+        ("c", Some("b")),
+        ("d", None),
+        ("e", Some("a")),
+        ("f", Some("g")),
+        ("g", None),
+        ("h", Some("h")),
+    ] {
+        insert(&mut h, make(id, reference)).unwrap();
+    }
+    let rows = h.effective();
+    let graph = Retractions::resolve(&rows);
+    assert_eq!(graph.suppressed, ["a", "g"].into_iter().collect());
+    let t = targets(&rows, &["d".into()].into_iter().collect());
+    assert_eq!(t.undo_target.as_deref(), Some("d"));
+    assert_eq!(t.redo_target.as_deref(), Some("f"));
+}
+#[test]
+fn group_retracts_content_without_replaying_undo_commands() {
+    let mut h = History::default();
+    for id in ["a", "b~ug:X", "c~ug:X"] {
+        insert(&mut h, make(id, None)).unwrap();
+    }
+    let applied = ["a".into(), "b~ug:X".into(), "c~ug:X".into()]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        grouped_targets(&h.effective(), &applied, false),
+        ["c~ug:X", "b~ug:X"]
+    );
+    insert(&mut h, make("d", Some("c~ug:X"))).unwrap();
+    insert(&mut h, make("e", Some("b~ug:X"))).unwrap();
+    assert_eq!(grouped_targets(&h.effective(), &applied, true), ["e", "d"]);
+}
+#[test]
+fn denied_and_duplicated_retractions_do_not_suppress_content() {
+    let key = DocumentKey::main("d");
+    let mut a = Operation::new(&key, make("a", Some("d")));
+    let b = Operation::new(&key, make("d", None));
+    assert!(Retractions::resolve(&[&a, &b, &a]).suppressed.is_empty());
+    a.denied_reason = Some("denied".into());
+    assert!(Retractions::resolve(&[&a, &b]).suppressed.is_empty());
+    assert_eq!(positional(&[]).len(), 0)
+}
+
+#[test]
+fn auth_stamps_must_strictly_increase() {
+    let mut h = History::default();
+    let mut a = make("a", None);
+    a.scope = "auth".into();
+    insert(&mut h, a.clone()).unwrap();
+    a.id = "b".into();
+    assert!(insert(&mut h, a).is_err())
+}

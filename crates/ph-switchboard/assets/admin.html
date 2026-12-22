@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operations · Powerhouse Switchboard</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="admin.css">
+<script src="admin.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="admin" aria-label="Switchboard home">
+      <svg viewBox="0 0 32 32" aria-hidden="true" width="32" height="32">
+        <rect fill="#166347" width="32" height="32" rx="9"/>
+        <g fill="none" stroke="white" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 21V11l8-4 8 4v10l-8 4v-9l8-4.5M8 11l8 5"/>
+        </g>
+      </svg>Switchboard
+    </a>
+    <span class="host mono"></span>
+    <div class="actions">
+      <button hidden id="logout">Sign out</button>
+      <a class="btn" href="explorer" target="_blank" rel="noopener noreferrer">GraphiQL <span aria-hidden="true">↗</span></a>
+    </div>
+  </div>
+</header>
+<div id="message" class="wrap" role="status" aria-live="polite"></div>
+<main class="wrap">
+  <form id="login" hidden>
+    <h1>Operator access</h1>
+    <p>Use an administrator bearer token for this Switchboard. It stays in memory until you sign out or leave the page.</p>
+    <label for="token">Access token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+    <button type="submit" class="primary">Open dashboard</button>
+  </form>
+  <div id="app" hidden>
+    <section class="heading">
+      <div>
+        <div class="title"><h1 id="title">Reactor overview</h1><span id="status" class="badge"></span></div>
+        <p id="description"></p>
+      </div>
+      <div class="actions">
+        <span id="clock"></span>
+        <button id="pause" aria-pressed="false">Pause</button>
+        <button id="refresh" class="primary">
+          <svg width="15" height="15" viewBox="0 0 18 18" aria-hidden="true" stroke="currentColor" stroke-linecap="round" fill="none" stroke-width="1.6">
+            <path d="M15.5 7A6.7 6.7 0 1 0 15 12M15.5 2.5V7H11"/>
+          </svg>Refresh
+        </button>
+      </div>
+    </section>
+    <nav aria-label="Dashboard sections">
+      <a href="#overview">Overview</a>
+      <a href="#channels">Channels</a>
+      <a href="#processors">Processors</a>
+      <a href="#catalog" aria-label="Models &amp; packages"><span class="long">Models &amp; packages</span><span class="short">Catalog</span></a>
+    </nav>
+    <div id="overview">
+      <div id="summary"></div>
+      <div class="grid">
+        <div class="stack">
+          <section class="panel">
+            <div class="row"><h2>Sync channels</h2><a href="#channels">View all <span aria-hidden="true">→</span></a></div>
+            <div id="small-channels"></div>
+          </section>
+          <section class="panel">
+            <div class="row"><h2>Projection progress</h2><a href="#processors">View all <span aria-hidden="true">→</span></a></div>
+            <div id="small-processors"></div>
+          </section>
+        </div>
+        <div class="stack">
+          <section class="panel">
+            <div class="row"><h2>Host details</h2><span id="version" class="mono"></span></div>
+            <dl id="details"></dl>
+          </section>
+          <section class="panel">
+            <div class="row"><h2>Subgraphs</h2><span id="graph-count"></span></div>
+            <div id="graphs"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+    <div id="search-bar" hidden>
+      <input type="search" id="search" placeholder="Filter by name or ID" aria-label="Filter by name or ID" autocomplete="off">
+      <label id="issues-filter"><input type="checkbox" id="issues"> Needs attention</label>
+    </div>
+    <div id="channels" class="stack" hidden></div>
+    <div id="processors" class="stack" hidden></div>
+    <div id="catalog" class="stack" hidden></div>
+    <footer><span>Powerhouse <span aria-hidden="true">/</span> Switchboard</span><span id="footer"></span></footer>
+  </div>
+</main>
+</body>
+</html>

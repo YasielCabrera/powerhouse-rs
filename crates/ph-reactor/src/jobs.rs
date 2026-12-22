@@ -1,0 +1,595 @@
+use crate::{
+    Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
+    Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, over_limit, wait_tick,
+};
+use anyhow::{Context, Result, bail, ensure};
+use ph_store::{Commit, StoreError};
+use ph_wire::timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use uuid::Uuid;
+use web_time::Instant;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum JobStatus {
+    #[default]
+    Pending,
+    Running,
+    WriteReady,
+    ReadReady,
+    Failed,
+}
+impl JobStatus {
+    pub fn written(self) -> bool {
+        matches!(self, Self::WriteReady | Self::ReadReady)
+    }
+    pub fn finished(self) -> bool {
+        self.written() || self == Self::Failed
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Outcome {
+    Applied,
+    Denied {
+        reason: String,
+    },
+    ReducerError {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+impl From<&Operation> for Outcome {
+    fn from(op: &Operation) -> Self {
+        if let Some(reason) = &op.denied_reason {
+            Self::Denied {
+                reason: reason.clone(),
+            }
+        } else if let Some(message) = &op.error {
+            Self::ReducerError {
+                message: message.clone(),
+                code: op.error_code.clone(),
+                name: op.error_name.clone(),
+            }
+        } else {
+            Self::Applied
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultSet {
+    pub operations: Vec<Operation>,
+    pub outcomes: BTreeMap<String, Outcome>,
+    pub appended: usize,
+    pub duplicates: usize,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchMeta {
+    pub batch_id: String,
+    pub batch_job_ids: Arc<[String]>,
+}
+// Every receipt exposes the original batch in admission order. Store its
+// immutable list once, in the same transaction as the jobs, and release it
+// when the last receipt is purged. Single jobs and old stores stay inline.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BatchIndex {
+    pub ids: Arc<[String]>,
+    pub remaining: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub document_id: String,
+    pub branch: String,
+    pub status: JobStatus,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+    pub result: Option<ResultSet>,
+    pub error: Option<String>,
+    pub error_name: Option<String>,
+    pub consistency_token: ConsistencyToken,
+    pub meta: BatchMeta,
+}
+impl Job {
+    pub fn key(&self) -> DocumentKey {
+        DocumentKey::new(&self.document_id, &self.branch)
+    }
+    fn pending(id: String, key: &DocumentKey, meta: BatchMeta) -> Self {
+        Self {
+            id,
+            document_id: key.document_id.clone(),
+            branch: key.branch.clone(),
+            status: JobStatus::Pending,
+            created_at: timestamp(),
+            completed_at: None,
+            result: None,
+            error: None,
+            error_name: None,
+            consistency_token: ConsistencyToken::default(),
+            meta,
+        }
+    }
+    pub fn missing(id: &str) -> Self {
+        let mut job = Self::pending(
+            id.into(),
+            &DocumentKey::main(""),
+            BatchMeta {
+                batch_id: id.to_owned(),
+                batch_job_ids: Arc::from([id.to_owned()]),
+            },
+        );
+        job.fail(&anyhow::anyhow!("Job not found"));
+        job.error_name = Some("JobNotFoundError".into());
+        job
+    }
+    fn fail(&mut self, error: &anyhow::Error) {
+        self.status = JobStatus::Failed;
+        let message = format!("{error:#}");
+        let class = message
+            .split([':', ' '])
+            .next()
+            .filter(|s| s.ends_with("Error"))
+            .unwrap_or("JobExecutionError");
+        self.error_name = Some(class.into());
+        self.error = Some(message);
+        self.completed_at = Some(timestamp());
+        self.result = None;
+    }
+    pub(crate) fn notify(&self, reactor: &Reactor) {
+        reactor.emit(Event::Job {
+            id: self.id.clone(),
+            key: self.key(),
+            status: self.status,
+        })
+    }
+    pub fn ensure_success(&self) -> Result<()> {
+        if let Some(reason) = &self.error {
+            bail!("{reason}")
+        }
+        ensure!(self.status.written(), "job not written");
+        Ok(())
+    }
+    pub fn ensure_applied(&self) -> Result<()> {
+        self.ensure_success()?;
+        if let Some(result) = &self.result {
+            for outcome in result.outcomes.values() {
+                match outcome {
+                    Outcome::Denied { reason } => bail!("ActionDeniedError: {reason}"),
+                    Outcome::ReducerError { message, .. } => bail!("ReducerError: {message}"),
+                    _ => (),
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn actions(&self) -> impl Iterator<Item = &Action> {
+        self.result
+            .iter()
+            .flat_map(|r| r.operations.iter())
+            .map(|op| &op.action)
+    }
+}
+
+/// A transportable job id can be reattached on a later process. The caller
+/// chooses whether to wait for database commit or for the readable snapshot.
+#[derive(Clone)]
+pub struct WriteHandle {
+    pub(crate) reactor: Reactor,
+    pub id: String,
+    pub key: DocumentKey,
+    pub(crate) batch: BatchMeta,
+}
+impl WriteHandle {
+    pub async fn info(&self) -> Result<Job> {
+        self.reactor
+            .receipt(&self.id, Some(&self.batch))
+            .await?
+            .context("Job not found")
+    }
+    pub async fn written(&self) -> Result<Job> {
+        self.wait(false).await
+    }
+    pub async fn readable(&self) -> Result<Job> {
+        self.wait(true).await
+    }
+    pub async fn document(&self) -> Result<Document> {
+        self.document_for(self.reactor.subject()).await
+    }
+    pub async fn document_for(&self, subject: Subject) -> Result<Document> {
+        let job = self.readable().await?;
+        job.ensure_applied()?;
+        self.reactor.view(subject).require(&self.key).await
+    }
+    pub async fn wait_status(&self, readable: bool) -> Result<Job> {
+        let start = Instant::now();
+        let mut events = self.reactor.subscribe();
+        loop {
+            let info = self.info().await?;
+            if info.status == JobStatus::Failed
+                || info.status == JobStatus::ReadReady
+                || (!readable && info.status.written())
+            {
+                return Ok(info);
+            }
+            ensure!(
+                start.elapsed() < self.reactor.config().read_timeout,
+                "JobTimeoutError: {}",
+                self.id
+            );
+            crate::wake_on(&mut events,|e|matches!(e, Event::Job{id,status,..}
+                if id==self.id&&(status==JobStatus::Failed||status==JobStatus::ReadReady||(!readable&&status.written())))).await;
+        }
+    }
+    async fn wait(&self, readable: bool) -> Result<Job> {
+        let info = self.wait_status(readable).await?;
+        info.ensure_success()?;
+        Ok(info)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Queue {
+    pub jobs: VecDeque<String>,
+}
+
+impl Reactor {
+    pub async fn job(&self, id: &str) -> Result<Option<Job>> {
+        self.receipt(id, None).await
+    }
+    pub(crate) async fn receipt(&self, id: &str, known: Option<&BatchMeta>) -> Result<Option<Job>> {
+        let Some(mut job) = self.record::<Job>(JOB, id).await?.1 else {
+            return Ok(None);
+        };
+        if job.meta.batch_job_ids.is_empty() {
+            if let Some(meta) = known.filter(|m| m.batch_id == job.meta.batch_id) {
+                job.meta.batch_job_ids = meta.batch_job_ids.clone();
+            } else {
+                let Some(index) = self
+                    .record::<BatchIndex>(BATCH, &job.meta.batch_id)
+                    .await?
+                    .1
+                else {
+                    // A purge can remove the job and the final reference
+                    // between these two reads. Any other absence is damage.
+                    ensure!(
+                        self.store().get(JOB, id).await?.value.is_none(),
+                        "missing batch index"
+                    );
+                    return Ok(None);
+                };
+                ensure!(
+                    index.ids.iter().any(|item| item == id),
+                    "invalid batch index"
+                );
+                job.meta.batch_job_ids = index.ids;
+            }
+        }
+        Ok(Some(job))
+    }
+    pub async fn handle(&self, id: &str) -> Result<WriteHandle> {
+        let job = self.job(id).await?.context("Job not found")?;
+        Ok(WriteHandle {
+            reactor: self.clone(),
+            id: id.to_owned(),
+            key: job.key(),
+            batch: job.meta,
+        })
+    }
+    pub(crate) async fn enqueue(
+        &self,
+        inputs: Vec<Input>,
+        ids: Option<Vec<String>>,
+    ) -> Result<Vec<WriteHandle>> {
+        let _admission = self.0.model_gate.read().await;
+        let ids =
+            ids.unwrap_or_else(|| inputs.iter().map(|_| Uuid::now_v7().to_string()).collect());
+        let meta = BatchMeta {
+            batch_id: Uuid::now_v7().to_string(),
+            batch_job_ids: ids.into(),
+        };
+        let index = (meta.batch_job_ids.len() > 1).then(|| BatchIndex {
+            ids: meta.batch_job_ids.clone(),
+            remaining: meta.batch_job_ids.len(),
+        });
+        let mut stored = meta.clone();
+        if index.is_some() {
+            stored.batch_job_ids = Arc::default();
+        }
+        let jobs: Vec<_> = inputs
+            .iter()
+            .zip(meta.batch_job_ids.iter())
+            .map(|(i, id)| Job::pending(id.clone(), &i.key, stored.clone()))
+            .collect();
+        let mut grouped = BTreeMap::<String, Vec<String>>::new();
+        let mut affected = std::collections::BTreeSet::new();
+        for (job, input) in jobs.iter().zip(&inputs) {
+            // One position in every affected FIFO, reserved in the same
+            // commit. Overlapping writers therefore agree on lock order.
+            for key in input.queues() {
+                grouped
+                    .entry(key.storage_key())
+                    .or_default()
+                    .push(job.id.clone());
+                affected.insert(key.document_id);
+            }
+        }
+        let _queues = self
+            .0
+            .scheduler
+            .queues(grouped.keys().map(String::as_str))
+            .await;
+        for _ in 0..MAX_TRIES {
+            let mut batch = Commit::default();
+            self.stage_profile(&mut batch).await?;
+            if let Some(index) = &index {
+                batch
+                    .guard(BATCH, &meta.batch_id, 0)
+                    .put(BATCH, &meta.batch_id, json!(index));
+            }
+            // This fence covers a pending create on a previously unseen branch.
+            // The eraser reads it before checking queues on all branches.
+            for id in &affected {
+                ensure!(!self.store().is_purged(id).await?, "DocumentPurgedError");
+                batch
+                    .guard(crate::PURGED, id, 0)
+                    .put(crate::ADMISSIONS, id, json!(true));
+            }
+            for (key, additions) in &grouped {
+                let (rev, current) = self.record::<Queue>(QUEUE, key).await?;
+                let mut queue = current.unwrap_or_default();
+                ensure!(
+                    queue.jobs.len() + additions.len() <= self.config().queue_capacity,
+                    "QueueFullError"
+                );
+                queue.jobs.extend(additions.iter().cloned());
+                batch.guard(QUEUE, key, rev).put(QUEUE, key, json!(queue));
+            }
+            for (job, input) in jobs.iter().zip(&inputs) {
+                batch
+                    .guard(JOB, &job.id, 0)
+                    .put(JOB, &job.id, json!(job))
+                    .put(INPUT, &job.id, json!(input));
+            }
+            match self.store().commit(batch).await {
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Ok(jobs
+                        .iter()
+                        .map(|j| {
+                            j.notify(self);
+                            WriteHandle {
+                                reactor: self.clone(),
+                                id: j.id.clone(),
+                                key: j.key(),
+                                batch: meta.clone(),
+                            }
+                        })
+                        .collect());
+                }
+            }
+        }
+        Err(over_limit())
+    }
+
+    /// One FIFO per document and branch. The guarded head, queue and job
+    /// transition form a single compare-and-swap across processes. A second
+    /// executor can safely finish work abandoned while marked RUNNING.
+    pub async fn run(&self, key: &DocumentKey) -> Result<usize> {
+        self.verify_profile().await?;
+        let mut count = 0;
+        let mut conflicts = 0;
+        loop {
+            if self.queue_paused() {
+                return Ok(count);
+            }
+            // One permit per turn so a hot document cannot indefinitely
+            // delay a different branch, a dependency or a recovery pass.
+            let result = {
+                let turn = self.0.scheduler.permits.acquire().await?;
+                if self.queue_paused() {
+                    return Ok(count);
+                }
+                self.advance(key, turn).await
+            };
+            match result {
+                Ok(false) => return Ok(count),
+                Ok(true) => {
+                    count += 1;
+                    conflicts = 0;
+                }
+                Err(e) if conflict(&e) && conflicts < MAX_TRIES => {
+                    self.0.scheduler.conflict();
+                    conflicts += 1;
+                    if conflicts % 4 == 0 {
+                        wait_tick().await;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn advance(
+        &self,
+        key: &DocumentKey,
+        turn: tokio::sync::SemaphorePermit<'_>,
+    ) -> Result<bool> {
+        let slot = key.storage_key();
+        let (_, queue) = self.record::<Queue>(QUEUE, &slot).await?;
+        let Some(mut queue) = queue else {
+            return Ok(false);
+        };
+        let Some(id) = queue.jobs.pop_front() else {
+            return Ok(false);
+        };
+        let raced = || StoreError::Conflict(format!("job {id} completed concurrently"));
+        let (_, input) = self.record::<Input>(INPUT, &id).await?;
+        let input = input.ok_or_else(raced)?;
+        // A prerequisite wakes this job at commit and holds its own gate
+        // until readers were notified. Pass that gate first, so subscribers
+        // see dependent changes in order. Never do this while holding a gate:
+        // jobs share them, and two jobs could wait for each other.
+        for parent in &input.parents {
+            drop(self.0.scheduler.job(parent).await);
+        }
+        // The same job can be first on multiple queues. Recovery and
+        // normal workers must avoid reducing it concurrently in one host.
+        let _job = self.0.scheduler.job(&id).await;
+        let (mut job_revision, job) = self.record::<Job>(JOB, &id).await?;
+        let mut job = job.ok_or_else(raced)?;
+        if job.status.finished() {
+            return Err(raced().into());
+        }
+        let queues = input
+            .queues()
+            .into_iter()
+            .map(|target| (target.storage_key(), target))
+            .collect::<BTreeMap<_, _>>();
+        for (name, other) in &queues {
+            if other == key {
+                continue;
+            }
+            let (_, waiting) = self.record::<Queue>(QUEUE, name).await?;
+            let waiting = waiting.ok_or_else(raced)?;
+            if waiting.jobs.front() != Some(&id) {
+                ensure!(waiting.jobs.contains(&id), raced());
+                return Ok(false);
+            }
+        }
+        for parent in &input.parents {
+            if !self
+                .record::<Job>(JOB, parent)
+                .await?
+                .1
+                .context("unknown prerequisite")?
+                .status
+                .finished()
+            {
+                return Ok(false);
+            }
+        }
+        if job.status == JobStatus::Pending {
+            job.status = JobStatus::Running;
+            let mut begin = Commit::default();
+            begin
+                .guard(JOB, &id, job_revision)
+                .put(JOB, &id, json!(job));
+            job_revision = self.store().commit(begin).await?.revisions[0];
+            job.notify(self);
+        }
+        let started = Instant::now();
+        let mut batch = Commit::default();
+        match self.execute_input(&input, &mut job, &mut batch).await {
+            Ok(()) => {
+                batch.put(PROJECT, &id, json!(input.key));
+            }
+            Err(err) if err.downcast_ref::<StoreError>().is_some() => return Err(err),
+            Err(err) => {
+                // No partial operations, aliases or derived state survive an
+                // unsuccessful decision. Only the job and FIFO move forward.
+                batch = Commit::default();
+                job.fail(&err);
+            }
+        }
+        batch
+            .guard(JOB, &id, job_revision)
+            .delete(INPUT, &id)
+            .put(JOB, &id, json!(job));
+        let mut wake = std::collections::BTreeSet::new();
+        {
+            // A new append during reduction changes the queue revision,
+            // never the identity of its front item. Re-read that item under
+            // the short queue locks, preserving every new tail. If another
+            // host consumed it, the durable job and head guards still win.
+            let _queues = self
+                .0
+                .scheduler
+                .queues(queues.keys().map(String::as_str))
+                .await;
+            for (name, target) in &queues {
+                let (revision, waiting) = self.record::<Queue>(QUEUE, name).await?;
+                let mut waiting = waiting.ok_or_else(raced)?;
+                ensure!(waiting.jobs.pop_front().as_ref() == Some(&id), raced());
+                batch.guard(QUEUE, name, revision);
+                if waiting.jobs.is_empty() {
+                    batch.delete(QUEUE, name);
+                } else {
+                    batch.put(QUEUE, name, json!(waiting));
+                    if target != key {
+                        wake.insert(target.clone());
+                    }
+                }
+            }
+            self.commit_heads(batch).await?;
+        }
+        wake.extend(input.successors.iter().filter(|next| *next != key).cloned());
+        for target in wake {
+            self.start(target);
+        }
+        self.observe(crate::Observation::Executed {
+            id: &id,
+            duration: started.elapsed(),
+            operations: job.result.as_ref().map_or(0, |r| r.appended),
+            failed: job.status == JobStatus::Failed,
+        });
+        job.notify(self);
+        if job.status.written() && self.projections_enabled() {
+            self.publish_committed(&id, turn).await?;
+        }
+        Ok(true)
+    }
+
+    /// Retry all unfinished jobs in dependency order, including pending
+    /// projections from a crash between commit and publication.
+    pub async fn recover(&self) -> Result<usize> {
+        self.verify_profile().await?;
+        let mut count = 0;
+        loop {
+            if self.queue_paused() {
+                break;
+            }
+            let entries = self.entries(QUEUE).await?;
+            if entries.is_empty() {
+                break;
+            }
+            let mut progress = 0;
+            let mut before = Vec::with_capacity(entries.len());
+            for entry in entries {
+                before.push((entry.key, entry.revision));
+                let q: Queue = serde_json::from_value(entry.value)?;
+                if let Some(first) = q.jobs.front()
+                    && let Some(job) = self.record::<Job>(JOB, first).await?.1
+                {
+                    progress += self.run(&job.key()).await?;
+                }
+            }
+            if progress == 0 && !self.queue_paused() {
+                // A competing host or a newly woken successor may have
+                // won every turn while we were reading the queue heads.
+                let after = self.entries(QUEUE).await?;
+                if after.is_empty() {
+                    break;
+                }
+                ensure!(
+                    after.into_iter().map(|e| (e.key, e.revision)).ne(before),
+                    "blocked job dependencies"
+                );
+            }
+            count += progress;
+        }
+        if self.projections_enabled() {
+            self.project_pending().await?;
+        }
+        Ok(count)
+    }
+}

@@ -1,0 +1,199 @@
+//! Verify live and historical Renown bindings independently. Remote cache
+//! entries are transient and never become local grants on disk.
+use crate::{Claims, IdentityError, RenownClient, Result, credentials::Binding, verify_bearer};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex as AsyncMutex;
+
+const MAX_CACHED: usize = 10_000;
+
+#[derive(Clone)]
+pub struct Authority(Arc<Inner>);
+struct Inner {
+    client: RenownClient,
+    ttl: Duration,
+    entries: Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: BTreeMap<Binding, Arc<Slot>>,
+    oldest: VecDeque<Binding>,
+}
+#[derive(Default)]
+struct Slot {
+    version: AtomicU64,
+    answer: Mutex<Option<Answer>>,
+    live: AsyncMutex<()>,
+    issued: AsyncMutex<Option<Claims>>,
+}
+#[derive(Clone)]
+struct Answer {
+    checked: Instant,
+    expires: Option<i64>,
+    allowed: bool,
+}
+
+/// A request can use this proof only with the authority, app DID, account
+/// and network that issued it. Invalidations also affect live subscribers.
+#[derive(Clone)]
+pub struct RemoteGrant {
+    issuer: Arc<Inner>,
+    binding: Binding,
+    slot: Arc<Slot>,
+}
+impl RemoteGrant {
+    pub fn is_current(&self, authority: &Authority, claims: &Claims, now: i64) -> bool {
+        self.matches(authority, claims, now)
+            && self.slot.answer.lock().is_ok_and(|entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|v| v.allowed && v.expires.is_none_or(|exp| exp > now))
+            })
+    }
+    fn matches(&self, authority: &Authority, claims: &Claims, now: i64) -> bool {
+        Arc::ptr_eq(&self.issuer, &authority.0)
+            && self.binding == Binding::from(claims)
+            && claims.expires_at.is_none_or(|exp| exp > now)
+    }
+    pub async fn refresh(&self, authority: &Authority, claims: &Claims, now: i64) -> Result<()> {
+        if !self.matches(authority, claims, now) {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let _guard = self.slot.live.lock().await;
+        if let Some(v) = self
+            .slot
+            .answer
+            .lock()
+            .map_err(|_| IdentityError::Unavailable)?
+            .as_ref()
+            && v.checked.elapsed() < self.issuer.ttl
+            && v.expires.is_none_or(|exp| exp > now)
+        {
+            return v.allowed.then_some(()).ok_or(IdentityError::NotAdmitted);
+        }
+        let mut subject = claims.clone();
+        // Different bearer expiries may share one wallet verification.
+        subject.expires_at = None;
+        let epoch = self.slot.version.load(Ordering::Acquire);
+        let result = self.issuer.client.recheck(&subject, now).await;
+        let mut answer = self
+            .slot
+            .answer
+            .lock()
+            .map_err(|_| IdentityError::Unavailable)?;
+        // Do not re-admit a revoked key from an older outstanding request.
+        if self.slot.version.load(Ordering::Acquire) != epoch {
+            return Err(IdentityError::NotAdmitted);
+        }
+        *answer = match &result {
+            Ok(proof) => Some(Answer {
+                allowed: true,
+                checked: Instant::now(),
+                expires: proof.expires_at,
+            }),
+            Err(IdentityError::Unavailable) => None,
+            Err(_) => Some(Answer {
+                allowed: false,
+                checked: Instant::now(),
+                expires: None,
+            }),
+        };
+        result.map(|_| ())
+    }
+}
+
+impl Authority {
+    pub fn new(client: RenownClient, ttl: Duration) -> Self {
+        Self(Arc::new(Inner {
+            client,
+            ttl,
+            entries: Mutex::default(),
+        }))
+    }
+    fn slot(&self, key: &Binding) -> Result<Arc<Slot>> {
+        let mut index = self
+            .0
+            .entries
+            .lock()
+            .map_err(|_| IdentityError::Unavailable)?;
+        if let Some(found) = index.entries.get(key) {
+            return Ok(found.clone());
+        }
+        if index.entries.len() >= MAX_CACHED {
+            let pos = index
+                .oldest
+                .iter()
+                .position(|k| Arc::strong_count(&index.entries[k]) == 1)
+                .ok_or(IdentityError::Unavailable)?;
+            let id = index.oldest.remove(pos).ok_or(IdentityError::Unavailable)?;
+            index.entries.remove(&id);
+        }
+        let slot = Arc::new(Slot::default());
+        index.oldest.push_back(key.clone());
+        index.entries.insert(key.clone(), slot.clone());
+        Ok(slot)
+    }
+    pub async fn authenticate(
+        &self,
+        header: &str,
+        now: i64,
+        audience: Option<&str>,
+    ) -> Result<(Claims, RemoteGrant)> {
+        let claims = verify_bearer(header, now, audience)?;
+        let binding = Binding::from(&claims);
+        let grant = RemoteGrant {
+            slot: self.slot(&binding)?,
+            issuer: self.0.clone(),
+            binding,
+        };
+        grant.refresh(self, &claims, now).await?;
+        Ok((claims, grant))
+    }
+
+    /// Historical proof establishes the app-to-account binding at issuance.
+    /// It never grants a live connection. Only verified successes are kept.
+    pub async fn issued(&self, action: &Value) -> Result<Claims> {
+        let claims = Claims::ordinary(action)?;
+        let slot = self.slot(&Binding::from(&claims))?;
+        let mut record = slot.issued.lock().await;
+        if let Some(found) = &*record {
+            return Ok(found.clone());
+        }
+        let proof = self.0.client.authorize_issued_action(action).await?;
+        *record = Some(proof.clone());
+        Ok(proof)
+    }
+
+    pub fn invalidate(
+        &self,
+        address: &str,
+        chain_id: Option<u64>,
+        app: Option<&str>,
+    ) -> Result<usize> {
+        let index = self
+            .0
+            .entries
+            .lock()
+            .map_err(|_| IdentityError::Unavailable)?;
+        let mut affected = 0;
+        for (binding, slot) in &index.entries {
+            if binding.address.eq_ignore_ascii_case(address)
+                && chain_id.is_none_or(|id| id == binding.chain_id)
+                && app.is_none_or(|did| did == binding.app_key)
+            {
+                let mut answer = slot.answer.lock().map_err(|_| IdentityError::Unavailable)?;
+                slot.version.fetch_add(1, Ordering::AcqRel);
+                affected += usize::from(answer.take().is_some());
+            }
+        }
+        Ok(affected)
+    }
+}

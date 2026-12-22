@@ -1,0 +1,30 @@
+use @CRATE@::{models, processors, subgraphs};
+use ph_switchboard::{Builder, Config};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut config = Config::default();
+    config.node.data_dir = std::env::var_os("PH_DATA_DIR").unwrap_or_else(|| ".server".into()).into();
+    config.node.examples = false;
+    config.node.document_drive = true;
+    if let Some(bundle) = std::env::var_os("PH_CONNECT_BUNDLE") {
+        config.server.connect = Some(ph_switchboard::Connect {
+            bundle: bundle.into(),
+            sha256: std::env::var("PH_CONNECT_SHA256").ok(),
+        });
+    }
+    if let Ok(port) = std::env::var("PORT") {
+        config.server.port = port.parse()?;
+    }
+    let mut builder = Builder::new(config);
+    for model in models::all()? {
+        builder = builder.model(model)?;
+    }
+    let server = processors::install(subgraphs::install(builder)).start().await?;
+    println!("Open {}/graphql and run {{ noteStats {{ count pinned }} }}", server.url());
+    tokio::select! {
+        _ = server.lost().cancelled_owned() => (),
+        result = tokio::signal::ctrl_c() => result?,
+    }
+    server.stop().await
+}

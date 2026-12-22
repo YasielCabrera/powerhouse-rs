@@ -1,0 +1,718 @@
+{
+  "driver": "rust",
+  "case": "ledger-01",
+  "revision": "1.0.0-rc.1",
+  "rules": [
+    "SYNC-ACK-01",
+    "SIG-02"
+  ],
+  "seed": 7,
+  "input": {
+    "ledger.json": "8326141d367f3d2296132b66b6b45a3f76f0dda5c76ddfd4f52cabfa273ff75c",
+    "definition.json": "8cfea07dd784b09691e0ef26742fbc995072752a707a0d03f81fb65443e53ac3",
+    "expected.json": "cd1c5ae9796d72a2afdc6bc37bcec4bb1e2dd2d2d5ed31c14cd31851321500c2"
+  },
+  "manifest": "6b1bc7c5d2e6067f31d30a0b6d52f15d826d488827f6ac1b835ab811182fab19",
+  "protocols": {
+    "base-reducer": 3,
+    "signature": 2
+  },
+  "capturedRevisions": [
+    "BPGTozlde0j1XmFvNCGKTPnrnxUYGV8MNuJ_4KWzX1I",
+    "WU-Zcui0alE3Qay8VhERMPiWVC3UkZkDlZY-uoMsFps"
+  ],
+  "handshake": "renegotiate",
+  "schedule": [
+    {
+      "step": 1,
+      "op": "reset",
+      "store": "original"
+    },
+    {
+      "step": 2,
+      "op": "deliver",
+      "fixture": "ledger.json",
+      "expectation": "valid"
+    },
+    {
+      "step": 3,
+      "op": "observe",
+      "expectation": "observed"
+    },
+    {
+      "op": "SIGKILL",
+      "after": 3
+    },
+    {
+      "step": 4,
+      "op": "resume",
+      "store": "original"
+    },
+    {
+      "step": 5,
+      "op": "observe",
+      "expectation": "observed"
+    },
+    {
+      "step": 6,
+      "op": "deliver",
+      "fixture": "ledger.json",
+      "expectation": "valid"
+    },
+    {
+      "step": 7,
+      "op": "observe",
+      "expectation": "observed"
+    },
+    {
+      "op": "stop",
+      "after": 7
+    },
+    {
+      "step": 8,
+      "op": "reset",
+      "store": "tampered"
+    },
+    {
+      "step": 9,
+      "op": "deliver",
+      "fixture": "ledger.json/ADD_ENTRY.points=3",
+      "expectation": "altered"
+    },
+    {
+      "step": 10,
+      "op": "observe",
+      "expectation": "protected"
+    },
+    {
+      "op": "SIGKILL",
+      "after": 10
+    },
+    {
+      "step": 11,
+      "op": "resume",
+      "store": "tampered"
+    },
+    {
+      "step": 12,
+      "op": "observe",
+      "expectation": "protected"
+    },
+    {
+      "op": "stop",
+      "after": 12
+    }
+  ],
+  "observations": [
+    {
+      "step": 1,
+      "actual": {
+        "backend": "SQLite",
+        "implementation": "powerhouse-rs",
+        "revision": "0.1.0",
+        "runtime": "native",
+        "signaturePolicy": "enforce",
+        "step": 1,
+        "store": "original"
+      }
+    },
+    {
+      "step": 2,
+      "actual": {
+        "signatureChecks": [
+          true,
+          true,
+          true
+        ],
+        "step": 2,
+        "validation": "accepted"
+      },
+      "expected": {
+        "validation": "accepted",
+        "signatureChecks": [
+          true,
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "step": 3,
+      "actual": {
+        "acked": 0,
+        "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+        "history": [
+          {
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "scope": "document",
+            "type": "CREATE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "deniedReason": null,
+            "error": null,
+            "index": 1,
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "scope": "document",
+            "type": "UPGRADE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+            "scope": "global",
+            "type": "ADD_ENTRY"
+          }
+        ],
+        "invalidEffect": false,
+        "pending": 0,
+        "pushed": 0,
+        "received": 6,
+        "refused": 0,
+        "seen": 6,
+        "state": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "x",
+              "points": 2
+            }
+          ],
+          "title": "",
+          "total": 2
+        },
+        "step": 3
+      },
+      "expected": {
+        "state": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "x",
+              "points": 2
+            }
+          ],
+          "title": "",
+          "total": 2
+        },
+        "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+        "history": [
+          {
+            "type": "CREATE_DOCUMENT",
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "scope": "document",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "UPGRADE_DOCUMENT",
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "scope": "document",
+            "index": 1,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "ADD_ENTRY",
+            "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+            "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+            "scope": "global",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          }
+        ],
+        "received": 6,
+        "acked": 0,
+        "pushed": 0,
+        "pending": 0,
+        "refused": 0
+      }
+    },
+    {
+      "step": 4,
+      "actual": {
+        "backend": "SQLite",
+        "implementation": "powerhouse-rs",
+        "revision": "0.1.0",
+        "runtime": "native",
+        "signaturePolicy": "enforce",
+        "step": 4,
+        "store": "original"
+      }
+    },
+    {
+      "step": 5,
+      "actual": {
+        "acked": 0,
+        "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+        "history": [
+          {
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "scope": "document",
+            "type": "CREATE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "deniedReason": null,
+            "error": null,
+            "index": 1,
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "scope": "document",
+            "type": "UPGRADE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+            "scope": "global",
+            "type": "ADD_ENTRY"
+          }
+        ],
+        "invalidEffect": false,
+        "pending": 0,
+        "pushed": 0,
+        "received": 6,
+        "refused": 0,
+        "seen": 6,
+        "state": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "x",
+              "points": 2
+            }
+          ],
+          "title": "",
+          "total": 2
+        },
+        "step": 5
+      },
+      "expected": {
+        "state": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "x",
+              "points": 2
+            }
+          ],
+          "title": "",
+          "total": 2
+        },
+        "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+        "history": [
+          {
+            "type": "CREATE_DOCUMENT",
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "scope": "document",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "UPGRADE_DOCUMENT",
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "scope": "document",
+            "index": 1,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "ADD_ENTRY",
+            "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+            "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+            "scope": "global",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          }
+        ],
+        "received": 6,
+        "acked": 0,
+        "pushed": 0,
+        "pending": 0,
+        "refused": 0
+      }
+    },
+    {
+      "step": 6,
+      "actual": {
+        "signatureChecks": [
+          true,
+          true,
+          true
+        ],
+        "step": 6,
+        "validation": "accepted"
+      },
+      "expected": {
+        "validation": "accepted",
+        "signatureChecks": [
+          true,
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "step": 7,
+      "actual": {
+        "acked": 0,
+        "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+        "history": [
+          {
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "scope": "document",
+            "type": "CREATE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "deniedReason": null,
+            "error": null,
+            "index": 1,
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "scope": "document",
+            "type": "UPGRADE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+            "scope": "global",
+            "type": "ADD_ENTRY"
+          }
+        ],
+        "invalidEffect": false,
+        "pending": 0,
+        "pushed": 0,
+        "received": 6,
+        "refused": 0,
+        "seen": 6,
+        "state": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "x",
+              "points": 2
+            }
+          ],
+          "title": "",
+          "total": 2
+        },
+        "step": 7
+      },
+      "expected": {
+        "state": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "x",
+              "points": 2
+            }
+          ],
+          "title": "",
+          "total": 2
+        },
+        "hash": "0PmBwcnnumzfx6NTM2y1Qvnd3Us=",
+        "history": [
+          {
+            "type": "CREATE_DOCUMENT",
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "scope": "document",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "UPGRADE_DOCUMENT",
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "scope": "document",
+            "index": 1,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "ADD_ENTRY",
+            "operationId": "b395e4abbc11d08e3cf645d0c4225c71",
+            "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+            "scope": "global",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          }
+        ],
+        "received": 6,
+        "acked": 0,
+        "pushed": 0,
+        "pending": 0,
+        "refused": 0
+      }
+    },
+    {
+      "step": 8,
+      "actual": {
+        "backend": "SQLite",
+        "implementation": "powerhouse-rs",
+        "revision": "0.1.0",
+        "runtime": "native",
+        "signaturePolicy": "enforce",
+        "step": 8,
+        "store": "tampered"
+      }
+    },
+    {
+      "step": 9,
+      "actual": {
+        "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+        "code": "HASH_MISMATCH",
+        "errorClass": "InvalidSignatureError",
+        "path": "load",
+        "route": "SIGNATURE_REFUSED",
+        "signatureChecks": [
+          true,
+          true,
+          false
+        ],
+        "step": 9,
+        "validation": "rejected"
+      },
+      "expected": {
+        "signatureChecks": [
+          true,
+          true,
+          false
+        ],
+        "validation": "rejected",
+        "errorClass": "InvalidSignatureError",
+        "code": "HASH_MISMATCH",
+        "actionId": "01a2945e-f88e-761f-91c9-470c38061842",
+        "path": "load",
+        "route": "SIGNATURE_REFUSED"
+      }
+    },
+    {
+      "step": 10,
+      "actual": {
+        "acked": 0,
+        "hash": "CDCW+GM7ndLFT17U07U1XLjke2Q=",
+        "history": [
+          {
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "scope": "document",
+            "type": "CREATE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "deniedReason": null,
+            "error": null,
+            "index": 1,
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "scope": "document",
+            "type": "UPGRADE_DOCUMENT"
+          }
+        ],
+        "invalidEffect": false,
+        "pending": 0,
+        "pushed": 0,
+        "received": 6,
+        "refused": 0,
+        "seen": 6,
+        "state": {
+          "entries": [],
+          "title": "",
+          "total": 0
+        },
+        "step": 10
+      },
+      "expected": {
+        "state": {
+          "title": "",
+          "total": 0,
+          "entries": []
+        },
+        "hash": "CDCW+GM7ndLFT17U07U1XLjke2Q=",
+        "received": 6,
+        "pending": 0,
+        "refused": 0,
+        "acked": 0,
+        "pushed": 0,
+        "invalidEffect": false,
+        "history": [
+          {
+            "type": "CREATE_DOCUMENT",
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "scope": "document",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "UPGRADE_DOCUMENT",
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "scope": "document",
+            "index": 1,
+            "error": null,
+            "deniedReason": null
+          }
+        ]
+      }
+    },
+    {
+      "step": 11,
+      "actual": {
+        "backend": "SQLite",
+        "implementation": "powerhouse-rs",
+        "revision": "0.1.0",
+        "runtime": "native",
+        "signaturePolicy": "enforce",
+        "step": 11,
+        "store": "tampered"
+      }
+    },
+    {
+      "step": 12,
+      "actual": {
+        "acked": 0,
+        "hash": "CDCW+GM7ndLFT17U07U1XLjke2Q=",
+        "history": [
+          {
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "deniedReason": null,
+            "error": null,
+            "index": 0,
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "scope": "document",
+            "type": "CREATE_DOCUMENT"
+          },
+          {
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "deniedReason": null,
+            "error": null,
+            "index": 1,
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "scope": "document",
+            "type": "UPGRADE_DOCUMENT"
+          }
+        ],
+        "invalidEffect": false,
+        "pending": 0,
+        "pushed": 0,
+        "received": 6,
+        "refused": 0,
+        "seen": 6,
+        "state": {
+          "entries": [],
+          "title": "",
+          "total": 0
+        },
+        "step": 12
+      },
+      "expected": {
+        "state": {
+          "title": "",
+          "total": 0,
+          "entries": []
+        },
+        "hash": "CDCW+GM7ndLFT17U07U1XLjke2Q=",
+        "received": 6,
+        "pending": 0,
+        "refused": 0,
+        "acked": 0,
+        "pushed": 0,
+        "invalidEffect": false,
+        "history": [
+          {
+            "type": "CREATE_DOCUMENT",
+            "operationId": "404d42225eb8e7c91b70cadfb7f17f00",
+            "actionId": "01a2945e-f878-7334-8495-e106282118ab",
+            "scope": "document",
+            "index": 0,
+            "error": null,
+            "deniedReason": null
+          },
+          {
+            "type": "UPGRADE_DOCUMENT",
+            "operationId": "8dc8ca1ee06413429dd51ee1b38d0337",
+            "actionId": "01a2945e-f878-7335-9310-e89e3360f509",
+            "scope": "document",
+            "index": 1,
+            "error": null,
+            "deniedReason": null
+          }
+        ]
+      }
+    }
+  ],
+  "firstDifference": null,
+  "controls": [
+    {
+      "rule": "observed",
+      "path": "$.received",
+      "expected": 3,
+      "actual": 6
+    },
+    {
+      "rule": "observed",
+      "path": "$.acked",
+      "expected": 6,
+      "actual": 0
+    },
+    {
+      "rule": "altered",
+      "path": "$.validation",
+      "expected": "accepted",
+      "actual": "rejected"
+    },
+    {
+      "rule": "altered",
+      "path": "$.signatureChecks[2]",
+      "expected": true,
+      "actual": false
+    },
+    {
+      "rule": "observed",
+      "path": "$.history.length",
+      "expected": 2,
+      "actual": 3
+    },
+    {
+      "rule": "observed",
+      "path": "$.state.unexpected",
+      "expected": true,
+      "actual": "<absent>"
+    }
+  ],
+  "status": "PASS"
+}

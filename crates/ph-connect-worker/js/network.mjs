@@ -1,0 +1,428 @@
+import { LocalPorts } from "./ports.mjs";
+import { Transfers } from "./replication.mjs";
+const empty = () => ({
+  state: "connecting",
+  failureCount: 0,
+  lastSuccessUtcMs: 0,
+  lastFailureUtcMs: 0,
+  pushBlocked: false,
+  pushFailureCount: 0,
+  receivingPages: false,
+  requiresAuth: false,
+});
+const parseCollection = (key) => {
+  const match = /^drive\.(.+)\.([^.]+)$/.exec(key);
+  if (!match) throw new Error("Invalid collection");
+  return { driveId: match[2], branch: match[1] };
+};
+
+export class Network {
+  constructor(host) {
+    this.host = host;
+    this.entries = new Map();
+    this.active = new Map();
+    this.queued = new Set();
+    this.retiring = new WeakSet();
+    this.reopened = new WeakSet();
+    this.ports = new LocalPorts(this);
+    this.files = new Transfers(this);
+  }
+  async open() {
+    const raw = await this.host.journal.settings("remotes", "[]");
+    for (const entry of JSON.parse(raw)) {
+      // A settings update and a channel commit can be interrupted separately.
+      // Reopen the existing cursor or recover a newly configured channel.
+      await this.host.call("network", "sync.register", [entry]);
+      const { peer } = await this.inspect(entry);
+      const saved = { ...entry, peer, state: empty() };
+      this.reopened.add(saved);
+      this.entries.set(entry.name, saved);
+    }
+    this.schedule();
+  }
+  schedule() {
+    this.ports.resume();
+    if (this.timer || this.host.locked || this.host.options.autoSync === false)
+      return;
+    this.timer = setInterval(
+      () => this.refresh(),
+      this.host.options.interval ?? 3000,
+    );
+    // A newly opened profile may have gone offline before the previous
+    // poll. Resume immediately, even if the browser throttles its timers.
+    this.refresh();
+  }
+  refresh() {
+    if (
+      !this.timer ||
+      this.host.locked ||
+      this.host.closed ||
+      this.host.updating
+    )
+      return;
+    for (const entry of this.entries.values()) {
+      if (entry.local || this.retiring.has(entry)) continue;
+      this.exchange(entry).catch(() => {});
+    }
+  }
+  async stop() {
+    this.ports.suspend();
+    this.files.stop();
+    clearInterval(this.timer);
+    this.timer = null;
+    await Promise.allSettled(this.active.values());
+  }
+  async save() {
+    const data = [...this.entries.values()]
+      .filter((e) => !e.local)
+      .map(({ state, peer, ...entry }) => entry);
+    await this.host.journal.db.query(
+      "UPDATE ph_settings SET body=$1 WHERE key='remotes'",
+      [JSON.stringify(data)],
+    );
+    this.changed();
+  }
+  changed() {
+    if (this.host.locked) return;
+    this.host.broadcast({
+      k: "bus-event",
+      eventType: 90002,
+      event: { remotes: this.list() },
+    });
+  }
+  list() {
+    return Array.from(
+      this.entries.values(),
+      ({ state, collectionId, url, local, ...meta }) => ({
+        meta: {
+          ...meta,
+          collectionId: parseCollection(collectionId),
+          channelConfig: local
+            ? { type: "local", parameters: { ...local } }
+            : { type: "gql", parameters: { url } },
+        },
+        connectionState: state,
+      }),
+    );
+  }
+  lookup(key) {
+    const entry =
+      this.entries.get(key) ??
+      Array.from(this.entries.values()).find((e) => e.id === key);
+    if (!entry) throw new Error("RemoteNotFoundError: " + key);
+    return entry;
+  }
+  inspect(entry) {
+    return this.host.call("network", "sync.details", [entry.id]);
+  }
+  async inspection(entry) {
+    const { info } = await this.inspect(entry);
+    const { processed, seen, acknowledged, emitted } = info.progress;
+    const last = entry.state.lastSuccessUtcMs;
+    const cursor = (cursorType, liveAckOrdinal, liveLatestOrdinal) => ({
+      cursorType,
+      cursorOrdinal: liveAckOrdinal,
+      liveAckOrdinal,
+      liveLatestOrdinal,
+      ...(last ? { lastSyncedAtUtcMs: last } : {}),
+    });
+    return {
+      remoteId: entry.id,
+      remoteName: entry.name,
+      inboxCursor: cursor("inbox", processed, seen),
+      outboxCursor: cursor("outbox", acknowledged, emitted),
+      mailboxDepths: {
+        inbox: info.staged,
+        outbox: info.pending,
+        deadLetter: info.failed,
+      },
+      connection: {
+        snapshot: entry.state,
+        neverSucceeded: !last && entry.state.state === "connected",
+        ...(last ? { stalenessMs: Math.max(0, Date.now() - last) } : {}),
+      },
+    };
+  }
+  // Endpoint policy, token providers and file I/O can each yield control.
+  // Only the original session and remote may use a decision made before a yield.
+  guard(entry) {
+    const { name, id, url, boundAddress } = entry;
+    const { instance, user } = this.host;
+    return () => {
+      this.host.authorize();
+      if (
+        entry.local ||
+        this.retiring.has(entry) ||
+        this.entries.get(name) !== entry ||
+        entry.id !== id ||
+        entry.name !== name ||
+        entry.url !== url
+      )
+        throw Error("RemoteNotFoundError");
+      if (
+        this.host.instance !== instance ||
+        this.host.user !== user ||
+        boundAddress !== entry.boundAddress ||
+        (boundAddress &&
+          boundAddress.toLowerCase() !== user?.address?.toLowerCase())
+      )
+        throw Error("IdentityMismatch");
+    };
+  }
+  async credential(entry, check = this.guard(entry)) {
+    check();
+    // Recheck after restart. The previous deployment may have allowed a
+    // different set of remote endpoints.
+    const target = new URL(entry.url);
+    const allow = this.host.options.allowRemote;
+    if (allow && !(await allow(new URL(target)))) throw Error("RemoteDenied");
+    check();
+    const token =
+      this.host.wallet && this.host.user
+        ? await this.host.instance.token(this.host.wallet.peer(target))
+        : await this.host.options.bearer?.(entry, this.host.user);
+    check();
+    return token;
+  }
+  async exchange(entry, fresh = false) {
+    this.host.authorize();
+    if (entry.local) return this.ports.request(entry);
+    const check = this.guard(entry);
+    check();
+    const previous = this.active.get(entry.name);
+    // A pull request can arrive after the current HTTP poll has already
+    // taken its snapshot. Queue one more exchange in that case. Timers and
+    // requests for a pull that hasn't started yet share the pending work.
+    if (previous && (!fresh || this.queued.has(previous))) return previous;
+    const run = async () => {
+      this.queued.delete(operation);
+      const state = entry.state;
+      state.receivingPages = true;
+      try {
+        const token = await this.credential(entry, check);
+        check();
+        const result = await this.host.call("network", "sync.exchange", [
+          entry,
+          token,
+          this.reopened.has(entry),
+        ]);
+        this.reopened.delete(entry);
+        entry.peer = (await this.inspect(entry)).peer;
+        await this.files.exchange(entry, !!token);
+        Object.assign(state, {
+          state: "connected",
+          lastSuccessUtcMs: Date.now(),
+          failureCount: 0,
+          requiresAuth: false,
+        });
+        return result;
+      } catch (error) {
+        Object.assign(state, {
+          state: "disconnected",
+          lastFailureUtcMs: Date.now(),
+          failureCount: state.failureCount + 1,
+          requiresAuth: /auth|401|identity/i.test(error.message),
+        });
+        throw error;
+      } finally {
+        state.receivingPages = false;
+        if (this.active.get(entry.name) === operation)
+          this.active.delete(entry.name);
+        if (!this.host.locked)
+          this.host.broadcast({
+            k: "bus-event",
+            eventType: 20005,
+            event: { remoteName: entry.name, snapshot: state },
+          });
+        this.changed();
+      }
+    };
+    const operation = (previous ?? Promise.resolve()).then(run, run);
+    this.queued.add(operation);
+    this.active.set(entry.name, operation);
+    return operation;
+  }
+  async adopt(msg) {
+    return this.ports.attach(msg, empty());
+  }
+  async op(method, args) {
+    const call = (name, values = []) =>
+      this.host.call("network", "sync." + name, values);
+    switch (method) {
+      case "list":
+        return this.list();
+      case "add": {
+        const [
+          name,
+          collectionId,
+          config,
+          filter,
+          options = {},
+          id = crypto.randomUUID(),
+        ] = args;
+        if (
+          typeof name !== "string" ||
+          !name ||
+          (id != null && (typeof id !== "string" || !id)) ||
+          [...this.entries.values()].some(
+            (peer) =>
+              peer.name === name ||
+              peer.id === name ||
+              peer.name === id ||
+              peer.id === id,
+          )
+        )
+          throw new Error("Duplicate remote");
+        const url = new URL(config.parameters.url);
+        if (url.username || url.password || url.search || url.hash)
+          throw new Error("Remote URLs cannot carry secrets");
+        if (
+          this.host.options.allowRemote &&
+          !(await this.host.options.allowRemote(new URL(url)))
+        )
+          throw new Error("RemoteDenied");
+        this.host.wallet?.peer(url);
+        this.host.authorize();
+        const { branch } = parseCollection(collectionId);
+        const entry = {
+          name,
+          id: id ?? crypto.randomUUID(),
+          collectionId,
+          url: url.href,
+          filter: filter ?? { branch, scope: [], documentId: [] },
+          options: options ?? {},
+          state: empty(),
+          ...(this.host.wallet && this.host.user
+            ? { boundAddress: this.host.user.address }
+            : {}),
+        };
+        await call("register", [entry]);
+        this.entries.set(name, entry);
+        try {
+          await this.save();
+        } catch (error) {
+          this.entries.delete(name);
+          throw error;
+        }
+        if (this.host.options.autoSync !== false)
+          this.exchange(entry).catch(() => {});
+        return;
+      }
+      case "remove": {
+        const entry = this.lookup(args[0]);
+        if (entry.local) return this.ports.remove(entry);
+        this.retiring.add(entry);
+        try {
+          await this.active.get(entry.name)?.catch(() => {});
+          await call("remove", [entry.id]);
+          this.entries.delete(entry.name);
+          this.files.reports.delete(entry.id);
+          return await this.save();
+        } finally {
+          this.retiring.delete(entry);
+        }
+      }
+      case "exchange":
+      case "triggerPull":
+        return this.exchange(this.lookup(args[0]), true);
+      case "bindRemote": {
+        const entry = this.lookup(args[0]);
+        if (entry.local) throw Error("LocalPeerSessionBound");
+        if (args[1] != null && typeof args[1] !== "string")
+          throw Error("InvalidAddress");
+        if (
+          this.host.wallet &&
+          args[1]?.toLowerCase() !== this.host.user?.address.toLowerCase()
+        )
+          throw Error("IdentityMismatch");
+        const previous = entry.boundAddress;
+        entry.boundAddress = args[1];
+        try {
+          await this.save();
+        } catch (error) {
+          entry.boundAddress = previous;
+          throw error;
+        }
+        return;
+      }
+      case "listHolds":
+        return (await call("listHolds", args)).map((hold) => ({
+          ...hold,
+          heldAtUtcMs: /^\d+$/.test(hold.heldAtUtcMs)
+            ? Number(hold.heldAtUtcMs)
+            : Date.parse(hold.heldAtUtcMs),
+        }));
+      case "channels":
+        return call("channels");
+      case "inspect.remotes":
+      case "inspectRemotes":
+        return Promise.all(
+          Array.from(this.entries.values(), (entry) => this.inspection(entry)),
+        );
+      case "inspect.remote":
+      case "inspectRemote":
+        return this.inspection(this.lookup(args[0]));
+      case "deadLetters.list": {
+        const entry = this.lookup(args[0]);
+        const cursor = Number(args[1] ?? 0);
+        const limit = Math.min(1000, Math.max(1, args[2] ?? 100));
+        if (
+          !Number.isSafeInteger(cursor) ||
+          cursor < 0 ||
+          !Number.isSafeInteger(limit)
+        )
+          throw Error("InvalidCursor");
+        const { deadLetters } = await this.inspect(entry);
+        const results = deadLetters
+          .reverse()
+          .slice(cursor, cursor + limit)
+          .map((d) => ({
+            ...d,
+            id: d.jobId,
+            remoteName: entry.name,
+            errorMessage: d.error,
+            errorSource: "inbox",
+            jobDependencies: [],
+            operations: [],
+          }));
+        return {
+          remoteName: entry.name,
+          results,
+          ...(cursor + limit < deadLetters.length
+            ? { nextCursor: String(cursor + limit) }
+            : {}),
+        };
+      }
+      case "repair.resetChannel":
+      case "deadLetters.requeue":
+      case "deadLetters.clear": {
+        const entry = this.lookup(args[0]);
+        if (!(await this.host.options.allowAdmin?.(method)))
+          throw Error("AdminDeniedError");
+        await this.active.get(entry.name)?.catch(() => {});
+        const action =
+          method === "repair.resetChannel"
+            ? "reset"
+            : method === "deadLetters.requeue"
+              ? "retry"
+              : "clear";
+        await call(action, [entry.id, args[1]]);
+        if (action !== "clear") await this.exchange(entry);
+        return;
+      }
+      case "setPeerManifest": {
+        const entry = this.lookup(args[0]);
+        await call("setPeerManifest", [entry.id, args[1]]);
+        entry.peer = (await this.inspect(entry)).peer;
+        this.changed();
+        return;
+      }
+      case "agreement":
+        return call("agreement", args);
+      case "peerAgreementBasis":
+        return call("basis");
+      default:
+        throw new Error("UnknownSyncMethod: " + method);
+    }
+  }
+}

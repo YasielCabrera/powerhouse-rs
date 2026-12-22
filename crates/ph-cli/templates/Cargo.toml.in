@@ -1,0 +1,64 @@
+[package]
+name = "@PROJECT@"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "example"
+
+[package.metadata.powerhouse.desktop]
+binary = "desktop"
+identifier = "dev.powerhouse.@PROJECT@"
+productName = "@TITLE@"
+features = ["desktop"]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[workspace]
+resolver = "3"
+members = ["web"]
+default-members = ["."]
+
+[features]
+default = ["client"]
+client = ["dep:anyhow", "dep:ph-sdk", "dep:ph-runtime", "dep:tokio"]
+server = ["client", "dep:ph-api", "dep:ph-switchboard"]
+desktop = ["client", "dep:ph-desktop", "ph-desktop/embedded", "dep:ph-api", "dep:ph-switchboard"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+ph-model = { path = "@SDK@/ph-model" }
+anyhow = { version = "1", optional = true }
+ph-runtime = { path = "@SDK@/ph-runtime", optional = true }
+ph-sdk = { path = "@SDK@/ph-sdk", optional = true }
+ph-desktop = { path = "@SDK@/ph-desktop", optional = true, default-features = false }
+ph-api = { path = "@SDK@/ph-api", optional = true }
+ph-switchboard = { path = "@SDK@/ph-switchboard", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"], optional = true }
+
+[[bin]]
+name = "example"
+path = "src/bin/example.rs"
+required-features = ["client"]
+
+[[bin]]
+name = "switchboard"
+path = "src/bin/switchboard.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "desktop"
+path = "src/bin/desktop.rs"
+required-features = ["desktop"]
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+
+[profile.release.package."@PROJECT@-web"]
+strip = "debuginfo"

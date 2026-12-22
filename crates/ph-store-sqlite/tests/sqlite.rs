@@ -1,0 +1,150 @@
+#[path = "../../ph-store/tests/common/mod.rs"]
+mod common;
+#[path = "../../ph-store/tests/common/migration.rs"]
+mod migration;
+use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
+use ph_store_sqlite::SqliteStore;
+use serde_json::json;
+use std::{path::PathBuf, sync::Arc};
+
+fn scratch() -> tempfile::TempDir {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    std::fs::create_dir_all(&dir).unwrap();
+    tempfile::tempdir_in(dir).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_contract_reopen_and_restore() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join(if cfg!(windows) {
+        "independent # ⚡.sqlite"
+    } else {
+        "independent #? ⚡.sqlite"
+    });
+    let a = Arc::new(SqliteStore::open(&path).await?);
+    let b = Arc::new(SqliteStore::open(&path).await?);
+    common::contract(a.clone(), b.clone()).await?;
+    let snapshot = a.export().await?;
+    a.close().await;
+    b.close().await;
+    let db = SqliteStore::open(&path).await?;
+    assert_eq!(snapshot, db.export().await?);
+    let restored = SqliteStore::memory().await?;
+    restored.restore(snapshot.clone()).await?;
+    assert_eq!(snapshot, restored.export().await?);
+    db.close().await;
+    restored.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_uncommitted_metadata_and_events() -> Result<()> {
+    let db = SqliteStore::memory().await?;
+    sqlx::query("CREATE TRIGGER fail_commit BEFORE UPDATE ON ph_store_clock BEGIN SELECT RAISE(ABORT,'injected'); END")
+        .execute(db.pool()).await?;
+    let mut batch = Commit::default();
+    batch
+        .put("job", "a", json!(1))
+        .append(common::append("A", "main", "global", 0))
+        .purge("B");
+    assert!(matches!(
+        db.commit(batch.clone()).await,
+        Err(StoreError::Backend(_))
+    ));
+    assert_eq!(db.head().await?, 0);
+    assert!(db.get("job", "a").await?.value.is_none());
+    assert!(db.feed(0, 999).await?.is_empty());
+    assert!(!db.is_purged("B").await?);
+    sqlx::query("DROP TRIGGER fail_commit")
+        .execute(db.pool())
+        .await?;
+    assert_eq!(db.commit(batch).await?.ordinals, [1]);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn newer_schema_fails_closed() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("v2.sqlite");
+    let db = SqliteStore::open(&path).await?;
+    sqlx::query("UPDATE ph_store_clock SET version=3")
+        .execute(db.pool())
+        .await?;
+    assert!(matches!(
+        db.commit(Commit::default()).await,
+        Err(StoreError::Schema(3))
+    ));
+    assert!(matches!(db.export().await, Err(StoreError::Schema(3))));
+    db.close().await;
+    assert!(matches!(
+        SqliteStore::open(path).await,
+        Err(StoreError::Schema(3))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_event_log_fails_closed() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("truncated.sqlite");
+    let db = SqliteStore::open(&path).await?;
+    let mut write = Commit::default();
+    write.append(common::append("a", "main", "global", 0));
+    db.commit(write).await?;
+    sqlx::query("DELETE FROM ph_store_events")
+        .execute(db.pool())
+        .await?;
+    db.close().await;
+    assert!(matches!(
+        SqliteStore::open(&path).await,
+        Err(StoreError::Backend(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_store_upgrades_with_all_history_and_relocated_rows() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("before-index.sqlite");
+    let db = SqliteStore::open(&path).await?;
+    let mut write = Commit::default();
+    let mut again = common::append("a", "main", "global", 1);
+    again.operation_id = "op-0".into();
+    write
+        .append(common::append("a", "main", "global", 0))
+        .append(again);
+    db.commit(write).await?;
+    let before = db.export().await?;
+    sqlx::raw_sql("DROP INDEX ph_store_operation; UPDATE ph_store_clock SET version=1")
+        .execute(db.pool())
+        .await?;
+    db.close().await;
+    let db = SqliteStore::open(path).await?;
+    assert_eq!(db.export().await?, before);
+    assert!(db.has_operations("a", "main", &["op-0".into()]).await?);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name='ph_store_operation' AND type='index'",
+    )
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(count, 1);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_upgrade_rolls_back_ddl_and_version() -> Result<()> {
+    let db = SqliteStore::memory().await?;
+    let attempt = ph_store::sql::migrate(&migration::BrokenUpgrade(&db)).await;
+    assert!(matches!(attempt, Err(StoreError::Backend(_))));
+    let probes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name='ph_upgrade_probe'")
+            .fetch_one(db.pool())
+            .await?;
+    assert_eq!(probes, 0);
+    ph_store::sql::migrate(&db).await?;
+    assert_eq!(db.head().await?, 0);
+    db.close().await;
+    Ok(())
+}

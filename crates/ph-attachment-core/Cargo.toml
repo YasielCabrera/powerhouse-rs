@@ -1,0 +1,18 @@
+[package]
+name = "ph-attachment-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ph-model = { path = "../ph-model" }
+ph-sdk = { path = "../ph-sdk" }
+ph-wire = { path = "../ph-wire" }
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+mime = "0.3"

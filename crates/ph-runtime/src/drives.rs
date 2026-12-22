@@ -1,0 +1,180 @@
+//! Declarative, slug-keyed provisioning shared by the CLI, Switchboard and
+//! desktop hosts. A declaration supplies defaults for a new drive. It never
+//! replays settings over an existing document.
+use crate::{Config, Peer, Runtime};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ph_sdk::Client;
+use ph_store::Commit;
+use ph_system_models::{DRIVE, document_drive::ID};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, path::Path};
+
+pub use ph_sdk::seed::*;
+pub trait ResolveDrive: Sized {
+    fn resolve(&self, root: &Path) -> Result<Self>;
+}
+
+pub fn project_drive_id(root: &str, slug: &str) -> String {
+    format!(
+        "{slug}-{}",
+        hex::encode(&Sha256::digest(root.as_bytes())[..4])
+    )
+}
+
+fn icon(root: &Path, s: &str) -> Result<Option<String>> {
+    let lower = s.to_ascii_lowercase();
+    if ["https:", "http:", "data:", "blob:", "//"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return Ok(Some(s.to_owned()));
+    }
+    let kind = match Path::new(&lower).extension().and_then(|s| s.to_str()) {
+        Some("png") => "png",
+        Some("jpg" | "jpeg") => "jpeg",
+        Some("svg") => "svg+xml",
+        Some("gif") => "gif",
+        Some("webp") => "webp",
+        Some("ico") => "x-icon",
+        _ => return Ok(None),
+    };
+    let root = root.canonicalize()?;
+    let path = match root.join(s).canonicalize() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        path.starts_with(&root),
+        "drive icon must be inside the project"
+    );
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.len() > 65536 {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
+    ensure!(bytes.len() <= 65536, "drive icon too large");
+    Ok(Some(format!(
+        "data:image/{kind};base64,{}",
+        STANDARD.encode(bytes)
+    )))
+}
+impl ResolveDrive for DriveDeclaration {
+    fn resolve(&self, root: &Path) -> Result<Self> {
+        let mut out = self.clone();
+        ph_wire::validate_name(&self.slug)?;
+        ensure!(
+            !self.slug.contains(['/', '?', '#']),
+            "drive slug must be a single URL segment"
+        );
+        ensure!(matches!(self.model(), ID | DRIVE), "unknown drive type");
+        if let Some(ProjectHash::Enabled(true) | ProjectHash::Id(_)) = self.project_hash {
+            let id = project_drive_id(
+                root.to_str().context("project root must be UTF-8")?,
+                &self.slug,
+            );
+            if matches!(self.project_hash, Some(ProjectHash::Enabled(true))) {
+                out.slug = id.clone()
+            }
+            out.id = Some(id);
+        }
+        out.project_hash = None;
+        out.name = Some(self.name.clone().unwrap_or_else(|| self.slug.clone()));
+        ph_wire::validate_name(out.name.as_deref().unwrap_or(""))?;
+        if let Some(id) = &out.id {
+            ph_wire::validate_name(id)?;
+        }
+        if let Some(remote) = &self.remote {
+            ensure!(
+                Peer::is_drive_link(&remote.url),
+                "expected a /d/ drive link"
+            );
+            ph_sync_graphql::Graphql::new(&remote.url)?;
+            out.icon = None;
+            out.preferred_editor = None;
+            out.document_type = None;
+        } else if let Some(s) = &self.icon {
+            out.icon = icon(root, s)?;
+            if out.icon.is_none() {
+                tracing::warn!(slug=%self.slug,"skipped missing, unsupported or oversized drive icon");
+            }
+        }
+        Ok(out)
+    }
+}
+impl Config {
+    pub fn resolve_drives(&self) -> Result<Vec<DriveDeclaration>> {
+        let mut seen = BTreeSet::new();
+        let root = self
+            .project_root
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        self.drives
+            .iter()
+            .map(|decl| {
+                let resolved = decl.resolve(root)?;
+                ensure!(
+                    seen.insert(resolved.slug.clone()),
+                    "duplicate drive slug {}",
+                    resolved.slug
+                );
+                Ok(resolved)
+            })
+            .collect()
+    }
+
+    pub(crate) async fn provision(&self, client: &Client) -> Result<DriveReport> {
+        let mut report = DriveReport::default();
+        for drive in &self.drives {
+            drive.seed(client, &mut report).await?;
+        }
+        Ok(report)
+    }
+}
+
+impl Runtime {
+    /// Discover a link once and persist the canonical endpoint and ID. A
+    /// later offline start reuses the same sync channel. A changed URL gets
+    /// a new channel and cannot inherit another drive's cursor.
+    pub async fn declared_peers(&self) -> Result<Vec<Peer>> {
+        const NS: &str = "runtime.drive-links";
+        let mut peers = Vec::new();
+        for drive in &self.config.drives {
+            let Some(remote) = &drive.remote else {
+                continue;
+            };
+            let key = ph_wire::digest(&json!([drive.slug, remote.url, drive.id]))?;
+            let id = format!("host-drive-{key}");
+            let stored = self.store().get(NS, &key).await?;
+            let peer = match stored.value {
+                Some(v) => {
+                    let target = v["url"].as_str().context("missing stored endpoint")?;
+                    let document = v["drive"].as_str().context("missing stored drive id")?;
+                    ensure!(
+                        url::Url::parse(target)?.origin() == url::Url::parse(&remote.url)?.origin(),
+                        "drive link endpoint changed origin"
+                    );
+                    Peer::new(&id, target, document)
+                }
+                None => {
+                    let peer = Peer::new(&id, &remote.url, drive.id.as_deref().unwrap_or(""))
+                        .resolve_link(self)
+                        .await?;
+                    let mut batch = Commit::default();
+                    batch.guard(NS, &key, stored.revision).put(
+                        NS,
+                        &key,
+                        json!({"url":peer.url,"drive":peer.drive}),
+                    );
+                    self.store().commit(batch).await?;
+                    peer
+                }
+            };
+            peer.transport(self)?;
+            peers.push(peer);
+        }
+        Ok(peers)
+    }
+}

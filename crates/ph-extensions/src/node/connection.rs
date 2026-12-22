@@ -1,0 +1,304 @@
+//! One reader and one writer per process. Route replies by request id.
+//! A cancelled resolver cannot leave a partial line on the pipe or consume
+//! somebody else's service response. The worker owns no Rust service handles.
+use super::*;
+use ph_sdk::CancellationToken;
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+
+type Packet = (Value, OwnedSemaphorePermit);
+type Routes = Arc<StdMutex<HashMap<u64, mpsc::Sender<Packet>>>>;
+
+pub(super) struct Connection {
+    owner: Option<String>,
+    limit: usize,
+    sequence: AtomicU64,
+    routes: Routes,
+    writer: mpsc::Sender<Vec<u8>>,
+    stop: CancellationToken,
+    ended: CancellationToken,
+}
+struct Reply<'a> {
+    transport: &'a Connection,
+    id: u64,
+    rx: mpsc::Receiver<Packet>,
+}
+
+fn lock(routes: &Routes) -> std::sync::MutexGuard<'_, HashMap<u64, mpsc::Sender<Packet>>> {
+    routes.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Drop for Reply<'_> {
+    fn drop(&mut self) {
+        let connection = self.transport;
+        if !lock(&connection.routes).contains_key(&self.id) {
+            return;
+        }
+        // A normal terminal reply already removed this slot. Otherwise tell
+        // the package to abort its request. Retire unresponsive JS on timeout.
+        let id = self.id;
+        let message = format!("{{\"id\":{id},\"cancel\":true}}\n").into_bytes();
+        if connection.writer.try_send(message).is_err() {
+            connection.stop.cancel();
+            return;
+        }
+        let routes = connection.routes.clone();
+        let stop = connection.stop.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::select! {
+                    _=stop.cancelled()=>{},
+                    _=tokio::time::sleep(Duration::from_millis(750))=>{
+                        if lock(&routes).contains_key(&id){stop.cancel()}
+                    }
+                }
+            });
+        } else {
+            stop.cancel()
+        }
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.stop.cancel()
+    }
+}
+
+async fn read(stdout: ChildStdout, limit: usize, routes: Routes) -> Result<()> {
+    let mut reader = BufReader::new(stdout);
+    let queued = Arc::new(Semaphore::new((64 * 1024 * 1024).max(limit)));
+    loop {
+        let mut frame = Vec::with_capacity(4096);
+        let length = (&mut reader)
+            .take(limit as u64)
+            .read_until(b'\n', &mut frame)
+            .await?;
+        ensure!(
+            length > 0 && frame.last() == Some(&b'\n'),
+            "extension closed or exceeded response limit"
+        );
+        let permit = queued
+            .clone()
+            .try_acquire_many_owned(length as u32)
+            .context("extension backlog limit")?;
+        let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
+        let id = packet["id"].as_u64().context("missing response id")?;
+        let call = packet["call"].is_u64();
+        let tx = {
+            let mut table = lock(&routes);
+            if call {
+                table.get(&id).cloned()
+            } else {
+                table.remove(&id)
+            }
+        }
+        .context("unexpected extension response id")?;
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send((packet, permit)) {
+            bail!("extension sent too many concurrent callbacks");
+        }
+    }
+}
+
+async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+    while let Some(frame) = queue.recv().await {
+        stdin.write_all(&frame).await?;
+        stdin.flush().await?;
+    }
+    stdin.shutdown().await?;
+    Ok(())
+}
+impl Connection {
+    pub(super) fn spawn(
+        owner: Option<String>,
+        mut child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        limit: usize,
+    ) -> Arc<Self> {
+        let (writer, rx) = mpsc::channel(32);
+        let routes = Routes::default();
+        let stop = CancellationToken::new();
+        let ended = CancellationToken::new();
+        let data = Self {
+            owner,
+            limit,
+            sequence: AtomicU64::new(0),
+            routes: routes.clone(),
+            writer,
+            stop: stop.clone(),
+            ended: ended.clone(),
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                _=stop.cancelled()=>{},
+                _=child.wait()=>{},
+                result=read(stdout,limit,routes.clone())=>if let Err(error)=result{tracing::debug!(%error,"extension response reader stopped");},
+                result=write(stdin,rx)=>if let Err(error)=result{tracing::debug!(%error,"extension request writer stopped");},
+            }
+            stop.cancel();
+            lock(&routes).clear();
+            let _ = child.kill().await;
+            ended.cancel();
+        });
+        Arc::new(data)
+    }
+
+    pub(super) fn alive(&self) -> bool {
+        !self.stop.is_cancelled() && !self.writer.is_closed()
+    }
+    pub(super) async fn finish(&self) {
+        self.stop.cancel();
+        self.ended.cancelled().await;
+    }
+    async fn send(&self, packet: Value) -> Result<()> {
+        let mut frame = serde_json::to_vec(&packet)?;
+        ensure!(frame.len() < self.limit, "extension request too large");
+        frame.push(b'\n');
+        self.writer
+            .send(frame)
+            .await
+            .context("extension disconnected")
+    }
+
+    pub(super) async fn exchange(
+        &self,
+        request: Value,
+        context: Option<&RequestContext>,
+        write: bool,
+        transfer: Option<&mut super::http::Transfer>,
+    ) -> Result<Value> {
+        let scope = Scope {
+            context,
+            write,
+            transfer,
+            ..Default::default()
+        };
+        self.exchange_in(request, scope).await
+    }
+
+    pub(super) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
+        let Scope {
+            context,
+            write,
+            mut transfer,
+            listeners,
+            piece,
+        } = scope;
+        let subject = context.and_then(RequestContext::user);
+        if let Some(ctx) = context {
+            ctx.valid()?
+        }
+        let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::channel(512);
+        let permit = self
+            .writer
+            .reserve()
+            .await
+            .context("extension disconnected")?;
+        let mut frame =
+            serde_json::to_vec(&json!({"id":id,"request":request,"user":subject,"write":write}))?;
+        ensure!(frame.len() < self.limit, "extension request too large");
+        frame.push(b'\n');
+        {
+            let mut routes = lock(&self.routes);
+            ensure!(self.alive(), "extension is closed");
+            ensure!(routes.len() < 128, "extension concurrency limit reached");
+            routes.insert(id, tx);
+        }
+        permit.send(frame);
+        let mut reply = Reply {
+            transport: self,
+            id,
+            rx,
+        };
+        let mut calls = 0;
+        let mut upload = transfer.as_deref_mut().and_then(|t| t.upload.take());
+        let mut read_call: Option<u64> = None;
+        loop {
+            let packet = tokio::select! {
+                packet=reply.rx.recv()=>packet,
+                value=async{upload.as_mut().expect("checked upload").next().await},if read_call.is_some()=>{
+                    if let Some(ctx)=context{ctx.valid()?}
+                    self.send(json!({"id":id,"call":read_call.take(),"value":value?})).await?;
+                    continue
+                }
+            };
+            let Some((mut result, _budget)) = packet else {
+                break;
+            };
+            if let Some(ctx) = context {
+                ctx.valid()?
+            }
+            if let Some(call) = result["call"].as_u64() {
+                let method = result["method"]
+                    .as_str()
+                    .context("invalid service call")?
+                    .to_owned();
+                if method == "http.read" {
+                    ensure!(upload.is_some() && read_call.is_none(), "invalid HTTP read");
+                    read_call = Some(call);
+                    continue;
+                }
+                let value = if method.starts_with("http.") {
+                    let stream = transfer.as_deref_mut().context("no HTTP body is active")?;
+                    stream.handle(&method, result["args"].take()).await?
+                } else {
+                    calls += 1;
+                    ensure!(calls <= 4096, "too many service calls from one resolver");
+                    if method == "resource" && result["args"]["name"] == "webhooks" {
+                        result["args"]["input"]["owner"] =
+                            json!(self.owner.as_deref().context("unbound route owner")?);
+                    }
+                    let value = match context {
+                        _ if method.starts_with("piece.") => match piece {
+                            Some(host) => {
+                                host.call(&method["piece.".len()..], result["args"].take())
+                                    .await
+                            }
+                            None => Err(anyhow::anyhow!("no workflow step is active")),
+                        },
+                        Some(ctx) if method.starts_with("events.") => {
+                            if let Some(feeds) = listeners {
+                                feeds.update(ctx, &method, &result["args"])
+                            } else {
+                                Err(anyhow::anyhow!(
+                                    "a live document listener needs a subscription resolver"
+                                ))
+                            }
+                        }
+                        Some(ctx) => {
+                            crate::clients::service(ctx, &result["method"], &result["args"], write)
+                                .await
+                        }
+                        None => Err(anyhow::anyhow!("no caller is active")),
+                    };
+                    match value {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.send(json!({"id":id,"call":call,"error":error.to_string()}))
+                                .await?;
+                            continue;
+                        }
+                    }
+                };
+                self.send(json!({"id":id,"call":call,"value":value}))
+                    .await?;
+            } else {
+                if let Some(e) = result["error"].as_str() {
+                    bail!("extension error: {e}")
+                }
+                return result
+                    .get_mut("value")
+                    .map(Value::take)
+                    .context("extension did not reply");
+            }
+        }
+        bail!("extension worker closed or exceeded protocol limits")
+    }
+}

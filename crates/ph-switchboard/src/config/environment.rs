@@ -1,0 +1,380 @@
+//! Map the public Switchboard environment onto the same typed settings
+//! used by files and builders. Never serialize provider or gate credentials.
+use super::{AccessMode, AuthorizationPolicy as Policy, Config};
+use anyhow::{Context, Result, ensure};
+
+type Read<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn boolean(read: Read<'_>, name: &str) -> Result<Option<bool>> {
+    read(name)
+        .map(|s| {
+            s.parse()
+                .with_context(|| format!("{name} must be true or false"))
+        })
+        .transpose()
+}
+
+/// TypeScript settings that name something this server does not have. Report
+/// each one that is set, so a moved deployment never loses a choice silently.
+const IGNORED: &[(&[&str], &str)] = &[
+    (
+        &["DATABASE_URL"],
+        "it selects the TypeScript read-model database. Rust keeps views with the Reactor. Set PH_REACTOR_DATABASE_URL or PH_SWITCHBOARD_DATABASE_URL to use PostgreSQL",
+    ),
+    (
+        &["DYNAMIC_MODEL_LOADING", "PH_REGISTRY_PACKAGES"],
+        "models come from approved manifests. List them in node.packages or node.catalog",
+    ),
+    (&["PH_DEFAULT_DRIVE_TYPE"], "declare drives in node.drives"),
+    (
+        &[
+            "GATEWAY_ADAPTER",
+            "PH_HOST_VALIDATION",
+            "REACTOR_LEGACY_PROCESSOR_IDS",
+        ],
+        "it configures a TypeScript component",
+    ),
+    (
+        &[
+            "DOCUMENT_PERMISSION_CACHE_TTL_MS",
+            "WS_CREDENTIAL_RECHECK_INTERVAL_MS",
+        ],
+        "permissions are not cached, and open subscriptions are checked every second",
+    ),
+    (
+        &[
+            "REACTOR_DB_POOL_SIZE_WORKER",
+            "REACTOR_DB_POOL_SIZE_PROJECTION",
+        ],
+        "one pool serves every worker. Size it with REACTOR_DB_POOL_SIZE_HOST",
+    ),
+    (
+        &["PH_CATCH_UP_PRIORITY"],
+        "catch-up work shares the execution pool. Size it with REACTOR_WORKERS",
+    ),
+    (
+        &[
+            "PH_WORKFLOWS_RUN_CONCURRENCY",
+            "PH_WORKFLOWS_RUN_QUEUE_DEPTH",
+            "PH_WORKFLOWS_TRIGGER_SLOTS",
+            "PH_WORKFLOWS_ADMIT_MAX_ELU",
+            "PH_WORKFLOWS_WORKER_MIN",
+            "PH_WORKFLOWS_WORKER_MAX_REQUESTS",
+        ],
+        "each piece package has one worker that serves its calls concurrently. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT",
+    ),
+    (
+        &["PH_WORKFLOWS_SINGLETON_OWNER"],
+        "servers sharing a store lease each run and each trigger",
+    ),
+    (
+        &[
+            "PH_WORKFLOWS_HOST_CALL_TIMEOUT_MS",
+            "PH_WORKFLOWS_ATTACHMENT_CACHE_BYTES",
+            "PH_WORKFLOWS_PIECE_INSTALL_TIMEOUT_MS",
+            "PH_WORKFLOWS_WORKER_COMPILE_CACHE",
+            "PH_WORKFLOWS_WORKER_CPU_PROF_DIR",
+        ],
+        "it tunes the TypeScript workflow runtime. workflowLimits holds the limits of this one",
+    ),
+    (
+        &[
+            "PH_TELEMETRY",
+            "PH_TELEMETRY_DIR",
+            "PH_PROCESSOR_TIMING",
+            "PH_PROCESSOR_TIMING_WINDOW_MS",
+            "PH_PROCESSOR_TIMING_LOG_MS",
+            "PH_PROCESSOR_SLOW_BATCH_MS",
+            "PH_MEMORY_TELEMETRY",
+            "PH_HEAP_SNAPSHOT_DIR",
+        ],
+        "use /metrics or PH_OTEL_ENDPOINT",
+    ),
+    (
+        &[
+            "PH_PGLITE_IN_MEMORY",
+            "PH_PGLITE_FSYNC",
+            "PH_PGLITE_WORKERS",
+            "PH_PGLITE_VACUUM_FULL",
+            "PH_MIGRATE_PGLITE",
+            "PH_FORCE_PG_VERSION",
+        ],
+        "this server stores local data in SQLite, not PGlite",
+    ),
+];
+
+pub(super) fn ignored(read: Read<'_>) -> Vec<(&'static str, &'static str)> {
+    let mut found = vec![];
+    for (names, advice) in IGNORED {
+        for name in *names {
+            if read(name).is_some() {
+                found.push((*name, *advice));
+            }
+        }
+    }
+    // Rust always follows document policy for attachment reads.
+    if read("ATTACHMENT_READS_FOLLOW_DOCUMENT_POLICY").is_some_and(|v| v != "true") {
+        found.push((
+            "ATTACHMENT_READS_FOLLOW_DOCUMENT_POLICY",
+            "attachment reads always follow the policy of a document that references them",
+        ));
+    }
+    found
+}
+
+/// `RENOWN_SOURCE` chooses who vouches for credentials. The other two names
+/// only say where that source lives.
+pub(super) fn renown(read: Read<'_>) -> Result<(Option<String>, Option<String>)> {
+    let source = read("RENOWN_SOURCE").map(|s| s.trim().to_owned());
+    let url = |name: &str| {
+        read(name)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    match source.as_deref().unwrap_or("remote") {
+        // With both addresses the TypeScript server asks the Switchboard.
+        "" | "remote" => match url("SWITCHBOARD_URL") {
+            Some(graphql) => Ok((None, Some(graphql))),
+            None => Ok((url("RENOWN_URL"), None)),
+        },
+        other => anyhow::bail!(
+            "RENOWN_SOURCE={other} is unsupported here. Set node.renownDirectory to host credentials on this server"
+        ),
+    }
+}
+
+fn positive(read: Read<'_>, name: &str) -> Result<Option<u64>> {
+    read(name)
+        .map(|raw| {
+            raw.trim()
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .with_context(|| format!("{name} must be a positive integer"))
+        })
+        .transpose()
+}
+
+fn workflow_limits(limits: &mut ph_workflow::Limits, read: Read<'_>) -> Result<()> {
+    for (name, field) in [
+        ("PH_WORKFLOWS_RUNS_IN_FLIGHT", &mut limits.max_parallel),
+        (
+            "PH_WORKFLOWS_MAX_QUEUED_FIRINGS",
+            &mut limits.max_queued_per_workflow,
+        ),
+        ("PH_WORKFLOWS_PIECE_MAX_FILE_BYTES", &mut limits.file_bytes),
+    ] {
+        if let Some(count) = positive(read, name)? {
+            *field = count.try_into()?;
+        }
+    }
+    for (name, field) in [
+        ("PH_WORKFLOWS_POLL_INTERVAL_MS", &mut limits.poll_interval),
+        (
+            "PH_WORKFLOWS_WEBHOOK_RECONCILE_MS",
+            &mut limits.webhook_reconcile,
+        ),
+        (
+            "PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS",
+            &mut limits.webhook_timeout,
+        ),
+    ] {
+        if let Some(ms) = positive(read, name)? {
+            *field = std::time::Duration::from_millis(ms);
+        }
+    }
+    if let Some(mb) = positive(read, "PH_WORKFLOWS_WORKER_MEMORY_MB")? {
+        limits.worker_memory_mb = Some(mb.try_into()?);
+    }
+    if let Some(list) = read("PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES") {
+        limits.allow_addresses = list
+            .split(',')
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+    }
+    if let Some(days) = read("PH_WORKFLOWS_RUN_RETENTION_DAYS") {
+        limits.retention_days = match days.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "never" | "false" | "none" => None,
+            _ => positive(read, "PH_WORKFLOWS_RUN_RETENTION_DAYS")?
+                .map(u32::try_from)
+                .transpose()?,
+        };
+    }
+    Ok(())
+}
+
+pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
+    if let Some(count) = positive(read, "REACTOR_DB_POOL_SIZE_HOST")? {
+        config.node.postgres_connections = Some(count.try_into()?);
+    }
+    if let Some(ms) = positive(read, "REACTOR_DB_ACQUIRE_TIMEOUT_MS")? {
+        config.node.postgres_acquire_timeout_ms = Some(ms);
+    }
+    if let Some(limit) = positive(read, "MAX_SKIP_THRESHOLD")? {
+        config.node.max_rewind = Some(limit.try_into()?);
+    }
+    if let Some(raw) = read("PH_KEYFRAMES") {
+        config.node.keyframes =
+            serde_json::from_str(&raw).context("PH_KEYFRAMES must hold keyframe settings")?;
+        config.node.keyframes.validate()?;
+    }
+    if let Some(enabled) = boolean(read, "DOCUMENT_MODEL_SUBGRAPHS_ENABLED")? {
+        config.server.model_graphs = enabled;
+    }
+    if let Some(enabled) = boolean(read, "INSPECTION_ENABLED")? {
+        config.server.inspection = enabled;
+    }
+    match boolean(read, "MCP_ENABLED")? {
+        // Tools stay read-only until the configuration allows writes.
+        Some(true) => {
+            config.mcp.get_or_insert_default();
+        }
+        Some(false) => config.mcp = None,
+        None => {}
+    }
+    if let Some(storage) = read("PH_ATTACHMENT_STORAGE") {
+        let settings = &mut config.attachments;
+        match storage.as_str() {
+            "filesystem" => {
+                settings.bucket = None;
+                settings.s3 = None;
+            }
+            "s3" => {
+                let (bucket, provider) = ph_attachments::S3Config::read(read)?;
+                settings.bucket = Some(bucket);
+                settings.s3 = Some(provider);
+                settings.directory = None;
+                let seconds = |name: &str, default: u32| -> Result<u32> {
+                    let Some(s) = read(name) else {
+                        return Ok(default);
+                    };
+                    s.parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=604800).contains(n) && n.to_string() == s)
+                        .with_context(|| format!("{name} must be an integer in 1..604800"))
+                };
+                settings.reservation_ttl_seconds =
+                    seconds("PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS", 900)?;
+                let download = seconds("PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS", 300)?;
+                settings.download_ttl_seconds =
+                    if read("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS").is_some() {
+                        settings.download_ttl_seconds.min(download)
+                    } else {
+                        download
+                    };
+            }
+            _ => anyhow::bail!("PH_ATTACHMENT_STORAGE must be filesystem or s3"),
+        }
+    }
+    if let Some(prefix) = read("BASE_PATH") {
+        config.server.prefix = prefix.trim_end_matches('/').into();
+    }
+    if let Some(path) = read("PH_SWITCHBOARD_PUBLIC_URL")
+        .or_else(|| read("PUBLIC_URL"))
+        .or_else(|| read("RENDER_EXTERNAL_URL"))
+        .or_else(|| read("HEROKU_APP_DEFAULT_DOMAIN_NAME").map(|host| format!("https://{host}")))
+    {
+        config.server.public_url = Some(path.trim_end_matches('/').into());
+    }
+    if let Some(enabled) = boolean(read, "INSPECTION_ADMIN_ENABLED")? {
+        config.server.inspection_admin = enabled;
+    }
+    match read("PH_WORKFLOWS_ENABLED").as_deref().map(str::trim) {
+        Some("1") => config.workflow_runtime = Some(true),
+        Some("0") => config.workflow_runtime = Some(false),
+        _ => {
+            if let Some(enabled) = boolean(read, "PH_WORKFLOWS_ENABLED")? {
+                config.workflow_runtime = Some(enabled);
+            }
+        }
+    }
+    workflow_limits(&mut config.workflow_limits, read)?;
+    if let Some(enabled) = boolean(read, "PH_PRIVACY_ENABLED")? {
+        if enabled {
+            config.privacy.get_or_insert_default();
+        } else {
+            config.privacy = None;
+        }
+    }
+    if let Some(privacy) = config.privacy.as_mut() {
+        let day = 86_400_000;
+        for (name, field, unit) in [
+            ("PH_PRIVACY_INTERVAL_MS", &mut privacy.interval_ms, 1),
+            ("PH_PRIVACY_DEADLINE_DAYS", &mut privacy.deadline_ms, day),
+            (
+                "PH_PRIVACY_MARKER_GRACE_DAYS",
+                &mut privacy.marker_grace_ms,
+                day,
+            ),
+            (
+                "PH_PRIVACY_PURGE_TIMEOUT_MINUTES",
+                &mut privacy.purge_timeout_ms,
+                60_000,
+            ),
+        ] {
+            if let Some(raw) = read(name) {
+                *field = raw
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|v| v.checked_mul(unit))
+                    .filter(|v| *v > 0 && *v <= i64::MAX as u64)
+                    .with_context(|| format!("expected a positive {name} within the time range"))?;
+            }
+        }
+    }
+    let auth = &mut config.authorization;
+    let licensed = auth.access.mode == AccessMode::Licensed;
+    let explicit = read("PH_SWITCHBOARD_AUTH_POLICY")
+        .map(|s| serde_json::from_value::<Policy>(s.into()))
+        .transpose()?;
+    let current = explicit.unwrap_or(auth.policy);
+    let enabled = boolean(read, "AUTH_ENABLED")?;
+    let documents = boolean(read, "DOCUMENT_PERMISSIONS_ENABLED")?;
+    ensure!(
+        boolean(read, "SKIP_CREDENTIAL_VERIFICATION")? != Some(true),
+        "SKIP_CREDENTIAL_VERIFICATION is incompatible with this credential verifier"
+    );
+    ensure!(
+        enabled != Some(false) || licensed || current == Policy::Open,
+        "AUTH_ENABLED conflicts with the configured authorization policy"
+    );
+    let authenticated = licensed || enabled.unwrap_or(current != Policy::Open);
+    ensure!(
+        documents != Some(true) || authenticated,
+        "document permissions require authentication"
+    );
+    ensure!(
+        boolean(read, "RESOLVE_CALLER_IDENTITY")? != Some(false)
+            || (!authenticated && !auth.require_authenticated_caller),
+        "caller identity resolution is required for this authorization policy"
+    );
+    let policy = if documents.unwrap_or(current == Policy::DocumentPermissions) {
+        Policy::DocumentPermissions
+    } else if authenticated && (!licensed || current == Policy::AdminOnly) {
+        Policy::AdminOnly
+    } else {
+        Policy::Open
+    };
+    ensure!(
+        explicit.is_none_or(|p| p == policy),
+        "authentication flags conflict with PH_SWITCHBOARD_AUTH_POLICY"
+    );
+    auth.policy = policy;
+    if let Some(value) = read("PH_SWITCHBOARD_ADMINS").or_else(|| read("ADMINS")) {
+        auth.admins = value
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+    }
+    if let Some(enabled) = read("DEFAULT_PROTECTION") {
+        auth.protected_by_default = enabled
+            .trim()
+            .to_ascii_lowercase()
+            .parse()
+            .context("invalid DEFAULT_PROTECTION")?;
+    }
+    Ok(())
+}

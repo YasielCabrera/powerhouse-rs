@@ -1,0 +1,120 @@
+//! PostgreSQL storage for server Reactors.
+use ph_store::{
+    Result, StoreError,
+    sql::{self, Backend, Dialect},
+};
+use sqlx::{PgPool, Postgres, postgres::PgPoolOptions};
+
+/// Connections one process may hold, and how long a caller waits for one.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolLimits {
+    pub max_connections: u32,
+    pub acquire_timeout: std::time::Duration,
+}
+impl Default for PoolLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 8,
+            acquire_timeout: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PgStore {
+    monitor: std::sync::Arc<sql::PoolMonitor>,
+    pool: PgPool,
+}
+
+impl PgStore {
+    /// Use a dedicated database or search path. For a remote server, choose
+    /// sslmode=verify-full and provision trusted roots for the deployment.
+    pub async fn connect(url: &str) -> Result<Self> {
+        Self::connect_with(url, PoolLimits::default()).await
+    }
+
+    pub async fn connect_with(url: &str, limits: PoolLimits) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(limits.max_connections)
+            .acquire_timeout(limits.acquire_timeout)
+            .connect(url)
+            .await?;
+        Self::from_pool(pool).await
+    }
+
+    /// Bind an application-provided pool and initialize the storage schema.
+    pub async fn from_pool(pool: PgPool) -> Result<Self> {
+        let encoding: String = sqlx::query_scalar("SHOW server_encoding")
+            .fetch_one(&pool)
+            .await?;
+        if encoding != "UTF8" {
+            return Err(StoreError::Invalid(
+                "PostgreSQL requires UTF8 server encoding".into(),
+            ));
+        }
+        let store = Self {
+            pool,
+            monitor: Default::default(),
+        };
+        sql::migrate(&store).await?;
+        Ok(store)
+    }
+
+    /// Drain all connections, including those shared with cloned handles.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+}
+
+impl Backend for PgStore {
+    type Db = Postgres;
+    const DIALECT: Dialect = Dialect::Postgres;
+    const MIGRATIONS: &'static [&'static str] = &[
+        include_str!("../migrations/0001_store.sql"),
+        include_str!("../migrations/0002_operation_lookup.sql"),
+    ];
+    fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+    fn monitor(&self) -> Option<&std::sync::Arc<sql::PoolMonitor>> {
+        Some(&self.monitor)
+    }
+    async fn compact(&self, budget_ms: u64) -> Result<ph_store::Reclaim> {
+        use ph_store::Reclaim;
+        if budget_ms < 500 {
+            return Ok(Reclaim::Busy);
+        }
+        let Some(connection) = self.pool.try_acquire() else {
+            return Ok(Reclaim::Busy);
+        };
+        // A separate, disposable connection prevents session settings from
+        // leaking to the application. Set server-side deadlines so even an
+        // interrupted administrator cannot leave a table lock behind.
+        let mut db = connection.detach();
+        sqlx::query("SELECT set_config('lock_timeout','150ms',false), set_config('statement_timeout',$1,false)")
+            .bind(format!("{}ms",budget_ms.min(10_000))).execute(&mut db).await?;
+        let size = "SELECT pg_total_relation_size('ph_store_kv'::regclass)";
+        let before: i64 = sqlx::query_scalar(size).fetch_one(&mut db).await?;
+        // Only derived state and metadata live here. The immutable signed
+        // operation table, purge log and database clock are left alone.
+        match sqlx::query("VACUUM (FULL) ph_store_kv")
+            .execute(&mut db)
+            .await
+        {
+            Err(sqlx::Error::Database(e))
+                if matches!(e.code().as_deref(), Some("55P03" | "57014")) =>
+            {
+                return Ok(Reclaim::Busy);
+            }
+            other => {
+                other?;
+            }
+        }
+        let after: i64 = sqlx::query_scalar(size).fetch_one(&mut db).await?;
+        Ok(Reclaim::Done {
+            before: before as u64,
+            after: after as u64,
+            message: "Rewrote the PostgreSQL table shared by keyframes, projections and metadata.",
+        })
+    }
+}

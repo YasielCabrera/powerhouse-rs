@@ -1,0 +1,13 @@
+[package]
+name = "ph-drive"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ph-wire = { path = "../ph-wire" }
+ph-system-models = { path = "../ph-system-models" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

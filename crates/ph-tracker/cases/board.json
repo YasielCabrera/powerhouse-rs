@@ -1,0 +1,282 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "team-board",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "studio/project-board",
+        "version": 1
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": []
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_CARD",
+        "input": {
+          "card": {
+            "id": "a",
+            "title": "Publish release notes",
+            "notes": "",
+            "owner": "Maya",
+            "area": "Project",
+            "priority": "HIGH",
+            "stage": "ACTIVE"
+          }
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_CARD",
+        "input": {
+          "card": {
+            "id": "a",
+            "title": "Publish release notes",
+            "notes": "",
+            "owner": "Maya",
+            "area": "Project",
+            "priority": "HIGH",
+            "stage": "ACTIVE"
+          }
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "DUPLICATE_CARD"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_CARD",
+        "input": {
+          "card": {
+            "id": "b",
+            "title": "Review changes",
+            "notes": "",
+            "owner": "Maya",
+            "area": "Project",
+            "priority": "HIGH",
+            "stage": "PLANNED"
+          }
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            },
+            {
+              "id": "b",
+              "title": "Review changes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "PLANNED"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "MOVE_CARD",
+        "input": {
+          "id": "a",
+          "stage": "ACTIVE",
+          "before": "b"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            },
+            {
+              "id": "b",
+              "title": "Review changes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "PLANNED"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "INVALID_POSITION"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "MOVE_CARD",
+        "input": {
+          "id": "b",
+          "stage": "ACTIVE",
+          "before": "a"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "b",
+              "title": "Review changes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            },
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "REMOVE_CARD",
+        "input": {
+          "id": "b"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "REMOVE_CARD",
+        "input": {
+          "id": "b"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "cards": [
+            {
+              "id": "a",
+              "title": "Publish release notes",
+              "notes": "",
+              "owner": "Maya",
+              "area": "Project",
+              "priority": "HIGH",
+              "stage": "ACTIVE"
+            }
+          ]
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "MISSING_CARD"
+        }
+      }
+    }
+  ]
+}

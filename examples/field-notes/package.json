@@ -1,0 +1,15 @@
+{
+  "name": "@lab/field-journal",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "exports": {
+    "./document-models": "./models.mjs",
+    "./processors": {
+      "browser": "./processor.ts"
+    },
+    "./editors": {
+      "browser": "./app.tsx"
+    }
+  }
+}

@@ -1,0 +1,140 @@
+use @CRATE@::models::note::{Note, SetPinned, SetText};
+use ph_web::EditorProps;
+use web_sys::HtmlTextAreaElement;
+use yew::prelude::*;
+
+pub use @CRATE@::models::note::TYPE;
+/// Documents remember which editor to open by this id.
+pub const ID: &str = "@PROJECT@-editor";
+pub const NAME: &str = "Note";
+
+#[derive(Default)]
+pub struct Editor {
+    draft: Option<(String, String)>,
+    pending: bool,
+    problem: Option<String>,
+}
+
+pub enum Msg {
+    Change(String),
+    Discard,
+    Save,
+    Pin(bool),
+    Written { saved: bool, result: Result<(), String> },
+}
+
+impl Component for Editor {
+    type Message = Msg;
+    type Properties = EditorProps;
+
+    fn create(_: &Context<Self>) -> Self {
+        Self::default()
+    }
+
+    fn update(&mut self, ctx: &Context<Self>, message: Msg) -> bool {
+        let dispatch = ctx.props().dispatch.clone();
+        self.problem = None;
+        match message {
+            Msg::Written { saved, result } => {
+                self.pending = false;
+                if let Err(error) = result {
+                    self.problem = Some(error);
+                } else if saved {
+                    self.draft = None;
+                }
+            }
+            _ if self.pending => return false,
+            Msg::Change(value) => {
+                let Ok(note) = ctx.props().document.global::<Note>() else {
+                    return false;
+                };
+                if note.text == value {
+                    self.draft = None;
+                } else {
+                    self.draft.get_or_insert((note.text, String::new())).1 = value;
+                }
+            }
+            Msg::Discard => self.draft = None,
+            Msg::Save => {
+                let Some((_, text)) = self.draft.clone() else {
+                    return false;
+                };
+                self.pending = true;
+                ctx.link().send_future(async move {
+                    let result = dispatch.send("SET_TEXT", &SetText { text }).await;
+                    Msg::Written { saved: true, result: result.map(|_| ()) }
+                });
+            }
+            Msg::Pin(pinned) => {
+                self.pending = true;
+                ctx.link().send_future(async move {
+                    let result = dispatch.send("SET_PINNED", &SetPinned { pinned }).await;
+                    Msg::Written { saved: false, result: result.map(|_| ()) }
+                });
+            }
+        }
+        true
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Html {
+        let document = &ctx.props().document;
+        let note = match document.global::<Note>() {
+            Ok(note) => note,
+            Err(error) => return html! { <p role="alert">{error}</p> },
+        };
+        let text = self.draft.as_ref().map(|(_, text)| text).unwrap_or(&note.text);
+        let conflict = self.draft.as_ref().is_some_and(|(base, _)| base != &note.text && text != &note.text);
+        let dirty = text != &note.text;
+        let chars = text.chars().count();
+        let link = ctx.link();
+        let oninput = link.callback(|event: InputEvent| {
+            Msg::Change(event.target_unchecked_into::<HtmlTextAreaElement>().value())
+        });
+        html! {
+            <article class="ph-note">
+                <header>
+                    <span>{"@TITLE@"}</span>
+                    <button aria-pressed={note.pinned.to_string()} disabled={self.pending}
+                        onclick={link.callback(move |_| Msg::Pin(!note.pinned))}>
+                        <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24"
+                             fill="none" stroke="currentColor" stroke-width="1.7">
+                            <path d="M14 3l7 7-3 1-4 4v4l-9-9h4l4-4zM9 15l-6 6"/>
+                        </svg>
+                        {if note.pinned { "Unpin" } else { "Pin note" }}
+                    </button>
+                </header>
+                <h2>{&document.header.name}</h2>
+                if conflict {
+                    <aside role="alert">
+                        <strong>{"An edit arrived while you were writing."}</strong>
+                        <p>{&note.text}</p>
+                        <button onclick={link.callback(|_| Msg::Discard)} disabled={self.pending}>
+                            {"Use incoming text"}
+                        </button>
+                    </aside>
+                }
+                <textarea aria-label="Note text" placeholder="Start writing…" value={text.clone()}
+                    readonly={self.pending} {oninput} />
+                if chars > 8192 {
+                    <p role="alert">{format!("Shorten the note by {} character{}.", chars - 8192, if chars == 8193 { "" } else { "s" })}</p>
+                }
+                if let Some(error) = &self.problem {
+                    <p role="alert">{error}</p>
+                }
+                <footer>
+                    <span role="status">
+                        {if self.pending { "Saving…" } else if dirty { "Unsaved" } else { "Saved" }}
+                        {format!(" · {chars} / 8192")}
+                    </span>
+                    if dirty && !conflict {
+                        <button onclick={link.callback(|_| Msg::Discard)} disabled={self.pending}>{"Discard"}</button>
+                    }
+                    <button class="apply" disabled={!dirty || self.pending || chars > 8192}
+                        onclick={link.callback(|_| Msg::Save)}>
+                        {if conflict { "Replace incoming edit" } else { "Save note" }}
+                    </button>
+                </footer>
+            </article>
+        }
+    }
+}

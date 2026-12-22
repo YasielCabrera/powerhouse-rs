@@ -1,0 +1,313 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "lab/sprint",
+    "graphQLName": "Sprint",
+    "name": "Sprint",
+    "description": "A sprint goal and checklist",
+    "extension": "sprint",
+    "author": {
+      "name": "Powerhouse Rust Lab",
+      "website": null
+    }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "SprintState",
+          "description": null,
+          "fields": [
+            {
+              "key": "name",
+              "name": "name",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "goal",
+              "name": "goal",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "tasks",
+              "name": "tasks",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": true,
+                "item": {
+                  "kind": "named",
+                  "name": "SprintTask",
+                  "required": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "name": "SprintTask",
+          "description": null,
+          "fields": [
+            {
+              "key": "id",
+              "name": "id",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "title",
+              "name": "title",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            },
+            {
+              "key": "done",
+              "name": "done",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Boolean",
+                "required": true
+              }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "SprintState",
+            "required": true
+          },
+          "initialValue": {
+            "name": "",
+            "goal": "",
+            "tasks": []
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type SprintState {\n  name: String!\n  goal: String!\n  tasks: [SprintTask!]!\n}\n\ntype SprintTask {\n  id: String!\n  title: String!\n  done: Boolean!\n}\n",
+            "initialValue": "{\"name\":\"\",\"goal\":\"\",\"tasks\":[]}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": null,
+          "initialValue": {},
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "",
+            "initialValue": "{}",
+            "examples": []
+          }
+        }
+      },
+      "modules": [
+        {
+          "id": "24868722-8604-5714-b04b-f475436338ac",
+          "key": "planning",
+          "name": "planning",
+          "description": null,
+          "operations": [
+            {
+              "id": "3073a0c0-63e3-56f0-b0d3-12fea59ab79c",
+              "key": "renameSprint",
+              "name": "RENAME_SPRINT",
+              "description": null,
+              "actionType": "RENAME_SPRINT",
+              "creatorKey": "renameSprint",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "RenameSprintInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "name",
+                    "name": "name",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "9e5e4c98-e0a2-58b0-bc4f-2805b1d82dcf",
+              "key": "setGoal",
+              "name": "SET_GOAL",
+              "description": null,
+              "actionType": "SET_GOAL",
+              "creatorKey": "setGoal",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "SetGoalInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "goal",
+                    "name": "goal",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "bef13ec6-2279-5bc8-a545-d5f6cad10e03",
+              "key": "addTask",
+              "name": "ADD_TASK",
+              "description": null,
+              "actionType": "ADD_TASK",
+              "creatorKey": "addTask",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "AddTaskInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  },
+                  {
+                    "key": "title",
+                    "name": "title",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [
+                {
+                  "id": "ddd7fd15-efd2-5c94-87c3-d90b53011ea7",
+                  "key": "DuplicateTask",
+                  "code": "DUPLICATE_TASK",
+                  "name": "DuplicateTask",
+                  "description": null,
+                  "template": null
+                }
+              ],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "678cb095-289f-520b-9027-3878a024edce",
+              "key": "completeTask",
+              "name": "COMPLETE_TASK",
+              "description": null,
+              "actionType": "COMPLETE_TASK",
+              "creatorKey": "completeTask",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "CompleteTaskInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [
+                {
+                  "id": "f29b572b-2d8c-5e3a-8a90-d6e64b0a91f7",
+                  "key": "MissingTask",
+                  "code": "MISSING_TASK",
+                  "name": "MissingTask",
+                  "description": null,
+                  "template": null
+                }
+              ],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}

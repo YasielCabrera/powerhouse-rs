@@ -1,0 +1,354 @@
+use crate::{
+    Commit, Lease, MAX_JSON_DEPTH, MAX_PAGE, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot,
+    StoreError, Stream,
+    lease::{self, NAMESPACE},
+};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn present<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+fn invalid(message: &str) -> StoreError {
+    StoreError::Invalid(message.to_owned())
+}
+
+// A program can construct a Value too deep to deserialize. Reject it before
+// it can make an otherwise valid store impossible to export or restore.
+fn json(value: &Value, depth: u8) -> Result<()> {
+    match value {
+        Value::Object(_) | Value::Array(_) if depth == 0 => Err(invalid("excessive JSON nesting")),
+        Value::Object(map) => map.values().try_for_each(|v| json(v, depth - 1)),
+        Value::Array(items) => items.iter().try_for_each(|v| json(v, depth - 1)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn field(input: &str, name: &str, max_bytes: usize) -> Result<()> {
+    if input.is_empty() || input.len() > max_bytes || input.contains('\0') {
+        return Err(invalid(&format!(
+            "{name} must contain 1..={max_bytes} UTF-8 bytes and no NUL"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn key(ns: &str, key: &str) -> Result<()> {
+    field(ns, "namespace", 256)?;
+    field(key, "key", 2048)
+}
+pub(crate) fn live_keys<'a>(ns: &str, keys: &[&'a str]) -> Result<BTreeSet<&'a str>> {
+    field(ns, "namespace", 256)?;
+    if keys.len() > MAX_PAGE as usize {
+        return Err(invalid("too many record keys"));
+    }
+    let mut unique = BTreeSet::new();
+    for k in keys {
+        key(ns, k)?;
+        unique.insert(*k);
+    }
+    Ok(unique)
+}
+
+pub(crate) fn document(doc: &str) -> Result<()> {
+    field(doc, "document ID", 768)
+}
+
+pub(crate) fn branch(name: &str) -> Result<()> {
+    field(name, "branch", 512)
+}
+
+pub(crate) fn scan(ns: &str, prefix: &str, after: Option<&str>, limit: u32) -> Result<()> {
+    field(ns, "namespace", 256)?;
+    for s in [Some(prefix), after]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        field(s, "scan key", 2048)?;
+    }
+    page(0, limit)
+}
+
+pub(crate) fn page(cursor: u64, limit: u32) -> Result<()> {
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(invalid(&format!("limit must be 1..={MAX_PAGE}")));
+    }
+    counter(cursor)?;
+    Ok(())
+}
+
+pub(crate) fn counter(n: u64) -> Result<i64> {
+    n.try_into()
+        .map_err(|_| invalid("counter exceeds the portable signed 64-bit range"))
+}
+
+pub(crate) fn selected<'a>(
+    ids: &[&'a str],
+    branch_name: &str,
+    after: u64,
+    through: u64,
+    limit: u32,
+) -> Result<BTreeSet<&'a str>> {
+    branch(branch_name)?;
+    page(after, limit)?;
+    counter(through)?;
+    let mut names = BTreeSet::new();
+    for id in ids {
+        document(id)?;
+        names.insert(*id);
+    }
+    Ok(names)
+}
+
+pub(crate) fn positions(ordinals: &[u64]) -> Result<Vec<u64>> {
+    if ordinals.len() > MAX_PAGE as usize {
+        return Err(invalid("too many physical positions"));
+    }
+    if ordinals.iter().any(|&n| n == 0 || n > i64::MAX as u64) {
+        return Err(invalid("invalid physical position"));
+    }
+    let mut keys = ordinals.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(keys)
+}
+
+pub(crate) fn increment(n: u64) -> Result<u64> {
+    let next = n
+        .checked_add(1)
+        .ok_or_else(|| invalid("counter overflow"))?;
+    counter(next)?;
+    Ok(next)
+}
+
+impl Stream {
+    pub(crate) fn validate(&self) -> Result<()> {
+        document(&self.document_id)?;
+        branch(&self.branch)?;
+        field(&self.scope, "scope", 256)
+    }
+}
+
+fn operation(stream: &Stream, index: u64, id: &str, source: Option<&str>) -> Result<()> {
+    stream.validate()?;
+    increment(index)?;
+    field(id, "operation ID", 768)?;
+    if let Some(peer) = source {
+        field(peer, "source peer", 2048)?;
+    }
+    Ok(())
+}
+
+/// The only data needed for a commit decision. Adapters fill this small
+/// read set inside their write lock, including metadata for dependent streams.
+#[derive(Default)]
+pub(crate) struct Inputs<'a> {
+    pub records: BTreeMap<(&'a str, &'a str), Record>,
+    pub streams: BTreeMap<&'a Stream, u64>,
+}
+
+impl Commit {
+    pub(crate) fn requires_time(&self) -> bool {
+        !self.fences.is_empty() || self.changes.iter().any(|(ns, _, _)| ns == NAMESPACE)
+    }
+
+    pub(crate) fn inputs(&self) -> Result<Inputs<'_>> {
+        if self.marker_after.is_some() && (self.purges.len() != 1 || !self.appends.is_empty()) {
+            return Err(invalid(
+                "a marker requires exactly one purge and no appends",
+            ));
+        }
+        let mut input = Inputs::default();
+        for (ns, k, revision) in &self.guards {
+            key(ns, k)?;
+            counter(*revision)?;
+            input.records.entry((ns, k)).or_default();
+        }
+        let mut leases = BTreeSet::new();
+        for (ns, k, value) in &self.changes {
+            key(ns, k)?;
+            if ns == NAMESPACE && !leases.insert(k) {
+                return Err(invalid("duplicate lease mutation"));
+            }
+            if let Some(value) = value {
+                json(value, MAX_JSON_DEPTH)?;
+            }
+            input.records.entry((ns, k)).or_default();
+        }
+        for fence in &self.fences {
+            key(NAMESPACE, &fence.name)?;
+            input.records.entry((NAMESPACE, &fence.name)).or_default();
+        }
+        for (stream, n) in &self.streams {
+            stream.validate()?;
+            counter(*n)?;
+            input.streams.insert(stream, 0);
+        }
+        let mut purged = BTreeSet::new();
+        for id in &self.purges {
+            document(id)?;
+            purged.insert(id);
+        }
+        for row in &self.appends {
+            json(&row.payload, MAX_JSON_DEPTH)?;
+            operation(
+                &row.stream,
+                row.index,
+                &row.operation_id,
+                row.source_peer.as_deref(),
+            )?;
+            input.streams.insert(&row.stream, 0);
+            if purged.contains(&row.stream.document_id) {
+                return Err(invalid("cannot append to a document being purged"));
+            }
+        }
+        Ok(input)
+    }
+
+    pub(crate) fn decide<'a>(
+        &'a self,
+        mut input: Inputs<'a>,
+        head: u64,
+        now: u64,
+    ) -> Result<Receipt> {
+        for (ns, key, revision) in &self.guards {
+            if input.records[&(ns.as_str(), key.as_str())].revision != *revision {
+                return Err(StoreError::Conflict(format!("{ns}/{key}")));
+            }
+        }
+        for fence in &self.fences {
+            let record = &input.records[&(NAMESPACE, fence.name.as_str())];
+            if record.revision != fence.fence
+                || record.value.as_ref() != Some(&serde_json::json!(fence))
+            {
+                return Err(StoreError::LeaseLost(fence.name.clone()));
+            }
+            fence.active(now)?;
+        }
+        for (stream, n) in &self.streams {
+            if input.streams[stream] != *n {
+                return Err(StoreError::Conflict(format!("read stream {stream:?}")));
+            }
+        }
+        let mut receipt = Receipt {
+            head,
+            ordinals: Vec::with_capacity(self.appends.len()),
+            revisions: Vec::with_capacity(self.changes.len()),
+        };
+        if let Some(expected) = self.marker_after {
+            if head != expected {
+                return Err(StoreError::Conflict("purge marker position".into()));
+            }
+            receipt.head = increment(head)?;
+        }
+        for row in &self.appends {
+            let next = input
+                .streams
+                .get_mut(&row.stream)
+                .expect("append stream in read set");
+            if *next != row.index {
+                return Err(StoreError::Conflict(format!(
+                    "stream {:?} expects index {next}, received {}",
+                    row.stream, row.index
+                )));
+            }
+            *next = increment(*next)?;
+            receipt.head = increment(receipt.head)?;
+            receipt.ordinals.push(receipt.head);
+        }
+        for (ns, k, value) in &self.changes {
+            let rec = input
+                .records
+                .get_mut(&(ns.as_str(), k.as_str()))
+                .expect("mutation in read set");
+            if ns == NAMESPACE {
+                lease::validate_change(self, k, rec, value.as_ref(), now)?;
+            }
+            rec.revision = increment(rec.revision)?;
+            receipt.revisions.push(rec.revision);
+        }
+        Ok(receipt)
+    }
+}
+
+impl Snapshot {
+    /// Validate identity, sequence and purge invariants before any external data
+    /// reaches a live database. Content signatures remain the Reactor's job.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != SNAPSHOT_VERSION {
+            return Err(StoreError::Schema(self.version.into()));
+        }
+        counter(self.head)?;
+        let mut keys = BTreeSet::new();
+        for entry in &self.records {
+            key(&entry.namespace, &entry.key)?;
+            counter(entry.revision)?;
+            if entry.revision == 0 || !keys.insert((&entry.namespace, &entry.key)) {
+                return Err(invalid("duplicate or unversioned metadata record"));
+            }
+            if let Some(value) = &entry.value {
+                json(value, MAX_JSON_DEPTH)?;
+            }
+            if entry.namespace == NAMESPACE
+                && let Some(value) = &entry.value
+            {
+                let lease: Lease = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("invalid lease snapshot"))?;
+                lease.validate(&entry.key, entry.revision)?;
+            }
+        }
+        let mut purged = BTreeSet::new();
+        for id in &self.purged {
+            document(id)?;
+            if !purged.insert(id) {
+                return Err(invalid("duplicate purge fence"));
+            }
+        }
+        let mut last = 0;
+        let mut indexes = BTreeMap::new();
+        for row in &self.events {
+            json(&row.payload, MAX_JSON_DEPTH)?;
+            operation(
+                &row.stream,
+                row.index,
+                &row.operation_id,
+                row.source_peer.as_deref(),
+            )?;
+            if purged.contains(&row.stream.document_id) {
+                return Err(invalid("purged document in history"));
+            }
+            if row.ordinal <= last
+                || row.ordinal > self.head
+                || (purged.is_empty() && row.ordinal != last + 1)
+            {
+                return Err(invalid("inconsistent event ordinal"));
+            }
+            last = row.ordinal;
+            let expected = indexes.entry(&row.stream).or_insert(0);
+            if row.index != *expected {
+                return Err(invalid("non-contiguous stream index"));
+            }
+            *expected += 1;
+        }
+        if purged.is_empty() && last != self.head {
+            return Err(invalid("snapshot head does not match event history"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_restore(&mut self) -> Result<()> {
+        self.validate()?;
+        // No previous process retains ownership across a restore.
+        for entry in &mut self.records {
+            if entry.namespace == NAMESPACE && entry.value.take().is_some() {
+                entry.revision = increment(entry.revision)?;
+            }
+        }
+        Ok(())
+    }
+}

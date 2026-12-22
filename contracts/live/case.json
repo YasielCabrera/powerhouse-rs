@@ -1,0 +1,23 @@
+{
+  "format": "powerhouse.live/1",
+  "revision": "1.0.0-rc.1",
+  "case": "offline-edit-lost-reply",
+  "seed": 23,
+  "drive": "lab/drive",
+  "model": "lab/sprint",
+  "version": 1,
+  "branch": "main",
+  "writes": [
+    { "peer": "server", "type": "SET_GOAL", "input": { "goal": "Draft" } },
+    { "peer": "client", "type": "ADD_TASK", "input": { "id": "t", "title": "Review Δ" } },
+    { "peer": "server", "type": "SET_GOAL", "input": { "goal": "Ready" } },
+    { "peer": "client", "type": "COMPLETE_TASK", "input": { "id": "t" } }
+  ],
+  "observations": [
+    { "rule": "live.bootstrap", "order": [0], "state": { "name": "", "goal": "Draft", "tasks": [] } },
+    { "rule": "live.disconnected", "order": [0, 1], "state": { "name": "", "goal": "Draft", "tasks": [{ "id": "t", "title": "Review Δ", "done": false }] } },
+    { "rule": "live.isolation", "order": [0, 2], "state": { "name": "", "goal": "Ready", "tasks": [] } },
+    { "rule": "live.recovery", "order": [0, 1, 2], "state": { "name": "", "goal": "Ready", "tasks": [{ "id": "t", "title": "Review Δ", "done": false }] } },
+    { "rule": "live.progress", "order": [0, 1, 2, 3], "state": { "name": "", "goal": "Ready", "tasks": [{ "id": "t", "title": "Review Δ", "done": true }] } }
+  ]
+}

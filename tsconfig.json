@@ -3,11 +3,12 @@
     "target": "ES2024",
     "module": "NodeNext",
     "strict": true,
+    "jsx": "react-jsx",
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["interop/*.ts"]
+  "include": ["interop/*.ts", "crates/ph-desktop/tests/editor.tsx", "examples/field-notes/app.tsx", "examples/field-notes/processor.ts", "examples/field-notes/ai/*.ts"]
 }

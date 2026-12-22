@@ -1,0 +1,12 @@
+{
+  "name": "@lab/field-journal",
+  "models": [{ "entry": "models.mjs" }],
+  "extensions": [
+    {
+      "entry": "processor.ts",
+      "kind": "web-processor",
+      "export": "processorFactory"
+    },
+    { "entry": "app.tsx", "kind": "web-editor", "export": "editors" }
+  ]
+}

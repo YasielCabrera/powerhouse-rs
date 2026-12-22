@@ -1,0 +1,224 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "ledger-reducer-1",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "lab/points-ledger",
+        "version": 1
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [],
+          "title": "",
+          "total": 0
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_ENTRY",
+        "input": {
+          "id": "a",
+          "label": "Work",
+          "points": -6
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "Work",
+              "points": -6
+            }
+          ],
+          "title": "",
+          "total": -6
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_ENTRY",
+        "input": {
+          "id": "b",
+          "label": "Time",
+          "points": 2.5
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "Work",
+              "points": -6
+            }
+          ],
+          "title": "",
+          "total": -6
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "LEDGER_ERROR"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_ENTRY",
+        "input": {
+          "id": "a",
+          "label": "Repeat",
+          "points": 1
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "Work",
+              "points": -6
+            }
+          ],
+          "title": "",
+          "total": -6
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "LEDGER_ERROR"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_ENTRY",
+        "input": {
+          "id": "b",
+          "label": "Time",
+          "points": -2147483648
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "Work",
+              "points": -6
+            }
+          ],
+          "title": "",
+          "total": -6
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "LEDGER_ERROR"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "REMOVE_ENTRY",
+        "input": {
+          "id": "error"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "Work",
+              "points": -6
+            }
+          ],
+          "title": "",
+          "total": -6
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "domain",
+          "code": "LEDGER_ERROR"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "ADD_ENTRY",
+        "input": {
+          "id": "b",
+          "label": "Time",
+          "points": "5"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [
+            {
+              "id": "a",
+              "label": "Work",
+              "points": -6
+            }
+          ],
+          "title": "",
+          "total": -6
+        },
+        "local": {},
+        "dispatches": [],
+        "error": {
+          "kind": "invalid"
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "REMOVE_ENTRY",
+        "input": {
+          "id": "a"
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "entries": [],
+          "title": "",
+          "total": 0
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    }
+  ]
+}

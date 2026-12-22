@@ -1,0 +1,19 @@
+[package]
+name = "ph-history"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ph-drive = { path = "../ph-drive" }
+anyhow.workspace = true
+ph-model = { path = "../ph-model" }
+ph-policy = { path = "../ph-policy" }
+ph-wire = { path = "../ph-wire" }
+ph-signing = { path = "../ph-signing" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ph-examples = { path = "../ph-examples" }

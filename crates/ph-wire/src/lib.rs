@@ -1,0 +1,400 @@
+use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use uuid::Uuid;
+
+/// Powerhouse's state checksum is over sorted JSON of the selected scope.
+pub fn state_hash(global: &Value) -> Result<String> {
+    let bytes = serde_json_canonicalizer::to_vec(global)?;
+    Ok(STANDARD.encode(Sha1::digest(bytes)))
+}
+
+/// Shared's deriveOperationId uses the first 32 hex characters.
+pub fn operation_id(document: &str, scope: &str, branch: &str, action_id: &str) -> String {
+    let source = format!("{document}:{scope}:{branch}:{action_id}");
+    hex::encode(&Sha1::digest(source)[..16])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Action {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub input: Value,
+    pub scope: String,
+    pub timestamp_utc_ms: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Relationship {
+    pub source: DocumentKey,
+    pub target: String,
+    pub kind: String,
+    pub metadata: Option<Value>,
+}
+impl Relationship {
+    pub fn new(source: &DocumentKey, target: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            source: source.clone(),
+            target: target.into(),
+            kind: kind.into(),
+            metadata: None,
+        }
+    }
+    pub fn metadata(mut self, meta: Value) -> Self {
+        self.metadata = Some(meta);
+        self
+    }
+    pub fn action(&self, mutation: &str) -> Action {
+        let mut input = json!({"sourceId":self.source.document_id,"targetId":self.target,"relationshipType":self.kind});
+        if mutation == "UPDATE_RELATIONSHIP"
+            || (mutation == "ADD_RELATIONSHIP" && self.metadata.is_some())
+        {
+            input["metadata"] = json!(self.metadata);
+        }
+        Action::scoped(DOCUMENT, mutation, input)
+    }
+}
+
+impl Action {
+    /// The job id selects the default stream. Document operations can write
+    /// to another stream, most commonly a new file's parent relationship.
+    /// The signature and operation id cover that physical target.
+    pub fn write_key(&self, job: &DocumentKey) -> DocumentKey {
+        if self.scope != DOCUMENT {
+            return job.clone();
+        }
+        let key = match self.kind.as_str() {
+            "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP" => "sourceId",
+            "CREATE_DOCUMENT" | "DELETE_DOCUMENT" | "UPGRADE_DOCUMENT" | "PURGE_DOCUMENT" => {
+                "documentId"
+            }
+            _ => return job.clone(),
+        };
+        match self.input[key].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => DocumentKey::new(id, &job.branch),
+            None => job.clone(),
+        }
+    }
+    /// A `child` link conveys host grants. Other relationships, including
+    /// drive file placement, require a readable target without granting access.
+    pub fn link_target(&self) -> Option<(&str, bool)> {
+        if self.scope != DOCUMENT || self.kind != "ADD_RELATIONSHIP" {
+            return None;
+        }
+        let target = self.input["targetId"].as_str()?;
+        Some((
+            target,
+            self.input["relationshipType"]
+                .as_str()
+                .is_none_or(|kind| kind == "child"),
+        ))
+    }
+    pub fn new(kind: &str, input: Value) -> Self {
+        Self {
+            id: Uuid::now_v7().to_string(),
+            kind: kind.into(),
+            input,
+            scope: match kind {
+                "SET_PREFERRED_EDITOR" | "SET_SLUG" => HEADER,
+                _ => GLOBAL,
+            }
+            .into(),
+            timestamp_utc_ms: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            context: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Operation {
+    pub id: String,
+    pub index: u32,
+    pub timestamp_utc_ms: String,
+    pub hash: String,
+    pub skip: u32,
+    pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denied_reason: Option<String>,
+}
+
+mod channel;
+mod formats;
+use anyhow::{Context, ensure};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub use channel::*;
+pub use formats::{action_from_json, expand_signatures, graphql_operation, normalize_signatures};
+use serde_json::json;
+use sha2::Sha256;
+use std::cmp::Ordering;
+
+pub const MAIN: &str = "main";
+pub const DOCUMENT: &str = "document";
+pub const HEADER: &str = "header";
+pub const AUTH: &str = "auth";
+pub const GLOBAL: &str = "global";
+pub const LOCAL: &str = "local";
+
+/// This key is also safe for stores whose keys are plain text. A separator
+/// inside a user's identifier cannot alias another document or branch.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentKey {
+    pub document_id: String,
+    pub branch: String,
+}
+
+impl DocumentKey {
+    pub fn new(id: impl Into<String>, branch: impl Into<String>) -> Self {
+        Self {
+            document_id: id.into(),
+            branch: branch.into(),
+        }
+    }
+
+    pub fn main(id: impl Into<String>) -> Self {
+        Self::new(id, MAIN)
+    }
+
+    pub fn storage_key(&self) -> String {
+        format!(
+            "{}:{}",
+            URL_SAFE_NO_PAD.encode(&self.branch),
+            URL_SAFE_NO_PAD.encode(&self.document_id)
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.branch)?;
+        validate_name(&self.document_id)
+    }
+}
+
+pub fn validate_name(s: &str) -> Result<()> {
+    ensure!(
+        !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control),
+        "invalid or missing identifier"
+    );
+    Ok(())
+}
+
+pub fn timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub fn parse_millis(s: &str) -> Result<i64> {
+    let instant = chrono::DateTime::parse_from_rfc3339(s).context("invalid operation time")?;
+    Ok(instant.timestamp_millis())
+}
+
+pub fn millis_iso(ms: i64) -> Result<String> {
+    Ok(chrono::DateTime::from_timestamp_millis(ms)
+        .context("time out of range")?
+        .to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+pub fn digest(value: &Value) -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json_canonicalizer::to_vec(value)?)))
+}
+
+pub fn document_id(model: &str, created: &str, nonce: &str, versions: &Value) -> Result<String> {
+    digest(
+        &json!({"documentType":model, "createdAtUtcIso":created, "nonce":nonce, "protocolVersions":versions}),
+    )
+}
+
+pub fn protocols() -> Value {
+    json!({"base-reducer":3,"signature":2})
+}
+
+pub fn check_genesis(key: &DocumentKey, action: &Action) -> Result<()> {
+    let input = &action.input;
+    ensure!(
+        action.kind == "CREATE_DOCUMENT"
+            && action.scope == DOCUMENT
+            && input["documentId"] == key.document_id
+            && input["version"] == 0
+            && input["branch"].as_str().unwrap_or(MAIN) == key.branch,
+        "invalid creation target"
+    );
+    let model = input["model"].as_str().context("missing creation model")?;
+    validate_name(model)?;
+    let signing = &input["signing"];
+    let stamp = signing["createdAtUtcIso"]
+        .as_str()
+        .context("missing creation time")?;
+    parse_millis(stamp)?;
+    let nonce = signing["nonce"]
+        .as_str()
+        .context("missing creation nonce")?;
+    validate_name(nonce)?;
+    ensure!(
+        input["protocolVersions"] == protocols(),
+        "unsupported document protocol"
+    );
+    ensure!(
+        signing["documentType"] == model
+            && signing["signature"] == key.document_id
+            && document_id(model, stamp, nonce, &input["protocolVersions"])? == key.document_id,
+        "creation id mismatch"
+    );
+    Ok(())
+}
+
+impl Action {
+    pub fn scoped(scope: &str, kind: &str, input: Value) -> Self {
+        Self {
+            scope: scope.to_owned(),
+            ..Self::new(kind, input)
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.id)?;
+        validate_name(&self.kind)?;
+        validate_name(&self.scope)?;
+        parse_millis(&self.timestamp_utc_ms)?;
+        ensure!(!self.input.is_null(), "missing action input");
+        if self.scope == DOCUMENT {
+            for member in ["documentId", "sourceId", "targetId"] {
+                if let Some(value) = self.input.get(member) {
+                    ensure!(
+                        value.as_str().is_some_and(|id| validate_name(id).is_ok()),
+                        "{} input {member} must be a non-empty string",
+                        self.kind
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn operation_id(&self, key: &DocumentKey) -> String {
+        operation_id(&key.document_id, &self.scope, &key.branch, &self.id)
+    }
+
+    pub fn signer_key(&self) -> Option<&str> {
+        self.context.as_ref()?["signer"]["app"]["key"].as_str()
+    }
+
+    /// The GraphQL output omits unsigned prevOpHash, prevOpIndex and nonce.
+    pub fn same_signed_payload(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.scope == other.scope
+            && self.timestamp_utc_ms == other.timestamp_utc_ms
+            && self.input == other.input
+            && self.context.as_ref().and_then(|v| v.get("signer"))
+                == other.context.as_ref().and_then(|v| v.get("signer"))
+    }
+}
+
+impl Operation {
+    pub fn new(key: &DocumentKey, action: Action) -> Self {
+        Self {
+            id: action.operation_id(key),
+            index: 0,
+            timestamp_utc_ms: action.timestamp_utc_ms.clone(),
+            hash: String::new(),
+            skip: 0,
+            action,
+            error: None,
+            error_code: None,
+            error_name: None,
+            denied_reason: None,
+        }
+    }
+    pub fn validate(&self, key: &DocumentKey) -> Result<()> {
+        key.validate()?;
+        self.action.validate()?;
+        ensure!(
+            self.id == self.action.operation_id(key),
+            "operation id mismatch"
+        );
+        ensure!(
+            parse_millis(&self.timestamp_utc_ms)? == parse_millis(&self.action.timestamp_utc_ms)?,
+            "operation timestamp mismatch"
+        );
+        Ok(())
+    }
+}
+
+/// ECMAScript string comparisons order UTF-16 code units.
+pub fn compare_ids(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+pub fn compare_operations(a: &Operation, b: &Operation) -> Ordering {
+    parse_millis(&a.timestamp_utc_ms)
+        .ok()
+        .cmp(&parse_millis(&b.timestamp_utc_ms).ok())
+        .then_with(|| compare_ids(&a.action.id, &b.action.id))
+        .then_with(|| compare_ids(&a.id, &b.id))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coordinate {
+    pub document_id: String,
+    pub branch: String,
+    pub scope: String,
+    pub operation_index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsistencyToken {
+    pub version: u32,
+    pub created_at_utc_iso: String,
+    pub coordinates: Vec<Coordinate>,
+}
+
+impl Default for ConsistencyToken {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            created_at_utc_iso: timestamp(),
+            coordinates: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signatures_follow_ecmascript_order_and_unique_coordinates() {
+        assert_eq!(compare_ids("😀", "\u{e000}"), Ordering::Less);
+        assert_ne!(
+            DocumentKey::new("b:c", "a").storage_key(),
+            DocumentKey::new("c", "a:b").storage_key()
+        );
+        let key = DocumentKey::new("example", "other");
+        let op = Operation::new(&key, Action::new("GO", json!({})));
+        op.validate(&key).unwrap();
+        assert!(op.validate(&DocumentKey::main("example")).is_err());
+    }
+    #[test]
+    fn increasing_ids() {
+        let mut id = Action::new("GO", json!({})).id;
+        for _ in 0..5000 {
+            let next = Action::new("GO", json!({})).id;
+            assert!(next > id);
+            id = next;
+        }
+    }
+}

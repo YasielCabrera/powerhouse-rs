@@ -1,0 +1,378 @@
+use crate::{DownloadSigner, Error, Options, Service, Status, validate_hash};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures::TryStreamExt;
+use ph_api::{Host, Identity};
+use ph_sdk::{DocumentKey, Subject};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+
+/// Leave public_url unset only for development on loopback. Never build a
+/// signed target from a forwarded host supplied by an untrusted caller.
+#[derive(Clone)]
+pub struct Routes {
+    pub host: Host,
+    pub service: Service,
+    pub signer: Option<DownloadSigner>,
+    pub public_url: Option<Url>,
+    pub max_ttl_seconds: u32,
+}
+impl Routes {
+    pub fn new(host: Host, service: Service) -> Self {
+        Self {
+            host,
+            service,
+            signer: None,
+            public_url: None,
+            max_ttl_seconds: 3600,
+        }
+    }
+    pub fn signed(mut self, signer: DownloadSigner, public_url: Option<&str>) -> Result<Self> {
+        self.public_url = public_url.map(Url::parse).transpose()?;
+        if let Some(url) = &self.public_url {
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "invalid public URL"
+            );
+        }
+        self.signer = Some(signer);
+        Ok(self)
+    }
+    async fn identity(&self, headers: &HeaderMap) -> Result<Identity> {
+        let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+        let header = auth
+            .next()
+            .map(|v| v.to_str())
+            .transpose()
+            .map_err(|_| Error::Unauthenticated)?;
+        ensure!(auth.next().is_none(), Error::Unauthenticated);
+        let identity = self
+            .host
+            .authenticate_request(header)
+            .await
+            .map_err(|_| Error::Unauthenticated)?;
+        self.host
+            .admit(&identity)
+            .await
+            .map_err(|_| Error::Unauthenticated)?;
+        Ok(identity)
+    }
+    async fn writer(&self, headers: &HeaderMap) -> Result<Subject> {
+        let identity = self.identity(headers).await?;
+        ensure!(identity.claims().is_some(), Error::Unauthenticated);
+        Ok(identity.subject())
+    }
+    async fn grant(
+        &self,
+        headers: &HeaderMap,
+        hash: &str,
+        params: Params,
+        allow_signed: bool,
+    ) -> Result<String> {
+        validate_hash(hash)?;
+        let id = params
+            .document_id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(if allow_signed {
+                Error::Missing
+            } else {
+                Error::Invalid
+            })?;
+        let identity = self.identity(headers).await?;
+        let key = DocumentKey::main(&id);
+        let signed = allow_signed && (params.expires.is_some() || params.signature.is_some());
+        let reactor = &self.host.reactor;
+        let (key, allowed) = if signed {
+            let signer = self.signer.as_ref().ok_or(Error::Missing)?;
+            ensure!(
+                signer.verify(
+                    hash,
+                    &id,
+                    params.expires.as_deref().unwrap_or(""),
+                    params.signature.as_deref().unwrap_or(""),
+                    reactor.store().now_ms().await?
+                ),
+                Error::Missing
+            );
+            (key, None)
+        } else {
+            let doc = self
+                .host
+                .request(identity.clone())
+                .get(&key)
+                .await?
+                .ok_or(Error::Missing)?;
+            let access = doc
+                .state
+                .as_object()
+                .context("missing scopes")?
+                .keys()
+                .cloned()
+                .collect();
+            (doc.key(), Some(access))
+        };
+        let refs = self
+            .service
+            .applied_references(&key, allowed.as_ref())
+            .await
+            .map_err(|_| Error::Missing)?;
+        ensure!(refs.contains_key(hash), Error::Missing);
+        Ok(key.document_id)
+    }
+    fn base_url(&self, headers: &HeaderMap) -> Result<Url> {
+        if let Some(url) = &self.public_url {
+            return Ok(url.clone());
+        }
+        let authority = headers
+            .get(header::HOST)
+            .context("missing host")?
+            .to_str()?
+            .parse::<axum::http::uri::Authority>()?;
+        ensure!(
+            matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")
+                && !authority.as_str().contains('@'),
+            Error::Invalid
+        );
+        Ok(Url::parse(&format!("http://{authority}"))?)
+    }
+}
+pub fn router(config: Routes) -> Router {
+    Router::new()
+        .route("/attachments/reservations", post(reserve))
+        .route(
+            "/attachments/reservations/{id}",
+            get(reservation).put(upload).delete(cancel),
+        )
+        .route("/attachments/{hash}", get(download))
+        .route("/attachments/{hash}/download-target", get(target))
+        .with_state(config)
+}
+type Reply = std::result::Result<Response, Failure>;
+struct Failure(anyhow::Error);
+impl<T: Into<anyhow::Error>> From<T> for Failure {
+    fn from(e: T) -> Self {
+        Self(e.into())
+    }
+}
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let (status, value) = match self.0.downcast_ref::<Error>() {
+            Some(Error::AlreadyExists(r)) => (409, json!({"error":"already_exists","ref":r})),
+            Some(Error::HashMismatch { claimed, actual }) => (
+                422,
+                json!({"error":"hash_mismatch","claimed":claimed,"actual":actual}),
+            ),
+            Some(Error::SizeMismatch { declared, actual }) => (
+                422,
+                json!({"error":"size_mismatch","declared":declared,"actual":actual}),
+            ),
+            Some(Error::Unauthenticated) => (401, json!({"error":"Unauthenticated"})),
+            Some(Error::Missing | Error::Forbidden) => {
+                (404, json!({"error":"Attachment not found"}))
+            }
+            Some(Error::Invalid) => (400, json!({"error":"Invalid attachment request"})),
+            Some(Error::TooLarge) => (413, json!({"error":"Upload too large"})),
+            None => (500, json!({"error":"Internal error"})),
+        };
+        (
+            StatusCode::from_u16(status).unwrap(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(value),
+        )
+            .into_response()
+    }
+}
+async fn reserve(
+    State(c): State<Routes>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<Options>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    let subject = c.writer(&headers).await?;
+    let Json(mut opts) = body.map_err(|_| Error::Invalid)?;
+    if let Some(claim) = &mut opts.client_hash {
+        claim.make_ascii_lowercase()
+    }
+    let r = c
+        .service
+        .reserve_inner(&subject, opts, true, c.service.uses_direct_uploads())
+        .await?;
+    let response =
+        json!({"reservationId":r.reservation_id,"ref":r.reference,"expiresAtUtc":r.expires_at_utc});
+    #[cfg(feature = "s3")]
+    let response = if let Some(direct) = &c.service.direct {
+        let mut response = response;
+        response["uploadTarget"] = direct.upload(&r, c.service.ttl_seconds).await?;
+        response
+    } else {
+        response
+    };
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(response),
+    )
+        .into_response())
+}
+async fn upload(
+    State(c): State<Routes>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Reply {
+    let user = c.writer(&headers).await?;
+    if c.service.uses_direct_uploads() {
+        return Err(Error::Invalid.into());
+    }
+    let result = c
+        .service
+        .upload(&user, &id, body.into_data_stream().map_err(Into::into))
+        .await?;
+    Ok(Json(result).into_response())
+}
+async fn reservation(State(c): State<Routes>, Path(id): Path<String>, headers: HeaderMap) -> Reply {
+    Ok(Json(
+        c.service
+            .reservation(&c.writer(&headers).await?, &id)
+            .await?,
+    )
+    .into_response())
+}
+async fn cancel(State(c): State<Routes>, Path(id): Path<String>, headers: HeaderMap) -> Reply {
+    c.service.cancel(&c.writer(&headers).await?, &id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Params {
+    document_id: Option<String>,
+    signature: Option<String>,
+    expires: Option<String>,
+    expires_in: Option<String>,
+}
+type Parameters = std::result::Result<Query<Params>, axum::extract::rejection::QueryRejection>;
+fn ascii_json(value: Value) -> String {
+    use std::fmt::Write;
+    let mut ascii = String::new();
+    for chr in value.to_string().encode_utf16() {
+        if (32..=126).contains(&chr) {
+            ascii.push(chr as u8 as char)
+        } else {
+            let _ = write!(ascii, "\\u{chr:04x}");
+        }
+    }
+    ascii
+}
+fn disposition(name: &str) -> String {
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+async fn download(
+    State(c): State<Routes>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+    params: Parameters,
+    method: Method,
+) -> Reply {
+    let hash = hash.to_ascii_lowercase();
+    c.grant(&headers, &hash, params.map_err(|_| Error::Missing)?.0, true)
+        .await?;
+    let meta = c.service.stat(&hash).await?;
+    let builder = Response::builder()
+        .header(header::CACHE_CONTROL, "private")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if meta.status == Status::Pending {
+        let pending = ascii_json(
+            json!({"expiresAtUtc":meta.expires_at_utc,"mimeType":meta.mime_type,"fileName":meta.file_name,"sizeBytes":meta.size_bytes}),
+        );
+        return Ok(builder
+            .status(StatusCode::ACCEPTED)
+            .header(header::RETRY_AFTER, "5")
+            .header("Attachment-Pending", pending)
+            .body(Body::empty())?);
+    }
+    if meta.status != Status::Available {
+        return Err(Error::Missing.into());
+    }
+    let (meta, body) = if method == Method::HEAD {
+        (meta, Body::empty())
+    } else {
+        let (meta, bytes) = c.service.get(&hash).await?;
+        (meta, Body::from_stream(bytes.into_stream()))
+    };
+    let description = ascii_json(
+        json!({"mimeType":meta.mime_type,"fileName":meta.file_name,"sizeBytes":meta.size_bytes,
+        "extension":meta.extension,"createdAtUtc":meta.created_at_utc,"lastAccessedAtUtc":meta.last_accessed_at_utc}),
+    );
+    Ok(builder
+        .header(header::CONTENT_TYPE, meta.mime_type)
+        .header(header::CONTENT_LENGTH, meta.size_bytes)
+        .header(header::CONTENT_DISPOSITION, disposition(&meta.file_name))
+        .header("Attachment-Metadata", description)
+        .body(body)?)
+}
+async fn target(
+    State(c): State<Routes>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+    params: Parameters,
+) -> Reply {
+    let hash = hash.to_ascii_lowercase();
+    let Query(params) = params.map_err(|_| Error::Invalid)?;
+    let cap = c.max_ttl_seconds.max(1);
+    let ttl = if let Some(s) = &params.expires_in {
+        if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Invalid.into());
+        }
+        s.parse::<u32>().map_err(|_| Error::Invalid)?.min(cap)
+    } else {
+        cap.min(300)
+    };
+    let id = c.grant(&headers, &hash, params, false).await?;
+    if c.service.stat(&hash).await?.status != Status::Available {
+        return Err(Error::Missing.into());
+    }
+    #[cfg(feature = "s3")]
+    if let Some(direct) = &c.service.direct {
+        let value = direct
+            .download(&c.service.location(&hash), ttl.into())
+            .await?;
+        return Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response());
+    }
+    let Some(signer) = &c.signer else {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"error":"Attachment download signing is not configured"})),
+        )
+            .into_response());
+    };
+    let expires = c.host.reactor.store().now_ms().await? / 1000 + u64::from(ttl);
+    let mut url = c.base_url(&headers)?.join(&format!("attachments/{hash}"))?;
+    url.query_pairs_mut()
+        .append_pair("documentId", &id)
+        .append_pair("expires", &expires.to_string())
+        .append_pair("signature", &signer.sign(&hash, &id, expires)?);
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(json!({"kind":"presigned-get","method":"GET","url":url.as_str(),"headers":{},"expiresAtUtc":ph_wire::millis_iso((expires*1000) as i64)?}))).into_response())
+}

@@ -1,0 +1,24 @@
+type Query {
+  searchCards(text: String, owner: String, limit: Int = 50): ProjectHits!
+}
+
+type ProjectHits {
+  total: Int!
+  results: [ProjectHit!]!
+}
+
+type ProjectHit {
+  boardId: String!
+  board: String!
+  card: WorkCard!
+}
+
+type WorkCard {
+  id: String!
+  title: String!
+  notes: String!
+  owner: String!
+  area: String!
+  priority: String!
+  stage: String!
+}

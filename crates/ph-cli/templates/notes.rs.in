@@ -1,0 +1,31 @@
+use ph_api::{FieldRequest, RequestContext, Result, Subgraph, Value, async_trait, json};
+
+/// This resolver sees exactly the notes the current caller can read.
+struct NoteStats;
+
+#[async_trait]
+impl Subgraph for NoteStats {
+    fn name(&self) -> &str {
+        "notes"
+    }
+
+    fn sdl(&self) -> &str {
+        "type Query { noteStats: NoteSummary! }
+         type NoteSummary { count: Int!, pinned: Int! }"
+    }
+
+    async fn resolve(&self, ctx: &RequestContext, _: FieldRequest) -> Result<Value> {
+        let notes = ctx
+            .find(&ph_sdk::Filter {
+                document_type: Some(crate::models::note::TYPE.into()),
+                ..Default::default()
+            })
+            .await?;
+        let pinned = notes.iter().filter(|d| d.state["global"]["pinned"] == true);
+        Ok(json!({"count": notes.len(), "pinned": pinned.count()}))
+    }
+}
+
+pub fn graph() -> impl Subgraph {
+    NoteStats
+}

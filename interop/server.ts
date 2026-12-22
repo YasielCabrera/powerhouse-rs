@@ -1,14 +1,28 @@
 import type { Server } from "node:http";
 import { WebSocketServer } from "ws";
+import { Kysely } from "kysely";
+import { PGlite } from "@electric-sql/pglite";
+import { PGliteDialect } from "kysely-pglite-dialect";
+import {
+  DriveNodeView,
+  NodeProcessor,
+  type ReactorDriveDatabase,
+} from "@powerhousedao/reactor-drive";
 import {
   ChannelScheme,
+  SyncScopeGate,
+  ModelReadGate,
+  readDecisionModel,
   DriveCollectionId,
   ReactorBuilder,
+  REACTOR_SCHEMA,
   ReactorClientBuilder,
   type DocumentModelSource,
 } from "@powerhousedao/reactor";
 import {
   AuthorizationPolicy,
+  AuthService,
+  createAuthFetchMiddleware,
   GraphQLManager,
   ReactorSubgraph,
   createGatewayAdapter,
@@ -21,6 +35,7 @@ import {
   RenownCryptoBuilder,
   RenownCryptoSigner,
 } from "@renown/sdk/node";
+import { actionSignerIdentity } from "@powerhousedao/shared/document-model";
 import { ConsoleLogger, inspectDocumentModelDefinition } from "document-model";
 import { labDrive } from "./drive.ts";
 import { Sprint } from "./sprint.ts";
@@ -42,12 +57,28 @@ const open: IAuthorizationService = {
   canMutate: async () => true,
 };
 
-async function build(scheme: ChannelScheme, extra: DocumentModelSource[] = []) {
-  const keys = await new RenownCryptoBuilder()
-    .withKeyPairStorage(new MemoryKeyStorage())
-    .build();
+type Manifests = Parameters<ReactorBuilder["withUpgradeManifests"]>[0];
+type Session = {
+  keys: Awaited<ReturnType<RenownCryptoBuilder["build"]>>;
+  address: string;
+  token: (url: string) => Promise<string | undefined>;
+  trusted: { address: string; key: string };
+  modelGraphs?: boolean;
+  indexDrives?: boolean;
+};
+async function build(
+  scheme: ChannelScheme,
+  extra: DocumentModelSource[] = [],
+  session?: Session,
+  manifests: Manifests = [],
+) {
+  const keys =
+    session?.keys ??
+    (await new RenownCryptoBuilder()
+      .withKeyPairStorage(new MemoryKeyStorage())
+      .build());
   const signer = new RenownCryptoSigner(keys, "TypeScript demo", {
-    address: "0xabc",
+    address: session?.address ?? "0xabc",
     networkId: "eip155",
     chainId: 1,
   });
@@ -56,13 +87,84 @@ async function build(scheme: ChannelScheme, extra: DocumentModelSource[] = []) {
   const source = new ReactorBuilder()
     .withLogger(logger)
     .withChannelScheme(scheme)
-    .withDriveContainerTypes([labDrive.definition.model.documentType])
+    .withDriveContainerTypes([
+      labDrive.definition.model.documentType,
+      "powerhouse/reactor-drive",
+      "powerhouse/document-drive",
+    ])
     .withExecutorConfig({ signatureVerification: "enforce" })
-    .withDocumentModelSources([labDrive, Sprint, ledger, ...extra]);
-  return new ReactorClientBuilder()
+    .withDocumentModelSources([
+      ...(extra.some(
+        (m) =>
+          "definition" in m &&
+          (m.definition as { model?: { documentType?: string } } | undefined)
+            ?.model?.documentType === "powerhouse/document-drive",
+      )
+        ? []
+        : [labDrive]),
+      Sprint,
+      ledger,
+      ...extra,
+    ]);
+  if (manifests.length) source.withUpgradeManifests(manifests);
+  if (session)
+    source
+      .withJwtHandler(session.token)
+      .withTrustPolicy({
+        async authorizeSigner(signer, key) {
+          const { app, user } = actionSignerIdentity(signer);
+          return (
+            app.key === key &&
+            session.trusted.key === key &&
+            user.networkId === "eip155" &&
+            user.chainId === 1 &&
+            user.address.toLowerCase() === session.trusted.address.toLowerCase()
+          );
+        },
+      })
+      .withExecutorConfig({
+        signatureVerification: "enforce",
+        featureFlags: {
+          documentDecisions: true,
+          authEnforcement: true,
+          authGroups: true,
+          authConditions: true,
+          undoV3: true,
+        },
+      });
+  const client = new ReactorClientBuilder()
     .withReactorBuilder(source)
-    .withSigner(signer)
-    .buildModule();
+    .withSigner(signer);
+  let driveNodes: DriveNodeView | undefined;
+  if (session?.indexDrives) {
+    const db = new Kysely<unknown>({
+      dialect: new PGliteDialect(new PGlite()),
+    });
+    source
+      .withKysely(db as Parameters<ReactorBuilder["withKysely"]>[0])
+      .withReadModelFactory(
+        async ({
+          operationIndex,
+          writeCache,
+          processorManagerConsistencyTracker,
+        }) => {
+          const processor = new NodeProcessor(
+            db,
+            REACTOR_SCHEMA,
+            operationIndex,
+            writeCache,
+            processorManagerConsistencyTracker,
+          );
+          await processor.init();
+          return processor;
+        },
+      );
+    driveNodes = new DriveNodeView(
+      db.withSchema(REACTOR_SCHEMA) as Kysely<ReactorDriveDatabase>,
+    );
+    client.withDriveNodeSource(driveNodes);
+  }
+  return Object.assign(await client.buildModule(), { driveNodes });
 }
 
 async function shutdown(peer: Awaited<ReturnType<typeof build>>) {
@@ -72,8 +174,14 @@ async function shutdown(peer: Awaited<ReturnType<typeof build>>) {
   await module.shutdown();
 }
 
-export async function startConnect(url: string, drive: string) {
-  const peer = await build(ChannelScheme.CONNECT);
+export async function startConnect(
+  url: string,
+  drive: string,
+  extra: DocumentModelSource[] = [],
+  session?: Session,
+  manifests: Manifests = [],
+) {
+  const peer = await build(ChannelScheme.CONNECT, extra, session, manifests);
   try {
     await peer.reactorModule!.syncModule!.syncManager.add(
       "switchboard",
@@ -85,26 +193,58 @@ export async function startConnect(url: string, drive: string) {
       // Connect needs the parent relationship to route its writes back to this drive.
       { documentId: [], scope: [], branch: "main" },
     );
-    return { read: peer.read, write: peer.write, close: () => shutdown(peer) };
+    return {
+      read: peer.read,
+      write: peer.write,
+      module: peer.reactorModule!,
+      close: () => shutdown(peer),
+    };
   } catch (error) {
     await shutdown(peer);
     throw error;
   }
 }
 
-export async function startServer(extra: DocumentModelSource[] = []) {
+export async function startServer(
+  extra: DocumentModelSource[] = [],
+  driveType: string = labDrive.definition.model.documentType,
+  session?: Session,
+  manifests: Manifests = [],
+) {
   // Apollo Gateway otherwise enables environment detection and metrics export.
   process.env.APOLLO_TELEMETRY_DISABLED = "true";
   for (const model of [labDrive, Sprint, ledger]) {
     if (inspectDocumentModelDefinition(model).kind !== "structured")
       throw new Error("Lab fixtures require structured code-first definitions");
   }
-  const built = await build(ChannelScheme.SWITCHBOARD, extra);
+  const built = await build(
+    ChannelScheme.SWITCHBOARD,
+    extra,
+    session,
+    manifests,
+  );
   const { read, write, reactor } = built;
   const syncManager = built.reactorModule!.syncModule!.syncManager;
   const logger = new ConsoleLogger(["interop"]);
   logger.level = "warn";
   const { adapter: httpAdapter } = await createHttpAdapter("express");
+  // The adapter's Fetch requests can outlive a disconnected SSE client.
+  // Tie them to this test server so graphql-sse also stops its keepalives.
+  const streams = new AbortController();
+  const mount = httpAdapter.mount.bind(httpAdapter);
+  httpAdapter.mount = (path, handler, options) =>
+    mount(
+      path,
+      path.endsWith("/stream")
+        ? (request) =>
+            handler(
+              new Request(request, {
+                signal: AbortSignal.any([request.signal, streams.signal]),
+              }),
+            )
+        : handler,
+      options,
+    );
   const gatewayAdapter = await createGatewayAdapter("apollo", logger);
   const server = (await httpAdapter.listen(
     0,
@@ -116,34 +256,82 @@ export async function startServer(extra: DocumentModelSource[] = []) {
     throw new Error("Expected TCP listener");
   const { port } = address;
   const wsServer = new WebSocketServer({ noServer: true });
+  let manager: GraphQLManager | undefined;
   async function close() {
-    await gatewayAdapter.stop();
-    wsServer.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await shutdown(built);
+    streams.abort();
+    try {
+      if (manager) await manager.shutdown();
+      else {
+        await gatewayAdapter.stop();
+        wsServer.close();
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await shutdown(built);
+    }
   }
   try {
-    const manager = new GraphQLManager({
+    let authService: AuthService | undefined;
+    let syncServingGate: SyncScopeGate | undefined;
+    if (session) {
+      const mod = built.reactorModule!;
+      if (!("documentView" in mod))
+        throw new Error("Expected in-process Reactor");
+      const model = readDecisionModel(
+        mod.featureFlags,
+        mod.documentModelRegistry,
+      );
+      if (!model) throw new Error("Protected peer requires document decisions");
+      syncServingGate = new SyncScopeGate(
+        new ModelReadGate(
+          model,
+          mod.documentView,
+          mod.featureFlags.authGroups,
+          mod.operationIndex,
+          logger,
+          { withholdUninitialized: false },
+        ),
+        mod.documentView,
+        logger,
+      );
+      authService = new AuthService({
+        enabled: false,
+        resolveIdentity: true,
+        admins: [],
+        credentialVerificationCacheTtlMs: 0,
+        verifyCredential: async ({ address, appId, chainId }) =>
+          address.toLowerCase() === session.trusted.address.toLowerCase() &&
+          appId === session.trusted.key &&
+          chainId === 1,
+      });
+    }
+    manager = new GraphQLManager({
+      authService,
+      syncServingGate,
       path: "/",
       port,
       httpServer: server,
       wsServer,
       readClient: read,
+      driveNodes: built.driveNodes,
       writeClient: write,
       httpAdapter,
       gatewayAdapter,
       syncManager,
       logger,
       authorizationService: open,
-      featureFlags: { enableDocumentModelSubgraphs: false },
+      featureFlags: {
+        enableDocumentModelSubgraphs: session?.modelGraphs ?? false,
+      },
       // Required by GraphQLManager, unused by the reactor subgraph.
       relationalDb: {} as GraphQLManagerOptions["relationalDb"],
       analyticsStore: {} as GraphQLManagerOptions["analyticsStore"],
     });
-    await manager.init([ReactorSubgraph]);
-    const drive = await (
-      await write.createEmpty(labDrive.definition.model.documentType)
-    ).document();
+    await manager.init(
+      [ReactorSubgraph],
+      authService ? createAuthFetchMiddleware(authService) : undefined,
+    );
+    const drive = await (await write.createEmpty(driveType)).document();
     const driveId = drive.header.id;
     const url = "http://127.0.0.1:" + port + "/graphql/r";
     async function create(type: string) {
@@ -152,7 +340,18 @@ export async function startServer(extra: DocumentModelSource[] = []) {
       });
       return handle.document();
     }
-    return { read, write, reactor, syncManager, driveId, url, create, close };
+    return {
+      read,
+      write,
+      reactor,
+      module: built.reactorModule!,
+      syncManager,
+      syncServingGate,
+      driveId,
+      url,
+      create,
+      close,
+    };
   } catch (error) {
     await close();
     throw error;

@@ -1,0 +1,336 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "example/quota",
+    "graphQLName": "Quota",
+    "name": "Quota",
+    "description": "Models the time quota available to a team.",
+    "extension": "quota",
+    "author": {
+      "name": "Powerhouse",
+      "website": null
+    }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "QuotaState",
+          "description": null,
+          "fields": [
+            {
+              "key": "minutes",
+              "name": "minutes",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": true
+              }
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "name": "QuotaLocalState",
+          "description": null,
+          "fields": [
+            {
+              "key": "visible",
+              "name": "visible",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Boolean",
+                "required": true
+              }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "QuotaState",
+            "required": true
+          },
+          "initialValue": {
+            "minutes": 10
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type QuotaState {\n  minutes: Int!\n}\n",
+            "initialValue": "{\"minutes\":10}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": {
+            "kind": "named",
+            "name": "QuotaLocalState",
+            "required": true
+          },
+          "initialValue": {
+            "visible": false
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type QuotaLocalState {\n  visible: Boolean!\n}\n",
+            "initialValue": "{\"visible\":false}",
+            "examples": []
+          }
+        }
+      },
+      "modules": [
+        {
+          "id": "996e1945-eb59-5615-a6bd-b4e644f52a73",
+          "key": "tracking",
+          "name": "tracking",
+          "description": null,
+          "operations": [
+            {
+              "id": "2a83dc79-10eb-5d7b-b35a-5cb08547f68d",
+              "key": "logMinutes",
+              "name": "LOG_MINUTES",
+              "description": null,
+              "actionType": "LOG_MINUTES",
+              "creatorKey": "logMinutes",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "LogMinutesInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "minutes",
+                    "name": "minutes",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "Int",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [
+                {
+                  "id": "80930166-69c7-5bcf-9b06-2b830f819408",
+                  "key": "QuotaExceeded",
+                  "code": "QUOTA_EXCEEDED",
+                  "name": "QuotaExceeded",
+                  "description": null,
+                  "template": null
+                }
+              ],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "cc38200c-ac2e-5266-a9f3-bb87e7fc6dd0",
+              "key": "toggleQuota",
+              "name": "TOGGLE_QUOTA",
+              "description": null,
+              "actionType": "TOGGLE_QUOTA",
+              "creatorKey": "toggleQuota",
+              "scope": "local",
+              "input": {
+                "kind": "input",
+                "name": "ToggleQuotaInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    },
+    {
+      "version": 2,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "QuotaState",
+          "description": null,
+          "fields": [
+            {
+              "key": "minutes",
+              "name": "minutes",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Int",
+                "required": true
+              }
+            },
+            {
+              "key": "label",
+              "name": "label",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "String",
+                "required": true
+              }
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "name": "QuotaLocalState",
+          "description": null,
+          "fields": [
+            {
+              "key": "visible",
+              "name": "visible",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "scalar",
+                "name": "Boolean",
+                "required": true
+              }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "QuotaState",
+            "required": true
+          },
+          "initialValue": {
+            "minutes": 10,
+            "label": "Initial"
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type QuotaState {\n  minutes: Int!\n  label: String!\n}\n",
+            "initialValue": "{\"minutes\":10,\"label\":\"Initial\"}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": {
+            "kind": "named",
+            "name": "QuotaLocalState",
+            "required": true
+          },
+          "initialValue": {
+            "visible": false
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type QuotaLocalState {\n  visible: Boolean!\n}\n",
+            "initialValue": "{\"visible\":false}",
+            "examples": []
+          }
+        }
+      },
+      "modules": [
+        {
+          "id": "996e1945-eb59-5615-a6bd-b4e644f52a73",
+          "key": "tracking",
+          "name": "tracking",
+          "description": null,
+          "operations": [
+            {
+              "id": "2a83dc79-10eb-5d7b-b35a-5cb08547f68d",
+              "key": "logMinutes",
+              "name": "LOG_MINUTES",
+              "description": null,
+              "actionType": "LOG_MINUTES",
+              "creatorKey": "logMinutes",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "LogMinutesInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "minutes",
+                    "name": "minutes",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "Int",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [
+                {
+                  "id": "80930166-69c7-5bcf-9b06-2b830f819408",
+                  "key": "QuotaExceeded",
+                  "code": "QUOTA_EXCEEDED",
+                  "name": "QuotaExceeded",
+                  "description": null,
+                  "template": null
+                }
+              ],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "cc38200c-ac2e-5266-a9f3-bb87e7fc6dd0",
+              "key": "toggleQuota",
+              "name": "TOGGLE_QUOTA",
+              "description": null,
+              "actionType": "TOGGLE_QUOTA",
+              "creatorKey": "toggleQuota",
+              "scope": "local",
+              "input": {
+                "kind": "input",
+                "name": "ToggleQuotaInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}

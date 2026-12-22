@@ -1,0 +1,328 @@
+//! Host a locally served Connect site in the OS browser engine.
+//!
+//! The view has no native command bridge. The page gets the same network,
+//! storage, worker and credential interfaces that it uses in a browser.
+use crate::egui;
+use anyhow::{Context, Result, bail, ensure};
+use ph_sdk::CancellationToken;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use url::Url;
+use wry::{
+    NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder,
+    dpi::{LogicalPosition, LogicalSize},
+};
+
+pub use ph_host::window::Window;
+
+/// Optional acceptance run. Invoked explicitly against an isolated profile.
+/// No probe script or IPC listener is installed in a normal session.
+#[derive(Default, Debug)]
+pub struct Probe {
+    pub create: Option<String>,
+    pub read: Option<String>,
+    pub capture: Option<PathBuf>,
+}
+
+pub struct WebWindow {
+    pub url: String,
+    pub profile: PathBuf,
+    pub settings: Window,
+    pub probe: Option<Probe>,
+}
+
+fn origin(address: &str) -> Result<url::Origin> {
+    let url = Url::parse(address)?;
+    ensure!(
+        url.scheme() == "http"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str() == Some("127.0.0.1")
+            && url.port_or_known_default().is_some_and(|p| p > 0),
+        "expected a local Connect server on http://127.0.0.1"
+    );
+    Ok(url.origin())
+}
+
+impl WebWindow {
+    // The WKWebView storage partition holds the encrypted signing key. A
+    // private file holds its wrapping key. The origin, including the port,
+    // is part of the profile so an unrelated application cannot reuse it.
+    #[cfg(target_os = "macos")]
+    fn native_worker(&self) -> Result<String> {
+        use zeroize::Zeroizing;
+        let local = origin(&self.url)?.ascii_serialization();
+        let name = format!("{}.key", ph_packages::sha256(local.as_bytes()));
+        let path = self.profile.join(name);
+        let file = ph_identity::LockedFile::acquire(&path)?;
+        let bytes = match file.read(32)? {
+            Some(bytes) => {
+                ensure!(bytes.len() == 32, "invalid profile wrapping key");
+                bytes
+            }
+            None => {
+                let mut bytes = Zeroizing::new(vec![0u8; 32]);
+                getrandom::fill(&mut bytes)
+                    .map_err(|e| anyhow::anyhow!("create profile key: {e}"))?;
+                file.write(&bytes)?;
+                bytes
+            }
+        };
+        let literal = Zeroizing::new(serde_json::to_string(bytes.as_slice())?);
+        Ok(include_str!("window/profile.js")
+            .replace("__PH_ORIGIN__", &serde_json::to_string(&local)?)
+            .replace("__PH_PROFILE__", &literal))
+    }
+    /// Run on the main thread. Cancelling `stop` closes the window and
+    /// returns control to the caller so the embedded services can drain.
+    pub fn run(mut self, stop: CancellationToken) -> Result<Option<Value>> {
+        self.settings.validate()?;
+        origin(&self.url)?;
+        if let Some(probe) = &self.probe {
+            ensure!(
+                probe.create.is_none() || probe.read.is_none(),
+                "choose one probe action"
+            );
+            #[cfg(not(target_os = "macos"))]
+            ensure!(probe.capture.is_none(), "webview capture requires macOS");
+        }
+        std::fs::create_dir_all(&self.profile)?;
+        self.profile = self.profile.canonicalize()?;
+        let settings = &self.settings;
+        let title = settings
+            .title
+            .clone()
+            .unwrap_or_else(|| "Powerhouse Connect".into());
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_inner_size([settings.width as f32, settings.height as f32])
+                .with_min_inner_size([
+                    settings.min_width.unwrap_or(1) as f32,
+                    settings.min_height.unwrap_or(1) as f32,
+                ])
+                .with_resizable(settings.resizable),
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        let options = crate::web::linux_webview(options)?;
+        let checking = self.probe.is_some();
+        let (tx, rx) = mpsc::channel();
+        eframe::run_native(
+            &title,
+            options,
+            Box::new(move |_| {
+                Ok(Box::new(Shell {
+                    config: self,
+                    stop,
+                    result: Some(tx),
+                    child: None,
+                    started: Instant::now(),
+                    reply: None,
+                    #[cfg(target_os = "macos")]
+                    capture: None,
+                }))
+            }),
+        )
+        .map_err(|e| anyhow::anyhow!("desktop window: {e}"))?;
+        match rx.try_recv() {
+            Ok(result) => result,
+            Err(_) if checking => bail!("window closed before Connect became ready"),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+// Drop the child before its owning web context.
+struct Child {
+    view: WebView,
+    _context: WebContext,
+    bounds: Rect,
+    replies: mpsc::Receiver<String>,
+}
+struct Shell {
+    config: WebWindow,
+    stop: CancellationToken,
+    result: Option<mpsc::Sender<Result<Option<Value>>>>,
+    child: Option<Child>,
+    started: Instant,
+    reply: Option<(Instant, Value)>,
+    #[cfg(target_os = "macos")]
+    capture: Option<mpsc::Receiver<Result<crate::smoke::Overlay>>>,
+}
+impl Shell {
+    fn open(&self, frame: &eframe::Frame, bounds: Rect) -> Result<Child> {
+        #[cfg(target_os = "linux")]
+        crate::web::init_gtk()?;
+        let allowed = origin(&self.config.url)?;
+        let mut context = WebContext::new(Some(self.config.profile.clone()));
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(&self.config.url)
+            // A shared worker may be serving other windows and document
+            // synchronization must continue when this window is occluded.
+            .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
+            .with_devtools(false)
+            .with_bounds(bounds)
+            .with_navigation_handler(move |address| origin(&address).is_ok_and(|o| o == allowed))
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+        #[cfg(target_os = "macos")]
+        let builder = {
+            use wry::WebViewBuilderExtDarwin;
+            let key = ph_packages::sha256(self.config.profile.as_os_str().as_encoded_bytes());
+            builder
+                .with_data_store_identifier(uuid::Uuid::parse_str(&key[..32])?.into_bytes())
+                .with_initialization_script_for_main_only(self.config.native_worker()?, true)
+                .with_on_web_content_process_terminate_handler(|| {
+                    eprintln!("WebKit content process stopped")
+                })
+        };
+        let (tx, replies) = mpsc::sync_channel(1);
+        let builder = if let Some(probe) = self.config.probe.as_ref() {
+            let args = json!({"create":probe.create,"read":probe.read});
+            let script =
+                include_str!("window/probe.js").replace("__PH_WINDOW_OPTIONS__", &args.to_string());
+            builder
+                .with_initialization_script_for_main_only(script, true)
+                .with_ipc_handler(move |event| {
+                    if event.body().len() <= 16384 {
+                        let _ = tx.try_send(event.into_body());
+                    }
+                })
+        } else {
+            builder
+        };
+        let view = builder.build_as_child(frame)?;
+        view.set_visible(true)?;
+        view.focus()?;
+        Ok(Child {
+            view,
+            bounds,
+            _context: context,
+            replies,
+        })
+    }
+
+    fn tick(&mut self, ui: &egui::Ui, frame: &eframe::Frame) -> Result<Option<Value>> {
+        let ctx = ui.ctx();
+        if self.stop.is_cancelled() {
+            ensure!(self.config.probe.is_none(), "probe cancelled");
+            return Ok(Some(Value::Null));
+        }
+        let rect = ctx.viewport_rect();
+        let zoom = ctx.zoom_factor() as f64;
+        let bounds = Rect {
+            position: LogicalPosition::new(0., 0.).into(),
+            size: LogicalSize::new(
+                rect.width().max(1.) as f64 * zoom,
+                rect.height().max(1.) as f64 * zoom,
+            )
+            .into(),
+        };
+        if self.child.is_none() {
+            // eframe displays its parent window after the first frame.
+            if ctx.cumulative_frame_nr() == 0 {
+                ctx.request_repaint();
+                return Ok(None);
+            }
+            self.child = Some(self.open(frame, bounds)?);
+        }
+        let child = self.child.as_mut().context("missing browser child")?;
+        if child.bounds != bounds {
+            child.view.set_bounds(bounds)?;
+            child.bounds = bounds;
+        }
+        #[cfg(target_os = "linux")]
+        crate::web::pump_gtk(ctx);
+        let Some(probe) = &self.config.probe else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return Ok(None);
+        };
+        ctx.request_repaint_after(Duration::from_millis(40));
+        ensure!(
+            self.started.elapsed() < Duration::from_secs(90),
+            "Connect did not become ready within 90 seconds"
+        );
+        if self.reply.is_none()
+            && let Ok(message) = child.replies.try_recv()
+        {
+            let report: Value = serde_json::from_str(&message)?;
+            ensure!(
+                report["ready"] == true,
+                "Connect probe failed: {}",
+                report["error"]
+            );
+            if probe.read.is_some() || probe.create.is_some() {
+                ensure!(
+                    report["id"].as_str().is_some_and(|s| !s.is_empty()),
+                    "no document id"
+                );
+            }
+            self.reply = Some((Instant::now(), report));
+        }
+        let Some((at, report)) = &self.reply else {
+            return Ok(None);
+        };
+        if at.elapsed() < Duration::from_millis(850) {
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(path) = &probe.capture {
+            let receiver = match &self.capture {
+                Some(r) => r,
+                None => self.capture.insert(crate::smoke::snapshot(
+                    &child.view,
+                    rect,
+                    ctx.pixels_per_point(),
+                )?),
+            };
+            match receiver.try_recv() {
+                Ok(result) => result?.save(path)?,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => bail!("webview capture failed"),
+            }
+        }
+        Ok(Some(report.clone()))
+    }
+}
+impl eframe::App for Shell {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.result.is_some() {
+            let result = match self.tick(ui, frame) {
+                Ok(None) => return,
+                Ok(Some(Value::Null)) => Ok(None),
+                Ok(Some(value)) => Ok(Some(value)),
+                Err(e) => Err(e),
+            };
+            if let Some(tx) = self.result.take() {
+                let _ = tx.send(result);
+            }
+        }
+        self.child.take();
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn web_window_only_admits_its_own_loopback_origin() {
+        let base = origin("http://127.0.0.1:3211").unwrap();
+        assert_eq!(base, origin("http://127.0.0.1:3211/d/doc").unwrap());
+        assert_ne!(base, origin("http://127.0.0.1:3212").unwrap());
+        for invalid in [
+            "data:text/html,lol",
+            "file:///tmp/site",
+            "https://powerhouse.io",
+            "http://localhost:3211",
+            "http://x@127.0.0.1:3211",
+            "http://127.0.0.1:0",
+        ] {
+            assert!(origin(invalid).is_err());
+        }
+    }
+}

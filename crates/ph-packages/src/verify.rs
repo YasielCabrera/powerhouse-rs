@@ -1,0 +1,312 @@
+use crate::{Binding, ModelPin, PackageManifest, manifest::valid_digest, sha256};
+use ph_model::{ModelError, Result, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const MAX_MANIFEST: u64 = 1024 * 1024;
+const MAX_ARTIFACT: u64 = 64 * 1024 * 1024;
+const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Extension {
+    pub kind: String,
+    pub path: PathBuf,
+    pub export: String,
+    pub options: Value,
+}
+
+/// A snapshot of an approved package. No model or extension code has run.
+/// Executable paths are resolved beneath the deployment directory.
+#[derive(Debug)]
+pub struct VerifiedPackage {
+    pub name: String,
+    pub extensions: Vec<Extension>,
+    pub(crate) root: PathBuf,
+    pub(crate) manifest: PackageManifest,
+    bytes: BTreeMap<String, Vec<u8>>,
+}
+
+impl VerifiedPackage {
+    /// Includes executable artifact digests, exports, dependencies and the
+    /// complete model inventory. Paths on the operator's disk are excluded.
+    pub fn digest(&self) -> Result<String> {
+        self.manifest.digest()
+    }
+    pub fn directory(&self) -> &Path {
+        &self.root
+    }
+    pub fn approved_paths(&self) -> Vec<PathBuf> {
+        self.bytes
+            .keys()
+            .map(|p| self.root.join(p))
+            .chain(self.node_tree().map(|_| self.root.join("node_modules")))
+            .collect()
+    }
+    pub fn node_tree(&self) -> Option<&crate::NodeTree> {
+        self.manifest.node_tree.as_ref()
+    }
+    pub fn models(&self) -> impl Iterator<Item = &ModelPin> {
+        self.manifest.models.iter().flat_map(Binding::provides)
+    }
+    /// Read the checked binding descriptions without loading executable code.
+    pub fn bindings(&self) -> &[Binding] {
+        &self.manifest.models
+    }
+
+    pub fn requires(&self) -> &[ModelPin] {
+        &self.manifest.requires
+    }
+
+    pub fn bytes(&self, path: &str) -> Result<&[u8]> {
+        self.bytes
+            .get(path)
+            .map(Vec::as_slice)
+            .ok_or_else(|| ModelError::Invalid(format!("unapproved artifact {path}")))
+    }
+
+    /// Recheck the tree before launching a host that resolves its own imports.
+    pub fn recheck(&self) -> Result<()> {
+        if let Some(tree) = self.node_tree() {
+            tree.verify(&self.root)?;
+        }
+        for artifact in &self.manifest.artifacts {
+            let path = resolve(&self.root, &artifact.path)?;
+            if read(&path, MAX_ARTIFACT)? != self.bytes(&artifact.path)? {
+                return Err(ModelError::Invalid(format!(
+                    "artifact changed: {}",
+                    artifact.path
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn inaccessible(path: &Path, error: std::io::Error) -> ModelError {
+    ModelError::Unavailable(format!("{}: {error}", path.display()))
+}
+
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).map_err(|error| inaccessible(path, error))?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(ModelError::Invalid(format!(
+            "expected a regular file up to {limit} bytes: {}",
+            path.display()
+        )));
+    }
+    let file = File::open(path).map_err(|error| inaccessible(path, error))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| inaccessible(path, error))?;
+    if bytes.len() as u64 > limit {
+        return Err(ModelError::Invalid(format!(
+            "file exceeds {limit} bytes: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
+    if relative.contains(['\\', ':', '\0'])
+        || relative
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(ModelError::Invalid(format!(
+            "invalid relative path {relative:?}"
+        )));
+    }
+    let mut path = root.to_owned();
+    for segment in relative.split('/') {
+        path.push(segment);
+        if fs::symlink_metadata(&path)
+            .map_err(|error| inaccessible(&path, error))?
+            .is_symlink()
+        {
+            return Err(ModelError::Invalid(format!(
+                "symlink in artifact path {relative}"
+            )));
+        }
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| inaccessible(&path, error))?;
+    if !canonical.starts_with(root) {
+        return Err(ModelError::Invalid(format!(
+            "artifact outside package: {relative}"
+        )));
+    }
+    Ok(canonical)
+}
+
+impl PackageManifest {
+    /// Read metadata without loading artifacts or approving any code. Use
+    /// verify before executing. A digest also binds the selected options.
+    pub fn read(path: &Path) -> Result<Self> {
+        serde_json::from_slice(&read(path, MAX_MANIFEST)?)
+            .map_err(|e| ModelError::Invalid(format!("invalid package manifest: {e}")))
+    }
+    pub fn digest(&self) -> Result<String> {
+        Ok(sha256(
+            &serde_json_canonicalizer::to_vec(self)
+                .map_err(|e| ModelError::Invalid(e.to_string()))?,
+        ))
+    }
+}
+
+/// Verify a locally trusted manifest and all declared files. This API never
+/// executes an entrypoint, even to determine its available exports.
+pub fn verify(path: &Path) -> Result<VerifiedPackage> {
+    let manifest = PackageManifest::read(path)?;
+    if !matches!(
+        (manifest.format_version, manifest.node_tree.is_some()),
+        (1, false) | (2, true)
+    ) || manifest.host_api != 1
+    {
+        return Err(ModelError::Unavailable(
+            "expected format 1, or standalone format 2 with a Node tree, and host API 1".into(),
+        ));
+    }
+    if manifest.name.trim().is_empty()
+        || (manifest.models.is_empty() && manifest.extensions.is_empty())
+    {
+        return Err(ModelError::Invalid(
+            "package needs a name and an entrypoint".into(),
+        ));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| inaccessible(path, error))?;
+    let root = canonical
+        .parent()
+        .ok_or_else(|| ModelError::Invalid("missing package directory".into()))?
+        .to_owned();
+    let mut bytes = BTreeMap::new();
+    let mut remaining = MAX_PACKAGE;
+    let mut files = BTreeSet::new();
+    for artifact in &manifest.artifacts {
+        let path = resolve(&root, &artifact.path)?;
+        if !files.insert(path.clone()) || !valid_digest(&artifact.sha256) {
+            return Err(ModelError::Invalid(format!(
+                "invalid or duplicate artifact {}",
+                artifact.path
+            )));
+        }
+        let content = read(&path, remaining.min(MAX_ARTIFACT))?;
+        if sha256(&content) != artifact.sha256 {
+            return Err(ModelError::Invalid(format!(
+                "digest mismatch for {}",
+                artifact.path
+            )));
+        }
+        remaining -= content.len() as u64;
+        bytes.insert(artifact.path.clone(), content);
+    }
+    if let Some(tree) = &manifest.node_tree {
+        if !bytes.contains_key("package.json") || !bytes.contains_key("package-lock.json") {
+            return Err(ModelError::Invalid(
+                "standalone package needs pinned npm project and lockfile".into(),
+            ));
+        }
+        tree.verify(&root)?;
+    }
+    let require_file = |file: &str| {
+        if bytes.contains_key(file) {
+            Ok(())
+        } else {
+            Err(ModelError::Invalid(format!("missing digest for {file}")))
+        }
+    };
+    let mut models = BTreeSet::new();
+    for pin in manifest
+        .requires
+        .iter()
+        .chain(manifest.models.iter().flat_map(Binding::provides))
+    {
+        pin.validate()?;
+        if !models.insert((&pin.id, pin.version)) {
+            return Err(ModelError::Invalid(format!(
+                "duplicate model pin {} v{}",
+                pin.id, pin.version
+            )));
+        }
+    }
+    for binding in &manifest.models {
+        if binding.provides().is_empty() {
+            return Err(ModelError::Invalid(
+                "entrypoint has no approved models".into(),
+            ));
+        }
+        match binding {
+            Binding::Node {
+                path, export, args, ..
+            } => {
+                require_file(path)?;
+                if !args.is_empty() && export.trim().is_empty() {
+                    return Err(ModelError::Invalid(
+                        "factory arguments need a named Node export".into(),
+                    ));
+                }
+            }
+            Binding::QuickJs { path, .. } => require_file(path)?,
+            Binding::Wasm {
+                path, definition, ..
+            } => {
+                require_file(path)?;
+                if let Some(file) = definition {
+                    require_file(file)?;
+                }
+            }
+            Binding::Native { factory, .. } if factory.trim().is_empty() => {
+                return Err(ModelError::Invalid("missing native factory name".into()));
+            }
+            Binding::Native { .. } => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut extensions = Vec::new();
+    for e in &manifest.extensions {
+        require_file(&e.path)?;
+        if e.kind.trim().is_empty()
+            || e.export.trim().is_empty()
+            || !seen.insert((&e.kind, &e.path, &e.export))
+        {
+            return Err(ModelError::Invalid(
+                "empty or duplicate extension entry".into(),
+            ));
+        }
+        extensions.push(Extension {
+            kind: e.kind.clone(),
+            path: root.join(&e.path),
+            export: e.export.clone(),
+            options: e.options.clone(),
+        });
+    }
+    Ok(VerifiedPackage {
+        name: manifest.name.clone(),
+        root,
+        extensions,
+        manifest,
+        bytes,
+    })
+}
+
+impl crate::Artifact {
+    /// Capture one local build output for the operator to review and approve.
+    pub fn capture(root: &Path, path: &str) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .map_err(|error| inaccessible(root, error))?;
+        let bytes = read(&resolve(&root, path)?, MAX_ARTIFACT)?;
+        Ok(Self {
+            path: path.to_owned(),
+            sha256: sha256(&bytes),
+        })
+    }
+}

@@ -227,6 +227,8 @@ impl Replica {
             skip: 0,
             denied_reason: None,
             error: None,
+            error_code: None,
+            error_name: None,
         };
         self.check(&op)?;
         ensure!(

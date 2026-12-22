@@ -1,0 +1,16 @@
+{
+  "format": "powerhouse.contract.v1",
+  "revision": "1.0.0-rc.1",
+  "case": "ledger-01",
+  "rules": ["SYNC-ACK-01", "SIG-02"],
+  "seed": 7,
+  "documentId": "jEZeZMLAnrOMHvfgPgOZInX6mTp-knfpfmydjwRxsz4",
+  "channel": "p1",
+  "protocols": { "base-reducer": 3, "signature": 2 },
+  "source": "powerhouse-rs@57446f762848c6d65ee7332f7ae0685fe84ab72b",
+  "files": {
+    "ledger.json": "8326141d367f3d2296132b66b6b45a3f76f0dda5c76ddfd4f52cabfa273ff75c",
+    "definition.json": "8cfea07dd784b09691e0ef26742fbc995072752a707a0d03f81fb65443e53ac3",
+    "expected.json": "cd1c5ae9796d72a2afdc6bc37bcec4bb1e2dd2d2d5ed31c14cd31851321500c2"
+  }
+}

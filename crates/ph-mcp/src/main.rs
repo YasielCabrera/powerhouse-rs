@@ -1,0 +1,56 @@
+use anyhow::Result;
+use clap::Parser;
+use ph_api::Host;
+use ph_mcp::{
+    Options, Tools,
+    rmcp::{self, ServiceExt},
+};
+use ph_runtime::{Config, Runtime};
+use std::path::PathBuf;
+
+/// Expose the local Reactor to a single trusted MCP client over stdio.
+#[derive(Parser)]
+struct Args {
+    #[arg(long, default_value = ".powerhouse")]
+    data_dir: PathBuf,
+    #[arg(long)]
+    memory: bool,
+    #[arg(long)]
+    allow_writes: bool,
+    #[arg(long, requires = "allow_writes")]
+    allow_delete: bool,
+    #[arg(long, requires = "allow_writes", value_delimiter = ',')]
+    allow_action: Vec<String>,
+    #[arg(long)]
+    package: Vec<PathBuf>,
+    #[arg(long)]
+    no_examples: bool,
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let runtime = Runtime::open(Config {
+        memory: args.memory,
+        examples: !args.no_examples,
+        packages: args.package,
+        ..Config::at(args.data_dir)
+    })
+    .await?;
+    let options = Options {
+        allow_writes: args.allow_writes,
+        allow_delete: args.allow_delete,
+        allowed_action_types: (!args.allow_action.is_empty())
+            .then(|| args.allow_action.into_iter().collect()),
+        ..Options::default()
+    };
+    let host = Host::open(runtime.reactor().clone());
+    let tools = Tools::local(host, Default::default(), options);
+    let service = async {
+        let server = tools.serve(rmcp::transport::stdio()).await?;
+        server.waiting().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    runtime.close().await?;
+    service
+}

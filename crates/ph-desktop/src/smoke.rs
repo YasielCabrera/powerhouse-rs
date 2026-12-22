@@ -1,0 +1,286 @@
+//! Reproducible native acceptance test. The event loop gets real egui
+//! pointer and text input and captures the renderer only after a signed edit.
+use crate::{
+    Commands,
+    egui::*,
+    workspace::{Command, Snapshot},
+};
+use anyhow::Result;
+use std::{
+    path::PathBuf,
+    sync::mpsc::Sender,
+    time::{Duration, Instant},
+};
+const TITLE: &str = "Verify the release build";
+
+/// Supply a deterministic input stream during an automated native capture.
+/// Keep winit's real geometry, timing and frame callbacks. Do not mix in
+/// keystrokes, pointer activity or dropped files from other applications.
+pub fn drive_test_input(input: &mut RawInput, events: &mut Vec<Event>) {
+    input.events.clear();
+    input.hovered_files.clear();
+    input.dropped_files.clear();
+    input.focused = true;
+    if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
+        viewport.focused = Some(true);
+    }
+    input.events.append(events);
+}
+const READER: &str = "0x621037EF96f424D93698209A8f1103212d4821BD";
+
+pub(crate) struct Smoke {
+    file: PathBuf,
+    start: Instant,
+    stage: u8,
+    account: bool,
+    sharing: bool,
+    transition: Instant,
+    pending: Vec<Event>,
+    result: Option<Sender<Result<()>>>,
+    #[cfg(all(feature = "webview", target_os = "macos"))]
+    editor: Option<std::sync::mpsc::Receiver<Result<Overlay>>>,
+}
+impl Smoke {
+    pub(crate) fn new(file: PathBuf, tx: Sender<Result<()>>, account: bool, sharing: bool) -> Self {
+        Self {
+            file,
+            start: Instant::now(),
+            stage: 0,
+            account,
+            sharing,
+            transition: Instant::now(),
+            pending: vec![],
+            result: Some(tx),
+            #[cfg(all(feature = "webview", target_os = "macos"))]
+            editor: None,
+        }
+    }
+    pub(crate) fn inject(&mut self, input: &mut RawInput) {
+        drive_test_input(input, &mut self.pending);
+    }
+    fn click(&mut self, pos: Pos2) {
+        self.pending.push(Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            self.pending.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+    }
+    pub(crate) fn step(
+        &mut self,
+        ctx: &Context,
+        data: &Snapshot,
+        queue: &Commands,
+        error: Option<&str>,
+        editors: &crate::web::Editors,
+    ) {
+        let web = editors.handles(ph_examples::SPRINT);
+        ctx.request_repaint_after(Duration::from_millis(30));
+        if self.result.is_none() || ctx.will_discard() || !self.pending.is_empty() {
+            return;
+        }
+        if error.is_some() || self.start.elapsed() > Duration::from_secs(20) {
+            let sender = self.result.take().unwrap();
+            let _ = sender.send(Err(anyhow::anyhow!(
+                "desktop test stopped in stage {} ({})",
+                self.stage,
+                error.unwrap_or("timeout")
+            )));
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let Some(doc) = data.selected.as_ref() else {
+            return;
+        };
+        let count = doc.state["global"]["tasks"].as_array().map_or(0, Vec::len);
+        let control = |id: &'static str| ctx.data(|d| d.get_temp::<Pos2>(Id::unique(id)));
+        match self.stage {
+            0 if self.sharing => {
+                if self.start.elapsed() > Duration::from_millis(500)
+                    && let Some(pos) = control("sharing-control")
+                {
+                    self.click(pos);
+                    self.stage = 10;
+                }
+            }
+            10 if self.start.elapsed() > Duration::from_millis(1100) => {
+                if let Some(pos) = control("protect-control") {
+                    self.click(pos);
+                    self.stage = 11;
+                }
+            }
+            11 if doc.state["auth"]["version"] == 1 && control("grant-field").is_some() => {
+                self.transition = Instant::now();
+                self.stage = 12;
+            }
+            12 if self.transition.elapsed() > Duration::from_millis(450) => {
+                if let Some(pos) = control("grant-field") {
+                    self.click(pos);
+                    self.transition = Instant::now();
+                    self.stage = 13;
+                }
+            }
+            13 if self.transition.elapsed() > Duration::from_millis(100) => {
+                self.pending.push(Event::Text(READER.into()));
+                self.transition = Instant::now();
+                self.stage = 14;
+            }
+            14 if self.transition.elapsed() > Duration::from_millis(250) => {
+                if let Some(pos) = control("grant-control") {
+                    self.click(pos);
+                    self.stage = 15;
+                }
+            }
+            15 if doc.state["auth"]["grants"][1]["principal"]["address"] == READER
+                && doc.state["auth"]["grants"][1]["capability"]
+                    == serde_json::json!({"scope":"global","can":"read"}) =>
+            {
+                self.pending.push(Event::PointerGone);
+                self.transition = Instant::now();
+                self.stage = 16;
+            }
+            16 if self.transition.elapsed() > Duration::from_millis(420) => self.stage = 7,
+            0 if self.account => {
+                if self.start.elapsed() > Duration::from_millis(500)
+                    && let Some(pos) =
+                        ctx.data(|d| d.get_temp::<Pos2>(Id::unique("account-control")))
+                {
+                    self.click(pos);
+                    self.stage = 8;
+                }
+            }
+            8 if self.start.elapsed() > Duration::from_millis(1100)
+                && ctx
+                    .data(|d| d.get_temp::<bool>(Id::unique("account-visible")) == Some(true)) =>
+            {
+                self.pending.push(Event::PointerGone);
+                self.stage = 7;
+            }
+            0 if web => {
+                if doc.state["global"]["goal"] == "Web editor callbacks verified" && count == 5 {
+                    self.stage = 4;
+                }
+            }
+            0 if self.start.elapsed() > Duration::from_millis(500) => {
+                let Some(pos) = ctx.data(|d| d.get_temp::<Pos2>(Id::unique("task-field"))) else {
+                    return;
+                };
+                self.click(pos);
+                self.stage = 1;
+            }
+            1 => {
+                self.pending.push(Event::Text(TITLE.into()));
+                self.stage = 2;
+            }
+            2 => {
+                self.stage = 3;
+            }
+            3 => {
+                let Some(pos) = ctx.data(|d| d.get_temp::<Pos2>(Id::unique("task-add"))) else {
+                    return;
+                };
+                self.click(pos);
+                self.stage = 4;
+            }
+            4 if count == 5 && data.undo => {
+                queue.send(Command::Undo(doc.key(), "global".into()));
+                self.stage = 5;
+            }
+            5 if count == 4 && data.redo => {
+                queue.send(Command::Redo(doc.key(), "global".into()));
+                self.stage = 6;
+            }
+            6 if count == 5 && doc.state["global"]["tasks"][4]["title"] == TITLE => {
+                self.pending.push(Event::PointerGone);
+                if web && editors.handles(ph_examples::files::ID) {
+                    if let Some(file) = data
+                        .documents
+                        .iter()
+                        .find(|d| d.model == ph_examples::files::ID)
+                    {
+                        queue.send(Command::Select(file.key.clone()));
+                        self.stage = 17;
+                    }
+                } else {
+                    self.stage = 7;
+                }
+            }
+            17 if doc.state["global"]["description"] == "Attachment round trip verified" => {
+                self.transition = Instant::now();
+                self.stage = 18;
+            }
+            18 if self.transition.elapsed() > Duration::from_millis(400) => self.stage = 7,
+            7 => {
+                #[cfg(all(feature = "webview", target_os = "macos"))]
+                let overlay = if web && !self.account && !self.sharing {
+                    use std::sync::mpsc::TryRecvError;
+                    let capture = if let Some(editor) = &self.editor {
+                        match editor.try_recv() {
+                            Ok(value) => value,
+                            Err(TryRecvError::Empty) => return,
+                            Err(TryRecvError::Disconnected) => {
+                                Err(anyhow::anyhow!("editor closed during capture"))
+                            }
+                        }
+                    } else {
+                        match editors.capture_child(ctx.pixels_per_point()) {
+                            Ok(ticket) => {
+                                self.editor = Some(ticket);
+                                return;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match capture {
+                        Ok(image) => Some(image),
+                        Err(error) => {
+                            let _ = self.result.take().unwrap().send(Err(error));
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let path = self.file.clone();
+                let result = self.result.take().unwrap();
+                let close = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    #[cfg(all(feature = "webview", target_os = "macos"))]
+                    let image = if let Some(child) = overlay {
+                        let mut frame = image;
+                        child.composite(std::sync::Arc::make_mut(&mut frame));
+                        frame
+                    } else {
+                        image
+                    };
+                    let _ = result.send(capture(&image, &path));
+                    close.send_viewport_cmd(ViewportCommand::Close);
+                });
+            }
+            _ => {}
+        }
+    }
+}
+#[cfg(all(feature = "webview", target_os = "macos"))]
+mod mac_capture;
+#[cfg(all(feature = "webview", target_os = "macos"))]
+pub(crate) use mac_capture::{Overlay, snapshot};
+pub fn capture(image: &ColorImage, path: &std::path::Path) -> Result<()> {
+    let output = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(output, image.width() as u32, image.height() as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let bytes: Vec<_> = image
+        .pixels()
+        .iter()
+        .flat_map(|p| p.to_srgba_unmultiplied())
+        .collect();
+    writer.write_image_data(&bytes)?;
+    writer.finish()?;
+    Ok(())
+}

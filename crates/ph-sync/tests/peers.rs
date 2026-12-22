@@ -1,0 +1,582 @@
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use ph_sdk::{Action, Client, GLOBAL, Reactor, Subject};
+use ph_sync::{
+    Envelope, Filter, Manifest, Page, Poll, Remote, Role, SyncManager, Touch, Touched, Transport,
+};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+const TIME: Duration = Duration::from_secs(5);
+fn app() -> Result<(Client, SyncManager)> {
+    let r = Reactor::memory(ph_examples::registry()?)?;
+    Ok((r.clone().into(), SyncManager::new(r).with_page_size(2)))
+}
+fn user() -> Subject {
+    Subject::default()
+}
+
+#[tokio::test]
+async fn filtered_backfill_late_creation_and_no_echo() -> Result<()> {
+    let (host, a) = app()?;
+    let (client, b) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let other = host.create_named(ph_examples::SPRINT, "Outside").await?;
+    let file = host.create_named(ph_examples::SPRINT, "Included").await?;
+    let remote = Remote::drive("child-channel", &drive.header.id);
+    let server = a.peer(user());
+    let initial = b.sync(&remote, &server, TIME).await?;
+    assert_eq!((initial.applied, initial.pushed), (2, 0));
+    assert!(client.read().get(&file.key()).await?.is_none());
+    host.drive(&drive.key()).add(&file, None).await?;
+    let got = b.sync(&remote, &server, TIME).await?;
+    assert_eq!(got.applied, 3);
+    assert!(client.read().get(&other.key()).await?.is_none());
+    let file = client.read().require(&file.key()).await?;
+    client
+        .apply(
+            &file.key(),
+            Action::new("SET_GOAL", json!({"goal":"from replica"})),
+        )
+        .await?;
+    let update = b.sync(&remote, &server, TIME).await?;
+    assert_eq!(update.pushed, 1);
+    assert!(update.acknowledged > 0);
+    assert_eq!(
+        host.read().require(&file.key()).await?.state[GLOBAL]["goal"],
+        "from replica"
+    );
+    let none = b.sync(&remote, &server, TIME).await?;
+    assert_eq!((none.received, none.pushed, none.pending), (0, 0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_edit_reaches_other_peers_without_resending_the_tail() -> Result<()> {
+    let (host, server) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let key = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Sprint", None)
+        .await?
+        .key();
+    let (_, reader) = app()?;
+    let (writer, offline) = app()?;
+    let read = Remote::drive("reader", &drive.header.id);
+    let write = Remote::drive("writer", &drive.header.id);
+    let peer = server.peer(user());
+    reader.sync(&read, &peer, TIME).await?;
+    offline.sync(&write, &peer, TIME).await?;
+
+    let task = |id: String| Action::new("ADD_TASK", json!({"id":id,"title":"Task"}));
+    writer.apply(&key, task("late".into())).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for n in 0..6 {
+        host.apply(&key, task(format!("tail-{n}"))).await?;
+    }
+    assert_eq!(reader.sync(&read, &peer, TIME).await?.applied, 6);
+
+    // The late edit sorts first, so the host appends all six others again.
+    offline.sync(&write, &peer, TIME).await?;
+    let got = reader.sync(&read, &peer, TIME).await?;
+    assert_eq!((got.received, got.applied, got.duplicates), (1, 1, 0));
+
+    // A new peer reads the same log from the start, once per operation.
+    let (_, joined) = app()?;
+    let join = Remote::drive("joined", &drive.header.id);
+    let got = joined.sync(&join, &peer, TIME).await?;
+    assert_eq!((got.received, got.duplicates), (got.applied, 0));
+
+    let expected = host.read().require(&key).await?.state;
+    let tasks = expected[GLOBAL]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 7);
+    assert_eq!(tasks[0]["id"], "late");
+    for replica in [&reader, &offline, &joined] {
+        assert_eq!(
+            Client::new(replica.reactor().clone())
+                .read()
+                .require(&key)
+                .await?
+                .state,
+            expected
+        );
+    }
+    Ok(())
+}
+
+struct LostReply<T>(T);
+#[async_trait]
+impl<T: Transport> Transport for LostReply<T> {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.0.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        self.0.poll(input).await
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, rev: Option<String>) -> Result<bool> {
+        self.0.push(envelopes, rev).await?;
+        bail!("simulated connection drop")
+    }
+}
+#[tokio::test]
+async fn lost_push_response_then_reopen_sqlite() -> Result<()> {
+    let path = tempfile::tempdir()?;
+    let database = path.path().join("local.db");
+    let open = || async {
+        let store = ph_store_sqlite::SqliteStore::open(&database).await?;
+        let r = Reactor::builder(ph_examples::registry()?)
+            .store(Arc::new(store))
+            .build()?;
+        Ok::<_, anyhow::Error>((Client::new(r.clone()), SyncManager::new(r)))
+    };
+    let (host, server) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let doc = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Sprint", None)
+        .await?;
+    let remote = Remote::drive("restart", &drive.header.id);
+    let before = {
+        let (client, local) = open().await?;
+        local.sync(&remote, &server.peer(user()), TIME).await?;
+        client
+            .apply(
+                &doc.key(),
+                Action::new("ADD_TASK", json!({"id":"test","title":"Only once"})),
+            )
+            .await?;
+        let error = local
+            .sync(&remote, &LostReply(server.peer(user())), TIME)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("simulated"));
+        let status = local.load(Role::Request, "restart").await?.info();
+        assert_eq!(status.pending, 1);
+        assert_eq!(status.progress.acknowledged, 0);
+        status
+    };
+    let (_, local) = open().await?;
+    let exchange = local.sync(&remote, &server.peer(user()), TIME).await?;
+    assert_eq!((exchange.pushed, exchange.pending), (0, 0));
+    assert_eq!(exchange.acknowledged, before.progress.emitted);
+    assert_eq!(
+        host.read().require(&doc.key()).await?.state[GLOBAL]["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_documents_resume_with_fresh_positions_and_stale_ack_is_bounded() -> Result<()> {
+    let (host, a) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let file = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Sprint", None)
+        .await?;
+    let mut old = Manifest::new(1, None);
+    old.protocols.remove("signature");
+    old.refresh();
+    let mut input = Touch {
+        id: "m".into(),
+        name: "constrained".into(),
+        collection_id: format!("drive.main.{}", drive.header.id),
+        filter: Filter::all("main"),
+        since_timestamp_utc_ms: "0".into(),
+        manifest: Some(old.clone()),
+    };
+    a.touch(&user(), input.clone()).await?;
+    let mut poll = Poll {
+        channel_id: "m".into(),
+        outbox_ack: 0,
+        outbox_latest: 0,
+        manifest_revision: Some(old.revision),
+        refusals: None,
+    };
+    assert!(a.poll(&user(), poll.clone()).await?.envelopes.is_empty());
+    let state = a.load(Role::Serve, "m").await?;
+    assert_eq!(state.holds.len(), 2);
+    assert!(state.holds.contains_key(&file.header.id));
+    assert!(state.progress.scanned > 0);
+    let current = Manifest::new(2, None);
+    input.manifest = Some(current.clone());
+    a.touch(&user(), input).await?;
+    assert!(a.poll(&user(), poll.clone()).await?.envelopes.is_empty());
+    poll.manifest_revision = Some(current.revision);
+    let page = a.poll(&user(), poll.clone()).await?;
+    assert!(page.has_more);
+    assert_eq!(
+        page.envelopes.iter().map(|e| e.rows().len()).sum::<usize>(),
+        2
+    );
+    poll.outbox_ack = 999;
+    poll.outbox_latest = 999;
+    assert!(a.poll(&user(), poll.clone()).await.is_err());
+    assert_eq!(a.load(Role::Serve, "m").await?.info().pending, 5);
+    poll.outbox_ack = 0;
+    poll.outbox_latest = 0;
+    let stranger = Subject {
+        key: Some("not-owned".into()),
+        address: None,
+    };
+    assert!(a.poll(&stranger, poll).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn structural_page_faults_do_not_advance_the_ack() -> Result<()> {
+    let (_, local) = app()?;
+    let page: Page = serde_json::from_str(include_str!("../../../tests/fixtures/typescript.json"))?;
+    let remote = Remote::drive("p1", "example");
+    local.register(&remote, None).await?;
+    let mut bad = page.envelopes.clone();
+    let mut rows: Vec<_> = bad
+        .iter_mut()
+        .flat_map(|e| e.operations.iter_mut().flatten())
+        .collect();
+    // An untrustworthy routing coordinate is a page error. An independently
+    // routable action with a bad signature follows the refusal rule below.
+    rows[2].context.scope = "document".into();
+    assert!(local.receive(Role::Request, "p1", &bad).await.is_err());
+    assert_eq!(local.load(Role::Request, "p1").await?.progress.processed, 0);
+    let mut cyclic = page.envelopes.clone();
+    cyclic[0].depends_on = Some(vec![cyclic[0].key.clone().unwrap()]);
+    assert!(local.receive(Role::Request, "p1", &cyclic).await.is_err());
+    let receipt = local.receive(Role::Request, "p1", &page.envelopes).await?;
+    assert_eq!(receipt.applied, 3);
+    let progress = local.load(Role::Request, "p1").await?.progress;
+    assert_eq!(
+        (progress.seen, progress.processed, progress.acknowledged),
+        (6, 6, 0)
+    );
+    assert_eq!(
+        local
+            .receive(Role::Request, "p1", &page.envelopes)
+            .await?
+            .duplicates,
+        3
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn load_filters_one_bad_signature_and_retains_independent_valid_rows() -> Result<()> {
+    let mut page: Page = serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
+    let id = page.envelopes[0].rows()[0].context.document_id.clone();
+    let key = ph_sdk::DocumentKey::main(&id);
+    let remote = Remote::drive("p1", "contract").only(vec![id.clone()]);
+    let (client, mgr) = app()?;
+    let mut events = client.reactor().subscribe();
+    mgr.register(&remote, None).await?;
+    let original = page.clone();
+    page.envelopes
+        .last_mut()
+        .unwrap()
+        .operations
+        .as_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .operation
+        .action
+        .input["points"] = 3.into();
+    let receipt = mgr.receive(Role::Request, "p1", &page.envelopes).await?;
+    assert_eq!((receipt.applied, receipt.rejected), (2, 1));
+    assert_eq!(client.read().require(&key).await?.state[GLOBAL]["total"], 0);
+    let ch = mgr.load(Role::Request, "p1").await?;
+    assert_eq!(ch.progress.processed, 6);
+    assert_eq!(ch.progress.signature_refusals, 1);
+    assert_eq!(ch.progress.acknowledged, 0);
+    assert!(matches!(
+        events.try_recv()?,
+        ph_reactor::Event::SignatureRefused {
+            code: "HASH_MISMATCH",
+            path: "load",
+            ..
+        }
+    ));
+    // A valid retransmission is still admissible. Never put the rejected
+    // action ID in an applied-ID set or filter missing rows by an ack alone.
+    let receipt = mgr
+        .receive(Role::Request, "p1", &original.envelopes)
+        .await?;
+    assert_eq!((receipt.applied, receipt.duplicates), (1, 2));
+    assert_eq!(client.read().require(&key).await?.state[GLOBAL]["total"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitted_scope_or_document_rejects_the_whole_page_before_receipt() -> Result<()> {
+    let page: Page = serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
+    for remote in [
+        Remote::drive("p1", "contract").only(vec!["unrelated".into()]),
+        Remote::drive("p1", "contract").scopes(vec!["document".into()]),
+    ] {
+        let (client, mgr) = app()?;
+        mgr.register(&remote, None).await?;
+        let err = mgr
+            .receive(Role::Request, "p1", &page.envelopes)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside channel filter"), "{err}");
+        assert_eq!(mgr.load(Role::Request, "p1").await?.progress.processed, 0);
+        assert_eq!(client.reactor().store().head().await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connect_default_filter_stays_inside_the_named_branch() -> Result<()> {
+    let (host, server) = app()?;
+    let (client, replica) = app()?;
+    let drive = host
+        .create_named(ph_examples::DRIVE, "Trip planning")
+        .await?;
+    let mut defaults = Remote::drive("connect", &drive.header.id);
+    defaults.filter.branch.clear();
+    let link = server.peer(user());
+    assert_eq!(replica.sync(&defaults, &link, TIME).await?.applied, 2);
+    assert_eq!(replica.sync(&defaults, &link, TIME).await?.applied, 0);
+    assert_eq!(
+        client.read().require(&drive.key()).await?.header.name,
+        "Trip planning"
+    );
+    // The effective binding is identical across empty and explicit filters.
+    defaults.filter.branch = "main".into();
+    assert_eq!(replica.sync(&defaults, &link, TIME).await?.applied, 0);
+    let mut draft = Remote::branch("draft", &drive.header.id, "work.in.progress");
+    draft.filter.branch.clear();
+    let channel = replica.register(&draft, None).await?;
+    assert_eq!(channel.drive, drive.header.id);
+    assert_eq!(channel.filter.branch, "work.in.progress");
+    assert_eq!(replica.sync(&draft, &link, TIME).await?.applied, 0);
+    draft.filter.branch = "main".into();
+    assert!(replica.register(&draft, None).await.is_err());
+    assert!(
+        replica
+            .register(&Remote::drive("wrong", "id.with.dots"), None)
+            .await
+            .is_err()
+    );
+    for bad in ["drive..id", "drive.main.", "other.main.id", "drive.id"] {
+        draft.collection_id = bad.into();
+        draft.filter.branch.clear();
+        assert!(replica.register(&draft, None).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_unlink_stops_delivery_before_views_catch_up() -> Result<()> {
+    let (host, a) = app()?;
+    let (client, b) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Shelf").await?;
+    let file = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Notebook", None)
+        .await?;
+    let remote = Remote::drive("member", &drive.header.id);
+    let server = a.peer(user());
+    b.sync(&remote, &server, TIME).await?;
+    let original = client.read().require(&file.key()).await?;
+    let parent = host.read().require(&drive.key()).await?;
+    let edits = ph_sdk::detach_file(&parent, &file.header.id)?;
+    host.reactor().pause_projections();
+    host.reactor()
+        .submit(&parent.key(), edits)
+        .await?
+        .written()
+        .await?
+        .ensure_applied()?;
+    host.reactor()
+        .submit(
+            &file.key(),
+            vec![Action::new("SET_GOAL", json!({"goal":"after departure"}))],
+        )
+        .await?
+        .written()
+        .await?
+        .ensure_applied()?;
+    // The read-side still contains the edge, even though it is already closed.
+    assert!(
+        !host
+            .read()
+            .require(&drive.key())
+            .await?
+            .relationships
+            .is_empty()
+    );
+    let receipt = b.sync(&remote, &server, TIME).await?;
+    assert!(receipt.received > 0);
+    assert!(
+        client
+            .read()
+            .require(&drive.key())
+            .await?
+            .relationships
+            .is_empty()
+    );
+    assert_eq!(client.read().require(&file.key()).await?, original);
+    let (visitor, c) = app()?;
+    c.sync(&Remote::drive("visitor", &drive.header.id), &server, TIME)
+        .await?;
+    assert!(visitor.read().get(&file.key()).await?.is_none());
+    host.reactor().resume_projections().await?;
+    let doc = host.read().require(&file.key()).await?;
+    host.drive(&drive.key()).add(&doc, None).await?;
+    b.sync(&remote, &server, TIME).await?;
+    assert_eq!(
+        client.read().require(&file.key()).await?.state[GLOBAL]["goal"],
+        "after departure"
+    );
+    assert_eq!(b.sync(&remote, &server, TIME).await?.received, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_predating_a_remote_ack_reboots_without_losing_either_edit() -> Result<()> {
+    let (host, server) = app()?;
+    let (old, previous) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Backup").await?;
+    let doc = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Field trip", None)
+        .await?;
+    let remote = Remote::drive("laptop", &drive.header.id);
+    let peer = server.peer(user());
+    let add = |id: &str| Action::new("ADD_TASK", json!({"id":id,"title":id}));
+    previous.sync(&remote, &peer, TIME).await?;
+    old.apply(&doc.key(), add("common")).await?;
+    previous.sync(&remote, &peer, TIME).await?;
+    let backup = old.reactor().store().export().await?;
+    old.apply(&doc.key(), add("server saw this")).await?;
+    previous.sync(&remote, &peer, TIME).await?;
+
+    let (restored, requester) = app()?;
+    restored.reactor().store().restore(backup).await?;
+    requester.recover().await?;
+    restored
+        .apply(&doc.key(), add("draft after restore"))
+        .await?;
+    let before = requester.load(Role::Request, &remote.id).await?.info();
+    let err = requester.sync(&remote, &peer, TIME).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("acknowledgement exceeds emitted work")
+    );
+    let unchanged = requester.load(Role::Request, &remote.id).await?.info();
+    assert_eq!(before.progress, unchanged.progress);
+    assert!(unchanged.replacement_id.is_none());
+
+    requester.sync_after_restore(&remote, &peer, TIME).await?;
+    let rebound = requester.load(Role::Request, &remote.id).await?;
+    assert_ne!(rebound.transport_id(), remote.id);
+    assert_eq!(rebound.info().pending, 0);
+    let follow = SyncManager::new(restored.reactor().clone());
+    let idle = follow.sync(&remote, &peer, TIME).await?;
+    assert_eq!((idle.received, idle.pushed), (0, 0));
+    host.apply(&doc.key(), add("later")).await?;
+    assert_eq!(follow.sync(&remote, &peer, TIME).await?.applied, 1);
+    let a = host.read().require(&doc.key()).await?;
+    let b = restored.read().require(&doc.key()).await?;
+    assert_eq!(a.state[GLOBAL], b.state[GLOBAL]);
+    let mut ids = a.state[GLOBAL]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(
+        ids,
+        ["common", "draft after restore", "later", "server saw this"]
+    );
+    Ok(())
+}
+
+struct InvalidAck<'a> {
+    peer: &'a dyn Transport,
+    change_key: bool,
+}
+#[async_trait]
+impl Transport for InvalidAck<'_> {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        let mut response = self.peer.touch(input).await?;
+        response.ack_ordinal = 999;
+        if self.change_key {
+            response.manifest.as_mut().unwrap().app_key = Some("other".into());
+        }
+        Ok(response)
+    }
+    async fn poll(&self, _: Poll) -> Result<Page> {
+        panic!("unexpected poll on an unconfirmed replacement")
+    }
+    async fn push(&self, _: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+        panic!("unexpected write to an unconfirmed replacement")
+    }
+}
+
+#[tokio::test]
+async fn a_future_ack_cannot_skip_pending_work_even_during_restore() -> Result<()> {
+    let (host, server) = app()?;
+    let (client, local) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Backup").await?;
+    let doc = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Test", None)
+        .await?;
+    let remote = Remote::drive("phone", &drive.header.id);
+    let peer = server.peer(user());
+    let invalid = InvalidAck {
+        peer: &peer,
+        change_key: false,
+    };
+    assert!(
+        local
+            .sync_after_restore(&remote, &invalid, TIME)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds emitted")
+    );
+    local.sync(&remote, &peer, TIME).await?;
+    client
+        .apply(
+            &doc.key(),
+            Action::new("SET_GOAL", json!({"goal":"pending"})),
+        )
+        .await?;
+    assert!(
+        local
+            .sync(&remote, &LostReply(server.peer(user())), TIME)
+            .await
+            .is_err()
+    );
+    let before = local.load(Role::Request, &remote.id).await?.info();
+    assert_eq!(before.pending, 1);
+    for change_key in [true, false] {
+        let forged = InvalidAck {
+            peer: &peer,
+            change_key,
+        };
+        let error = local
+            .sync_after_restore(&remote, &forged, TIME)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(if change_key {
+            "exceeds emitted"
+        } else {
+            "ChannelRestoreRefusedError"
+        }));
+        let after = local.load(Role::Request, &remote.id).await?.info();
+        assert_eq!(after.progress, before.progress);
+        assert_eq!(after.pending, before.pending);
+        assert_eq!(after.replacement_id, None);
+    }
+    let resumed = local.sync_after_restore(&remote, &peer, TIME).await?;
+    assert_eq!((resumed.pushed, resumed.pending), (0, 0));
+    Ok(())
+}

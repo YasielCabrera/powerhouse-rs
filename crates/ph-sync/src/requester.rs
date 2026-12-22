@@ -1,0 +1,319 @@
+use crate::{Channel, Envelope, Filter, Page, Poll, Role, SyncManager, Touch, Touched};
+use anyhow::{Result, bail, ensure};
+use async_trait::async_trait;
+use ph_store::Commit;
+use ph_wire::protocols;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use web_time::Instant;
+
+#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait Transport: Send + Sync {
+    /// Stable endpoint identity. Prevents accidental reuse of acknowledgements
+    /// after an application redirects a saved channel to another server.
+    fn source(&self) -> Option<String> {
+        None
+    }
+    async fn touch(&self, input: Touch) -> Result<Touched>;
+    async fn poll(&self, input: Poll) -> Result<Page>;
+    async fn push(
+        &self,
+        envelopes: Vec<Envelope>,
+        peer_manifest_revision: Option<String>,
+    ) -> Result<bool>;
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Remote {
+    pub id: String,
+    pub name: String,
+    pub collection_id: String,
+    pub filter: Filter,
+}
+impl Remote {
+    pub fn drive(id: &str, drive: &str) -> Self {
+        Self::branch(id, drive, "main")
+    }
+    pub fn branch(id: &str, drive: &str, branch: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: id.into(),
+            collection_id: ph_drive::collection(drive, branch),
+            filter: Filter::all(branch),
+        }
+    }
+    pub fn only(mut self, ids: Vec<String>) -> Self {
+        self.filter.document_id = ids;
+        self
+    }
+    pub fn scopes(mut self, scopes: Vec<String>) -> Self {
+        self.filter.scope = scopes;
+        self
+    }
+    fn touch(&self, manager: &SyncManager) -> Touch {
+        Touch {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            collection_id: self.collection_id.clone(),
+            filter: self.filter.clone(),
+            since_timestamp_utc_ms: "0".into(),
+            manifest: Some(manager.manifest().clone()),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Exchange {
+    pub polls: usize,
+    pub renegotiations: usize,
+    pub received: usize,
+    pub applied: usize,
+    pub rejected: usize,
+    pub duplicates: usize,
+    pub pushed: usize,
+    pub processed: u64,
+    pub acknowledged: u64,
+    pub pending: usize,
+    pub held: usize,
+    pub dead_letters: usize,
+}
+
+async fn delay(ms: u32) {
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::time::sleep(Duration::from_millis(ms.into())).await;
+    #[cfg(target_arch = "wasm32")]
+    gloo_timers::future::TimeoutFuture::new(ms).await;
+}
+
+impl SyncManager {
+    pub async fn register(&self, remote: &Remote, source: Option<String>) -> Result<Channel> {
+        let _guard = self.lock(&Role::Request.key(&remote.id)).await;
+        self.register_unlocked(remote, source).await
+    }
+    async fn register_unlocked(&self, remote: &Remote, source: Option<String>) -> Result<Channel> {
+        let input = remote.touch(self);
+        let mut requested = Channel::new(Role::Request, &input, self.reactor.subject())?;
+        let (rev, stored) = self.maybe(Role::Request, &remote.id).await?;
+        if let Some(ch) = stored {
+            ensure!(
+                ch.collection_id == remote.collection_id
+                    && ch.filter == requested.filter
+                    && ch.source == source,
+                "ChannelBindingMismatchError"
+            );
+            return Ok(ch);
+        }
+        requested.source = source;
+        requested.revision = rev;
+        self.save(&mut requested, Commit::default()).await?;
+        Ok(requested)
+    }
+
+    async fn handshake(
+        &self,
+        ch: &mut Channel,
+        remote: &Remote,
+        transport: &dyn Transport,
+        restored: bool,
+    ) -> Result<()> {
+        let mut touch = remote.touch(self);
+        touch.id = ch.transport_id().to_owned();
+        let mut reply = transport.touch(touch.clone()).await?;
+        ensure!(reply.success, "TouchChannelError");
+        // A backup can predate a push that this same peer has committed.
+        // Its ack is invalid for the restored queue. Never skip any of the
+        // local queue, even when all of its positions fall under that ack.
+        if restored
+            && reply.ack_ordinal > ch.progress.emitted
+            && ch.last_exchange_at.is_some()
+            && !ch.is_local_port()
+            && ch.peer.as_ref().and_then(|p| p.app_key.as_ref()).is_some()
+            && ch.peer == reply.manifest
+        {
+            ensure!(ch.staged == 0, "UnprocessedInbox");
+            touch.id = uuid::Uuid::new_v4().to_string();
+            let fresh = transport.touch(touch.clone()).await?;
+            ensure!(
+                fresh.success && fresh.ack_ordinal == 0 && fresh.manifest == ch.peer,
+                "ChannelRestoreRefusedError"
+            );
+            // Install the new binding and a full rescan in a single guarded
+            // commit. All pointers can be rederived from the journal and
+            // durable markers. Keep prior holds, refusals and diagnostics.
+            ch.replacement_id = Some(touch.id);
+            ch.last_exchange_at = None;
+            ch.progress = crate::Progress {
+                signature_refusals: ch.progress.signature_refusals,
+                ..Default::default()
+            };
+            ch.outbox.clear();
+            ch.catch_up.clear();
+            reply = fresh;
+        }
+        ch.negotiate(reply.manifest)?;
+        ch.ack(reply.ack_ordinal)?;
+        self.save(ch, Commit::default()).await?;
+        Ok(())
+    }
+
+    /// Run a bounded bidirectional exchange. A successful push is not an
+    /// acknowledgement. Reconnects retransmit the same signed payloads after
+    /// reconciling the remote's durable ack from touchChannel.
+    pub async fn sync(
+        &self,
+        remote: &Remote,
+        transport: &dyn Transport,
+        timeout: Duration,
+    ) -> Result<Exchange> {
+        self.exchange(remote, transport, timeout, false).await
+    }
+
+    /// First exchange after opening a saved profile or restoring a backup.
+    /// A previously negotiated peer may have progressed beyond that image.
+    /// In that case restart on a new empty transport channel, keeping the
+    /// configured remote, endpoint, filter, and signed operations intact.
+    /// All subsequent polls enforce the ordinary strict ack bounds.
+    pub async fn sync_after_restore(
+        &self,
+        remote: &Remote,
+        transport: &dyn Transport,
+        timeout: Duration,
+    ) -> Result<Exchange> {
+        self.exchange(remote, transport, timeout, true).await
+    }
+
+    async fn exchange(
+        &self,
+        remote: &Remote,
+        transport: &dyn Transport,
+        timeout: Duration,
+        restored: bool,
+    ) -> Result<Exchange> {
+        let _guard = self.lock(&Role::Request.key(&remote.id)).await;
+        let mut ch = self.register_unlocked(remote, transport.source()).await?;
+        let started = Instant::now();
+        self.resume_inbox(&mut ch).await?;
+        self.handshake(&mut ch, remote, transport, restored).await?;
+        let mut result = Exchange::default();
+        let mut awaiting = 0;
+        let mut idle = 0;
+        loop {
+            ensure!(started.elapsed() < timeout, "SyncTimeoutError");
+            let poll = Poll {
+                channel_id: ch.transport_id().to_owned(),
+                outbox_ack: ch.progress.processed,
+                outbox_latest: ch.progress.seen,
+                manifest_revision: Some(self.manifest().revision.clone()),
+                refusals: Some(ch.refusals.iter().take(128).cloned().collect()),
+            };
+            let page = transport.poll(poll).await?;
+            result.polls += 1;
+            let n = ch.refusals.len().min(128);
+            ch.refusals.drain(..n);
+            if page.manifest_revision.as_deref() != ch.peer.as_ref().map(|m| m.revision.as_str())
+                || page.peer_manifest_revision.as_deref() != Some(&self.manifest().revision)
+            {
+                result.renegotiations += 1;
+                ensure!(
+                    result.renegotiations <= 4,
+                    "peer manifest did not stabilize"
+                );
+                self.handshake(&mut ch, remote, transport, false).await?;
+                awaiting = 0;
+                continue;
+            }
+            ch.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
+            let before = ch.progress.acknowledged;
+            ch.ack(page.ack_ordinal)?;
+            for dead in page.dead_letters {
+                let letter: crate::DeadLetter = serde_json::from_value(dead)?;
+                if letter.error_type == "MARKER_REFUSED" {
+                    ch.marker_acks.remove(&letter.document_id);
+                    ch.marker_refusals.insert(letter.document_id.clone());
+                }
+                if !ch.dead_letters.contains(&letter) {
+                    ch.dead_letters.push(letter);
+                }
+            }
+            let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
+            if count > 0 {
+                let receipt = self.accept_page(&mut ch, &page.envelopes).await?;
+                result.received += count;
+                result.applied += receipt.applied;
+                result.rejected += receipt.rejected;
+                result.duplicates += receipt.duplicates;
+            }
+            if page.has_more {
+                self.save(&mut ch, Commit::default()).await?;
+                if count == 0 {
+                    delay(15).await;
+                }
+                continue;
+            }
+            if awaiting > ch.progress.acknowledged {
+                self.save(&mut ch, Commit::default()).await?;
+                if before == ch.progress.acknowledged && count == 0 {
+                    idle += 1;
+                    delay((10 << idle.min(4)).min(160)).await;
+                }
+                continue;
+            }
+            idle = 0;
+            let (envelopes, more) = self.outgoing(&mut ch).await?;
+            self.save(&mut ch, Commit::default()).await?;
+            if !envelopes.is_empty() {
+                ensure!(
+                    ch.peer
+                        .as_ref()
+                        .is_some_and(|m| envelopes.iter().flat_map(|e| e.rows()).all(|r| {
+                            if r.operation.action.kind == ph_reactor::PURGE_ACTION {
+                                m.supports("document-purge", 1)
+                            } else {
+                                m.held(&protocols()).is_none()
+                            }
+                        })),
+                    "PEER_PROTOCOL_UNSUPPORTED"
+                );
+                let pushed: usize = envelopes.iter().map(|e| e.rows().len()).sum();
+                let highest = envelopes
+                    .iter()
+                    .flat_map(|e| e.rows())
+                    .map(|r| r.context.ordinal)
+                    .max()
+                    .unwrap_or(0);
+                match transport
+                    .push(envelopes, ch.peer.as_ref().map(|m| m.revision.clone()))
+                    .await
+                {
+                    Ok(true) => {
+                        result.pushed += pushed;
+                        awaiting = highest;
+                        continue;
+                    }
+                    Ok(false) => bail!("PushRefusedError"),
+                    Err(error)
+                        if format!("{error:#}").contains("PEER_PROTOCOL_UNSUPPORTED")
+                            && result.renegotiations < 4 =>
+                    {
+                        result.renegotiations += 1;
+                        self.handshake(&mut ch, remote, transport, false).await?;
+                        awaiting = 0;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if count > 0 || more {
+                continue;
+            }
+            result.pending = ch.outbox.len();
+            result.held = ch.holds.len();
+            result.dead_letters = ch.dead_letters.len();
+            result.processed = ch.progress.processed;
+            result.acknowledged = ch.progress.acknowledged;
+            return Ok(result);
+        }
+    }
+}

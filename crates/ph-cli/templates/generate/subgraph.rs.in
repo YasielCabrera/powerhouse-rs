@@ -1,0 +1,55 @@
+use crate::models::@MODEL@::TYPE;
+use ph_api::{FieldRequest, RequestContext, Result, Subgraph, Value, async_trait, json};
+
+/// Served at /graphql/@FILE@ and composed into /graphql.
+struct @NAME@;
+
+#[async_trait]
+impl Subgraph for @NAME@ {
+    fn name(&self) -> &str {
+        "@FILE@"
+    }
+
+    fn sdl(&self) -> &str {
+        "type Query { @FIELD@: @NAME@Summary! }
+         type @NAME@Summary { count: Int! }"
+    }
+
+    // ctx.find returns only the documents this caller can read.
+    async fn resolve(&self, ctx: &RequestContext, _: FieldRequest) -> Result<Value> {
+        let documents = ctx
+            .find(&ph_sdk::Filter {
+                document_type: Some(TYPE.into()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(json!({"count": documents.len()}))
+    }
+}
+
+pub fn graph() -> impl Subgraph {
+    @NAME@
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn counts_visible_documents() -> Result<()> {
+    let mut config = ph_switchboard::Config::default();
+    config.node.memory = true;
+    config.node.examples = false;
+    config.server.port = 0;
+    let server = ph_switchboard::Builder::new(config)
+        .model(crate::models::@MODEL@::model()?)?
+        .graph(graph())
+        .start()
+        .await?;
+    server.app.runtime.client.create_named(TYPE, "First").await?;
+    let reply = server
+        .app
+        .api
+        .execute("@FILE@", Default::default(), "{@FIELD@{count}}")
+        .await?;
+    assert!(reply.errors.is_empty(), "{:?}", reply.errors);
+    assert_eq!(reply.data.into_json()?["@FIELD@"]["count"], 1);
+    server.stop().await
+}

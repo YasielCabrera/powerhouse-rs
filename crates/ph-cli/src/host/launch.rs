@@ -1,0 +1,302 @@
+//! Run a deployed host or explicitly export a trusted project by name.
+//! Keep project control files separate from the Reactor storage profile.
+use super::*;
+use ph_host::runs::{Lease, Records};
+use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal};
+use std::net::{Ipv4Addr, SocketAddr};
+use tempfile::TempDir;
+mod desktop;
+pub use desktop::{Build, Dev};
+use desktop::{WindowLaunch, wait};
+
+#[derive(Args)]
+pub struct Control {
+    /// Directory containing the project's package.json.
+    #[arg(long, default_value = ".")]
+    project: PathBuf,
+    /// Parent directory for .ph/run and local profiles.
+    #[arg(long, env = "PH_USER_DATA_DIR")]
+    user_data: Option<PathBuf>,
+    /// Explicit project name for exports deployed without a package.json.
+    #[arg(long)]
+    project_name: Option<String>,
+}
+impl Control {
+    fn root(&self) -> Result<PathBuf> {
+        project_path(&self.project)
+    }
+    fn base(&self) -> Result<PathBuf> {
+        Ok(self.user_data.clone().unwrap_or(self.root()?))
+    }
+    pub fn records(&self) -> Result<Records> {
+        let project = self.root()?;
+        let package = project.join("package.json");
+        let name = if let Some(name) = &self.project_name {
+            name.clone()
+        } else if package.try_exists()? {
+            let value: Value = serde_json::from_slice(&fs::read(package)?)?;
+            value["name"]
+                .as_str()
+                .context("missing project name")?
+                .to_string()
+        } else {
+            project
+                .file_name()
+                .context("missing project name")?
+                .to_string_lossy()
+                .into_owned()
+        };
+        Ok(Records::new(&self.base()?, &name))
+    }
+}
+
+#[derive(Args)]
+pub struct Run {
+    /// A portable .json export, or a host folder name in a trusted project.
+    host: String,
+    #[command(flatten)]
+    control: Control,
+    /// Prepared TypeScript checkout for host.js or Connect compilation.
+    #[arg(long, env = "PH_TS_SOURCE")]
+    source: Option<PathBuf>,
+    #[arg(long)]
+    variables: Option<PathBuf>,
+    #[arg(long)]
+    outputs: Option<PathBuf>,
+    /// Override the host's loopback port. Zero selects an available port.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Use a precompiled Connect site matching this host.
+    #[arg(long, conflicts_with = "app")]
+    connect: Option<PathBuf>,
+    #[arg(long, requires = "connect")]
+    connect_sha256: Option<String>,
+    /// Compile Connect from the selected application's code and this host's settings.
+    #[arg(long)]
+    app: Option<PathBuf>,
+    #[arg(long, env = "PH_CONNECT_SHELL")]
+    shell: Option<PathBuf>,
+    #[arg(long, requires = "shell", env = "PH_CONNECT_SHELL_SHA256")]
+    shell_sha256: Option<String>,
+    #[arg(long)]
+    sdk: Option<PathBuf>,
+    #[arg(long, conflicts_with = "connect")]
+    no_build: bool,
+    /// Prepare services and validate package schemas without listening.
+    #[arg(long)]
+    check: bool,
+}
+
+impl Run {
+    fn load(&self) -> Result<(Export, Deployment)> {
+        let root = self.control.root()?;
+        let export = if self.host.ends_with(".json") {
+            Export::read(&fs::read(&self.host)?)?
+        } else {
+            export_host(
+                &self.host,
+                &root,
+                self.source
+                    .as_deref()
+                    .context("set --source to export a trusted host.js or pass a .json export")?,
+            )?
+        };
+        if let Some(name) = &self.control.project_name {
+            ensure!(*name == export.project.name, "foreign project export");
+        }
+        let input = Input {
+            file: PathBuf::from(&self.host),
+            project_root: Some(root),
+            user_data: self.control.user_data.clone(),
+            variables: self.variables.clone(),
+            outputs: self.outputs.clone(),
+        };
+        let deployment = export.deploy(input.sources()?)?;
+        Ok((export, deployment))
+    }
+
+    fn site(
+        &self,
+        settings: &Value,
+        work: &TempDir,
+        packages: &[PathBuf],
+    ) -> Result<(PathBuf, ph_connect::Bundle)> {
+        let bundle = if let Some(p) = &self.connect {
+            p.clone()
+        } else {
+            let config = work.path().join("public.json");
+            save(&config, settings)?;
+            let output = work.path().join("site.zip");
+            let project = if let Some(app) = &self.app {
+                app.clone()
+            } else {
+                let empty = work.path().join("client");
+                fs::create_dir(&empty)?;
+                empty
+            };
+            crate::connect::Command::Build {
+                project,
+                settings: Some(config),
+                source: self.source.clone(),
+                shell: self.shell.clone(),
+                shell_sha256: self.shell_sha256.clone(),
+                sdk: self.sdk.clone(),
+                no_build: self.no_build,
+                wasm: vec![],
+                output: output.clone(),
+            }
+            .run(packages)?;
+            output
+        };
+        let site = ph_connect::Bundle::open(&bundle, self.connect_sha256.as_deref())?;
+        let public = site
+            .configuration()
+            .context("missing public Connect configuration")?;
+        for field in [
+            "/connect/instance/namespace",
+            "/connect/instance/reactorClient",
+            "/connect/reactor/featureFlags",
+        ] {
+            ensure!(
+                public.pointer(field) == settings.pointer(field),
+                "Connect bundle does not match the host at {field}"
+            );
+        }
+        Ok((bundle, site))
+    }
+
+    pub async fn start(&self, options: &crate::Options) -> Result<()> {
+        self.start_mode(options, None).await
+    }
+    async fn start_mode(&self, options: &crate::Options, dev: Option<&Dev>) -> Result<()> {
+        ensure!(
+            options.config.is_none() && options.switchboard_config.is_none(),
+            "ph run uses the selected host configuration"
+        );
+        let (export, deployment) = self.load()?;
+        let root = self.control.base()?;
+        let records = Records::new(&root, &export.project.name);
+        let mut lease = if self.check {
+            None
+        } else {
+            Some(records.claim(&export.host.name)?)
+        };
+        let work = tempfile::tempdir()?;
+        let window = dev
+            .map(|dev| dev.prepare(&export, &deployment, &work))
+            .transpose()?;
+        let site = match &deployment.connect {
+            Some(cfg) => Some(self.site(cfg, &work, &options.package)?),
+            None => {
+                ensure!(
+                    self.app.is_none() && self.connect.is_none(),
+                    "this host has no Connect member"
+                );
+                None
+            }
+        };
+        let mut app = if let Some(server) = &deployment.switchboard {
+            let mut cfg = config(server, &[])?;
+            // The launch record owns the listening address, site and data root.
+            // Apply the same policy and service settings as a standalone server.
+            cfg.apply_environment(|key| match key {
+                "PORT"
+                | "PH_SWITCHBOARD_PORT"
+                | "PH_USER_DATA_DIR"
+                | "PH_SWITCHBOARD_HOST"
+                | "PH_CONNECT_BUNDLE"
+                | "PH_CONNECT_SHA256" => None,
+                _ => std::env::var(key).ok().filter(|v| !v.is_empty()),
+            })?;
+            ensure!(
+                site.is_none() || cfg.node.protocol.resolve()? == server.node.protocol.resolve()?,
+                "environment protocol overrides would make the bundled Connect site and Switchboard disagree"
+            );
+            cfg.server.port = self.port.unwrap_or(cfg.server.port);
+            if window.is_some() {
+                ensure!(
+                    cfg.server.host.is_loopback() && cfg.server.prefix.is_empty(),
+                    "desktop windows require a local, unprefixed server"
+                );
+                cfg.server.host = Ipv4Addr::LOCALHOST.into();
+            }
+            cfg.server.connect = site.as_ref().map(|(path, bundle)| Connect {
+                bundle: path.clone(),
+                sha256: Some(bundle.inventory.sha256.clone()),
+            });
+            options.override_config(&mut cfg)?;
+            Some(Builder::new(cfg).prepare().await?)
+        } else {
+            None
+        };
+        let inventory = site.as_ref().map(|(_, site)| site.inventory.clone());
+        if self.check {
+            let status = app.as_ref().map(|s| s.status());
+            if let Some(app) = app {
+                app.close().await?;
+            }
+            return crate::print(
+                &json!({"project":export.project.name,"host":export.host.name,"switchboard":status,"connect":inventory,"notices":deployment.notices}),
+            );
+        }
+        let lease = lease.as_mut().context("missing launch reservation")?;
+        if let Some(prepared) = app.take() {
+            let server = prepared.start().await?;
+            let result = serve(lease, &export, &deployment, &server, window.as_ref()).await;
+            return result.and(server.stop().await);
+        }
+        let (_, site) = site.context("empty host")?;
+        let port = self
+            .port
+            .or_else(|| {
+                export.host.runner["port"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+            })
+            .unwrap_or(3000);
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let router = ph_connect::mount(Default::default(), site);
+        let server = ph_api::serve_router(router, address).await?;
+        let origin = format!("http://{}", server.address);
+        let result=async {
+            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin)),window.is_some())?;
+            ready(json!({"url":origin,"record":record,"connect":inventory,"notices":deployment.notices}))?;
+            wait(lease,&origin,window.as_ref(),None).await
+        }.await;
+        result.and(server.stop().await)
+    }
+}
+
+fn connect_outputs(origin: &str) -> Value {
+    json!({"origin":origin,"endpoints":{"connect":format!("{origin}/")}})
+}
+fn ready(data: Value) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &data)?;
+    writeln!(stdout)?;
+    stdout.flush()?;
+    Ok(())
+}
+async fn serve(
+    lease: &mut Lease,
+    export: &Export,
+    deployment: &Deployment,
+    server: &Switchboard,
+    window: Option<&WindowLaunch>,
+) -> Result<()> {
+    let origin = server.url();
+    let outputs = deployment
+        .switchboard
+        .as_ref()
+        .context("missing Switchboard")?
+        .live_outputs(&origin, &server.app.runtime.drives.ids)?;
+    let browser = deployment
+        .connect
+        .as_ref()
+        .map(|_| connect_outputs(&origin));
+    let record = lease.publish_host(export, Some(&outputs), browser.as_ref(), window.is_some())?;
+    ready(
+        json!({"url":origin,"record":record,"status":server.app.status(),"notices":deployment.notices}),
+    )?;
+    wait(lease, &origin, window, Some(server.lost())).await
+}

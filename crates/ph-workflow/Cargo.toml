@@ -1,0 +1,40 @@
+[package]
+name = "ph-workflow"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+oauth2 = {version="5.0.0",default-features=false}
+reqwest.workspace=true
+base64.workspace=true
+hostname = "0.4"
+ph-secrets={path="../ph-secrets"}
+axum.workspace=true
+croner="5.1"
+chrono-tz="0.10"
+hmac.workspace=true
+sha1.workspace=true
+subtle="2"
+futures.workspace=true
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+hex.workspace = true
+ph-api = { path = "../ph-api" }
+ph-extensions = { path = "../ph-extensions" }
+ph-sdk = { path = "../ph-sdk" }
+ph-store = { path = "../ph-store" }
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+tracing.workspace = true
+[dev-dependencies]
+tempfile.workspace=true
+ph-store-sqlite = {path="../ph-store-sqlite"}
+ph-examples = {path="../ph-examples"}
+ph-identity = {path="../ph-identity"}

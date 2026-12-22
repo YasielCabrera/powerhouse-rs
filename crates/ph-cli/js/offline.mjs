@@ -1,0 +1,136 @@
+// Appended to import.mjs by the Rust CLI. npm chooses the transitive closure
+// and checks registry integrity from its cache. Do not copy a developer's
+// node_modules, npmrc, scripts, workspace links or registry credentials.
+import { isBuiltin } from "node:module";
+import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { devNull } from "node:os";
+
+function installOffline(result, candidates) {
+  const projectDir = resolve(request.project ?? ".");
+  const source = read(join(projectDir, "package.json"));
+  const lock = read(join(projectDir, "package-lock.json"));
+  if (
+    !source ||
+    !lock?.packages?.[""] ||
+    ![2, 3].includes(lock.lockfileVersion)
+  )
+    throw Error(
+      "Standalone builds need a locked npm project (lockfileVersion 2 or 3). Use --node-project DIR.",
+    );
+  for (const [path, pkg] of Object.entries(lock.packages)) {
+    if (!path) continue;
+    if (
+      !path.startsWith("node_modules/") ||
+      path.split("/").includes("..") ||
+      path.includes("\\") ||
+      pkg.link
+    )
+      throw Error(
+        "Use a registry-only runtime lockfile without workspace links: " + path,
+      );
+    if (pkg.inBundle) continue;
+    if (!pkg.resolved || !pkg.integrity)
+      throw Error("Missing registry location or integrity for " + path);
+    const url = new URL(pkg.resolved);
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      throw Error(
+        "Expected an HTTPS registry URL without credentials for " + path,
+      );
+  }
+  const external = new Set(request.dependencies);
+  for (const spec of result.external) {
+    if (isBuiltin(spec)) continue;
+    const parts = spec.split("/");
+    external.add(parts.slice(0, spec.startsWith("@") ? 2 : 1).join("/"));
+  }
+  const roles = new Set(
+    [...result.extensions, ...candidates].map((e) => e.kind),
+  );
+  if (
+    result.models.length ||
+    ["job", "subgraph", "processor", "piece"].some((k) => roles.has(k))
+  ) {
+    external.add("document-model");
+    external.add("zod");
+  }
+  if (result.extensions.some((e) => e.options?.database === "memory")) {
+    for (const name of [
+      "kysely",
+      "@powerhousedao/reactor",
+      "@electric-sql/pglite",
+    ])
+      external.add(name);
+  }
+  const dependencies = Object.create(null);
+  for (const name of [...external].sort()) {
+    if (!/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name))
+      throw Error("Invalid npm dependency name " + name);
+    const entry = lock.packages["node_modules/" + name];
+    if (!entry?.version)
+      throw Error(
+        "Missing locked dependency " +
+          name +
+          ". Choose a runtime project with --node-project.",
+      );
+    dependencies[name] =
+      source.dependencies?.[name] ??
+      source.optionalDependencies?.[name] ??
+      source.devDependencies?.[name] ??
+      entry.version;
+  }
+  const pkg = {
+    private: true,
+    type: "module",
+    dependencies,
+    overrides: source.overrides,
+  };
+  const write = (name, value) =>
+    writeFileSync(join(dir, name), JSON.stringify(value, null, 2) + "\n", {
+      flag: "wx",
+      mode: 0o600,
+    });
+  write("package.json", pkg);
+  write("package-lock.json", lock);
+  const args = [
+    "ci",
+    "--offline",
+    "--ignore-scripts",
+    "--no-bin-links",
+    "--omit=dev",
+    "--no-fund",
+    "--no-audit",
+    "--no-update-notifier",
+    "--no-progress",
+    "--loglevel=error",
+  ];
+  try {
+    // No arguments come from a manifest. On Windows npm is an npm.cmd shim.
+    execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
+      cwd: dir,
+      timeout: 90000,
+      shell: process.platform === "win32",
+      env: {
+        ...process.env,
+        NPM_CONFIG_USERCONFIG: devNull,
+        NPM_CONFIG_OFFLINE: "true",
+      },
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  } catch {
+    throw Error(
+      "Offline installation failed. Populate the local cache with npm ci --ignore-scripts in the runtime project and retry.",
+    );
+  }
+  mkdirSync(join(dir, "node_modules"), { recursive: true });
+  for (const name of external) {
+    if (!file(join(dir, "node_modules", name, "package.json")))
+      throw Error("Missing runtime package after installation: " + name);
+  }
+}

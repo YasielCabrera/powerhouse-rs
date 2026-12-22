@@ -1,0 +1,247 @@
+// Materialize a standalone shell in the installer's temporary staging tree.
+// Do not regenerate hosts/desktop, and do not run a project's npm scripts.
+import {
+  appJsonSchema,
+  projectShell,
+  DEFAULT_SHELL_CRATE_VERSION,
+  ICON_SOURCE,
+  UNSIGNED_BUILD_CONF,
+  collectRelease,
+  releaseBaseUrl,
+} from "@powerhousedao/desktop";
+import { execFileSync } from "node:child_process";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  copyFileSync,
+  renameSync,
+  cpSync,
+  readdirSync,
+  existsSync,
+  statSync,
+  realpathSync,
+} from "node:fs";
+import { resolve, join, dirname, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const read = (path) => JSON.parse(readFileSync(path, "utf8"));
+const write = (path, value) =>
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
+const request = resolve(process.argv[2]);
+const work = dirname(request),
+  out = join(work, "out");
+const spec = read(request);
+const app = appJsonSchema.parse(read(spec.source));
+if (!!app.signIn !== spec.signIn)
+  throw Error("Sign-in policy changed during the build");
+const asset = (path) => {
+  if (!path || /^(?:https?:|data:)/i.test(path)) return path;
+  const name = realpathSync(resolve(dirname(spec.source), path));
+  if (!statSync(name).isFile()) throw Error("Expected a desktop asset file");
+  return name;
+};
+app.identifier = spec.app.identifier;
+app.productName = spec.app.productName;
+app.icon = spec.icon ?? asset(app.icon);
+app.window = { ...app.window, ...read(join(work, "window.json")) };
+for (const key of Object.keys(app.window))
+  if (app.window[key] == null) delete app.window[key];
+for (const key of ["splash", "splashDark"])
+  if (app[key]) app[key] = asset(app[key]);
+for (const key of ["art", "artDark"])
+  if (app.loading?.[key]) app.loading[key] = asset(app.loading[key]);
+if (typeof app.background === "string") app.background = asset(app.background);
+else
+  for (const layer of app.background?.layers ?? []) {
+    if (typeof layer.src === "string") layer.src = asset(layer.src);
+    else
+      for (const key of ["light", "dark"])
+        if (layer.src[key]) layer.src[key] = asset(layer.src[key]);
+  }
+const pinned = DEFAULT_SHELL_CRATE_VERSION;
+const standard =
+  !app.shell?.git &&
+  !app.shell?.path &&
+  (!app.shell?.version || [pinned, "=" + pinned].includes(app.shell.version));
+if (standard) app.shell = { version: "=" + pinned };
+else {
+  if (!spec.shellLock)
+    throw Error(
+      "Custom shell sources need --shell-lock to pin the selected project's Cargo dependencies",
+    );
+  if (app.shell?.path)
+    app.shell.path = realpathSync(
+      resolve(dirname(spec.source), app.shell.path),
+    );
+}
+const projection = projectShell({
+  hostDir: work,
+  app: appJsonSchema.parse(app),
+  connectPort: spec.port,
+  version: spec.version ?? undefined,
+});
+const { shellDir, binName } = projection;
+if (!/^[a-z0-9-]+$/.test(binName) || ["node", "ph-stack"].includes(binName))
+  throw Error("Invalid or reserved application binary name");
+const shell = (name) => join(shellDir, name);
+const stack = shell("dist-stack");
+const cfg = read(shell("tauri.conf.json"));
+// The upstream shell detects its account gate by resolving sign-in.html.
+// Tauri falls back to index.html for any absent asset. Give the ungated
+// loading page its own explicit URL so a missing sign-in page stays absent.
+if (!app.signIn) {
+  renameSync(shell("ui/index.html"), shell("ui/loading.html"));
+  cfg.app.windows[0].url = "loading.html";
+}
+cfg.bundle.externalBin.push("binaries/ph-stack");
+write(shell("tauri.conf.json"), cfg);
+let manifest = readFileSync(shell("Cargo.toml"), "utf8");
+// Keep the generated crate independent of the application's workspace.
+// Both updater variants share one pinned dependency graph.
+if (!app.updates && !spec.shellLock)
+  manifest = manifest.replace(
+    "[dependencies]",
+    '[dependencies]\nserde_json = "1"',
+  );
+writeFileSync(shell("Cargo.toml"), manifest + "\n[workspace]\n");
+if (spec.shellLock) copyFileSync(spec.shellLock, shell("Cargo.lock"));
+else
+  writeFileSync(
+    shell("Cargo.lock"),
+    readFileSync(
+      new URL("../templates/tauri.lock.in", import.meta.url),
+      "utf8",
+    ).replace('name = "__PH_APP_BINARY__"', `name = "${binName}"`),
+  );
+for (const name of [...Object.keys(spec.app.resources), ...spec.packages])
+  copyFileSync(join(work, name), join(stack, name));
+mkdirSync(join(stack, "hosts"), { recursive: true });
+write(join(stack, "hosts/desktop.json"), { name: "desktop", runtime: "rust" });
+const cli = join(stack, "node_modules/@powerhousedao/ph-run/dist/cli.mjs");
+mkdirSync(dirname(cli), { recursive: true });
+copyFileSync(new URL("desktop-run.mjs", import.meta.url), cli);
+const desktop = dirname(
+  fileURLToPath(import.meta.resolve("@powerhousedao/desktop")),
+);
+if (app.signIn)
+  copyFileSync(
+    join(desktop, "local-key/local-key.mjs"),
+    join(stack, "local-key.mjs"),
+  );
+copyFileSync(join(desktop, "../LICENSE"), join(stack, "desktop-LICENSE"));
+const node = spec.runtime ?? process.execPath;
+const license =
+  spec.license ??
+  [join(dirname(node), "../LICENSE"), join(dirname(node), "LICENSE")].find(
+    existsSync,
+  );
+if (!license)
+  throw Error(
+    "Set --node-license to the distribution license for the node sidecar",
+  );
+copyFileSync(license, join(stack, "node-LICENSE"));
+const triple = execFileSync("rustc", ["-vV"], { encoding: "utf8" })
+  .match(/^host: (.+)$/m)?.[1]
+  .trim();
+if (!triple) throw Error("Missing Rust host toolchain");
+mkdirSync(shell("binaries"), { recursive: true });
+for (const [name, source] of [
+  ["node", node],
+  ["ph-stack", spec.binary],
+]) {
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  copyFileSync(source, shell(`binaries/${name}-${triple}${suffix}`));
+}
+
+const cliPath = join(
+  dirname(fileURLToPath(import.meta.resolve("@tauri-apps/cli"))),
+  "tauri.js",
+);
+const target = process.env.PH_TAURI_TARGET_DIR
+  ? resolve(process.env.PH_TAURI_TARGET_DIR)
+  : shell("target");
+const env = { ...process.env, CARGO_TARGET_DIR: target };
+if (spec.debug) env.CARGO_PROFILE_DEV_DEBUG ??= "0";
+const tauri = (args) =>
+  execFileSync(process.execPath, [cliPath, ...args], {
+    cwd: shellDir,
+    env,
+    stdio: ["ignore", 2, 2],
+  });
+tauri(["icon", ICON_SOURCE]);
+if (spec.signUpdates && (!app.updates || !env.TAURI_SIGNING_PRIVATE_KEY))
+  throw Error(
+    "Signing requires the app.json public key, update endpoint and TAURI_SIGNING_PRIVATE_KEY",
+  );
+const format = spec.app.format;
+if (["wix", "pacman"].includes(format))
+  throw Error("Choose an installer supported by Tauri");
+const started = Date.now();
+tauri([
+  "build",
+  "--bundles",
+  format,
+  "--ci",
+  ...(spec.debug ? ["--debug"] : []),
+  ...(app.updates && !spec.signUpdates
+    ? ["--config", UNSIGNED_BUILD_CONF]
+    : []),
+  "--",
+  "--locked",
+]);
+const bundleDir = join(target, spec.debug ? "debug" : "release", "bundle");
+const installed = join(bundleDir, format === "app" ? "macos" : format);
+const suffix = {
+  app: ".app",
+  nsis: ".exe",
+  appimage: ".appimage",
+  deb: ".deb",
+  dmg: ".dmg",
+}[format];
+const found = readdirSync(installed, { withFileTypes: true }).filter(
+  (item) =>
+    item.name.toLowerCase().endsWith(suffix) &&
+    statSync(join(installed, item.name)).mtimeMs >= started - 2000,
+);
+if (found.length !== 1)
+  throw Error("Expected a single fresh installer for " + format);
+const file = found[0].name;
+cpSync(join(installed, file), join(out, file), {
+  recursive: true,
+  verbatimSymlinks: true,
+});
+let feed = null;
+if (spec.signUpdates) {
+  const release = collectRelease({
+    bundleDir,
+    productName: app.productName,
+    version: cfg.version,
+    baseUrl: releaseBaseUrl(app.updates, cfg.version, env),
+    since: started,
+  });
+  if (
+    !release.files.length ||
+    release.unsigned.length > 0 ||
+    !release.targets.length
+  )
+    throw Error("Tauri did not produce a signed update");
+  cpSync(release.dir, join(out, "updates"), { recursive: true });
+  feed = release.feed;
+}
+copyFileSync(shell("Cargo.lock"), join(out, "Cargo.lock"));
+write(join(out, "release.json"), {
+  application: spec.app,
+  version: cfg.version,
+  shell: {
+    runtime: "tauri",
+    crate: standard ? pinned : "project",
+    binary: binName,
+    installer: basename(file),
+    connectPort: spec.port,
+    signIn: spec.signIn,
+    updater: !!app.updates,
+    signed: spec.signUpdates,
+    feed,
+  },
+});

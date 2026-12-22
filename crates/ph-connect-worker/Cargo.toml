@@ -1,0 +1,47 @@
+[package]
+name = "ph-connect-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ph-attachment-sync = {path="../ph-attachment-sync"}
+ph-analytics = { path = "../ph-analytics" }
+ph-processors = { path = "../ph-processors" }
+web-time = "1"
+ph-signing = { path = "../ph-signing" }
+ph-attachment-core = { path = "../ph-attachment-core" }
+anyhow.workspace = true
+serde_json.workspace = true
+ph-sdk = { path = "../ph-sdk" }
+ph-reactor = { path = "../ph-reactor" }
+ph-wire = { path = "../ph-wire" }
+ph-drive = { path = "../ph-drive" }
+ph-inspector = { path = "../ph-inspector" }
+ph-sync = { path = "../ph-sync" }
+ph-sync-graphql = { path = "../ph-sync-graphql" }
+uuid.workspace = true
+
+[lib]
+crate-type=["cdylib","rlib"]
+
+[target.'cfg(target_arch="wasm32")'.dependencies]
+serde.workspace = true
+ph-store = { path = "../ph-store" }
+ph-store-browser = { path = "../ph-store-browser" }
+ph-model-js = { path = "../ph-model-js" }
+ph-model = { path = "../ph-model" }
+ph-identity = { path = "../ph-identity" }
+futures.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys="0.3"
+p256.workspace=true
+sha2.workspace=true
+hex.workspace=true
+tokio = {version="1",features=["sync","macros"]}
+
+[dev-dependencies]
+ph-examples={path="../ph-examples"}
+tokio.workspace=true

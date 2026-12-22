@@ -1,0 +1,396 @@
+//! Approved JavaScript packages providing Powerhouse or Activepieces blocks.
+//! Connections, granted Reactor methods and index routes come from the host.
+//! Neither a step input nor a package can grant itself a client.
+use crate::{
+    Action, Builder, Call, Effect, Failure, Outcome, Result, Retry, RunResponse, Services, Step,
+    Value, async_trait, json,
+};
+use anyhow::{Context, ensure};
+use ph_api::{Api, RequestContext, WeakApi};
+use ph_extensions::{Node, NodeOptions, PackageEntry, PieceCall};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Grant {
+    pub connection_id: Option<String>,
+    pub write: bool,
+    pub indexes: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+pub struct Access {
+    api: Arc<OnceLock<WeakApi>>,
+    token: Arc<dyn Fn() -> Result<String> + Send + Sync>,
+    grants: Arc<BTreeMap<String, Grant>>,
+}
+impl Access {
+    pub fn new(
+        grants: BTreeMap<String, Grant>,
+        token: impl Fn() -> Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            api: Default::default(),
+            token: Arc::new(token),
+            grants: Arc::new(grants),
+        }
+    }
+    pub fn attach(&self, api: &Api) -> Result<()> {
+        for grant in self.grants.values() {
+            for route in &grant.indexes {
+                ensure!(
+                    !route.is_empty()
+                        && !matches!(
+                            route.as_str(),
+                            "workflow" | "workflow-runtime" | "inspection-admin"
+                        ),
+                    "invalid workflow index route"
+                );
+                api.schema(route)?;
+            }
+        }
+        ensure!(
+            self.api.set(api.downgrade()).is_ok(),
+            "workflow host is already bound"
+        );
+        Ok(())
+    }
+    fn grant(&self, id: &str, write: bool) -> Result<&Grant> {
+        let g = self
+            .grants
+            .get(id)
+            .context("workflow has no Reactor grant")?;
+        ensure!(!write || g.write, "workflow has no Reactor write grant");
+        Ok(g)
+    }
+    pub(crate) async fn authorize(&self, id: &str, write: bool) -> Result<RequestContext> {
+        let grant = self.grant(id, write)?;
+        let weak = self.api.get().context("no workflow host")?;
+        let api = weak.upgrade().context("workflow host unavailable")?;
+        let bearer = (self.token)()?;
+        let identity = api.host.authenticate_request(Some(&bearer)).await?;
+        api.host.admit(&identity).await?;
+        let ctx = api.host.request(identity);
+        ctx.valid()?;
+        Ok(ctx.with_indexes(weak.clone(), grant.indexes.clone()))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Block {
+    pub(crate) node: Node,
+    pub(crate) descriptor: Value,
+    pub(crate) access: Access,
+    version: String,
+    name: String,
+    kind: &'static str,
+    effect: Effect,
+}
+impl Block {
+    fn declaration(&self) -> Option<&str> {
+        self.descriptor["requireReactor"].as_str()
+    }
+    pub(crate) fn check(&self, id: &str, connection: Option<&str>) -> Result<()> {
+        if let Some(access) = self.declaration() {
+            let grant = self.access.grant(id, access == "write")?;
+            ensure!(
+                connection.is_none_or(|c| Some(c) == grant.connection_id.as_deref()),
+                "unregistered Reactor connection"
+            );
+        } else {
+            ensure!(
+                connection.is_none(),
+                "piece does not declare a Reactor client"
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn hook(&self, name: &str) -> bool {
+        self.descriptor["hooks"]
+            .as_array()
+            .is_some_and(|hooks| hooks.iter().any(|hook| hook == name))
+    }
+    pub(crate) fn webhook(&self) -> bool {
+        self.descriptor["strategy"] == "WEBHOOK"
+    }
+    pub(crate) async fn check_auth(
+        &self,
+        secret: &crate::Secret,
+    ) -> std::result::Result<Value, Failure> {
+        let context = json!({"credential":secret.expose()});
+        let arguments =
+            json!({"task":"connection","kind":self.kind,"name":self.name,"context":context});
+        let reply = self
+            .node
+            .piece(PieceCall {
+                arguments,
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| Failure::new("WorkerError", error.to_string()))?;
+        if reply["ok"] == false && !reply["error"].is_null() {
+            let text = |name: &str| reply["error"][name].as_str().unwrap_or("piece failed");
+            return Err(Failure::new(text("name"), text("message")));
+        }
+        Ok(reply)
+    }
+    /// Retries a step gets when neither it nor its workflow says otherwise.
+    fn default_retry(&self) -> Option<Retry> {
+        let on = &self.descriptor["errorHandlingOptions"]["retryOnFailure"]["defaultValue"];
+        (on == true).then(|| Retry {
+            max_attempts: 3,
+            initial_delay_seconds: 5.,
+            max_delay_seconds: 300.,
+            backoff: Some("EXPONENTIAL".into()),
+            retry_on: vec![],
+        })
+    }
+    /// An indeterminate failure means that the worker never answered. Every
+    /// other failure is the piece's own answer.
+    pub(crate) async fn invoke(
+        &self,
+        task: &str,
+        mut context: Value,
+        property: Option<&str>,
+        services: Option<&Services<'_>>,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<Reply, Failure> {
+        let write = task == "run" && self.declaration() == Some("write");
+        let ctx = if self.declaration().is_some() && task != "onDisable" {
+            let id = context["workflowId"].as_str().ok_or_else(|| {
+                Failure::new("ReactorAccess", "workflowId required for a Reactor block")
+            })?;
+            let ctx = self.access.authorize(id, write).await;
+            Some(ctx.map_err(|e| Failure::new("ReactorAccess", e.to_string()))?)
+        } else {
+            None
+        };
+        context["version"] = json!(self.version);
+        let reply = self
+            .node
+            .piece(PieceCall {
+                arguments: json!({"task":task,"kind":self.kind,"name":self.name,"context":context,"property":property}),
+                context: ctx.as_ref(),
+                write,
+                host: services.map(|s| s as &dyn ph_extensions::PieceHost),
+                timeout,
+            })
+            .await
+            .map_err(|error| Failure::indeterminate(error.to_string()))?;
+        if reply["ok"] == false {
+            let text = |name: &str| reply["error"][name].as_str().unwrap_or("piece failed");
+            return Err(Failure::new(text("name"), text("message")));
+        }
+        serde_json::from_value(reply).map_err(|e| Failure::new("InvalidPieceResult", e.to_string()))
+    }
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Reply {
+    pub value: Value,
+    pub schedules: Vec<Value>,
+    pub response: Option<RunResponse>,
+    pub stop: bool,
+    pub waitpoint: Option<String>,
+}
+#[async_trait]
+impl Action for Block {
+    fn descriptor(&self) -> Value {
+        self.descriptor.clone()
+    }
+    fn validate(&self, id: &str, step: &Step) -> Result<()> {
+        self.check(id, step.reactor_connection_id.as_deref())
+    }
+    fn effect(&self) -> Effect {
+        self.effect
+    }
+    async fn options_for(
+        &self,
+        workflow: Option<&str>,
+        property: &str,
+        input: &Value,
+        search: Option<&str>,
+        secret: Option<&crate::Secret>,
+    ) -> Result<Option<Value>> {
+        let context = json!({"workflowId":workflow,"propsValue":input,"searchValue":search,
+            "credential":secret.map(crate::Secret::expose)});
+        match self
+            .invoke("options", context, Some(property), None, None)
+            .await
+        {
+            Ok(mut reply) => {
+                if let Some(s) = secret {
+                    s.scrub(&mut reply.value)
+                }
+                Ok(Some(reply.value))
+            }
+            Err(e) => {
+                let message = secret.map_or(e.message.clone(), |s| s.redact(&e.message));
+                anyhow::bail!("{message}")
+            }
+        }
+    }
+    fn reactor_access(&self) -> Option<&Access> {
+        Some(&self.access)
+    }
+    fn default_retry(&self) -> Option<Retry> {
+        Block::default_retry(self)
+    }
+    async fn execute(&self, c: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        let public = c.services.engine.public_url.as_deref();
+        let message = json!({"workflowId":c.workflow_id,"runId":c.run_id,"stepPath":c.path,"attempt":c.attempt,
+            "propsValue":c.input,"schemas":crate::dynamic::schemas(c.property_settings),"idempotencyKey":c.idempotency_key,
+            "executionType":if c.resume.is_some(){"RESUME"}else{"BEGIN"},"resumePayload":c.resume,
+            "credential":c.credential.map(crate::Secret::expose),
+            "canPause":c.services.sandbox.is_none(),
+            "resumeBaseUrl":public.map(|url|format!("{url}/workflows/waitpoints")),
+            "publicUrl":public,"maxFileBytes":c.services.engine.limits.file_bytes});
+        let task = if c.services.sandbox.is_some() {
+            "test"
+        } else {
+            "run"
+        };
+        // The worker's own limit answers first, so a slow piece is stopped
+        // rather than left running behind a step that has already failed.
+        let reply = self
+            .invoke(task, message, None, Some(c.services), Some(c.timeout))
+            .await
+            .map_err(|failure| {
+                if !failure.indeterminate {
+                    failure
+                } else if self.effect == Effect::External {
+                    Failure::indeterminate("piece did not confirm external action")
+                } else {
+                    Failure::new("WorkerError", failure.message)
+                }
+            })?;
+        Ok(match reply {
+            Reply {
+                waitpoint: Some(waitpoint),
+                value,
+                response,
+                ..
+            } => Outcome::Suspend {
+                waitpoint,
+                value,
+                response,
+            },
+            Reply {
+                response: Some(response),
+                value,
+                stop,
+                ..
+            } => Outcome::Respond {
+                value,
+                response,
+                stop,
+            },
+            Reply { value, .. } => Outcome::next(value),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Package {
+    name: String,
+    version: String,
+    #[serde(default)]
+    effects: BTreeMap<String, Effect>,
+    /// Private addresses this piece may connect to, as IPs or CIDR ranges.
+    #[serde(default)]
+    allow_addresses: Vec<String>,
+}
+impl Builder {
+    pub async fn piece(
+        mut self,
+        entry: PackageEntry,
+        mut options: NodeOptions,
+        access: Access,
+    ) -> Result<Self> {
+        ensure!(entry.kind() == "piece", "expected a workflow piece");
+        let cfg: Package = serde_json::from_value(entry.options().clone())?;
+        ensure!(
+            !cfg.name.trim().is_empty()
+                && cfg.name != crate::CORE
+                && !cfg.version.trim().is_empty(),
+            "invalid or reserved piece name"
+        );
+        options.inherit_stderr = false;
+        if let Some(mb) = self.0.limits.worker_memory_mb {
+            options.heap_mb = mb;
+        }
+        let mut allowed = cfg.allow_addresses.clone();
+        allowed.extend(self.0.limits.allow_addresses.iter().cloned());
+        let entry = entry.option("allowAddresses", json!(allowed));
+        let node = Node::open(entry, options).await?;
+        for (kind, list) in [("action", "actions"), ("trigger", "triggers")] {
+            for item in node.description()[list]
+                .as_array()
+                .context("invalid piece description")?
+            {
+                let name = item["name"].as_str().context("unnamed block")?;
+                let effect = cfg.effects.get(name).copied().unwrap_or_else(|| {
+                    if item["requireReactor"] == "read" {
+                        Effect::Read
+                    } else {
+                        Effect::External
+                    }
+                });
+                ensure!(
+                    item["requireReactor"] != "write"
+                        || matches!(effect, Effect::Idempotent | Effect::External),
+                    "invalid write effect"
+                );
+                let block = Block {
+                    node: node.clone(),
+                    descriptor: item.clone(),
+                    access: access.clone(),
+                    kind,
+                    name: name.into(),
+                    version: cfg.version.clone(),
+                    effect,
+                };
+                self.0
+                    .pieces
+                    .entry((cfg.name.clone(), cfg.version.clone()))
+                    .or_insert_with(|| block.clone());
+                if kind == "action" {
+                    self = self.action(&cfg.name, &cfg.version, name, block)?;
+                } else {
+                    let key = (cfg.name.clone(), cfg.version.clone(), name.into());
+                    ensure!(
+                        self.0.piece_triggers.insert(key, block).is_none(),
+                        "duplicate piece trigger"
+                    );
+                }
+            }
+        }
+        for name in cfg.effects.keys() {
+            ensure!(
+                self.0
+                    .blocks
+                    .contains_key(&(cfg.name.clone(), cfg.version.clone(), name.clone())),
+                "unknown action effect"
+            );
+        }
+        self.0.workers.push(node);
+        Ok(self)
+    }
+}
+impl crate::Engine {
+    /// One block of each installed piece and version.
+    pub(crate) fn piece_blocks(&self) -> impl Iterator<Item = (&str, &str, &Block)> {
+        self.pieces
+            .iter()
+            .map(|((name, version), block)| (name.as_str(), version.as_str(), block))
+    }
+    pub fn piece_workers(&self) -> impl Iterator<Item = Node> + '_ {
+        self.workers.iter().cloned()
+    }
+}

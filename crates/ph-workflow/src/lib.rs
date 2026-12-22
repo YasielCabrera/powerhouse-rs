@@ -1,0 +1,44 @@
+//! A durable data-flow coordinator. The host registers executable blocks
+//! and scoped connection providers. A definition can only select registered
+//! blocks, never executable paths or environment variables.
+mod blocks;
+mod dag;
+mod dynamic;
+mod engine;
+mod events;
+mod graph;
+mod http;
+mod journal;
+mod links;
+pub mod oauth;
+pub mod pieces;
+mod services;
+mod sources;
+mod subflows;
+mod template;
+mod triggers;
+pub use triggers::{Schedule, WebhookVerification, webhooks};
+mod runtime;
+mod types;
+mod waits;
+pub use anyhow::Result;
+pub use async_trait::async_trait;
+pub use blocks::{
+    Action, Call, Effect, Environment, Failure, NodeAction, Outcome, Secret, Secrets,
+};
+pub use engine::{Builder, Engine, Limits};
+pub use links::{Answer, CreatedWaitpoint, RunResponse, WaitRequest};
+pub use runtime::{RuntimeGraph, RuntimeOptions};
+pub use serde_json::{Value, json};
+pub use services::{File, Files, Services};
+use sha2::{Digest, Sha256};
+pub use template::{condition, resolve};
+pub use types::*;
+
+pub const CORE: &str = "@powerhousedao/piece-core";
+pub(crate) const SUBFLOWS: &str = "@activepieces/piece-subflows";
+fn digest(v: &impl serde::Serialize) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(
+        serde_json_canonicalizer::to_vec(v)?,
+    )))
+}

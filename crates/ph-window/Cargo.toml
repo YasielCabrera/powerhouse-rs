@@ -1,0 +1,25 @@
+[package]
+name = "ph-window"
+version.workspace = true
+edition.workspace = true
+default-run = "ph-window"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ph-identity = {path="../ph-identity"}
+serde_json.workspace = true
+ph-desktop = { path = "../ph-desktop" }
+ph-packages = { path = "../ph-packages" }
+ph-host = { path = "../ph-host" }
+ph-connect = { path = "../ph-connect" }
+clap.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tempfile.workspace = true
+ph-switchboard = { path = "../ph-switchboard", default-features = false }
+
+[package.metadata.powerhouse.desktop]
+binary = "ph-window"
+productName = "Powerhouse Connect"
+identifier = "dev.powerhouse.connect"

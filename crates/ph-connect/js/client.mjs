@@ -1,0 +1,385 @@
+// Compile Connect's production entry as a consumer of independently deployed
+// worker and model packages. Never generate routes or build in the TS tree.
+import { build } from "esbuild";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  copyFileSync,
+  readdirSync,
+  realpathSync,
+} from "node:fs";
+import { resolve, join } from "node:path";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+// All generated assets go into the chosen output directory. The TypeScript
+// checkout supplies the official shell, styles and generic drive explorer.
+export async function buildClient({
+  root,
+  out,
+  common,
+  models,
+  bundled,
+  production = false,
+  localAttachments = false,
+  profileNamespace,
+  capture = false,
+  shell,
+}) {
+  if (!root && !shell)
+    throw Error("Set PH_TS_SOURCE to a prepared read-only Powerhouse checkout");
+  // esbuild canonicalizes file imports, including the /var alias used by
+  // macOS temporary directories for shell archives.
+  const app = realpathSync(shell ?? resolve(root, "apps/connect"));
+  let boundFiles = false;
+  mkdirSync(out, { recursive: true });
+  const entry = join(app, shell ? "connect.js" : "main.tsx");
+  const version = JSON.parse(
+    readFileSync(join(app, shell ? "ph-shell.json" : "package.json")),
+  ).version;
+  if (
+    (capture || shell) &&
+    version !==
+      JSON.parse(
+        readFileSync(
+          "node_modules/@powerhousedao/reactor-browser/package.json",
+        ),
+      ).version
+  )
+    throw Error(
+      "Connect version does not match the installed Reactor browser package",
+    );
+  const pkg = "@powerhousedao/powerhouse-vetra-packages";
+  const generic = shell
+    ? join(shell, "generic.js")
+    : join(
+        root,
+        "packages/powerhouse-vetra-packages/editors/generic-drive-explorer/module.ts",
+      );
+  const result = await build({
+    entryPoints: capture
+      ? { connect: entry, generic }
+      : production
+        ? { main: entry, "dist/browser/document-models/index": models }
+        : [entry],
+    nodePaths: [resolve("node_modules")],
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    jsx: "automatic",
+    outdir: out,
+    minify: true,
+    metafile: true,
+    splitting: true,
+    chunkNames: "chunk-[hash]",
+    assetNames: "asset-[hash]",
+    define: {
+      "process.env.NODE_ENV": '"production"',
+      "import.meta.env": JSON.stringify({
+        MODE: "production",
+        PROD: true,
+        DEV: false,
+        BASE_URL: "/",
+        PH_CONNECT_VERSION: version,
+      }),
+      CONNECT_VERSION: JSON.stringify(version),
+      CONNECT_GIT_SHA: JSON.stringify(
+        production ? "powerhouse-rs" : "ph-rpc-interop",
+      ),
+      CONNECT_PACKAGED_DIST: "true",
+      PH_COMMON_PACKAGE_VERSION: JSON.stringify(version),
+      PH_VETRA_PACKAGE_VERSION: JSON.stringify(version),
+      PH_WORKFLOW_PACKAGE_VERSION: JSON.stringify(version),
+    },
+    loader: {
+      ".woff2": "file",
+      ".woff": "file",
+      ".ttf": "file",
+      ".svg": "file",
+      ".png": "file",
+      ".webp": "file",
+      ".jpg": "file",
+      ".wasm": "binary",
+    },
+    external: [
+      "node:*",
+      "pg",
+      "@electric-sql/pglite-tools/*",
+      "pglite-legacy-02",
+      "pglite-tools-legacy-02/*",
+    ],
+    alias: capture
+      ? {}
+      : {
+          react: resolve(require.resolve("react/package.json"), ".."),
+          "react-dom": resolve(require.resolve("react-dom/package.json"), ".."),
+        },
+    plugins: [
+      {
+        name: "code-first-project",
+        setup(b) {
+          if (localAttachments) {
+            // The stock Connect store installs its HTTP adapter after the
+            // worker handshake. Route that same setter to the active worker
+            // for a replicated site, in source and precompiled shells.
+            b.onResolve(
+              { filter: /^@powerhousedao\/reactor-browser$/ },
+              (args) => {
+                if (
+                  args.namespace !== "file" ||
+                  (args.importer !== join(app, "src/store/reactor.ts") &&
+                    !(shell && args.importer.startsWith(join(app, "/"))))
+                )
+                  return;
+                boundFiles = true;
+                return { path: "file-store", namespace: "project" };
+              },
+            );
+            b.onResolve({ filter: /^ph-worker:files$/ }, () => ({
+              path: "file-store",
+              namespace: "project",
+            }));
+            b.onLoad({ filter: /^file-store$/, namespace: "project" }, () => ({
+              resolveDir: resolve("crates/ph-connect-worker/js"),
+              contents: `
+                import {setAttachmentService as set} from "@powerhousedao/reactor-browser";
+                export * from "@powerhousedao/reactor-browser";
+                let files;
+                export function bindWorkerFiles(value){files=value;set(files)}
+                export function setAttachmentService(value){set(files??value)}
+              `,
+            }));
+          }
+          if (capture) {
+            b.onResolve({ filter: /^@renown\/sdk$/ }, (args) =>
+              args.importer === join(app, "src/store/reactor.ts")
+                ? { path: "ph-shell:identity", external: true }
+                : undefined,
+            );
+            b.onResolve(
+              { filter: /^@powerhousedao\/reactor-browser\/rpc$/ },
+              (args) =>
+                args.importer === join(app, "src/reactor-worker-client.ts")
+                  ? { path: "ph-shell:rpc", external: true }
+                  : undefined,
+            );
+            // Leave the singleton runtime and project definitions for the
+            // final build. In particular all editor hooks must share React.
+            b.onResolve(
+              {
+                filter:
+                  /^(react|react-dom|@renown\/sdk$|@powerhousedao\/(reactor|reactor-browser|reactor-attachments|shared|powerhouse-vetra-packages)|document-model|ph-bundled-packages-virtual)(\/|$)/,
+              },
+              ({ path, kind }) =>
+                kind === "require-call"
+                  ? { path, namespace: "shell-require" }
+                  : { path, external: true },
+            );
+            // A browser has no dynamic require. Keep the CJS wrapper in
+            // this pass and let the final pass resolve its static import.
+            b.onLoad(
+              { filter: /.*/, namespace: "shell-require" },
+              ({ path }) => ({
+                contents: /^react(-dom)?(\/|$)/.test(path)
+                  ? `import lib from ${JSON.stringify(path)};module.exports=lib;`
+                  : `import * as lib from ${JSON.stringify(path)};module.exports=lib;`,
+              }),
+            );
+          }
+          if (shell) {
+            b.onResolve({ filter: /^ph-shell:(identity|rpc)$/ }, (args) => {
+              const identity = args.path === "ph-shell:identity";
+              if (identity && profileNamespace)
+                return { path: "renown-profile", namespace: "project" };
+              if (!identity && (localAttachments || profileNamespace))
+                return { path: "local-files", namespace: "project" };
+              return b.resolve(
+                identity ? "@renown/sdk" : "@powerhousedao/reactor-browser/rpc",
+                {
+                  kind: args.kind,
+                  resolveDir: resolve("."),
+                },
+              );
+            });
+          }
+          if (profileNamespace) {
+            b.onResolve({ filter: /^@renown\/sdk$/ }, (args) =>
+              args.importer === join(app, "src/store/reactor.ts")
+                ? { path: "renown-profile", namespace: "project" }
+                : undefined,
+            );
+            b.onLoad(
+              { filter: /^renown-profile$/, namespace: "project" },
+              () => ({
+                resolveDir: resolve("crates/ph-connect/js"),
+                contents: `
+              export {RenownBuilder,RenownCryptoBuilder} from "./signer.mjs";
+              import {storage} from "./signer.mjs";
+              export const BrowserKeyStorage=storage(${JSON.stringify(profileNamespace)});
+              `,
+              }),
+            );
+          }
+          if (bundled) {
+            // Connect rehydrates its package list during init, before
+            // registering bundled entries. Make sealed packages available
+            // at that point too, without ever resolving them through a CDN.
+            b.onResolve({ filter: /^\.\.\/package-manager\.js$/ }, (args) =>
+              args.importer === join(app, "src/store/reactor.ts")
+                ? { path: "local-packages", namespace: "project" }
+                : undefined,
+            );
+            b.onLoad(
+              { filter: /^local-packages$/, namespace: "project" },
+              () => ({
+                resolveDir: join(app, "src"),
+                contents: `
+                import {BrowserPackageManager as Manager} from "./package-manager.ts";
+                import register from ${JSON.stringify(bundled)};
+                export class BrowserPackageManager extends Manager {
+                  async init(...args) { register(this); await super.init(...args); }
+                }
+              `,
+              }),
+            );
+          }
+          if (localAttachments || profileNamespace) {
+            // Use the tab's authenticated RPC session, with its existing
+            // version handshake, identity, cancellation and idle handling.
+            b.onResolve(
+              { filter: /^@powerhousedao\/reactor-browser\/rpc$/ },
+              (args) =>
+                args.importer === join(app, "src/reactor-worker-client.ts")
+                  ? { path: "local-files", namespace: "project" }
+                  : undefined,
+            );
+            b.onLoad({ filter: /^local-files$/, namespace: "project" }, () => ({
+              resolveDir: resolve("crates/ph-connect-worker/js"),
+              contents: `
+                import {connectReactorClient as connect} from "@powerhousedao/reactor-browser/rpc";
+                ${localAttachments ? 'import {bindWorkerFiles} from "ph-worker:files";' : ""}
+                import {localAttachmentService} from "./attachments.mjs";
+                export * from "@powerhousedao/reactor-browser/rpc";
+                ${profileNamespace ? 'import {rejected} from "../../ph-connect/js/signer.mjs";' : ""}
+                export function connectReactorClient(router,hello,reload,...args){
+                  const client=connect(router,hello,${profileNamespace ? '(reason,...more)=>reason==="identity rejected"?rejected():reload(reason,...more)' : "reload"},...args);
+                  ${localAttachments ? "bindWorkerFiles(localAttachmentService(router));" : ""}
+                  return client;
+                }
+              `,
+            }));
+          }
+          b.onResolve({ filter: /^node:(crypto|worker_threads)$/ }, (args) => ({
+            path: args.path,
+            namespace: "web",
+          }));
+          b.onLoad({ filter: /.*/, namespace: "web" }, ({ path }) => ({
+            contents:
+              path === "node:crypto"
+                ? "export const randomUUID=()=>globalThis.crypto.randomUUID()"
+                : "export class Worker{constructor(){throw Error('Node worker pool unavailable')}}",
+          }));
+          b.onResolve(
+            {
+              filter: /^@powerhousedao\/powerhouse-vetra-packages(\/editors)?$/,
+            },
+            ({ path }) => ({ path: path === pkg ? common : generic }),
+          );
+          b.onResolve(
+            {
+              filter: /^@powerhousedao\/reactor-browser\/base-document-models$/,
+            },
+            () => ({ path: models }),
+          );
+          b.onResolve({ filter: /^ph-bundled-packages-virtual$/ }, () =>
+            bundled
+              ? { path: bundled }
+              : {
+                  path: "register",
+                  namespace: "project",
+                },
+          );
+          b.onLoad({ filter: /^register$/, namespace: "project" }, () => ({
+            contents: "export default function register(){}",
+          }));
+          b.onResolve(
+            { filter: /^@powerhousedao\/(vetra|workflow)$/ },
+            (args) => ({ path: args.path, namespace: "disabled" }),
+          );
+          b.onLoad({ filter: /.*/, namespace: "disabled" }, () => ({
+            contents:
+              "throw new Error('This package was not selected for this project');export const manifest=undefined;",
+          }));
+          b.onResolve(
+            {
+              filter:
+                /^(@powerhousedao\/(reactor|reactor-browser|reactor-attachments|shared)|document-model)(\/|$)/,
+            },
+            (args) => {
+              if (args.pluginData?.pinned) return;
+              return b.resolve(args.path, {
+                kind: args.kind,
+                resolveDir: resolve("."),
+                pluginData: { pinned: true },
+              });
+            },
+          );
+        },
+      },
+    ],
+  });
+  const imports = Object.values(result.metafile.outputs)
+    .flatMap((output) => output.imports)
+    .filter((i) => i.external);
+  const required = imports.filter((i) => i.kind === "import-statement");
+  if (!capture && required.length)
+    throw Error(
+      "Unbundled static dependencies " +
+        [...new Set(required.map((i) => i.path))].join(", "),
+    );
+  if (process.env.PH_DEBUG_BROWSER)
+    console.log("Optional imports", [...new Set(imports.map((i) => i.path))]);
+  if (localAttachments && !boundFiles)
+    throw Error(
+      "Unable to bind the Connect file service to the selected worker",
+    );
+  if (shell) {
+    for (const name of readdirSync(shell)) {
+      if (
+        name.startsWith("asset-") ||
+        ["style.css", "NOTICE.txt", "LICENSE.txt"].includes(name)
+      )
+        copyFileSync(join(shell, name), join(out, name));
+    }
+    const styles = ["connect.css", "generic.css"].filter((name) =>
+      readdirSync(shell).includes(name),
+    );
+    const main = join(out, "main.css");
+    const css = styles.map((name) => readFileSync(join(shell, name), "utf8"));
+    if (readdirSync(out).includes("main.css"))
+      css.push(readFileSync(main, "utf8"));
+    writeFileSync(main, css.join("\n"));
+    copyFileSync(join(shell, "template.html"), join(out, "index.html"));
+    return;
+  }
+  copyFileSync(join(app, "dist/style.css"), join(out, "style.css"));
+  let html = readFileSync(join(app, "index.html"), "utf8")
+    .replace("%BASE_URL%icon.ico", "data:,")
+    .replace("/main.tsx", "/main.js")
+    .replace("</head>", '<link rel="stylesheet" href="/main.css"/></head>');
+  if (production)
+    html = html
+      .replace("/main.js", "/bootstrap.js")
+      .replace(
+        "</head>",
+        '<link rel="manifest" href="/manifest.webmanifest"/></head>',
+      );
+  writeFileSync(join(out, capture ? "template.html" : "index.html"), html);
+  console.log(
+    "Connect",
+    version,
+    Object.keys(result.metafile.inputs).length,
+    "inputs",
+  );
+}
