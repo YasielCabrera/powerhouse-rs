@@ -1,5 +1,5 @@
 use crate::{Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use ph_store::{Commit, StoreError};
 use ph_wire::{DocumentKey, protocols};
 use serde_json::json;
@@ -25,9 +25,11 @@ pub fn ordered(envelopes: &[Envelope]) -> Result<Vec<usize>> {
     let mut ready = VecDeque::new();
     for (idx, envelope) in envelopes.iter().enumerate() {
         for dep in envelope.depends_on.iter().flatten() {
-            let parent = *keys
-                .get(dep.as_str())
-                .context("missing envelope dependency")?;
+            // A job of an earlier page is already processed. TypeScript still
+            // names it when a history does not fit in one page.
+            let Some(&parent) = keys.get(dep.as_str()) else {
+                continue;
+            };
             counts[idx] += 1;
             children[parent].push(idx);
         }

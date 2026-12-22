@@ -245,7 +245,10 @@ async fn structural_page_faults_do_not_advance_the_ack() -> Result<()> {
     let mut cyclic = page.envelopes.clone();
     cyclic[0].depends_on = Some(vec![cyclic[0].key.clone().unwrap()]);
     assert!(local.receive(Role::Request, "p1", &cyclic).await.is_err());
-    let receipt = local.receive(Role::Request, "p1", &page.envelopes).await?;
+    // A TypeScript peer names a job that it sent in an earlier page.
+    let mut later = page.envelopes.clone();
+    later[0].depends_on = Some(vec!["earlier page".into()]);
+    let receipt = local.receive(Role::Request, "p1", &later).await?;
     assert_eq!(receipt.applied, 3);
     let progress = local.load(Role::Request, "p1").await?.progress;
     assert_eq!(
