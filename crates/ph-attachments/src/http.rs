@@ -9,8 +9,8 @@ use axum::{
     routing::{get, post},
 };
 use futures::TryStreamExt;
-use ph_api::{Host, Identity};
-use ph_sdk::{DocumentKey, Subject};
+use ph_api::{Host, Identity, RequestContext};
+use ph_sdk::{DocumentKey, Fault, Subject};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -72,6 +72,14 @@ impl Routes {
         let identity = self.identity(headers).await?;
         ensure!(identity.claims().is_some(), Error::Unauthenticated);
         Ok(identity.subject())
+    }
+    /// Only somebody who can add a reference to a document may store files.
+    async fn contributor(&self, headers: &HeaderMap) -> Result<Subject> {
+        let identity = self.identity(headers).await?;
+        ensure!(identity.claims().is_some(), Error::Unauthenticated);
+        let subject = identity.subject();
+        require_contributor(&self.host.request(identity))?;
+        Ok(subject)
     }
     async fn grant(
         &self,
@@ -150,6 +158,13 @@ impl Routes {
         Ok(url)
     }
 }
+pub(crate) fn require_contributor(ctx: &RequestContext) -> Result<()> {
+    ensure!(
+        ctx.can_contribute()?,
+        Fault::FORBIDDEN.because("this account cannot create or change a document")
+    );
+    Ok(())
+}
 pub fn router(config: Routes) -> Router {
     Router::new()
         .route("/attachments/reservations", post(reserve))
@@ -189,7 +204,16 @@ impl IntoResponse for Failure {
                 429,
                 json!({"error":"Too many open reservations","limit":limit}),
             ),
+            Some(Error::StorageFull { of_account, limit }) => {
+                let whose = if *of_account { "account" } else { "server" };
+                let error = "No room for attachments";
+                (507, json!({"error":error,"limit":limit,"of":whose}))
+            }
             Some(Error::TooLarge) => (413, json!({"error":"Upload too large"})),
+            None if Fault::FORBIDDEN.caused(&self.0) => (
+                403,
+                json!({"error":Fault::of(&self.0).and_then(Fault::detail)}),
+            ),
             None => (500, json!({"error":"Internal error"})),
         };
         (
@@ -205,7 +229,7 @@ async fn reserve(
     headers: HeaderMap,
     body: std::result::Result<Json<Options>, axum::extract::rejection::JsonRejection>,
 ) -> Reply {
-    let subject = c.writer(&headers).await?;
+    let subject = c.contributor(&headers).await?;
     let Json(mut opts) = body.map_err(|_| Error::Invalid)?;
     if let Some(claim) = &mut opts.client_hash {
         claim.make_ascii_lowercase()
@@ -237,7 +261,7 @@ async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Reply {
-    let user = c.writer(&headers).await?;
+    let user = c.contributor(&headers).await?;
     if c.service.uses_direct_uploads() {
         return Err(Error::Invalid.into());
     }

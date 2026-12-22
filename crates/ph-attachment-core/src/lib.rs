@@ -26,6 +26,8 @@ pub enum Error {
     Unauthenticated,
     #[error("too many open reservations, at most {0} for one account")]
     TooManyReservations(usize),
+    #[error("no room for attachments, at most {limit} bytes {}", if *.of_account { "for one account" } else { "on this server" })]
+    StorageFull { of_account: bool, limit: u64 },
     #[error("forbidden")]
     Forbidden,
 }

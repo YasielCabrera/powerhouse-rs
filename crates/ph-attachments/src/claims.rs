@@ -24,6 +24,9 @@ const TRIES: usize = 64;
 #[derive(Serialize, Deserialize)]
 struct Claim {
     expires: String,
+    /// The size of an upload that goes directly to the bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<u64>,
 }
 
 /// Every key of an account belongs to it, so an address counts and a key only
@@ -51,7 +54,9 @@ impl Pending {
     }
     fn claim(&self, batch: &mut Commit) {
         let expires = self.reservation.expires_at_utc.clone();
-        let claim = json!(Claim { expires });
+        let direct = self.reservation.options.size_bytes;
+        let direct = direct.filter(|_| self.direct);
+        let claim = json!(Claim { expires, direct });
         for key in self.claims() {
             batch.put(CLAIMS, key, claim.clone());
         }
@@ -98,18 +103,41 @@ impl Service {
     }
     /// Counts up to `limit`.
     async fn open_reservations(&self, account: &str, limit: usize) -> Result<usize> {
+        let mut open = 0;
+        self.open_claims(account, |_| {
+            open += 1;
+            open < limit
+        })
+        .await?;
+        Ok(open)
+    }
+    /// The size of all open uploads of an account that go to the bucket.
+    pub(crate) async fn announced_bytes(&self, user: &Subject) -> Result<u64> {
+        self.claim_earlier().await?;
+        let mut bytes = 0u64;
+        self.open_claims(&account(user), |claim| {
+            bytes = bytes.saturating_add(claim.direct.unwrap_or(0));
+            true
+        })
+        .await?;
+        Ok(bytes)
+    }
+    /// Reads the open claims of an account until `each` has enough.
+    async fn open_claims(&self, account: &str, mut each: impl FnMut(&Claim) -> bool) -> Result<()> {
         let store = self.reactor.store();
         let now = store.now_ms().await? as i64;
         let prefix = format!("account/{account}/");
-        let (mut open, mut after) = (0, None::<String>);
+        let mut after = None::<String>;
         loop {
             let page = store.scan(CLAIMS, &prefix, after.as_deref(), PAGE).await?;
             for row in &page {
                 let claim: Claim = serde_json::from_value(row.value.clone())?;
-                open += usize::from(parse_millis(&claim.expires)? > now);
+                if parse_millis(&claim.expires)? > now && !each(&claim) {
+                    return Ok(());
+                }
             }
-            if open >= limit || page.len() < PAGE as usize {
-                return Ok(open);
+            if page.len() < PAGE as usize {
+                return Ok(());
             }
             after = page.last().map(|row| row.key.clone());
         }
@@ -284,5 +312,39 @@ impl Pending {
             last_accessed_at_utc: r.created_at_utc.clone(),
             expires_at_utc: Some(r.expires_at_utc.clone()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Options;
+    use ph_sdk::{Reactor, Registry};
+
+    #[tokio::test]
+    async fn announced_uploads_to_a_bucket_count_for_their_account() -> Result<()> {
+        let mut service = Service::memory(Reactor::memory(Registry::new())?);
+        service.max_account_bytes = 10;
+        let user = |name: &str| Subject {
+            address: Some(name.into()),
+            key: None,
+        };
+        let reserve = async |name: &str, text: &str| {
+            let options = Options::new("note.txt", "text/plain");
+            let options = options.hash_first(&hash(text.as_bytes()), 6);
+            service
+                .reserve_inner(&user(name), options, true, true)
+                .await
+        };
+        let first = reserve("0xa", "first").await?;
+        let refused = reserve("0xa", "second").await.unwrap_err();
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(Error::StorageFull { .. })
+        ));
+        reserve("0xb", "second").await?;
+        service.cancel(&user("0xa"), &first.reservation_id).await?;
+        reserve("0xa", "second").await?;
+        Ok(())
     }
 }

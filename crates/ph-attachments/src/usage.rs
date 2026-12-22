@@ -1,0 +1,254 @@
+//! Limits for the bytes of one account and of the whole store. A file counts
+//! for the account that stored it first. The sums change in the same commit as
+//! the metadata, so servers that share a store cannot exceed a limit together.
+use crate::{Error, HEADER, Header, OWNERS, Service, Status, claims::account};
+use anyhow::{Context, Result};
+use ph_sdk::Subject;
+use ph_store::Commit;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+};
+
+const USAGE: &str = "attachments.usage";
+const TOTAL: &str = "total";
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Sum {
+    bytes: u64,
+}
+#[derive(Serialize, Deserialize)]
+struct Owner {
+    account: String,
+}
+/// The bytes that uploads to this process have written so far.
+pub(crate) type Uploading = Arc<Mutex<HashMap<String, u64>>>;
+
+/// The room that one upload may use. The other uploads to this process count
+/// from their first byte, so that they cannot fill a disk together.
+pub(crate) struct Room {
+    uploading: Uploading,
+    limits: Vec<(String, u64, u64)>,
+    taken: u64,
+}
+impl Room {
+    pub fn take(&mut self, bytes: u64) -> Result<()> {
+        if self.limits.is_empty() {
+            return Ok(());
+        }
+        let mut uploading = self.uploading.lock().unwrap_or_else(|e| e.into_inner());
+        self.taken += bytes;
+        for (key, _, _) in &self.limits {
+            *uploading.entry(key.clone()).or_default() += bytes;
+        }
+        for (key, limit, used) in &self.limits {
+            if used.saturating_add(uploading[key]) > *limit {
+                return Err(full(key, *limit));
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut uploading = self.uploading.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, _, _) in &self.limits {
+            if let Some(bytes) = uploading.get_mut(key) {
+                *bytes -= self.taken;
+                if *bytes == 0 {
+                    uploading.remove(key);
+                }
+            }
+        }
+    }
+}
+fn full(key: &str, limit: u64) -> anyhow::Error {
+    let of_account = key != TOTAL;
+    Error::StorageFull { of_account, limit }.into()
+}
+fn key(account: &str) -> String {
+    format!("account/{account}")
+}
+
+impl Service {
+    pub(crate) fn counts_bytes(&self) -> bool {
+        self.max_account_bytes > 0 || self.max_total_bytes > 0
+    }
+    /// The limits that apply to an account. The server's own account stores
+    /// the files that peers sent, so only the total limits it.
+    fn byte_limits(&self, user: &Subject) -> Vec<(String, u64)> {
+        let mut limits = vec![];
+        if self.max_account_bytes > 0 && *user != self.reactor.subject() {
+            limits.push((key(&account(user)), self.max_account_bytes));
+        }
+        if self.max_total_bytes > 0 {
+            limits.push((TOTAL.into(), self.max_total_bytes));
+        }
+        limits
+    }
+    pub(crate) async fn room(&self, user: &Subject) -> Result<Room> {
+        let mut limits = vec![];
+        for (key, limit) in self.byte_limits(user) {
+            self.count_earlier().await?;
+            let used = self.sum(&key).await?.1.bytes;
+            if used >= limit {
+                return Err(full(&key, limit));
+            }
+            limits.push((key, limit, used));
+        }
+        Ok(Room {
+            uploading: self.uploading.clone(),
+            limits,
+            taken: 0,
+        })
+    }
+    async fn sum(&self, key: &str) -> Result<(u64, Sum)> {
+        let record = self.reactor.store().get(USAGE, key).await?;
+        let sum = record.value.map(serde_json::from_value).transpose()?;
+        Ok((record.revision, sum.unwrap_or_default()))
+    }
+    /// Count a file that becomes available for its account.
+    pub(crate) async fn count(
+        &self,
+        batch: &mut Commit,
+        user: &Subject,
+        header: &Header,
+    ) -> Result<()> {
+        let account = account(user);
+        batch.put(OWNERS, &header.hash, json!({"account":account}));
+        if !self.counts_bytes() {
+            return Ok(());
+        }
+        let limits: BTreeMap<_, _> = self.byte_limits(user).into_iter().collect();
+        let bytes = header.size_bytes;
+        for (key, sum) in self
+            .add(batch, Some(&account), |sum| sum.saturating_add(bytes))
+            .await?
+        {
+            if let Some(limit) = limits.get(&key).filter(|limit| sum > **limit) {
+                return Err(full(&key, *limit));
+            }
+        }
+        Ok(())
+    }
+    /// Count a file for its earlier account, also above a limit.
+    pub(crate) async fn recover(&self, batch: &mut Commit, header: &Header) -> Result<()> {
+        self.change(batch, header, |sum| sum.saturating_add(header.size_bytes))
+            .await
+    }
+    /// Take a file that is no longer available out of the sums.
+    pub(crate) async fn discount(&self, batch: &mut Commit, header: &Header) -> Result<()> {
+        self.change(batch, header, |sum| sum.saturating_sub(header.size_bytes))
+            .await
+    }
+    async fn change(
+        &self,
+        batch: &mut Commit,
+        header: &Header,
+        change: impl Fn(u64) -> u64,
+    ) -> Result<()> {
+        if !self.counts_bytes() {
+            return Ok(());
+        }
+        let owner = self.reactor.store().get(OWNERS, &header.hash).await?.value;
+        let owner: Option<Owner> = owner.map(serde_json::from_value).transpose()?;
+        let account = owner.as_ref().map(|owner| owner.account.as_str());
+        self.add(batch, account, change).await?;
+        Ok(())
+    }
+    async fn add(
+        &self,
+        batch: &mut Commit,
+        account: Option<&str>,
+        change: impl Fn(u64) -> u64,
+    ) -> Result<Vec<(String, u64)>> {
+        self.count_earlier().await?;
+        let mut sums = vec![];
+        for key in account.map(key).into_iter().chain([TOTAL.to_owned()]) {
+            let (revision, sum) = self.sum(&key).await?;
+            let bytes = change(sum.bytes);
+            batch
+                .guard(USAGE, &key, revision)
+                .put(USAGE, &key, json!(Sum { bytes }));
+            sums.push((key, bytes));
+        }
+        Ok(sums)
+    }
+    /// Count all files once in each process. Earlier versions, imports and
+    /// servers without these limits do not keep the sums.
+    async fn count_earlier(&self) -> Result<()> {
+        let count = async {
+            for _ in 0..16 {
+                if self.recount().await? {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("attachment store busy")
+        };
+        self.counted.get_or_try_init(|| count).await?;
+        Ok(())
+    }
+    /// False if a file was stored or removed meanwhile.
+    async fn recount(&self) -> Result<bool> {
+        let store = self.reactor.store();
+        let revision = store.get(USAGE, TOTAL).await?.revision;
+        let mut before = BTreeMap::new();
+        let mut after = None::<String>;
+        loop {
+            let page = store.scan(USAGE, "account/", after.as_deref(), 512).await?;
+            after = page.last().map(|row| row.key.clone());
+            let done = page.len() < 512;
+            before.extend(page.into_iter().map(|row| (row.key, row.revision)));
+            if done {
+                break;
+            }
+        }
+        let mut sums = BTreeMap::<String, Sum>::new();
+        let mut after = None::<String>;
+        loop {
+            let page = store.scan(HEADER, "", after.as_deref(), 512).await?;
+            let hashes: Vec<_> = page.iter().map(|row| row.key.as_str()).collect();
+            let owners = store.lookup(OWNERS, &hashes).await?;
+            let mut owners: BTreeMap<_, _> =
+                owners.into_iter().map(|row| (row.key, row.value)).collect();
+            for row in &page {
+                let header: Header = serde_json::from_value(row.value.clone())?;
+                if header.status != Status::Available {
+                    continue;
+                }
+                sums.entry(TOTAL.into()).or_default().bytes += header.size_bytes;
+                if let Some(owner) = owners.remove(&row.key) {
+                    let owner: Owner = serde_json::from_value(owner)?;
+                    sums.entry(key(&owner.account)).or_default().bytes += header.size_bytes;
+                }
+            }
+            if page.len() < 512 {
+                break;
+            }
+            after = page.last().map(|row| row.key.clone());
+        }
+        let mut batch = Commit::default();
+        let total = sums.remove(TOTAL).unwrap_or_default();
+        batch
+            .guard(USAGE, TOTAL, revision)
+            .put(USAGE, TOTAL, json!(total));
+        for (key, revision) in before {
+            batch.guard(USAGE, &key, revision);
+            if !sums.contains_key(&key) {
+                batch.delete(USAGE, &key);
+            }
+        }
+        for (key, sum) in sums {
+            batch.put(USAGE, key, json!(sum));
+        }
+        match store.commit(batch).await {
+            Err(error) if error.is_conflict() => Ok(false),
+            result => {
+                result.context("could not count the attachments")?;
+                Ok(true)
+            }
+        }
+    }
+}

@@ -1,8 +1,9 @@
 use anyhow::Result;
+use futures::FutureExt;
 use ph_extensions::{CancellationToken, Task, async_trait};
 use ph_runtime::PeerSession;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::MissedTickBehavior};
 
 /// Finishes what an outage of the store interrupted.
 pub(crate) struct Resume {
@@ -53,8 +54,22 @@ impl Task for Sweeper {
         "powerhouse/attachments"
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
+        let mut unused = tokio::time::interval(Duration::from_secs(60 * 60));
+        unused.set_missed_tick_behavior(MissedTickBehavior::Delay);
         while !stop.is_cancelled() {
             self.0.sweep().await?;
+            if unused.tick().now_or_never().is_some() {
+                let removal = self.0.remove_unused();
+                match stop.run_until_cancelled(removal).await {
+                    Some(Err(error)) => {
+                        tracing::warn!("unused attachments were not removed: {error:#}");
+                    }
+                    Some(Ok(Some(_))) => {}
+                    // Files can be closed until that removal ends.
+                    Some(Ok(None)) => unused.reset_immediately(),
+                    None => break,
+                }
+            }
             tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(60))=>{}}
         }
         Ok(())

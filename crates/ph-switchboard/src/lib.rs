@@ -1077,6 +1077,9 @@ impl Attachments {
         service.max_bytes = a.max_bytes;
         service.ttl_seconds = a.reservation_ttl_seconds;
         service.max_open_reservations = a.max_open_reservations;
+        service.max_account_bytes = a.max_account_bytes;
+        service.max_total_bytes = a.max_total_bytes;
+        service.unused_days = a.unused_days;
         Ok(service)
     }
 }
@@ -1219,7 +1222,8 @@ pub struct Switchboard {
 }
 impl Switchboard {
     pub async fn start(config: Config) -> Result<Self> {
-        Builder::new(config).start().await
+        // This future is too large for the stack of its caller.
+        Box::pin(Builder::new(config).start()).await
     }
     pub fn address(&self) -> SocketAddr {
         self.server.address

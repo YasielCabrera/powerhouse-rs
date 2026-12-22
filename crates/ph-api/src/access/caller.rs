@@ -70,6 +70,12 @@ impl RequestContext {
         let user = self.subject.address.as_deref();
         Ok(json!({"supremeAdmin":auth.is_supreme_admin(user),"canCreate":auth.can_create(user)}))
     }
+    /// Whether the caller can create a document or change at least one. Every
+    /// policy that lets an account change a document also lets it create one,
+    /// so this does not read the grants.
+    pub fn can_contribute(&self) -> Result<bool> {
+        Ok(self.caller_access()?["canCreate"] == true)
+    }
     /// Whether the caller has the right on a document, by its canonical id.
     pub async fn authorize(&self, id: &str, right: Right<'_>) -> Result<bool> {
         Ok(!self.permitted(vec![id.to_owned()], right).await?.is_empty())

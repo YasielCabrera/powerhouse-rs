@@ -133,20 +133,21 @@ impl Service {
         let store = self.reactor.store();
         // Some S3-compatible providers do not enforce the checksum header.
         // A bad upload must not keep other reservations from being settled.
+        let refuse = async || {
+            let mut batch = Commit::default();
+            batch.guard(RESERVATION, id, revision);
+            pending.remove(&mut batch);
+            if let Err(e) = store.commit(batch).await
+                && !e.is_conflict()
+            {
+                return Err(e.into());
+            }
+            let _ = self.objects.delete(&path).await;
+            Ok(None)
+        };
         match self.store_verified(&header, object).await {
             Ok(()) => {}
-            Err(e) if e.is::<archive::IntegrityError>() => {
-                let mut batch = Commit::default();
-                batch.guard(RESERVATION, id, revision);
-                pending.remove(&mut batch);
-                if let Err(e) = store.commit(batch).await
-                    && !e.is_conflict()
-                {
-                    return Err(e.into());
-                }
-                let _ = self.objects.delete(&path).await;
-                return Ok(None);
-            }
+            Err(e) if e.is::<archive::IntegrityError>() => return refuse().await,
             Err(e) => return Err(e),
         }
         let result = match self.publish(pending, revision, header).await {
@@ -157,6 +158,9 @@ impl Service {
                 .value
                 .map(serde_json::from_value)
                 .transpose()?,
+            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::StorageFull { .. })) => {
+                return refuse().await;
+            }
             Err(e) => return Err(e),
         };
         let _ = self.objects.delete(&path).await;
