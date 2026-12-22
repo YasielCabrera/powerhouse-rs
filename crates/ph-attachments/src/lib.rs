@@ -2,6 +2,8 @@
 //! and content-addressed storage. A hash identifies bytes, never a read grant.
 mod archive;
 pub use archive::is_unusable;
+mod folder;
+pub use folder::{create_private, is_open_to_others, open_folder_warning};
 mod http;
 mod packages;
 pub use packages::{PackageAttachments, Streams};
@@ -89,7 +91,14 @@ impl Service {
         Self::new(reactor, Arc::new(InMemory::new()))
     }
     pub fn filesystem(reactor: Reactor, directory: impl AsRef<std::path::Path>) -> Result<Self> {
-        std::fs::create_dir_all(&directory)?;
+        let directory = directory.as_ref();
+        if directory.is_dir() {
+            if is_open_to_others(directory) {
+                tracing::warn!("{}", open_folder_warning(directory));
+            }
+        } else {
+            create_private(directory)?;
+        }
         Ok(Self::new(
             reactor,
             Arc::new(LocalFileSystem::new_with_prefix(directory)?),
