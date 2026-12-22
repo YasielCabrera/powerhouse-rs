@@ -35,7 +35,7 @@ for (const key of Object.keys(env)) {
 }
 const cli = (root, ...args) =>
   JSON.parse(
-    execFileSync("target/debug/ph-rs", [...profile(root, args[0]), ...args], {
+    execFileSync("target/debug/ph-rs", [...profile(root, args), ...args], {
       env: shellEnv(args),
       stdio: ["pipe", "pipe", "pipe"],
       input: args.includes("--password-stdin")
@@ -66,8 +66,10 @@ function shellEnv(args) {
   };
 }
 // These commands do not open a data directory.
-const profile = (root, command) =>
-  ["connect", "host"].includes(command) ? [] : ["--data-dir", root];
+const profile = (root, args) =>
+  ["connect", "host", "package"].some((command) => args.includes(command))
+    ? []
+    : ["--data-dir", root];
 const ph = (...args) => cli(store, ...args);
 let server, done, context, page, origin, inventory, authority;
 async function start(path = authority) {
