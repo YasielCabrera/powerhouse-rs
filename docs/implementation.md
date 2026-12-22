@@ -59,7 +59,7 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.keyframe` | State, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
 | `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 
-An edit in the `global` or `local` scope continues from the checkpoint in the head. A late action, an undo, a change in another scope, a group, a document that refers to one and a document with a model upgrade need a replay of the complete log.
+An edit in the `global` or `local` scope continues from the checkpoint in the head, also after a model upgrade and in a group. A late action, an undo, a change in another scope and a document that refers to a group need a replay of the complete log.
 
 A batch is a dependency graph of individual jobs. A job can touch several targets, for example creating a document and linking it to a parent. Do not assume that every sibling in a batch rolls back with a failed job. Check all receipts, including blocked descendants. The [scheduler tests](../crates/ph-reactor/tests/scheduler.rs) and [cross-target tests](../crates/ph-reactor/tests/targets.rs) exercise these cases.
 

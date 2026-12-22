@@ -464,7 +464,7 @@ impl<'a> Replay<'a> {
     }
 }
 
-fn is_migration(a: &Action) -> bool {
+pub(crate) fn is_migration(a: &Action) -> bool {
     a.scope == DOCUMENT
         && a.kind == "UPGRADE_DOCUMENT"
         && a.input["fromVersion"].as_u64().is_some_and(|v| v > 0)
