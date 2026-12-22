@@ -96,13 +96,21 @@ impl Drive {
         name: &str,
         parent: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
+        let id = uuid::Uuid::now_v7().to_string();
+        self.mkdir_as(&id, name, parent).await
+    }
+    pub(crate) async fn mkdir_as(
+        &self,
+        id: &str,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Node, WriteSet)> {
         self.parent(parent).await?;
         ensure!(!name.trim().is_empty(), "missing folder name");
-        let id = uuid::Uuid::now_v7().to_string();
         let h = self
-            .commit(vec![self.records().await?.mkdir(&id, name, parent)])
+            .commit(vec![self.records().await?.mkdir(id, name, parent)])
             .await?;
-        Ok((self.node(&id).await?, h.into()))
+        Ok((self.node(id).await?, h.into()))
     }
     pub async fn add(&self, child: &Document, parent: Option<&str>) -> Result<Node> {
         Ok(self.add_with_receipt(child, parent).await?.0)

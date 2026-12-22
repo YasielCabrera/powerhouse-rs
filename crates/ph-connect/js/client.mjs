@@ -23,6 +23,8 @@ export async function buildClient({
   bundled,
   production = false,
   localAttachments = false,
+  // The worker of the site can offer the documents of a TypeScript store.
+  typescriptStore = false,
   profileNamespace,
   capture = false,
   shell,
@@ -261,11 +263,13 @@ export async function buildClient({
                 ${localAttachments ? 'import {bindWorkerFiles} from "ph-worker:files";' : ""}
                 import {localAttachmentService} from "./attachments.mjs";
                 import {guard} from "../../ph-connect/js/recovery.mjs";
+                ${typescriptStore ? 'import {offerCopy} from "../../ph-connect/js/copy.mjs";' : ""}
                 export * from "@powerhousedao/reactor-browser/rpc";
                 ${profileNamespace ? 'import {rejected} from "../../ph-connect/js/signer.mjs";' : "const rejected=undefined;"}
                 export function connectReactorClient(router,hello,reload,...args){
                   const client=connect(router,hello,guard(router,reload,rejected),...args);
                   ${localAttachments ? "bindWorkerFiles(localAttachmentService(router));" : ""}
+                  ${typescriptStore ? "offerCopy(router);" : ""}
                   return client;
                 }
               `,

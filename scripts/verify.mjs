@@ -456,6 +456,13 @@ if (profiles.has("browser")) {
       ["crates/ph-connect/tests/recovery.mjs"],
       { PH_BROWSER: browser },
     );
+    for (const part of ["moves", "interrupted", "declined"])
+      add(
+        browser + " move from a TypeScript site " + part,
+        node,
+        ["crates/ph-connect/tests/upgrade.mjs", part],
+        { PH_BROWSER: browser },
+      );
     for (const host of ["connect", "cli", "desktop"]) {
       add(
         browser + " host export " + host,

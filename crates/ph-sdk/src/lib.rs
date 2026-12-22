@@ -22,6 +22,7 @@ pub use upgrades::{Upgrade, UpgradeOptions, upgrade_with};
 mod write_set;
 pub use deletion::{deletion_plan, removal_plan};
 pub use write_set::WriteSet;
+pub mod rebuild;
 pub mod seed;
 mod subscriptions;
 use anyhow::{Context, Result, ensure};

@@ -1,7 +1,7 @@
 // Messages that need no part of Connect, because it may not have started.
-const button =
+export const button =
   "margin:16px 8px 0 0;background:#154d45;color:white;padding:9px 16px;border-radius:8px;cursor:pointer";
-const surface =
+export const surface =
   "border:1px solid #cbd5e1;border-radius:14px;color:#17282c;background:white;font:16px/1.5 system-ui;overflow-wrap:anywhere";
 
 // `actions` maps a button to its work. The page reloads afterwards.
