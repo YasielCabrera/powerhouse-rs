@@ -420,6 +420,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " bursts of changes",
+      node,
+      ["crates/ph-connect-worker/tests/burst.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " package processors",
       node,
       ["crates/ph-connect-worker/tests/processors.mjs"],

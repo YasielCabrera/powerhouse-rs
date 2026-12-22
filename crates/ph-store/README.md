@@ -48,6 +48,12 @@ async fn main() -> Result<()> {
 - Ordinals begin at one and follow database commit order. SQLite takes a write lock with `BEGIN IMMEDIATE`. PostgreSQL locks the clock row until commit. Writers serialize within a store. The adapters read and write affected keys and streams in batches.
 - A receipt lists ordinals in append order and revisions in metadata mutation order. A conflict rejects the full batch. Read the changed dependencies before retrying. If the connection breaks during commit, look up the guarded job result before submitting more work.
 
+## One write for several commits
+
+A store may offer `Store::ahead`, a view that already holds commits that are not durable yet. The Reactor runs queued jobs on this view and then calls `settle`. `settle` returns after everything that was decided before is durable, and several callers share one write. All other readers use the store itself, which shows a commit only after its write. So no edit, event or job result is reported before it is durable. A failed write refuses the complete group, and the store must be opened again.
+
+`JournalStore` offers this view if `Journal::groups` returns `true`. The browser journal does, because each of its writes has a high fixed cost. The other adapters write each commit alone.
+
 ## Ownership, purge and recovery
 
 Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.fence(&lease)` in each protected write. The store checks the token and expiration inside the write transaction. Renewal rotates the token. Use the returned lease for later commits and release it when the worker stops. The namespace `$ph/lease` belongs to the store.

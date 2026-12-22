@@ -383,6 +383,17 @@ impl Reactor {
         ids: Option<Vec<String>>,
     ) -> Result<Vec<WriteHandle>> {
         let _admission = self.0.model_gate.read().await;
+        let ahead = self.ahead();
+        let handles = ahead.reserve(inputs, ids).await?;
+        // The queue is free again. Later jobs can be in the same write.
+        ahead.settle().await?;
+        Ok(handles)
+    }
+    async fn reserve(
+        &self,
+        inputs: Vec<Input>,
+        ids: Option<Vec<String>>,
+    ) -> Result<Vec<WriteHandle>> {
         let ids =
             ids.unwrap_or_else(|| inputs.iter().map(|_| Uuid::now_v7().to_string()).collect());
         let meta = BatchMeta {
@@ -466,7 +477,7 @@ impl Reactor {
                         .map(|j| {
                             j.notify(self);
                             WriteHandle {
-                                reactor: self.clone(),
+                                reactor: self.durable(),
                                 id: j.id.clone(),
                                 key: j.key(),
                                 batch: meta.clone(),
@@ -498,6 +509,12 @@ impl Reactor {
 
     /// Run the queue until it is empty, blocked or waits for a retry.
     async fn run_ready(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
+        let ahead = self.ahead();
+        let ran = ahead.run_turns(key).await;
+        ahead.settle().await?;
+        ran
+    }
+    async fn run_turns(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
         self.verify_profile().await?;
         let mut count = 0;
         let mut conflicts = 0;
@@ -505,6 +522,7 @@ impl Reactor {
             if self.queue_paused() {
                 return Ok((count, None));
             }
+            self.pace().await?;
             // One permit per turn so a hot document cannot indefinitely
             // delay a different branch, a dependency or a recovery pass.
             let result = {

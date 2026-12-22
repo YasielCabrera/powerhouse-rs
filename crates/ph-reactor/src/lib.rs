@@ -5,6 +5,7 @@
 //! previously authenticated caller, and `Reactor::ingest` for peer traffic.
 //! `View` binds the read policy to a subject everywhere it is used.
 mod admission;
+mod ahead;
 mod catalog;
 pub use catalog::ModelUpdate;
 mod batch;
@@ -179,14 +180,24 @@ pub enum Event {
     },
 }
 
+/// The last part is the state that this handle uses. Only the executor works
+/// ahead of the durable state, and no caller gets such a handle.
 #[derive(Clone)]
-pub struct Reactor(Arc<Inner>, Arc<LocalAuthor>);
+pub struct Reactor(Arc<Inner>, Arc<LocalAuthor>, State);
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Durable,
+    Ahead,
+}
 struct LocalAuthor {
     identity: Identity,
     check: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
 struct Inner {
     store: Arc<dyn Store>,
+    /// See `Store::ahead`. Everything about its commits waits in `unsettled`.
+    ahead: Option<Arc<dyn Store>>,
+    unsettled: ahead::Unsettled,
     registry: std::sync::RwLock<Arc<Registry>>,
     model_gate: tokio::sync::RwLock<()>,
     trust: Option<Arc<dyn SignerTrust>>,
@@ -243,6 +254,8 @@ impl Builder {
         );
         Ok(Reactor(
             Arc::new(Inner {
+                ahead: self.store.ahead(),
+                unsettled: Default::default(),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),
@@ -264,6 +277,7 @@ impl Builder {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),
                 check: None,
             }),
+            State::Durable,
         ))
     }
 }
@@ -283,7 +297,10 @@ impl Reactor {
     }
     /// Raw host access for trusted adapters. Never expose a store over a public endpoint.
     pub fn store(&self) -> &Arc<dyn Store> {
-        &self.0.store
+        match (&self.0.ahead, self.2) {
+            (Some(ahead), State::Ahead) => ahead,
+            _ => &self.0.store,
+        }
     }
     pub fn identity(&self) -> &Identity {
         &self.1.identity
@@ -302,6 +319,7 @@ impl Reactor {
                 identity,
                 check: Some(Arc::new(check)),
             }),
+            State::Durable,
         )
     }
     pub fn check_author(&self) -> Result<()> {
@@ -335,6 +353,14 @@ impl Reactor {
         self.0.events.subscribe()
     }
     pub(crate) fn emit(&self, event: Event) {
+        // An event also waits for those before it, to keep the order.
+        if self.2 == State::Ahead || self.0.unsettled.publishing() {
+            self.publish_settled(event);
+        } else {
+            self.deliver(event);
+        }
+    }
+    fn deliver(&self, event: Event) {
         match &event {
             Event::SignatureRefused {
                 path, code, scheme, ..

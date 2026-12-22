@@ -45,6 +45,9 @@ impl Journal for PGlite {
     async fn load(&self) -> Result<Loaded> {
         serde_json::from_str(&self.invoke("load", String::new()).await?).map_err(backend)
     }
+    fn groups(&self) -> bool {
+        true
+    }
     async fn persist(&self, expected: &str, delta: Delta) -> Result<String> {
         let payload = serde_json::to_string(&(expected, delta)).map_err(backend)?;
         self.invoke("commit", payload).await

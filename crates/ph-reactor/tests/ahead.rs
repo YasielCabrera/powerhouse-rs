@@ -1,0 +1,236 @@
+//! A journal that writes several commits at once. The executor works ahead of
+//! it, and nobody may learn about a change that is not in the journal yet.
+use anyhow::Result;
+use async_trait::async_trait;
+use ph_reactor::{Action, Creation, DocumentKey, Event, Job, JobStatus, Reactor};
+use ph_store::{
+    StoreError,
+    journal::{Delta, Journal, JournalStore, Loaded},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+};
+use tokio::sync::Semaphore;
+
+struct Tape {
+    data: Mutex<(usize, Delta)>,
+    /// One permit for each write that may end.
+    writes: Semaphore,
+    fail: AtomicBool,
+}
+impl Default for Tape {
+    fn default() -> Self {
+        let empty = Delta {
+            head: "0".into(),
+            ..Default::default()
+        };
+        Self {
+            data: Mutex::new((0, empty)),
+            writes: Semaphore::new(Semaphore::MAX_PERMITS),
+            fail: AtomicBool::new(false),
+        }
+    }
+}
+#[async_trait]
+impl Journal for Tape {
+    fn groups(&self) -> bool {
+        true
+    }
+    async fn load(&self) -> ph_store::Result<Loaded> {
+        let tape = self.data.lock().unwrap();
+        Ok(Loaded {
+            version: 1,
+            position: tape.0.to_string(),
+            data: tape.1.clone(),
+        })
+    }
+    async fn persist(&self, expected: &str, changes: Delta) -> ph_store::Result<String> {
+        self.writes.acquire().await.expect("open").forget();
+        if self.fail.load(SeqCst) {
+            return Err(StoreError::Backend("the disk is full".into()));
+        }
+        let mut tape = self.data.lock().unwrap();
+        assert_eq!(expected, tape.0.to_string());
+        let mut records: BTreeMap<_, _> = std::mem::take(&mut tape.1.records)
+            .into_iter()
+            .map(|(namespace, key, body)| ((namespace, key), body))
+            .collect();
+        for (namespace, key, body) in changes.records {
+            assert!(!body.is_empty());
+            records.insert((namespace, key), body);
+        }
+        let records = records.into_iter().map(|((ns, key), body)| (ns, key, body));
+        tape.1.records = records.collect();
+        tape.1.events.extend(changes.events);
+        tape.1.head = changes.head;
+        tape.0 += 1;
+        Ok(tape.0.to_string())
+    }
+}
+impl Tape {
+    fn written(&self) -> usize {
+        self.data.lock().unwrap().0
+    }
+    /// What the next owner of this journal finds.
+    fn job(&self, id: &str) -> Option<Job> {
+        let tape = self.data.lock().unwrap();
+        let (_, _, body) = tape
+            .1
+            .records
+            .iter()
+            .find(|(namespace, key, _)| namespace == "reactor.job" && key == id)?;
+        let record: Value = serde_json::from_str(body).unwrap();
+        Some(serde_json::from_value(record["value"].clone()).unwrap())
+    }
+}
+async fn open(tape: &Arc<Tape>) -> Result<Reactor> {
+    Reactor::builder(ph_examples::registry()?)
+        .store(Arc::new(JournalStore::open(tape.clone()).await?))
+        .build()
+}
+async fn sprint(r: &Reactor) -> Result<DocumentKey> {
+    let job = r.create(ph_examples::SPRINT, Creation::default()).await?;
+    Ok(job.document().await?.key())
+}
+fn task(n: usize) -> Vec<Action> {
+    let input = json!({"id":format!("task-{n}"),"title":format!("Task {n}")});
+    vec![Action::new("ADD_TASK", input)]
+}
+fn tasks(document: &ph_reactor::Document) -> usize {
+    document.state["global"]["tasks"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_burst_shares_writes_and_every_report_is_in_the_journal() -> Result<()> {
+    const EDITS: usize = 120;
+    let tape = Arc::new(Tape::default());
+    let r = open(&tape).await?;
+    let key = sprint(&r).await?;
+    let before = tape.written();
+    let mut events = r.subscribe();
+    let mut edits = tokio::task::JoinSet::new();
+    for n in 0..EDITS {
+        let (r, key, tape) = (r.clone(), key.clone(), tape.clone());
+        edits.spawn(async move {
+            let handle = r.submit(&key, task(n)).await?;
+            assert!(tape.job(&handle.id).is_some());
+            handle.readable().await?;
+            assert_eq!(tape.job(&handle.id).unwrap().status, JobStatus::ReadReady);
+            anyhow::Ok(())
+        });
+    }
+    let mut seen = BTreeMap::<String, Vec<JobStatus>>::new();
+    let mut updates = 0;
+    while seen.values().filter(|all| all.len() == 4).count() < EDITS {
+        match events.recv().await? {
+            Event::Job { id, status, .. } => {
+                let stored = tape.job(&id).expect("an event before its write");
+                assert!(stored.status == status || stored.status.finished());
+                seen.entry(id).or_default().push(status);
+            }
+            Event::Document { .. } => updates += 1,
+            _ => (),
+        }
+    }
+    while let Some(edit) = edits.join_next().await {
+        edit??;
+    }
+    assert_eq!(updates, EDITS);
+    for statuses in seen.values() {
+        use JobStatus::{Pending, ReadReady, Running, WriteReady};
+        assert_eq!(*statuses, [Pending, Running, WriteReady, ReadReady]);
+    }
+    // Each edit makes four commits. This journal is much faster than a disk,
+    // so the groups are small here.
+    let writes = tape.written() - before;
+    assert!(writes < 3 * EDITS, "{writes} writes for {EDITS} edits");
+    assert_eq!(
+        tasks(&open(&tape).await?.local().require(&key).await?),
+        EDITS
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edit_is_not_reported_while_its_write_runs() -> Result<()> {
+    let tape = Arc::new(Tape::default());
+    let r = open(&tape).await?;
+    let key = sprint(&r).await?;
+    let mut events = r.subscribe();
+    tape.writes.forget_permits(Semaphore::MAX_PERMITS);
+    let submit = tokio::spawn({
+        let (r, key) = (r.clone(), key.clone());
+        async move { r.submit(&key, task(0)).await }
+    });
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!submit.is_finished());
+    assert!(events.try_recv().is_err());
+    // The job is durable after this write. Its result needs another one.
+    tape.writes.add_permits(1);
+    let handle = submit.await??;
+    let id = handle.id.clone();
+    let pending = events.recv().await?;
+    assert!(matches!(pending, Event::Job { status, .. } if status == JobStatus::Pending));
+    let readable = tokio::spawn(async move { handle.readable().await });
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!readable.is_finished());
+    assert!(events.try_recv().is_err());
+    assert_eq!(r.job(&id).await?.unwrap().status, JobStatus::Pending);
+    assert_eq!(tasks(&r.local().require(&key).await?), 0);
+    tape.writes.add_permits(Semaphore::MAX_PERMITS / 2);
+    readable.await??;
+    assert_eq!(tasks(&r.local().require(&key).await?), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_owner_can_follow_a_creation_before_its_write() -> Result<()> {
+    let tape = Arc::new(Tape::default());
+    let r = open(&tape).await?;
+    tape.writes.forget_permits(Semaphore::MAX_PERMITS);
+    tape.writes.add_permits(1);
+    let job = r.create(ph_examples::SPRINT, Creation::default()).await?;
+    let pending = r.local().job(&job.id).await?.expect("the owner's job");
+    assert_eq!(pending.status, JobStatus::Pending);
+    assert!(r.local().get(&pending.key()).await?.is_none());
+    let other = ph_reactor::Subject {
+        key: Some("did:key:someone-else".into()),
+        address: None,
+    };
+    assert!(r.view(other).job(&job.id).await?.is_none());
+    tape.writes.add_permits(Semaphore::MAX_PERMITS / 2);
+    job.document().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_edit_of_a_failed_write_is_reported() -> Result<()> {
+    let tape = Arc::new(Tape::default());
+    let r = open(&tape).await?;
+    let key = sprint(&r).await?;
+    let mut events = r.subscribe();
+    tape.fail.store(true, SeqCst);
+    let mut edits = tokio::task::JoinSet::new();
+    for n in 0..20 {
+        let (r, key) = (r.clone(), key.clone());
+        edits.spawn(async move { r.submit(&key, task(n)).await });
+    }
+    while let Some(edit) = edits.join_next().await {
+        let edit = edit?;
+        assert!(format!("{:#}", edit.err().expect("a lost edit")).contains("disk is full"));
+    }
+    assert!(events.try_recv().is_err());
+    assert!(r.local().get(&key).await.is_err());
+    tape.fail.store(false, SeqCst);
+    assert_eq!(tasks(&open(&tape).await?.local().require(&key).await?), 0);
+    Ok(())
+}

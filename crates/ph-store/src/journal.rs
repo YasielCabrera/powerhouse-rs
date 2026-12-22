@@ -1,14 +1,21 @@
 //! Single-writer storage with a durable journal and a memory mirror. The durable
 //! journal publishes incremental writes before the Rust read model. A lost
 //! acknowledgement forces reopen, preventing reads of uncertain local state.
+//!
+//! Commits that wait while the journal writes go into its next write together.
+//! Every read gives the last durable state, and no commit returns before its
+//! write. Only `Store::ahead` shows the state with the waiting commits.
 use crate::{
-    Commit, Entry, Event, MemoryStore, Prepared, Receipt, Record, Result, Snapshot, Store,
-    StoreError, StoredRecord, Stream,
+    Commit, Entry, Event, MemoryStore, Receipt, Record, Result, Snapshot, Store, StoreError,
+    StoredRecord, Stream, memory::Change,
 };
 use async_trait::async_trait;
 use futures::lock::Mutex;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as Lock, MutexGuard},
+};
 pub const VERSION: u32 = 1;
 
 /// Preserve signed data as UTF-8. A JS round-trip must never reformat nested
@@ -25,49 +32,58 @@ pub struct Delta {
 fn backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(e.to_string())
 }
+fn event_row(event: &Event) -> Result<(String, String, String)> {
+    let body = serde_json::to_string(event).map_err(backend)?;
+    let id = event.stream.document_id.clone();
+    Ok((event.ordinal.to_string(), id, body))
+}
 impl Delta {
-    fn encode(
-        head: u64,
-        records: impl Iterator<Item = StoredRecord>,
-        events: impl Iterator<Item = Event>,
-        purged: Vec<String>,
-    ) -> Result<Self> {
+    pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
+        snapshot.validate()?;
+        let records = snapshot.records.into_iter().map(|r| {
+            let body = serde_json::to_string(&r).map_err(backend)?;
+            Ok((r.namespace, r.key, body))
+        });
+        let events = snapshot.events.iter().map(event_row);
         Ok(Self {
-            head: head.to_string(),
-            records: records
-                .map(|r| {
-                    let body = serde_json::to_string(&r).map_err(backend)?;
-                    Ok((r.namespace, r.key, body))
-                })
-                .collect::<Result<_>>()?,
-            events: events
-                .map(|e| {
-                    let body = serde_json::to_string(&e).map_err(backend)?;
-                    Ok((e.ordinal.to_string(), e.stream.document_id, body))
-                })
-                .collect::<Result<_>>()?,
-            purged,
+            head: snapshot.head.to_string(),
+            records: records.collect::<Result<_>>()?,
+            events: events.collect::<Result<_>>()?,
+            purged: snapshot.purged,
             valid_until: None,
         })
     }
-    pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
-        snapshot.validate()?;
-        Self::encode(
-            snapshot.head,
-            snapshot.records.into_iter(),
-            snapshot.events.into_iter(),
-            snapshot.purged,
-        )
-    }
-    fn from_decision(prepared: &Prepared) -> Result<Self> {
-        let mut batch = Self::encode(
-            prepared.receipt().head,
-            prepared.records(),
-            prepared.events(),
-            prepared.purged().to_vec(),
-        )?;
-        batch.valid_until = prepared.valid_until().map(|t| t.to_string());
-        Ok(batch)
+    /// One write for all these commits, with the last value of each record.
+    fn from_changes(changes: &[Change]) -> Result<Self> {
+        let mut last = HashMap::new();
+        for (n, change) in changes.iter().enumerate() {
+            for (i, (ns, key, _)) in change.records.iter().enumerate() {
+                last.insert((ns, key), (n, i));
+            }
+        }
+        let mut delta = Self::default();
+        for (n, change) in changes.iter().enumerate() {
+            for (i, (ns, key, record)) in change.records.iter().enumerate() {
+                if last[&(ns, key)] == (n, i) {
+                    let body = serde_json::to_string(&StoredRow {
+                        namespace: ns,
+                        key,
+                        revision: record.revision,
+                        value: record.value.as_ref(),
+                    });
+                    let row = (ns.clone(), key.clone(), body.map_err(backend)?);
+                    delta.records.push(row);
+                }
+            }
+            for event in &change.events {
+                delta.events.push(event_row(event)?);
+            }
+            delta.purged.extend(change.purged.iter().cloned());
+            delta.head = change.head.to_string();
+        }
+        let deadlines = changes.iter().filter_map(|change| change.valid_until);
+        delta.valid_until = deadlines.min().map(|time| time.to_string());
+        Ok(delta)
     }
     pub fn decode(self) -> Result<Snapshot> {
         let snapshot = Snapshot {
@@ -113,18 +129,124 @@ pub trait Journal: Send + Sync + 'static {
         Ok(())
     }
     async fn load(&self) -> Result<Loaded>;
+    /// Whether one write may contain several commits of the same document.
+    /// The Reactor then does not wait for each of them.
+    fn groups(&self) -> bool {
+        false
+    }
     /// Compare and advance the generation, fence and write all rows in a
     /// single transaction. Return the new position only after commit.
     async fn persist(&self, expected: &str, changes: Delta) -> Result<String>;
 }
-struct Inner {
-    mirror: MemoryStore,
-    position: String,
-    healthy: bool,
+/// `StoredRecord` without a copy of its value.
+#[derive(Serialize)]
+struct StoredRow<'a> {
+    namespace: &'a str,
+    key: &'a str,
+    revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a serde_json::Value>,
 }
-pub struct JournalStore {
+
+#[derive(Default)]
+struct Progress {
+    /// Commits that are in `ahead` and not in `durable`, in order.
+    waiting: Vec<Change>,
+    /// How many commits this session decided and how many of them are durable.
+    decided: u64,
+    durable: u64,
+    /// A write has an unknown outcome. Only a new session knows the store.
+    lost: Option<String>,
+}
+impl Progress {
+    fn check(&self) -> Result<()> {
+        match &self.lost {
+            Some(reason) => Err(backend(format!(
+                "storage outcome unknown; reopen the store{reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+struct Shared {
     journal: Arc<dyn Journal>,
-    inner: Mutex<Inner>,
+    durable: MemoryStore,
+    ahead: MemoryStore,
+    progress: Lock<Progress>,
+    /// The position of the journal. Its holder is the only writer.
+    writer: Mutex<String>,
+}
+impl Shared {
+    fn progress(&self) -> Result<MutexGuard<'_, Progress>> {
+        self.progress
+            .lock()
+            .map_err(|_| backend("journal lock poisoned"))
+    }
+    fn decide(&self, batch: Commit) -> Result<Receipt> {
+        let mut progress = self.progress()?;
+        progress.check()?;
+        let (receipt, change) = self.ahead.decide(batch)?;
+        progress.waiting.push(change);
+        progress.decided += 1;
+        Ok(receipt)
+    }
+    /// Write the commits that wait. The first caller writes them for all.
+    async fn settle(&self) -> Result<()> {
+        let target = self.progress()?.decided;
+        let settled = || -> Result<bool> {
+            let progress = self.progress()?;
+            progress.check()?;
+            Ok(progress.durable >= target)
+        };
+        if settled()? {
+            return Ok(());
+        }
+        let mut position = self.writer.lock().await;
+        if settled()? {
+            return Ok(());
+        }
+        let changes = std::mem::take(&mut self.progress()?.waiting);
+        let mut outcome = Outcome::unknown(self);
+        let write = async {
+            let delta = Delta::from_changes(&changes)?;
+            self.journal.persist(&position, delta).await
+        };
+        match write.await {
+            Ok(next) => *position = next,
+            Err(error) => {
+                outcome.0 = Some((self, format!(": {error}")));
+                return Err(error);
+            }
+        }
+        for change in &changes {
+            self.durable.apply(change)?;
+        }
+        self.progress()?.durable += changes.len() as u64;
+        outcome.0 = None;
+        Ok(())
+    }
+}
+/// Closes the store if a write fails, or if its caller goes away before the end.
+struct Outcome<'a>(Option<(&'a Shared, String)>);
+impl<'a> Outcome<'a> {
+    fn unknown(shared: &'a Shared) -> Self {
+        Self(Some((shared, String::new())))
+    }
+}
+impl Drop for Outcome<'_> {
+    fn drop(&mut self) {
+        if let Some((shared, reason)) = self.0.take()
+            && let Ok(mut progress) = shared.progress()
+        {
+            progress.lost.get_or_insert(reason);
+        }
+    }
+}
+
+pub struct JournalStore {
+    shared: Arc<Shared>,
+    /// Shows the commits that wait, and does not wait for its own.
+    ahead: bool,
 }
 impl JournalStore {
     pub async fn open(journal: Arc<dyn Journal>) -> Result<Self> {
@@ -136,39 +258,56 @@ impl JournalStore {
         if version != VERSION {
             return Err(StoreError::Schema(version.into()));
         }
-        let mirror = MemoryStore::resume(data.decode()?)?;
-        Ok(Self {
+        let durable = MemoryStore::resume(data.decode()?)?;
+        let shared = Arc::new(Shared {
             journal,
-            inner: Mutex::new(Inner {
-                mirror,
-                position,
-                healthy: true,
-            }),
+            ahead: durable.fork()?,
+            durable,
+            progress: Lock::default(),
+            writer: Mutex::new(position),
+        });
+        Ok(Self {
+            shared,
+            ahead: false,
         })
     }
-    async fn acquire(&self) -> Result<futures::lock::MutexGuard<'_, Inner>> {
-        let inner = self.inner.lock().await;
-        if !inner.healthy {
-            return Err(backend("storage outcome unknown; reopen the store"));
-        }
-        Ok(inner)
+    /// The state for a read, if this session still knows it.
+    fn state(&self) -> Result<&MemoryStore> {
+        self.shared.progress()?.check()?;
+        Ok(if self.ahead {
+            &self.shared.ahead
+        } else {
+            &self.shared.durable
+        })
     }
 }
 #[async_trait]
 impl Store for JournalStore {
+    fn ahead(&self) -> Option<Arc<dyn Store>> {
+        self.shared.journal.groups().then(|| {
+            Arc::new(Self {
+                shared: self.shared.clone(),
+                ahead: true,
+            }) as _
+        })
+    }
+    async fn settle(&self) -> Result<()> {
+        self.shared.settle().await
+    }
     async fn healthy(&self) -> bool {
-        self.inner.lock().await.healthy
+        self.shared.progress().is_ok_and(|p| p.lost.is_none())
     }
     async fn close(&self) -> Result<()> {
-        let mut inner = self.inner.lock().await;
-        inner.healthy = false;
-        self.journal.close().await
+        // A write that runs ends first.
+        let _writer = self.shared.writer.lock().await;
+        self.shared.progress()?.lost.get_or_insert_default();
+        self.shared.journal.close().await
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
-        self.acquire().await?.mirror.get(namespace, key).await
+        self.state()?.get(namespace, key).await
     }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
-        self.acquire().await?.mirror.lookup(ns, keys).await
+        self.state()?.lookup(ns, keys).await
     }
     async fn scan(
         &self,
@@ -177,31 +316,19 @@ impl Store for JournalStore {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Entry>> {
-        self.acquire()
-            .await?
-            .mirror
-            .scan(namespace, prefix, after, limit)
-            .await
+        self.state()?.scan(namespace, prefix, after, limit).await
     }
     async fn stream(&self, s: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
-        self.acquire().await?.mirror.stream(s, from, limit).await
+        self.state()?.stream(s, from, limit).await
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
-        self.acquire()
-            .await?
-            .mirror
-            .has_operations(id, branch, ids)
-            .await
+        self.state()?.has_operations(id, branch, ids).await
     }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
-        self.acquire()
-            .await?
-            .mirror
-            .document(id, branch, after, limit)
-            .await
+        self.state()?.document(id, branch, after, limit).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
-        self.acquire().await?.mirror.feed(after, limit).await
+        self.state()?.feed(after, limit).await
     }
     async fn collection(
         &self,
@@ -211,52 +338,61 @@ impl Store for JournalStore {
         through: u64,
         limit: u32,
     ) -> Result<Vec<Event>> {
-        self.acquire()
-            .await?
-            .mirror
+        self.state()?
             .collection(ids, branch, after, through, limit)
             .await
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
-        self.acquire().await?.mirror.events_at(ordinals).await
+        self.state()?.events_at(ordinals).await
     }
     async fn head(&self) -> Result<u64> {
-        self.acquire().await?.mirror.head().await
+        self.state()?.head().await
     }
     async fn now_ms(&self) -> Result<u64> {
-        self.acquire().await?.mirror.now_ms().await
+        self.state()?.now_ms().await
     }
     async fn is_purged(&self, id: &str) -> Result<bool> {
-        self.acquire().await?.mirror.is_purged(id).await
+        self.state()?.is_purged(id).await
     }
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
-        let mut inner = self.acquire().await?;
-        let prepared = inner.mirror.prepare(batch)?;
-        let delta = Delta::from_decision(&prepared)?;
-        inner.healthy = false;
-        inner.position = self.journal.persist(&inner.position, delta).await?;
-        let receipt = prepared.publish()?;
-        inner.healthy = true;
-        Ok(receipt)
+        let decided = self.shared.decide(batch);
+        let wait = match &decided {
+            // The caller read the durable state. After a conflict with a
+            // commit that waits, it must see that commit to do better.
+            Ok(_) | Err(StoreError::Conflict(_)) => !self.ahead,
+            Err(_) => false,
+        };
+        if wait {
+            self.settle().await?;
+        }
+        decided
     }
     async fn export(&self) -> Result<Snapshot> {
-        self.acquire().await?.mirror.export().await
+        self.state()?.export().await
     }
     async fn restore(&self, snapshot: Snapshot) -> Result<()> {
-        let mut inner = self.acquire().await?;
-        let present = inner.mirror.export().await?;
-        if present.head != 0 || !present.records.is_empty() || !present.purged.is_empty() {
+        let Shared {
+            journal,
+            durable,
+            ahead,
+            ..
+        } = self.shared.as_ref();
+        let mut position = self.shared.writer.lock().await;
+        self.shared.progress()?.check()?;
+        if !ahead.is_empty()? {
             return Err(StoreError::Conflict(
                 "restore requires an empty store".into(),
             ));
         }
         let candidate = MemoryStore::default();
         candidate.restore(snapshot).await?;
-        let delta = Delta::from_snapshot(candidate.export().await?)?;
-        inner.healthy = false;
-        inner.position = self.journal.persist(&inner.position, delta).await?;
-        inner.mirror = candidate;
-        inner.healthy = true;
+        let snapshot = candidate.export().await?;
+        let delta = Delta::from_snapshot(snapshot.clone())?;
+        let mut outcome = Outcome::unknown(&self.shared);
+        *position = journal.persist(&position, delta).await?;
+        durable.install(snapshot.clone())?;
+        ahead.install(snapshot)?;
+        outcome.0 = None;
         Ok(())
     }
 }

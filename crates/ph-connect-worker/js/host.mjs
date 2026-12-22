@@ -115,6 +115,7 @@ export class ReactorHost {
     this.clients = new Set();
     this.inflight = new Set();
     this.accepted = new Set();
+    this.arrivals = [];
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
     this.fileLimits = attachmentLimits(options);
@@ -300,6 +301,8 @@ export class ReactorHost {
   // Releases everything that the next owner of the profile needs.
   async shutdown({ erase = false, forget = false } = {}) {
     clearTimeout(this.expiry);
+    clearTimeout(this.placing);
+    this.arrivals = [];
     await this.network.stop();
     this.network.ports.close();
     await this.processors.close();
@@ -463,7 +466,33 @@ export class ReactorHost {
       const event = JSON.parse(raw);
       this.processors.update(event);
       for (const client of this.clients) client.update(event);
+      if (event.type === "CREATED") this.arrived(event.key);
     });
+  }
+  // The list of a drive leaves out a file until its document is here, and a page
+  // reads the list again only after a change of the drive. A drive that syncs
+  // arrives before its documents, so they count as a change of it. Documents
+  // that arrive together count once.
+  arrived(key) {
+    const now = performance.now();
+    if (!this.arrivals.length) this.arrival = now;
+    this.arrivals.push(key);
+    clearTimeout(this.placing);
+    const pause = Math.min(250, Math.max(0, this.arrival + 2000 - now));
+    this.placing = setTimeout(() => this.placed(), pause);
+  }
+  async placed() {
+    const { instance } = this;
+    const keys = this.arrivals.splice(0);
+    try {
+      const parents = await this.call("network", "internal.parents", [keys]);
+      for (const key of parents)
+        for (const client of this.clients)
+          client.update({ type: "UPDATED", key });
+    } catch (error) {
+      if (!this.closed && !this.updating && instance === this.instance)
+        console.error("The drives of new documents are not known", error);
+    }
   }
   // Two versions cannot share a worker. The first tab with another version
   // retires this one, and all tabs meet in a worker with an agreed name.

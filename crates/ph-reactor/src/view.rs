@@ -874,13 +874,21 @@ impl View {
             std::sync::Arc::ptr_eq(&self.reactor.0, &handle.reactor.0).then_some(&handle.batch);
         self.visible_job(&handle.id, meta).await
     }
+    /// Nothing decides yet who may read a document that a job creates. The
+    /// owner of this reactor can follow that job.
+    async fn creates(&self, key: &DocumentKey) -> Result<bool> {
+        Ok(self.permissions.is_none()
+            && self.subject == self.reactor.subject()
+            && self.reactor.head(key).await?.1.is_none()
+            && !self.reactor.store().is_purged(&key.document_id).await?)
+    }
     async fn visible_job(&self, id: &str, meta: Option<&crate::BatchMeta>) -> Result<Option<Job>> {
         let Some(mut job) = self.reactor.receipt(id, meta).await? else {
             return Ok(None);
         };
         let key = job.key();
         let allowed = self.access(&key).await?;
-        if allowed.is_empty() {
+        if allowed.is_empty() && !self.creates(&key).await? {
             return Ok(None);
         }
         let mut permissions = BTreeMap::from([(key.clone(), allowed)]);

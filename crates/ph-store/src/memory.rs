@@ -8,11 +8,10 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 type EventLog = BTreeMap<u64, Arc<Event>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Data {
-    generation: u64,
     head: u64,
-    records: BTreeMap<String, BTreeMap<String, Record>>,
+    records: BTreeMap<String, BTreeMap<String, Arc<Record>>>,
     events: EventLog,
     operations: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     streams: BTreeMap<Stream, Vec<Arc<Event>>>,
@@ -22,11 +21,10 @@ struct Data {
 
 impl Data {
     fn record(&self, ns: &str, k: &str) -> Option<&Record> {
-        self.records.get(ns)?.get(k)
+        self.records.get(ns)?.get(k).map(Arc::as_ref)
     }
 
-    fn append(&mut self, event: Event) {
-        let row = Arc::new(event);
+    fn append(&mut self, row: Arc<Event>) {
         self.operations
             .entry(row.stream.document_id.clone())
             .or_default()
@@ -271,10 +269,7 @@ impl Store for MemoryStore {
     }
 
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
-        let mut data = self.write()?;
-        let receipt = decide(&data, &batch)?;
-        apply(&mut data, batch, &receipt);
-        Ok(receipt)
+        Ok(self.decide(batch)?.0)
     }
     async fn export(&self) -> Result<Snapshot> {
         let data = self.read()?;
@@ -312,7 +307,7 @@ impl MemoryStore {
         store.install(snapshot)?;
         Ok(store)
     }
-    fn install(&self, snapshot: Snapshot) -> Result<()> {
+    pub(crate) fn install(&self, snapshot: Snapshot) -> Result<()> {
         let mut restored = Data {
             head: snapshot.head,
             purged: snapshot.purged.into_iter().collect(),
@@ -321,14 +316,14 @@ impl MemoryStore {
         for r in snapshot.records {
             restored.records.entry(r.namespace).or_default().insert(
                 r.key,
-                Record {
+                Arc::new(Record {
                     revision: r.revision,
                     value: r.value,
-                },
+                }),
             );
         }
         for event in snapshot.events {
-            restored.append(event);
+            restored.append(Arc::new(event));
         }
         let mut data = self.write()?;
         if data.head != 0 || !data.records.is_empty() || !data.purged.is_empty() {
@@ -336,7 +331,6 @@ impl MemoryStore {
                 "restore requires an empty store".into(),
             ));
         }
-        restored.generation = data.generation.wrapping_add(1);
         *data = restored;
         Ok(())
     }
@@ -365,90 +359,89 @@ fn decide(data: &Data, batch: &Commit) -> Result<Receipt> {
 
     Ok(receipt)
 }
-fn apply(data: &mut Data, batch: Commit, receipt: &Receipt) {
-    for ((ns, key, value), &revision) in batch.changes.into_iter().zip(&receipt.revisions) {
+fn apply(data: &mut Data, change: &Change) {
+    for (ns, key, record) in &change.records {
         data.records
-            .entry(ns)
+            .entry(ns.clone())
             .or_default()
-            .insert(key, Record { revision, value });
+            .insert(key.clone(), record.clone());
     }
-    for (row, &ordinal) in batch.appends.into_iter().zip(&receipt.ordinals) {
-        data.append(row.at(ordinal));
+    for row in &change.events {
+        data.append(row.clone());
     }
-    for id in batch.purges {
-        data.purge(id)
+    for id in &change.purged {
+        data.purge(id.clone())
     }
-    data.head = receipt.head;
-
-    data.generation = data.generation.wrapping_add(1);
+    data.head = change.head;
 }
 
-/// An opaque write decision. A journal adapter may persist its exact delta
-/// and then publish it. No mutable references or locks survive the I/O.
-pub struct Prepared {
-    store: MemoryStore,
-    generation: u64,
-    batch: Commit,
-    receipt: Receipt,
-}
-impl MemoryStore {
-    pub fn prepare(&self, batch: Commit) -> Result<Prepared> {
-        let data = self.read()?;
-        let receipt = decide(&data, &batch)?;
-        Ok(Prepared {
-            store: self.clone(),
-            generation: data.generation,
-            batch,
-            receipt,
-        })
-    }
-}
-impl Prepared {
-    pub fn receipt(&self) -> &Receipt {
-        &self.receipt
-    }
-    pub fn records(&self) -> impl Iterator<Item = StoredRecord> + '_ {
-        self.batch.changes.iter().zip(&self.receipt.revisions).map(
-            |((ns, key, value), &revision)| StoredRecord {
-                namespace: ns.clone(),
-                key: key.clone(),
-                revision,
-                value: value.clone(),
-            },
-        )
-    }
-    pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
-        self.batch
-            .appends
-            .iter()
-            .zip(&self.receipt.ordinals)
-            .map(|(row, &ordinal)| row.clone().at(ordinal))
-    }
-    pub fn purged(&self) -> &[String] {
-        &self.batch.purges
-    }
+/// What one commit does. Two stores that apply it share its rows.
+pub(crate) struct Change {
+    pub head: u64,
+    pub records: Vec<(String, String, Arc<Record>)>,
+    pub events: Vec<Arc<Event>>,
+    pub purged: Vec<String>,
     /// Deadline of the earliest lease used by the decision. A durable
     /// journal checks this deadline again inside its own transaction.
-    pub fn valid_until(&self) -> Option<u64> {
-        self.batch
+    #[cfg_attr(not(feature = "journal"), allow(dead_code))]
+    pub valid_until: Option<u64>,
+}
+impl Change {
+    fn new(batch: Commit, receipt: &Receipt) -> Self {
+        let valid_until = batch
             .fences
             .iter()
             .map(|l| l.expires_at_ms)
             .chain(
-                self.batch
+                batch
                     .changes
                     .iter()
                     .filter(|(ns, _, _)| ns == lease::NAMESPACE)
                     .filter_map(|(_, _, v)| v.as_ref()?.get("expiresAtMs")?.as_u64()),
             )
-            .min()
-    }
-    pub fn publish(self) -> Result<Receipt> {
-        let mut data = self.store.write()?;
-        if data.generation != self.generation {
-            return Err(StoreError::Conflict("prepared write superseded".into()));
+            .min();
+        let records = batch.changes.into_iter().zip(&receipt.revisions);
+        let events = batch.appends.into_iter().zip(&receipt.ordinals);
+        Self {
+            head: receipt.head,
+            records: records
+                .map(|((ns, key, value), &revision)| {
+                    (ns, key, Arc::new(Record { revision, value }))
+                })
+                .collect(),
+            events: events
+                .map(|(row, &ordinal)| Arc::new(row.at(ordinal)))
+                .collect(),
+            purged: batch.purges,
+            valid_until,
         }
-        apply(&mut data, self.batch, &self.receipt);
-        Ok(self.receipt)
+    }
+}
+
+impl MemoryStore {
+    /// Commit, and say what the commit did, so that `apply` can repeat it.
+    pub(crate) fn decide(&self, batch: Commit) -> Result<(Receipt, Change)> {
+        let mut data = self.write()?;
+        let receipt = decide(&data, &batch)?;
+        let change = Change::new(batch, &receipt);
+        apply(&mut data, &change);
+        Ok((receipt, change))
+    }
+}
+/// For a journal, which keeps one store ahead of the other.
+#[cfg(feature = "journal")]
+impl MemoryStore {
+    /// Repeat a commit of a store that had the same contents.
+    pub(crate) fn apply(&self, change: &Change) -> Result<()> {
+        apply(&mut *self.write()?, change);
+        Ok(())
+    }
+    /// A second store with the same contents. The two share their rows.
+    pub(crate) fn fork(&self) -> Result<Self> {
+        Ok(Self(Arc::new(RwLock::new(self.read()?.clone()))))
+    }
+    pub(crate) fn is_empty(&self) -> Result<bool> {
+        let data = self.read()?;
+        Ok(data.head == 0 && data.records.is_empty() && data.purged.is_empty())
     }
 }

@@ -1,4 +1,4 @@
-use ph_store::{Commit, MemoryStore, Result, Store, StoreError};
+use ph_store::{Commit, Result, Store, StoreError};
 use ph_store_browser::{BrowserStore, Delta, Journal, Loaded, VERSION};
 use serde_json::json;
 use std::sync::{
@@ -13,6 +13,9 @@ struct Faults {
 }
 #[async_trait::async_trait]
 impl Journal for Faults {
+    fn groups(&self) -> bool {
+        true
+    }
     async fn load(&self) -> Result<Loaded> {
         let db = self.data.lock().unwrap();
         let mut data = db.1.clone();
@@ -91,17 +94,57 @@ async fn guards_preserve_leases_across_reopen_and_invalidate_after_restore() -> 
     assert!(!db.healthy().await);
     Ok(())
 }
+fn put(key: &str, revision: u64, value: u64) -> Commit {
+    let mut batch = Commit::default();
+    batch
+        .guard("app", key, revision)
+        .put("app", key, json!(value));
+    batch
+}
 #[tokio::test]
-async fn stale_decision_cannot_publish_over_new_data() -> Result<()> {
-    let db = MemoryStore::default();
-    let mut first = Commit::default();
-    first.put("values", "one", json!(1));
-    let decision = db.prepare(first)?;
-    assert!(db.get("values", "one").await?.value.is_none());
-    let mut second = Commit::default();
-    second.put("values", "one", json!(2));
-    db.commit(second).await?;
-    assert!(decision.publish().is_err());
-    assert_eq!(db.get("values", "one").await?.value, Some(json!(2)));
+async fn commits_that_wait_share_one_write_and_nobody_sees_them_before() -> Result<()> {
+    let journal = Arc::new(Faults::default());
+    let db = BrowserStore::open(journal.clone()).await?;
+    let ahead = db.ahead().expect("this journal writes groups");
+    for n in 0..5 {
+        ahead.commit(put("focus", n, n)).await?;
+    }
+    ahead.commit(put("other", 0, 7)).await?;
+    // The next commit reads its own changes. Every other reader does not.
+    assert_eq!(ahead.get("app", "focus").await?.revision, 5);
+    assert_eq!(db.get("app", "focus").await?.revision, 0);
+    assert_eq!(journal.data.lock().unwrap().0, 0);
+    ahead.settle().await?;
+    assert_eq!(db.get("app", "focus").await?.value, Some(json!(4)));
+    let (writes, records) = {
+        let data = journal.data.lock().unwrap();
+        (data.0, data.1.records.len())
+    };
+    assert_eq!((writes, records), (1, 2));
+    let reopened = BrowserStore::open(journal.clone()).await?;
+    assert_eq!(reopened.export().await?, db.export().await?);
+    // A caller that read the durable state loses against a commit that waits,
+    // and its next attempt sees that commit.
+    ahead.commit(put("focus", 5, 8)).await?;
+    let late = db.commit(put("focus", 5, 9)).await;
+    assert!(late.is_err_and(|error| error.is_conflict()));
+    assert_eq!(db.get("app", "focus").await?.value, Some(json!(8)));
+    db.commit(put("focus", 6, 9)).await?;
+    Ok(())
+}
+#[tokio::test]
+async fn a_failed_write_refuses_the_whole_group() -> Result<()> {
+    let journal = Arc::new(Faults::default());
+    let db = BrowserStore::open(journal.clone()).await?;
+    let ahead = db.ahead().expect("this journal writes groups");
+    ahead.commit(put("one", 0, 1)).await?;
+    ahead.commit(put("two", 0, 2)).await?;
+    journal.fail.store(1, Ordering::Release);
+    assert!(ahead.settle().await.is_err());
+    assert!(ahead.settle().await.is_err());
+    assert!(ahead.get("app", "one").await.is_err());
+    assert!(!db.healthy().await);
+    let reopened = BrowserStore::open(journal).await?;
+    assert_eq!(reopened.export().await?.records, []);
     Ok(())
 }

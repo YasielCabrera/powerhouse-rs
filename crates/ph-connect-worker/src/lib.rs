@@ -207,6 +207,9 @@ impl Service {
         if method == "internal.change" {
             return self.change(&args[0], &args[1], &args[2]).await;
         }
+        if method == "internal.parents" {
+            return self.parents(&args[0]).await;
+        }
         if method == "internal.history" {
             // A copy must know what is stored, also in a document that the
             // current account may not read.
