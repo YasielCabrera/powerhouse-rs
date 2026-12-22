@@ -272,6 +272,7 @@ impl Engine {
                 .context("unregistered workflow block or version")
         }
     }
+    /// Start a run and execute it here, as [`Self::drive`] does.
     pub async fn run(&self, flow: &str, delivery: &str, payload: Value) -> Result<Run> {
         let r = self.fire(flow, delivery, payload).await?;
         self.drive(&r.id).await
@@ -304,6 +305,9 @@ impl Engine {
         }
         Ok(())
     }
+    /// Execute a run inside the caller's future, for a host without the
+    /// scheduler. Dropping the future abandons the step that it is in, so a
+    /// request must leave the run to the scheduler and use [`Self::wait`].
     pub async fn drive(&self, id: &str) -> Result<Run> {
         self.drive_until(id, &CancellationToken::new()).await
     }
@@ -544,6 +548,9 @@ impl Engine {
         job.entry.working = None;
         job.entry.frames.clear();
         job.entry.resume = None;
+        if job.entry.run.test_step.is_some() {
+            self.keep_test(&job.entry.run).await?;
+        }
         self.save(&mut job, lease).await?;
         self.wake.notify_one();
         self.report_failure(&job.entry.run).await?;
@@ -917,7 +924,7 @@ impl Engine {
         self.schedules().await?;
         self.sources().await?;
         self.callbacks().await?;
-        let due = self.due().await?;
+        let due = self.due(&self.cancellations().await?).await?;
         let count = due.len();
         let errors = stream::iter(due)
             .map(|id| async move { self.drive(&id).await.map(|_| ()) })
@@ -937,7 +944,11 @@ impl Task for Engine {
         "workflows"
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
-        tokio::join!(self.work(&stop), self.watch_sources(&stop));
+        tokio::join!(
+            self.work(&stop),
+            self.watch_sources(&stop),
+            self.clean(&stop)
+        );
         Ok(())
     }
 }
@@ -961,7 +972,6 @@ impl Engine {
         let mut jobs = JoinSet::new();
         let mut active = Active::default();
         let mut failures = 0;
-        let mut retention = tokio::time::interval(Duration::from_secs(3600));
         while !stop.is_cancelled() {
             let next = match self.dispatch(&mut active, &mut jobs, stop).await {
                 Ok(()) => {
@@ -970,7 +980,7 @@ impl Engine {
                 }
                 Err(error) => {
                     failures += 1;
-                    tracing::warn!(%error, "workflows can't read their queue");
+                    tracing::warn!(%error, "some workflow runs could not be started or continued");
                     pause(failures)
                 }
             };
@@ -979,15 +989,23 @@ impl Engine {
                 _ = self.wake.notified() => active.held.clear(),
                 _ = tokio::time::sleep(next) => active.held.clear(),
                 Some(done) = jobs.join_next() => active.finished(done),
-                _ = retention.tick() => {
-                    if let Err(error) = self.retain().await {
-                        tracing::warn!(%error, "old workflow runs could not be removed");
-                    }
-                }
             }
         }
         // Each run stops after the step it is in.
         while jobs.join_next().await.is_some() {}
+    }
+    /// Apart from `work`, because requests wait for the runs that it starts.
+    async fn clean(&self, stop: &CancellationToken) {
+        let mut retention = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = retention.tick() => {}
+            }
+            if let Err(error) = self.retain().await {
+                tracing::warn!(%error, "old workflow runs could not be removed");
+            }
+        }
     }
     async fn retain(&self) -> Result<()> {
         self.tidy().await?;
@@ -1004,11 +1022,14 @@ impl Engine {
         jobs: &mut JoinSet<(String, Result<Run>)>,
         stop: &CancellationToken,
     ) -> Result<()> {
-        self.schedules().await?;
-        self.callbacks().await?;
-        for id in self.due().await? {
-            if active.running.len() >= self.limits.max_parallel {
-                break;
+        // A run that can't start, for example because the queue is full, must
+        // not hold up the others or a cancellation that would make room.
+        let started = self.schedules().await.and(self.callbacks().await);
+        let cancelled = self.cancellations().await?;
+        for id in self.due(&cancelled).await? {
+            // A cancelled run executes nothing, so it needs no free place.
+            if active.running.len() >= self.limits.max_parallel && !cancelled.contains(&id) {
+                continue;
             }
             let backing_off = active
                 .failing
@@ -1023,7 +1044,7 @@ impl Engine {
                 (id, result)
             });
         }
-        Ok(())
+        started
     }
 }
 impl Active {

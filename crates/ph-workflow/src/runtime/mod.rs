@@ -2,10 +2,11 @@
 mod catalog;
 mod editor;
 mod runs;
-use crate::{Engine, Result, Status, Value, async_trait, json};
+use crate::{Engine, Result, Run, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;
 use ph_api::{FieldRequest, RequestContext, Subgraph};
+use ph_extensions::CancellationToken;
 use ph_sdk::Fault;
 use ph_secrets::{SecretStat, Vault};
 use std::time::Duration;
@@ -18,6 +19,12 @@ pub struct RuntimeOptions {
     pub identity: Option<(Option<String>, String)>,
     pub public_url: Option<String>,
     pub prefix: String,
+    /// How long a request waits for its run. After that, it gets the run as it
+    /// is, and the run goes on. Shorter than the limit of the HTTP server, or
+    /// the caller does not learn the ID of the run.
+    pub wait_limit: Option<Duration>,
+    /// Ends the waits of this graph, so that they do not hold up a stop.
+    pub shutdown: CancellationToken,
 }
 #[derive(Clone)]
 pub struct RuntimeGraph {
@@ -46,6 +53,22 @@ impl RuntimeGraph {
             hostname,
             started: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         }
+    }
+    /// The end of the time that a request may wait for a run.
+    async fn limit(&self) {
+        let time = async {
+            match self.options.wait_limit {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = self.options.shutdown.cancelled() => {}
+            _ = time => {}
+        }
+    }
+    async fn wait(&self, id: &str) -> Result<Run> {
+        self.engine.wait(id, self.limit()).await
     }
     fn read(&self, ctx: &RequestContext, id: &str) -> bool {
         self.engine.flows.contains_key(id) && ctx.can_read(id)
@@ -195,13 +218,13 @@ impl Subgraph for RuntimeGraph {
                     .engine
                     .fire(id, &Uuid::new_v4().to_string(), a["payload"].clone())
                     .await?;
-                self.engine.settle(&result.id).await?.runtime_record()?
+                self.wait(&result.id).await?.runtime_record()?
             }
             "rerun" => {
                 let id = run()?;
                 self.write(ctx, &self.engine.get(id).await?.workflow_id)?;
                 let result = self.engine.rerun(id, &Uuid::new_v4().to_string()).await?;
-                self.engine.settle(&result.id).await?.runtime_record()?
+                self.wait(&result.id).await?.runtime_record()?
             }
             "resolveWaitpoint" => self.resolve_waitpoint(ctx, a).await?,
             "cancelRun" => {
@@ -212,16 +235,10 @@ impl Subgraph for RuntimeGraph {
                     return Ok(Value::Null);
                 }
                 self.engine.cancel(id).await?;
-                // The scheduler can hold the run at this moment.
-                let end = tokio::time::Instant::now() + Duration::from_secs(5);
-                let mut state = self.engine.drive(id).await?;
-                while matches!(state.status, Status::Pending | Status::Waiting)
-                    && tokio::time::Instant::now() < end
-                {
-                    tokio::time::sleep(Duration::from_millis(16)).await;
-                    state = self.engine.drive(id).await?;
-                }
-                state.runtime_record()?
+                // A step that runs now ends first, which can take long.
+                let seen = |run: &Run| run.status.terminal() || run.status == Status::Running;
+                let state = self.engine.watch(id, self.limit(), seen).await?;
+                state.unwrap_or_else(|run| run).runtime_record()?
             }
             "triggerStates" | "webhookEndpoint" | "pollNow" | "testTrigger"
             | "cancelTriggerTest" | "testStep" => self.editor(ctx, field, a).await?,

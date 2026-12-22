@@ -488,13 +488,26 @@ impl Engine {
     pub(crate) async fn cancelled(&self, id: &str) -> Result<bool> {
         Ok(self.store.get(CANCEL, id).await?.value.is_some())
     }
-    pub(crate) async fn due(&self) -> Result<Vec<String>> {
+    /// The runs that somebody cancelled and that have not ended yet.
+    pub(crate) async fn cancellations(&self) -> Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        loop {
+            let after = found.last().map(String::as_str);
+            let rows = self.store.scan(CANCEL, "", after, 256).await?;
+            let last = rows.len() < 256;
+            found.extend(rows.into_iter().map(|row| row.key));
+            if last {
+                return Ok(found);
+            }
+        }
+    }
+    pub(crate) async fn due(&self, cancelled: &BTreeSet<String>) -> Result<Vec<String>> {
         let pool = self.pool().await?.1;
         let now = self.store.now_ms().await?;
         let mut due = pool.active.into_keys().collect::<Vec<_>>();
         due.extend(pool.pending.into_iter().map(|p| p.0));
         for (id, at) in pool.waiting {
-            if at.is_some_and(|t| t <= now) || self.cancelled(&id).await? {
+            if at.is_some_and(|t| t <= now) || cancelled.contains(&id) {
                 due.push(id)
             }
         }

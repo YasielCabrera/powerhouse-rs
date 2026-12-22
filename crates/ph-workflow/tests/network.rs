@@ -88,6 +88,11 @@ async fn signed_http_redelivery_and_invalid_signature() -> Result<()> {
         .secrets(Vault)
         .build()?;
     let server = ph_api::serve_router(webhooks(engine.clone()), "127.0.0.1:0".parse()?).await?;
+    let stop = ph_extensions::CancellationToken::new();
+    let scheduler = tokio::spawn({
+        let (engine, stop) = (engine.clone(), stop.clone());
+        async move { ph_extensions::Task::run(&engine, stop).await }
+    });
     let http = reqwest::Client::new();
     let url = format!("http://{}/workflows/example/webhook", server.address);
     let t = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -132,6 +137,8 @@ async fn signed_http_redelivery_and_invalid_signature() -> Result<()> {
         assert!(!raw.contains(s));
     }
     server.stop().await?;
+    stop.cancel();
+    scheduler.await??;
     Ok(())
 }
 
