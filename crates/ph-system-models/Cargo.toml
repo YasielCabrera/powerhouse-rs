@@ -3,6 +3,7 @@ name = "ph-system-models"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 ph-model = { path = "../ph-model" }

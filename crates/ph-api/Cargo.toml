@@ -3,6 +3,7 @@ name = "ph-api"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 reqwest.workspace = true

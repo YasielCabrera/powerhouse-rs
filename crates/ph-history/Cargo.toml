@@ -3,6 +3,7 @@ name = "ph-history"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 ph-drive = { path = "../ph-drive" }

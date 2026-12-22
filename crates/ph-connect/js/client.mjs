@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { resolve, join } from "node:path";
 import { createRequire } from "node:module";
+import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
 // All generated assets go into the chosen output directory. The TypeScript
 // checkout supplies the official shell, styles and generic drive explorer.
@@ -329,6 +330,7 @@ export async function buildClient({
       },
     ],
   });
+  record(result.metafile);
   const imports = Object.values(result.metafile.outputs)
     .flatMap((output) => output.imports)
     .filter((i) => i.external);
@@ -364,6 +366,7 @@ export async function buildClient({
     return;
   }
   copyFileSync(join(app, "dist/style.css"), join(out, "style.css"));
+  await recordStyles(join(app, "style.css"));
   let html = readFileSync(join(app, "index.html"), "utf8")
     .replace("%BASE_URL%icon.ico", "data:,")
     .replace("/main.tsx", "/main.js")

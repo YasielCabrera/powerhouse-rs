@@ -181,3 +181,9 @@ The application embeds the receipts for the approved package archives and option
 | Windows | `nsis` | `wix` | Requires testing on the target system |
 
 The macOS bundle uses an ad hoc signature for local use. Public release requires the publisher's [distribution signing and notarization](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac) and dependency license review. The CLI neither publishes the installer nor supplies a signing identity. Run `npm run test:bundles` on macOS with the packaging tools available. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.
+
+### License notices
+
+An installer contains `powerhouse-LICENSE` with the AGPL-3.0-only text for the SDK, and `THIRD-PARTY-LICENSES.txt`. The build creates this list from `Cargo.lock`. It names each package that Cargo links into the program for the target system, with its version, license, source and license texts. Development and build dependencies are not in it. The npm packages inside the GraphQL page of the server come from [a list in the SDK](../crates/ph-api/assets/licenses.json). An embedded Connect site has its own list, which also covers the bundled npm packages.
+
+The build prints a warning for each package without license information, and the list starts with these packages. A prebuilt file or an approved package archive that you add with `--package` or `--wasm` is always one of them, because it does not say what it contains. The packages inside the sign-in helper of the Powerhouse shell are there too. Check them before you distribute the build.

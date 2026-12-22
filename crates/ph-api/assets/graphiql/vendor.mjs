@@ -1,5 +1,6 @@
 // Refresh the optional browser UI from pinned, integrity-checked npm
 // archives. A normal cargo build never calls npm or needs a networked UI.
+// Run ../../js/licenses.mjs afterwards to refresh the license list.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

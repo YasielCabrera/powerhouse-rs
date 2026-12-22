@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { record } from "./licenses.mjs";
 
 const sdk = fileURLToPath(new URL("../../../", import.meta.url));
 const generated = join(sdk, "target/browser");
@@ -54,6 +55,7 @@ export async function packWorker(project, directory) {
     write: false,
     outdir: out,
   });
+  record(result.metafile);
   for (const file of Object.values(result.metafile.outputs)) {
     for (const item of file.imports) {
       if (item.external && item.kind !== "dynamic-import")

@@ -90,6 +90,24 @@ npm run demo
 
 The [original lab](docs/proof.md) remains available as the root `powerhouse-rs` executable. Its single-document checkpoint format is separate from the workspace Reactor. Use `npm test` to run the core suite, or `npm run verify -- core interop projects` for network and project tests too.
 
+## License
+
+Powerhouse in Rust is licensed under the GNU Affero General Public License, version 3 only (`AGPL-3.0-only`). The [LICENSE](LICENSE) file has the full text. The TypeScript reference, [Powerhouse](https://github.com/powerhouse-inc/powerhouse), has the same license.
+
+An app that you make with this SDK contains AGPL-3.0-only code in these parts:
+
+| Part | AGPL-3.0-only code in it |
+| --- | --- |
+| Files that `ph-rs new` and `ph-rs generate` write | The templates and the tracker example of this repository. They have no separate license |
+| Desktop app, server and other native programs | The `ph-*` crates that they link |
+| Wasm model or web editor, and the package of `ph-rs package export-npm` | `ph-model` or `ph-web`, and the JavaScript adapter |
+| Connect ZIP | The Connect UI and other TypeScript packages of Powerhouse, and the Rust worker |
+| Installer | The native programs, and the Connect ZIP if it has one. With `--tauri`, also the Powerhouse desktop shell |
+
+A generated project has no `license` field. This page does not explain what the AGPL requires for an app that contains these parts. Read the [license text](LICENSE).
+
+An installer and a Connect ZIP contain the AGPL text and `THIRD-PARTY-LICENSES.txt`. The build creates [this list](docs/desktop.md#license-notices) from the locked dependencies.
+
 ## Contribute
 
 Read the [contribution guide](CONTRIBUTING.md) for the setup, the checks on a pull request and how a release is prepared. The [changelog](CHANGELOG.md) lists what users can notice.

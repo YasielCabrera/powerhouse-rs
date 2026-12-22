@@ -141,6 +141,7 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
         "asset-BROOM567.woff2",
         "NOTICE.txt",
         "LICENSE.txt",
+        "licenses.json",
     ] {
         fs::write(src.join(name), name)?;
     }

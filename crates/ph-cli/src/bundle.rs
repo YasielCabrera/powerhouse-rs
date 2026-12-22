@@ -5,6 +5,7 @@ use ph_packages::archive::{Application, pack};
 use serde::Deserialize;
 use serde_json::{Value, json};
 mod tauri;
+use crate::notices::{self, Notices, THIRD_PARTY};
 use std::{
     collections::BTreeSet,
     fs,
@@ -12,6 +13,9 @@ use std::{
     process::Command,
 };
 pub(crate) use tauri::Shell;
+
+/// The license of the SDK, next to the licenses of Node and of the shell.
+pub(crate) const LICENSE: &str = "powerhouse-LICENSE";
 
 #[derive(clap::Args)]
 pub struct Options {
@@ -84,6 +88,15 @@ struct Desktop {
     #[serde(default)]
     deb_dependencies: Vec<String>,
 }
+impl Desktop {
+    fn features(&self) -> Vec<String> {
+        if self.features.is_empty() {
+            return Vec::new();
+        }
+        let features = format!("--features={}", self.features.join(","));
+        vec!["--no-default-features".into(), features]
+    }
+}
 fn target(requested: Option<&str>) -> Result<&str> {
     let supported: &[&str] = match std::env::consts::OS {
         "macos" => &["app", "dmg"],
@@ -144,13 +157,7 @@ fn compile(
     if options.locked {
         command.arg("--locked");
     }
-    if !settings.features.is_empty() {
-        command.args([
-            "--no-default-features",
-            "--features",
-            &settings.features.join(","),
-        ]);
-    }
+    command.args(settings.features());
     let output = command.stderr(std::process::Stdio::inherit()).output()?;
     ensure!(output.status.success(), "desktop build failed");
     for line in output.stdout.split(|b| *b == b'\n') {
@@ -311,7 +318,9 @@ impl Options {
         };
         let site = work.join("connect.zip");
         fs::copy(source, &site)?;
-        ph_connect::Bundle::open(&site, None)?;
+        if !ph_connect::Bundle::open(&site, None)?.contains(THIRD_PARTY) {
+            eprintln!("warning: the Connect site has no {THIRD_PARTY}");
+        }
         pin("connect.zip")?;
         if let Some(path) = &self.window {
             let window: ph_host::window::Window = serde_json::from_slice(&fs::read(path)?)?;
@@ -427,9 +436,17 @@ impl Options {
         }
         app.validate()?;
         let executable = compile(&project, self, &app, &settings, &pkg)?;
+        let mut licenses = Notices::default();
+        licenses.cargo(&project, &notices::compiler()?.0, &settings.features())?;
+        for package in &app.packages {
+            licenses.prebuilt(&package.name);
+        }
         if let Some(shell) = shell {
+            licenses.save(&work.join(notices::RECORD))?;
             return shell.package(self, &work, &output, &app, &executable);
         }
+        licenses.write(&work, LICENSE)?;
+        resources.extend([json!(LICENSE), json!(THIRD_PARTY)]);
         let binary = executable.file_name().context("missing binary name")?;
         fs::copy(&executable, work.join(binary))?;
         let path = self

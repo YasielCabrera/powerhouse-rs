@@ -11,6 +11,7 @@ mod generate;
 mod host;
 mod hypercore;
 mod identity;
+mod notices;
 mod packages;
 mod processors;
 mod project;
@@ -72,6 +73,14 @@ enum Command {
     /// Build a native desktop distributable with cargo-packager.
     #[command(args = uses(shared::INSTALLER))]
     Bundle(bundle::Options),
+    /// Write the license notices of a Cargo project. The Tauri build uses it.
+    #[command(hide = true)]
+    Licenses {
+        /// The packages of the other programs in the installer.
+        record: PathBuf,
+        project: PathBuf,
+        output: PathBuf,
+    },
     /// Build the Connect-compatible Rust WebAssembly worker and its browser assets.
     Worker(worker::Options),
     /// Build, package or inspect a browser application for Switchboard.
@@ -488,6 +497,16 @@ async fn execute(options: Options) -> Result<()> {
         Command::Generate(generate) => return print(&generate.run()?),
         Command::Bundle(bundle) => {
             return print(&bundle.build(&options.shared.package, options.shared.no_examples)?);
+        }
+        Command::Licenses {
+            record,
+            project,
+            output,
+        } => {
+            let mut notices = notices::Notices::default();
+            notices.merge(record)?;
+            notices.cargo(project, &notices::compiler()?.0, &[])?;
+            return notices.write(output, bundle::LICENSE);
         }
         Command::Worker(worker) => return print(&worker.build()?),
         Command::Connect(command) => return print(&command.run(&options.shared.package)?),

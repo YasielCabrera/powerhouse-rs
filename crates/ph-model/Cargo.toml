@@ -3,6 +3,7 @@ name = "ph-model"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license.workspace = true
 
 [features]
 binding = ["dep:hex", "dep:sha2", "dep:serde_json_canonicalizer"]

@@ -3,6 +3,7 @@ name = "ph-sync"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 ph-reactor = { path = "../ph-reactor" }

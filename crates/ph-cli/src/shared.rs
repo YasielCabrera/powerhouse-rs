@@ -144,6 +144,7 @@ mod tests {
         for (used, line) in [
             ("-----------", "new app"),
             ("-----------", "generate index"),
+            ("-----------", "licenses a.json app out"),
             ("-----------", "ps"),
             ("-----------", "stop host"),
             ("-----------", "worker entry -o out"),

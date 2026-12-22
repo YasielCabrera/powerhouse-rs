@@ -13,6 +13,7 @@ import { web } from "./web.mjs";
 import { buildClient } from "./client.mjs";
 import { packWorker } from "../../ph-connect-worker/js/package.mjs";
 import { offline } from "./offline.mjs";
+import { save } from "../../ph-connect-worker/js/licenses.mjs";
 import {
   buildRuntimeConfig,
   connectRuntimeConfigSchema,
@@ -270,6 +271,7 @@ try {
     copyFileSync(input("icon.png"), file("icon.png"));
   if (config.connect?.app?.offline)
     await offline({ root, shell, out, manifest });
+  save();
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

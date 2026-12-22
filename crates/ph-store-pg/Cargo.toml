@@ -3,6 +3,7 @@ name = "ph-store-pg"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 ph-store = { path = "../ph-store", features = ["sql"] }

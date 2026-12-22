@@ -3,6 +3,7 @@ name = "ph-identity"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license.workspace = true
 
 [features]
 wallet = ["dep:scrypt","dep:aes","dep:ctr","dep:subtle"]
