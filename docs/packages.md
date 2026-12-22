@@ -236,7 +236,7 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 
 | Part | Support |
 | --- | --- |
-| `process.env` | Not supported yet. Variables of the server are `undefined`. Use package options for settings that are not secret |
+| `process.env` | `PATH`, and the variables that the operator [lists for the package](operations.md#give-variables-to-a-package). Other variables of the server are `undefined`, where TypeScript shows all of them |
 | `console` and `ctx.logger` | Not supported yet. The server discards the output |
 | Limits | A call may take 10 seconds, a process may use 256 MB of heap, and a message may have 16 MiB. A request may call the services of the host 4,096 times, where authorization checks do not count. Settings for them are not supported yet |
 | Subscriptions | Each open subscription of a package subgraph runs its own process. Sharing one process is not supported yet |

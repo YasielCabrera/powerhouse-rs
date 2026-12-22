@@ -6,10 +6,12 @@
 mod host;
 #[cfg(feature = "quickjs")]
 mod quickjs;
+mod secrets;
 mod worker;
 pub use host::decode_reply;
 #[cfg(feature = "quickjs")]
 pub use quickjs::{QuickJsOptions, load_bundle};
+pub use secrets::Secrets;
 
 use host::{Engine, Host};
 use ph_model::{Model, ModelError, Registry, Result, Transition, Value, json};
@@ -23,7 +25,7 @@ use std::{
 };
 use worker::Worker;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeOptions {
     /// Resolution root for relative paths, npm exports and document-model.
     pub project_root: PathBuf,
@@ -60,6 +62,21 @@ impl Recheck {
 impl std::fmt::Debug for Recheck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Recheck")
+    }
+}
+
+/// The values of the environment can be secret, so this shows only the names.
+impl std::fmt::Debug for NodeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeOptions")
+            .field("project_root", &self.project_root)
+            .field("node", &self.node)
+            .field("timeout", &self.timeout)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("heap_mb", &self.heap_mb)
+            .field("environment", &self.environment.keys())
+            .field("approved_sources", &self.approved_sources)
+            .finish_non_exhaustive()
     }
 }
 
