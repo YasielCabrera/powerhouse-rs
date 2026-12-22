@@ -1,4 +1,6 @@
-use crate::{Resolution, Run, StepRecord, Value, WaitKind, Waitpoint, blocks::iso, json};
+use crate::{
+    Failure, Resolution, Run, Step, StepRecord, Value, WaitKind, Waitpoint, blocks::iso, json,
+};
 use anyhow::{Context, Result, bail, ensure};
 
 /// When a wait configured with `expiresAfter` and `expiresUnit` ends.
@@ -20,6 +22,75 @@ pub(crate) fn expiry(input: &Value, now: u64) -> Result<Option<u64>> {
     };
     Ok(Some(now.saturating_add((amount * factor).ceil() as u64)))
 }
+/// Who may decide an approval: a list, or text with spaces or commas between
+/// the addresses. A single expression in the settings gives either one.
+fn approvers(value: &Value) -> Result<Vec<String>> {
+    let entries: Vec<String> = match value {
+        Value::Array(list) => list
+            .iter()
+            .map(|entry| match entry {
+                Value::Null => Ok(String::new()),
+                Value::String(text) => Ok(text.trim().to_owned()),
+                Value::Array(_) | Value::Object(_) => {
+                    bail!("an approver must be an address, not a list or an object")
+                }
+                other => Ok(other.to_string()),
+            })
+            .collect::<Result<_>>()?,
+        Value::String(text) => text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::to_owned)
+            .collect(),
+        _ => vec![],
+    };
+    let mut found = vec![];
+    for entry in entries {
+        if !entry.is_empty() && !found.contains(&entry) {
+            found.push(entry);
+        }
+    }
+    Ok(found)
+}
+/// When a decision needs a reason. An unknown rule is no rule.
+fn reason_rule(config: &Value) -> &str {
+    match config["reasonRequiredOn"].as_str() {
+        Some(rule @ ("reject" | "both")) => rule,
+        _ => "none",
+    }
+}
+/// Refuse a waiting step whose settings make no sense, before it waits.
+/// `input` is the configuration of the step after its expressions.
+pub(crate) fn check(step: &Step, input: &Value, now: u64) -> Result<(), Failure> {
+    let approval = step.is_core("approval");
+    if !approval && !step.is_core("waitForWebhook") {
+        return Ok(());
+    }
+    let refuse = |error: anyhow::Error| Failure::new("CoreActionError", error.to_string());
+    expiry(input, now).map_err(refuse)?;
+    if !approval {
+        return Ok(());
+    }
+    check_approvers(step, input).map_err(refuse)
+}
+/// Refuse an approval that names nobody although its author limits it.
+pub(crate) fn check_approvers(step: &Step, input: &Value) -> Result<()> {
+    let list = approvers(&input["approvers"])?;
+    let limited = match &step.config {
+        Value::Object(config) => config.get("approvers").is_some_and(|v| match v {
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        }),
+        // One expression gives the whole configuration.
+        _ => input.get("approvers").is_some(),
+    };
+    ensure!(
+        !limited || !list.is_empty(),
+        "the approvers setting names nobody. Remove it if everyone who may start this workflow may decide"
+    );
+    Ok(())
+}
 impl Waitpoint {
     pub(crate) fn new(
         step: &StepRecord,
@@ -32,23 +103,6 @@ impl Waitpoint {
         let mut expiry = None;
         if matches!(kind, WaitKind::Approval | WaitKind::Webhook) {
             expiry = self::expiry(input, now)?.into_iter().chain(limit).min();
-            if kind == WaitKind::Approval {
-                if let Some(approvers) = input.get("approvers").filter(|v| !v.is_null()) {
-                    ensure!(
-                        approvers.as_array().is_some_and(|v| v
-                            .iter()
-                            .all(|s| s.as_str().is_some_and(|id| !id.trim().is_empty()))),
-                        "invalid approver list"
-                    );
-                }
-                ensure!(
-                    matches!(
-                        input["reasonRequiredOn"].as_str(),
-                        None | Some("none" | "both" | "reject")
-                    ),
-                    "invalid approval condition"
-                );
-            }
         }
         Ok(Self {
             step_id: step.step_id.clone(),
@@ -92,8 +146,8 @@ impl Waitpoint {
             json!({"title":config["title"].as_str().unwrap_or("Approval"),"body":config["body"],
                 "approveLabel":config["approveLabel"].as_str().unwrap_or("Approve"),
                 "rejectLabel":config["rejectLabel"].as_str().unwrap_or("Reject"),
-                "reasonRequiredOn":config["reasonRequiredOn"].as_str().unwrap_or("none"),
-                "approvers":config["approvers"].as_array().cloned().unwrap_or_default()})
+                "reasonRequiredOn":reason_rule(config),
+                "approvers":approvers(&config["approvers"])?})
         } else {
             Value::Null
         };
@@ -139,12 +193,13 @@ impl Run {
                 _ => None,
             })
             .context("approval must specify a decision")?;
-        if let Some(allowed) = config["approvers"].as_array().filter(|a| !a.is_empty()) {
+        let allowed = approvers(&config["approvers"])?;
+        if !allowed.is_empty() {
             let actor = actor.context("a listed approver is required")?;
             let tail = actor.rsplit(':').next().unwrap_or_default();
             ensure!(
                 !tail.is_empty()
-                    && allowed.iter().filter_map(Value::as_str).any(|a| a
+                    && allowed.iter().any(|a| a
                         .rsplit(':')
                         .next()
                         .is_some_and(|id| id.eq_ignore_ascii_case(tail))),
@@ -155,10 +210,9 @@ impl Run {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let rule = reason_rule(config);
         ensure!(
-            reason.is_some()
-                || !(config["reasonRequiredOn"] == "both"
-                    || !approved && config["reasonRequiredOn"] == "reject"),
+            reason.is_some() || !(rule == "both" || !approved && rule == "reject"),
             "a reason is required for this decision"
         );
         Ok(

@@ -604,8 +604,9 @@ impl Engine {
             if !skip {
                 match resolve(&current.scope, &step.config) {
                     Ok(value) => {
-                        refused =
-                            crate::dynamic::check(&value, step.property_settings.as_deref()).err();
+                        refused = crate::dynamic::check(&value, step.property_settings.as_deref())
+                            .and_then(|()| crate::waits::check(step, &value, now))
+                            .err();
                         input = value;
                     }
                     Err(e) => refused = Some(Failure::new("ExpressionError", e.to_string())),
