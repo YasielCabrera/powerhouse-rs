@@ -36,7 +36,10 @@ export async function connect(
   router.on("boot-error", (msg) => onBootError?.(msg.message));
   const request = (message) => router.request((id) => ({ ...message, id }));
   const call = (k, method, ...args) => request({ k, method, args });
+  // The worker holds events back while the page stands still.
+  const alive = setInterval(() => transport.post({ k: "ping" }), 2000);
   const close = () => {
+    clearInterval(alive);
     transport.post({ k: "disconnect" });
     router.detach();
     transport.close();
