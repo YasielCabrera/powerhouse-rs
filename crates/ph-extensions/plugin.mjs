@@ -1,6 +1,7 @@
 // A single instance lives from the initial transform through shutdown.
 // GraphQL resolver code stays here. Rust owns publication and all I/O.
 let pluginContext, pluginRequest, pluginRegistration;
+let drivesReady = false;
 const pluginGraphs = new Map();
 const pluginHooks = [
   "transformServerOptions",
@@ -42,10 +43,17 @@ function pluginGraphService() {
   let registering = true;
   const checks = new Set();
   function registerSubgraphInstance(value, supergraph = "", core = false) {
-    if (!registering || supergraph || core)
+    if (!registering)
       throw Error(
-        "Register application subgraphs during startup on the default graph",
+        "Register plugin subgraphs before onSubgraphsRegistering ends",
       );
+    // This server has one graph. TypeScript calls it "graphql".
+    if (supergraph && supergraph !== "graphql")
+      throw Error(
+        `The graph ${JSON.stringify(supergraph)} is not supported by this host. Register the subgraph on "graphql"`,
+      );
+    if (core)
+      throw Error("A plugin cannot register a core subgraph on this host");
     if (
       !value?.name ||
       !value.resolvers ||
@@ -85,7 +93,8 @@ function pluginGraphService() {
   });
 }
 
-function pluginHttpApi() {
+/** The members of the TypeScript `API` object that a plugin can use. */
+function pluginApi(requireAuthenticatedCaller) {
   const app = {};
   for (const verb of verbs)
     app[verb.toLowerCase()] = (path, handler) => {
@@ -96,23 +105,31 @@ function pluginHttpApi() {
       });
       return app;
     };
-  return refuseMembers({ app, http: httpScope }, "ctx.api", [
+  const api = {
+    app,
+    http: httpScope,
+    graphqlManager: pluginGraphService(),
+    requireAuthenticatedCaller,
+    // This host reads every bearer, so TypeScript would have the service.
+    authService: missing(
+      "ctx.api.authService",
+      "The host has already verified the caller. Use ctx.user of the request.",
+    ),
+    authorizationService,
+    readableDocuments,
+    relationalDb: packageServices().relationalDb,
+    readiness: supported("ctx.api.readiness", { isReady: () => drivesReady }),
+  };
+  return refuseMembers(api, "ctx.api", [
     "httpAdapter",
     "port",
     "httpServer",
     "httpRoutes",
-    "graphqlManager",
     "packages",
     "attachments",
     "attachmentReferenceIndex",
     "attachmentAccess",
     "attachmentClientProvider",
-    "authService",
-    "requireAuthenticatedCaller",
-    "authorizationService",
-    "relationalDb",
-    "readableDocuments",
-    "readiness",
     "inspection",
     "dispose",
   ]);
@@ -161,7 +178,7 @@ async function runPlugin(q) {
     await openServices(pluginRequest);
     Object.assign(pluginContext, {
       serverPort: server.port,
-      api: pluginHttpApi(),
+      api: pluginApi(q.requireAuthenticatedCaller),
     });
   }
   if (hook === "onReactorReady") {
@@ -171,7 +188,7 @@ async function runPlugin(q) {
       read,
       write,
       lateSubgraphs: [],
-      graphqlManager: pluginGraphService(),
+      graphqlManager: pluginContext.api.graphqlManager,
       reactorClientModule: supported("ctx.reactorClientModule", {
         client,
         read,
@@ -182,6 +199,7 @@ async function runPlugin(q) {
   }
   await component.hooks?.[hook]?.(pluginContext);
   if (hook === "onSubgraphsRegistering") await pluginRegistration();
+  if (hook === "onDrivesReady") drivesReady = true;
   return true;
 }
 

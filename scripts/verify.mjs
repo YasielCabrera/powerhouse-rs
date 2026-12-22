@@ -333,6 +333,7 @@ if (source) {
   add("Host export and replay flags", node, ["interop/host.mjs"]);
   add("Live host launch and stop", node, ["interop/host-run.mjs"]);
   add("Switchboard lifecycle plugins", node, ["interop/plugins.mjs"]);
+  add("Portle plugin", node, ["interop/portle.mjs"]);
   if (!ignored)
     cargo(
       "Authoring fixtures",

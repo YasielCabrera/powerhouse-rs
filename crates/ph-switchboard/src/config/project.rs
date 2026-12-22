@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const FILE: &str = "powerhouse.config.json";
+pub(crate) const FILE: &str = "powerhouse.config.json";
 /// Sections in which an unread key is worth a warning. The others configure
 /// Connect, Studio and the code generators.
 const SECTIONS: [&str; 5] = ["ai", "auth", "reactor", "switchboard", "workflows"];

@@ -447,6 +447,77 @@ export const plugin = {
   },
 };
 
+const failure = (run: () => unknown) => {
+  try {
+    run();
+    return null;
+  } catch (error) {
+    return (error as Error).message;
+  }
+};
+/** What the plugin `tunnel` decides by. */
+const facts = ({ api }: any) => ({
+  policy: api.authorizationService.config.policy,
+  admins: api.authorizationService.config.admins,
+  defaultProtection: api.authorizationService.config.defaultProtection,
+  identityResolved: api.authService !== undefined,
+  requireAuthenticatedCaller: api.requireAuthenticatedCaller,
+  ready: api.readiness.isReady(),
+});
+const seen: { refused: unknown[]; [name: string]: unknown } = { refused: [] };
+
+/** A plugin that uses the host as the official Portle plugin does. */
+export const tunnel = {
+  name: "tunnel",
+  appliesTo: "switchboard",
+  hooks: {
+    onHttpMounting(ctx: any) {
+      seen.mounting = facts(ctx);
+    },
+    onSubgraphsRegistering(ctx: any) {
+      const graph = {
+        name: "tunnel",
+        typeDefs: `type Query { tunnel: String! facts(id: String!): String! }
+          type Subscription { tunnelStart: String }`,
+        relationalDb: ctx.api.relationalDb,
+        resolvers: {
+          Subscription: {
+            tunnelStart: (_: unknown, input: unknown, ctx: unknown) =>
+              streams.slowStart!("tunnel", { ctx }),
+          },
+          Query: {
+            tunnel: () => "up",
+            async facts(_: unknown, { id }: { id: string }, { user }: any) {
+              const address = user?.address;
+              const { api } = ctx;
+              return JSON.stringify({
+                ...seen,
+                request: facts(ctx),
+                configFile: ctx.options.configFile,
+                canRead: await api.authorizationService.canRead(id, address),
+                filter: api.readableDocuments.filterFor(address).kind,
+              });
+            },
+          },
+        },
+      };
+      const register = (...args: unknown[]) =>
+        ctx.graphqlManager.registerSubgraphInstance(graph, ...args);
+      seen.refused.push(
+        failure(() => register("other", false)),
+        failure(() => register("graphql", true)),
+      );
+      ctx.lateSubgraphs.push(register("graphql", false));
+    },
+    onDrivesReady(ctx: any) {
+      seen.drives = facts(ctx);
+      const { graphqlManager } = ctx.api;
+      const late = () => graphqlManager.registerSubgraphInstance({}, "graphql");
+      seen.refused.push(failure(late));
+    },
+  },
+};
+
 export const piece = {
   displayName: "Probe",
   auth: undefined,
