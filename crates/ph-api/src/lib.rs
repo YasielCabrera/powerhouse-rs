@@ -20,6 +20,7 @@ mod models;
 mod paths;
 mod reactor;
 mod unions;
+mod weight;
 pub use access::{Host, Identity, PackageService, RequestContext};
 pub use administration::{AuthGraph, SystemGraph};
 pub use anyhow::Result;

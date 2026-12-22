@@ -698,11 +698,12 @@ fn compile(
             .contains_key("Subscription")
             .then_some("Subscription"),
     )
+    .extension(crate::weight::QueryWeight)
     .extension(crate::paths::Paths)
     .extension(crate::unions::UnionFragments)
     .limit_depth(32)
-    .limit_complexity(20_000)
-    .limit_recursive_depth(64)
+    .limit_complexity(crate::weight::MAX_SELECTIONS)
+    .limit_recursive_depth(crate::weight::MAX_NESTING)
     .limit_directives(64);
     if let Some(discovery) = discovery {
         schema = schema.extension(discovery);
