@@ -45,7 +45,7 @@ const invoke = (cmd, args, options = {}) =>
     timeout: 180000,
     ...options,
   });
-const ph = (...args) => JSON.parse(invoke(bin("ph"), args));
+const ph = (...args) => JSON.parse(invoke(bin("ph-rs"), args));
 const fresh = (cmd, args) =>
   JSON.parse(
     invoke(cmd, args, {
@@ -134,7 +134,7 @@ async function verifyHost() {
   writeFileSync(metadata, JSON.stringify({ ...definition, signIn: true }));
   assert.throws(() => ph(...common, "--check"), /desktop sign-in/);
   writeFileSync(metadata, JSON.stringify(definition));
-  const lines = invoke(bin("ph"), [...common, "--probe", ...capture])
+  const lines = invoke(bin("ph-rs"), [...common, "--probe", ...capture])
     .trim()
     .split("\n")
     .map((x) => JSON.parse(x));
@@ -145,7 +145,7 @@ async function verifyHost() {
   assert.equal(summary.url, report.origin);
   assert.deepEqual(ph("ps", ...control), {});
   await assert.rejects(fetch(report.origin + "/health"));
-  const server = spawn(bin("ph"), common, {
+  const server = spawn(bin("ph-rs"), common, {
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });

@@ -20,7 +20,7 @@ import ts from "typescript";
 const cwd = await mkdtemp(resolve("target/npm-consumer-"));
 const exe = (name) =>
   resolve("target/debug", name + (process.platform === "win32" ? ".exe" : ""));
-const ph = exe("ph");
+const ph = exe("ph-rs");
 const guest = resolve("target/wasm32-unknown-unknown/release");
 const run = (program, ...args) =>
   promisify(execFile)(program, args, {

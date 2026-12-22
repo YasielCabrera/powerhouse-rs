@@ -268,7 +268,7 @@ impl Receipt {
     }
 }
 
-/// Compiled into the application's executable by `ph bundle`. The installed
+/// Compiled into the application's executable by `ph-rs bundle`. The installed
 /// application never discovers executable paths by scanning the data directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

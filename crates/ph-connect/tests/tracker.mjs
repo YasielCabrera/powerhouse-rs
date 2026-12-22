@@ -85,7 +85,7 @@ try {
   writeFileSync(settings, JSON.stringify(config));
   const { sha256 } = JSON.parse(
     execFileSync(
-      "target/debug/ph",
+      "target/debug/ph-rs",
       [
         "connect",
         "build",

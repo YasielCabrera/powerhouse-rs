@@ -108,7 +108,7 @@ impl Dev {
     ) -> Result<WindowLaunch> {
         ensure!(
             deployment.connect.is_some(),
-            "ph dev needs a Connect or desktop host"
+            "ph-rs dev needs a Connect or desktop host"
         );
         let mut meta = Metadata::read(
             &self.run.control.root()?,
@@ -125,7 +125,7 @@ impl Dev {
         );
         ensure!(
             self.run.check || program.is_file(),
-            "build ph-window beside ph or set --desktop-shell to its path"
+            "build ph-window beside ph-rs or set --desktop-shell to its path"
         );
         let profile = self
             .run
@@ -221,11 +221,11 @@ impl Build {
                 && !options.memory
                 && options.hypercore.is_none()
                 && options.postgres_env.is_none(),
-            "ph build takes storage and service policy from the host"
+            "ph-rs build takes storage and service policy from the host"
         );
         ensure!(
             !self.run.check && (self.run.port.is_none() || self.tauri),
-            "--port needs --tauri for packaging. Use ph dev --check for launch checks"
+            "--port needs --tauri for packaging. Use ph-rs dev --check for launch checks"
         );
         let (export, deployment) = self.run.load()?;
         let mut platform = self.platform.clone();

@@ -15,8 +15,8 @@ cargo install --locked wasm-bindgen-cli --version 0.2.130
 cargo build --locked -p ph-cli -p ph-switchboard
 export PATH="$PWD/target/debug:$PATH"
 export PH_TS_SOURCE=/absolute/path/to/prepared/powerhouse-cf
-ph connect build crates/ph-tracker -o target/tracker.zip
-ph connect inspect target/tracker.zip
+ph-rs connect build crates/ph-tracker -o target/tracker.zip
+ph-rs connect inspect target/tracker.zip
 cargo run --locked -p ph-tracker --bin service -- \
   --data-dir .server --connect target/tracker.zip --starter
 ```
@@ -30,23 +30,23 @@ Try an offline edit after the service worker finishes installing. Stop the serve
 A release engineer with the prepared TypeScript source can compile the shared UI once. The [shell compiler](../crates/ph-connect/js/shell.mjs) records the source commit, package version, license and worker protocol. The resulting archive is a build input with no project data. Preserve its notices and license.
 
 ```sh
-ph connect shell --source "$PH_TS_SOURCE" -o target/connect-shell.zip
-ph connect inspect target/connect-shell.zip --shell
+ph-rs connect shell --source "$PH_TS_SOURCE" -o target/connect-shell.zip
+ph-rs connect inspect target/connect-shell.zip --shell
 ```
 
 Give developers the shell and its SHA-256 through an authenticated release channel. A developer with the Rust SDK, its npm dependencies and the Wasm tools can then run the following commands. Set `PH_CONNECT_SHELL_SHA256` to the approved digest from the release channel.
 
 ```sh
 export PH_CONNECT_SHELL=/absolute/path/to/connect-shell.zip
-ph connect inspect "$PH_CONNECT_SHELL" --shell --sha256 "$PH_CONNECT_SHELL_SHA256"
-ph connect build examples/field-notes -o target/notes.zip
+ph-rs connect inspect "$PH_CONNECT_SHELL" --shell --sha256 "$PH_CONNECT_SHELL_SHA256"
+ph-rs connect build examples/field-notes -o target/notes.zip
 ```
 
 `--shell PATH` and `--shell-sha256 HEX` select the same inputs on one command. A supplied shell takes precedence over `PH_TS_SOURCE`. Only the final site ZIP can be mounted in Switchboard or a [desktop window](desktop.md#open-connect-in-a-desktop-window). Keep a previous site ZIP available for rollback.
 
 ## Put a project in the browser
 
-`ph new ../notes` and `ph new --template tracker ../planner` generate a Cargo workspace, cases, desktop application, service and Rust web editor. First run `cargo test --all-features` in the project to create its lockfile. Then use `ph connect build . -o site.zip` there. Use `--sdk PATH` if the CLI moved. The generated README includes the service command.
+`ph-rs new ../notes` and `ph-rs new --template tracker ../planner` generate a Cargo workspace, cases, desktop application, service and Rust web editor. First run `cargo test --all-features` in the project to create its lockfile. Then use `ph-rs connect build . -o site.zip` there. Use `--sdk PATH` if the CLI moved. The generated README includes the service command.
 
 | Project input | Purpose |
 | --- | --- |
@@ -58,7 +58,7 @@ ph connect build examples/field-notes -o target/notes.zip
 | `worker.mjs` | Optional trusted setup, including account resolution, endpoint approval and package selection. |
 | `manifest.webmanifest` and `icon.png` | Optional installed-site description and icon. |
 
-The [build command](../crates/ph-cli/src/connect.rs) compiles models and UI separately. The model is an import-free executable for deterministic replay. The UI can access browser APIs. Keep the wasm-bindgen CLI at the exact [locked version](../Cargo.lock). Use `--no-build` only to reuse the worker, platform guests, model and editor built from the same sources. Use a fresh ZIP path. `ph connect pack PUBLIC_DIR -o site.zip` packages a separately compiled public directory. Inspect the files before packing.
+The [build command](../crates/ph-cli/src/connect.rs) compiles models and UI separately. The model is an import-free executable for deterministic replay. The UI can access browser APIs. Keep the wasm-bindgen CLI at the exact [locked version](../Cargo.lock). Use `--no-build` only to reuse the worker, platform guests, model and editor built from the same sources. Use a fresh ZIP path. `ph-rs connect pack PUBLIC_DIR -o site.zip` packages a separately compiled public directory. Inspect the files before packing.
 
 ### A Yew editor
 
@@ -68,7 +68,7 @@ Use the same Rust state and input types as the native editor. The [notes compone
 ph_web::export_editors!((Notes, TYPE, "notes-editor", "Notes"));
 ```
 
-A generated project keeps each component in `web/src/editors` and `ph generate web-editor NAME` maintains this call. In a hand-written crate, write it yourself.
+A generated project keeps each component in `web/src/editors` and `ph-rs generate web-editor NAME` maintains this call. In a hand-written crate, write it yourself.
 
 A component takes `&ph_web::EditorProps`. Read typed state with `props.document.global::<State>()`. Clone `props.dispatch` into the event handler. Await `dispatch.send("SET_TEXT", &input)` for a single edit or `dispatch.batch(&actions)` for a group. The returned document is the read result of the write. Display errors to the user and keep their draft. The adapter updates a component in place, releases it when selection changes and refuses stale writes.
 
@@ -79,7 +79,7 @@ A component takes `&ph_web::EditorProps`. Read typed state with `props.document.
 The [Field Notes project](../examples/field-notes) combines the TypeScript Sprint model, a Rust Files model and React components using the original hooks.
 
 ```sh
-ph connect build examples/field-notes -o target/field-notes.zip
+ph-rs connect build examples/field-notes -o target/field-notes.zip
 ph-switchboard --data-dir target/field-notes-db --connect target/field-notes.zip
 ```
 
@@ -87,7 +87,7 @@ Open the site, create a drive, add **Sprint** or **Files**, and try an attachmen
 
 In `worker.mjs` return `attachmentReplication: "auto"` for both directions, `"download"` for reads only or `"off"` for local bytes only. The default is `"auto"` when the local file service is active. A failed transfer can be retried independently of the document operation. Test this with [the offline file exercise](../crates/ph-connect/tests/files.mjs), which stops the server, closes the browser, reopens cached bytes, adds a second file offline and checks the published reference after reconnection. A storeless client uses the server's file service directly.
 
-For a trusted external project run `ph package import PROJECT OUTPUT --discover --connect`. Build the destination with `ph --package OUTPUT/powerhouse.json connect build APP -o site.zip`. Repeat `--package` for dependencies. Use a project with different model IDs from the added packages. Repeat `--wasm FILE` for additional Rust model families. See the [package guide](packages.md) for selecting exports and locking dependencies.
+For a trusted external project run `ph-rs package import PROJECT OUTPUT --discover --connect`. Build the destination with `ph-rs --package OUTPUT/powerhouse.json connect build APP -o site.zip`. Repeat `--package` for dependencies. Use a project with different model IDs from the added packages. Repeat `--wasm FILE` for additional Rust model families. See the [package guide](packages.md) for selecting exports and locking dependencies.
 
 The browser receives selected model and editor builds. Server-only resolvers, Node environments, credentials and database paths stay out of the public package. Anything in an approved browser module is public. Review transitive imports. The CLI inspects the modules at build time, checks family pins and writes `powerhouse.models.json`. Switchboard checks shared versions at startup and during package replacement. A server may host a site with a client-only model. To synchronize that model, register it on both peers and run its behavior cases.
 
@@ -150,11 +150,11 @@ A package with `./processors` browser exports can install a browser processor du
 
 ## Deploy or replace a site
 
-1. Record the ZIP SHA-256 independently at build time. Run `ph connect inspect site.zip --sha256 EXPECTED` on the deployment machine.
+1. Record the ZIP SHA-256 independently at build time. Run `ph-rs connect inspect site.zip --sha256 EXPECTED` on the deployment machine.
 2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. A custom product binary can pass these to the same builder.
 3. Open `/` and verify the application and the drive. Check `/ready`, `/graphql/r` and `/explorer`. The ZIP server supports compressed responses and cache validators. API routes remain separate from client navigation.
 4. Keep the previous ZIP and compatible model versions. Test the update with pending edits and an offline browser restart. A code rollback is safe only while the previous code can read the stored profile and signed model history.
 
-For a custom shell, `ph worker ./worker.mjs -o dist/__reactor_worker__` packages the Rust owner, key worker, PGlite assets and setup module. Include the approved models in the worker configuration. Await `prepareConnect({ namespace })` from `/__reactor_worker__/prepare.js` before importing the Connect entry. Use the same namespace in the app. See the [owner adapter](../crates/ph-connect-worker/js/host.mjs) and [production build](../crates/ph-connect/js/build.mjs).
+For a custom shell, `ph-rs worker ./worker.mjs -o dist/__reactor_worker__` packages the Rust owner, key worker, PGlite assets and setup module. Include the approved models in the worker configuration. Await `prepareConnect({ namespace })` from `/__reactor_worker__/prepare.js` before importing the Connect entry. Use the same namespace in the app. See the [owner adapter](../crates/ph-connect-worker/js/host.mjs) and [production build](../crates/ph-connect/js/build.mjs).
 
 The [worker handoff helper](../crates/ph-connect-worker/js/handoff.mjs) keeps the TypeScript and Rust stores separate. Route writes through its shared lock in every tab, pause peer sync, enumerate complete readable documents and run `switchTo` with the other worker. It verifies signed prefixes and applied results before changing the active profile. A divergent destination blocks the switch. Resume sync after releasing the lock. Test rollback with the same procedure. This helper does not transfer attachment caches, identity secrets or private plugin state. See the [two-tab test](../crates/ph-connect-worker/tests/connect/journey.mjs) and [installed site tests](../crates/ph-connect/tests/site.mjs).

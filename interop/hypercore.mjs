@@ -24,7 +24,7 @@ const exec = async (...args) =>
   JSON.parse(
     (
       await run(
-        process.env.PH_CLI ?? "target/debug/ph",
+        process.env.PH_CLI ?? "target/debug/ph-rs",
         ["--data-dir", profile, ...args],
         { timeout: 30000 },
       )

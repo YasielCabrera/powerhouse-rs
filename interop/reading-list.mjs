@@ -23,7 +23,7 @@ const source = process.env.PH_TS_SOURCE;
 assert.ok(source, "set PH_TS_SOURCE to a TypeScript checkout");
 const fixtures = resolve(source, "apps/academy/evals");
 const cwd = await mkdtemp(resolve("target/reading-list-"));
-const ph = resolve("target/debug/ph");
+const ph = resolve("target/debug/ph-rs");
 const command = async (...args) =>
   JSON.parse(
     (await promisify(execFile)(ph, args, { cwd, timeout: 60_000 })).stdout,

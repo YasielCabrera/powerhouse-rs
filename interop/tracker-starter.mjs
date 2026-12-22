@@ -21,7 +21,7 @@ const cargo = (...args) =>
 let proc, closed;
 try {
   if (!process.env.PH_STARTER_BUILT) {
-    execFileSync(exe("ph"), ["new", "--template", "tracker", project], {
+    execFileSync(exe("ph-rs"), ["new", "--template", "tracker", project], {
       stdio: "inherit",
     });
     cargo("test", "--all-features");

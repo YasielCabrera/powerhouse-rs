@@ -19,7 +19,7 @@ fn installed_ts_bin_and_local_conditional_entry_receive_original_arguments() -> 
     )?;
     fs::write(package.join("failure.mjs"), "process.exit(9);")?;
     let exec = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ph"))
+        Command::new(env!("CARGO_BIN_EXE_ph-rs"))
             .current_dir(dir.path())
             .env("PH_TEST", "present")
             .args(["package", "run"])

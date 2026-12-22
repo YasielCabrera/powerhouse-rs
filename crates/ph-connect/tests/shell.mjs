@@ -16,7 +16,7 @@ delete env.PH_CONNECT_SHELL;
 delete env.PH_CONNECT_SHELL_SHA256;
 const command = (args, options = {}) =>
   JSON.parse(
-    execFileSync("target/debug/ph", ["connect", ...args], {
+    execFileSync("target/debug/ph-rs", ["connect", ...args], {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
       env,

@@ -31,7 +31,7 @@ For a single local board use `cargo run --locked -p ph-tracker -- --demo` in an 
 | An independent application using its own UI toolkit | A Tokio runtime, client calls, subscriptions and orderly shutdown | [Application guide](applications.md#use-an-embedded-or-remote-reactor) |
 | The same application in a browser | A Yew or React editor and a Connect configuration | [Connect guide](connect.md) |
 
-Use `ph new ../notes` to start a model and editor, or `ph new --template tracker ../planner` for a full application. Both projects depend on the selected SDK checkout. Keep the checkout available to Cargo and pin the application and SDK revisions together.
+Use `ph-rs new ../notes` to start a model and editor, or `ph-rs new --template tracker ../planner` for a full application. Both projects depend on the selected SDK checkout. Keep the checkout available to Cargo and pin the application and SDK revisions together.
 
 `Desktop::model` registers a native code-first model. `Desktop::editor` accepts a factory. Implement `Editor::document_type` and `Editor::show`. Read `ctx.document` and submit edits through `ctx.dispatch_input`. Keep the revision that the user began editing so a remote change can trigger a choice to keep the draft or reload the document.
 
@@ -53,9 +53,9 @@ The following example runs an actual TypeScript model and two React editors. The
 npm ci --ignore-scripts
 cargo build --locked -p ph-cli -p ph-desktop
 export PATH="$PWD/target/debug:$PATH"
-ph package import ./examples/field-notes target/journal \
+ph-rs package import ./examples/field-notes target/journal \
   --discover --standalone --node-project "$PWD"
-ph package verify target/journal/powerhouse.json
+ph-rs package verify target/journal/powerhouse.json
 ph-desktop --data-dir target/journal-data --demo \
   --package target/journal/powerhouse.json
 ```
@@ -87,7 +87,7 @@ Use this path for an existing Connect project or for a Rust web editor that shar
 ```sh
 cargo build --locked -p ph-cli -p ph-window
 export PATH="$PWD/target/debug:$PATH"
-ph connect build examples/field-notes -o target/field-site.zip
+ph-rs connect build examples/field-notes -o target/field-site.zip
 ph-window --connect target/field-site.zip --data-dir target/field-profile
 ```
 
@@ -95,12 +95,12 @@ Create a local drive, choose **Add new**, add a **Sprint**, then reopen the same
 
 The window permits only its own `http://127.0.0.1:PORT` origin and denies requests for new windows. Treat every bundled script and dependency as trusted. On macOS 14 and later the launcher selects a WebKit data store by profile directory. A private per-origin key file in the profile lets the dedicated identity worker wrap its signing key without persisting a structured clone of a `CryptoKey`. The native bootstrap passes the wrapping material to the fixed worker before the UI starts. No HTTP endpoint exports it. The origin's IndexedDB holds the sealed identity. Back up the profile securely. Moving or deleting either part can leave a profile inaccessible.
 
-For an existing desktop host use a [portable host export](operations.md#run-a-host) or the name of a trusted project host. The site compiler takes the host settings and optional application code. `ph run` is headless. `ph dev` owns a native window alongside its member services. Closing it drains the host. `ph stop` requests the same shutdown. A development host on an explicitly ephemeral port gets a new web origin on the next run. Use a fixed port to retain development edits.
+For an existing desktop host use a [portable host export](operations.md#run-a-host) or the name of a trusted project host. The site compiler takes the host settings and optional application code. `ph-rs run` is headless. `ph-rs dev` owns a native window alongside its member services. Closing it drains the host. `ph-rs stop` requests the same shutdown. A development host on an explicitly ephemeral port gets a new web origin on the next run. Use a fixed port to retain development edits.
 
 ```sh
-ph dev desktop.json --app examples/field-notes --user-data target/dev --check
-ph dev desktop.json --app examples/field-notes --user-data target/dev --port 6411
-ph build desktop.json --app examples/field-notes --locked -o target/desktop-install
+ph-rs dev desktop.json --app examples/field-notes --user-data target/dev --check
+ph-rs dev desktop.json --app examples/field-notes --user-data target/dev --port 6411
+ph-rs build desktop.json --app examples/field-notes --locked -o target/desktop-install
 ```
 
 The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. This native window ignores sign-in gates, update feeds, tray integration and file associations. Use Connect's in-app sign-in here, or [the Powerhouse shell](#keep-the-powerhouse-shell) when a project depends on those features.
@@ -108,7 +108,7 @@ The host profile supplies the name and application ID. `hosts/<host>/app.json` o
 To package a previously built site independently, run the following command after installing the packager. A `--window FILE` contains the window object alone. `--services FILE` includes a local service. Supply package manifests explicitly with `--package` for the server. The launcher assigns per-user storage and rejects external file paths in the distributed service configuration. Review all public assets, extension settings and service inputs for sensitive values before distribution.
 
 ```sh
-ph bundle crates/ph-window --locked --connect target/field-site.zip \
+ph-rs bundle crates/ph-window --locked --connect target/field-site.zip \
   --name "Field Notes" --identifier org.example.field-notes \
   -o target/field-window-install
 ```
@@ -117,7 +117,7 @@ ph bundle crates/ph-window --locked --connect target/field-site.zip \
 
 A TypeScript desktop project may already rely on `app.json` features such as the sign-in page, loading artwork, file associations or signed updates. Add `--tauri` to build that project around the published `ph-desktop-shell` crate. The shell keeps its own windows and sign-in. Rust Switchboard and the Rust browser worker replace the Node services behind it.
 
-| | `ph build` | `ph build --tauri` |
+| | `ph-rs build` | `ph-rs build --tauri` |
 | --- | --- | --- |
 | Window | `ph-window`, built in this repository | The published Tauri shell |
 | Node in the installer | Only with `--node-runtime` | Always. The shell starts its services through a Node sidecar, and sign-in uses Powerhouse's local-key helper |
@@ -126,7 +126,7 @@ A TypeScript desktop project may already rely on `app.json` features such as the
 
 ```sh
 npm ci --ignore-scripts
-ph build desktop.json --project ../my-project --app examples/field-notes \
+ph-rs build desktop.json --project ../my-project --app examples/field-notes \
   --tauri --port 6420 --locked -o target/shell-install
 ```
 
@@ -151,22 +151,22 @@ sudo apt-get install build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev
 
 ## Package an application
 
-Install [cargo-packager](https://docs.rs/cargo-packager/0.11.8/cargo_packager/) and the target platform's build tools. Build on the target OS. From the SDK checkout, with `ph` on the path, use a new directory for each release.
+Install [cargo-packager](https://docs.rs/cargo-packager/0.11.8/cargo_packager/) and the target platform's build tools. Build on the target OS. From the SDK checkout, with `ph-rs` on the path, use a new directory for each release.
 
 ```sh
 cargo install cargo-packager --version 0.11.8 --locked
-ph bundle crates/ph-tracker --locked -o target/tracker-install
-ph bundle crates/ph-desktop --locked -o target/workspace-install
+ph-rs bundle crates/ph-tracker --locked -o target/tracker-install
+ph-rs bundle crates/ph-desktop --locked -o target/workspace-install
 ```
 
-For a generated project run `cargo test --all-features` once to create its lockfile, then run `ph bundle . --locked` inside the project. The CLI reads `[package.metadata.powerhouse.desktop]` in [Cargo.toml](../crates/ph-tracker/Cargo.toml). Set `binary` to an application target and `identifier` to a stable reverse domain name. `productName` controls the product label. An optional `features` array selects an explicit feature set. Set `packages` to project-relative manifest paths for reusable builds. Call `ph_desktop::launch` with `option_env!("PH_DESKTOP_BUNDLE")` in the binary as in [the application entry](../crates/ph-desktop/src/main.rs).
+For a generated project run `cargo test --all-features` once to create its lockfile, then run `ph-rs bundle . --locked` inside the project. The CLI reads `[package.metadata.powerhouse.desktop]` in [Cargo.toml](../crates/ph-tracker/Cargo.toml). Set `binary` to an application target and `identifier` to a stable reverse domain name. `productName` controls the product label. An optional `features` array selects an explicit feature set. Set `packages` to project-relative manifest paths for reusable builds. Call `ph_desktop::launch` with `option_env!("PH_DESKTOP_BUNDLE")` in the binary as in [the application entry](../crates/ph-desktop/src/main.rs).
 
 `--debug` selects a rehearsal build. The CLI uses dedicated Cargo profiles and writes the installer and `release.json` to the destination. Use `--name`, `--identifier` and `--icon` to override branding. The icon must be a square SVG or PNG. An installed app defaults to the platform's local data directory under the identifier. Changing the identifier selects a new profile. `--data-dir` overrides it.
 
 To ship the Field Notes example with a local copy of Node, use the standalone manifest from above. Choose the matching platform binary and its license.
 
 ```sh
-ph --package target/journal/powerhouse.json bundle crates/ph-desktop \
+ph-rs --package target/journal/powerhouse.json bundle crates/ph-desktop \
   --name "Field Notes" --identifier dev.example.field-notes --locked \
   --node-runtime "$(node -p 'process.execPath')" \
   --node-license /path/to/node/LICENSE -o target/field-notes-install

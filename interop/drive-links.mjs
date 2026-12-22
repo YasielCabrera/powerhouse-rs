@@ -1,5 +1,5 @@
 // Exercise the exact link a Connect user shares with someone running a
-// Rust desktop app or ph CLI. All peers and stores are isolated.
+// Rust desktop app or ph-rs CLI. All peers and stores are isolated.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -34,7 +34,7 @@ try {
       JSON.parse(
         (
           await exec(
-            "target/debug/ph",
+            "target/debug/ph-rs",
             ["--data-dir", join(root, label), ...args],
             { timeout: 40_000 },
           )

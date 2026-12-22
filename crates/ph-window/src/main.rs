@@ -29,7 +29,7 @@ struct Options {
     /// Attach to an already running loopback host.
     #[arg(long)]
     url: Option<String>,
-    /// Exit when the owning ph process closes stdin.
+    /// Exit when the owning ph-rs process closes stdin.
     #[arg(long, requires = "url")]
     parent: bool,
     /// Choose an address on first launch. Reopens use that same port.

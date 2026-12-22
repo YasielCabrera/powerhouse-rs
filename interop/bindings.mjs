@@ -16,7 +16,7 @@ const target = resolve("target");
 const ph = join(
   target,
   "debug",
-  process.platform === "win32" ? "ph.exe" : "ph",
+  process.platform === "win32" ? "ph-rs.exe" : "ph-rs",
 );
 const cwd = await mkdtemp(join(target, "ph-bindings-"));
 const command = (...args) =>

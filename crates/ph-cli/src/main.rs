@@ -30,7 +30,7 @@ use std::{
 
 #[derive(Parser)]
 #[command(
-    name = "ph",
+    name = "ph-rs",
     about = "Powerhouse development and Reactor administration",
     version
 )]
@@ -834,32 +834,39 @@ mod parser_tests {
         let id = "--B3PlG-wLmnNsnTl9uyx_mDEXP3hC-tvfOM7ZR_pQk";
         for args in [
             vec![
-                "ph",
+                "ph-rs",
                 "create",
                 "lab/sprint",
                 "Field notes",
                 "--drive",
                 drive,
             ],
-            vec!["ph", "get", id],
-            vec!["ph", "apply", drive, "SET_NAME", "{}"],
-            vec!["ph", "drive", "move", drive, id, "--folder", drive],
-            vec!["ph", "access", id, "show"],
+            vec!["ph-rs", "get", id],
+            vec!["ph-rs", "apply", drive, "SET_NAME", "{}"],
+            vec!["ph-rs", "drive", "move", drive, id, "--folder", drive],
+            vec!["ph-rs", "access", id, "show"],
             vec![
-                "ph",
+                "ph-rs",
                 "sync",
                 "https://example.test/graphql/r",
                 drive,
                 "--document",
                 id,
             ],
-            vec!["ph", "history", "--effective", "notes"],
+            vec!["ph-rs", "history", "--effective", "notes"],
         ] {
             Options::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
         assert!(
-            Options::try_parse_from(["ph", "create", "lab/sprint", "n", "--drive", "--protected"])
-                .is_err()
+            Options::try_parse_from([
+                "ph-rs",
+                "create",
+                "lab/sprint",
+                "n",
+                "--drive",
+                "--protected"
+            ])
+            .is_err()
         );
     }
 }

@@ -20,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 const run = promisify(execFile);
 const token = randomUUID();
 const tmp = await mkdtemp(resolve("target/npm-release-"));
-const tool = resolve("target/debug/ph");
+const tool = resolve("target/debug/ph-rs");
 const json = JSON.stringify;
 const name = "@team/notes",
   version = "1.2.3",

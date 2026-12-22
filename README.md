@@ -39,14 +39,14 @@ query Release {
 ```sh
 cargo build --locked -p ph-cli
 export PATH="$PWD/target/debug:$PATH"
-ph new ../team-notes
+ph-rs new ../team-notes
 cd ../team-notes
 cargo test --all-features
 cargo run -- "First draft"
 cargo run --features desktop --bin desktop
 ```
 
-Add to the project later with `ph generate model`, `editor`, `subgraph` or `processor`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `cargo run --features server --bin switchboard` in that project to serve the same model. For a full board editor, search index and server, start with `ph new --template tracker ../team-planner` instead.
+Add to the project later with `ph-rs generate model`, `editor`, `subgraph` or `processor`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `cargo run --features server --bin switchboard` in that project to serve the same model. For a full board editor, search index and server, start with `ph-rs new --template tracker ../team-planner` instead.
 
 ## Choose an integration
 
@@ -70,9 +70,9 @@ From this checkout use Node 24, npm and Rust. The TypeScript runtime executes th
 npm ci --ignore-scripts
 cargo build --locked -p ph-cli
 export PATH="$PWD/target/debug:$PATH"
-ph package import ./interop/sprint.ts target/team-sprint --name @team/sprint
-ph --no-examples --package target/team-sprint/powerhouse.json cases contracts/models/sprint.json
-ph --no-examples --package target/team-sprint/powerhouse.json bindings lab/sprint
+ph-rs package import ./interop/sprint.ts target/team-sprint --name @team/sprint
+ph-rs --no-examples --package target/team-sprint/powerhouse.json cases contracts/models/sprint.json
+ph-rs --no-examples --package target/team-sprint/powerhouse.json bindings lab/sprint
 ```
 
 Review installed code and pin dependencies before use. A Node process can use the operating system privileges of its account. Never install a package on the strength of a document or remote advertisement.

@@ -249,7 +249,7 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
     }
     crate::generate::initialize(destination)?;
     Ok(
-        json!({"project":destination,"model":format!("{name}/note"),"start":["cargo test --all-features","cargo run","cargo run --features desktop --bin desktop","cargo run --features server --bin switchboard","ph connect build . -o site.zip"]}),
+        json!({"project":destination,"model":format!("{name}/note"),"start":["cargo test --all-features","cargo run","cargo run --features desktop --bin desktop","cargo run --features server --bin switchboard","ph-rs connect build . -o site.zip"]}),
     )
 }
 

@@ -66,7 +66,7 @@ Supply repeated `--driver` flags to compare ports in the same run. The default [
 
 ```sh
 node contracts/models.mjs --suite contracts/models/sprint.json \
-  --driver 'rust=["target/debug/ph","cases","--stdio"]' \
+  --driver 'rust=["target/debug/ph-rs","cases","--stdio"]' \
   --driver 'wasm=["node","interop/model-driver.mjs","target/wasm32-unknown-unknown/release/ph_sprint_example.wasm"]'
 ```
 

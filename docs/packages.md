@@ -20,30 +20,30 @@ export PATH="$PWD/target/debug:$PATH"
 
 ## Locate and pin a published package
 
-`ph registry` resolves a project registry, `PH_REGISTRY_URL` or an explicit `--registry URL`. The following example uses a project-specific release stream. Replace the example origin and package names before running it. For a public registry omit `--token-env`. The flag takes the name of a variable that contains a registry token.
+`ph-rs registry` resolves a project registry, `PH_REGISTRY_URL` or an explicit `--registry URL`. The following example uses a project-specific release stream. Replace the example origin and package names before running it. For a public registry omit `--token-env`. The flag takes the name of a variable that contains a registry token.
 
 ```sh
 export PH_REGISTRY_URL=https://registry.example.org
-ph registry --token-env TEAM_REGISTRY_TOKEN search planning --facets
-ph registry --token-env TEAM_REGISTRY_TOKEN lookup team/board
-ph registry --token-env TEAM_REGISTRY_TOKEN info @team/boards
-ph registry --token-env TEAM_REGISTRY_TOKEN lock @team/boards@1.2.0 -o board.lock.json
-ph registry --token-env TEAM_REGISTRY_TOKEN fetch board.lock.json target/board-source
-ph registry --token-env TEAM_REGISTRY_TOKEN outdated board.lock.json
+ph-rs registry --token-env TEAM_REGISTRY_TOKEN search planning --facets
+ph-rs registry --token-env TEAM_REGISTRY_TOKEN lookup team/board
+ph-rs registry --token-env TEAM_REGISTRY_TOKEN info @team/boards
+ph-rs registry --token-env TEAM_REGISTRY_TOKEN lock @team/boards@1.2.0 -o board.lock.json
+ph-rs registry --token-env TEAM_REGISTRY_TOKEN fetch board.lock.json target/board-source
+ph-rs registry --token-env TEAM_REGISTRY_TOKEN outdated board.lock.json
 ```
 
 The registry client can also query `whoami`, `pieces`, `piece` and `piece-versions`. Add `--piece` to `lock` for a workflow piece release. Review the origin, version, tarball and integrity in the generated lock. An additional public asset prefix needs `--asset-base URL` and never receives the registry token. For a local tarball use `fetch LOCK DIRECTORY --offline CACHE.tgz`. The [registry test](../interop/registry.mjs) uses a local authenticated registry, a real npm archive, an offline installation and tamper controls.
 
-A successful fetch verifies and extracts the files. It neither installs package dependencies nor runs lifecycle scripts. Review the artifact and prepare its locked dependencies before using it as an import source. The second lock created by `ph package import` describes the compiled model and extension artifacts that the host may actually execute.
+A successful fetch verifies and extracts the files. It neither installs package dependencies nor runs lifecycle scripts. Review the artifact and prepare its locked dependencies before using it as an import source. The second lock created by `ph-rs package import` describes the compiled model and extension artifacts that the host may actually execute.
 
 ## Import a TypeScript model
 
 ```sh
-ph package exports ./interop/sprint.ts
-ph package models ./interop/sprint.ts --export Sprint
-ph package import ./interop/sprint.ts target/team-sprint --name @team/sprint
-ph package verify target/team-sprint/powerhouse.json
-ph --no-examples --package target/team-sprint/powerhouse.json cases contracts/models/sprint.json
+ph-rs package exports ./interop/sprint.ts
+ph-rs package models ./interop/sprint.ts --export Sprint
+ph-rs package import ./interop/sprint.ts target/team-sprint --name @team/sprint
+ph-rs package verify target/team-sprint/powerhouse.json
+ph-rs --no-examples --package target/team-sprint/powerhouse.json cases contracts/models/sprint.json
 ```
 
 The native examples include `lab/sprint`, so disable them to exercise the imported implementation. A passing case report here means the TypeScript reducer ran in the Rust host. Start the model on both desktop and server with the same `--package` flag and different data directories.
@@ -57,10 +57,10 @@ By default the bundler compiles local imports and reports external dependencies.
 Use `--standalone` to build a directory that includes the npm dependencies needed by the approved model and server extensions. Start with a reviewed `package.json` and `package-lock.json` and populate the local npm cache with `npm ci --ignore-scripts` in that project. Run from the SDK checkout for this example.
 
 ```sh
-ph package import ./interop/sprint.ts target/sprint-release \
+ph-rs package import ./interop/sprint.ts target/sprint-release \
   --name @team/sprint --standalone
-ph package verify target/sprint-release/powerhouse.json
-ph --no-examples --package target/sprint-release/powerhouse.json cases contracts/models/sprint.json
+ph-rs package verify target/sprint-release/powerhouse.json
+ph-rs --no-examples --package target/sprint-release/powerhouse.json cases contracts/models/sprint.json
 ```
 
 Copy **the entire directory**, including hidden files inside `node_modules`, to the same OS and CPU architecture. The receiving host needs a compatible Node runtime and Rust binaries. The project checkout, npm cache and build tools can stay on the build machine. Compare the reported `digest` with the one you recorded independently at release time. You can also pin this value in the runtime's `catalog`. Keep package and manifest files immutable while in use.
@@ -74,9 +74,9 @@ Format 2 pins the npm metadata and the full installed dependency tree. The host 
 ## Generate Rust bindings
 
 ```sh
-ph --no-examples --package target/team-sprint/powerhouse.json \
+ph-rs --no-examples --package target/team-sprint/powerhouse.json \
   bindings lab/sprint --version 1 --output target/sprint.rs
-ph --no-examples --package target/team-sprint/powerhouse.json \
+ph-rs --no-examples --package target/team-sprint/powerhouse.json \
   bindings lab/sprint --version 1 --output target/sprint.rs --check
 ```
 
@@ -104,13 +104,13 @@ This versioned example includes migrations, a custom scalar, nested records, enu
 ```sh
 cargo build --locked -p ph-sprint-example --example board_model \
   --release --target wasm32-unknown-unknown
-ph package export-npm target/wasm32-unknown-unknown/release/examples/board_model.wasm \
+ph-rs package export-npm target/wasm32-unknown-unknown/release/examples/board_model.wasm \
   target/team-board --name @team/board --version 1.2.0
-ph package verify target/team-board/powerhouse.json
+ph-rs package verify target/team-board/powerhouse.json
 npm pack ./target/team-board --pack-destination target
 ```
 
-`ph package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. No registry upload occurs.
+`ph-rs package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. No registry upload occurs.
 
 In the consuming npm project, install the archive with the declared runtime peers. The reference build uses `document-model@6.3.0-dev.30` and `zod@4.6.7`. Provide both model sources and upgrade manifests when building the Reactor.
 
@@ -129,13 +129,13 @@ Browser bundles include the guest bytes. They do not fetch an executable from a 
 
 ## Mount a package with several roles
 
-Use `ph package import` with the roles your host will use. This example loads a separate graph, processor and callable function alongside the sprint model.
+Use `ph-rs package import` with the roles your host will use. This example loads a separate graph, processor and callable function alongside the sprint model.
 
 ```sh
-ph package import ./interop/extensions.ts target/team-graphs \
+ph-rs package import ./interop/extensions.ts target/team-graphs \
   --name @team/graphs --no-models --subgraph Planning \
   --processor countActions --function add
-ph package call target/team-graphs/powerhouse.json add '[2,5]'
+ph-rs package call target/team-graphs/powerhouse.json add '[2,5]'
 ph-switchboard --memory --no-examples --check \
   --package target/team-sprint/powerhouse.json \
   --package target/team-graphs/powerhouse.json
@@ -176,8 +176,8 @@ For a model factory use a `models` entry such as `{"entry":"src/index.ts","expor
 `--discover` opts into importing conventional subgraphs, processor factories, editor arrays and other declared extensions. `--connect` additionally prepares browser entries. The following imports [Field Notes](../examples/field-notes) with its TypeScript model, two editors, browser processor and assistant tool declarations. It leaves dependencies in the SDK checkout.
 
 ```sh
-ph package import ./examples/field-notes target/journal-web --discover --connect
-ph package verify target/journal-web/powerhouse.json
+ph-rs package import ./examples/field-notes target/journal-web --discover --connect
+ph-rs package verify target/journal-web/powerhouse.json
 ```
 
 Use a receiving Connect project without a duplicate `lab/sprint` registration. Register `lab/files` there too for the Files editor. Supply `--package target/journal-web/powerhouse.json` before `connect build`. Browser-only exports use the package's browser branch. The server loads its Node or source export. For an explicit subset select `--editor Editor=team/board`, `--web-editor Editor=team/board`, `--web-tools tools` or `--web-processor processorFactory` with the corresponding export names. Browser processors cannot dispatch by default. Review any explicit permission to issue new actions.
@@ -190,7 +190,7 @@ Activepieces packages run without changes. Install the exact version with your p
 
 ```sh
 npm install --save-exact @activepieces/piece-http@0.13.8
-ph package import @activepieces/piece-http target/http-piece --no-models --piece http
+ph-rs package import @activepieces/piece-http target/http-piece --no-models --piece http
 ```
 
 Start Switchboard with `--package target/http-piece/powerhouse.json`. A step selects the piece with `pieceName`, `pieceVersion` and `actionName`. Import again after you change the version, because a step names the version it was written for.
@@ -199,7 +199,7 @@ Some actions have fields that depend on other fields, such as the body of an HTT
 
 ### Mount a lifecycle plugin
 
-For a trusted plugin with a `default` export, use `ph package import SOURCE OUTPUT --no-models --plugin default` or choose a named export and configuration in a recipe. Use `hostPlugins` in Switchboard settings to select registered modules and override their configuration. An empty list disables package plugins. If the list is absent, the host activates the statically approved plugin exports.
+For a trusted plugin with a `default` export, use `ph-rs package import SOURCE OUTPUT --no-models --plugin default` or choose a named export and configuration in a recipe. Use `hostPlugins` in Switchboard settings to select registered modules and override their configuration. An empty list disables package plugins. If the list is absent, the host activates the statically approved plugin exports.
 
 ```json
 {
@@ -223,18 +223,18 @@ A trusted Node module still runs as an operating-system process with the permiss
 ## Other JavaScript entry points
 
 ```sh
-ph package invoke graphql isType '[null]'
-ph package run typescript --bin tsc -- --version
+ph-rs package invoke graphql isType '[null]'
+ph-rs package run typescript --bin tsc -- --version
 ```
 
-Use `invoke` for a trusted exported function with JSON-compatible inputs and output. Use `run` for a program or installed npm bin with its own terminal, environment and process exit status. The CLI uses `tsx` for TypeScript entry points when it is installed. No package name from synchronized data can launch a process. Direct invocation and inspection execute code. `ph package verify` checks the artifact files without executing them.
+Use `invoke` for a trusted exported function with JSON-compatible inputs and output. Use `run` for a program or installed npm bin with its own terminal, environment and process exit status. The CLI uses `tsx` for TypeScript entry points when it is installed. No package name from synchronized data can launch a process. Direct invocation and inspection execute code. `ph-rs package verify` checks the artifact files without executing them.
 
 A self-contained synchronous model can run without Node at application runtime. To prepare the Sprint bundle, use the CLI built with QuickJS support.
 
 ```sh
 node crates/ph-model-js/bundle.mjs ./interop/sprint.ts Sprint target/sprint.quick.js
-ph package lock @team/sprint-embedded quickjs sprint.quick.js --root target --output embedded.json
-ph --no-examples --package target/embedded.json cases contracts/models/sprint.json
+ph-rs package lock @team/sprint-embedded quickjs sprint.quick.js --root target --output embedded.json
+ph-rs --no-examples --package target/embedded.json cases contracts/models/sprint.json
 ```
 
 QuickJS has no general Node or DOM environment. Use the [Node host](../crates/ph-model-js/README.md) for server dependencies, the desktop bridge for a browser editor and the [Wasm host](../crates/ph-model-wasm/README.md) for compatible Rust guests. A process boundary, a content digest and a declaration each serve a different purpose. None makes unknown npm code safe to execute.

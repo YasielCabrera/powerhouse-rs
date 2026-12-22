@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output},
 };
 fn invoke(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ph"))
+    Command::new(env!("CARGO_BIN_EXE_ph-rs"))
         .arg("--data-dir")
         .arg(dir)
         .args(args)
@@ -150,4 +150,44 @@ fn signed_access_and_group_management_survive_independent_processes() {
     assert!(!invoke(db, &["get", id]).status.success());
     ph(db, &["access", id, "restore-owner"]);
     assert_eq!(ph(db, &["get", id])["state"]["auth"], file["state"]["auth"]);
+}
+#[test]
+fn usage_and_new_projects_name_the_installed_command() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let version = invoke(&store, &["--version"]);
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("ph-rs "));
+    let command = format!("Usage: ph-rs{}", std::env::consts::EXE_SUFFIX);
+    let help = invoke(&store, &["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains(&command));
+    for args in [&["drive", "create"][..], &["generate", "model"]] {
+        let error = invoke(&store, args);
+        assert!(!error.status.success());
+        let usage = format!("{command} {}", args.join(" "));
+        let stderr = String::from_utf8_lossy(&error.stderr);
+        assert!(stderr.contains(&usage), "{stderr}");
+    }
+    for template in ["notes", "tracker"] {
+        let project = root.path().join(template);
+        let path = project.to_str().unwrap();
+        let report = ph(&store, &["new", "--template", template, path]);
+        let next = report["start"].to_string();
+        assert!(!next.contains("\"ph "), "{next}");
+        let mut pending = vec![project];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).replace("#[ph(", "");
+            let name = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+            assert!(
+                !text
+                    .split(|c| !name(c))
+                    .any(|word| word == "ph" || word.ends_with("/ph")),
+                "{} names another command",
+                path.display()
+            );
+        }
+    }
 }

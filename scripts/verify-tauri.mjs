@@ -123,7 +123,7 @@ async function build(
   write(join(host, "app.json"), data);
   const result = JSON.parse(
     run(
-      "target/debug/ph",
+      "target/debug/ph-rs",
       [
         "build",
         project,

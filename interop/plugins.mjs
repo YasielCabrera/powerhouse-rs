@@ -54,7 +54,7 @@ async function build(id, overrides = {}) {
     }),
   );
   await run(
-    "target/debug/ph",
+    "target/debug/ph-rs",
     ["package", "import", "interop/plugin.ts", path, "--recipe", recipe],
     { timeout: 30000 },
   );
@@ -208,7 +208,7 @@ async function deployment(manifest) {
   };
   const imported = async () => {
     await writeFile(file, JSON.stringify(source));
-    return run("target/debug/ph", [
+    return run("target/debug/ph-rs", [
       "--package",
       manifest,
       "host",

@@ -55,7 +55,7 @@ fn root() -> Result<PathBuf> {
 /// Install a package the way an operator does, and add it to the server.
 fn import(dir: &Path, cfg: &mut Config, source: &Path, args: &[&str]) -> Result<()> {
     let output = format!("bundle-{}", cfg.node.packages.len());
-    let child = Command::new(root()?.join("target/debug/ph"))
+    let child = Command::new(root()?.join("target/debug/ph-rs"))
         .current_dir(dir)
         .args(["package", "import"])
         .arg(source)
@@ -96,7 +96,7 @@ fn prepare() -> Result<(tempfile::TempDir, Config)> {
     Ok((tmp, cfg))
 }
 #[tokio::test]
-#[ignore = "requires the ph binary and the npm packages of this repository"]
+#[ignore = "requires the ph-rs binary and the npm packages of this repository"]
 async fn a_published_piece_sends_a_file_another_step_wrote() -> Result<()> {
     const HTTP: &str = "@activepieces/piece-http";
     let site = axum::Router::new().route("/", axum::routing::post(|body: String| async { body }));
@@ -159,7 +159,7 @@ async fn a_published_piece_sends_a_file_another_step_wrote() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-#[ignore = "requires PH_TS_SOURCE, the ph binary and the Powerhouse pieces framework"]
+#[ignore = "requires PH_TS_SOURCE, the ph-rs binary and the Powerhouse pieces framework"]
 async fn typescript_reactor_piece_runs_on_rust_switchboard() -> Result<()> {
     let (_tmp, mut cfg) = prepare()?;
     cfg.workflows.push(workflow("edit",vec![
@@ -255,7 +255,7 @@ async fn observed(s: &Switchboard, count: usize) -> Result<Vec<Value>> {
     }
 }
 #[tokio::test]
-#[ignore = "requires PH_TS_SOURCE, the ph binary and the Powerhouse pieces framework"]
+#[ignore = "requires PH_TS_SOURCE, the ph-rs binary and the Powerhouse pieces framework"]
 async fn workflow_triggers_filter_committed_operations_replay_and_purge() -> Result<()> {
     use ph_switchboard::sdk::{Action, Propagation};
     let (_tmp, mut cfg) = prepare()?;
