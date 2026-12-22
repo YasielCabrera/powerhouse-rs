@@ -150,7 +150,23 @@ In a host that brokers an actual `MessagePort`, return `allowLocalPeer(spec)` in
 
 A package with `./processors` browser exports can install a browser processor during [package discovery](packages.md#mount-a-package-with-several-roles). Use the [Field Notes projection](../examples/field-notes/processor.ts) as an example. The rules in [Write a processor](packages.md#write-a-processor) also apply to it. It runs in the owning worker, so opening two tabs does not create two independent consumers.
 
-## When the workspace does not open
+## Restart, clear and inspect the local store
+
+A user of the page can always choose **Restart Worker** in the inspector and **Clear Storage** in **Settings > Danger Zone**. Clear Storage asks for a confirmation, then deletes the local documents, attached files and processor data of the open account in this browser, and every tab reloads. Edits that no server received are lost. The signing key and the documents of other accounts stay. Both controls also work before a user signs in, so use a separate browser profile for each person on a shared computer.
+
+The site refuses every other control that changes the worker, and the page shows the reason. Return `allowAdmin` in `worker.mjs` to permit them by name: `queue.pause`, `queue.resume`, `processors.retry`, `processors.rerun`, `catchUp.setPriority`, `catchUp.sweepNow`, `integrity.rebuildKeyframes`, `integrity.rebuildSnapshots`, `repair.resetChannel`, `deadLetters.requeue` and `deadLetters.clear`.
+
+```js
+export default function configure() {
+  return {
+    allowAdmin: (method) => ["queue.pause", "queue.resume"].includes(method),
+  };
+}
+```
+
+Everyone who can open the page can then use these controls on their own local store. The callback does not change permissions on a server.
+
+### When the workspace does not open
 
 | Message | Cause and action |
 | --- | --- |

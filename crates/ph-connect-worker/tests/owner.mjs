@@ -54,7 +54,7 @@ const host = new ReactorHost({
       }
     : {}),
   allowAdmin: (method) =>
-    ["restart", "clearStorage", "repair.resetChannel"].includes(method) ||
+    method === "repair.resetChannel" ||
     (namespace.startsWith("processor-") &&
       ["processors.rerun", "catchUp.setPriority", "catchUp.sweepNow"].includes(
         method,

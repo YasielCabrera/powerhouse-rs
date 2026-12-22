@@ -9,6 +9,7 @@ import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { binary } from "./binary.mjs";
 import { ProcessorOwner } from "./processors.mjs";
+import { ownControls, requireAdmin } from "./access.mjs";
 import {
   announceWait,
   mismatchReason,
@@ -140,7 +141,9 @@ export class ReactorHost {
     if (this.options.relationalQueries?.includes(sql) && this.processors.db)
       return this.processors.db;
     if (this.options.queries?.includes(sql)) return this.journal.db;
-    throw new Error("QueryNotApprovedError");
+    throw new Error(
+      "QueryNotApprovedError: this site does not allow this database query. Its project can allow it in worker.mjs.",
+    );
   }
   broadcast(message) {
     for (const client of this.clients) client.post(message);
@@ -561,8 +564,6 @@ export class ReactorHost {
       this.broadcast({ k: "migration", state: { status: "idle" } });
       return;
     }
-    if (!(await this.options.allowAdmin?.(method)))
-      throw new Error("AdminDeniedError");
     if (method === "clearStorage") return this.clearStorage();
     if (method === "restart") {
       this.retire("admin restart", crypto.randomUUID()).catch(() => {});
@@ -767,7 +768,7 @@ class Connection {
         return this.dispatch(msg, signal);
       }
       if (k === "hello") return this.host.hello(this, msg);
-      if (k === "admin" && ["restart", "clearStorage"].includes(msg.method))
+      if (k === "admin" && ownControls.includes(msg.method))
         return this.host.admin(msg.method);
       if (!this.ready) {
         // The failed start is the reason. An account cannot change it.
@@ -787,8 +788,7 @@ class Connection {
     };
     // Journal settings and channel ownership must move with the profile.
     // Polls and ordinary reads remain independent across remotes.
-    const own =
-      k === "admin" && ["restart", "clearStorage"].includes(msg.method);
+    const own = k === "admin" && ownControls.includes(msg.method);
     const exclusive =
       (k === "sync-op" &&
         ["add", "remove", "bindRemote"].includes(msg.method)) ||
@@ -994,8 +994,7 @@ class Connection {
         "catchUp.priority",
         "telemetry.memory",
       ];
-      if (!readOnly.includes(method) && !(await options.allowAdmin?.(method)))
-        throw new Error("AdminDeniedError");
+      if (!readOnly.includes(method)) await requireAdmin(options, method);
       return call("inspection." + method, args);
     }
     if (k === "adopt-sync-peer" && options.adoptPeer)

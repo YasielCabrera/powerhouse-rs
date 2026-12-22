@@ -8,6 +8,9 @@ import { POISONED } from "../../ph-connect-worker/js/retirement.mjs";
 const RECORD = "ph-connect:worker-reloads";
 const LIMIT = 5;
 const QUIET_MS = 60000;
+// The refusals of the inspector and Settings. Connect only logs them.
+const refused =
+  /^(AdminDeniedError|QueryNotApprovedError|InspectorUnsupportedError)/;
 
 function claimReload() {
   try {
@@ -68,6 +71,14 @@ export function guard(router, reload, rejected) {
       );
     else rejected(reason);
   });
+  const request = router.request.bind(router);
+  router.request = (...args) => {
+    const result = request(...args);
+    result.catch((error) => {
+      if (refused.test(error?.message ?? "")) showNotice(error.message);
+    });
+    return result;
+  };
   return (reason, ...rest) => {
     const go = () => reload(reason, ...rest);
     if (

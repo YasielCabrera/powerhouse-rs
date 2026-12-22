@@ -1,5 +1,6 @@
 import { LocalPorts } from "./ports.mjs";
 import { Transfers } from "./replication.mjs";
+import { requireAdmin } from "./access.mjs";
 const empty = () => ({
   state: "connecting",
   failureCount: 0,
@@ -397,8 +398,7 @@ export class Network {
       case "deadLetters.requeue":
       case "deadLetters.clear": {
         const entry = this.lookup(args[0]);
-        if (!(await this.host.options.allowAdmin?.(method)))
-          throw Error("AdminDeniedError");
+        await requireAdmin(this.host.options, method);
         await this.active.get(entry.name)?.catch(() => {});
         const action =
           method === "repair.resetChannel"
