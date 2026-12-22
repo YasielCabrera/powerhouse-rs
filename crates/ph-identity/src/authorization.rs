@@ -236,6 +236,52 @@ impl Authorization {
         self.access_via(id, user, PermissionLevel::Write, parents)
     }
 
+    /// Whether somebody gave the user this right on an ID that is no document,
+    /// such as a workflow of the settings. Only a grant for this very ID
+    /// counts, not a parent and not the lack of protection. A row with an owner
+    /// belongs to a document. Everyone who may create documents can choose
+    /// their IDs, so such a row says nothing about anything else.
+    pub fn granted(&self, id: &str, user: Option<&str>, needed: PermissionLevel) -> bool {
+        self.is_supreme_admin(user)
+            || self
+                .granted_row(id)
+                .zip(address(user))
+                .and_then(|(row, user)| row.grants.get(&user))
+                .is_some_and(|level| *level >= needed)
+    }
+    /// Like [`Self::granted`] for one operation. Its own list replaces the
+    /// WRITE grants, as in [`Self::can_mutate`].
+    pub fn granted_operation(&self, id: &str, operation: &str, user: Option<&str>) -> bool {
+        let list = self
+            .granted_row(id)
+            .and_then(|row| row.operations.get(operation))
+            .filter(|list| !list.is_empty());
+        match list {
+            Some(list) => {
+                self.granted(id, user, PermissionLevel::Admin)
+                    || address(user).is_some_and(|user| list.contains(&user))
+            }
+            None => self.granted(id, user, PermissionLevel::Write),
+        }
+    }
+    /// Whether [`Self::granted`] can be true for any ID.
+    pub fn granted_anything(&self, user: Option<&str>) -> bool {
+        let user = address(user);
+        self.is_supreme_admin(user.as_deref())
+            || user.is_some_and(|user| {
+                self.policy == AuthorizationPolicy::DocumentPermissions
+                    && self
+                        .documents
+                        .values()
+                        .any(|row| row.owner.is_none() && row.grants.contains_key(&user))
+            })
+    }
+    fn granted_row(&self, id: &str) -> Option<&DocumentPermissions> {
+        self.documents.get(id).filter(|row| {
+            self.policy == AuthorizationPolicy::DocumentPermissions && row.owner.is_none()
+        })
+    }
+
     fn can_access(&self, id: &str, user: Option<&str>, needed: PermissionLevel) -> bool {
         self.access_via(id, user, needed, None)
     }

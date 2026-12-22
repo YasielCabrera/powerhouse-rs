@@ -211,6 +211,8 @@ async fn editor_contract_gates_secrets_samples_waitpoints_and_run_history() -> R
 async fn an_administrator_cancels_a_run_of_a_removed_workflow() -> Result<()> {
     let base = tempfile::tempdir()?;
     let mut cfg = configuration(base.path())?;
+    // Documents without permissions are open. A removed workflow is not.
+    cfg.authorization.protected_by_default = false;
     let endpoint = |sb: &Switchboard, token: &str| Endpoint {
         url: format!("{}/graphql/workflow-runtime", sb.url()),
         token: token.into(),
@@ -223,6 +225,10 @@ async fn an_administrator_cancels_a_run_of_a_removed_workflow() -> Result<()> {
     let fired = endpoint(&sb, &admin).call(fire, json!({})).await?;
     assert_eq!(fired["fire"]["status"], "WAITING");
     let id = json!({"id":fired["fire"]["runId"]});
+    let second = endpoint(&sb, &admin).call(fire, json!({})).await?;
+    let second = second["fire"]["runId"].clone();
+    let secret = r#"mutation{workflowRuntime{createSecret(value:"v",documentId:"qa"){ref}}}"#;
+    endpoint(&sb, &admin).call(secret, json!({})).await?;
     sb.stop().await?;
 
     // Also without any other workflow.
@@ -235,16 +241,36 @@ async fn an_administrator_cancels_a_run_of_a_removed_workflow() -> Result<()> {
     let seen = a.call(list, id.clone()).await?;
     assert_eq!(seen["run"]["status"], "WAITING");
     assert_eq!(seen["waitingRuns"][0]["id"], id["id"]);
-    assert_eq!(seen["runs"][0]["id"], id["id"]);
+    // Whoever waits longest comes first, unlike in the other lists.
+    assert_eq!(seen["waitingRuns"][1]["id"], second);
+    assert_eq!(seen["runs"][1]["id"], id["id"]);
     let stranger = endpoint(&sb, &other);
     stranger.deny(list, id.clone()).await?;
     stranger.deny(cancel, id.clone()).await?;
+    let secrets = "{workflowRuntime{secrets{ownerId}}}";
+    let hidden = stranger.call(secrets, json!({})).await?;
+    assert_eq!(hidden["secrets"], json!([]));
+    let own = a.call(secrets, json!({})).await?;
+    assert_eq!(own["secrets"], json!([{"ownerId":"qa"}]));
     a.deny(fire, json!({})).await?;
+    // A grant for the ID outlives the workflow.
+    let auth = Endpoint {
+        url: format!("{}/graphql/auth", sb.url()),
+        token: a.token.clone(),
+        http: reqwest::Client::new(),
+    };
+    let grant = r#"mutation{grantDocumentPermission(documentId:"qa",userAddress:"0x000000000000000000000000000000000000afcc",permission:READ){permission}}"#;
+    auth.call(grant, json!({})).await?;
+    assert_eq!(stranger.call(list, id.clone()).await?, seen);
+    let refused = stranger.request(cancel, id.clone()).await?;
+    assert!(refused.to_string().contains("FORBIDDEN"), "{refused}");
     let done = a.call(cancel, id.clone()).await?;
     assert_eq!(done["cancelRun"]["status"], "CANCELLED");
     sb.stop().await?;
     Ok(())
 }
+#[path = "workflow_runtime/access.rs"]
+mod access;
 #[path = "workflow_runtime/oauth.rs"]
 mod oauth;
 #[path = "workflow_runtime/requests.rs"]

@@ -79,6 +79,42 @@ fn operation_grants_restrict_even_writers_and_never_authorize_purge() {
 }
 
 #[test]
+fn only_a_grant_opens_an_id_that_is_no_document() {
+    let mut access = permissions(false);
+    let granted =
+        |access: &Authorization, user: &str, level| access.granted("flow", Some(user), level);
+    // Without protection, everyone reads the documents. This is none.
+    assert!(access.can_write("flow", Some("ada")));
+    assert!(!granted(&access, "ada", Level::Read));
+    assert!(granted(&access, "root", Level::Admin));
+    assert!(!access.granted("flow", None, Level::Read));
+
+    assert!(access.granted_anything(Some("root")));
+    assert!(!access.granted_anything(Some("ada")) && !access.granted_anything(None));
+    access.grant("flow", "ada", Level::Read);
+    assert!(access.granted_anything(Some("ADA")));
+    access.grant("flow", "bob", Level::Write);
+    assert!(granted(&access, "ADA", Level::Read));
+    assert!(!granted(&access, "ada", Level::Write));
+    let start = |access: &Authorization, user: &str| {
+        access.granted_operation("flow", "EXECUTE_WORKFLOW", Some(user))
+    };
+    assert!(!start(&access, "ada") && start(&access, "bob"));
+    access.grant_operation("flow", "EXECUTE_WORKFLOW", "ada");
+    assert!(start(&access, "ada") && !start(&access, "bob"));
+    assert!(start(&access, "root") && !start(&access, "eve"));
+
+    // Everyone who creates a document chooses its ID and owns it.
+    access.initialize("taken", "eve", None);
+    access.grant("taken", "ada", Level::Admin);
+    for user in ["eve", "ada"] {
+        assert!(access.can_manage("taken", Some(user)));
+        assert!(!access.granted("taken", Some(user), Level::Read));
+    }
+    assert!(access.granted("taken", Some("root"), Level::Read));
+}
+
+#[test]
 fn local_owner_claim_refuses_public_binds_and_persists_the_first_verified_user() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("owner.json");

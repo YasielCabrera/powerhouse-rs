@@ -875,6 +875,7 @@ impl Engine {
                 pending: None,
                 secret: secret.as_ref(),
                 access: action.reactor_access(),
+                handed: Default::default(),
             };
             let call = Call {
                 workflow_id: &run.workflow_id,

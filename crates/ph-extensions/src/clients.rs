@@ -3,6 +3,7 @@ use anyhow::{Context, bail, ensure};
 use ph_api::RequestContext;
 use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
 use ph_wire::Fault;
+use std::collections::BTreeSet;
 mod drives;
 mod writes;
 
@@ -129,6 +130,47 @@ fn action(item: &Value) -> Result<Action> {
         item["type"].as_str().context("missing action type")?,
         item["input"].clone(),
     ))
+}
+/// The documents that a call named or that its answer has data of.
+pub(crate) async fn documents(
+    ctx: &RequestContext,
+    args: &Value,
+    answer: &Value,
+) -> Result<BTreeSet<String>> {
+    fn visit(value: &Value, found: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                let header = value["header"]["id"].as_str();
+                let own = ["documentId", "sourceId", "targetId"].map(|name| value[name].as_str());
+                found.extend(own.into_iter().chain([header]).flatten().map(str::to_owned));
+                // A document is recorded by its header. Its content can name
+                // others, but holds no data of them.
+                if header.is_none() {
+                    map.values().for_each(|value| visit(value, found));
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| visit(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = BTreeSet::new();
+    visit(answer, &mut found);
+    let ids = args["ids"].as_array().into_iter().flatten();
+    let named = [
+        &args["id"],
+        &args["search"]["parentId"],
+        &args["input"]["documentId"],
+    ];
+    for id in named.into_iter().chain(ids).filter_map(Value::as_str) {
+        let key = key(&json!({"id":id,"view":args["view"],"branch":args["branch"]}))?;
+        // The name can be a slug, or the ID of a job.
+        if let Some(document) = ctx.get_bare(&key).await? {
+            found.insert(document.header.id);
+        } else if ctx.is_document(id).await? {
+            found.insert(id.to_owned());
+        }
+    }
+    Ok(found)
 }
 pub(crate) async fn service(
     ctx: &RequestContext,

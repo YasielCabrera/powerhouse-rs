@@ -216,6 +216,7 @@ impl Engine {
             pending: (hook.task == "run").then(Default::default),
             secret: secret.as_ref(),
             access: None,
+            handed: Default::default(),
         };
         let mut variables = json!({});
         let installed = || self.flows.get(flow).map(|flow| &flow.definition);
