@@ -3,6 +3,7 @@
 //! blocks, never executable paths or environment variables.
 mod blocks;
 mod dag;
+mod definitions;
 mod dynamic;
 mod engine;
 mod events;
@@ -26,6 +27,7 @@ pub use async_trait::async_trait;
 pub use blocks::{
     Action, Call, Effect, Environment, Failure, NodeAction, Outcome, Secret, Secrets,
 };
+pub use definitions::unfinished_runs;
 pub use engine::{Builder, Engine, Limits};
 pub use links::{Answer, CreatedWaitpoint, RunResponse, WaitRequest};
 pub use runtime::{RuntimeGraph, RuntimeOptions};

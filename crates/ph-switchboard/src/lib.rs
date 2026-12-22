@@ -513,10 +513,24 @@ impl Installation {
             !configured || config.workflow_runtime != Some(false),
             "workflow registrations require the workflow runtime"
         );
-        let has_flows = configured
-            || (config.workflow_runtime == Some(true)
-                && settings.policy != ph_identity::AuthorizationPolicy::Open
-                && !settings.admins.is_empty());
+        let managed = settings.policy != ph_identity::AuthorizationPolicy::Open
+            && !settings.admins.is_empty();
+        let mut has_flows = configured || (config.workflow_runtime == Some(true) && managed);
+        let node = &config.node;
+        let local = (node.postgres_env.is_none() && node.hypercore.is_none())
+            .then_some(node.data_dir.as_path());
+        if !has_flows
+            && config.workflow_runtime.is_none()
+            && workflow::unfinished_runs(reactor.store().as_ref()).await?
+        {
+            // Without the runtime, nobody could see or cancel them.
+            has_flows = managed && secrets::MasterKey::load(local, node.memory).is_ok();
+            if !has_flows {
+                tracing::warn!(
+                    "runs of removed workflows are unfinished. To cancel them, start the workflow runtime with an administrator and the workflow secrets key"
+                );
+            }
+        }
         if !has_flows && config.workflow_runtime == Some(true) {
             tracing::warn!("workflow runtime requires an authenticated administrator");
         }
@@ -525,9 +539,6 @@ impl Installation {
             "OAuth requires a registered workflow"
         );
         let vault = if has_flows || ai_config.is_some() {
-            let node = &config.node;
-            let local = (node.postgres_env.is_none() && node.hypercore.is_none())
-                .then_some(node.data_dir.as_path());
             let key = secrets::MasterKey::load(local, node.memory)?;
             Some(secrets::Vault::open(reactor.store().clone(), key).await?)
         } else {

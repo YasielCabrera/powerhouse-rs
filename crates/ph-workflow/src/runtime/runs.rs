@@ -76,7 +76,7 @@ impl RuntimeGraph {
                 return Ok(Value::Null);
             }
             let run = self.engine.get(id).await?;
-            return if self.read(ctx, &run.workflow_id) {
+            return if ctx.can_read(&run.workflow_id) {
                 self.engine.live(run).runtime_record()
             } else {
                 Ok(Value::Null)
@@ -115,7 +115,7 @@ impl RuntimeGraph {
                         .as_array()
                         .is_some_and(|kinds| kinds.iter().any(|v| v == &run.trigger_kind))
                     || (field == "waitingRuns" && run.waiting.is_none())
-                    || !self.read(ctx, &run.workflow_id)
+                    || !ctx.can_read(&run.workflow_id)
                 {
                     continue;
                 }
@@ -156,7 +156,7 @@ impl RuntimeGraph {
             .waiting_for(id)
             .await?
             .context("pending waitpoint not found")?;
-        self.write(ctx, &run.workflow_id)?;
+        self.write_run(ctx, &run.workflow_id)?;
         let approved = a["approved"].as_bool().context("missing decision")?;
         let payload = json!({"body":{"approved":approved,"reason":a["reason"],"decidedBy":ctx.subject.address},
             "queryParams":{"action":if approved{"approve"}else{"disapprove"}},"headers":{}});

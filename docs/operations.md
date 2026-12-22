@@ -569,6 +569,14 @@ Pieces cannot connect to private or loopback addresses. List the ones they need,
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph. It stays the same across restarts.
 
+### Change a workflow that has unfinished runs
+
+A run keeps the definition that it started with, also after you edit the workflow and restart the server. An approval therefore finishes the steps that the approver saw. New runs use the new definition. The server stores a definition while an unfinished run needs it, and deletes it at a start or within an hour after that. Changed access and connections apply at once, also to earlier runs.
+
+If you remove a workflow, its unfinished runs stop. An administrator still sees them in `runs`, `run` and `waitingRuns` of the `workflowRuntime` graph, and ends one with `cancelRun`. An answer to such a run is refused. If you install the workflow again, its runs continue within a minute.
+
+Runs from versions that did not store definitions continue only while the installed definition is the one they started with. After an edit, the log names each such run at a start and every hour. Cancel it. It does not hold up the other runs of a `QUEUE` workflow.
+
 ## Inspect, retry and replay processors
 
 A processor that throws stops at the failed batch and stays stopped after a restart. Only the deletion of a drive is tried again by each new start. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.

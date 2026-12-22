@@ -434,6 +434,10 @@ async fn confirmation(
             "Run ended",
             "This run is over. There is nothing left to do here.",
         ),
+        LinkView::Stopped => Page::new(
+            "Workflow not available",
+            "This workflow was changed or removed, so it cannot take a response.",
+        ),
         LinkView::Open => {
             let mut page = Page::new(
                 "Confirm your response",
@@ -461,6 +465,8 @@ pub(crate) enum LinkView {
     Used,
     Expired,
     Ended,
+    /// Its workflow changed or was removed, so the run cannot go on.
+    Stopped,
 }
 pub(crate) struct Description {
     pub state: LinkView,
@@ -481,6 +487,8 @@ impl Engine {
             LinkView::Used
         } else if run.as_ref().is_none_or(|run| run.status.terminal()) {
             LinkView::Ended
+        } else if !self.can_continue(&row.link.run).await? {
+            LinkView::Stopped
         } else if row.link.expires_at.is_some_and(|at| at <= now) {
             LinkView::Expired
         } else {
@@ -490,10 +498,11 @@ impl Engine {
         if let Some(run) = &run {
             facts.push(("Workflow", run.workflow_name.clone()));
             if let Some(step) = run.steps.iter().rev().find(|s| s.path == row.link.path) {
-                let name = self
-                    .workflow(&run.workflow_id)
-                    .ok()
-                    .and_then(|f| f.definition.steps.iter().find(|s| s.id == step.step_id))
+                let flow = self.pinned(run).await?;
+                let name = flow
+                    .iter()
+                    .flat_map(|f| &f.definition.steps)
+                    .find(|s| s.id == step.step_id)
                     .and_then(|s| s.name.clone());
                 facts.push(("Step", name.unwrap_or_else(|| step.key.clone())));
             }
