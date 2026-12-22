@@ -1,4 +1,5 @@
 use ph_history::{Creation, Evidence, History, Replay};
+use ph_model::{DomainError, Model, Registry, Transition};
 use ph_signing::{Identity, verify_for};
 use ph_wire::{Action, DOCUMENT, GLOBAL, Operation, Page};
 use serde_json::json;
@@ -95,5 +96,46 @@ fn creation_checks_entrypoint_version_and_initial_state() -> anyhow::Result<()> 
             .derive(&bad.key, &h, &Evidence::default())
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn a_javascript_history_keeps_untyped_states_and_messageless_errors() -> anyhow::Result<()> {
+    let native = ph_examples::sprint()?;
+    let odd = json!({"goal":7,"tasks":null});
+    let result = odd.clone();
+    let model = Model::new(native.definition().clone(), 1, move |_, action, _| {
+        if action["type"] == "SET_GOAL" {
+            return Ok(Transition::new(result.clone()));
+        }
+        Err(DomainError::new("REDUCER_ERROR", "").into())
+    })?;
+    let creator = Identity::ephemeral();
+    let created = Creation::default().prepare(&native, &creator)?;
+    let key = created.key;
+    let goal = Action::new("SET_GOAL", json!({"goal":"x"}));
+    let task = Action::new("COMPLETE_TASK", json!({"id":"x"}));
+    let mut history = History::default();
+    for mut action in created.actions.into_iter().chain([goal.clone(), task]) {
+        if action.signer_key().is_none() {
+            creator.sign_for(&key.document_id, &key.branch, &mut action, "")?;
+        }
+        for row in history.plan(&key, vec![action], 128)?.rows {
+            history.push(row)?;
+        }
+    }
+    let derive = |model: Model| {
+        let mut registry = Registry::new();
+        registry.register(model)?;
+        Replay::new(&registry).derive(&key, &history, &Evidence::default())
+    };
+    // A model written in Rust still refuses a state outside its schema.
+    assert!(derive(model.clone()).is_err());
+    let p = derive(model.without_replay_state_checks())?;
+    assert_eq!(p.document.state[GLOBAL], odd);
+    // TypeScript stores no error for an empty message, and the row has no effect.
+    let last = p.rows.last().unwrap();
+    assert_eq!((&last.error, &last.error_code), (&None, &None));
+    assert_eq!(p.targets[GLOBAL].undo_target.as_ref(), Some(&goal.id));
     Ok(())
 }

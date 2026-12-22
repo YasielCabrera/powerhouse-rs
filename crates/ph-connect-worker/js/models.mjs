@@ -2,8 +2,8 @@ import * as runtime from "document-model";
 import { modelPackageScalars } from "document-model/scalars";
 import {
   codeFirstRuntime,
-  checkedJson,
-  wireError,
+  encode,
+  encodeError,
 } from "../../ph-model-js/runtime.mjs";
 
 const guests = new Map();
@@ -12,10 +12,9 @@ globalThis.phModelCall = (handle, message) => {
   try {
     const host = guests.get(handle);
     if (!host) throw new Error("Model host is closed");
-    const value = host.call(JSON.parse(message));
-    return JSON.stringify({ value }, checkedJson);
+    return encode({ value: host.call(JSON.parse(message)) });
   } catch (error) {
-    return JSON.stringify({ error: wireError(error) });
+    return encodeError(error);
   }
 };
 

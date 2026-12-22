@@ -1,13 +1,12 @@
-use crate::NodeOptions;
-use ph_model::{DomainError, ModelError, Result, Value};
-use serde::Deserialize;
+use crate::{
+    NodeOptions,
+    host::{Engine, Fault, decode_reply},
+};
+use ph_model::{ModelError, Result, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
-    sync::{
-        Mutex,
-        mpsc::{self, Sender},
-    },
+    sync::mpsc::{self, Sender},
     time::Duration,
 };
 
@@ -18,46 +17,36 @@ const SCRIPT: &str = concat!(
     "\n",
     include_str!("../host.mjs")
 );
-type Packet = (Vec<u8>, Sender<Result<Vec<u8>>>);
+type Packet = (Vec<u8>, Sender<std::result::Result<Vec<u8>, Fault>>);
 
+fn text(error: impl std::fmt::Display) -> String {
+    format!("Node RPC: {error}")
+}
 fn failure(error: impl std::fmt::Display) -> ModelError {
-    ModelError::Host(format!("Node RPC: {error}"))
+    ModelError::Host(text(error))
+}
+fn exited(error: impl std::fmt::Display) -> Fault {
+    Fault::Exited(text(error))
+}
+fn broken(error: impl std::fmt::Display) -> Fault {
+    Fault::Broken(text(error))
 }
 
 /// One synchronous request at a time. The writer also lives on the I/O thread
 /// so a stalled child cannot block the host on a full stdin pipe.
-struct Session {
+pub(crate) struct Worker {
     child: Child,
     sender: Sender<Packet>,
     next_id: u64,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-pub(crate) struct Worker {
-    session: Mutex<Option<Session>>,
     max_frame: usize,
     timeout: Duration,
 }
 
-#[derive(Deserialize)]
-struct WireError {
-    kind: String,
-    message: String,
-    #[serde(default)]
-    code: String,
-}
-
-#[derive(Deserialize)]
-struct Response {
-    id: u64,
-    value: Option<Value>,
-    error: Option<WireError>,
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Worker {
@@ -92,10 +81,12 @@ impl Worker {
             .spawn()
             .map_err(failure)?;
         let (sender, receiver) = mpsc::channel::<Packet>();
-        let mut session = Session {
+        let mut session = Self {
             child,
             sender,
             next_id: 1,
+            max_frame,
+            timeout: options.timeout,
         };
         let mut input = session
             .child
@@ -112,24 +103,27 @@ impl Worker {
             .spawn(move || {
                 let mut output = BufReader::new(output);
                 let mut source = Some(SCRIPT.as_bytes());
+                // The pipe breaks when the process ended before it read the
+                // whole request.
+                let closed = |error| exited(format!("worker exited before reading: {error}"));
                 for (request, reply) in receiver {
                     let answer = (|| {
                         if let Some(module) = source.take() {
-                            input.write_all(module).map_err(failure)?;
+                            input.write_all(module).map_err(closed)?;
                         }
-                        input.write_all(&request).map_err(failure)?;
-                        input.flush().map_err(failure)?;
+                        input.write_all(&request).map_err(closed)?;
+                        input.flush().map_err(closed)?;
                         let mut response = Vec::new();
                         let n = output
                             .by_ref()
                             .take(max_frame as u64 + 1)
                             .read_until(b'\n', &mut response)
-                            .map_err(failure)?;
+                            .map_err(exited)?;
                         if n == 0 {
-                            return Err(failure("worker exited before responding"));
+                            return Err(exited("worker exited before responding"));
                         }
                         if n > max_frame || response.last() != Some(&b'\n') {
-                            return Err(failure("truncated or oversized response"));
+                            return Err(broken("truncated or oversized response"));
                         }
                         Ok(response)
                     })();
@@ -140,54 +134,36 @@ impl Worker {
                 }
             })
             .map_err(failure)?;
-        Ok(Self {
-            session: Mutex::new(Some(session)),
-            max_frame,
-            timeout: options.timeout,
-        })
+        Ok(session)
     }
 
-    pub fn call(&self, mut request: Value) -> Result<Value> {
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| failure("worker lock poisoned"))?;
-        let worker = session
-            .as_mut()
-            .ok_or_else(|| failure("worker no longer available"))?;
-        let id = worker.next_id;
+    pub fn call(&mut self, mut request: Value) -> Result<Value> {
+        self.exchange(&mut request)
+            .map_err(|fault| ModelError::Host(fault.cause().to_owned()))
+            .and_then(decode_reply)
+    }
+}
+
+impl Engine for Worker {
+    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+        let id = self.next_id;
         request["id"] = Value::from(id);
-        let mut bytes = serde_json::to_vec(&request).map_err(failure)?;
+        let mut bytes = request.to_string().into_bytes();
         bytes.push(b'\n');
         if bytes.len() > self.max_frame {
-            return Err(failure("request exceeds frame limit"));
+            return Err(Fault::Refused(text("request exceeds frame limit")));
         }
-        worker.next_id += 1;
+        self.next_id += 1;
         let (reply, result) = mpsc::channel();
-        let answer = (|| {
-            worker.sender.send((bytes, reply)).map_err(failure)?;
-            let frame = result.recv_timeout(self.timeout).map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => failure("worker timed out"),
-                mpsc::RecvTimeoutError::Disconnected => failure("worker disconnected"),
-            })??;
-            let response: Response = serde_json::from_slice(&frame).map_err(failure)?;
-            if response.id != id {
-                return Err(failure("response id mismatch"));
-            }
-            match (response.value, response.error) {
-                (Some(value), None) => Ok(value),
-                (None, Some(error)) => Err(match error.kind.as_str() {
-                    "domain" => DomainError::new(error.code, error.message).into(),
-                    "invalid" => ModelError::Invalid(error.message),
-                    _ => failure(error.message),
-                }),
-                _ => Err(failure("invalid worker response")),
-            }
-        })();
-        // Never reuse a session after a failed transport or a host fault.
-        if matches!(answer, Err(ModelError::Host(_))) {
-            *session = None;
+        self.sender.send((bytes, reply)).map_err(exited)?;
+        let frame = result.recv_timeout(self.timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => broken("worker timed out"),
+            mpsc::RecvTimeoutError::Disconnected => exited("worker disconnected"),
+        })??;
+        let response: Value = serde_json::from_slice(&frame).map_err(broken)?;
+        if response["id"] != id {
+            return Err(broken("response id mismatch"));
         }
-        answer
+        Ok(response)
     }
 }

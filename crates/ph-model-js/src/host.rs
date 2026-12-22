@@ -1,0 +1,281 @@
+//! The rules that every JavaScript host shares: which failures belong to a
+//! reducer, and when a host needs a new engine.
+use ph_model::{DomainError, ModelError, Result, Value};
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+    time::{Duration, Instant},
+};
+
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// `/ready` stays green while a host recovers from a short problem.
+const REPORTED_FAILURES: u32 = 3;
+
+/// Read the answer of `runtime.mjs`. An answered request, even a failed one,
+/// leaves the engine usable. The reducer rejected the action when the kind is
+/// `domain` or `invalid`, and replay stores that on the operation. Any other
+/// failure belongs to the host and fails the job.
+pub fn decode_reply(mut reply: Value) -> Result<Value> {
+    if let Some(error) = reply.get("error") {
+        let text = |field: &str| error[field].as_str().unwrap_or_default().to_owned();
+        let message = text("message");
+        return Err(match error["kind"].as_str() {
+            Some("domain") => DomainError::new(text("code"), message).into(),
+            Some("invalid") => ModelError::Invalid(message),
+            _ => ModelError::Host(message),
+        });
+    }
+    reply
+        .get_mut("value")
+        .map(Value::take)
+        .ok_or_else(|| ModelError::Host("the model returned no value".into()))
+}
+
+/// A request without an answer.
+pub(crate) enum Fault {
+    /// Too large. The engine is still in step with the host.
+    Refused(String),
+    /// The engine ended before it answered.
+    Exited(String),
+    /// The engine ran out of time or sent a frame that cannot be read.
+    Broken(String),
+}
+
+impl Fault {
+    pub fn cause(&self) -> &str {
+        match self {
+            Self::Refused(cause) | Self::Exited(cause) | Self::Broken(cause) => cause,
+        }
+    }
+}
+
+pub(crate) trait Engine: Send + Sized {
+    /// Return the reply to one request, whether or not it holds an error.
+    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault>;
+}
+
+/// Start an engine and list its models.
+type Start<E> = dyn Fn() -> Result<(E, Value)> + Send + Sync;
+
+/// Runs one model package and replaces its engine after a fault.
+pub(crate) struct Host<E> {
+    start: Box<Start<E>>,
+    models: Value,
+    names: String,
+    slot: Mutex<Slot<E>>,
+    down: Mutex<Option<String>>,
+}
+
+struct Slot<E> {
+    engine: Option<E>,
+    /// Why there is no engine.
+    cause: String,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl<E: Engine> Host<E> {
+    /// `restart` repeats the checks that the caller made before this start.
+    pub fn new(
+        first: (E, Value),
+        restart: impl Fn() -> Result<(E, Value)> + Send + Sync + 'static,
+    ) -> Self {
+        let (engine, models) = first;
+        let mut names = models
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| model["definition"]["model"]["documentType"].as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        Self {
+            start: Box::new(restart),
+            names: names.join(", "),
+            models,
+            slot: Mutex::new(Slot {
+                engine: Some(engine),
+                cause: String::new(),
+                failures: 0,
+                retry_at: None,
+            }),
+            down: Mutex::new(None),
+        }
+    }
+
+    pub fn models(&self) -> &Value {
+        &self.models
+    }
+
+    pub fn call(&self, mut request: Value) -> Result<Value> {
+        // A panic cannot leave a wrong answer behind: the next reply would
+        // carry another id, which is a fault.
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let fresh = slot.engine.is_none();
+            let engine = self.engine(&mut slot)?;
+            let fault = match engine.exchange(&mut request) {
+                Ok(reply) => return decode_reply(reply),
+                Err(fault) => fault,
+            };
+            let failure = ModelError::Host(fault.cause().to_owned());
+            if matches!(fault, Fault::Refused(_)) {
+                return Err(failure);
+            }
+            slot.engine = None;
+            slot.cause = fault.cause().to_owned();
+            // An engine that ended while it was idle did not see this request.
+            // One that ends right after its start ended because of it.
+            if fresh || !matches!(fault, Fault::Exited(_)) {
+                return Err(failure);
+            }
+        }
+    }
+
+    fn engine<'a>(&self, slot: &'a mut Slot<E>) -> Result<&'a mut E> {
+        if slot.engine.is_none() {
+            slot.engine = Some(self.restart(slot)?);
+        }
+        slot.engine
+            .as_mut()
+            .ok_or_else(|| ModelError::Host("missing engine".into()))
+    }
+
+    fn restart(&self, slot: &mut Slot<E>) -> Result<E> {
+        let now = Instant::now();
+        if let Some(wait) = slot
+            .retry_at
+            .and_then(|at| at.checked_duration_since(now))
+            .filter(|wait| !wait.is_zero())
+        {
+            return Err(self.stopped(wait));
+        }
+        let started = (self.start)().and_then(|(engine, models)| {
+            if models != self.models {
+                return Err(ModelError::Invalid("the package changed".into()));
+            }
+            Ok(engine)
+        });
+        match started {
+            Ok(engine) => {
+                tracing::warn!(model = %self.names, cause = %slot.cause, "restarted the model host");
+                slot.failures = 0;
+                slot.retry_at = None;
+                *self.down() = None;
+                Ok(engine)
+            }
+            Err(error) => {
+                tracing::error!(model = %self.names, cause = %slot.cause, %error, "could not restart the model host");
+                let delay = Duration::from_secs(1 << slot.failures.min(6)).min(MAX_RETRY_DELAY);
+                slot.failures += 1;
+                slot.retry_at = Some(Instant::now() + delay);
+                slot.cause = error.to_string();
+                if slot.failures >= REPORTED_FAILURES {
+                    *self.down() = Some(slot.cause.clone());
+                }
+                Err(self.stopped(delay))
+            }
+        }
+    }
+
+    /// No failed start is a decision of the reducer, whatever its own error
+    /// says, so replay must not store it. Callers can be remote. The log has
+    /// the cause, which can name local files.
+    fn stopped(&self, wait: Duration) -> ModelError {
+        ModelError::Unavailable(format!(
+            "the host of {} did not restart, next attempt in {} s",
+            self.names,
+            wait.as_secs_f64().ceil()
+        ))
+    }
+
+    fn down(&self) -> MutexGuard<'_, Option<String>> {
+        self.down.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why the model stays unavailable, if it does. A server that reports this
+    /// gets no more calls, so the check itself makes the next attempt.
+    pub fn unavailable(&self) -> Option<String> {
+        let slot = match self.slot.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(slot)) => Some(slot.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut slot) = slot
+            && slot.failures > 0
+        {
+            // A failure is logged and kept in `down`.
+            let _ = self.engine(&mut slot);
+        }
+        self.down().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_model::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+
+    /// Ends as soon as it gets a request, like a process that was killed.
+    struct Stopped;
+    impl Engine for Stopped {
+        fn exchange(&mut self, _: &mut Value) -> std::result::Result<Value, Fault> {
+            Err(Fault::Exited("stopped".into()))
+        }
+    }
+
+    #[test]
+    fn repeated_failed_starts_wait_longer_and_make_the_model_unavailable() {
+        let broken = Arc::new(AtomicU32::new(4));
+        let starts = Arc::new(AtomicU32::new(0));
+        let (left, count) = (broken.clone(), starts.clone());
+        let models = json!([{"definition":{"model":{"documentType":"lab/a"}}}]);
+        let listed = models.clone();
+        let host = Host::new((Stopped, models), move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .map_or_else(
+                    |_| Ok((Stopped, listed.clone())),
+                    |_| Err(ModelError::Host("no node".into())),
+                )
+        });
+        let due = || {
+            let mut slot = host.slot.lock().unwrap();
+            let wait = slot.retry_at.unwrap() - Instant::now();
+            slot.retry_at = None;
+            wait.as_secs_f64().ceil() as u64
+        };
+        assert_eq!(host.unavailable(), None);
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert!(host.call(json!({})).is_err());
+        assert_eq!(host.unavailable(), None);
+        // The next attempt has to wait. Only the log has the cause.
+        let error = host.call(json!({})).unwrap_err();
+        assert!(
+            matches!(&error, ModelError::Unavailable(m) if m.contains("lab/a") && !m.contains("no node")),
+            "{error}"
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert_eq!(due(), 1);
+        assert_eq!(host.unavailable(), None);
+        assert_eq!(due(), 2);
+        assert!(host.unavailable().unwrap().contains("no node"));
+        assert_eq!(due(), 4);
+        assert!(host.unavailable().is_some());
+        assert_eq!(due(), 8);
+        // Asking is enough to recover. A server that is not ready gets no calls.
+        assert_eq!(host.unavailable(), None);
+        assert_eq!(starts.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn a_changed_package_never_replaces_the_loaded_one() {
+        let host = Host::new((Stopped, json!([1])), || Ok((Stopped, json!([2]))));
+        let error = host.call(json!({})).unwrap_err();
+        assert!(matches!(error, ModelError::Unavailable(_)), "{error:?}");
+        assert_eq!(host.slot.lock().unwrap().cause, "the package changed");
+    }
+}

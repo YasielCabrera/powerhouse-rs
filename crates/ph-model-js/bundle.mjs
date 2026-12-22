@@ -11,19 +11,18 @@ export async function bundle(specifier, selected, outfile) {
         import * as api from "document-model";
         import { modelPackageScalars } from "document-model/scalars";
         import * as namespace from ${JSON.stringify(specifier)};
-        import { codeFirstRuntime, checkedJson, wireError } from ${JSON.stringify(runtime)};
+        import { codeFirstRuntime, encode, encodeError } from ${JSON.stringify(runtime)};
         const bridge = codeFirstRuntime(api,modelPackageScalars);
         function sync(value) {
           if (typeof value?.then === "function") throw new Error("QuickJS needs synchronous exports");
           return value;
         }
-        export const descriptions = JSON.stringify(sync(bridge.open(namespace, ${JSON.stringify(selected)})), checkedJson);
+        export const descriptions = encode(sync(bridge.open(namespace, ${JSON.stringify(selected)})));
         export function call(line) {
           try {
-            const result = sync(bridge.call(JSON.parse(line)));
-            return JSON.stringify({value:result}, checkedJson);
+            return encode({value:sync(bridge.call(JSON.parse(line)))});
           } catch (e) {
-            return JSON.stringify({error:wireError(e)});
+            return encodeError(e);
           }
         }
       `,

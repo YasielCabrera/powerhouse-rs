@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use ph_wire::{Operation, expand_signatures, normalize_signatures};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Cursor, Read, Write},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -164,6 +164,17 @@ impl Client {
             .await
     }
     pub async fn import_bytes(&self, bytes: &[u8]) -> Result<Document> {
-        self.import(Archive::decode(bytes)?).await?.document().await
+        let archive = Archive::decode(bytes)?;
+        let rejected: HashSet<_> = archive
+            .operations
+            .values()
+            .flatten()
+            .filter(|row| row.error.is_some())
+            .map(|row| row.id.clone())
+            .collect();
+        let handle = self.import(archive).await?;
+        let job = handle.readable().await?;
+        job.ensure_applied_except(|id| rejected.contains(id))?;
+        self.read().require(&handle.key).await
     }
 }

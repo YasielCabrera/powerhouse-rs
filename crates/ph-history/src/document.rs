@@ -314,7 +314,7 @@ impl Document {
         );
         state[DOCUMENT]["version"] = json!(to);
         for scope in [GLOBAL, LOCAL] {
-            model.validate(scope, &state[scope])?;
+            model.validate_replayed(scope, &state[scope])?;
         }
         state[AUTH] = ph_policy::resolve_snapshot_auth(
             &self.header.id,

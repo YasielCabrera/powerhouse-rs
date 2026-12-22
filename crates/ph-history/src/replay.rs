@@ -294,6 +294,13 @@ impl<'a> Replay<'a> {
                     _ => bail!("unsupported operation scope {scope}"),
                 }
             }
+            // TypeScript stores no error for an empty message. The row still
+            // changed nothing, which `applied` records above.
+            if op.error.as_deref() == Some("") {
+                op.error = None;
+                op.error_code = None;
+                op.error_name = None;
+            }
             if !dispatched.is_empty() {
                 p.dispatches.insert(op.id.clone(), dispatched);
             }

@@ -277,6 +277,7 @@ if (profiles.has("interop")) {
     "platform.mjs",
     "document-drive.mjs",
     "model-schema.mjs",
+    "reducer-cases.mjs",
     "reactor-api.mjs",
     "document-changes.mjs",
     "clients.mjs",

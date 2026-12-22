@@ -3,12 +3,15 @@
 //! A worker runs with the invoking user's permissions. Resource limits bound
 //! the RPC channel and V8 heap; they do not sandbox a package's filesystem,
 //! network, subprocesses or environment.
+mod host;
 #[cfg(feature = "quickjs")]
 mod quickjs;
 mod worker;
+pub use host::decode_reply;
 #[cfg(feature = "quickjs")]
 pub use quickjs::{QuickJsOptions, load_bundle};
 
+use host::{Engine, Host};
 use ph_model::{Model, ModelError, Registry, Result, Transition, Value, json};
 use serde::Deserialize;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
@@ -29,6 +32,24 @@ pub struct NodeOptions {
     /// When supplied, local module imports must be in this list. Installed
     /// node_modules are still trusted. This check is not a filesystem sandbox.
     pub approved_sources: Option<Vec<PathBuf>>,
+    /// Runs before a stopped process is started again. Return an error when
+    /// the sources on disk are no longer the approved ones.
+    pub recheck: Option<Recheck>,
+}
+
+#[derive(Clone)]
+pub struct Recheck(Arc<dyn Fn() -> Result<()> + Send + Sync>);
+
+impl Recheck {
+    pub fn new(check: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+}
+
+impl std::fmt::Debug for Recheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recheck")
+    }
 }
 
 impl Default for NodeOptions {
@@ -42,6 +63,7 @@ impl Default for NodeOptions {
             inherit_stderr: false,
             environment: BTreeMap::new(),
             approved_sources: None,
+            recheck: None,
         }
     }
 }
@@ -63,7 +85,7 @@ struct Descriptor {
 
 impl NodeOptions {
     pub fn inspect(&self, specifier: &str) -> Result<Vec<Export>> {
-        let worker = Worker::start(self)?;
+        let mut worker = Worker::start(self)?;
         let response = worker.call(json!({
             "method":"inspect", "specifier":specifier,
             "approvedSources":self.approved_sources
@@ -88,13 +110,38 @@ impl NodeOptions {
                 "factory arguments need a named export".into(),
             ));
         }
-        let worker = Arc::new(Worker::start(self)?);
-        let descriptions = worker.call(json!({
+        let request = json!({
             "method": "open", "specifier": specifier, "export": export,
             "args":args, "approvedSources":self.approved_sources
-        }))?;
-        bind(descriptions, move |request| worker.call(request))
+        });
+        let options = self.clone();
+        let start = move || {
+            let mut worker = Worker::start(&options)?;
+            let models = worker.call(request.clone())?;
+            Ok((worker, models))
+        };
+        let recheck = self.recheck.clone();
+        host_models(Host::new(start()?, move || {
+            if let Some(Recheck(check)) = &recheck {
+                check()?;
+            }
+            start()
+        }))
     }
+}
+
+/// Bind the models of a host that replaces its engine after a fault.
+fn host_models<E: Engine + 'static>(host: Host<E>) -> Result<Vec<Model>> {
+    let host = Arc::new(host);
+    let calls = host.clone();
+    let models = bind(host.models().clone(), move |request| calls.call(request))?;
+    Ok(models
+        .into_iter()
+        .map(|model| {
+            let host = host.clone();
+            model.with_health(move || host.unavailable())
+        })
+        .collect())
 }
 
 /// Bind a synchronous code-first host, including the browser worker.
@@ -127,6 +174,7 @@ pub fn bind(
             },
         )?
         .with_host_input_validation()
+        .without_replay_state_checks()
         .with_input_validator(move |operation, input| {
             let result = validation(json!({
                 "method":"validateInput", "index":index,

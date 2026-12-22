@@ -1,0 +1,235 @@
+//! Reducers that throw, return values outside JSON or never return. The rows
+//! in `interop/reducer-cases.json` come from a real TypeScript Reactor.
+use ph_model::{Model, ModelError, Value, json};
+use ph_model_js::{NodeOptions, Recheck};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const FIXTURE: &str = "../../interop/reducers.ts";
+
+fn send(model: &Model, state: &Value, kind: &str, input: Value) -> ph_model::Result<Value> {
+    let action = json!({"id":"op","scope":"global","type":kind,"input":input});
+    Ok(model.reduce(state, &action, &Value::Null)?.state)
+}
+
+fn bump(model: &Model) -> ph_model::Result<Value> {
+    let state = send(model, model.initial("global"), "BUMP", json!({}))?;
+    assert_eq!(state["count"], 1);
+    Ok(state)
+}
+
+/// `v8` is false on engines with their own words for a failed property write.
+fn matches_typescript(model: &Model, v8: bool) {
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../interop/reducer-cases.json")).unwrap();
+    let rows = cases["rows"].as_array().unwrap();
+    assert!(rows.len() > 20);
+    let mut state = model.initial("global").clone();
+    for row in rows {
+        let name = &row["name"];
+        let expected = &row["expect"];
+        let kind = row["type"].as_str().unwrap();
+        let error = match send(model, &state, kind, row["input"].clone()) {
+            Ok(next) => {
+                state = next;
+                None
+            }
+            Err(ModelError::Domain(e)) => Some(e.message),
+            Err(ModelError::Invalid(message)) => Some(message),
+            Err(error) => panic!("{name}: {error}"),
+        };
+        // Replay stores no error for an empty message.
+        let error = error.filter(|text| !text.is_empty());
+        if v8 || row["engineText"] != true {
+            assert_eq!(json!(error), expected["error"], "{name}");
+        } else {
+            assert!(error.is_some(), "{name}");
+        }
+        assert_eq!(state, expected["state"], "{name}");
+        let hash = ph_wire::state_hash(&state).unwrap();
+        assert_eq!(hash, expected["hash"], "{name}");
+    }
+    let error = send(model, &state, "OVERFLOW", json!({})).unwrap_err();
+    assert!(
+        matches!(error, ModelError::Host(ref m) if m.contains("BigInt")),
+        "{error}"
+    );
+    bump(model).unwrap();
+}
+
+#[test]
+fn node_stores_the_rows_of_typescript() {
+    let model = ph_model_js::load(FIXTURE, "Reducers").unwrap().remove(0);
+    matches_typescript(&model, true);
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Log {
+    /// The lines written since the last call.
+    fn take(&self) -> Vec<String> {
+        let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+        let text = String::from_utf8(bytes).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+}
+
+/// The fixture in a project that also records the id of its Node process.
+fn traced(directory: &Path, options: NodeOptions) -> Model {
+    fs::copy(FIXTURE, directory.join("reducers.ts")).unwrap();
+    fs::write(
+        directory.join("main.mjs"),
+        r#"import { writeFileSync } from "node:fs";
+        writeFileSync("pid", String(process.pid));
+        export { Reducers } from "./reducers.ts";"#,
+    )
+    .unwrap();
+    let options = NodeOptions {
+        project_root: directory.to_owned(),
+        ..options
+    };
+    options.load("./main.mjs", "Reducers").unwrap().remove(0)
+}
+
+fn kill(directory: &Path) {
+    let pid = fs::read_to_string(directory.join("pid")).unwrap();
+    let status = Command::new("node")
+        .args(["-e", "process.kill(+process.argv[1], 'SIGKILL')", &pid])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn a_stopped_process_restarts_on_the_next_call() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let log = Log::default();
+    let _guard = log.capture();
+    let approved = Arc::new(AtomicBool::new(true));
+    let check = approved.clone();
+    let recheck = Recheck::new(move || match check.load(Ordering::Relaxed) {
+        true => Ok(()),
+        false => Err(ModelError::Invalid("artifact changed".into())),
+    });
+    let model = traced(
+        dir.path(),
+        NodeOptions {
+            recheck: Some(recheck),
+            ..Default::default()
+        },
+    );
+    bump(&model).unwrap();
+    assert_eq!(log.take(), Vec::<String>::new());
+
+    kill(dir.path());
+    bump(&model).unwrap();
+    let lines = log.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("restarted the model host"), "{lines:?}");
+    assert!(lines[0].contains("model=lab/reducers"), "{lines:?}");
+    assert!(
+        lines[0].contains("cause=Node RPC: worker exited"),
+        "{lines:?}"
+    );
+
+    // An action that stops the process fails. It does not stop the model.
+    let error = send(&model, model.initial("global"), "EXIT", json!({})).unwrap_err();
+    assert!(matches!(error, ModelError::Host(_)), "{error}");
+    bump(&model).unwrap();
+    log.take();
+
+    // Sources that are no longer approved never run.
+    approved.store(false, Ordering::Relaxed);
+    kill(dir.path());
+    let error = bump(&model).unwrap_err();
+    // Replay would store an `Invalid` error on the operation.
+    assert!(matches!(error, ModelError::Unavailable(_)), "{error:?}");
+    let lines = log.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("could not restart"), "{lines:?}");
+    assert!(lines[0].contains("artifact changed"), "{lines:?}");
+}
+
+#[test]
+fn a_call_after_a_timeout_succeeds() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let log = Log::default();
+    let _guard = log.capture();
+    let model = traced(
+        dir.path(),
+        NodeOptions {
+            timeout: Duration::from_secs(4),
+            ..Default::default()
+        },
+    );
+    let error = send(&model, model.initial("global"), "SPIN", json!({})).unwrap_err();
+    assert!(
+        matches!(error, ModelError::Host(ref m) if m.contains("timed out")),
+        "{error}"
+    );
+    bump(&model).unwrap();
+    let lines = log.take();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("timed out"), "{lines:?}");
+}
+
+#[cfg(feature = "quickjs")]
+mod quickjs {
+    use super::*;
+    use ph_model_js::QuickJsOptions;
+
+    #[test]
+    fn quickjs_stores_the_rows_of_typescript_and_recovers() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("bundle.js");
+        let status = Command::new("node")
+            .args(["bundle.mjs", FIXTURE, "Reducers"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let options = QuickJsOptions {
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let model = options
+            .load(&fs::read_to_string(path).unwrap())
+            .unwrap()
+            .remove(0);
+        matches_typescript(&model, false);
+        for (kind, cause) in [("SPIN", "interrupted"), ("HOARD", "out of memory")] {
+            let error = send(&model, model.initial("global"), kind, json!({})).unwrap_err();
+            assert!(
+                matches!(error, ModelError::Host(ref m) if m.contains(cause)),
+                "{kind}: {error:?}"
+            );
+            bump(&model).unwrap();
+        }
+    }
+}

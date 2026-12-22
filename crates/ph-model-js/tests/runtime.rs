@@ -316,3 +316,32 @@ fn dynamically_named_commonjs_exports_are_discoverable() {
         assert_eq!(models[1].upgrade_from(), Some(1));
     }
 }
+
+#[test]
+fn upgrades_accept_a_state_that_breaks_the_schema() {
+    let mut registry = Registry::new();
+    registry.register_all(load(FAMILY, "").unwrap()).unwrap();
+    let model = registry.get("example/quota", 1).unwrap();
+    let state = json!({"global":{"minutes":"five"},"local":model.initial("local"),"auth":{}});
+    assert!(model.validate("global", &state["global"]).is_err());
+    let next = registry.migrate(model.id(), 1, 2, &state).unwrap();
+    assert_eq!(next["global"]["minutes"], "five");
+}
+
+#[test]
+fn a_type_error_in_one_document_leaves_the_model_usable_for_others() {
+    let model = load("../../interop/reducers.ts", "Reducers")
+        .unwrap()
+        .remove(0);
+    let send = |kind: &str, input: Value| {
+        let action = json!({"type":kind,"scope":"global","input":input});
+        model.reduce(model.initial("global"), &action, &Value::Null)
+    };
+    let error = send("REMOVE_NOTE", json!({"id":"missing"})).unwrap_err();
+    let message = "Cannot set properties of undefined (setting 'note')";
+    assert_eq!(
+        error,
+        ModelError::Domain(DomainError::new("REDUCER_ERROR", message))
+    );
+    assert_eq!(send("BUMP", json!({})).unwrap().state["count"], 1);
+}

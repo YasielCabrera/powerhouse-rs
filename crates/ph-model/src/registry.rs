@@ -136,7 +136,7 @@ impl Registry {
         };
         let source = model(from)?;
         for scope in ["global", "local"] {
-            source.validate(scope, &document["state"][scope])?;
+            source.validate_replayed(scope, &document["state"][scope])?;
         }
         while target != from {
             let next = model(target)?;
@@ -176,9 +176,11 @@ impl Registry {
                     )));
                 }
                 for scope in ["global", "local"] {
-                    model.validate(scope, &next[bag][scope]).map_err(|e| {
-                        ModelError::Host(format!("invalid {bag} after upgrade: {e}"))
-                    })?;
+                    model
+                        .validate_replayed(scope, &next[bag][scope])
+                        .map_err(|e| {
+                            ModelError::Host(format!("invalid {bag} after upgrade: {e}"))
+                        })?;
                 }
             }
             doc = next;

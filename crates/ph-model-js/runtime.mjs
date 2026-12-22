@@ -7,23 +7,43 @@ class Rejection extends Error {
 }
 
 export const invalid = (message) => new Rejection("invalid", message);
-export function checkedJson(_, value) {
-  if (
-    (typeof value === "number" && !Number.isFinite(value)) ||
-    typeof value === "function" ||
-    typeof value === "symbol" ||
-    value === undefined
-  ) {
-    throw new TypeError("Model returned a value outside the JSON data model");
+
+/** The rejection that TypeScript stores on the operation of a throwing reducer. */
+function rejected(error) {
+  if (!(error instanceof Error)) {
+    const message = typeof error === "string" ? error : "Action failed";
+    return new Rejection("domain", message, "REDUCER_ERROR");
   }
-  return value;
+  if (error.name === "ZodError") return invalid(error.message);
+  const code = error.errorCode || "REDUCER_ERROR";
+  return new Rejection("domain", error.message, code);
+}
+
+/**
+ * Every host answers through `encode` and `encodeError`. The kind says who
+ * caused a failure: the reducer ("domain", "invalid") or the host.
+ *
+ * TypeScript stores states with JSON.stringify, which drops undefined, turns
+ * NaN into null and refuses a BigInt. Do the same here.
+ */
+export function encode(reply) {
+  const text = JSON.stringify(reply);
+  // JSON.stringify escapes only the surrogates that have no partner.
+  if (text.includes("\\ud") && /(?:^|[^\\])(?:\\\\)*\\ud[89a-f]/.test(text))
+    throw new TypeError("Model returned text that is not valid Unicode");
+  return text;
+}
+
+export function encodeError(e, reply = {}) {
+  return JSON.stringify({ ...reply, error: wireError(e) });
 }
 
 export function wireError(e) {
   return {
     kind: e instanceof Rejection ? e.kind : "host",
-    message: String(e?.message ?? e),
-    code: e?.code ?? "",
+    // A database replaces an unpaired surrogate in this text as well.
+    message: String(e?.message ?? e).toWellFormed(),
+    code: String(e?.code ?? ""),
   };
 }
 
@@ -281,28 +301,17 @@ export function codeFirstRuntime(runtime, modelPackageScalars) {
       action,
     };
     const dispatches = [];
-    const next = runtime.reduceOne(
-      document,
-      operation,
-      () => (draft, action) => {
-        try {
-          return reducer(draft, action, (signal) => dispatches.push(signal));
-        } catch (error) {
-          if (error?.name === "ZodError") throw invalid(error.message);
-          if (error?.errorCode)
-            throw new Rejection("domain", error.message, error.errorCode);
-          // Ordinary reducer throws are rejected rows in the TS v3 derivation.
-          if (error?.constructor === Error || typeof error === "string") {
-            throw new Rejection(
-              "domain",
-              error.message ?? String(error),
-              "REDUCER_ERROR",
-            );
-          }
-          throw error;
-        }
-      },
-    );
+    let next;
+    try {
+      next = runtime.reduceOne(
+        document,
+        operation,
+        () => (draft, action) =>
+          reducer(draft, action, (signal) => dispatches.push(signal)),
+      );
+    } catch (error) {
+      throw rejected(error);
+    }
     return { state: next.state[action.scope], dispatches };
   }
 

@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { browserName, launch } from "./launch.mjs";
 import { serveFixtures } from "./fixtures.mjs";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
+const cases = JSON.parse(readFileSync("interop/reducer-cases.json", "utf8"));
 const peer = spawn("target/debug/examples/interop_server", [], {
   stdio: ["pipe", "pipe", "inherit"],
 });
@@ -215,6 +217,41 @@ try {
   console.log(
     "PASS two tabs · live PGlite query · subscription · rejected action · batch · undo/redo · next page",
   );
+  const rows = await deadline(
+    one.evaluate(async ({ model, rows }) => {
+      const created = await client.createEmpty(model, { name: "Cases" });
+      const { id } = created.header;
+      const observed = [];
+      for (const { type, input } of rows) {
+        const action = {
+          id: crypto.randomUUID(),
+          timestampUtcMs: new Date().toISOString(),
+          scope: "global",
+          type,
+          input,
+        };
+        await (
+          await client.write.execute(id, "main", [action])
+        ).readable;
+        observed.push({ state: (await client.read.get(id)).state.global });
+      }
+      const page = await client.read.getOperations(id, { scopes: ["global"] });
+      page.results.forEach(({ error, hash }, i) =>
+        Object.assign(observed[i], { error: error ?? null, hash }),
+      );
+      return observed;
+    }, cases),
+    "reducer cases",
+  );
+  cases.rows.forEach((row, i) => {
+    // Every engine words its own errors.
+    if (row.engineText && browserName !== "chromium") {
+      assert(rows[i].error, row.name);
+      rows[i].error = row.expect.error;
+    }
+    assert.deepEqual(rows[i], row.expect, row.name);
+  });
+  console.log("PASS reducer errors and results match TypeScript", rows.length);
   const folder = await one.evaluate(async (id) => {
     const drive = await (
       await client.write.drives.create({

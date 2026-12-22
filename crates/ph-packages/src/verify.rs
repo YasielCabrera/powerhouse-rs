@@ -70,12 +70,33 @@ impl VerifiedPackage {
 
     /// Recheck the tree before launching a host that resolves its own imports.
     pub fn recheck(&self) -> Result<()> {
-        if let Some(tree) = self.node_tree() {
+        self.approval().check()
+    }
+
+    /// The approved digests, without the contents of the files.
+    pub(crate) fn approval(&self) -> Approval {
+        Approval {
+            root: self.root.clone(),
+            node_tree: self.manifest.node_tree.clone(),
+            artifacts: self.manifest.artifacts.clone(),
+        }
+    }
+}
+
+pub(crate) struct Approval {
+    root: PathBuf,
+    node_tree: Option<crate::NodeTree>,
+    artifacts: Vec<crate::Artifact>,
+}
+
+impl Approval {
+    pub fn check(&self) -> Result<()> {
+        if let Some(tree) = &self.node_tree {
             tree.verify(&self.root)?;
         }
-        for artifact in &self.manifest.artifacts {
+        for artifact in &self.artifacts {
             let path = resolve(&self.root, &artifact.path)?;
-            if read(&path, MAX_ARTIFACT)? != self.bytes(&artifact.path)? {
+            if sha256(&read(&path, MAX_ARTIFACT)?) != artifact.sha256 {
                 return Err(ModelError::Invalid(format!(
                     "artifact changed: {}",
                     artifact.path
