@@ -113,9 +113,24 @@ pub trait Backend: Send + Sync {
 impl From<sqlx::Error> for StoreError {
     fn from(e: sqlx::Error) -> Self {
         if let sqlx::Error::Database(db) = &e
-            && matches!(db.code().as_deref(), Some("40001" | "40P01"))
+            && let Some(code) = db.code()
         {
-            return Self::Conflict("database transaction serialization".into());
+            if matches!(&*code, "40001" | "40P01") {
+                return Self::Conflict("database transaction serialization".into());
+            }
+            // These messages name the user.
+            if code.starts_with("28") {
+                let text = format!("the database refused the login (SQLSTATE {code})");
+                return Self::Backend(text);
+            }
+            if &*code == "53300" {
+                let text = "the database has too many connections (SQLSTATE 53300)";
+                return Self::Backend(text.into());
+            }
+            // SQLite has shorter codes, and its messages already name them.
+            if code.len() == 5 {
+                return Self::Backend(format!("{e} (SQLSTATE {code})"));
+            }
         }
         Self::Backend(e.to_string())
     }

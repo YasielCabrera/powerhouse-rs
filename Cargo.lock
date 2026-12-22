@@ -6231,6 +6231,7 @@ name = "ph-store-pg"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "percent-encoding",
  "ph-examples",
  "ph-reactor",
  "ph-signing",
@@ -6242,6 +6243,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

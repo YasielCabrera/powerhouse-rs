@@ -10,6 +10,7 @@ pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credenti
 mod network;
 mod owner;
 mod registry;
+mod storage;
 use anyhow::{Context, Result, ensure};
 pub use management::{Approved, Installed, PackageChange, PackageManager};
 pub use network::{Peer, PeerSession, SyncReport};
@@ -301,44 +302,6 @@ impl Config {
             Some(policy) => credentials.with_directory(policy.clone())?,
             None => credentials,
         })
-    }
-    /// For offline restore and migration tools. Application code should use
-    /// Runtime::open so every commit includes a live ownership fence.
-    pub async fn database(&self) -> Result<Arc<dyn Store>> {
-        self.validate()?;
-        self.directory()?;
-        if self.memory {
-            return Ok(Arc::new(ph_store::MemoryStore::default()));
-        }
-        if let Some(path) = &self.hypercore {
-            return Ok(Arc::new(ph_store_hypercore::open(path).await?));
-        }
-        if let Some(name) = &self.postgres_env {
-            #[cfg(feature = "postgres")]
-            {
-                let url = std::env::var(name)
-                    .with_context(|| format!("missing database URL in {name}"))?;
-                let mut limits = ph_store_pg::PoolLimits::default();
-                if let Some(count) = self.postgres_connections {
-                    limits.max_connections = count;
-                }
-                if let Some(ms) = self.postgres_acquire_timeout_ms {
-                    limits.acquire_timeout = std::time::Duration::from_millis(ms);
-                }
-                return Ok(Arc::new(
-                    ph_store_pg::PgStore::connect_with(&url, limits)
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!("PostgreSQL connection or migrations failed")
-                        })?,
-                ));
-            }
-            #[cfg(not(feature = "postgres"))]
-            anyhow::bail!("rebuild with the postgres feature to use {name}");
-        }
-        Ok(Arc::new(
-            ph_store_sqlite::SqliteStore::open(self.data_dir.join("reactor.sqlite3")).await?,
-        ))
     }
 }
 pub struct Runtime {

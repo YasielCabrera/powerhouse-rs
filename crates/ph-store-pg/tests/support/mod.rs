@@ -54,6 +54,7 @@ fn secret() -> String {
         .collect()
 }
 
+#[allow(dead_code, reason = "each test file uses its own part")]
 impl Cluster {
     pub(super) fn private_dir() -> std::io::Result<TempDir> {
         // PostgreSQL appends /.s.PGSQL.<port>. Even a clean checkout in
@@ -111,24 +112,45 @@ impl Cluster {
             )
         };
         fs::write(db.join("postgresql.auto.conf"), settings).unwrap();
-        run(command("pg_ctl")
-            .arg("-D")
-            .arg(&db)
-            .arg("-l")
-            .arg(socket.join("postgres.log"))
-            .args(["-w", "start"]));
-        Self { directory }
+        let cluster = Self { directory };
+        cluster.resume();
+        cluster
     }
-
-    pub fn crash_and_restart(&self) {
-        // Immediate shutdown leaves in-flight transactions to WAL recovery.
-        // This targets only the temporary cluster created above.
+    /// This targets only the temporary cluster created above.
+    fn control(&self, args: &[&str]) {
         run(command("pg_ctl")
             .arg("-D")
             .arg(self.directory.path().join("db"))
             .arg("-l")
             .arg(self.directory.path().join("postgres.log"))
-            .args(["-w", "-m", "immediate", "restart"]));
+            .arg("-w")
+            .args(args));
+    }
+    pub fn stop(&self) {
+        self.control(&["-m", "fast", "stop"]);
+    }
+    /// Start again with the same data and the same address.
+    pub fn resume(&self) {
+        self.control(&["start"]);
+    }
+    pub fn crash_and_restart(&self) {
+        // Immediate shutdown leaves in-flight transactions to WAL recovery.
+        self.control(&["-m", "immediate", "restart"]);
+    }
+    /// Run statements in a database, or fail with the message of psql.
+    pub fn sql(&self, database: &str, sql: &str) -> String {
+        let out = command("psql")
+            .args(["--no-psqlrc", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql])
+            .arg(self.database(database))
+            .output()
+            .expect("install psql");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "psql: {error}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+    /// The URL of another database in this cluster.
+    pub fn database(&self, name: &str) -> String {
+        self.url().replace("/postgres?", &format!("/{name}?"))
     }
 
     pub fn url(&self) -> String {
