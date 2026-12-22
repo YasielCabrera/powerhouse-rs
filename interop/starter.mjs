@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
@@ -159,6 +159,16 @@ try {
       "PASS ph-rs generate model, native and web editor, subgraph and processor in an existing project",
     );
   }
+  // The project's own server follows its .env, here an unfinished policy.
+  writeFileSync(join(dir, ".env"), "AUTH_ENABLED=true\n");
+  const refused = spawnSync(exe("switchboard"), [], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, PORT: "0" },
+    timeout: 12000,
+  });
+  assert(refused.status > 0, "the generated server ignored its .env");
+  assert.match(refused.stderr, /ADMINS/);
   console.log(
     "PASS generated app · native Switchboard · custom and generated GraphQL · TypeScript consumer of Rust Wasm",
   );
