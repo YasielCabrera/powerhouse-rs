@@ -28,6 +28,8 @@ mod protocol;
 pub use paging::OperationPage;
 pub use protocol::{FeatureFlags, Protocol};
 mod purge;
+mod readonly;
+pub use readonly::ReadOnlyModel;
 mod telemetry;
 pub use telemetry::{Observation, Observer};
 mod view;
@@ -38,8 +40,8 @@ pub use execution::{Dispatch, event_row, is_replay};
 pub use inspection::{QueueEntry, QueueState, Validation};
 pub use jobs::{BatchMeta, Job, JobStatus, Outcome, ResultSet, WriteHandle};
 pub use ph_history::{
-    Created, Creation, Document, DriveLayout, Edge, Evidence, Header, History, Projection,
-    ReplayOptions, Targets, detach_file,
+    Created, Creation, Document, DriveLayout, Edge, Evidence, Header, History, ModelUnavailable,
+    Projection, ReplayOptions, Targets, detach_file,
 };
 pub use ph_model::Registry;
 pub use ph_policy::Subject;
@@ -60,6 +62,8 @@ pub use view::{Filter, OperationFilter, ReplicationBasis, View, may_send};
 const HEAD: &str = "reactor.head";
 const VIEW: &str = "reactor.view";
 const QUEUE: &str = "reactor.queue";
+/// Accepted jobs outside every queue because their model is missing.
+const HELD: &str = "reactor.held";
 const JOB: &str = "reactor.job";
 const BATCH: &str = "reactor.batch";
 const INPUT: &str = "reactor.input";
@@ -170,6 +174,8 @@ struct Inner {
     scheduler: Arc<scheduler::Scheduler>,
     profile_checked: AtomicBool,
     parents: std::sync::OnceLock<ParentIndex>,
+    read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
+    held: std::sync::RwLock<readonly::Held>,
 }
 
 pub struct Builder {
@@ -224,6 +230,8 @@ impl Builder {
                 config: self.config,
                 profile_checked: AtomicBool::new(false),
                 parents: Default::default(),
+                read_only: Default::default(),
+                held: Default::default(),
             }),
             Arc::new(LocalAuthor {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),

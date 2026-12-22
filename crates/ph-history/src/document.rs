@@ -146,10 +146,20 @@ pub struct Document {
     pub keep_slug: bool,
 }
 
+/// The stored history is intact, but this host has no model to run it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelUnavailable(pub String);
+impl std::fmt::Display for ModelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ModelUnavailable: {}", self.0)
+    }
+}
+impl std::error::Error for ModelUnavailable {}
+
 pub fn model_at<'a>(models: &'a Registry, id: &str, version: u32) -> Result<&'a Model> {
-    models
+    Ok(models
         .get(id, version)
-        .with_context(|| format!("ModelUnavailable: {id} v{version}"))
+        .ok_or_else(|| ModelUnavailable(format!("{id} v{version}")))?)
 }
 
 pub(crate) fn version(input: &Value, k: &str) -> Result<u32> {
@@ -215,7 +225,10 @@ impl Document {
         let input = &op.action.input;
         let id = &key.document_id;
         let model = input["model"].as_str().context("missing document type")?;
-        ensure!(models.latest(model).is_some(), "ModelUnavailable: {model}");
+        ensure!(
+            models.latest(model).is_some(),
+            ModelUnavailable(model.to_owned())
+        );
         let created = input["signing"]["createdAtUtcIso"]
             .as_str()
             .context("missing creation time")?

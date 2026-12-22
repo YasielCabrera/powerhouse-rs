@@ -6,7 +6,7 @@ use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
-async fn stable_signer_recovery_reject_missing_models_and_fence_old_writer() -> Result<()> {
+async fn stable_signer_recovery_keep_missing_models_read_only_and_fence_old_writer() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut cfg = Config::at(dir.path());
     cfg.lease_ms = 1200;
@@ -29,8 +29,19 @@ async fn stable_signer_recovery_reject_missing_models_and_fence_old_writer() -> 
     assert!(c.rename(&doc.key(), "late").await.is_err());
     let mut missing = cfg.clone();
     missing.examples = false;
-    let err = Runtime::open(missing).await.err().unwrap();
+    let mut strict = missing.clone();
+    strict.strict_models = true;
+    let err = Runtime::open(strict).await.err().unwrap();
     assert!(err.to_string().contains("ModelUnavailable"), "{err}");
+    // Without its model the document is read only and the job waits.
+    let reduced = Runtime::open(missing).await?;
+    let models = reduced.reactor().read_only_models();
+    assert_eq!(models[0].to_string(), "lab/sprint v1");
+    let stored = reduced.client.read().require(&doc.key()).await?;
+    assert_eq!(stored.header.name, "Release");
+    let err = reduced.client.rename(&doc.key(), "late").await.unwrap_err();
+    assert!(format!("{err:#}").contains("ModelUnavailable"), "{err:#}");
+    reduced.close().await?;
     cfg.rebuild = true;
     let reopened = Runtime::open(cfg).await?;
     assert_eq!(reopened.key.did(), did);

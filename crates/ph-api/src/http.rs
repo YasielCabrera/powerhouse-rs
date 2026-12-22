@@ -149,12 +149,22 @@ async fn ready(State(api): State<Api>) -> Response {
     })
     .await
     .unwrap_or_default();
-    if down.is_empty() {
-        return (StatusCode::OK, "OK").into_response();
+    if !down.is_empty() {
+        let down = down.into_iter().collect::<Vec<_>>().join(", ");
+        let message = format!("model unavailable: {down}");
+        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
     }
-    let down = down.into_iter().collect::<Vec<_>>().join(", ");
-    let message = format!("model unavailable: {down}");
-    (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
+    // A restart cannot install a missing model, and every other document
+    // works, so a load balancer must keep this server.
+    let mut body = "OK".to_owned();
+    for model in api.host.reactor.read_only_models() {
+        body += &format!("\nread only, model not installed: {model}");
+    }
+    let held = api.host.reactor.held_writes();
+    if held > 0 {
+        body += &format!("\naccepted writes that wait for a missing model: {held}");
+    }
+    (StatusCode::OK, body).into_response()
 }
 async fn asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
     let bytes: &'static [u8] = match name.as_str() {

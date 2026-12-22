@@ -1,7 +1,7 @@
 //! Permanent erasure is a privileged operation. A signed main/document
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
-    ADMISSIONS, Action, BATCH, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, INPUT, JOB, Job,
+    ADMISSIONS, Action, BATCH, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, HELD, INPUT, JOB, Job,
     MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature, conflict,
     execution::{DISPATCH, Dispatch, Head},
     over_limit,
@@ -239,6 +239,7 @@ impl Reactor {
                 Err(e) if conflict(&e) => continue,
                 Err(err) => return Err(err),
                 Ok((record, applied_deletion)) => {
+                    self.erased_held(id).await?;
                     self.refresh_groups().await?;
                     self.emit(Event::Purged {
                         id: id.to_owned(),
@@ -274,9 +275,12 @@ impl Reactor {
         let mut releases = BTreeMap::<String, usize>::new();
         let mut needed = BTreeSet::new();
         let mut erased = BTreeSet::new();
-        for entry in self.entries(JOB).await? {
+        let entries = self.entries(JOB).await?;
+        let doomed = self.held_dependents(id).await?;
+        for entry in entries {
             let job: Job = serde_json::from_value(entry.value)?;
-            if job.document_id != id
+            if !doomed.contains(&entry.key)
+                && job.document_id != id
                 && !job
                     .consistency_token
                     .coordinates
@@ -298,7 +302,10 @@ impl Reactor {
                 }
                 continue;
             }
-            ensure!(job.status.finished(), "PurgeBusyError: pending writes");
+            ensure!(
+                job.status.finished() || doomed.contains(&entry.key),
+                "PurgeBusyError: pending writes"
+            );
             erased.insert(entry.key.clone());
             if job.meta.batch_job_ids.is_empty() {
                 *releases.entry(job.meta.batch_id).or_default() += 1;
@@ -307,6 +314,7 @@ impl Reactor {
                 .guard(JOB, &entry.key, entry.revision)
                 .delete(JOB, &entry.key)
                 .delete(INPUT, &entry.key)
+                .delete(HELD, &entry.key)
                 .delete(PROJECT, &entry.key);
         }
         ensure!(

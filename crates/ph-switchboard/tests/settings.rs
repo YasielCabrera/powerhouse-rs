@@ -231,11 +231,17 @@ async fn examples_are_opt_in_and_a_store_that_needs_them_says_so() -> Result<()>
     let client = &server.app.runtime.client;
     client.create_named(ph_examples::SPRINT, "Release").await?;
     server.stop().await?;
-    let error = check(folder.path(), &["--data-dir", "store"], &[]).unwrap_err();
-    let error = error.to_string();
+    let output = command(folder.path(), &["--check", "--data-dir", "store"], &[]).output()?;
+    assert!(output.status.success());
+    let status: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        status["readOnlyModels"],
+        json!([{"documentType": "lab/sprint", "version": 1, "documents": 1}])
+    );
+    let log = String::from_utf8(output.stderr)?;
     assert!(
-        error.contains("--examples") && error.contains("lab/sprint"),
-        "{error}"
+        log.contains("--examples") && log.contains("lab/sprint"),
+        "{log}"
     );
     check(folder.path(), &["--data-dir", "store", "--examples"], &[])?;
     Ok(())

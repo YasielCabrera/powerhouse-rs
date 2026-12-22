@@ -91,6 +91,7 @@ pub struct PackageManager {
     loader: PackageLoader,
     gate: Arc<Mutex<()>>,
     store: Arc<dyn Store>,
+    strict: bool,
 }
 pub struct PackageChange {
     _guard: OwnedMutexGuard<()>,
@@ -228,6 +229,7 @@ impl PackageManager {
                 loader,
                 gate: Default::default(),
                 store,
+                strict: cfg.strict_models,
             },
         ))
     }
@@ -365,9 +367,14 @@ impl PackageChange {
             "different deployment owner"
         );
         let mut lock = reactor.model_update(&self.previous, self.removing).await?;
-        let mut batch = ph_sdk::history_pins(self.manager.store.as_ref(), &self.registry)
-            .await
-            .context("PackageInUseError: history must stay replayable")?;
+        let policy = ph_sdk::ModelPolicy {
+            strict: self.manager.strict,
+            previous: ph_sdk::model_set(&self.previous),
+        };
+        let (mut batch, report) =
+            ph_sdk::compare_models(self.manager.store.as_ref(), &self.registry, &policy)
+                .await
+                .context("PackageInUseError: history must stay replayable")?;
         batch
             .guard(STATE, KEY, self.next.revision)
             .put(STATE, KEY, json!(self.next.records));
@@ -381,6 +388,14 @@ impl PackageChange {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = self.next;
         publish();
+        crate::registry::log_changes(&report);
+        let held = reactor.held_writes();
+        if held > 0 {
+            tracing::warn!(
+                held,
+                "accepted writes still wait for a missing model. Restart the server after its package is installed"
+            );
+        }
         Ok(self.info)
     }
 }

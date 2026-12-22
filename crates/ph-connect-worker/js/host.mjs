@@ -51,6 +51,16 @@ function acceptsProtocol(protocol, construct) {
     (construct?.unsupportedStoredDocuments ?? "refuse") === "refuse"
   );
 }
+function warnModels(info) {
+  for (const { documentType, version } of info.readOnlyModels ?? [])
+    console.warn(
+      `The model ${documentType} v${version} is not installed. Its documents are read only.`,
+    );
+  for (const { documentType, version, effects } of info.changedModels ?? [])
+    console.warn(
+      `The model ${documentType} v${version} changed without a new version, and stored documents can replay differently: ${effects.join(", ")}`,
+    );
+}
 function abortError() {
   return new DOMException("Operation aborted", "AbortError");
 }
@@ -217,6 +227,7 @@ export class ReactorHost {
         session?.proof,
         this.options.documentDrive === true,
         JSON.stringify(this.options.protocol),
+        old ? JSON.stringify(this.info.models) : undefined,
       );
       // A locked wallet can answer the hello handshake before it owns a
       // session. Only touch its stale broker channels once the credentials
@@ -246,6 +257,7 @@ export class ReactorHost {
       this.user = user;
       this.names = new Set(names);
       this.info = JSON.parse(next.info());
+      if (!old) warnModels(this.info);
       this.armExpiry();
       this.watch(next);
       old?.free();

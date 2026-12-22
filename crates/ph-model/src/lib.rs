@@ -5,6 +5,7 @@ mod author;
 mod binding;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cases;
+mod compat;
 mod contract;
 mod input_issues;
 mod naming;

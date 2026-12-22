@@ -81,17 +81,20 @@ try {
   assert.deepEqual(json("state.json").global.books, []);
   assert.deepEqual(json("current-state.json").global.books, books);
   assert.equal(json("operations.json").global[0].action.type, "ADD_BOOK");
-  await assert.rejects(
-    run("first", "get", doc),
-    /ModelUnavailable|missing|unavailable|version/i,
-  );
+  // The old code can still read the document, but it cannot change it.
+  const old = await run("first", "get", doc);
+  assert.deepEqual(old.state.global.books, books);
   const two = { id: "two", title: "Pines", author: "C. Zhou", year: 2024 };
+  await assert.rejects(
+    run("first", "apply", doc, "ADD_BOOK", JSON.stringify(two)),
+    /ModelUnavailable/,
+  );
   books.push(two);
   await run("latest", "apply", doc, "ADD_BOOK", JSON.stringify(two));
   const recorded = await run("latest", "get", doc);
   assert.equal((await run("latest", "doctor")).verifiedDocuments, 2);
   console.log(
-    "PASS  v2 migration preserved v1 edits, rejected old code and verified fresh replay",
+    "PASS  v2 migration preserved v1 edits, kept old code read only and verified fresh replay",
   );
   const { ReadingListV1, ReadingListV2, readingListUpgradeManifest } =
     await import(pathToFileURL(join(cwd, "latest/server-0.mjs")));

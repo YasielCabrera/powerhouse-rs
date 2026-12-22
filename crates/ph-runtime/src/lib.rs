@@ -63,6 +63,10 @@ pub struct Config {
     pub packages: Vec<PathBuf>,
     /// Optional, operator-approved manifests that are available on demand.
     pub catalog: Vec<Approved>,
+    /// Refuse to start when stored documents need a model that is missing, or
+    /// that changed in a way that can change stored results.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_models: bool,
     pub actor: Option<String>,
     pub app_name: String,
     pub chain_id: u32,
@@ -107,6 +111,7 @@ impl Default for Config {
             document_drive: false,
             packages: vec![],
             catalog: vec![],
+            strict_models: false,
             actor: None,
             app_name: "Powerhouse".into(),
             chain_id: 1,
@@ -245,26 +250,6 @@ impl Config {
         };
         let claims = self.account(&key)?;
         Ok((key, claims))
-    }
-    /// A store with example documents needs the example models to replay.
-    fn explain_missing_example(&self, error: anyhow::Error) -> anyhow::Error {
-        let text = error.to_string();
-        let example = [
-            ph_examples::DRIVE,
-            ph_examples::SPRINT,
-            ph_examples::LEDGER,
-            ph_examples::files::ID,
-        ]
-        .into_iter()
-        .find(|id| text.contains(id));
-        match example {
-            Some(id) if !self.examples && text.starts_with("ModelUnavailable") => {
-                anyhow::anyhow!(
-                    "{text}. {id} is an example model. Start the server with --examples, or set node.examples to true"
-                )
-            }
-            _ => error,
-        }
     }
     fn account(&self, key: &AppKey) -> Result<Claims> {
         if !self.memory
@@ -482,9 +467,13 @@ impl Builder {
                 .build()?;
             let reactor = cfg.session(&reactor, &key, &account, &session);
             reactor.verify_profile().await?;
-            ph_sdk::validate_history(reactor.store().as_ref(), &reactor.registry())
-                .await
-                .map_err(|error| cfg.explain_missing_example(error))?;
+            let policy = ph_sdk::ModelPolicy {
+                strict: cfg.strict_models,
+                ..Default::default()
+            };
+            let report = ph_sdk::check_models(&reactor, &policy).await?;
+            registry::log_changes(&report);
+            registry::log_missing(&report, cfg.examples);
             reactor.recover().await?;
             if cfg.rebuild {
                 reactor.rebuild_all().await?;

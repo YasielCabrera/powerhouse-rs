@@ -2,10 +2,18 @@ use super::Config;
 use anyhow::{Context, Result, ensure};
 use ph_model::Registry;
 use ph_packages::{PackageLoader, VerifiedPackage, verify};
+use ph_sdk::{ModelReport, reactor::ReadOnlyModel};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+const EXAMPLES: [&str; 4] = [
+    ph_examples::DRIVE,
+    ph_examples::SPRINT,
+    ph_examples::LEDGER,
+    ph_examples::files::ID,
+];
 
 pub type Packages = Vec<Arc<VerifiedPackage>>;
 pub struct Catalog {
@@ -80,4 +88,50 @@ pub fn load_packages(
         packages.push(Arc::new(package));
     }
     Ok(Catalog { registry, packages })
+}
+
+pub(crate) fn log_changes(report: &ModelReport) {
+    for change in &report.changed {
+        let (model, version) = (&change.document_type, change.version);
+        if change.effects.is_empty() {
+            tracing::info!(
+                "the definition of {model} v{version} changed without effect on stored documents"
+            );
+        } else {
+            tracing::warn!(
+                "{model} v{version} changed without a new version, and a replay can now give other results: {}. Release such a change as a new version",
+                change.effects.join(", ")
+            );
+        }
+    }
+}
+
+/// Startup continues without these models, so the log must name each one.
+pub(crate) fn log_missing(report: &ModelReport, examples: bool) {
+    for model in &report.read_only {
+        let example = EXAMPLES.contains(&model.document_type.as_str()) && !examples;
+        let hint = if example {
+            "It is an example model. Start with --examples, or set node.examples to true"
+        } else {
+            "Install a package that contains it"
+        };
+        tracing::warn!(
+            documents = model.documents,
+            "ModelUnavailable: {model}. Its documents are read only. {hint}"
+        );
+    }
+    for (id, version) in &report.missing {
+        let counted = |m: &ReadOnlyModel| m.document_type == *id && m.version == *version;
+        if !report.read_only.iter().any(counted) {
+            tracing::warn!(
+                "ModelUnavailable: {id} v{version}. History uses it, but no live document has this version. An edit that needs a full replay of such history is refused"
+            );
+        }
+    }
+    if report.held > 0 {
+        tracing::warn!(
+            writes = report.held,
+            "accepted writes wait for a missing model. They run at the first start that has it"
+        );
+    }
 }
