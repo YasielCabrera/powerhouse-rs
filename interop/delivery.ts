@@ -72,6 +72,8 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
               await host.read.getOperations(context.documentId);
             if (goal?.startsWith("read model "))
               host.getReadModel(goal.slice("read model ".length));
+            if (goal === "database")
+              await host.relationalDb.createNamespace("example");
           }
         },
       },

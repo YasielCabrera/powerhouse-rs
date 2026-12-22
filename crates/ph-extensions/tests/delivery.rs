@@ -553,6 +553,10 @@ async fn a_refused_member_names_what_to_use_instead() -> Result<()> {
             "getOutgoingRelationshipEdges",
         ),
         ("read model search", "host.relationalDb"),
+        (
+            "database",
+            "relationalDb is not supported by this host. Give",
+        ),
     ];
     for (goal, hint) in cases {
         let b = Bench::new()?;
