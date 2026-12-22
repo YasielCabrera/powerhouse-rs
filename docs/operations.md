@@ -219,6 +219,7 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
 | `models`, `inspect`, `bindings`, `cases` | The settings file and the model options |
 | `identity` | The settings file and `--data-dir` |
+| `import-desktop` | The settings file, `--package`, `--examples` and `--no-examples`. The command chooses the database. See [Replace a TypeScript desktop app](desktop.md#replace-a-typescript-desktop-app) |
 | `connect build`, `host import` | `--package` |
 | `build`, `bundle` | `--package` and `--no-examples` |
 | `new`, `generate`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |

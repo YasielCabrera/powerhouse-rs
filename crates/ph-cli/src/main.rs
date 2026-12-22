@@ -7,6 +7,7 @@ mod bindings;
 mod browser_packages;
 mod bundle;
 mod connect;
+mod desktop_import;
 mod generate;
 mod host;
 mod hypercore;
@@ -116,6 +117,9 @@ enum Command {
     /// Move a quiescent TypeScript operation log to a fresh Rust profile.
     #[command(subcommand, args = within(shared::RUNTIME))]
     Hypercore(hypercore::Command),
+    /// Move the documents of a TypeScript desktop app to its Rust version.
+    #[command(args = uses(shared::REPLACE))]
+    ImportDesktop(desktop_import::Options),
     /// Open, migrate, recover and verify projections against a fresh replay.
     #[command(args = uses(shared::RUNTIME))]
     Doctor,
@@ -597,6 +601,11 @@ async fn execute(options: Options) -> Result<()> {
             return print(&backup::restore(config, &settings.attachments, path).await?);
         }
         Command::Hypercore(command) => return print(&command.run(config).await?),
+        Command::ImportDesktop(import) => {
+            let shared = &options.shared;
+            let settings = shared.config.is_some() || shared.switchboard_config.is_some();
+            return print(&import.run(settings, config).await?);
+        }
         _ => {}
     }
     let runtime = Runtime::open(config).await?;
