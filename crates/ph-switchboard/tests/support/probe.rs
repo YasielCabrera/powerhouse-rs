@@ -81,7 +81,11 @@ impl Probe {
         command
             .current_dir(self.folder.path())
             .env_clear()
-            .envs(std::env::vars().filter(|(name, _)| matches!(&**name, "PATH" | "SystemRoot")))
+            .envs(
+                ["PATH", "SystemRoot", "TEMP"]
+                    .iter()
+                    .filter_map(|name| Some((name, std::env::var_os(name)?))),
+            )
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .arg("--config")
             .arg(settings);
