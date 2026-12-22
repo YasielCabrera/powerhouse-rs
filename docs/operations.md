@@ -654,6 +654,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 | `maxActions` | 4,096 | 10 to 100,000 | Actions in one job, and jobs in one batch |
 | `maxJobBytes` | 64 MiB | 1 MiB to 512 MiB | The actions of one job as JSON |
 | `maxQueuedJobs` | 8,192 | 1 to 100,000 | Jobs that wait for one document. The next one gets `QueueFullError` |
+| `maxRetries` | 3 | 0 to 10 | New attempts of a job after a [temporary failure](#temporary-failures) |
 | `readSeconds` | 30 | 1 to 3,600 | How long a request waits for its job, or for a write that it wants to read |
 
 `node.modelLimits` bounds the code of model packages. TypeScript runs this code inside the server and has no such limits:
@@ -682,6 +683,16 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 - A value outside its range stops startup. The error of a limit names the limit, its value and the setting.
 - **Large documents need a higher `maxMessageBytes`.** Each call sends the state of the document twice, as the input of the reducer and in its context. A document of 10 MB therefore needs more than 20 MB for one message. Raise `workerMemoryMb` with it.
 - The import of a package has 2 minutes. No setting changes this limit.
+
+### Temporary failures
+
+**A job runs again when its model may work the next time.** The process of the model ended, or could not start again yet: the job gets up to `node.limits.maxRetries` new attempts, after 250 ms, 1 second, 4 seconds and then every 5 seconds. A call that ran out of time gets only one, because each attempt can take the whole time. A change that the reducer refuses and a size limit are final at once.
+
+- Later jobs of the same document wait, so that the order stays. Other documents go on.
+- The log has a warning for each failed attempt. `{ inspection { queueState { pendingJobs { retryCount } } } }` on `/graphql/inspection` shows the count. A restart of the server keeps it. A start and a stop do not wait for the next attempt.
+- After the last attempt the job fails, and its error lists the reason of each attempt.
+
+**A write needs an answer from the service that knows its signer.** When that service does not answer, the request asks again for 2 seconds. One question can take up to 5 seconds. Then the request fails with status 503 and the code `TRUST_UNAVAILABLE`. The server stored nothing, and sync clients of Rust and TypeScript send the operations again.
 
 ### Direct S3 uploads
 

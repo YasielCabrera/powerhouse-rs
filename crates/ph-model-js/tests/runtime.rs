@@ -247,7 +247,7 @@ fn a_crashed_reducer_stays_a_host_error_and_the_environment_is_explicit() {
         let error = model
             .reduce(model.initial("global"), &action, &Value::Null)
             .unwrap_err();
-        assert!(matches!(error, ModelError::Host(_)), "{error}");
+        assert!(matches!(error, ModelError::Stopped(_)), "{error}");
     }
 }
 

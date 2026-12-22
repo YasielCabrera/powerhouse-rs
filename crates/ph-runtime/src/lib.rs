@@ -420,7 +420,7 @@ impl Runtime {
         // Accepted writes also run at the next start. Without a store, this
         // would only delay the stop.
         let drained = if self.store().writable() {
-            self.reactor().recover().await
+            self.reactor().finish().await
         } else {
             Ok(0)
         };

@@ -103,8 +103,12 @@ pub fn exchange(models: Result<&[Model]>, bytes: &[u8]) -> Vec<u8> {
             json!({"error":{"kind":"domain","code":e.code,"message":e.message}})
         }
         Err(ModelError::Invalid(e)) => json!({"error":{"kind":"invalid","message":e}}),
-        Err(ModelError::Host(e)) => json!({"error":{"kind":"host","message":e}}),
-        Err(ModelError::Unavailable(e)) => json!({"error":{"kind":"unavailable","message":e}}),
+        Err(ModelError::Host(e) | ModelError::TimedOut(e) | ModelError::Stopped(e)) => {
+            json!({"error":{"kind":"host","message":e}})
+        }
+        Err(ModelError::Unavailable(e) | ModelError::Restarting(e)) => {
+            json!({"error":{"kind":"unavailable","message":e}})
+        }
     }
     .to_string()
     .into_bytes()

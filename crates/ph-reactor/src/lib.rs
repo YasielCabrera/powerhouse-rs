@@ -51,6 +51,7 @@ pub use ph_policy::Subject;
 use ph_signing::Identity;
 use ph_store::{Entry, StoreError};
 pub use ph_store::{MemoryStore, Store};
+use ph_wire::Fault;
 pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation, Row};
 pub use purge::{PURGE_ACTION, PurgeCandidate, PurgeOptions, PurgeRecord, validate_marker};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -98,6 +99,12 @@ pub struct Config {
     /// largest request body that a server accepts.
     pub max_job_bytes: usize,
     pub queue_capacity: usize,
+    /// How often a job runs again after a failure that can go away.
+    pub max_retries: usize,
+    /// The pause before the first retry. Each later one is four times longer.
+    pub retry_delay: Duration,
+    /// How long one request asks again for the trust of its signers.
+    pub trust_retry: Duration,
     pub executors: usize,
     /// Publish committed snapshots on a separate serial work queue.
     pub projection_worker: bool,
@@ -117,6 +124,9 @@ impl Default for Config {
             max_actions: 4096,
             max_job_bytes: 64 * 1024 * 1024,
             queue_capacity: 8192,
+            max_retries: 3,
+            retry_delay: Duration::from_millis(250),
+            trust_retry: Duration::from_secs(2),
             executors: scheduler::default_limit(),
             projection_worker: false,
             read_timeout: Duration::from_secs(30),
@@ -411,5 +421,5 @@ fn exceeded(what: impl std::fmt::Display, setting: &str, value: usize) -> String
     format!("{what}. The limit node.limits.{setting} is {value}")
 }
 fn over_limit() -> anyhow::Error {
-    anyhow::anyhow!("ReactorBusyError: retry budget exceeded")
+    Fault::REACTOR_BUSY.because("retry budget exceeded").into()
 }

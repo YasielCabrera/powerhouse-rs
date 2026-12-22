@@ -36,7 +36,7 @@ fn stored(value: Value) -> Result<Action> {
 /// The generic mutation reports a write that cannot run as a failure of the
 /// server, as in TypeScript.
 fn failed(error: anyhow::Error) -> anyhow::Error {
-    if crate::store_unavailable(&error).is_some() {
+    if crate::engine::is_temporary(&error) {
         return error;
     }
     let reason = crate::Refusal::of(&error).to_string();

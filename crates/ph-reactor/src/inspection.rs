@@ -98,7 +98,7 @@ impl Reactor {
                     status: job.status,
                     action_count: if source { 0 } else { actions.len() },
                     operation_count: if source { actions.len() } else { 0 },
-                    retry_count: 0,
+                    retry_count: job.failed_attempts.len(),
                 };
                 if job.status == JobStatus::Running {
                     state.executing_jobs.push(entry)

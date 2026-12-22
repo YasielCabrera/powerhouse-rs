@@ -120,11 +120,9 @@ impl Engine for Session {
         if line.len() > self.max_frame {
             return Err(too_large("a call", line.len()));
         }
-        let called = Instant::now();
-        self.deadline.store(
-            (self.started.elapsed().as_millis() as u64).saturating_add(self.timeout),
-            Ordering::Relaxed,
-        );
+        let clock = || self.started.elapsed().as_millis() as u64;
+        let deadline = clock().saturating_add(self.timeout);
+        self.deadline.store(deadline, Ordering::Relaxed);
         self.exhausted.store(false, Ordering::Relaxed);
         let answer = self.context.with(|ctx| -> Result<String> {
             let call: Function = ctx
@@ -136,12 +134,13 @@ impl Engine for Session {
         let broken = |error: &dyn std::fmt::Display| Fault::Broken(format!("QuickJS: {error}"));
         if self.exhausted.load(Ordering::Relaxed) {
             let megabytes = format!("{} MB", self.max_heap >> 20);
-            return Err(broken(&limit("out of memory", "workerMemoryMb", megabytes)));
+            let cause = limit("QuickJS: out of memory", "workerMemoryMb", megabytes);
+            return Err(Fault::OutOfMemory(cause));
         }
-        if answer.is_err() && called.elapsed() >= Duration::from_millis(self.timeout) {
+        if answer.is_err() && clock() >= deadline {
             let seconds = format!("{} seconds", self.timeout as f64 / 1000.);
-            let late = limit("the model was interrupted", "callSeconds", seconds);
-            return Err(broken(&late));
+            let late = limit("QuickJS: the model timed out", "callSeconds", seconds);
+            return Err(Fault::TimedOut(late));
         }
         let answer = answer.map_err(|error| match error {
             ModelError::Host(cause) => Fault::Broken(cause),

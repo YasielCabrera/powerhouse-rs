@@ -56,6 +56,28 @@ pub enum ModelError {
     Host(String),
     #[error("model unavailable: {0}")]
     Unavailable(String),
+    /// The host did not answer in its time.
+    #[error("model host failed: {0}")]
+    TimedOut(String),
+    /// The host ended before it answered.
+    #[error("model host failed: {0}")]
+    Stopped(String),
+    /// The host ended earlier and could not start again yet.
+    #[error("model unavailable: {0}")]
+    Restarting(String),
+}
+
+impl ModelError {
+    /// How often the same call can be repeated. The others are final, because
+    /// the model gives the same answer each time.
+    pub fn retries(&self, most: usize) -> usize {
+        match self {
+            // Each attempt can take the whole time of a call.
+            Self::TimedOut(_) => most.min(1),
+            Self::Stopped(_) | Self::Restarting(_) => most,
+            Self::Domain(_) | Self::Invalid(_) | Self::Host(_) | Self::Unavailable(_) => 0,
+        }
+    }
 }
 
 /// The text of a limit that a model reached. It names the setting, so an

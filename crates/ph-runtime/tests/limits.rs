@@ -13,11 +13,11 @@ const MIB: usize = 1 << 20;
 /// A package with the model of `interop/reducers.ts`, whose reducers can also
 /// loop or need all memory.
 fn package() -> Result<tempfile::TempDir> {
+    package_of(include_str!("../../../interop/reducers.ts"))
+}
+fn package_of(source: &str) -> Result<tempfile::TempDir> {
     let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-    std::fs::write(
-        folder.path().join("reducers.ts"),
-        include_str!("../../../interop/reducers.ts"),
-    )?;
+    std::fs::write(folder.path().join("reducers.ts"), source)?;
     let manifest = Capture {
         name: NAME.into(),
         runtime: "node".into(),
@@ -131,7 +131,7 @@ async fn model_limits_follow_the_settings_and_errors_name_them() -> Result<()> {
         "callSeconds": 600, "workerMemoryMb": 128, "maxMessageBytes": MIB,
         "packages": {NAME: {"callSeconds": 8}}
     });
-    let node = json!({ "modelLimits": limits });
+    let node = json!({ "modelLimits": limits, "limits": {"maxRetries": 0} });
     let node = Runtime::open(config(node, Some(folder.path()))?).await?;
     for (action, setting) in [
         (Action::new("SPIN", json!({})), "callSeconds is 8 seconds"),
@@ -167,4 +167,37 @@ async fn a_document_of_10_mb_needs_a_higher_limit_for_its_package() -> Result<()
     ensure!(state["global"]["count"] == 1);
     ensure!(state["global"]["title"].as_str().map(str::len) == Some(size));
     node.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_process_that_ends_once_does_not_fail_the_write() -> Result<()> {
+    let marker = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let marker = marker.path().join("ended");
+    // The process of the first call ends, and the next one works.
+    let exit = format!(
+        "const fs = process.getBuiltinModule('node:fs');
+         if (!fs.existsSync({0})) {{ fs.writeFileSync({0}, ''); process.exit(3); }}",
+        json!(marker)
+    );
+    let source = include_str!("../../../interop/reducers.ts");
+    let folder = package_of(&source.replace("process.exit(3);", &exit))?;
+    let node = Runtime::open(config(json!({}), Some(folder.path()))?).await?;
+    let job = write(&node, MODEL, vec![Action::new("EXIT", json!({}))]).await?;
+    ensure!(marker.exists());
+    job.ensure_applied()?;
+    ensure!(job.failed_attempts.len() <= 1, "{:?}", job.failed_attempts);
+    node.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_always_ends_its_process_stops_after_the_set_retries() -> Result<()> {
+    let folder = package()?;
+    for (retries, text) in [(0, "worker exited"), (1, "Job failed after 2 attempts:")] {
+        let settings = json!({"limits": {"maxRetries": retries}});
+        let node = Runtime::open(config(settings, Some(folder.path()))?).await?;
+        let exit = vec![Action::new("EXIT", json!({}))];
+        refused(write(&node, MODEL, exit).await, &[text])?;
+        node.close().await?;
+    }
+    Ok(())
 }
