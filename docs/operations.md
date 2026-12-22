@@ -272,7 +272,9 @@ ph-rs --switchboard-config team.json compact
 
 The command converts the old records, deletes expired receipts and gives the free space back to the file system. It never changes the operation log. You can stop it at any time and run it again. After a forced stop, first wait 30 seconds, until the lease of the stopped process ends. It reports what it changed, and the size of the database before and after. When the database is busy or cannot give space back, `message` tells what to do. A large PostgreSQL table takes longer than the limit of 10 seconds. The database then reuses the free space, and `message` names the statement that makes the table smaller. A Hypercore store is append-only, so its directory does not become smaller. Connect converts the store in the browser by itself, one minute after it starts.
 
-**An earlier version cannot open the store any more** after the new version wrote to it or compacted it. It stops with ``missing field `bindings` ``. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**The first start after an upgrade also converts the store** if the earlier version kept the children of a drive inside the record of the drive. This needs no command. It takes longer for a store with many documents, and it continues where it stopped after a crash. Stop every process of the earlier version before you start the new one, also when several servers share one PostgreSQL database.
+
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` `` or an unsupported schema version. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Addresses, browsers and proxies
 

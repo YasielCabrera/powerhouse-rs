@@ -1,7 +1,7 @@
 //! Discover the documents affected by a delete. The topology must include
 //! unreadable parents. A filtered listing can turn a shared file into an
 //! apparent orphan. Only authorized endpoints leave this module.
-use crate::{Document, DocumentKey, HEAD, MAX_TRIES, View, over_limit};
+use crate::{DocumentKey, HEAD, MAX_TRIES, Reactor, View, execution::Head, over_limit};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,63 +20,84 @@ pub struct DeleteTarget {
     pub incoming: Vec<(DocumentKey, String)>,
 }
 
-#[derive(Default)]
-struct Topology {
-    live: BTreeSet<DocumentKey>,
+/// The part of the graph that a deletion reaches, read from the write heads
+/// and the index of the relationships by target.
+struct Topology<'a> {
+    reactor: &'a Reactor,
+    mode: Propagation,
+    live: BTreeMap<DocumentKey, bool>,
     incoming: BTreeMap<DocumentKey, Vec<(DocumentKey, String)>>,
-    children: BTreeMap<DocumentKey, BTreeSet<DocumentKey>>,
 }
-impl Topology {
-    fn index(&mut self, doc: Document, mode: Propagation) {
-        let source = doc.key();
-        if !doc.deleted() && doc.ready() {
-            self.live.insert(source.clone());
-        }
-        for edge in doc.relationships {
-            let child = DocumentKey::new(&edge.target_id, &source.branch);
-            if mode != Propagation::Orphan
-                && (edge.relationship_type == "child"
-                    || mode == Propagation::CascadeFiles
-                        && edge.relationship_type == ph_drive::CHILD)
-            {
-                self.children
-                    .entry(source.clone())
-                    .or_default()
-                    .insert(child.clone());
+impl Topology<'_> {
+    /// Read which of these documents exist and are not deleted.
+    async fn check(&mut self, keys: impl IntoIterator<Item = DocumentKey>) -> Result<()> {
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        keys.retain(|key| !self.live.contains_key(key));
+        for chunk in keys.chunks(64) {
+            let names: Vec<_> = chunk.iter().map(DocumentKey::storage_key).collect();
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            self.live
+                .extend(chunk.iter().map(|key| (key.clone(), false)));
+            for row in self.reactor.store().lookup(HEAD, &names).await? {
+                let head: Head = serde_json::from_value(row.value)?;
+                let live = !head.document.deleted() && head.document.ready();
+                self.live.insert(head.document.key(), live);
             }
-            self.incoming
-                .entry(child)
-                .or_default()
-                .push((source.clone(), edge.relationship_type));
         }
+        Ok(())
+    }
+    async fn incoming(&mut self, key: &DocumentKey) -> Result<&Vec<(DocumentKey, String)>> {
+        if !self.incoming.contains_key(key) {
+            let mut links = self.reactor.incoming(key).await?;
+            links.retain(|link| link.edge.is_some());
+            // The deletion removes them in this order.
+            links.sort_by_cached_key(|link| {
+                let created = link.edge.as_ref().map(|edge| edge.created_at.clone());
+                (link.source.storage_key(), created)
+            });
+            let links = links.into_iter().map(|link| (link.source, link.kind));
+            let links = links.collect();
+            self.incoming.insert(key.clone(), links);
+        }
+        Ok(&self.incoming[key])
+    }
+    async fn children(&self, parent: &DocumentKey) -> Result<BTreeSet<DocumentKey>> {
+        let (_, head) = self.reactor.linked_head(parent).await?;
+        let edges = head.map(|head| head.document.relationships);
+        let edges = edges.into_iter().flatten().filter(|edge| {
+            edge.relationship_type == "child"
+                || self.mode == Propagation::CascadeFiles
+                    && edge.relationship_type == ph_drive::CHILD
+        });
+        Ok(edges
+            .map(|edge| DocumentKey::new(edge.target_id, &parent.branch))
+            .collect())
     }
     /// Count *all* incoming edge kinds, even a non-child edge from a
     /// different source. Reconsider diamonds once their last parent joins.
-    fn expand(&self, roots: Vec<DocumentKey>) -> Vec<DocumentKey> {
+    async fn expand(&mut self, roots: Vec<DocumentKey>) -> Result<Vec<DocumentKey>> {
+        self.check(roots.iter().cloned()).await?;
         let mut order = roots;
+        if self.mode == Propagation::Orphan {
+            return Ok(order);
+        }
         let mut selected: BTreeSet<_> = order.iter().cloned().collect();
         let mut pending = BTreeSet::new();
         let mut start = 0;
         while start < order.len() {
             for parent in &order[start..] {
-                if let Some(children) = self.children.get(parent) {
-                    pending.extend(
-                        children
-                            .iter()
-                            .filter(|k| !selected.contains(*k) && self.live.contains(*k))
-                            .cloned(),
-                    );
+                let mut children = self.children(parent).await?;
+                children.retain(|key| !selected.contains(key));
+                self.check(children.iter().cloned()).await?;
+                pending.extend(children.into_iter().filter(|key| self.live[key]));
+            }
+            let mut ready = Vec::new();
+            for candidate in &pending {
+                let links = self.incoming(candidate).await?;
+                if links.iter().all(|(from, _)| selected.contains(from)) {
+                    ready.push(candidate.clone());
                 }
             }
-            let ready: Vec<_> = pending
-                .iter()
-                .filter(|candidate| {
-                    self.incoming[*candidate]
-                        .iter()
-                        .all(|(from, _)| selected.contains(from))
-                })
-                .cloned()
-                .collect();
             start = order.len();
             for next in ready {
                 pending.remove(&next);
@@ -84,7 +105,7 @@ impl Topology {
                 order.push(next);
             }
         }
-        order
+        Ok(order)
     }
 }
 impl View {
@@ -109,36 +130,29 @@ impl View {
                     key.branch == *branch,
                     "one deletion batch requires one branch"
                 );
-                let key = self.require(key).await?.key();
+                let key = self.get_bare(key).await?;
+                let key = key.context("DocumentNotFoundError")?.key();
                 if !ids.contains(&key) {
                     ids.push(key)
                 }
             }
-            let mut topology = Topology::default();
-            let mut after = None;
-            loop {
-                let page = store.scan(HEAD, "", after.as_deref(), 128).await?;
-                let last = page.len() < 128;
-                for mut entry in page {
-                    after = Some(entry.key);
-                    let doc: Document = serde_json::from_value(entry.value["document"].take())?;
-                    if doc.header.branch == *branch {
-                        topology.index(doc, mode)
-                    }
-                }
-                if last {
-                    break;
-                }
-            }
+            let mut topology = Topology {
+                reactor: &self.reactor,
+                mode,
+                live: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+            };
             let mut result = vec![];
             let mut checked = BTreeSet::new();
-            for key in topology.expand(ids) {
-                ensure!(topology.live.contains(&key), "DocumentNotFoundError");
-                let mut incoming = topology.incoming.remove(&key).unwrap_or_default();
-                incoming.retain(|(source, _)| topology.live.contains(source));
+            for key in topology.expand(ids).await? {
+                ensure!(topology.live[&key], "DocumentNotFoundError");
+                let mut incoming = topology.incoming(&key).await?.clone();
+                let sources = incoming.iter().map(|(source, _)| source.clone());
+                topology.check(sources.collect::<Vec<_>>()).await?;
+                incoming.retain(|(source, _)| topology.live[source]);
                 for k in std::iter::once(&key).chain(incoming.iter().map(|(k, _)| k)) {
                     if checked.insert(k.clone()) {
-                        self.get(k)
+                        self.get_bare(k)
                             .await?
                             .filter(|d| d.state.get(ph_wire::DOCUMENT).is_some())
                             .context("DocumentNotFoundError")?;

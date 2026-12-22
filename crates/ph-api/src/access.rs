@@ -554,7 +554,7 @@ impl RequestContext {
     ) -> Result<serde_json::Value> {
         let available = model.is_none_or(|id| self.models().latest(id).is_some());
         let document = match parent {
-            Some(parent) => self.get(&DocumentKey::main(parent)).await?,
+            Some(parent) => self.get_bare(&DocumentKey::main(parent)).await?,
             None => None,
         };
         self.host
@@ -570,8 +570,8 @@ impl RequestContext {
         key: &DocumentKey,
         filter: &ph_sdk::OperationFilter,
     ) -> Result<Vec<ph_sdk::reactor::Row>> {
-        let document = self.require(key).await?;
-        self.view.operations(&document.key(), filter).await
+        let key = self.require_bare(key).await?.key();
+        self.view.operations(&key, filter).await
     }
     pub async fn operation_page(
         &self,
@@ -580,10 +580,8 @@ impl RequestContext {
         cursor: &str,
         limit: Option<u32>,
     ) -> Result<ph_reactor::OperationPage> {
-        let doc = self.require(key).await?;
-        self.view
-            .operation_page(&doc.key(), filter, cursor, limit)
-            .await
+        let key = self.require_bare(key).await?.key();
+        self.view.operation_page(&key, filter, cursor, limit).await
     }
     pub async fn job(&self, id: &str) -> Result<ph_sdk::Job> {
         self.valid()?;
@@ -652,10 +650,28 @@ impl RequestContext {
     pub async fn require(&self, key: &DocumentKey) -> Result<Document> {
         self.get(key).await?.context("DOCUMENT_NOT_FOUND")
     }
+    /// Like `get`, without the relationships and the folders of the document.
+    pub async fn get_bare(&self, key: &DocumentKey) -> Result<Option<Document>> {
+        let k = self.host.reactor.resolve(key).await?;
+        if !self.can_read(&k.document_id) {
+            return Ok(None);
+        }
+        self.view.get_bare(&k).await
+    }
+    pub async fn require_bare(&self, key: &DocumentKey) -> Result<Document> {
+        self.get_bare(key).await?.context("DOCUMENT_NOT_FOUND")
+    }
+    /// The readable relationships to a document, also after its deletion.
+    pub async fn sources(&self, key: &DocumentKey) -> Result<Vec<ph_sdk::reactor::Edge>> {
+        self.valid()?;
+        let mut edges = self.view.sources(key, None).await?;
+        edges.retain(|edge| self.can_read(&edge.source_id) && self.can_read(&edge.target_id));
+        Ok(edges)
+    }
     pub async fn find(&self, filter: &ph_sdk::Filter) -> Result<Vec<Document>> {
         self.valid()?;
         if let Some(parent) = &filter.parent_id {
-            self.require(&DocumentKey::new(
+            self.require_bare(&DocumentKey::new(
                 parent,
                 filter.branch.as_deref().unwrap_or("main"),
             ))
@@ -758,7 +774,7 @@ impl RequestContext {
                 && a.kind != "CREATE_DOCUMENT"),
             "SIGNED_ACTION_REQUIRED"
         );
-        if let Some(doc) = self.get(key).await? {
+        if let Some(doc) = self.get_bare(key).await? {
             ensure!(doc.state["auth"]["version"] == 0, "SIGNED_ACTION_REQUIRED");
         } else {
             anyhow::bail!("DOCUMENT_NOT_FOUND")
@@ -774,8 +790,19 @@ impl RequestContext {
         self.host.reactor.submit_as(&key, actions, admission).await
     }
     pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<Document> {
-        let h = self.submit(key, actions).await?;
-        h.readable().await?.ensure_applied()?;
-        self.require(&h.key).await
+        self.require(&self.applied(key, actions).await?).await
+    }
+    /// Like `execute`, without the relationships and the folders.
+    pub(crate) async fn execute_bare(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+    ) -> Result<Document> {
+        self.require_bare(&self.applied(key, actions).await?).await
+    }
+    async fn applied(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<DocumentKey> {
+        let handle = self.submit(key, actions).await?;
+        handle.readable().await?.ensure_applied()?;
+        Ok(handle.key)
     }
 }

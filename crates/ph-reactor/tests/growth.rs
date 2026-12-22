@@ -421,7 +421,11 @@ async fn compare(
 }
 async fn stored(r: &Reactor, key: &DocumentKey) -> Result<Value> {
     let head = r.store().get("reactor.head", &key.storage_key()).await?;
-    let head = head.value.context("missing head")?;
+    let mut head = head.value.context("missing head")?;
+    // These documents have no links, which are stored apart from the document.
+    assert_eq!(head["links"]["count"], 0);
+    head["document"]["relationships"] = json!([]);
+    head["document"]["folders"] = json!({});
     let group = r.store().get("reactor.group", &key.document_id).await?;
     let members = group.value.unwrap_or(json!([]));
     let members = members.as_array().context("invalid members")?;

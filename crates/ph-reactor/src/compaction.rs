@@ -28,6 +28,7 @@ impl Reactor {
     /// Convert the records of earlier versions, and delete job receipts whose
     /// retention time ended.
     pub async fn compact(&self, stop: impl Fn() -> bool) -> Result<Compaction> {
+        self.verify_profile().await?;
         let mut total = Compaction::default();
         let mut after = None;
         loop {

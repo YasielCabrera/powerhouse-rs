@@ -75,6 +75,7 @@ impl Reactor {
     /// Count the documents that are read only because their model is missing.
     /// This reads every head, so call it only when a model is known to be gone.
     pub async fn count_read_only(&self) -> Result<Vec<ReadOnlyModel>> {
+        self.verify_profile().await?;
         let mut counts = BTreeMap::<(String, u32), usize>::new();
         let mut after = None;
         loop {

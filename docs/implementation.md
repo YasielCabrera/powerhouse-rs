@@ -53,13 +53,17 @@ The log is the only record that cannot be lost. This table tells what the store 
 | --- | --- | --- |
 | Event | The signed operation and the account that its signer was verified for | No |
 | `reactor.accounts` | Verified accounts of operations that an earlier version wrote. New events have their own | No |
-| `reactor.head` | Current state, the next undo and redo target of each scope, replay checkpoint, referenced groups | Yes, by `rebuild` |
-| `reactor.view` | The state that readers get | Yes, by `rebuild` |
+| `reactor.head` | Current state without the relationships and folders, the next undo and redo target of each scope, replay checkpoint, referenced groups | Yes, by `rebuild` |
+| `reactor.view` | The state that readers get, also without the relationships and folders | Yes, by `rebuild` |
+| `reactor.link` | One record for each relationship or folder of the document | Yes, by `rebuild` |
+| `reactor.link-incoming`, `reactor.type` | Indexes: the relationships by their target, and the documents by their type | Yes, by `rebuild`. A relationship that ended keeps a small mark, which a purge reads |
 | `reactor.group` | The members of a group after each change | Yes, by `rebuild` |
 | `reactor.keyframe` | State, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
 | `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 
 An edit in the `global` or `local` scope continues from the checkpoint in the head, also after a model upgrade and in a group. A late action, an undo, a change in another scope and a document that refers to a group need a replay of the complete log.
+
+**The records beside the log must not grow with the children of a drive.** A new child adds one `reactor.link` record and its index entries, in the commit that changes the head. The head tells how many entries belong to it, and a read adds them to the document. `get_bare` in the view skips them. Use it when the relationships are not needed, and `edges` or `sources` for those of one document. The first start after an upgrade [converts an older store](operations.md#storage-growth-and-cleanup).
 
 A batch is a dependency graph of individual jobs. A job can touch several targets, for example creating a document and linking it to a parent. Do not assume that every sibling in a batch rolls back with a failed job. Check all receipts, including blocked descendants. The [scheduler tests](../crates/ph-reactor/tests/scheduler.rs) and [cross-target tests](../crates/ph-reactor/tests/targets.rs) exercise these cases.
 

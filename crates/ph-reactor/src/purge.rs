@@ -5,6 +5,7 @@ use crate::{
     Job, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature,
     conflict,
     execution::{DISPATCH, Dispatch, Head},
+    links::is_child,
     over_limit,
 };
 use anyhow::{Context, Result, ensure};
@@ -105,24 +106,16 @@ pub fn validate_marker(id: &str, operation: &Operation) -> Result<()> {
     Ok(())
 }
 
-fn child(kind: &str) -> bool {
-    matches!(kind, "child" | ph_drive::CHILD)
-}
-
 impl Reactor {
     /// Trusted administrative metadata, independent of the caller's read view.
     pub async fn purge_inventory(&self) -> Result<BTreeMap<String, PurgeCandidate>> {
         let mut entries = BTreeMap::<String, PurgeCandidate>::new();
         let mut closed = Vec::new();
+        let mut live = BTreeSet::new();
         for row in self.entries(HEAD).await? {
             let head: Head = serde_json::from_value(row.value)?;
             let doc = head.document;
             let id = &doc.header.id;
-            closed.extend(
-                head.historical_children
-                    .into_iter()
-                    .map(|child| (id.clone(), child)),
-            );
             let entry = entries.entry(id.clone()).or_default();
             entry.document_type.clone_from(&doc.header.document_type);
             entry.live |= !doc.deleted();
@@ -134,29 +127,25 @@ impl Reactor {
                     .group_referencers
                     .insert(id.clone());
             }
-            for edge in doc
-                .relationships
-                .iter()
-                .filter(|r| child(&r.relationship_type))
-            {
-                // A tombstone retains its outgoing edges for replay. They are
-                // evidence for a later erasure, never live ownership of a file
-                // the caller deliberately orphaned.
-                if doc.deleted() {
-                    closed.push((id.clone(), edge.target_id.clone()));
-                    continue;
-                }
-                entries
-                    .entry(id.clone())
-                    .or_default()
-                    .children
-                    .insert(edge.target_id.clone());
-                entries
-                    .entry(edge.target_id.clone())
-                    .or_default()
-                    .parents
-                    .insert(id.clone());
+            if !doc.deleted() {
+                live.insert(row.key);
             }
+        }
+        for (_, link) in self.all_incoming().await? {
+            if !is_child(&link.kind) {
+                continue;
+            }
+            let source = link.source.document_id.clone();
+            // A tombstone retains its outgoing edges for replay. They are
+            // evidence for a later erasure, never live ownership of a file
+            // the caller deliberately orphaned.
+            if link.edge.is_some() && live.contains(&link.source.storage_key()) {
+                let owner = entries.entry(source.clone()).or_default();
+                owner.children.insert(link.target.clone());
+                let file = entries.entry(link.target.clone()).or_default();
+                file.parents.insert(source.clone());
+            }
+            closed.push((source, link.target));
         }
         entries.retain(|_, v| !v.document_type.is_empty());
         for (parent, child) in closed {
@@ -327,36 +316,19 @@ impl Reactor {
         let mut collections = BTreeSet::from([id.to_owned()]);
         let mut kind = None;
         let mut count = 0u64;
-        let mut references = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut referenced = BTreeSet::new();
+        let mut live = BTreeSet::new();
         let mut historical = BTreeMap::<String, BTreeSet<String>>::new();
         for entry in self.entries(HEAD).await? {
             let head: Head = serde_json::from_value(entry.value)?;
             let doc = &head.document;
             let other = &doc.header.id;
-            for child in &head.historical_children {
-                historical
-                    .entry(child.clone())
-                    .or_default()
-                    .insert(other.clone());
+            if !doc.deleted() {
+                live.insert(entry.key.clone());
             }
             if other != id {
                 if local {
                     ensure!(!head.groups.contains(id), "GroupInUseError: {other}");
-                }
-                for edge in doc
-                    .relationships
-                    .iter()
-                    .filter(|e| child(&e.relationship_type))
-                {
-                    let links = if doc.deleted() {
-                        &mut historical
-                    } else {
-                        &mut references
-                    };
-                    links
-                        .entry(edge.target_id.clone())
-                        .or_default()
-                        .insert(other.clone());
                 }
                 continue;
             }
@@ -368,6 +340,7 @@ impl Reactor {
             kind = Some(doc.header.document_type.clone());
             head.index_references(&mut batch, true);
             self.purge_keyframes(&doc.key(), &mut batch).await?;
+            self.purge_links(doc, &mut batch).await?;
             count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
             let q = self.store().get(QUEUE, &entry.key).await?;
             ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
@@ -386,6 +359,20 @@ impl Reactor {
                 batch.delete(GROUP, id).put(GROUP_DIRTY, id, json!("purge"));
             }
         }
+        for (key, link) in self.all_incoming().await? {
+            let source = &link.source.document_id;
+            if source == id {
+                self.purge_incoming(&key, &mut batch);
+            }
+            if is_child(&link.kind) {
+                let parents = historical.entry(link.target.clone()).or_default();
+                parents.insert(source.clone());
+                if source != id && link.edge.is_some() && live.contains(&link.source.storage_key())
+                {
+                    referenced.insert(link.target);
+                }
+            }
+        }
         if local {
             ensure!(
                 count <= options.max_operations || options.allow_large,
@@ -395,7 +382,7 @@ impl Reactor {
             if let Some(item) = inventory.get(id) {
                 for child in &item.children {
                     ensure!(
-                        references.get(child).is_some_and(|other| !other.is_empty()),
+                        referenced.contains(child),
                         "DocumentNotDeletedError: erase exclusive child {child} first"
                     );
                 }

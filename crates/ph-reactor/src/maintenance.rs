@@ -1,12 +1,20 @@
 use crate::{
     Change, Document, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, JOB, Job, JobStatus, MAX_TRIES,
-    PROJECT, Reactor, VIEW, admission::check_signature, conflict, execution::Head, over_limit,
+    PROJECT, Reactor, VIEW,
+    admission::check_signature,
+    conflict,
+    execution::Head,
+    links::{ChangedEdges, Published, difference},
+    over_limit,
+    protocol::SETTINGS,
     readonly::is_unavailable,
 };
+
+const REBUILDS: &str = "rebuilds";
 use anyhow::{Context, Result};
 use ph_store::{Commit, StoreError};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Reactor {
     /// Bring the documents up to date with the operations already written.
@@ -48,13 +56,21 @@ impl Reactor {
         for key in keys {
             let slot = key.storage_key();
             let (head_rev, head) = self.head(&key).await?;
-            let document = head.context("DocumentNotFoundError")?.document;
-            let (view_rev, previous) = self.record::<Document>(VIEW, &slot).await?;
+            let Head {
+                document, links, ..
+            } = head.context("DocumentNotFoundError")?;
+            let (view_rev, previous) = self.published(&slot).await?;
+            let before = previous.as_ref().map(|view| view.links);
+            let edges = self.changed_edges(&slot, before.unwrap_or_default(), links);
+            let edges = edges.await?.ok_or_else(|| {
+                StoreError::Conflict("the links changed during their publication".into())
+            })?;
             batch
                 .guard(HEAD, &slot, head_rev)
                 .guard(VIEW, &slot, view_rev)
-                .put(VIEW, &slot, json!(document));
-            changes.push((previous, document));
+                .put(VIEW, &slot, Published::value(&document, links)?);
+            self.forget_replaced(&slot, before, links, &mut batch);
+            changes.push((previous.map(|view| view.document), document, edges));
         }
         job.status = JobStatus::ReadReady;
         batch
@@ -64,12 +80,12 @@ impl Reactor {
         self.store().commit(batch).await?;
         if changes
             .iter()
-            .any(|(_, doc)| doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE)
+            .any(|(_, doc, _)| doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE)
         {
             self.refresh_groups().await?;
         }
-        for (previous, document) in changes {
-            self.changes(previous.as_ref(), &document);
+        for (previous, document, edges) in changes {
+            self.changes(previous.as_ref(), &document, edges);
         }
         self.observe(crate::Observation::Published {
             id,
@@ -79,8 +95,10 @@ impl Reactor {
         job.notify(self);
         Ok(())
     }
-    fn changes(&self, old: Option<&Document>, new: &Document) {
-        if !new.ready() || old == Some(new) {
+    /// Both documents come without their links. `changed` says which ones
+    /// started and which ones ended.
+    fn changes(&self, old: Option<&Document>, new: &Document, changed: ChangedEdges) {
+        if !new.ready() || (old == Some(new) && changed.is_empty()) {
             return;
         }
         let change = if new.deleted() {
@@ -90,24 +108,8 @@ impl Reactor {
         } else {
             Change::Updated
         };
-        let before: BTreeSet<_> = old
-            .into_iter()
-            .flat_map(|d| {
-                d.relationships
-                    .iter()
-                    .map(|e| (&e.target_id, &e.relationship_type))
-            })
-            .collect();
-        let after: BTreeSet<_> = new
-            .relationships
-            .iter()
-            .map(|e| (&e.target_id, &e.relationship_type))
-            .collect();
-        let mut edges = 0;
-        for edge in before.symmetric_difference(&after) {
-            edges += 1;
-            let (id, _) = *edge;
-            let added = after.contains(edge);
+        let edges = changed.len() as u32;
+        for ((id, _), added) in changed {
             self.emit(Event::Document {
                 key: new.key(),
                 change: if added {
@@ -188,6 +190,11 @@ impl Reactor {
         }
         Ok(())
     }
+    /// This number moves when a stored document changed without a new operation.
+    /// A caller that remembers what it read from documents then reads again.
+    pub async fn rebuilds(&self) -> Result<u64> {
+        Ok(self.store().get(SETTINGS, REBUILDS).await?.revision)
+    }
     /// Re-evaluate an existing physical log using stored identity evidence
     /// and a transactionally checked set of group changes. No domain effects
     /// are reissued. A dirty group marker survives interrupted rebuilding.
@@ -200,7 +207,7 @@ impl Reactor {
                 check_signature(key, &op.action, None)?;
             }
             let mut batch = Commit::default();
-            let (p, head) = self.derive(key, log, &mut batch).await?;
+            let (p, mut head) = self.derive(key, log, &mut batch).await?;
             self.move_accounts(&old, &mut batch).await?;
             self.aliases(&mut batch, key, Some(&old), &head).await?;
             if !self.keyframe_issues(key).await?.is_empty() {
@@ -208,12 +215,29 @@ impl Reactor {
             }
             head.index_references(&mut batch, false);
             let slot = key.storage_key();
-            let (view_rev, previous) = self.record::<Document>(VIEW, &slot).await?;
+            let (view_rev, previous) = self.published(&slot).await?;
+            let mut previous = previous.map(|view| (view.document, view.links));
+            let edges = match &mut previous {
+                Some((document, links)) => {
+                    // Without its links a damaged view says nothing about them.
+                    if self.link(document, *links).await? {
+                        let edges = difference(&document.relationships, &p.document.relationships);
+                        document.take_links();
+                        edges
+                    } else {
+                        ChangedEdges::new()
+                    }
+                }
+                None => difference(&[], &p.document.relationships),
+            };
+            self.repair_links(old.links, &mut head, p.links, &mut batch)
+                .await?;
             batch
                 .guard(HEAD, &slot, rev)
                 .guard(VIEW, &slot, view_rev)
                 .put(HEAD, &slot, json!(head))
-                .put(VIEW, &slot, json!(head.document));
+                .put(VIEW, &slot, Published::value(&head.document, head.links)?)
+                .put(SETTINGS, REBUILDS, json!(true));
             if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
                 && key.branch == "main"
             {
@@ -223,8 +247,8 @@ impl Reactor {
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
-                    self.changes(previous.as_ref(), &head.document);
-                    return Ok(head.document);
+                    self.changes(previous.as_ref().map(|(old, _)| old), &head.document, edges);
+                    return Ok(p.document);
                 }
             }
         }
@@ -257,6 +281,7 @@ impl Reactor {
             }
         }
         let count = heads.len();
+        let mut links = BTreeMap::new();
         for entry in heads {
             let current: Head = serde_json::from_value(entry.value)?;
             let key = current.document.key();
@@ -266,8 +291,14 @@ impl Reactor {
                     && history_keys.remove(&entry.key),
                 "missing projection or history: {key:?}"
             );
-            let (_, published) = self.record::<Document>(VIEW, &entry.key).await?;
-            let replay = self.replay(&key).await?.document;
+            let mut current = current;
+            anyhow::ensure!(
+                self.link(&mut current.document, current.links).await?,
+                "missing links: {key:?}"
+            );
+            let (_, published) = self.linked_view(&entry.key).await?;
+            let replayed = self.replay(&key).await?;
+            let replay = replayed.document;
             anyhow::ensure!(
                 self.keyframe_issues(&key).await?.is_empty(),
                 "invalid keyframes: {key:?}"
@@ -280,7 +311,9 @@ impl Reactor {
                 published.as_ref() == Some(&replay),
                 "read view differs from replay: {key:?}"
             );
+            links.insert(entry.key, (replay.without_links(), replayed.links));
         }
+        self.verify_links(links).await?;
         anyhow::ensure!(
             remaining.is_empty() && history_keys.is_empty(),
             "orphaned projection or history"

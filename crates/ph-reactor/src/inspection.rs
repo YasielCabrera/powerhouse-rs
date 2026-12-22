@@ -1,7 +1,7 @@
 //! Administrative snapshots. Do not pass action bodies, identity bindings,
 //! derived state or raw storage errors through these reports.
 use crate::{
-    Document, DocumentKey, Evidence, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
+    DocumentKey, Evidence, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
     admission::{Input, check_signature},
     jobs::Queue,
     readonly::is_unavailable,
@@ -116,9 +116,9 @@ impl Reactor {
     pub async fn validate_document(&self, key: &DocumentKey) -> Result<Validation> {
         let key = self.resolve(key).await?;
         for _ in 0..4 {
-            let (revision, head) = self.head(&key).await?;
+            let (revision, head) = self.linked_head(&key).await?;
             let head = head.context("DocumentNotFoundError")?;
-            let (view_revision, view) = self.record::<Document>(VIEW, &key.storage_key()).await?;
+            let (view_revision, view) = self.linked_view(&key.storage_key()).await?;
             let mut report = Validation {
                 document_id: key.document_id.clone(),
                 ..Default::default()

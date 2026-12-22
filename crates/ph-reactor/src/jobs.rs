@@ -1,6 +1,6 @@
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
-    Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, over_limit, wait_tick,
+    Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, over_limit, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_signing::SignatureError;
@@ -425,7 +425,7 @@ impl Reactor {
                     self.0.scheduler.conflict();
                     conflicts += 1;
                     if conflicts % 4 == 0 {
-                        wait_tick().await;
+                        wait(8).await;
                     }
                 }
                 Err(e) => return Err(e),

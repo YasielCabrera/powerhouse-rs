@@ -1,4 +1,6 @@
-use crate::{Document, History, Retractions, Targets, is_header, merged_order, model_at, targets};
+use crate::{
+    Document, History, Link, Retractions, Targets, is_header, merged_order, model_at, targets,
+};
 use anyhow::{Context, Result, bail, ensure};
 use ph_drive::document_drive;
 use ph_model::{ModelError, Registry};
@@ -116,6 +118,8 @@ pub struct Projection {
     pub applied: HashSet<String>,
     pub dispatches: BTreeMap<String, Vec<Value>>,
     pub membership: Vec<MemberChange>,
+    /// The changes of the links that these rows made, in their order.
+    pub links: Vec<Link>,
 }
 
 pub struct Replay<'a> {
@@ -182,6 +186,7 @@ impl<'a> Replay<'a> {
             applied: HashSet::new(),
             dispatches: BTreeMap::new(),
             membership: vec![],
+            links: vec![],
         };
         let mut seed = None;
         let mut named = HashSet::new();
@@ -232,13 +237,14 @@ impl<'a> Replay<'a> {
                         kind if ph_drive::FOLDER_ACTIONS.contains(&kind)
                             && p.document.header.document_type != document_drive::ID =>
                         {
-                            p.document.place(a)?;
+                            p.links.extend(Link::of(None, p.document.place(a)?));
                         }
                         "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP" => {
-                            if let Err(err) = p.document.change_relationship(a) {
-                                op.error = Some(err.to_string());
-                            } else {
-                                p.document.place(a)?;
+                            match p.document.change_relationship(a) {
+                                Err(err) => op.error = Some(err.to_string()),
+                                Ok(edge) => {
+                                    p.links.extend(Link::of(edge, p.document.place(a)?));
+                                }
                             }
                         }
                         // The reducers of both drives run in any scope.
@@ -249,7 +255,8 @@ impl<'a> Replay<'a> {
                         {
                             dispatched = self.apply_row(&mut p.document, &mut op)?;
                             if op.error.is_none() {
-                                p.document.place(&op.action)?;
+                                let row = p.document.place(&op.action)?;
+                                p.links.extend(Link::of(None, row));
                             }
                         }
                         _ => bail!("invalid document action {kind}"),
@@ -302,7 +309,8 @@ impl<'a> Replay<'a> {
                             dispatched = self.apply_row(&mut p.document, &mut op)?;
                             if op.error.is_none() {
                                 p.applied.insert(op.action.id.clone());
-                                p.document.place(&op.action)?;
+                                let row = p.document.place(&op.action)?;
+                                p.links.extend(Link::of(None, row));
                             }
                         }
                     }

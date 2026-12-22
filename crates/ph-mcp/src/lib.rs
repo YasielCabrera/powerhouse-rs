@@ -197,7 +197,7 @@ impl Tools {
                 let parent = if drives {
                     None
                 } else {
-                    Some(ctx.require(&target(&args)?).await?.header.id)
+                    Some(ctx.require_bare(&target(&args)?).await?.header.id)
                 };
                 let docs = ctx
                     .find(&Filter {
@@ -226,7 +226,7 @@ impl Tools {
             }
             "createDocument" => actions::create(&ctx, &args).await?,
             "deleteDocument" => {
-                let id = ctx.require(&target(&args)?).await?.header.id;
+                let id = ctx.require_bare(&target(&args)?).await?.header.id;
                 ctx.delete(vec![id.clone()], false).await?;
                 json!({"documentId":id})
             }

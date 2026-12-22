@@ -191,11 +191,10 @@ pub async fn project_change(
     }
     if let Some(parent) = &search.parent_id {
         let parent = DocumentKey::new(parent, &key.branch);
-        if !view.get(&parent).await?.is_some_and(|p| {
-            p.relationships
-                .iter()
-                .any(|r| r.target_id == key.document_id)
-        }) {
+        let sources = view.sources(&key, None).await?;
+        if !sources.iter().any(|r| r.source_id == parent.document_id)
+            || view.get_bare(&parent).await?.is_none()
+        {
             return Ok(None);
         }
     }
@@ -207,7 +206,7 @@ pub async fn project_change(
     }
     for edge in std::mem::take(&mut doc.relationships) {
         let target = DocumentKey::new(&edge.target_id, &key.branch);
-        if view.get(&target).await?.is_some() {
+        if view.get_bare(&target).await?.is_some() {
             doc.relationships.push(edge);
         }
     }

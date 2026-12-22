@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod tree;
 pub use ph_system_models::{DRIVE, document_drive};
-pub use tree::{Child, NODE_ACTIONS, Tree};
+pub use tree::{Child, NODE_ACTIONS, Row, Tree};
 pub const CHILD: &str = "drive/child";
 pub const FOLDER_ACTIONS: [&str; 3] = ["ADD_FOLDER", "UPDATE_FOLDER", "REMOVE_FOLDER"];
 

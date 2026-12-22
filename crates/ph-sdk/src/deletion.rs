@@ -52,7 +52,8 @@ pub async fn deletion_plan(
             if matches!(kind.as_str(), "child" | ph_drive::CHILD)
                 && placements.insert((source.clone(), id.clone()))
             {
-                let parent = view.require(source).await?;
+                let parent = view.get_bare(source).await?;
+                let parent = parent.context("DocumentNotFoundError")?;
                 if parent.header.document_type == document_drive::ID
                     && let Some(action) = DriveLayout::read(&parent)?.remove(id)
                 {

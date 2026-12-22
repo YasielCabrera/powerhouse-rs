@@ -70,7 +70,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             } else {
                 key(args, &["sourceIdOrSlug", "sourceIdentifier"])?
             };
-            let doc = ctx.require(&key).await?;
+            let doc = ctx.require_bare(&key).await?;
             let kind = args["relationshipType"].as_str();
             let edges = ctx.view.edges(&doc.key(), incoming, kind).await?;
             let scopes = search(args)?.scopes;
@@ -128,7 +128,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         }
         "undoRedoTargets" => {
             let k = key(args, &["documentIdOrSlug"])?;
-            let doc = ctx.require(&k).await?;
+            let doc = ctx.require_bare(&k).await?;
             Ok(json!(
                 ctx.view
                     .targets(&doc.key(), args["scope"].as_str().unwrap_or("global"))
@@ -239,7 +239,7 @@ pub(super) async fn operations(
 
 async fn drive(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
     let key = DocumentKey::main(id(args, &["driveId"])?);
-    if ctx.get(&key).await?.is_none() {
+    if ctx.get_bare(&key).await?.is_none() {
         return Ok(match field {
             "driveNode" => Value::Null,
             "driveDescendants" => json!([]),

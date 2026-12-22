@@ -17,6 +17,7 @@ ph-model = { path = "../ph-model", features=["binding"] }
 ph-history = { path = "../ph-history" }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
@@ -32,6 +33,7 @@ wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 ph-examples = { path = "../ph-examples" }
+ph-store = { path = "../ph-store", features = ["journal"] }
 ph-store-sqlite = { path = "../ph-store-sqlite" }
 ph-system-models = { path = "../ph-system-models" }
 tempfile.workspace = true

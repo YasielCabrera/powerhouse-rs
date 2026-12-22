@@ -252,21 +252,23 @@ impl Subgraph for ModelGraph {
                     ..Default::default()
                 };
                 let draft = ctx.draft(kind, Some(self.model.version()), options)?;
-                let doc = crate::reactor::store_draft(ctx, &draft, parent.as_ref()).await?;
+                let doc = crate::reactor::store_draft(ctx, &draft, parent.as_ref(), true).await?;
                 Ok(gql_document(&doc))
             }
             other => {
                 let (scope, action, is_async) =
                     self.actions.get(other).context("unknown operation")?;
                 let doc_id = id(args, &["documentIdOrSlug", "docId"])?;
-                let doc = ctx.require(&DocumentKey::main(doc_id)).await?;
+                let doc = ctx.require_bare(&DocumentKey::main(doc_id)).await?;
                 ensure!(doc.header.document_type == kind, "document type mismatch");
                 let input = args.get("input").cloned().unwrap_or_else(|| json!({}));
                 let command = Action::scoped(scope, action, input);
                 if *is_async {
                     return Ok(json!(ctx.submit(&doc.key(), vec![command]).await?.id));
                 }
-                Ok(gql_document(&ctx.execute(&doc.key(), vec![command]).await?))
+                Ok(gql_document(
+                    &ctx.execute_bare(&doc.key(), vec![command]).await?,
+                ))
             }
         }
     }
