@@ -453,3 +453,31 @@ fn the_otlp_endpoint_of_typescript_turns_on_export() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_environment_wins_over_the_model_limits_of_the_file() -> Result<()> {
+    let mut config: Config = serde_json::from_value(serde_json::json!({"node": {
+        "limits": {"maxActions": 90},
+        "modelLimits": {"callSeconds": 5, "packages": {"@team/a": {"callSeconds": 7}}}
+    }}))?;
+    let pairs = [
+        ("PH_MODEL_CALL_SECONDS", "6"),
+        ("PH_MODEL_WORKER_MEMORY_MB", "512"),
+        ("PH_MODEL_MAX_MESSAGE_BYTES", "2097152"),
+    ];
+    config.apply_environment(|name| lookup(&pairs, name))?;
+    config.validate()?;
+    let limits = &config.node.model_limits;
+    let other = limits.of("@team/b");
+    assert_eq!(other.call_seconds, Some(6));
+    assert_eq!(other.worker_memory_mb, Some(512));
+    assert_eq!(other.max_message_bytes, Some(2 << 20));
+    assert_eq!(limits.of("@team/a").call_seconds, Some(7));
+    config.apply_environment(|name| lookup(&[("PH_MODEL_WORKER_MEMORY_MB", "1")], name))?;
+    let error = config.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("node.modelLimits.workerMemoryMb is 1"),
+        "{error}"
+    );
+    Ok(())
+}

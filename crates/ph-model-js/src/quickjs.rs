@@ -1,6 +1,6 @@
 use crate::host::{Engine, Fault, Host};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ph_model::{Model, ModelError, Result, Value};
+use ph_model::{Model, ModelError, Result, Value, limit};
 use rquickjs::{
     CatchResultExt, Context, Function, Runtime,
     allocator::{Allocator, RustAllocator},
@@ -107,15 +107,20 @@ struct Session {
     exhausted: Arc<AtomicBool>,
     timeout: u64,
     max_frame: usize,
+    max_heap: usize,
 }
 
 impl Engine for Session {
     fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
-        let refused = |message| Fault::Refused(format!("QuickJS: {message}"));
+        let too_large = |what: &str, size: usize| {
+            let what = format!("QuickJS: {what} of {size} bytes is too large");
+            Fault::Refused(limit(what, "maxMessageBytes", self.max_frame))
+        };
         let line = request.to_string();
         if line.len() > self.max_frame {
-            return Err(refused("request exceeds frame limit"));
+            return Err(too_large("a call", line.len()));
         }
+        let called = Instant::now();
         self.deadline.store(
             (self.started.elapsed().as_millis() as u64).saturating_add(self.timeout),
             Ordering::Relaxed,
@@ -130,14 +135,20 @@ impl Engine for Session {
         });
         let broken = |error: &dyn std::fmt::Display| Fault::Broken(format!("QuickJS: {error}"));
         if self.exhausted.load(Ordering::Relaxed) {
-            return Err(broken(&"out of memory"));
+            let megabytes = format!("{} MB", self.max_heap >> 20);
+            return Err(broken(&limit("out of memory", "workerMemoryMb", megabytes)));
+        }
+        if answer.is_err() && called.elapsed() >= Duration::from_millis(self.timeout) {
+            let seconds = format!("{} seconds", self.timeout as f64 / 1000.);
+            let late = limit("the model was interrupted", "callSeconds", seconds);
+            return Err(broken(&late));
         }
         let answer = answer.map_err(|error| match error {
             ModelError::Host(cause) => Fault::Broken(cause),
             other => broken(&other),
         })?;
         if answer.len() > self.max_frame {
-            return Err(refused("response exceeds frame limit"));
+            return Err(too_large("an answer", answer.len()));
         }
         serde_json::from_str(&answer).map_err(|error| broken(&error))
     }
@@ -225,6 +236,18 @@ impl QuickJsOptions {
             ctx.eval("PowerhouseCodeFirst.descriptions")
                 .catch(&ctx)
                 .map_err(failure)
+        });
+        let descriptions = descriptions.map_err(|error| {
+            if exhausted.load(Ordering::Relaxed) {
+                let megabytes = format!("{} MB", self.max_heap_bytes >> 20);
+                ModelError::Host(limit("QuickJS: out of memory", "workerMemoryMb", megabytes))
+            } else if started.elapsed() >= self.timeout {
+                let seconds = format!("{} seconds", self.timeout.as_secs_f64());
+                let late = "QuickJS: the start of the model was interrupted";
+                ModelError::Host(limit(late, "callSeconds", seconds))
+            } else {
+                error
+            }
         })?;
         if descriptions.len() > self.max_frame_bytes {
             return Err(failure("response exceeds frame limit"));
@@ -237,6 +260,7 @@ impl QuickJsOptions {
             exhausted,
             timeout,
             max_frame: self.max_frame_bytes,
+            max_heap: self.max_heap_bytes,
         };
         Ok((session, models))
     }

@@ -23,4 +23,5 @@ zip = {version="6",default-features=false,features=["deflate"]}
 tempfile.workspace = true
 
 [dev-dependencies]
+wat = "1"
 ph-sprint-example = { path = "../ph-sprint-example" }

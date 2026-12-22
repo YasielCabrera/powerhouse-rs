@@ -8,7 +8,9 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+/// The packed and the expanded size of one archive. No setting changes it.
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const TOO_LARGE: &str = "document archive too large: the packed and the expanded file can have at most 64 MiB, a fixed limit";
 pub struct Archive {
     pub header: Value,
     pub initial_state: Value,
@@ -59,10 +61,7 @@ impl Archive {
         Ok(archive.finish()?.into_inner())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        ensure!(
-            bytes.len() as u64 <= MAX_ARCHIVE_BYTES,
-            "document archive too large"
-        );
+        ensure!(bytes.len() as u64 <= MAX_ARCHIVE_BYTES, TOO_LARGE);
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
         ensure!(archive.len() <= 16, "unexpected archive entries");
         let mut remaining = MAX_ARCHIVE_BYTES;
@@ -76,15 +75,11 @@ impl Archive {
             ) {
                 continue;
             }
-            ensure!(
-                file.size() <= remaining && !files.contains_key(&name),
-                "duplicate or oversized archive member"
-            );
+            ensure!(!files.contains_key(&name), "duplicate archive member");
+            ensure!(file.size() <= remaining, TOO_LARGE);
             let mut raw = vec![];
             file.take(remaining + 1).read_to_end(&mut raw)?;
-            remaining = remaining
-                .checked_sub(raw.len() as u64)
-                .context("document archive too large")?;
+            remaining = remaining.checked_sub(raw.len() as u64).context(TOO_LARGE)?;
             files.insert(name, serde_json::from_slice::<Value>(&raw)?);
         }
         let mut operations = files.remove("operations.json").context("missing history")?;

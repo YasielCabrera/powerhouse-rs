@@ -159,10 +159,10 @@ fn bounds_imports_and_frames() {
         ..NodeOptions::default()
     };
     assert!(
-        matches!(options.load(FAMILY,""),Err(ModelError::Host(message)) if message.contains("oversized"))
+        matches!(options.load(FAMILY,""),Err(ModelError::Host(message)) if message.contains("answer of the model is too large. The limit node.modelLimits.maxMessageBytes is 1024"))
     );
     assert!(
-        matches!(options.inspect(&"a".repeat(1024)),Err(ModelError::Host(message)) if message.contains("frame limit"))
+        matches!(options.inspect(&"a".repeat(1024)),Err(ModelError::Host(message)) if message.contains("maxMessageBytes is 1024"))
     );
 }
 

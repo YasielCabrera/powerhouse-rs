@@ -41,16 +41,29 @@ fn bounds_fuel_memory_module_and_output() {
         ..Default::default()
     };
     let cases = [
-        fixture(&json!({}), "(loop br 0)", "i32.const 4096"),
-        fixture(&json!({}), "i32.const 1 memory.grow drop", "i32.const 4096"),
-        fixture(&json!({}), "", "i32.const -1"),
-        fixture(&json!({"value":"x".repeat(513)}), "", "i32.const 4096"),
+        (
+            fixture(&json!({}), "(loop br 0)", "i32.const 4096"),
+            "node.modelLimits.callSeconds is 5000 WebAssembly instructions",
+        ),
+        (
+            fixture(&json!({}), "i32.const 1 memory.grow drop", "i32.const 4096"),
+            "node.modelLimits.workerMemoryMb",
+        ),
+        (
+            fixture(&json!({}), "", "i32.const -1"),
+            "invalid output buffer",
+        ),
+        (
+            fixture(&json!({"value":"x".repeat(513)}), "", "i32.const 4096"),
+            "node.modelLimits.maxMessageBytes is 512",
+        ),
     ];
-    for bad in cases {
-        assert!(matches!(
-            limits.load_embedded(&bad),
-            Err(ModelError::Host(_))
-        ));
+    for (bad, expected) in cases {
+        let error = limits.load_embedded(&bad).err().unwrap();
+        assert!(
+            matches!(&error, ModelError::Host(text) if text.contains(expected)),
+            "{expected}: {error}"
+        );
     }
     let tiny = WasmOptions {
         max_module_bytes: 1,

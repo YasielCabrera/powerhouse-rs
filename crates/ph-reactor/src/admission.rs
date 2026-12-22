@@ -1,4 +1,6 @@
-use crate::{Action, Creation, DocumentKey, HEAD, Job, Reactor, Row, Subject, WriteHandle};
+use crate::{
+    Action, Creation, DocumentKey, HEAD, Job, Reactor, Row, Subject, WriteHandle, exceeded,
+};
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
 use ph_identity::IdentityError;
@@ -372,11 +374,13 @@ impl Reactor {
             "invalid creation job"
         );
         if let Some(value) = &receipt {
-            ensure!(
-                value.is_object()
-                    && serde_json::to_vec(value)?.len() <= self.config().max_job_bytes,
-                "invalid creation receipt"
+            ensure!(value.is_object(), "invalid creation receipt");
+            let (size, most) = (
+                serde_json::to_vec(value)?.len(),
+                self.config().max_job_bytes,
             );
+            let what = || format!("a creation receipt has {size} bytes");
+            ensure!(size <= most, exceeded(what(), "maxJobBytes", most));
         }
         let mut input = self.prepare_input(key, actions, admission).await?;
         input.creation = Some(NewDocument { receipt });
@@ -422,12 +426,25 @@ impl Reactor {
     ) -> Result<Input> {
         key.validate()?;
         ensure!(
-            !actions.is_empty() && actions.len() <= self.config().max_actions,
-            "invalid action count"
+            !actions.is_empty(),
+            "invalid action count: a job needs an action"
+        );
+        let most = self.config().max_actions;
+        ensure!(
+            actions.len() <= most,
+            exceeded(
+                format!("invalid action count: a job has {} actions", actions.len()),
+                "maxActions",
+                most
+            )
+        );
+        let (size, most) = (
+            serde_json::to_vec(&actions)?.len(),
+            self.config().max_job_bytes,
         );
         ensure!(
-            serde_json::to_vec(&actions)?.len() <= self.config().max_job_bytes,
-            "job size limit exceeded"
+            size <= most,
+            exceeded(format!("a job has {size} bytes"), "maxJobBytes", most)
         );
         ensure!(
             !self.store().is_purged(&key.document_id).await?,

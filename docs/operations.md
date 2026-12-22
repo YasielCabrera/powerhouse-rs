@@ -631,7 +631,9 @@ Other limits have their own place:
 | Workflow webhook body | `workflowLimits.inputBytes` |
 | Package route without `maxBodyBytes` | 1 MiB, as in TypeScript. Routes with `body: "stream"` have no limit |
 | Actions in one MCP call | 256 |
-| Actions in one job | 4,096 actions and 64 MiB. A package model runs in a worker that accepts less: 16 MiB in Node, 8 MiB in QuickJS and WebAssembly |
+| Size of one job, jobs that wait and the time of a read | [`node.limits`](#job-and-model-limits) |
+| Memory, time and message size of a package model | [`node.modelLimits`](#job-and-model-limits) |
+| Exported document file | 64 MiB, packed and expanded. No setting changes this limit |
 | Selected fields in one query, with fragments expanded | 20,000 |
 | Text of one query | 1,000,000 tokens. Send large values as variables |
 | Copies of large arguments in one query | 64 MiB |
@@ -642,6 +644,44 @@ The server estimates the cost of an operation before it runs any field. A plain 
 A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. A request that takes too long gets status 504 and the code `REQUEST_TIMEOUT`. Both have a JSON body. On a WebSocket or event stream, the same code arrives as a GraphQL error.
 
 **Put a reverse proxy in front of a public server.** These limits protect one process from a few careless or hostile clients. They do not stop many addresses at once. Let the proxy end TLS, buffer slow requests and limit the request rate per address. Behind a proxy, set `trustForwardedHeaders` so that anonymous callers are told apart by the last address in `X-Forwarded-For`. Otherwise all of them share one line. Keep the process's open-file limit well above `maxConnections`, because the store and package workers need files too.
+
+### Job and model limits
+
+`node.limits` bounds the work that the Reactor accepts:
+
+| `node.limits` | Default | Range | Applies to |
+| --- | --- | --- | --- |
+| `maxActions` | 4,096 | 10 to 100,000 | Actions in one job, and jobs in one batch |
+| `maxJobBytes` | 64 MiB | 1 MiB to 512 MiB | The actions of one job as JSON |
+| `maxQueuedJobs` | 8,192 | 1 to 100,000 | Jobs that wait for one document. The next one gets `QueueFullError` |
+| `readSeconds` | 30 | 1 to 3,600 | How long a request waits for its job, or for a write that it wants to read |
+
+`node.modelLimits` bounds the code of model packages. TypeScript runs this code inside the server and has no such limits:
+
+| `node.modelLimits` | Variable | Default | Range | Applies to |
+| --- | --- | --- | --- | --- |
+| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. WebAssembly counts instructions, and one second stands for 100 million of them |
+| `workerMemoryMb` | `PH_MODEL_WORKER_MEMORY_MB` | 256 in Node, 64 in QuickJS and WebAssembly | 128 to 65,536 | The heap of the model |
+| `maxMessageBytes` | `PH_MODEL_MAX_MESSAGE_BYTES` | 16 MiB in Node, 8 MiB in QuickJS and WebAssembly | 1 MiB to 256 MiB | One message between the server and the model |
+
+`packages` gives other limits to a package by its name. A limit that it does not set keeps the value for all packages:
+
+```json
+{
+  "node": {
+    "modelLimits": {
+      "callSeconds": 20,
+      "packages": {
+        "@team/board": { "workerMemoryMb": 1024, "maxMessageBytes": 67108864 }
+      }
+    }
+  }
+}
+```
+
+- A value outside its range stops startup. The error of a limit names the limit, its value and the setting.
+- **Large documents need a higher `maxMessageBytes`.** Each call sends the state of the document twice, as the input of the reducer and in its context. A document of 10 MB therefore needs more than 20 MB for one message. Raise `workerMemoryMb` with it.
+- The import of a package has 2 minutes. No setting changes this limit.
 
 ### Direct S3 uploads
 

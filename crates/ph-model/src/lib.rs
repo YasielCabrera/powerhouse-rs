@@ -58,6 +58,12 @@ pub enum ModelError {
     Unavailable(String),
 }
 
+/// The text of a limit that a model reached. It names the setting, so an
+/// operator knows what to change.
+pub fn limit(what: impl std::fmt::Display, setting: &str, value: impl std::fmt::Display) -> String {
+    format!("{what}. The limit node.modelLimits.{setting} is {value}")
+}
+
 pub type Result<T> = std::result::Result<T, ModelError>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

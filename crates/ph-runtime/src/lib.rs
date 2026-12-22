@@ -5,6 +5,8 @@ pub use authority::{Renown, Source as RenownSource};
 mod account;
 pub mod drives;
 pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
+mod limits;
+pub use limits::Limits;
 mod management;
 pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credential};
 mod network;
@@ -17,6 +19,7 @@ pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachments::{self as attachments, TransferMode};
 use ph_identity::IssuedCredentials;
 pub use ph_identity::{AppKey, Claims, Credentials};
+pub use ph_packages::{ModelLimits, PackageLimits};
 pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
 pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
 pub use ph_store::{Snapshot, Store};
@@ -102,6 +105,9 @@ pub struct Config {
     /// Refuse a late edit that would reorder more operations than this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rewind: Option<usize>,
+    pub limits: Limits,
+    /// Limits of the code of model packages.
+    pub model_limits: ModelLimits,
     /// Days to keep the receipt of a finished job. 0 keeps every receipt.
     pub job_retention_days: u32,
 }
@@ -140,6 +146,8 @@ impl Default for Config {
             postgres_connections: None,
             postgres_acquire_timeout_ms: None,
             max_rewind: None,
+            limits: Default::default(),
+            model_limits: Default::default(),
             job_retention_days: 7,
         }
     }
@@ -194,6 +202,8 @@ impl Config {
             self.max_rewind.is_none_or(|n| n > 0),
             "maxRewind must be positive"
         );
+        self.limits.validate()?;
+        self.model_limits.validate("node.modelLimits")?;
         ensure!(
             [
                 self.memory,
@@ -435,6 +445,7 @@ impl Builder {
         if let (Some(runtime), Some(node)) = (&config.node_binary, loader.node.as_mut()) {
             node.node = runtime.as_os_str().to_owned();
         }
+        loader.limits = config.model_limits.clone();
         Self {
             config,
             registry: Registry::new(),
@@ -529,6 +540,7 @@ impl Builder {
             if let Some(limit) = cfg.max_rewind {
                 settings.max_rewind = limit;
             }
+            cfg.limits.apply(&mut settings);
             settings.job_retention = (cfg.job_retention_days > 0)
                 .then(|| Duration::from_secs(u64::from(cfg.job_retention_days) * 24 * 60 * 60));
             settings.withhold_uninitialized |= cfg.withhold_uninitialized;
@@ -559,6 +571,7 @@ impl Builder {
             if cfg.rebuild {
                 reactor.rebuild_all().await?;
             }
+            manager.check_names(cfg.model_limits.packages.keys());
             let client = Client::new(reactor);
             let drives = cfg.provision(&client).await?;
             Ok::<_, anyhow::Error>((client, catalog.packages, manager, drives))

@@ -302,6 +302,19 @@ fn extension_limits(limits: &mut crate::ExtensionLimits, read: Read<'_>) -> Resu
     Ok(())
 }
 
+fn model_limits(limits: &mut ph_runtime::ModelLimits, read: Read<'_>) -> Result<()> {
+    if let Some(seconds) = positive(read, "PH_MODEL_CALL_SECONDS")? {
+        limits.call_seconds = Some(seconds);
+    }
+    if let Some(mb) = positive(read, "PH_MODEL_WORKER_MEMORY_MB")? {
+        limits.worker_memory_mb = Some(mb.try_into()?);
+    }
+    if let Some(bytes) = positive(read, "PH_MODEL_MAX_MESSAGE_BYTES")? {
+        limits.max_message_bytes = Some(bytes.try_into()?);
+    }
+    Ok(())
+}
+
 pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     // The name before PH_WORKFLOWS_SECRETS_MASTER_KEY. Without this check the
     // server would encrypt secrets with a key that the operator did not choose.
@@ -430,6 +443,7 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     }
     workflow_limits(&mut config.workflow_limits, read)?;
     extension_limits(&mut config.extension_limits, read)?;
+    model_limits(&mut config.node.model_limits, read)?;
     if let Some(strict) = boolean(read, "PH_STRICT_EXTENSIONS")? {
         config.strict_extensions = strict;
     }
