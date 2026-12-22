@@ -16,7 +16,7 @@ pub use manifest::{Artifact, Binding, ExtensionEntry, ModelPin, PackageManifest,
 pub use verify::{Extension, VerifiedPackage, verify};
 
 use ph_model::{Model, ModelError, Registry, Result};
-use ph_model_js::NodeOptions;
+use ph_model_js::{NodeOptions, Recheck};
 use ph_model_wasm::WasmOptions;
 use serde::Serialize;
 use std::{
@@ -165,6 +165,8 @@ impl PackageLoader {
                     .ok_or_else(|| ModelError::Unavailable("Node host disabled".into()))?;
                 node.project_root = package.root.clone();
                 node.approved_sources = Some(package.approved_paths());
+                let approval = package.approval();
+                node.recheck = Some(Recheck::new(move || approval.check()));
                 node.load_with(&format!("./{path}"), export, args)
             }
             Binding::Wasm {

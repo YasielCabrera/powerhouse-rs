@@ -1,10 +1,14 @@
+use crate::host::{Engine, Fault, Host};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ph_model::{DomainError, Model, ModelError, Result, Value};
-use rquickjs::{CatchResultExt, Context, Function, Runtime};
+use ph_model::{Model, ModelError, Result, Value};
+use rquickjs::{
+    CatchResultExt, Context, Function, Runtime,
+    allocator::{Allocator, RustAllocator},
+};
 use std::{
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,17 +39,120 @@ fn failure(error: impl std::fmt::Display) -> ModelError {
     ModelError::Host(format!("QuickJS: {error}"))
 }
 
-fn parse(text: &str, max: usize) -> Result<Value> {
-    if text.len() > max {
-        return Err(failure("response exceeds frame limit"));
+/// Enforces the heap limit and records when a request reached it. JavaScript
+/// can catch the failure, and the engine may report it as a thrown `null`, so
+/// the exception alone does not tell it from a reducer's own.
+struct Heap {
+    used: usize,
+    limit: usize,
+    exhausted: Arc<AtomicBool>,
+}
+
+impl Heap {
+    /// Allocate when `size` more bytes fit, and count the bytes really used.
+    fn grow(&mut self, size: usize, allocate: impl FnOnce() -> *mut u8) -> *mut u8 {
+        let fits = self
+            .used
+            .checked_add(size)
+            .is_some_and(|total| total <= self.limit);
+        let block = if fits {
+            allocate()
+        } else {
+            std::ptr::null_mut()
+        };
+        if block.is_null() {
+            self.exhausted.store(true, Ordering::Relaxed);
+        } else {
+            // SAFETY: `RustAllocator` returned this block just now.
+            self.used += unsafe { RustAllocator::usable_size(block) };
+        }
+        block
     }
-    serde_json::from_str(text).map_err(failure)
+}
+
+// SAFETY: every block comes from `RustAllocator` and returns to it unchanged.
+unsafe impl Allocator for Heap {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        self.grow(size, || RustAllocator.alloc(size))
+    }
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        let total = count.saturating_mul(size);
+        self.grow(total, || RustAllocator.calloc(count, size))
+    }
+    unsafe fn dealloc(&mut self, block: *mut u8) {
+        unsafe {
+            self.used -= RustAllocator::usable_size(block);
+            RustAllocator.dealloc(block);
+        }
+    }
+    unsafe fn realloc(&mut self, block: *mut u8, size: usize) -> *mut u8 {
+        let before = unsafe { RustAllocator::usable_size(block) };
+        self.used -= before;
+        let moved = self.grow(size, || unsafe { RustAllocator.realloc(block, size) });
+        if moved.is_null() {
+            // The old block is still in use.
+            self.used += before;
+        }
+        moved
+    }
+    unsafe fn usable_size(block: *mut u8) -> usize {
+        unsafe { RustAllocator::usable_size(block) }
+    }
+}
+
+struct Session {
+    context: Context,
+    started: Instant,
+    deadline: Arc<AtomicU64>,
+    exhausted: Arc<AtomicBool>,
+    timeout: u64,
+    max_frame: usize,
+}
+
+impl Engine for Session {
+    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+        let refused = |message| Fault::Refused(format!("QuickJS: {message}"));
+        let line = request.to_string();
+        if line.len() > self.max_frame {
+            return Err(refused("request exceeds frame limit"));
+        }
+        self.deadline.store(
+            (self.started.elapsed().as_millis() as u64).saturating_add(self.timeout),
+            Ordering::Relaxed,
+        );
+        self.exhausted.store(false, Ordering::Relaxed);
+        let answer = self.context.with(|ctx| -> Result<String> {
+            let call: Function = ctx
+                .eval("PowerhouseCodeFirst.call")
+                .catch(&ctx)
+                .map_err(failure)?;
+            call.call((line,)).catch(&ctx).map_err(failure)
+        });
+        let broken = |error: &dyn std::fmt::Display| Fault::Broken(format!("QuickJS: {error}"));
+        if self.exhausted.load(Ordering::Relaxed) {
+            return Err(broken(&"out of memory"));
+        }
+        let answer = answer.map_err(|error| match error {
+            ModelError::Host(cause) => Fault::Broken(cause),
+            other => broken(&other),
+        })?;
+        if answer.len() > self.max_frame {
+            return Err(refused("response exceeds frame limit"));
+        }
+        serde_json::from_str(&answer).map_err(|error| broken(&error))
+    }
 }
 
 impl QuickJsOptions {
     /// Load a trusted synchronous bundle produced by `bundle.mjs`. There is
     /// no module loader, filesystem, network, or event loop in this runtime.
     pub fn load(&self, bundle: &str) -> Result<Vec<Model>> {
+        let (options, bundle) = (self.clone(), bundle.to_owned());
+        let start = move || options.start(&bundle);
+        super::host_models(Host::new(start()?, start))
+    }
+
+    fn start(&self, bundle: &str) -> Result<(Session, Value)> {
         let timeout = u64::try_from(self.timeout.as_millis()).map_err(failure)?;
         if timeout == 0
             || self.max_heap_bytes == 0
@@ -59,8 +166,13 @@ impl QuickJsOptions {
         if bundle.len() > self.max_bundle_bytes {
             return Err(failure("bundle size limit exceeded"));
         }
-        let runtime = Runtime::new().map_err(failure)?;
-        runtime.set_memory_limit(self.max_heap_bytes);
+        let exhausted = Arc::new(AtomicBool::new(false));
+        let runtime = Runtime::new_with_alloc(Heap {
+            used: 0,
+            limit: self.max_heap_bytes,
+            exhausted: exhausted.clone(),
+        })
+        .map_err(failure)?;
         runtime.set_max_stack_size(self.max_stack_bytes);
         let started = Instant::now();
         let deadline = Arc::new(AtomicU64::new(timeout));
@@ -114,56 +226,19 @@ impl QuickJsOptions {
                 .catch(&ctx)
                 .map_err(failure)
         })?;
-        let max = self.max_frame_bytes;
-        let session = Mutex::new(Some(context));
-        super::bind(parse(&descriptions, max)?, move |request| {
-            let line = serde_json::to_string(&request).map_err(failure)?;
-            if line.len() > max {
-                return Err(failure("request exceeds frame limit"));
-            }
-            let mut slot = session
-                .lock()
-                .map_err(|_| failure("worker lock poisoned"))?;
-            let context = slot
-                .as_ref()
-                .ok_or_else(|| failure("worker no longer available"))?;
-            deadline.store(
-                (started.elapsed().as_millis() as u64).saturating_add(timeout),
-                Ordering::Relaxed,
-            );
-            let result = context.with(|ctx| -> Result<Value> {
-                let call: Function = ctx
-                    .eval("PowerhouseCodeFirst.call")
-                    .catch(&ctx)
-                    .map_err(failure)?;
-                let answer: String = call.call((line,)).catch(&ctx).map_err(failure)?;
-                let packet = parse(&answer, max)?;
-                match (packet.get("value"), packet.get("error")) {
-                    (Some(v), None) if !v.is_null() => Ok(v.clone()),
-                    (None, Some(error)) => {
-                        let message = error["message"]
-                            .as_str()
-                            .ok_or_else(|| failure("invalid error response"))?;
-                        Err(match error["kind"].as_str() {
-                            Some("domain") => DomainError::new(
-                                error["code"]
-                                    .as_str()
-                                    .ok_or_else(|| failure("invalid domain error"))?,
-                                message,
-                            )
-                            .into(),
-                            Some("invalid") => ModelError::Invalid(message.into()),
-                            _ => failure(message),
-                        })
-                    }
-                    _ => Err(failure("invalid response")),
-                }
-            });
-            if matches!(result, Err(ModelError::Host(_))) {
-                *slot = None;
-            }
-            result
-        })
+        if descriptions.len() > self.max_frame_bytes {
+            return Err(failure("response exceeds frame limit"));
+        }
+        let models = serde_json::from_str(&descriptions).map_err(failure)?;
+        let session = Session {
+            context,
+            started,
+            deadline,
+            exhausted,
+            timeout,
+            max_frame: self.max_frame_bytes,
+        };
+        Ok((session, models))
     }
 }
 

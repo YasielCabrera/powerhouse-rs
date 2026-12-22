@@ -33,9 +33,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     const request = JSON.parse(line);
     id = request.id;
     const value = await handle(request);
-    output(JSON.stringify({ id, value }, checkedJson) + "\n");
+    output(encode({ id, value }) + "\n");
   } catch (e) {
-    const error = wireError(e);
-    output(JSON.stringify({ id, error }) + "\n");
+    output(encodeError(e, { id }) + "\n");
   }
 }

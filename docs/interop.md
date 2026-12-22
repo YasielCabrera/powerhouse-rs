@@ -43,6 +43,10 @@ The [common host](../interop/host.ts) requires `inspectDocumentModelDefinition` 
 
 The bridge assumes a deterministic state transition. It creates a per-model template for the document context. Models that inspect a live document header, read external data, dispatch extra work or depend on clock and random values need a larger execution contract. Both JavaScript hosts execute trusted code only. The embedded memory limit provides no security sandbox.
 
+### Unusual reducer results
+
+The Reactor's JavaScript hosts store what a TypeScript Reactor stores when a reducer throws, returns `undefined` or `NaN`, or leaves its state schema. Neither runtime checks the resulting state of a JavaScript model against its schema, for new writes or for replay. Models written in Rust keep that check. The [reducer cases](../interop/reducer-cases.json) hold the rows of a real TypeScript Reactor, and the [comparison](../interop/reducer-cases.mjs) imports its archive and repeats the writes on a Rust server. The Node, QuickJS and browser hosts run the same cases. [Known differences](qualification.md#boundaries-to-preserve) lists what stays different.
+
 ## What has to match on the wire
 
 | Concern | Implementation in this proof | TypeScript reference |

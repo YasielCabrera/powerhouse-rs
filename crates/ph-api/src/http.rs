@@ -23,7 +23,7 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{collections::BTreeSet, convert::Infallible, net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tower_http::trace::TraceLayer;
 
@@ -135,11 +135,26 @@ impl Client {
     }
 }
 async fn ready(State(api): State<Api>) -> Response {
-    if !api.host.shutdown.is_cancelled() && api.host.reactor.store().head().await.is_ok() {
-        (StatusCode::OK, "OK").into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "starting").into_response()
+    if api.host.shutdown.is_cancelled() || api.host.reactor.store().head().await.is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "starting").into_response();
     }
+    // A model that is down can restart its process here, which blocks.
+    let registry = api.host.reactor.registry();
+    let down = tokio::task::spawn_blocking(move || {
+        let down = registry
+            .iter()
+            .filter(|model| model.unavailable().is_some());
+        down.map(|model| model.id().to_owned())
+            .collect::<BTreeSet<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    if down.is_empty() {
+        return (StatusCode::OK, "OK").into_response();
+    }
+    let down = down.into_iter().collect::<Vec<_>>().join(", ");
+    let message = format!("model unavailable: {down}");
+    (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
 }
 async fn asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
     let bytes: &'static [u8] = match name.as_str() {

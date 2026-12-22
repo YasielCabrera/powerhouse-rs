@@ -79,6 +79,7 @@ impl Transition {
 type InputValidator = dyn Fn(&Value, &Value) -> Result<()> + Send + Sync;
 type StateValidator = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
 type Reducer = dyn Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Sync;
+type Health = dyn Fn() -> Option<String> + Send + Sync;
 pub(crate) type Migration = dyn Fn(&Value, &Value) -> Result<Value> + Send + Sync;
 
 #[derive(Clone)]
@@ -90,6 +91,8 @@ pub struct Model {
     validates_input: bool,
     input_validator: Option<Arc<InputValidator>>,
     state_validator: Option<Arc<StateValidator>>,
+    checks_replay: bool,
+    health: Option<Arc<Health>>,
     pub(crate) upgrade: Option<(u32, Arc<Migration>)>,
 }
 
@@ -118,6 +121,8 @@ impl Model {
             validates_input: false,
             input_validator: None,
             state_validator: None,
+            checks_replay: true,
+            health: None,
             upgrade: None,
         };
         for scope in ["global", "local"] {
@@ -132,6 +137,29 @@ impl Model {
     pub fn with_host_input_validation(mut self) -> Self {
         self.validates_input = true;
         self
+    }
+
+    /// Replay any state that the reducers and upgrades return. TypeScript
+    /// checks the input of an operation but never the resulting state, so a
+    /// JavaScript model's history can hold states outside its own schema.
+    /// [`Model::validate`] still applies the schema when a caller asks.
+    pub fn without_replay_state_checks(mut self) -> Self {
+        self.checks_replay = false;
+        self
+    }
+
+    /// Report why the model's host cannot run it now, or `None` when it can.
+    pub fn with_health(
+        mut self,
+        health: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.health = Some(Arc::new(health));
+        self
+    }
+
+    /// Why the model cannot run now. This can block while its host restarts.
+    pub fn unavailable(&self) -> Option<String> {
+        self.health.as_ref().and_then(|health| health())
     }
 
     /// Supply the runtime's validator for explicit input checks and action
@@ -254,6 +282,15 @@ impl Model {
         Ok(())
     }
 
+    /// The check that replay applies to a state. It is [`Model::validate`],
+    /// unless the model's own runtime accepts states outside the schema.
+    pub fn validate_replayed(&self, scope: &str, state: &Value) -> Result<()> {
+        if self.checks_replay {
+            return self.validate(scope, state);
+        }
+        object(scope, state)
+    }
+
     pub fn validate_input(&self, scope: &str, action_type: &str, input: &Value) -> Result<()> {
         let op = self.scoped_operation(scope, action_type)?;
         self.check_input(op, input)
@@ -290,14 +327,29 @@ impl Model {
         }
         // The typed reducer decodes the input and draft below. Explicit
         // preflight validators would decode them a second time on every row.
-        self.contract
-            .validate_scope(self.specification(), scope, state)?;
+        let check = |state: &Value| {
+            if self.checks_replay {
+                self.contract
+                    .validate_scope(self.specification(), scope, state)
+            } else {
+                object(scope, state)
+            }
+        };
+        check(state)?;
         let result = catch_host(|| (self.reducer)(state, action, context))?;
-        self.contract
-            .validate_scope(self.specification(), scope, &result.state)
+        check(&result.state)
             .map_err(|err| ModelError::Host(format!("invalid {scope} reducer output: {err}")))?;
         Ok(result)
     }
+}
+
+fn object(scope: &str, state: &Value) -> Result<()> {
+    if state.is_object() {
+        return Ok(());
+    }
+    Err(ModelError::Invalid(format!(
+        "expected {scope} object state"
+    )))
 }
 
 fn catch_host<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {

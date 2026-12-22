@@ -167,3 +167,23 @@ async fn membership_revocation_removes_current_access_without_rewriting_the_past
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn import_accepts_only_the_rejections_that_the_archive_holds() -> Result<()> {
+    let c = client()?;
+    let doc = c.create_named(ph_examples::SPRINT, "Sprint").await?;
+    let key = doc.key();
+    let missing = Action::new("COMPLETE_TASK", json!({"id":"missing"}));
+    c.execute(&key, vec![missing]).await?.readable().await?;
+    let mut archive = c.export(&key).await?;
+    let stored = client()?.import_bytes(&archive.encode()?).await?;
+    assert_eq!(stored.state, c.read().require(&key).await?.state);
+    // The exporting runtime applied this action, so the states would differ.
+    archive.operations.get_mut(GLOBAL).unwrap()[0].error = None;
+    let error = client()?
+        .import_bytes(&archive.encode()?)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("MissingTask"), "{error}");
+    Ok(())
+}

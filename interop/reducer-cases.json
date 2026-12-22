@@ -1,0 +1,432 @@
+{
+  "model": "lab/reducers",
+  "rows": [
+    {
+      "name": "a normal change",
+      "type": "BUMP",
+      "input": {},
+      "expect": {
+        "error": null,
+        "hash": "RNA7nRDiqDV7x6XGV6DfNPkHPDk=",
+        "state": {
+          "site": null,
+          "count": 1,
+          "items": [],
+          "title": null
+        }
+      }
+    },
+    {
+      "name": "a missing input becomes undefined",
+      "type": "SET_TITLE",
+      "input": {},
+      "expect": {
+        "error": null,
+        "hash": "jO8m22Ef63X6Xpri05U3IdNh8Kk=",
+        "state": {
+          "site": null,
+          "count": 1,
+          "items": []
+        }
+      }
+    },
+    {
+      "name": "undefined inside a new item",
+      "type": "ADD_ITEM",
+      "input": {
+        "id": "a"
+      },
+      "expect": {
+        "error": null,
+        "hash": "r8sBEXdRqjtkEcKKWrx1ENF0Tog=",
+        "state": {
+          "site": null,
+          "count": 1,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a value that breaks the state schema",
+      "type": "CLEAR_SITE",
+      "input": {},
+      "expect": {
+        "error": null,
+        "hash": "tWgNd1hjypTAjuuxadcgEcd+byw=",
+        "state": {
+          "site": "",
+          "count": 1,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a change after a schema break",
+      "type": "BUMP",
+      "input": {},
+      "expect": {
+        "error": null,
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an error raised by the engine",
+      "type": "REMOVE_NOTE",
+      "input": {
+        "id": "zz"
+      },
+      "expect": {
+        "error": "Cannot set properties of undefined (setting 'note')",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      },
+      "engineText": true
+    },
+    {
+      "name": "an invalid input",
+      "type": "SET_TITLE",
+      "input": {
+        "title": 5
+      },
+      "expect": {
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"title\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "TypeError",
+      "type": "FAIL",
+      "input": {
+        "kind": "type"
+      },
+      "expect": {
+        "error": "wrong type",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "RangeError",
+      "type": "FAIL",
+      "input": {
+        "kind": "range"
+      },
+      "expect": {
+        "error": "out of range",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an Error subclass",
+      "type": "FAIL",
+      "input": {
+        "kind": "custom"
+      },
+      "expect": {
+        "error": "custom failure",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a plain Error",
+      "type": "FAIL",
+      "input": {
+        "kind": "plain"
+      },
+      "expect": {
+        "error": "plain failure",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an Error without a message",
+      "type": "FAIL",
+      "input": {
+        "kind": "empty"
+      },
+      "expect": {
+        "error": null,
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a declared error",
+      "type": "FAIL",
+      "input": {
+        "kind": "declared"
+      },
+      "expect": {
+        "error": "declared",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a string",
+      "type": "FAIL",
+      "input": {
+        "kind": "string"
+      },
+      "expect": {
+        "error": "only text",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "null",
+      "type": "FAIL",
+      "input": {
+        "kind": "null"
+      },
+      "expect": {
+        "error": "Action failed",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "undefined",
+      "type": "FAIL",
+      "input": {
+        "kind": "undefined"
+      },
+      "expect": {
+        "error": "Action failed",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an object that is not an Error",
+      "type": "FAIL",
+      "input": {
+        "kind": "object"
+      },
+      "expect": {
+        "error": "Action failed",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "values that JSON changes or drops",
+      "type": "SCATTER",
+      "input": {},
+      "expect": {
+        "error": null,
+        "hash": "OohBfkKMjoHa+AUpQBwzMQsr15E=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a change after those values",
+      "type": "SET_TITLE",
+      "input": {
+        "title": "later"
+      },
+      "expect": {
+        "error": null,
+        "hash": "/jYDlt8kTIi5W0La2UqQBO9Babc=",
+        "state": {
+          "site": "",
+          "count": 2,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [
+            {
+              "id": "a"
+            }
+          ],
+          "title": "later"
+        }
+      }
+    },
+    {
+      "name": "division by zero",
+      "type": "DIVIDE",
+      "input": {
+        "by": 0
+      },
+      "expect": {
+        "error": null,
+        "hash": "RtzcCFaSOiEUj96yTQ8iMRwMJtE=",
+        "state": {
+          "site": "",
+          "count": null,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [
+            {
+              "id": "a"
+            }
+          ],
+          "title": "later"
+        }
+      }
+    },
+    {
+      "name": "a change after NaN",
+      "type": "SET_TITLE",
+      "input": {
+        "title": "last"
+      },
+      "expect": {
+        "error": null,
+        "hash": "k2sENdUxK5E6M/7cl1vsP02LCLY=",
+        "state": {
+          "site": "",
+          "count": null,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [
+            {
+              "id": "a"
+            }
+          ],
+          "title": "last"
+        }
+      }
+    }
+  ]
+}

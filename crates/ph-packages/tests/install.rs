@@ -299,3 +299,34 @@ fn approved_node_factories_receive_their_declared_configuration() {
         Err(ModelError::Invalid(_))
     ));
 }
+
+#[test]
+fn a_stopped_model_never_restarts_from_changed_files() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let mut manifest = approved_node(dir.path());
+    let source = String::from_utf8(SPRINT.to_vec())
+        .unwrap()
+        .replace("state.goal = input.goal;", "process.exit(3);");
+    assert!(source.contains("process.exit(3)"));
+    let path = dir.path().join("sprint.ts");
+    fs::write(&path, &source).unwrap();
+    manifest.artifacts[0].sha256 = sha256(source.as_bytes());
+    let mut registry = Registry::new();
+    install(&mut registry, &save(dir.path(), &manifest)).unwrap();
+    let model = registry.latest("lab/sprint").unwrap();
+    let send = |kind: &str, input: Value| {
+        let action = json!({"id":"a","scope":"global","type":kind,"input":input});
+        model.reduce(model.initial("global"), &action, &Value::Null)
+    };
+    let rename = || send("RENAME_SPRINT", json!({"name":"Next"}));
+    send("SET_GOAL", json!({"goal":"stop"})).unwrap_err();
+    assert_eq!(rename().unwrap().state["name"], "Next");
+    send("SET_GOAL", json!({"goal":"stop"})).unwrap_err();
+    fs::write(&path, format!("{source}\n")).unwrap();
+    let error = rename().unwrap_err();
+    assert!(matches!(error, ModelError::Unavailable(_)), "{error:?}");
+    assert!(model.unavailable().is_none(), "one failure is not reported");
+    fs::write(&path, &source).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(rename().unwrap().state["name"], "Next");
+}

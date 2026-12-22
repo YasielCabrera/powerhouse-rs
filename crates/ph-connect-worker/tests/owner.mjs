@@ -4,6 +4,7 @@ import init, {
 import { ReactorHost } from "../js/host.mjs";
 import { ProfilePorts } from "../js/profile.mjs";
 import { Sprint } from "../../../interop/sprint.ts";
+import { Reducers } from "../../../interop/reducers.ts";
 import { labDrive } from "../../../interop/drive.ts";
 import {
   processorFactory,
@@ -25,7 +26,7 @@ const host = new ReactorHost({
   portInterval: 100,
   packages: ["sprint"],
   catalog: {
-    sprint: { load: async () => ({ Sprint, labDrive }) },
+    sprint: { load: async () => ({ Sprint, labDrive, Reducers }) },
     guest: {
       load: async () => ({
         guest: loadRustModels(

@@ -4,7 +4,7 @@ use super::*;
 use js_sys::Function;
 use p256::{ecdsa::SigningKey, pkcs8::DecodePrivateKey};
 use ph_identity::{AppKey, IssuedCredentials, verify_credential};
-use ph_model::{DomainError, ModelError};
+use ph_model::ModelError;
 use ph_sdk::{CancellationToken, Event, Reactor, Registry};
 use ph_signing::{Identity, User};
 use ph_store_browser::{BrowserStore, PGlite};
@@ -22,25 +22,8 @@ extern "C" {
 fn invoke(host: u32, request: Value) -> ph_model::Result<Value> {
     let reply =
         call_guest(host, &request.to_string()).map_err(|e| ModelError::Host(format!("{e:?}")))?;
-    let mut value: Value =
-        serde_json::from_str(&reply).map_err(|e| ModelError::Host(e.to_string()))?;
-    if let Some(error) = value.get("error") {
-        let message = error["message"]
-            .as_str()
-            .unwrap_or("browser model error")
-            .to_owned();
-        return Err(match error["kind"].as_str() {
-            Some("domain") => {
-                DomainError::new(error["code"].as_str().unwrap_or(""), message).into()
-            }
-            Some("invalid") => ModelError::Invalid(message),
-            _ => ModelError::Host(message),
-        });
-    }
-    value
-        .get_mut("value")
-        .map(Value::take)
-        .ok_or_else(|| ModelError::Host("invalid browser model response".into()))
+    let reply = serde_json::from_str(&reply).map_err(|e| ModelError::Host(e.to_string()))?;
+    ph_model_js::decode_reply(reply)
 }
 fn registry(input: &str, document_drive: bool) -> Result<Registry> {
     let mut registry = Registry::new();
