@@ -292,6 +292,7 @@ if (profiles.has("interop")) {
     "drive-links.mjs",
     "protected.mjs",
     "deployment.mjs",
+    "host-stop.mjs",
     "renown.mjs",
     "renown-directory.mjs",
     "licensed.mjs",
