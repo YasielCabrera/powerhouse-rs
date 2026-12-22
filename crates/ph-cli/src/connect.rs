@@ -167,6 +167,11 @@ impl Command {
                 ensure!(!output.try_exists()?, "output file already exists");
                 let sdk = sdk_root(sdk)?;
                 let project = dunce::canonicalize(project).context("missing Connect project")?;
+                // Refuse a setting that this port lacks before the slow part.
+                let config = settings
+                    .clone()
+                    .unwrap_or_else(|| project.join("powerhouse.config.json"));
+                let (public, replay) = public_settings(&config)?;
                 let kit = shell
                     .as_ref()
                     .map(|p| Shell::open(p, shell_sha256.as_deref())?.materialize())
@@ -205,12 +210,6 @@ impl Command {
                         .status()?;
                     ensure!(result.success(), "platform model build failed");
                 }
-                let settings = dunce::canonicalize(
-                    settings
-                        .clone()
-                        .unwrap_or_else(|| project.join("powerhouse.config.json")),
-                )
-                .context("missing public Connect config")?;
                 let tmp = tempfile::tempdir()?;
                 let mut packages = Vec::new();
                 let mut notices = Notices::default();
@@ -238,22 +237,6 @@ impl Command {
                     let name = path.file_name().context("Wasm file name")?;
                     notices.prebuilt(&name.to_string_lossy());
                 }
-                // Materialize all five booleans before the TS config builder can
-                // insert its own defaults. The UI, Wasm owner and inventory all
-                // consume this single normalization.
-                let mut public: Value = serde_json::from_slice(&std::fs::read(&settings)?)?;
-                let connect = public
-                    .get_mut("connect")
-                    .and_then(Value::as_object_mut)
-                    .context("missing Connect settings")?;
-                let mut protocol = connect
-                    .get("reactor")
-                    .map(|v| serde_json::from_value::<ph_sdk::Protocol>(v.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let replay = protocol.resolve()?;
-                protocol.feature_flags = Some(replay.into());
-                connect.insert("reactor".into(), json!(protocol));
                 let settings = inputs.path().join("settings.json");
                 std::fs::write(&settings, serde_json::to_vec(&public)?)?;
                 let approval =
@@ -284,6 +267,30 @@ impl Command {
             }
         })
     }
+}
+
+/// Materialize all five booleans before the TS config builder can insert its
+/// own defaults. The UI, Wasm owner and inventory all consume this single
+/// normalization.
+fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
+    let data = std::fs::read(path)
+        .with_context(|| format!("missing public Connect config {}", path.display()))?;
+    let mut public: Value = serde_json::from_slice(&data)?;
+    let connect = public
+        .get_mut("connect")
+        .and_then(Value::as_object_mut)
+        .context("missing Connect settings")?;
+    let refused = || format!("{} has a connect.reactor setting to change", path.display());
+    let mut protocol = connect
+        .get("reactor")
+        .map(|v| serde_json::from_value::<ph_sdk::Protocol>(v.clone()))
+        .transpose()
+        .with_context(refused)?
+        .unwrap_or_default();
+    let replay = protocol.resolve().with_context(refused)?;
+    protocol.feature_flags = Some(replay.into());
+    connect.insert("reactor".into(), json!(protocol));
+    Ok((public, replay))
 }
 
 fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
@@ -330,6 +337,39 @@ fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_build_names_the_protocol_setting_that_this_port_lacks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("powerhouse.config.json");
+        for (key, value, supported) in [
+            ("createSignaturePolicy", "legacy", "v2-required"),
+            ("unsupportedStoredDocuments", "read-only", "refuse"),
+        ] {
+            for (value, accepted) in [(value, false), (supported, true)] {
+                let config = json!({"connect":{"reactor":{key:value}}});
+                std::fs::write(&path, config.to_string())?;
+                // No compiler and no shell can run with this SDK path.
+                let build = Command::Build {
+                    project: tmp.path().into(),
+                    output: tmp.path().join("site.zip"),
+                    sdk: Some(tmp.path().into()),
+                    settings: None,
+                    source: None,
+                    shell: None,
+                    shell_sha256: None,
+                    no_build: true,
+                    wasm: vec![],
+                };
+                let text = format!("{:#}", build.run(&[]).unwrap_err());
+                let named = text.contains("connect.reactor")
+                    && text.contains(key)
+                    && text.contains(supported);
+                assert_eq!(named, !accepted, "{text}");
+                assert_eq!(public_settings(&path).is_ok(), accepted);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn equal_crate_names_in_different_projects_never_share_a_guest() -> Result<()> {
         let tmp = tempfile::tempdir()?;
