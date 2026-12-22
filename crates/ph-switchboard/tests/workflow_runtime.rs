@@ -202,5 +202,43 @@ async fn editor_contract_gates_secrets_samples_waitpoints_and_run_history() -> R
     sb.stop().await?;
     Ok(())
 }
+#[tokio::test]
+async fn an_administrator_cancels_a_run_of_a_removed_workflow() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let mut cfg = configuration(base.path())?;
+    let endpoint = |sb: &Switchboard, token: &str| Endpoint {
+        url: format!("{}/graphql/workflow-runtime", sb.url()),
+        token: token.into(),
+        http: reqwest::Client::new(),
+    };
+    let admin = identity(&cfg, A)?;
+    let other = identity(&cfg, "0x000000000000000000000000000000000000afcc")?;
+    let sb = Switchboard::start(cfg.clone()).await?;
+    let fire = r#"mutation{workflowRuntime{fire(workflowId:"qa",payload:{name:"candidate"}){status runId}}}"#;
+    let fired = endpoint(&sb, &admin).call(fire, json!({})).await?;
+    assert_eq!(fired["fire"]["status"], "WAITING");
+    let id = json!({"id":fired["fire"]["runId"]});
+    sb.stop().await?;
+
+    // Also without any other workflow.
+    cfg.workflows.clear();
+    let sb = Switchboard::start(cfg).await?;
+    let a = endpoint(&sb, &admin);
+    let list = r#"query($id:String!){workflowRuntime{run(id:$id){status}
+        waitingRuns(driveId:"work"){id} runs(workflowId:"qa"){id}}}"#;
+    let cancel = "mutation($id:String!){workflowRuntime{cancelRun(runId:$id){status}}}";
+    let seen = a.call(list, id.clone()).await?;
+    assert_eq!(seen["run"]["status"], "WAITING");
+    assert_eq!(seen["waitingRuns"][0]["id"], id["id"]);
+    assert_eq!(seen["runs"][0]["id"], id["id"]);
+    let stranger = endpoint(&sb, &other);
+    stranger.deny(list, id.clone()).await?;
+    stranger.deny(cancel, id.clone()).await?;
+    a.deny(fire, json!({})).await?;
+    let done = a.call(cancel, id.clone()).await?;
+    assert_eq!(done["cancelRun"]["status"], "CANCELLED");
+    sb.stop().await?;
+    Ok(())
+}
 #[path = "workflow_runtime/oauth.rs"]
 mod oauth;

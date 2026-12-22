@@ -139,7 +139,8 @@ impl Services<'_> {
     pub async fn create_waitpoint(&self, wait: WaitRequest) -> Result<CreatedWaitpoint> {
         let (run, step) = self.step.context("only a workflow step can wait")?;
         ensure!(run.test_step.is_none(), "a step test can't wait");
-        let flow = self.engine.workflow(self.flow)?;
+        let flow = self.engine.pinned(run).await?;
+        let flow = flow.context("the definition of this run is missing")?;
         let now = self.engine.store.now_ms().await?;
         let limit = flow
             .policy
@@ -255,6 +256,8 @@ impl Engine {
     /// Use a resume link. Safe to repeat: the first delivery wins.
     pub async fn answer(&self, token: &str, payload: Value) -> Result<Answer> {
         match self.link_for_token(token).await? {
+            // Nothing would act on an answer that such a run took.
+            Some(row) if !self.can_continue(&row.link.run).await? => Ok(Answer::Gone),
             Some(row) => {
                 self.answer_waitpoint(&row.link.run, &row.link.waitpoint, payload)
                     .await

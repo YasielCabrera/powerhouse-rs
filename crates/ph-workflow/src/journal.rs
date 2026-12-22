@@ -2,6 +2,7 @@
 use crate::{
     Answer, Concurrency, Engine, Journal, OnFailure, Parent, Result, Run, Status, Value, WaitKind,
     Workflow, digest, json,
+    definitions::DEFINITIONS,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
 };
 use anyhow::{Context, bail, ensure};
@@ -9,21 +10,25 @@ use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-const POOL: &str = "workflow.scheduler";
+pub(crate) const POOL: &str = "workflow.scheduler";
 pub(crate) const RUNS: &str = "workflow.runs";
 const CLAIMS: &str = "workflow.claims";
 const CANCEL: &str = "workflow.cancel";
 pub(crate) const QUEUE_FULL: &str = "too many runs of this workflow are queued";
 
 #[derive(Default, Serialize, Deserialize)]
-struct Pool {
+pub(crate) struct Pool {
     pending: Vec<(String, String)>,
     active: BTreeMap<String, String>,
-    waiting: BTreeMap<String, Option<u64>>,
+    pub waiting: BTreeMap<String, Option<u64>>,
     parked: BTreeSet<String>,
 }
 impl Pool {
-    fn remove(&mut self, id: &str) {
+    pub fn unfinished(&self) -> impl Iterator<Item = &String> {
+        let pending = self.pending.iter().map(|(id, _)| id);
+        pending.chain(self.active.keys()).chain(self.waiting.keys())
+    }
+    pub fn remove(&mut self, id: &str) {
         self.active.remove(id);
         self.pending.retain(|(k, _)| k != id);
         self.waiting.remove(id);
@@ -81,7 +86,7 @@ impl Engine {
         }
         self.discard_samples(flow, document).await
     }
-    async fn pool(&self) -> Result<(u64, Pool)> {
+    pub(crate) async fn pool(&self) -> Result<(u64, Pool)> {
         let row = self.store.get(POOL, "slots").await?;
         Ok((
             row.revision,
@@ -183,6 +188,7 @@ impl Engine {
         );
         let flow = self.workflow(id)?;
         let claim = digest(&(id, delivery))?;
+        let version = digest(flow)?;
         let now = self.store.now_ms().await?;
         let run_id = Uuid::now_v7().to_string();
         let policy = &flow.policy;
@@ -250,7 +256,7 @@ impl Engine {
                     "manual"
                 }
                 .into(),
-                revision: digest(flow)?,
+                revision: version.clone(),
                 status: if refused.is_some() {
                     Status::Cancelled
                 } else {
@@ -279,6 +285,13 @@ impl Engine {
                 Journal::new(run.clone(), claim.clone(), &flow.definition)?
             };
             let mut b = Commit::default();
+            if refused.is_none() {
+                let stored = self.store.get(DEFINITIONS, &version).await?;
+                b.guard(DEFINITIONS, &version, stored.revision);
+                if stored.value.is_none() {
+                    b.put(DEFINITIONS, &version, serde_json::to_value(flow)?);
+                }
+            }
             b.guard(POOL, "slots", revision)
                 .guard(CLAIMS, &claim, prior.revision)
                 .guard(RUNS, &run_id, 0)
@@ -314,6 +327,10 @@ impl Engine {
         Ok(())
     }
     pub async fn resume(&self, id: &str, waitpoint: &str, payload: Value) -> Result<Run> {
+        ensure!(
+            self.can_continue(id).await?,
+            "this run cannot continue, because its workflow changed or was removed. Cancel the run"
+        );
         if self.link(id, waitpoint).await?.is_some() {
             return match self.answer_waitpoint(id, waitpoint, payload).await? {
                 Answer::Resumed { run, .. } => Ok(*run),

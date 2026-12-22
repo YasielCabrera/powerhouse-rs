@@ -3,7 +3,7 @@
 //! items a hook returns are committed together with the values it stored, so a
 //! crash neither loses an item nor starts it twice.
 use crate::{
-    CORE, Engine, Failure, Parent, Result, Run, Schedule, Secret, Services, Trigger, Value, digest,
+    CORE, Definition, Engine, Failure, Parent, Result, Run, Schedule, Secret, Services, Trigger, Value, Workflow, digest,
     engine::pause,
     json,
     links::random_token,
@@ -74,7 +74,8 @@ struct Delivery {
 struct Hook<'a> {
     task: &'a str,
     payload: Value,
-    run: Option<&'a str>,
+    /// The run that starts, and the definition it keeps to.
+    run: Option<(&'a str, &'a Definition)>,
     token: Option<&'a str>,
 }
 /// Pieces such as Catch Webhook hand on the whole request. What proved the
@@ -144,7 +145,10 @@ impl Engine {
     }
     /// The trigger of a workflow that a piece hook serves.
     pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(&Trigger, &Block)> {
-        let t = self.flows.get(flow)?.definition.trigger.as_ref()?;
+        self.piece_trigger_of(&self.flows.get(flow)?.definition)
+    }
+    fn piece_trigger_of<'a>(&'a self, d: &'a Definition) -> Option<(&'a Trigger, &'a Block)> {
+        let t = d.trigger.as_ref()?;
         if t.piece_name == CORE || crate::events::kind(t) {
             return None;
         }
@@ -213,10 +217,15 @@ impl Engine {
             access: None,
         };
         let mut variables = json!({});
-        if let Some(flow) = self.flows.get(flow) {
-            for v in &flow.definition.variables {
-                variables[&v.key] = v.value.clone();
-            }
+        let installed = || self.flows.get(flow).map(|flow| &flow.definition);
+        for v in hook
+            .run
+            .map(|(_, definition)| definition)
+            .or_else(installed)
+            .into_iter()
+            .flat_map(|definition| &definition.variables)
+        {
+            variables[&v.key] = v.value.clone();
         }
         let mut props = crate::resolve(&json!({"variables":variables}), &t.config)
             .map_err(|e| config(e.to_string()))?;
@@ -228,7 +237,7 @@ impl Engine {
         if hook.task != "onDisable" {
             crate::dynamic::check(&props, settings)?;
         }
-        let context = json!({"workflowId":flow,"runId":hook.run,"stepPath":t.id,"propsValue":props,
+        let context = json!({"workflowId":flow,"runId":hook.run.map(|(id, _)| id),"stepPath":t.id,"propsValue":props,
             "schemas":crate::dynamic::schemas(settings),
             "credential":secret.as_ref().map(Secret::expose),"payload":hook.payload,
             "webhookUrl":hook.token.and_then(|token|self.hook_url(token)),"isRepublish":false,
@@ -265,10 +274,11 @@ impl Engine {
     pub(crate) async fn start_trigger(
         &self,
         run: &Run,
+        flow: &Workflow,
         lease: &mut Lease,
     ) -> Result<std::result::Result<(), Failure>> {
         let Some((t, block)) = self
-            .piece_trigger(&run.workflow_id)
+            .piece_trigger_of(&flow.definition)
             .filter(|_| run.test_step.is_none())
         else {
             return Ok(Ok(()));
@@ -279,7 +289,7 @@ impl Engine {
         let hook = Hook {
             task: "onStart",
             payload: run.trigger.clone(),
-            run: Some(&run.id),
+            run: Some((&run.id, &flow.definition)),
             token: None,
         };
         let work = self.call_hook(&run.workflow_id, t, hook, None);

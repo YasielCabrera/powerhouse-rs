@@ -326,18 +326,6 @@ impl Engine {
         if job.entry.run.status.terminal() {
             return Ok(job.entry.run);
         }
-        let flow = self.workflow(&job.entry.run.workflow_id)?;
-        if digest(flow)? != job.entry.run.revision {
-            bail!("workflow definition changed. Reinstall the pinned revision to recover")
-        }
-        let preview = job
-            .entry
-            .run
-            .test_step
-            .as_deref()
-            .map(|s| flow.test_definition(s))
-            .transpose()?;
-        let flow = preview.as_ref().unwrap_or(flow);
         let now = self.store.now_ms().await?;
         if let Some(index) = job.entry.working {
             let step = &mut job.entry.run.steps[index];
@@ -374,6 +362,16 @@ impl Engine {
             if !wait.resume_at.is_some_and(|t| t <= now) {
                 return Ok(job.entry.run);
             }
+        }
+        // Only now, so that a run without its definition can still be cancelled.
+        let Some(mut flow) = self.runnable(&job.entry.run).await? else {
+            self.set_aside(&job.entry.run, lease).await?;
+            return Ok(job.entry.run);
+        };
+        if let Some(step) = &job.entry.run.test_step {
+            flow = flow.test_definition(step)?;
+        }
+        if job.entry.run.waiting.is_some() {
             self.resume_due(id).await?;
             job = self.read(id).await?;
         }
@@ -388,7 +386,7 @@ impl Engine {
         job.entry.run.status = Status::Running;
         self.save(&mut job, lease).await?;
         if !job.entry.started {
-            if let Err(failure) = self.start_trigger(&job.entry.run, lease).await? {
+            if let Err(failure) = self.start_trigger(&job.entry.run, &flow, lease).await? {
                 let error = format!("the trigger could not start this run: {failure}");
                 return self.finish(job, lease, Status::Failed, Some(error)).await;
             }
@@ -411,7 +409,7 @@ impl Engine {
                     .await;
             }
             let transition = self
-                .transition(&mut job, flow, previous.as_ref(), now, lease)
+                .transition(&mut job, &flow, previous.as_ref(), now, lease)
                 .await;
             match transition {
                 Ok(true) => return self.finish(job, lease, Status::Succeeded, None).await,
@@ -583,6 +581,8 @@ impl Engine {
         let step = job.entry.step(d)?;
         let record = &mut job.entry.run.steps[i];
         let block = self.block(step)?;
+        // The access of this server can have changed since the run started.
+        block.validate(&flow.id, step)?;
         ensure!(record.effect == block.effect(), "registered effect changed");
         let resumed = record.status == StepStatus::Waiting;
         if record.attempts == 0 || (resumed && job.entry.resume.is_none()) {
@@ -917,6 +917,7 @@ impl Engine {
         while jobs.join_next().await.is_some() {}
     }
     async fn retain(&self) -> Result<()> {
+        self.keep_definitions().await?;
         if let Some(days) = self.limits.retention_days.filter(|n| *n > 0) {
             let now = self.store.now_ms().await?;
             self.expire(now.saturating_sub(u64::from(days) * 86_400_000))
@@ -963,7 +964,7 @@ impl Active {
                 match result {
                     Ok(run) => {
                         self.failing.remove(&id);
-                        if matches!(run.status, Status::Pending | Status::Running) {
+                        if !run.status.terminal() {
                             self.held.insert(id);
                         }
                     }

@@ -9,6 +9,9 @@ use std::{
     },
     time::Duration,
 };
+#[allow(dead_code)]
+mod support;
+use support::{ended, until};
 
 fn step(id: &str, action: &str, config: Value) -> Value {
     let piece = if matches!(action, "work" | "external" | "read") {
@@ -313,5 +316,206 @@ async fn wait_history_restricts_approvers_reason_and_expiry() -> Result<()> {
     let expired = engine.get(&short.id).await?;
     assert_eq!(expired.status, Status::Failed);
     assert_eq!(expired.waitpoints[0].record(&expired)?["status"], "EXPIRED");
+    Ok(())
+}
+
+const DEFINITIONS: &str = "workflow.definitions";
+async fn definitions(store: &Arc<dyn Store>) -> Result<Vec<String>> {
+    let rows = store.scan(DEFINITIONS, "", None, 100).await?;
+    Ok(rows.into_iter().map(|row| row.key).collect())
+}
+/// Leave the store as a version that kept no definitions did.
+async fn forget_definitions(store: &Arc<dyn Store>) -> Result<()> {
+    let mut batch = ph_store::Commit::default();
+    for key in definitions(store).await? {
+        batch.delete(DEFINITIONS, key);
+    }
+    store.commit(batch).await?;
+    Ok(())
+}
+fn open(store: &Arc<dyn Store>, flows: &[&Workflow]) -> Result<Engine> {
+    let mut builder = Builder::new(store.clone());
+    for flow in flows {
+        builder = builder.workflow((*flow).clone())?;
+    }
+    builder.build()
+}
+/// The scheduler of an engine, as a host runs it.
+struct Scheduler(
+    ph_extensions::CancellationToken,
+    tokio::task::JoinHandle<Result<()>>,
+);
+impl Scheduler {
+    fn start(engine: &Engine) -> Self {
+        let stop = ph_extensions::CancellationToken::new();
+        let (engine, token) = (engine.clone(), stop.clone());
+        let task = tokio::spawn(async move { ph_extensions::Task::run(&engine, token).await });
+        Self(stop, task)
+    }
+    async fn stop(self) -> Result<()> {
+        self.0.cancel();
+        self.1.await?
+    }
+}
+/// An approval, then a step that shows which definition it came from.
+fn approval(result: &str, policy: Value) -> Workflow {
+    let steps = vec![
+        step("approve", "approval", json!({})),
+        step("result", "assert", json!({"value":result})),
+    ];
+    flow(steps, vec![edge("approve", "result", "next")], policy)
+}
+
+#[tokio::test]
+async fn an_approval_finishes_on_the_definition_its_run_started_with() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("jobs.db");
+    let (first, second) = (approval("old", json!({})), approval("new", json!({})));
+    let old = {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&path).await?);
+        open(&store, &[&first])?.run("flow", "a", json!({})).await?
+    };
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&path).await?);
+    let engine = open(&store, &[&second])?;
+    let new = engine.run("flow", "b", json!({})).await?;
+    assert_eq!(definitions(&store).await?.len(), 2);
+    let scheduler = Scheduler::start(&engine);
+    for (run, value) in [(&old, "old"), (&new, "new")] {
+        let wait = &run.waiting.as_ref().unwrap().waitpoint_id;
+        engine
+            .resume(&run.id, wait, json!({"approved":true}))
+            .await?;
+        let done = ended(&engine, &run.id).await?;
+        assert_eq!(done.status, Status::Succeeded, "{:?}", done.error);
+        assert_eq!(done.step("result").unwrap().output["value"], value);
+    }
+    scheduler.stop().await?;
+    // The next cleanup finds no run that needs a definition.
+    let scheduler = Scheduler::start(&engine);
+    until("the definitions to go", async || {
+        Ok(definitions(&store).await?.is_empty().then_some(()))
+    })
+    .await?;
+    scheduler.stop().await
+}
+
+#[tokio::test]
+async fn a_run_is_cancelled_after_its_workflow_changed_or_was_removed() -> Result<()> {
+    let first = approval("old", json!({}));
+    for stored in [true, false] {
+        for next in [Some(approval("new", json!({}))), None] {
+            let store = memory();
+            let engine = open(&store, &[&first])?;
+            let run = engine.run("flow", "a", json!({})).await?;
+            if !stored {
+                forget_definitions(&store).await?;
+            }
+            let engine = open(&store, &next.iter().collect::<Vec<_>>())?;
+            let scheduler = Scheduler::start(&engine);
+            if !stored || next.is_none() {
+                let wait = &run.waiting.as_ref().unwrap().waitpoint_id;
+                let refused = engine.resume(&run.id, wait, json!({"approved":true})).await;
+                assert!(refused.unwrap_err().to_string().contains("Cancel the run"));
+                assert_eq!(engine.get(&run.id).await?.status, Status::Waiting);
+            }
+            engine.cancel(&run.id).await?;
+            let done = ended(&engine, &run.id).await?;
+            assert_eq!(done.status, Status::Cancelled);
+            assert_eq!(done.waitpoints[0].resolution, Some(Resolution::Cancelled));
+            scheduler.stop().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_of_a_removed_workflow_stays_out_of_the_way() -> Result<()> {
+    let steps = vec![
+        step("pause", "delay", json!({"amount":0.05,"unit":"seconds"})),
+        step("result", "assert", json!({"value":"done"})),
+    ];
+    let delayed = flow(steps, vec![edge("pause", "result", "next")], json!({}));
+    let store = memory();
+    let engine = open(&store, &[&delayed])?;
+    let waiting = engine.run("flow", "a", json!({})).await?;
+    assert_eq!(waiting.status, Status::Waiting);
+    let pending = engine.fire("flow", "b", json!({})).await?;
+    let due = waiting.waiting.unwrap().resume_at.unwrap();
+    until("the delay to end", async || {
+        Ok((store.now_ms().await? > due).then_some(()))
+    })
+    .await?;
+    let without = open(&store, &[])?;
+    assert_eq!(without.tick().await?, 2);
+    // The scheduler does not come back to them all the time.
+    assert_eq!(without.tick().await?, 0);
+    for id in [&waiting.id, &pending.id] {
+        assert!(!without.get(id).await?.status.terminal());
+    }
+    // Installed again, the workflow goes on.
+    let done = engine.drive(&waiting.id).await?;
+    assert_eq!(done.status, Status::Succeeded, "{:?}", done.error);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_queue_goes_on_after_an_edit() -> Result<()> {
+    let queue = json!({"concurrency":"QUEUE"});
+    let first = approval("old", queue.clone());
+    let mut second = flow(
+        vec![step("result", "assert", json!({"value":"new"}))],
+        vec![],
+        queue,
+    );
+    for stored in [true, false] {
+        let store = memory();
+        let engine = open(&store, &[&first])?;
+        let waiting = engine.run("flow", "waiting", json!({})).await?;
+        let queued = engine.fire("flow", "queued", json!({})).await?;
+        if !stored {
+            forget_definitions(&store).await?;
+        }
+        let engine = open(&store, &[&second])?;
+        let scheduler = Scheduler::start(&engine);
+        let next = engine.fire("flow", "next", json!({})).await?;
+        let done = ended(&engine, &next.id).await?;
+        assert_eq!(done.status, Status::Succeeded, "{:?}", done.error);
+        assert_eq!(engine.get(&waiting.id).await?.status, Status::Waiting);
+        let queued_now = engine.get(&queued.id).await?;
+        if stored {
+            assert_eq!(queued_now.status, Status::Waiting);
+        } else {
+            assert_eq!(queued_now.status, Status::Pending);
+            engine.cancel(&queued.id).await?;
+            let done = ended(&engine, &queued.id).await?;
+            assert_eq!(done.status, Status::Cancelled);
+        }
+        scheduler.stop().await?;
+        second.definition.name = Some("Renamed".into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_of_an_earlier_version_continues_and_then_keeps_its_definition() -> Result<()> {
+    let store = memory();
+    let first = approval("old", json!({}));
+    let run = open(&store, &[&first])?
+        .run("flow", "a", json!({}))
+        .await?;
+    forget_definitions(&store).await?;
+    let scheduler = Scheduler::start(&open(&store, &[&first])?);
+    until("the definition to be stored", async || {
+        Ok((definitions(&store).await?.len() == 1).then_some(()))
+    })
+    .await?;
+    scheduler.stop().await?;
+    let engine = open(&store, &[&approval("new", json!({}))])?;
+    let wait = &run.waiting.as_ref().unwrap().waitpoint_id;
+    engine
+        .resume(&run.id, wait, json!({"approved":true}))
+        .await?;
+    let done = engine.drive(&run.id).await?;
+    assert_eq!(done.step("result").unwrap().output["value"], "old");
     Ok(())
 }

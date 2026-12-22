@@ -2,11 +2,12 @@
 mod catalog;
 mod editor;
 mod runs;
-use crate::{Engine, Result, Value, async_trait, json};
+use crate::{Engine, Result, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;
 use ph_api::{FieldRequest, RequestContext, Subgraph};
 use ph_secrets::{SecretStat, Vault};
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
@@ -49,8 +50,13 @@ impl RuntimeGraph {
         self.engine.flows.contains_key(id) && ctx.can_read(id)
     }
     fn write(&self, ctx: &RequestContext, id: &str) -> Result<()> {
+        ensure!(self.engine.flows.contains_key(id), "FORBIDDEN");
+        self.write_run(ctx, id)
+    }
+    /// For the runs of a workflow, which outlive it.
+    fn write_run(&self, ctx: &RequestContext, workflow: &str) -> Result<()> {
         ensure!(
-            self.read(ctx, id) && ctx.can_change(id, "EXECUTE_WORKFLOW"),
+            ctx.can_read(workflow) && ctx.can_change(workflow, "EXECUTE_WORKFLOW"),
             "FORBIDDEN"
         );
         Ok(())
@@ -161,6 +167,12 @@ impl Subgraph for RuntimeGraph {
             return self.secrets(ctx, field, a).await;
         }
         ensure!(ctx.is_operator()?, "FORBIDDEN");
+        if matches!(field, "runs" | "runsPage" | "run" | "waitingRuns") {
+            if let Some(id) = a["workflowId"].as_str() {
+                ensure!(ctx.can_read(id), "workflow not available");
+            }
+            return self.runs(ctx, field, a).await;
+        }
         if let Some(id) = a["workflowId"].as_str() {
             ensure!(self.read(ctx, id), "workflow not available");
             if let Some(drive) = a["driveId"].as_str() {
@@ -175,7 +187,6 @@ impl Subgraph for RuntimeGraph {
         Ok(match field {
             "host" => json!({"label":self.hostname,"id":format!("switchboard@{}",self.hostname)}),
             "reactorAccessDenial" => self.access_denial(workflow()?)?,
-            "runs" | "runsPage" | "run" | "waitingRuns" => self.runs(ctx, field, a).await?,
             "fire" => {
                 let id = workflow()?;
                 self.write(ctx, id)?;
@@ -195,12 +206,21 @@ impl Subgraph for RuntimeGraph {
             "cancelRun" => {
                 let id = run()?;
                 let state = self.engine.get(id).await?;
-                self.write(ctx, &state.workflow_id)?;
+                self.write_run(ctx, &state.workflow_id)?;
                 if state.status.terminal() {
                     return Ok(Value::Null);
                 }
                 self.engine.cancel(id).await?;
-                self.engine.drive(id).await?.runtime_record()?
+                // The scheduler can hold the run at this moment.
+                let end = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut state = self.engine.drive(id).await?;
+                while matches!(state.status, Status::Pending | Status::Waiting)
+                    && tokio::time::Instant::now() < end
+                {
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                    state = self.engine.drive(id).await?;
+                }
+                state.runtime_record()?
             }
             "triggerStates" | "webhookEndpoint" | "pollNow" | "testTrigger"
             | "cancelTriggerTest" | "testStep" => self.editor(ctx, field, a).await?,
