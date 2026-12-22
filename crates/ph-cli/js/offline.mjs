@@ -114,7 +114,8 @@ function installOffline(result, candidates) {
     // No arguments come from a manifest. On Windows npm is an npm.cmd shim.
     execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", args, {
       cwd: dir,
-      timeout: 90000,
+      // Windows needs minutes to write the many small files of a large tree.
+      timeout: 600000,
       shell: process.platform === "win32",
       env: {
         ...process.env,

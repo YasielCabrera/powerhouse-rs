@@ -100,7 +100,11 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
             Service::filesystem(runtime.reactor().clone(), temp.path().join("attachments"))?;
         for h in &files {
             source.copy_object_to(h, &destination).await?;
-            fs::File::open(blob(temp.path(), &h.hash))?.sync_all()?;
+            // Windows only flushes files that are open for writing.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(blob(temp.path(), &h.hash))?
+                .sync_all()?;
         }
     }
     write(

@@ -19,7 +19,7 @@ fn staged() -> Result<(Application, PathBuf, u16, bool)> {
         option_env!("PH_DESKTOP_BUNDLE").context("ph-stack requires ph-rs build --tauri")?,
     )?;
     app.validate()?;
-    let root = env::current_dir()?.canonicalize()?;
+    let root = dunce::canonicalize(env::current_dir()?)?;
     for (name, digest) in &app.resources {
         let path = root.join(name);
         ensure!(

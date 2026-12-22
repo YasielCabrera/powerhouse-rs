@@ -80,7 +80,7 @@ enum Command {
     /// Open a host's Connect interface in a native window.
     Dev(host::Dev),
     /// Package a desktop host, its site and optional local services.
-    Build(host::Build),
+    Build(Box<host::Build>),
     /// List v2 project run records, including TypeScript hosts.
     Ps(host::Control),
     /// Ask an active Rust host to drain and quit.

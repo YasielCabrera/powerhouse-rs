@@ -152,6 +152,12 @@ impl Connection {
             approved = Some(package.approved_paths());
             cwd = package.directory();
         }
+        let approved = approved.as_ref().map(|paths| {
+            paths
+                .iter()
+                .map(|p| dunce::simplified(p))
+                .collect::<Vec<_>>()
+        });
         ensure!(
             (1024..=256 * 1024 * 1024).contains(&options.max_frame_bytes) && options.heap_mb >= 16,
             "invalid resource limit"
@@ -183,9 +189,9 @@ impl Connection {
             )
         };
         let mut child = Command::new(&options.node)
-            .current_dir(cwd)
+            .current_dir(dunce::simplified(cwd))
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(ph_model_js::inherited_environment())
             .envs(&options.environment)
             .args([
                 "--input-type=module",
@@ -255,7 +261,7 @@ impl Node {
         setup: Option<ph_api::Host>,
     ) -> Result<Self> {
         let (session, description) = tokio::time::timeout(
-            options.timeout,
+            options.startup_timeout,
             Connection::start(&entry, &options, setup.as_ref()),
         )
         .await
@@ -342,7 +348,17 @@ impl Node {
         );
         Ok(worker)
     }
+    /// The running worker, or a new one. A start imports the package again, so
+    /// it has the startup deadline and not the deadline of the waiting call.
     async fn connection(&self) -> Result<Arc<Connection>> {
+        tokio::select! {
+            result = tokio::time::timeout(self.0.options.startup_timeout, self.connect()) => {
+                result.context("extension startup deadline")?
+            }
+            _ = self.0.closing.cancelled() => bail!("extension has retired"),
+        }
+    }
+    async fn connect(&self) -> Result<Arc<Connection>> {
         let mut live = self.0.live.lock().await;
         ensure!(!self.0.closing.is_cancelled(), "extension has retired");
         if let Some(connection) = live.as_ref().filter(|c| c.alive()) {
@@ -360,9 +376,7 @@ impl Node {
     }
     /// Start the process if it does not run.
     pub(crate) async fn start(&self) -> Result<()> {
-        tokio::time::timeout(self.0.options.timeout, self.connection())
-            .await
-            .context("extension startup deadline")??;
+        self.connection().await?;
         Ok(())
     }
     pub(crate) fn timeout(&self) -> Duration {
@@ -411,8 +425,8 @@ impl Node {
         scope: Scope<'_>,
         timeout: Duration,
     ) -> Result<Value> {
+        let worker = self.connection().await?;
         tokio::time::timeout(timeout, async {
-            let worker = self.connection().await?;
             tokio::select! {
                 result=worker.exchange_in(request,scope)=>result,
                 _=self.0.closing.cancelled()=>bail!("extension has retired"),
@@ -431,9 +445,7 @@ impl Node {
         feeds: &Listeners,
     ) -> Result<Value> {
         let timeout = self.0.options.timeout;
-        let worker = tokio::time::timeout(timeout, self.connection())
-            .await
-            .context("extension unavailable")??;
+        let worker = self.connection().await?;
         let heartbeat = async {
             loop {
                 tokio::time::sleep(timeout.min(Duration::from_secs(2))).await;

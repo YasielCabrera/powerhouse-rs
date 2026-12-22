@@ -14,7 +14,13 @@ pub use quickjs::{QuickJsOptions, load_bundle};
 use host::{Engine, Host};
 use ph_model::{Model, ModelError, Registry, Result, Transition, Value, json};
 use serde::Deserialize;
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use worker::Worker;
 
 #[derive(Clone, Debug)]
@@ -22,12 +28,17 @@ pub struct NodeOptions {
     /// Resolution root for relative paths, npm exports and document-model.
     pub project_root: PathBuf,
     pub node: OsString,
-    /// Per call, including the initial import and inspection.
+    /// The import and inspection of a module, before its first call. The first
+    /// import reads every dependency from disk. With a cold file cache and a
+    /// virus scanner that can take much longer than any call.
+    pub startup_timeout: Duration,
+    /// Each call after the import.
     pub timeout: Duration,
     pub max_frame_bytes: usize,
     pub heap_mb: u32,
     pub inherit_stderr: bool,
     /// Explicit application-approved environment in addition to PATH.
+    /// On Windows a worker also receives SystemRoot.
     pub environment: BTreeMap<OsString, OsString>,
     /// When supplied, local module imports must be in this list. Installed
     /// node_modules are still trusted. This check is not a filesystem sandbox.
@@ -57,6 +68,7 @@ impl Default for NodeOptions {
         Self {
             project_root: ".".into(),
             node: "node".into(),
+            startup_timeout: Duration::from_secs(120),
             timeout: Duration::from_secs(10),
             max_frame_bytes: 16 * 1024 * 1024,
             heap_mb: 256,
@@ -66,6 +78,20 @@ impl Default for NodeOptions {
             recheck: None,
         }
     }
+}
+
+/// The host variables that a worker inherits. Everything else, including the
+/// secrets of a server, needs an explicit entry in `NodeOptions::environment`.
+/// Windows cannot load its random number and socket libraries without SystemRoot.
+pub fn inherited_environment() -> impl Iterator<Item = (&'static str, OsString)> {
+    let names: &[&str] = if cfg!(windows) {
+        &["PATH", "SystemRoot"]
+    } else {
+        &["PATH"]
+    };
+    names
+        .iter()
+        .filter_map(|name| Some((*name, std::env::var_os(name)?)))
 }
 
 /// Public exports of the exact entrypoint. Array lengths help discover grouped exports.
@@ -84,11 +110,16 @@ struct Descriptor {
 }
 
 impl NodeOptions {
+    fn sources(&self) -> Option<Vec<&Path>> {
+        let sources = self.approved_sources.as_ref()?;
+        Some(sources.iter().map(|path| dunce::simplified(path)).collect())
+    }
+
     pub fn inspect(&self, specifier: &str) -> Result<Vec<Export>> {
         let mut worker = Worker::start(self)?;
-        let response = worker.call(json!({
+        let response = worker.open(json!({
             "method":"inspect", "specifier":specifier,
-            "approvedSources":self.approved_sources
+            "approvedSources":self.sources()
         }))?;
         serde_json::from_value(response)
             .map_err(|e| ModelError::Host(format!("invalid export listing: {e}")))
@@ -112,12 +143,12 @@ impl NodeOptions {
         }
         let request = json!({
             "method": "open", "specifier": specifier, "export": export,
-            "args":args, "approvedSources":self.approved_sources
+            "args":args, "approvedSources":self.sources()
         });
         let options = self.clone();
         let start = move || {
             let mut worker = Worker::start(&options)?;
-            let models = worker.call(request.clone())?;
+            let models = worker.open(request.clone())?;
             Ok((worker, models))
         };
         let recheck = self.recheck.clone();

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+dunce = "1"
 ph-host={path="../ph-host"}
 ph-registry = { path = "../ph-registry" }
 ph-connect={path="../ph-connect"}

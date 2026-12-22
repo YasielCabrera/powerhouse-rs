@@ -6,6 +6,7 @@ default-run = "ph-window"
 publish.workspace = true
 
 [dependencies]
+dunce = "1"
 anyhow.workspace = true
 ph-identity = {path="../ph-identity"}
 serde_json.workspace = true

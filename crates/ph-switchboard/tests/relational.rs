@@ -42,7 +42,6 @@ async fn standalone_package_can_create_a_namespaced_table_at_setup() -> Result<(
     let (_tmp, cfg) = package(json!({"database":"memory"}), false)?;
     let mut builder = Builder::new(cfg);
     builder.javascript.inherit_stderr = true;
-    builder.javascript.timeout = Duration::from_secs(30);
     let app = builder.prepare().await?;
     ensure!(app.api.routes().iter().any(|r| r.ends_with("goals")));
     app.close().await

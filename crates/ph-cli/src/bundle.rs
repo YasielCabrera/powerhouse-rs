@@ -211,7 +211,7 @@ fn icons(dir: &Path, path: Option<&Path>) -> Result<Vec<PathBuf>> {
 
 fn package(packager: &Path, work: &Path, config: &Value) -> Result<()> {
     let command = if packager.components().count() > 1 {
-        packager.canonicalize()?
+        dunce::canonicalize(packager)?
     } else {
         packager.to_path_buf()
     };
@@ -335,7 +335,7 @@ impl Options {
         no_examples: bool,
         shell: Option<&Shell>,
     ) -> Result<Value> {
-        let project = self.project.canonicalize()?;
+        let project = dunce::canonicalize(&self.project)?;
         let (mut settings, pkg) = metadata(&project, self.locked)?;
         ensure!(
             (settings.binary == "ph-window") == self.connect.is_some(),
@@ -361,10 +361,9 @@ impl Options {
         let stage = tempfile::tempdir_in(parent)?;
         // Print physical launch paths. The macOS resource resolver refuses
         // symlinked executable paths, including paths under the /var alias.
-        let output = parent
-            .canonicalize()?
-            .join(output.file_name().context("missing output name")?);
-        let work = stage.path().canonicalize()?;
+        let output =
+            dunce::canonicalize(parent)?.join(output.file_name().context("missing output name")?);
+        let work = dunce::canonicalize(stage.path())?;
         let dest = work.join("out");
         fs::create_dir(&dest)?;
         let mut resources = vec![];
@@ -386,7 +385,7 @@ impl Options {
         if let Some(source) = &self.node_runtime
             && shell.is_none()
         {
-            let source = source.canonicalize()?;
+            let source = dunce::canonicalize(source)?;
             let base = source.parent().context("missing Node runtime directory")?;
             let license = self
                 .node_license

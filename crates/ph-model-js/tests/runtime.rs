@@ -144,7 +144,7 @@ fn bounds_imports_and_frames() {
     let file = directory.path().join("stall.mjs");
     fs::write(&file, "while (true) {}").unwrap();
     let options = NodeOptions {
-        timeout: Duration::from_millis(300),
+        startup_timeout: Duration::from_millis(300),
         ..NodeOptions::default()
     };
     let error = options
@@ -163,6 +163,25 @@ fn bounds_imports_and_frames() {
     );
     assert!(
         matches!(options.inspect(&"a".repeat(1024)),Err(ModelError::Host(message)) if message.contains("frame limit"))
+    );
+}
+
+#[test]
+fn a_slow_import_does_not_use_the_call_deadline() {
+    let directory = tempfile::tempdir_in(".").unwrap();
+    let file = directory.path().join("slow.mjs");
+    fs::write(
+        &file,
+        "await new Promise((done) => setTimeout(done, 2500)); export const ready = true;",
+    )
+    .unwrap();
+    let options = NodeOptions {
+        timeout: Duration::from_secs(1),
+        ..NodeOptions::default()
+    };
+    assert_eq!(
+        options.inspect(file.to_str().unwrap()).unwrap()[0].name,
+        "ready"
     );
 }
 
@@ -203,7 +222,7 @@ fn a_crashed_reducer_stays_a_host_error_and_the_environment_is_explicit() {
         .unwrap()
         .replace("state.minutes -= minutes;", "process.exit(15);");
     assert!(fixture.contains("process.exit(15)"));
-    fs::write(&module,format!("{fixture}\nexport const leaked = process.env.CARGO_MANIFEST_DIR;\nexport const allowed = process.env.PH_TEST;")).unwrap();
+    fs::write(&module,format!("{fixture}\nexport const leaked = process.env.CARGO_MANIFEST_DIR;\nexport const allowed = process.env.PH_TEST;\nexport const inherited: string[] = Object.keys(process.env).filter((name) => name.toUpperCase() !== 'PATH' && name !== 'PH_TEST');")).unwrap();
     let options = NodeOptions {
         environment: [("PH_TEST".into(), "granted".into())].into(),
         ..Default::default()
@@ -220,6 +239,8 @@ fn a_crashed_reducer_stays_a_host_error_and_the_environment_is_explicit() {
             .iter()
             .any(|e| e.name == "leaked" && e.kind == "undefined")
     );
+    let inherited = exports.iter().find(|e| e.name == "inherited").unwrap();
+    assert_eq!(inherited.length, Some(usize::from(cfg!(windows))));
     let model = options.load(spec, "family").unwrap().remove(0);
     let action = json!({"type":"LOG_MINUTES","scope":"global","input":{"minutes":1}});
     for _ in 0..2 {

@@ -91,7 +91,7 @@ impl WebWindow {
             ensure!(probe.capture.is_none(), "webview capture requires macOS");
         }
         std::fs::create_dir_all(&self.profile)?;
-        self.profile = self.profile.canonicalize()?;
+        self.profile = dunce::canonicalize(&self.profile)?;
         let settings = &self.settings;
         let title = settings
             .title

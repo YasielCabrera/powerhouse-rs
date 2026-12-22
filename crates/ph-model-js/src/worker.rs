@@ -39,6 +39,7 @@ pub(crate) struct Worker {
     sender: Sender<Packet>,
     next_id: u64,
     max_frame: usize,
+    startup_timeout: Duration,
     timeout: Duration,
 }
 
@@ -54,6 +55,7 @@ impl Worker {
         let max_frame = options.max_frame_bytes;
         if !(1024..=512 * 1024 * 1024).contains(&max_frame)
             || options.timeout.is_zero()
+            || options.startup_timeout.is_zero()
             || options.heap_mb < 16
         {
             return Err(ModelError::Invalid("invalid Node resource limits".into()));
@@ -67,9 +69,9 @@ impl Worker {
                 crate::NODE_BOOTSTRAP,
             ])
             .arg(SCRIPT.len().to_string())
-            .current_dir(&options.project_root)
+            .current_dir(dunce::simplified(&options.project_root))
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(crate::inherited_environment())
             .envs(&options.environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -86,6 +88,7 @@ impl Worker {
             sender,
             next_id: 1,
             max_frame,
+            startup_timeout: options.startup_timeout,
             timeout: options.timeout,
         };
         let mut input = session
@@ -137,15 +140,18 @@ impl Worker {
         Ok(session)
     }
 
-    pub fn call(&mut self, mut request: Value) -> Result<Value> {
-        self.exchange(&mut request)
+    /// Import a module. Only the first request of a worker does this.
+    pub fn open(&mut self, mut request: Value) -> Result<Value> {
+        self.request(&mut request, self.startup_timeout)
             .map_err(|fault| ModelError::Host(fault.cause().to_owned()))
             .and_then(decode_reply)
     }
-}
 
-impl Engine for Worker {
-    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+    fn request(
+        &mut self,
+        request: &mut Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, Fault> {
         let id = self.next_id;
         request["id"] = Value::from(id);
         let mut bytes = request.to_string().into_bytes();
@@ -156,7 +162,7 @@ impl Engine for Worker {
         self.next_id += 1;
         let (reply, result) = mpsc::channel();
         self.sender.send((bytes, reply)).map_err(exited)?;
-        let frame = result.recv_timeout(self.timeout).map_err(|e| match e {
+        let frame = result.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => broken("worker timed out"),
             mpsc::RecvTimeoutError::Disconnected => exited("worker disconnected"),
         })??;
@@ -165,5 +171,11 @@ impl Engine for Worker {
             return Err(broken("response id mismatch"));
         }
         Ok(response)
+    }
+}
+
+impl Engine for Worker {
+    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+        self.request(request, self.timeout)
     }
 }

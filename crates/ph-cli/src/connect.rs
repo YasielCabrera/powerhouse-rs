@@ -65,10 +65,9 @@ pub enum Command {
 }
 
 pub(crate) fn sdk_root(sdk: &Option<PathBuf>) -> Result<PathBuf> {
-    Ok(sdk
-        .clone()
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .canonicalize()?)
+    Ok(dunce::canonicalize(sdk.clone().unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }))?)
 }
 
 fn compiler(
@@ -88,9 +87,7 @@ fn compiler(
     if let Some(dir) = shell {
         command.env("PH_CONNECT_SHELL_DIRECTORY", dir);
     } else {
-        let root = source
-            .context("set --shell or --source")?
-            .canonicalize()
+        let root = dunce::canonicalize(source.context("set --shell or --source")?)
             .context("missing Powerhouse source checkout")?;
         command.env("PH_TS_SOURCE", root);
     }
@@ -154,7 +151,7 @@ impl Command {
             } => {
                 ensure!(!output.try_exists()?, "output file already exists");
                 let sdk = sdk_root(sdk)?;
-                let project = project.canonicalize().context("missing Connect project")?;
+                let project = dunce::canonicalize(project).context("missing Connect project")?;
                 let kit = shell
                     .as_ref()
                     .map(|p| Shell::open(p, shell_sha256.as_deref())?.materialize())
@@ -190,11 +187,12 @@ impl Command {
                         .status()?;
                     ensure!(result.success(), "platform model build failed");
                 }
-                let settings = settings
-                    .clone()
-                    .unwrap_or_else(|| project.join("powerhouse.config.json"))
-                    .canonicalize()
-                    .context("missing public Connect config")?;
+                let settings = dunce::canonicalize(
+                    settings
+                        .clone()
+                        .unwrap_or_else(|| project.join("powerhouse.config.json")),
+                )
+                .context("missing public Connect config")?;
                 let tmp = tempfile::tempdir()?;
                 let mut packages = Vec::new();
                 let web = project.join("web");
@@ -212,7 +210,7 @@ impl Command {
                         "expected a Wasm package at {}",
                         path.display()
                     );
-                    packages.push(path.canonicalize()?);
+                    packages.push(dunce::canonicalize(path)?);
                 }
                 let inputs = tempfile::tempdir()?;
                 // Materialize all five booleans before the TS config builder can
@@ -287,11 +285,12 @@ fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
             .status()?;
         ensure!(result.success(), "Wasm build failed in {}", root.display());
     }
-    target
-        .join("wasm32-unknown-unknown/release")
-        .join(format!("{name}.wasm"))
-        .canonicalize()
-        .with_context(|| format!("missing {name}.wasm, run ph-rs connect build without --no-build"))
+    dunce::canonicalize(
+        target
+            .join("wasm32-unknown-unknown/release")
+            .join(format!("{name}.wasm")),
+    )
+    .with_context(|| format!("missing {name}.wasm, run ph-rs connect build without --no-build"))
 }
 
 #[cfg(test)]

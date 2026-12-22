@@ -155,7 +155,7 @@ fn configs(deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Result<
     };
     let manifests = packages
         .iter()
-        .map(|p| p.canonicalize())
+        .map(dunce::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()?;
     if let Some(s) = deployment.switchboard {
         let server = config(&s, &manifests)?;
@@ -188,9 +188,7 @@ fn export_host(name: &str, project: &Path, source: &Path) -> Result<Export> {
         name != "." && name != ".." && !name.contains(['/', '\\']) && !name.is_empty(),
         "expected a host folder name"
     );
-    let entry = source
-        .join("packages/host-core/dist/index.mjs")
-        .canonicalize()
+    let entry = dunce::canonicalize(source.join("packages/host-core/dist/index.mjs"))
         .context("prepare the TypeScript host-core package")?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("host.json");

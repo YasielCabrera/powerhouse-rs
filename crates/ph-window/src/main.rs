@@ -170,7 +170,7 @@ fn run(args: Options) -> Result<()> {
     )?;
     let mut assets = Assets::read(&args, title)?;
     node.directory()?;
-    let root = node.data_dir.canonicalize()?;
+    let root = dunce::canonicalize(&node.data_dir)?;
     let lock = File::options()
         .read(true)
         .write(true)

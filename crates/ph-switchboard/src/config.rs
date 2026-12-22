@@ -142,8 +142,7 @@ impl ConfigFile {
         Self::at(path, config, serde_json::json!({ "node": json }))
     }
     fn at(path: &Path, mut config: Config, json: Value) -> Result<Self> {
-        let base = path
-            .canonicalize()?
+        let base = dunce::canonicalize(path)?
             .parent()
             .context("missing config parent")?
             .to_owned();

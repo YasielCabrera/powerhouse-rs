@@ -120,13 +120,50 @@ async fn arbitrary_typescript_and_installed_npm_exports_and_limits() -> Result<(
     let path = dir.path().join("example.ts");
     std::fs::write(
         &path,
-        "export const slow = (n: number) => new Promise(r=>setTimeout(()=>r(3),n));",
+        "await new Promise(r=>setTimeout(r,1000)); export const slow = (n: number) => new Promise(r=>setTimeout(()=>r(3),n));",
     )?;
     let mut fast = opts();
     fast.timeout = Duration::from_millis(500);
     let result = execute_package(path.to_str().unwrap(), "slow", vec![json!(5000)], fast).await;
     assert!(result.unwrap_err().to_string().contains("deadline"));
     Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_import_does_not_stop_a_restart() -> Result<()> {
+    let directory = tempfile::tempdir_in(root().join("target"))?;
+    let script = directory.path().join("slow.mjs");
+    std::fs::write(
+        &script,
+        r#"
+        await new Promise(resolve=>setTimeout(resolve,2500));
+        export const Slow=()=>({
+          name:"slow",
+          sdl:"type Query { ping: Boolean! stop: Boolean! }",
+          resolvers:{Query:{ping:()=>true,stop:()=>process.kill(process.pid,"SIGKILL")}}
+        })
+    "#,
+    )?;
+    let graph = NodeGraph::open(
+        PackageEntry::trusted(script.to_str().unwrap(), "Slow", "subgraph", json!({})),
+        NodeOptions {
+            timeout: Duration::from_millis(1500),
+            ..opts()
+        },
+    )
+    .await?;
+    let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let api = ApiBuilder::new(host.clone())
+        .graph(graph.clone())?
+        .build()?;
+    let schema = api.schema("")?;
+    let run =
+        |query: &str| schema.execute(Request::new(query).data(host.request(Identity::default())));
+    ensure!(!run("{stop}").await.errors.is_empty());
+    let result = run("{ping}").await;
+    ensure!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.data.into_json()?["ping"], true);
+    graph.close().await
 }
 
 #[tokio::test]

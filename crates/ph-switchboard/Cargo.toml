@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+dunce = "1"
 ph-connect={path="../ph-connect"}
 ph-ai={path="../ph-ai"}
 ph-secrets={path="../ph-secrets"}

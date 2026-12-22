@@ -215,7 +215,7 @@ fn config_precedence_strict_parsing_and_binding_policy() -> Result<()> {
     assert_eq!(config.server.port, 4002);
     assert_eq!(
         config.node.data_dir,
-        tmp.path().canonicalize()?.join("state")
+        dunce::canonicalize(tmp.path())?.join("state")
     );
     config.apply_environment(|k| match k {
         "PORT" => Some("4003".into()),
@@ -511,7 +511,7 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
        resp=sb.app.api.execute("packages",identity,install)=>panic!("expected pending activation {resp:?}"),
        _=std::future::ready(())=>{}
     }
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while sb.app.api.schema("sprint").is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

@@ -26,9 +26,7 @@ impl Shell {
         lock: Option<&Path>,
         sign_updates: bool,
     ) -> Result<Self> {
-        let path = path
-            .canonicalize()
-            .context("--tauri requires an app.json")?;
+        let path = dunce::canonicalize(path).context("--tauri requires an app.json")?;
         let app: ph_host::window::Application = serde_json::from_slice(&fs::read(&path)?)?;
         let project = root.join("package.json");
         let version = if project.is_file() {
@@ -66,7 +64,7 @@ impl Shell {
             port,
             sign_in: app.sign_in == Some(true),
             version,
-            lock: lock.map(Path::canonicalize).transpose()?,
+            lock: lock.map(dunce::canonicalize).transpose()?,
             sign_updates,
         })
     }
@@ -103,9 +101,7 @@ impl Shell {
         app: &Application,
         binary: &Path,
     ) -> Result<Value> {
-        let sdk = options
-            .project
-            .canonicalize()?
+        let sdk = dunce::canonicalize(&options.project)?
             .parent()
             .and_then(Path::parent)
             .context("missing desktop SDK")?
@@ -116,17 +112,17 @@ impl Shell {
         let runtime = options
             .node_runtime
             .as_deref()
-            .map(Path::canonicalize)
+            .map(dunce::canonicalize)
             .transpose()?;
         let license = options
             .node_license
             .as_deref()
-            .map(Path::canonicalize)
+            .map(dunce::canonicalize)
             .transpose()?;
         let icon = options
             .icon
             .as_deref()
-            .map(Path::canonicalize)
+            .map(dunce::canonicalize)
             .transpose()?;
         let input = json!({
             "source":self.path,"app":app,"port":self.port,"signIn":self.sign_in,

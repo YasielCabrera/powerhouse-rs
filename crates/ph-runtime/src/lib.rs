@@ -150,7 +150,7 @@ impl Config {
         }
     }
     pub fn resolve_paths(&mut self, base: &Path) {
-        self.project_root = Some(base.canonicalize().unwrap_or_else(|_| base.to_owned()));
+        self.project_root = Some(dunce::canonicalize(base).unwrap_or_else(|_| base.to_owned()));
         self.data_dir = base.join(&self.data_dir);
         for path in self
             .packages
