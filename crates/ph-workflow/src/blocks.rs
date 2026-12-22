@@ -14,7 +14,8 @@ pub enum Effect {
     Read,
     /// Repeating the same call with its idempotency key is safe.
     Idempotent,
-    /// Unknown outcome after losing the reply. Never retry automatically.
+    /// Unknown outcome after losing the reply. Never repeat it without the
+    /// permission of a person.
     External,
 }
 
@@ -142,6 +143,7 @@ impl std::fmt::Display for Failure {
 pub struct Failure {
     pub name: String,
     pub message: String,
+    /// The answer was lost. An ordinary failure if the call is safe to repeat.
     pub indeterminate: bool,
 }
 impl Failure {
@@ -159,7 +161,16 @@ impl Failure {
             indeterminate: true,
         }
     }
+    pub(crate) fn timeout(limit: Duration) -> Self {
+        let message = format!("the action timed out after {}ms", limit.as_millis());
+        Self {
+            indeterminate: true,
+            ..Self::new(TIMEOUT, message)
+        }
+    }
 }
+/// The name that TypeScript gives to this failure, for `retryOn`.
+pub(crate) const TIMEOUT: &str = "PieceWorkerTimeoutError";
 pub enum Outcome {
     Output {
         port: String,
@@ -240,6 +251,15 @@ pub trait Action: Send + Sync + 'static {
     fn effect(&self) -> Effect {
         Effect::External
     }
+    /// The effect of a call with this input, when the input decides it.
+    fn effect_for(&self, _input: &Value) -> Effect {
+        self.effect()
+    }
+    /// Get ready for a call. This has no outcome that could be lost, and it
+    /// does not count towards the timeout of the step.
+    async fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
     async fn execute(&self, call: Call<'_>) -> std::result::Result<Outcome, Failure>;
 }
 
@@ -267,12 +287,9 @@ impl Action for NodeAction {
         execute_package(&self.specifier, &self.export, vec![arg], options)
             .await
             .map(Outcome::next)
-            .map_err(|e| {
-                if self.effect == Effect::External {
-                    Failure::indeterminate("worker did not confirm external action")
-                } else {
-                    Failure::new("PackageError", e.to_string())
-                }
+            .map_err(|e| Failure {
+                indeterminate: true,
+                ..Failure::new("PackageError", e.to_string())
             })
     }
 }

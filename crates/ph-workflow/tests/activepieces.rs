@@ -299,3 +299,43 @@ async fn a_feed_is_polled_and_a_request_is_sent_to_allowed_addresses() -> Result
     site.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "run npm ci first, it uses the published Activepieces packages"]
+async fn a_get_request_is_sent_again_after_a_timeout_and_a_post_is_not() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let site = axum::Router::new().fallback({
+        let hits = hits.clone();
+        move || async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<String>().await
+        }
+    });
+    let site = ph_api::serve_router(site, "127.0.0.1:0".parse()?).await?;
+    let url = format!("http://{}/", site.address);
+    let request = |method: &str| -> Result<Workflow> {
+        let mut send = step(
+            "send",
+            "http",
+            "send_request",
+            json!({"method":method,"url":url,"authType":"NONE","authFields":{},"body_type":"none","body":{}}),
+        );
+        send["timeoutSeconds"] = json!(1);
+        send["retry"] = json!({"maxAttempts":3});
+        flow(method, Value::Null, vec![send])
+    };
+    let engine = builder(&[("http", "http")], &["127.0.0.1"])
+        .await?
+        .workflow(request("GET")?)?
+        .workflow(request("POST")?)?
+        .build()?;
+    let run = engine.run("GET", "1", json!({})).await?;
+    assert_eq!(run.steps[0].status, StepStatus::Failed, "{run:?}");
+    assert_eq!(hits.swap(0, Ordering::SeqCst), 3);
+    let run = engine.run("POST", "1", json!({})).await?;
+    assert_eq!(run.steps[0].status, StepStatus::Indeterminate, "{run:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), site.stop()).await;
+    Ok(())
+}

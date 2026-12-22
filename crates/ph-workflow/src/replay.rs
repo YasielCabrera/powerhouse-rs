@@ -1,5 +1,7 @@
 //! Which outputs of the run before it a rerun may use again.
-use crate::{Definition, Journal, Result, Run, Step, StepRecord, StepStatus, dag, digest, json};
+use crate::{
+    Definition, Engine, Journal, Result, Run, Step, StepRecord, StepStatus, dag, digest, json,
+};
 
 /// What a step runs from: its block, input, connections and dynamic schemas.
 /// A loop also covers the shape of its body. Names, timeouts and retries are
@@ -26,6 +28,35 @@ pub(crate) fn fingerprint(d: &Definition, step: &Step) -> Result<String> {
         .collect::<Vec<_>>();
     edges.sort();
     digest(&(own, body, edges))
+}
+impl Engine {
+    /// The earlier result that a rerun uses for `record`. As in TypeScript, it
+    /// comes from the run directly before. What an administrator settled also
+    /// counts when no run in between reached the step.
+    pub(crate) async fn finished(
+        &self,
+        journal: &Journal,
+        previous: &Run,
+        step: &Step,
+        record: &StepRecord,
+    ) -> Result<Option<StepRecord>> {
+        if let Some(old) = journal.repeats(previous, step, record)? {
+            return Ok(Some(old.clone()));
+        }
+        let mut run = previous.clone();
+        while earlier(&run, record).is_none_or(|old| old.status == StepStatus::Skipped) {
+            let Some(id) = &run.previous else { break };
+            if !self.contains_run(id).await? {
+                break;
+            }
+            run = self.get(id).await?;
+            let old = journal.repeats(&run, step, record)?;
+            if let Some(old) = old.filter(|old| old.settled.is_some()) {
+                return Ok(Some(old.clone()));
+            }
+        }
+        Ok(None)
+    }
 }
 impl Journal {
     /// The finished step of `previous` that `record` repeats, if neither the

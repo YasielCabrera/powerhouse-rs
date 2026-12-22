@@ -380,6 +380,15 @@ impl Node {
         *live = Some(connection.clone());
         Ok(connection)
     }
+    /// Start the process if it does not run, before the time of a call counts.
+    /// A call that the host ended can still work until its process ends, so the
+    /// next try must neither run beside it nor end with it.
+    pub async fn ready(&self) -> Result<()> {
+        while self.connection().await?.ending() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
     /// Start the process if it does not run.
     pub(crate) async fn start(&self) -> Result<()> {
         self.connection().await?;

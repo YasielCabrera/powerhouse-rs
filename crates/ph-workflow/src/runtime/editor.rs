@@ -337,7 +337,14 @@ impl RuntimeGraph {
                     .finished_at
                     .unwrap_or(e.store.now_ms().await?)
                     .saturating_sub(run.fired_at);
-                json!({"runId":run.id,"status":run.status,"durationMs":ms.min(i32::MAX as u64),
+                // An unknown outcome is not the failure of the step.
+                let unknown = step.map(|s| s.status) == Some(crate::StepStatus::Indeterminate);
+                let status = if unknown {
+                    json!("INDETERMINATE")
+                } else {
+                    json!(run.status)
+                };
+                json!({"runId":run.id,"status":status,"durationMs":ms.min(i32::MAX as u64),
                     "error":error,"errorName":step.and_then(|s|s.error_name.as_ref()),"output":step.map(|s|&s.output)})
             }
             "cancelTriggerTest" => json!(e.previews.cancel(id)),

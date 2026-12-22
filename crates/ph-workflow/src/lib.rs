@@ -22,6 +22,7 @@ mod triggers;
 pub use triggers::{Schedule, WebhookVerification, webhooks};
 mod runtime;
 mod types;
+mod unconfirmed;
 mod waits;
 pub use anyhow::Result;
 pub use async_trait::async_trait;
@@ -37,6 +38,7 @@ pub use services::{File, Files, Services};
 use sha2::{Digest, Sha256};
 pub use template::{condition, resolve};
 pub use types::*;
+pub use unconfirmed::{Settled, Settlement};
 
 pub const CORE: &str = "@powerhousedao/piece-core";
 pub(crate) const SUBFLOWS: &str = "@activepieces/piece-subflows";

@@ -1,6 +1,6 @@
 //! Explicitly enabled management surface. A public OPEN policy grants broad
 //! read privileges, so workflow execution always requires an authenticated admin.
-use crate::{Engine, Result, Value, async_trait, json};
+use crate::{Engine, Result, Settled, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{FieldRequest, RequestContext, Subgraph};
 use ph_sdk::Fault;
@@ -19,10 +19,19 @@ impl Subgraph for Engine {
             workflowRuns(after: ID, limit: Int = 50): [JSONObject!]!
             parkedWorkflows: [String!]!
         }
+        "What really happened in a step whose outcome was unknown."
+        enum WorkflowStepOutcome { SUCCEEDED FAILED }
         type Mutation {
             fireWorkflow(id: ID!, delivery: String!, payload: JSONObject!): JSONObject!
             resumeWorkflow(id: ID!, waitpoint: String!, payload: JSONObject!): JSONObject!
-            rerunWorkflow(id: ID!, delivery: String!): JSONObject!
+            "With repeatIndeterminate, a call that may have worked is made again."
+            rerunWorkflow(id: ID!, delivery: String!, repeatIndeterminate: Boolean = false): JSONObject!
+            """
+            Settle an INDETERMINATE step of a failed run, by its path. The run
+            stays failed. A rerun uses the output of a step that succeeded, and
+            repeats a step that failed.
+            """
+            settleWorkflowStep(id: ID!, path: String!, outcome: WorkflowStepOutcome!, output: JSONObject, port: String = "next"): JSONObject!
             cancelWorkflow(id: ID!): Boolean!
             "Let the triggers of a parked workflow start runs again."
             unparkWorkflow(id: ID!): Boolean!
@@ -67,7 +76,29 @@ impl Subgraph for Engine {
                 }
                 json!(self.resume(arg("id")?, arg("waitpoint")?, payload).await?)
             }
-            "rerunWorkflow" => json!(self.rerun(arg("id")?, arg("delivery")?).await?),
+            "rerunWorkflow" => {
+                let (id, delivery) = (arg("id")?, arg("delivery")?);
+                json!(if a["repeatIndeterminate"] == true {
+                    self.rerun_and_repeat(id, delivery).await?
+                } else {
+                    self.rerun(id, delivery).await?
+                })
+            }
+            "settleWorkflowStep" => {
+                let outcome = if arg("outcome")? == "SUCCEEDED" {
+                    let port = a["port"].as_str().unwrap_or("next").to_owned();
+                    let output = a["output"].clone();
+                    Settled::Succeeded { port, output }
+                } else {
+                    ensure!(a["output"].is_null(), "a failed step has no output");
+                    Settled::Failed
+                };
+                let by = ctx.subject.address.clone();
+                json!(
+                    self.settle_step(arg("id")?, arg("path")?, outcome, by)
+                        .await?
+                )
+            }
             "cancelWorkflow" => {
                 self.cancel(arg("id")?).await?;
                 json!(true)

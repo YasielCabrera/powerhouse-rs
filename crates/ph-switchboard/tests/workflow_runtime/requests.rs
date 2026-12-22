@@ -181,3 +181,47 @@ async fn a_stop_ends_the_wait_and_hands_the_run_to_the_next_start() -> Result<()
     assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
     sb.stop().await
 }
+
+#[tokio::test]
+async fn an_administrator_settles_a_step_over_graphql() -> Result<()> {
+    let mut setup = setup()?;
+    setup.config.workflow_limits.step_timeout = Duration::from_millis(200);
+    let other = identity(&setup.config, "0x000000000000000000000000000000000000afcc")?;
+    let slow = Slow::default();
+    let sb = server(&setup.config, &slow).await?;
+    let api = endpoint(&sb, &setup.token);
+    let at = |token: &str| Endpoint {
+        url: format!("{}/graphql/workflows", sb.url()),
+        token: token.into(),
+        http: reqwest::Client::new(),
+    };
+    let (admin, stranger) = (at(&setup.token), at(&other));
+    let run = api.call(FIRE, json!({})).await?["fire"].clone();
+    assert_eq!(run["steps"][0]["status"], "INDETERMINATE", "{run}");
+    let rerun = "mutation($id:String!){workflowRuntime{rerun(runId:$id){runId status steps{status output}}}}";
+    let id = json!({"id":run["runId"]});
+    let refused = api.request(rerun, id.clone()).await?["errors"].to_string();
+    assert!(refused.contains("settleWorkflowStep"), "{refused}");
+
+    let settle = r#"mutation($id:ID!){settleWorkflowStep(id:$id,path:"call",outcome:SUCCEEDED,output:{ok:true})}"#;
+    stranger.deny(settle, id.clone()).await?;
+    let settled = admin.request(settle, id.clone()).await?;
+    let step = &settled["data"]["settleWorkflowStep"]["steps"][0];
+    assert_eq!(step["status"], "SUCCEEDED", "{settled}");
+    assert_eq!(step["settled"]["by"], A);
+    let done = api.call(rerun, id).await?["rerun"].clone();
+    assert_eq!(done["status"], "SUCCEEDED", "{done}");
+    assert_eq!(done["steps"][0]["output"], json!({"ok":true}));
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
+
+    let run = api.call(FIRE, json!({})).await?["fire"].clone();
+    let again =
+        r#"mutation($id:ID!){rerunWorkflow(id:$id,delivery:"confirmed",repeatIndeterminate:true)}"#;
+    slow.release.notify_one();
+    let again = admin.request(again, json!({"id":run["runId"]})).await?;
+    assert!(again["errors"].is_null(), "{again}");
+    let run = ended(&api).await?;
+    assert_eq!(run["status"], "SUCCEEDED", "{run}");
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 3);
+    sb.stop().await
+}

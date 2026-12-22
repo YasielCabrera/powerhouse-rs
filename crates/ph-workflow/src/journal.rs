@@ -201,16 +201,25 @@ impl Engine {
             .await
     }
     pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
+        self.start_again(prior, delivery, false).await
+    }
+    /// A rerun that also repeats an INDETERMINATE step, which can do its work a
+    /// second time. Only a person can decide that.
+    pub async fn rerun_and_repeat(&self, prior: &str, delivery: &str) -> Result<Run> {
+        self.start_again(prior, delivery, true).await
+    }
+    async fn start_again(&self, prior: &str, delivery: &str, repeat: bool) -> Result<Run> {
         let prev = self.get(prior).await?;
         ensure!(prev.status.terminal(), "run is still active");
         ensure!(prev.test_step.is_none(), "rerun a preview using testStep");
-        ensure!(
-            !prev
-                .steps
-                .iter()
-                .any(|r| r.status == crate::StepStatus::Indeterminate),
-            "indeterminate step requires reconciliation"
-        );
+        let mut steps = prev.steps.iter();
+        let unknown = steps.find(|step| step.status == crate::StepStatus::Indeterminate);
+        if let Some(step) = unknown.filter(|_| !repeat) {
+            bail!(
+                "Step \"{}\" is INDETERMINATE, so a rerun could do its work twice. Settle it with settleWorkflowStep, or confirm with rerunWorkflow and repeatIndeterminate",
+                step.key
+            );
+        }
         self.admit(
             &prev.workflow_id,
             delivery,

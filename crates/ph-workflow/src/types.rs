@@ -75,6 +75,10 @@ pub struct Step {
     pub timeout_seconds: Option<u64>,
     pub skip: Option<bool>,
     pub retry: Option<Retry>,
+    /// What a second call would do, if the author knows it better than the
+    /// package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
 }
 impl Step {
     pub fn is_core(&self, action: &str) -> bool {
@@ -304,6 +308,9 @@ pub struct StepRecord {
     pub effect: Effect,
     pub config_hash: String,
     pub idempotency_key: String,
+    /// Set when a person decided the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<crate::Settlement>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

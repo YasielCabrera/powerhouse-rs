@@ -129,6 +129,23 @@ const actions = {
   connect: block("connect", { url: text(true) }, async ({ propsValue }) => ({
     status: (await fetch(propsValue.url)).status,
   })),
+  // The name of the published HTTP piece's action.
+  send_request: block(
+    "send_request",
+    { method: text(true), url: text(true) },
+    async ({ propsValue: { method, url } }) => ({
+      status: (await fetch(url, { method })).status,
+    }),
+    { classification: "WRITE" },
+  ),
+  look: block(
+    "look",
+    { url: text(true) },
+    async ({ propsValue }) => ({
+      status: (await fetch(propsValue.url)).status,
+    }),
+    { classification: "READ" },
+  ),
   progress: block("progress", {}, async ({ output }) => {
     await output.update({ percent: 40 });
     await new Promise((resolve) => setTimeout(resolve, 900));

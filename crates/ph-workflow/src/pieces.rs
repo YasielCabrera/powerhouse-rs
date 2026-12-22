@@ -90,8 +90,16 @@ pub(crate) struct Block {
     name: String,
     kind: &'static str,
     effect: Effect,
+    /// A general HTTP request, whose method says whether it only reads.
+    request: bool,
 }
+/// The published piece for HTTP requests, and its action that sends one.
+const REQUEST: (&str, &str) = ("@activepieces/piece-http", "send_request");
 impl Block {
+    fn allows(&self, effect: Effect) -> bool {
+        self.declaration() != Some("write")
+            || matches!(effect, Effect::Idempotent | Effect::External)
+    }
     fn declaration(&self) -> Option<&str> {
         self.descriptor["requireReactor"].as_str()
     }
@@ -181,7 +189,16 @@ impl Block {
                 timeout,
             })
             .await
-            .map_err(|error| Failure::indeterminate(error.to_string()))?;
+            .map_err(|error| {
+                let refusal = error.downcast_ref::<ph_api::Refusal>();
+                match timeout.filter(|_| refusal.is_some_and(|r| r.code() == "TIMEOUT")) {
+                    Some(limit) => Failure::timeout(limit),
+                    None => Failure {
+                        indeterminate: true,
+                        ..Failure::new("WorkerError", error.to_string())
+                    },
+                }
+            })?;
         if reply["ok"] == false {
             let text = |name: &str| reply["error"][name].as_str().unwrap_or("piece failed");
             return Err(Failure::new(text("name"), text("message")));
@@ -204,10 +221,29 @@ impl Action for Block {
         self.descriptor.clone()
     }
     fn validate(&self, id: &str, step: &Step) -> Result<()> {
+        ensure!(
+            step.effect.is_none_or(|effect| self.allows(effect)),
+            "step \"{}\" writes to the Reactor, so its effect is IDEMPOTENT or EXTERNAL",
+            step.key
+        );
         self.check(id, step.reactor_connection_id.as_deref())
     }
     fn effect(&self) -> Effect {
         self.effect
+    }
+    fn effect_for(&self, input: &Value) -> Effect {
+        let method = input["method"].as_str().unwrap_or_default();
+        let reads = ["GET", "HEAD"]
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(method));
+        if self.request && reads {
+            Effect::Idempotent
+        } else {
+            self.effect
+        }
+    }
+    async fn prepare(&self) -> Result<()> {
+        self.node.ready().await
     }
     async fn options_for(
         &self,
@@ -259,16 +295,7 @@ impl Action for Block {
         // rather than left running behind a step that has already failed.
         let reply = self
             .invoke(task, message, None, Some(c.services), Some(c.timeout))
-            .await
-            .map_err(|failure| {
-                if !failure.indeterminate {
-                    failure
-                } else if self.effect == Effect::External {
-                    Failure::indeterminate("piece did not confirm external action")
-                } else {
-                    Failure::new("WorkerError", failure.message)
-                }
-            })?;
+            .await?;
         Ok(match reply {
             Reply {
                 waitpoint: Some(waitpoint),
@@ -336,18 +363,14 @@ impl Builder {
                 .context("invalid piece description")?
             {
                 let name = item["name"].as_str().context("unnamed block")?;
-                let effect = cfg.effects.get(name).copied().unwrap_or_else(|| {
-                    if item["requireReactor"] == "read" {
-                        Effect::Read
-                    } else {
-                        Effect::External
-                    }
-                });
-                ensure!(
-                    item["requireReactor"] != "write"
-                        || matches!(effect, Effect::Idempotent | Effect::External),
-                    "invalid write effect"
-                );
+                let stated = cfg.effects.get(name).copied();
+                let reactor = item["requireReactor"].as_str();
+                let effect =
+                    stated.unwrap_or_else(|| match (reactor, item["classification"].as_str()) {
+                        (Some("read"), _) => Effect::Read,
+                        (None, Some("READ" | "SEARCH")) => Effect::Idempotent,
+                        _ => Effect::External,
+                    });
                 let block = Block {
                     node: node.clone(),
                     descriptor: item.clone(),
@@ -356,7 +379,9 @@ impl Builder {
                     name: name.into(),
                     version: cfg.version.clone(),
                     effect,
+                    request: stated.is_none() && REQUEST == (cfg.name.as_str(), name),
                 };
+                ensure!(block.allows(effect), "invalid write effect");
                 self.0
                     .pieces
                     .entry((cfg.name.clone(), cfg.version.clone()))
