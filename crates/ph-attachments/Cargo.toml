@@ -38,3 +38,4 @@ s3 = ["object_store/aws"]
 ph-identity = {path="../ph-identity"}
 tempfile.workspace = true
 ph-examples = {path="../ph-examples"}
+tokio = { workspace = true, features = ["test-util"] }

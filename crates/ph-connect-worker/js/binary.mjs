@@ -1,30 +1,37 @@
 // ph-files uses the already authenticated Connect RPC port. No tab receives
 // a database handle. Auth and hash checks run in the Rust owner.
-export const maxFile = 32 * 1024 * 1024;
 export async function binary(owner, session, msg, signal) {
   if (!owner.options.localAttachments) throw Error("LocalAttachmentsDisabled");
   const { method, options, bytes } = msg;
-  const verify = async (which, args, content = new Uint8Array()) => {
+  const { maxBytes } = owner.fileLimits;
+  const tooLarge = { error: "UploadTooLarge", limit: maxBytes };
+  // A download does not hold up the worker, so the profile can change
+  // meanwhile. The content stays in the session that asked for it.
+  const { instance, journal } = owner;
+  const check = () => {
     owner.authorize();
     signal.throwIfAborted();
+    if (owner.instance !== instance || owner.journal !== journal)
+      throw Error("SessionExpiredError");
+  };
+  const verify = async (which, args, content = new Uint8Array()) => {
+    check();
     return JSON.parse(
-      await owner.instance.attachment(
-        session,
-        which,
-        JSON.stringify(args),
-        content,
-      ),
+      await instance.attachment(session, which, JSON.stringify(args), content),
     );
   };
-  const files = (op, hash, metadata) =>
-    owner.journal.binary({
+  const files = async (op, hash, metadata) => {
+    check();
+    return journal.binary({
       method: op,
       hash,
       signal,
       validUntil: owner.info.validUntil,
       ...metadata,
     });
+  };
   if (method === "reserve") {
+    if (options?.sizeBytes > maxBytes) return tooLarge;
     if (
       owner.options.approve &&
       !(await owner.options.approve({
@@ -54,11 +61,12 @@ export async function binary(owner, session, msg, signal) {
         };
       }
     }
-    return item;
+    return { ...item, maxBytes };
   }
+  if (method === "renew") return verify("renew", options);
   if (method === "send") {
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength > maxFile)
-      throw Error("UploadTooLarge");
+    if (!(bytes instanceof Uint8Array)) throw Error("InvalidAttachment");
+    if (bytes.byteLength > maxBytes) return tooLarge;
     const result = await verify("send", options, bytes);
     if (result.error) return result;
     await files("store", result.hash, {
@@ -83,8 +91,11 @@ export async function binary(owner, session, msg, signal) {
   }
   let record = await files(method, hash);
   if (!record && !reservation && owner.network.files.enabled) {
-    await owner.network.files.request("pull", options, hash, signal);
-    record = await files(method, hash);
+    await owner.network.files.pull(options, hash, signal, async () => {
+      record = await files(method, hash);
+      return record;
+    });
+    record ??= await files(method, hash);
   }
   if (record?.content) await verify("verify", { hash }, record.content);
   await verify("read", options);

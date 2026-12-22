@@ -1,5 +1,7 @@
 use anyhow::Result;
+use futures::{StreamExt, stream};
 use ph_attachments::{Options, Service, Upload, hash, reference};
+use ph_identity::{AppKey, Claims};
 use ph_switchboard::{
     Config, Switchboard,
     runtime::{Config as Local, Peer, Runtime},
@@ -7,7 +9,15 @@ use ph_switchboard::{
 };
 use ph_sync::SyncManager;
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
 const DEADLINE: Duration = Duration::from_secs(10);
 
 async fn put(
@@ -198,5 +208,127 @@ async fn pending_transfer_resumes_after_process_restart_without_new_edits() -> R
     let report = cycle().await?;
     assert_eq!(report.applied, 0);
     assert_eq!(report.attachments.downloaded, 1);
+    sb.stop().await
+}
+
+/// Passes connections on. Each one waits after `free` bytes of an answer until
+/// the gate opens.
+async fn gate(target: SocketAddr, free: u64) -> Result<(SocketAddr, watch::Sender<bool>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (open, gate) = watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let mut gate = gate.clone();
+            tokio::spawn(async move {
+                let server = TcpStream::connect(target).await?;
+                let (mut requests, mut client) = client.into_split();
+                let (mut answers, mut server) = server.into_split();
+                let ask = tokio::io::copy(&mut requests, &mut server);
+                let answer = async {
+                    tokio::io::copy(&mut (&mut answers).take(free), &mut client).await?;
+                    let _ = gate.wait_for(|open| *open).await;
+                    tokio::io::copy(&mut answers, &mut client).await
+                };
+                tokio::select! { done = ask => done, done = answer => done }
+            });
+        }
+    });
+    Ok((address, open))
+}
+
+#[tokio::test]
+async fn a_long_transfer_does_not_end_or_delay_the_exchange_of_operations() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.node.examples = true;
+    cfg.node.memory = true;
+    cfg.server.port = 0;
+    let sb = Switchboard::start(cfg).await?;
+    let host = &sb.app.runtime;
+    let hub = sb.app.attachments.as_ref().unwrap();
+    let client = &host.client;
+    let root = client.create_named(system_models::DRIVE, "Films").await?;
+    let drive = client.drive(&root.key());
+    let file = drive.create(ph_examples::files::ID, "Film", None).await?;
+    let film = Box::leak(vec![7; 4 * 1024 * 1024].into_boxed_slice());
+    let film = put(hub, &host.reactor().subject(), "film.txt", film).await?;
+    client
+        .apply(&file.key(), add("Film", &film.reference))
+        .await?;
+
+    let (address, open) = gate(sb.url().trim_start_matches("http://").parse()?, 1 << 20).await?;
+    let url = format!("http://{address}/graphql/r");
+    let peer = Peer::new("films", &url, &root.header.id);
+    let dir = tempfile::tempdir()?;
+    let desktop = Runtime::open(Local::at(dir.path())).await?;
+    let local = desktop.attachment_cache()?;
+    let manager = SyncManager::new(desktop.reactor().clone());
+    let session = peer.session(&desktop, &manager, Some(&local))?;
+    let first = session.sync(Duration::from_secs(5)).await?;
+    assert_eq!((first.attachments.pending, first.applied > 0), (1, true));
+    let note = drive.create(ph_examples::files::ID, "Note", None).await?;
+    let second = session.sync(DEADLINE).await?;
+    assert_eq!(second.attachments.pending, 1);
+    desktop.client.read().require(&note.key()).await?;
+
+    open.send(true)?;
+    tokio::time::timeout(DEADLINE, async {
+        while session.sync(DEADLINE).await?.attachments.downloaded == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(local.get(&film.hash).await?.0.size_bytes, 4 * 1024 * 1024);
+    desktop.close().await?;
+    sb.stop().await
+}
+
+#[tokio::test]
+async fn an_upload_ends_when_it_stalls_and_not_when_it_is_slow() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.node.memory = true;
+    cfg.server.port = 0;
+    cfg.server.request_seconds = 4;
+    let sb = Switchboard::start(cfg).await?;
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: "0x0000000000000000000000000000000000000001".into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    sb.app.runtime.credentials.grant(&claims, None)?;
+    let hub = sb.app.attachments.as_ref().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let token = key.bearer(&claims.address, "eip155", 1, now, 60, None)?;
+    let upload = async |blocks: usize, stalls: bool| {
+        let options = Options::new("slow.txt", "text/plain");
+        let id = hub.reserve(&claims.subject(), options).await?;
+        let url = format!(
+            "{}/attachments/reservations/{}",
+            sb.url(),
+            id.reservation_id
+        );
+        let body = stream::iter(0..blocks).then(|_| async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::io::Result::Ok("block")
+        });
+        let rest = match stalls {
+            true => stream::pending().right_stream(),
+            false => stream::empty().left_stream(),
+        };
+        let request = reqwest::Client::new()
+            .put(url)
+            .header("authorization", &token)
+            .body(reqwest::Body::wrap_stream(body.chain(rest)));
+        Ok::<_, anyhow::Error>(request.send().await?)
+    };
+    let (slow, stuck) = tokio::try_join!(upload(12, false), upload(1, true))?;
+    assert_eq!(slow.status(), 200);
+    let slow: serde_json::Value = slow.json().await?;
+    assert_eq!(slow["header"]["sizeBytes"], 60);
+    assert_eq!(stuck.status(), 504);
     sb.stop().await
 }

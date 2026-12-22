@@ -8,6 +8,8 @@ pub use folder::{create_private, is_open_to_others, open_folder_warning};
 mod http;
 mod packages;
 pub use packages::{PackageAttachments, Streams};
+mod progress;
+pub use progress::Progress;
 mod references;
 mod replica;
 mod s3;
@@ -17,7 +19,7 @@ mod staging;
 mod transfer;
 mod unused;
 mod usage;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 pub use http::{Routes, router};
@@ -32,7 +34,10 @@ pub use references::DownloadSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::io::AsyncWriteExt;
 pub use transfer::{Fetch, Remote};
 
@@ -53,6 +58,17 @@ struct Pending {
     reservation: Reservation,
     #[serde(default)]
     direct: bool,
+}
+/// How long a reservation lasts, by the clock of this server.
+struct TimeLeft {
+    since: Instant,
+    time: Duration,
+    full: Duration,
+}
+impl TimeLeft {
+    fn is_short(&self) -> bool {
+        self.time.saturating_sub(self.since.elapsed()) < self.full / 2
+    }
 }
 #[derive(Clone)]
 pub struct Service {
@@ -297,8 +313,8 @@ impl Service {
         body: impl Stream<Item = Result<Bytes>> + Send,
         created: Option<String>,
     ) -> Result<Upload> {
-        let (rev, pending) = self.pending(user, id).await?;
-        let r = &pending.reservation;
+        let (mut rev, mut pending) = self.pending(user, id).await?;
+        let mut left = self.time_left(&pending.reservation).await?;
         let mut room = self.room(user).await?;
         let mut staged = self.stage();
         let staging = staged.path.clone();
@@ -309,6 +325,10 @@ impl Service {
         let write = async {
             while let Some(chunk) = body.next().await {
                 let chunk = chunk?;
+                if left.is_short() {
+                    rev = self.prolong(&mut pending, rev).await?;
+                    left = self.time_left(&pending.reservation).await?;
+                }
                 total = total
                     .checked_add(chunk.len() as u64)
                     .ok_or(Error::TooLarge)?;
@@ -319,6 +339,7 @@ impl Service {
                 staged.touch().await;
             }
             let hash = hex::encode(digest.finalize());
+            let r = &pending.reservation;
             if let Some(size) = r.options.size_bytes
                 && size != total
             {
@@ -358,6 +379,7 @@ impl Service {
             let _ = self.objects.delete(&staging).await;
             return Err(err.into());
         }
+        let r = &pending.reservation;
         let source = if created.is_none() { "local" } else { "sync" };
         let now = timestamp();
         let header = Header {
@@ -373,6 +395,30 @@ impl Service {
             expires_at_utc: None,
         };
         self.publish(&pending, rev, header).await
+    }
+    async fn time_left(&self, r: &Reservation) -> Result<TimeLeft> {
+        let now = self.reactor.store().now_ms().await? as i64;
+        let end = parse_millis(&r.expires_at_utc)?;
+        Ok(TimeLeft {
+            since: Instant::now(),
+            time: Duration::from_millis(end.saturating_sub(now).max(0) as u64),
+            full: Duration::from_secs(self.ttl_seconds.into()),
+        })
+    }
+    /// An upload that still moves keeps its reservation.
+    async fn prolong(&self, pending: &mut Pending, rev: u64) -> Result<u64> {
+        let store = self.reactor.store();
+        let id = pending.reservation.reservation_id.clone();
+        let end = store.now_ms().await? as i64 + i64::from(self.ttl_seconds) * 1000;
+        pending.reservation.expires_at_utc = millis_iso(end)?;
+        let mut commit = Commit::default();
+        commit.guard(RESERVATION, &id, rev);
+        pending.save(&mut commit);
+        match store.commit(commit).await {
+            // It was cancelled, or another upload finished it.
+            Err(e) if e.is_conflict() => Err(Error::Missing.into()),
+            receipt => receipt?.revisions.first().copied().context("no revision"),
+        }
     }
     async fn publish(&self, pending: &Pending, rev: u64, header: Header) -> Result<Upload> {
         let hash = header.hash.clone();

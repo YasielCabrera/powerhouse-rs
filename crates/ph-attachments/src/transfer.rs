@@ -1,4 +1,4 @@
-use crate::{Error, Header, Options, Service, Status, reference, validate_hash};
+use crate::{Error, Header, Options, Progress, Service, Status, reference, validate_hash};
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use ph_sdk::Subject;
@@ -7,6 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+
+const STALLED: &str = "attachment transfer stalled";
 
 #[derive(Debug)]
 pub enum Fetch {
@@ -34,6 +36,7 @@ type Credentials = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 pub struct Remote {
     client: Client,
     base: Url,
+    stall: Duration,
     credentials: Option<Credentials>,
 }
 impl Remote {
@@ -73,13 +76,26 @@ impl Remote {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(600))
             .build()?;
         Ok(Self {
             client,
             base,
+            stall: Duration::from_secs(60),
             credentials: None,
         })
+    }
+    /// End a transfer when nothing moves for this long. A transfer that moves
+    /// can take any time.
+    pub fn stall_limit(mut self, limit: Duration) -> Self {
+        self.stall = limit;
+        self
+    }
+    async fn within<T, E: Into<anyhow::Error>>(
+        &self,
+        answer: impl Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        let answer = Progress::default().watch(self.stall, answer).await;
+        answer.context(STALLED)?.map_err(Into::into)
     }
     pub fn authorization(
         mut self,
@@ -111,10 +127,8 @@ impl Remote {
             return Ok(Fetch::Cached(h));
         }
         let url = self.base.join(&format!("attachments/{hash}"))?;
-        let r = self
-            .authorize(self.client.get(url).query(&[("documentId", document_id)]))?
-            .send()
-            .await?;
+        let request = self.authorize(self.client.get(url).query(&[("documentId", document_id)]))?;
+        let r = self.within(request.send()).await?;
         match r.status() {
             StatusCode::ACCEPTED => {
                 let delay = r
@@ -153,7 +167,13 @@ impl Remote {
         opts.extension = meta.extension;
         opts.document_id = Some(document_id.to_owned());
         let reservation = service.reserve(subject, opts).await?;
-        let stream = r.bytes_stream().map_err(Into::into);
+        let limit = self.stall;
+        let blocks = Box::pin(r.bytes_stream());
+        let stream = futures::stream::try_unfold(blocks, move |mut blocks| async move {
+            let next = tokio::time::timeout(limit, blocks.try_next()).await;
+            let next = next.ok().context(STALLED)??;
+            anyhow::Ok(next.map(|block| (block, blocks)))
+        });
         let result = service
             .ingest(
                 subject,
@@ -187,16 +207,14 @@ impl Remote {
         body.as_object_mut()
             .unwrap()
             .retain(|_, value| !value.is_null());
-        let response = self
-            .authorize(self.client.post(root.clone()).json(&body))?
-            .send()
-            .await?;
+        let request = self.authorize(self.client.post(root.clone()).json(&body))?;
+        let response = self.within(request.send()).await?;
         let status = response.status();
         ensure!(
             matches!(status, StatusCode::CREATED | StatusCode::CONFLICT),
             "reservation failed (HTTP {status})"
         );
-        let response: Value = response.json().await?;
+        let response: Value = self.within(response.json()).await?;
         let expected = reference(hash)?;
         ensure!(
             response["ref"] == expected,
@@ -223,6 +241,7 @@ impl Remote {
         url.path_segments_mut()
             .map_err(|_| Error::Invalid)?
             .push(id);
+        let reservation = url.clone();
         let target = &response["uploadTarget"];
         let direct = target["kind"] == "presigned-put";
         let req = if direct {
@@ -268,19 +287,31 @@ impl Remote {
                     .header(header::CONTENT_TYPE, "application/octet-stream"),
             )?
         };
-        let res = req
+        let progress = Progress::default();
+        let body = reqwest::Body::wrap_stream(progress.follow(data.into_stream()));
+        let sending = req
             .header(header::CONTENT_LENGTH, h.size_bytes)
-            .body(reqwest::Body::wrap_stream(data.into_stream()))
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
+            .body(body)
+            .send();
+        let res = match progress.watch(self.stall, sending).await {
+            Some(Ok(res)) => Ok(res),
+            Some(Err(error)) => Err(error.without_url().into()),
+            None => Err(anyhow::anyhow!(STALLED)),
+        };
+        let refused = res.as_ref().is_ok_and(|res| !res.status().is_success());
+        // A bucket can have the file although its answer was lost.
+        if refused || (res.is_err() && !direct) {
+            let cancel = self.authorize(self.client.delete(reservation))?;
+            let _ = self.within(cancel.send()).await;
+        }
+        let res = res?;
         ensure!(
-            res.status().is_success(),
+            !refused,
             "attachment transfer failed (HTTP {})",
             res.status()
         );
         if !direct {
-            let result: Value = res.json().await?;
+            let result: Value = self.within(res.json()).await?;
             ensure!(
                 result["hash"] == hash && result["ref"] == expected,
                 "invalid uploaded hash"

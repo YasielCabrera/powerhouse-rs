@@ -19,8 +19,9 @@ mod workflows;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
+    body::Body,
     extract::Request,
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
 };
@@ -32,7 +33,7 @@ pub use package_http::Scope;
 pub use ph_ai as ai;
 pub use ph_analytics as analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
-use ph_attachments::{DownloadSigner, Routes, Service};
+use ph_attachments::{DownloadSigner, Progress, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
 use ph_extensions::{
     Crashed, Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, Runner, Supervisor,
@@ -992,14 +993,23 @@ impl Installation {
                     return refuse();
                 }
                 let started = std::time::Instant::now();
-                let result = match tokio::time::timeout(timeout, next.run(req)).await {
-                    Ok(response) if plain_too_large(&response) => api::failure(
+                let progress = Progress::default();
+                // An upload may take as long as its bytes keep coming.
+                let uploads = req.method() == Method::PUT && path_of_upload(req.uri().path());
+                let req = match uploads {
+                    true => {
+                        req.map(|body| Body::from_stream(progress.follow(body.into_data_stream())))
+                    }
+                    false => req,
+                };
+                let result = match progress.watch(timeout, next.run(req)).await {
+                    Some(response) if plain_too_large(&response) => api::failure(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "PAYLOAD_TOO_LARGE",
                         "The request body is too large.",
                     ),
-                    Ok(response) => response,
-                    Err(_) => api::failure(
+                    Some(response) => response,
+                    None => api::failure(
                         StatusCode::GATEWAY_TIMEOUT,
                         "REQUEST_TIMEOUT",
                         &api::too_slow(timeout),
@@ -1043,6 +1053,9 @@ fn plain_too_large(response: &axum::response::Response) -> bool {
             .headers()
             .get(header::CONTENT_TYPE)
             .is_none_or(|kind| kind.as_bytes().starts_with(b"text/plain"))
+}
+fn path_of_upload(path: &str) -> bool {
+    path.starts_with("/attachments/reservations/")
 }
 impl Attachments {
     /// Open the same content store for HTTP, peer sync and offline recovery.

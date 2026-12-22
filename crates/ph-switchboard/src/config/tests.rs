@@ -443,6 +443,7 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
     let (config, _) = environment(&[
         ("PH_ATTACHMENT_MAX_OPEN_RESERVATIONS", "1"),
         ("PH_ATTACHMENT_ACCOUNT_MAX_BYTES", "2"),
+        ("PH_ATTACHMENT_MAX_BYTES", "5"),
         ("PH_ATTACHMENT_TOTAL_MAX_BYTES", "3"),
         ("PH_ATTACHMENT_UNUSED_DAYS", "4"),
     ])
@@ -450,6 +451,7 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
     let a = config.attachments;
     assert_eq!((a.max_open_reservations, a.unused_days), (1, 4));
     assert_eq!((a.max_account_bytes, a.max_total_bytes), (2, 3));
+    assert_eq!(a.max_bytes, 5);
     assert!(environment(&[("PH_ATTACHMENT_UNUSED_DAYS", "-1")]).is_err());
     let (config, _) = environment(&s3).unwrap();
     let text = view(&config).to_string();

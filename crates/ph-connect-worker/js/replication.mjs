@@ -8,7 +8,7 @@ import {
   createRemoteAttachmentService,
 } from "@powerhousedao/reactor-attachments/client";
 import { readAttachment } from "./attachments.mjs";
-import { maxFile } from "./binary.mjs";
+import { send, until, watchProgress } from "./transfer.mjs";
 
 const rootFor = (entry) => {
   const url = new URL(entry.url);
@@ -24,7 +24,7 @@ const rootFor = (entry) => {
   return url;
 };
 
-function peer(network, entry, signal, check) {
+function peer(network, entry, signal, check, moved) {
   const base = rootFor(entry);
   const inside = (u) =>
     u.origin === base.origin &&
@@ -54,17 +54,16 @@ function peer(network, entry, signal, check) {
     async fetchFn(url, init = {}) {
       check();
       validate(url, init.headers);
-      return fetch(url, {
-        ...init,
-        signal,
-        credentials: "omit",
-        redirect: "error",
-        referrerPolicy: "no-referrer",
-      });
+      return send(url, init, signal, moved);
     },
   });
   return { remote, validate };
 }
+
+const tooLarge = (limit) =>
+  Error(
+    `AttachmentTooLarge: this browser stores files of up to ${limit} bytes`,
+  );
 
 export class Transfers {
   constructor(network) {
@@ -77,12 +76,27 @@ export class Transfers {
     this.enabled = this.mode !== "off";
     this.reports = new Map();
     this.fetching = 0;
+    this.running = new Map();
+    this.turn = Promise.resolve();
     this.controller = new AbortController();
   }
+  // No transfer starts until the network runs again.
   stop() {
-    this.controller.abort();
-    this.controller = new AbortController();
+    this.controller.abort(Error("SessionExpiredError"));
     this.reports.clear();
+  }
+  resume() {
+    if (this.controller.signal.aborted) this.controller = new AbortController();
+  }
+  // Waits until no transfer uses the worker session anymore.
+  async settled() {
+    await Promise.all([...this.running.values()].map(({ done }) => done));
+  }
+  async cancel(entry) {
+    const run = this.running.get(entry);
+    run?.controller.abort();
+    await run?.done;
+    this.reports.delete(entry.id);
   }
   info() {
     const reports = Array.from(this.reports.values());
@@ -112,13 +126,9 @@ export class Transfers {
     const owner = this.network.host;
     const current = this.network.guard(entry);
     const { instance, journal, info } = owner;
-    const signal = AbortSignal.any([
-      this.controller.signal,
-      ...(extra ? [extra] : []),
-      AbortSignal.timeout(30000),
-    ]);
+    const { maxBytes, stallMs } = owner.fileLimits;
+    const ended = [this.controller.signal, ...(extra ? [extra] : [])];
     const check = () => {
-      signal.throwIfAborted();
       current();
       if (
         owner.closed ||
@@ -127,6 +137,27 @@ export class Transfers {
       )
         throw Error("SessionExpiredError");
     };
+    return async (method, documentId, hash, expiresIn) => {
+      const progress = watchProgress(stallMs);
+      const signal = AbortSignal.any([...ended, progress.signal]);
+      const session = { entry, instance, journal, info, maxBytes, signal };
+      session.moved = progress.moved;
+      // The network has nothing to do while the worker does.
+      session.check = () => {
+        progress.rest();
+        signal.throwIfAborted();
+        check();
+      };
+      try {
+        return await this.move(session, method, documentId, hash, expiresIn);
+      } finally {
+        progress.rest();
+      }
+    };
+  }
+  async move(session, method, documentId, hash, expiresIn) {
+    const { entry, instance, journal, info, maxBytes } = session;
+    const { signal, moved, check } = session;
     const binary = (method, hash, other = {}) => {
       check();
       return journal.binary({
@@ -148,93 +179,114 @@ export class Transfers {
         ),
       );
     };
-    const { remote, validate } = peer(this.network, entry, signal, check);
-    return async (method, documentId, hash, expiresIn) => {
-      if (method === "cached")
-        return (await binary("stat", hash)) ? "yes" : "no";
-      const ref = "attachment://v1:" + hash;
-      const grant = () =>
-        verify("grant", {
-          hash,
-          documentId,
-          upload: method === "push",
-          channel: entry.id,
-          url: entry.url,
-        });
+    if (method === "cached") return (await binary("stat", hash)) ? "yes" : "no";
+    const { remote, validate } = peer(
+      this.network,
+      entry,
+      signal,
+      check,
+      moved,
+    );
+    const ref = "attachment://v1:" + hash;
+    const grant = () =>
+      verify("grant", {
+        hash,
+        documentId,
+        upload: method === "push",
+        channel: entry.id,
+        url: entry.url,
+      });
+    await grant();
+    if (method === "target") {
+      const value = await remote.getDownloadTarget(ref, {
+        documentId,
+        signal,
+        expiresIn,
+      });
+      validate(value.url, value.headers);
+      // Target information is returned to the editor. Never include an
+      // application bearer even if a server synthesizes such a header.
+      if (new Headers(value.headers).has("authorization"))
+        throw Error("RemoteDenied");
       await grant();
-      if (method === "target") {
-        const value = await remote.getDownloadTarget(ref, {
+      return value;
+    }
+    ++this.fetching;
+    try {
+      if (method === "push") {
+        const item = await binary("get", hash);
+        if (!item?.content) return "missing";
+        const { header, content } = item;
+        await verify("verify", { hash }, content);
+        const { mimeType, fileName, extension } = header;
+        const upload = await remote.reserve({
+          mimeType,
+          fileName,
+          extension,
           documentId,
-          signal,
-          expiresIn,
+          sizeBytes: content.length,
+          clientHash: hash,
         });
-        validate(value.url, value.headers);
-        // Target information is returned to the editor. Never include an
-        // application bearer even if a server synthesizes such a header.
-        if (new Headers(value.headers).has("authorization"))
-          throw Error("RemoteDenied");
+        if (upload.ref !== ref) throw Error("InvalidReservation");
         await grant();
-        return value;
-      }
-      ++this.fetching;
-      try {
-        if (method === "push") {
-          const item = await binary("get", hash);
-          if (!item?.content) return "missing";
-          const { header, content } = item;
-          await verify("verify", { hash }, content);
-          const { mimeType, fileName, extension } = header;
-          const upload = await remote.reserve({
-            mimeType,
-            fileName,
-            extension,
-            documentId,
-            sizeBytes: content.length,
-            clientHash: hash,
-          });
-          if (upload.ref !== ref) throw Error("InvalidReservation");
-          await grant();
-          const stored = await upload.send(
-            new Blob([content], { type: mimeType }),
-            { signal },
-          );
-          if (stored.hash !== hash || stored.ref !== ref)
-            throw Error("AttachmentIntegrityError");
-          return "ok";
-        }
-        const header = await remote.stat(ref, { documentId });
-        if (header.status === "pending") return "pending";
-        if (
-          header.hash !== hash ||
-          header.status !== "available" ||
-          !Number.isSafeInteger(header.sizeBytes) ||
-          header.sizeBytes < 0 ||
-          header.sizeBytes > maxFile
-        )
-          throw Error("InvalidAttachmentHeader");
-        const { body } = await remote.get(ref, { documentId, signal });
-        const content = await readAttachment(
-          body,
+        const stored = await upload.send(
+          new Blob([content], { type: mimeType }),
           { signal },
-          header.sizeBytes,
         );
-        const stored = await verify("receive", { hash, header }, content);
-        await grant();
-        await binary("store", hash, { header: stored, content });
+        if (stored.hash !== hash || stored.ref !== ref)
+          throw Error("AttachmentIntegrityError");
         return "ok";
-      } catch (e) {
-        if (method === "push" && e instanceof AttachmentAlreadyExists)
-          return "ok";
-        if (e instanceof AttachmentPending) return "pending";
-        if (e instanceof AttachmentNotFound) return "missing";
-        throw e;
-      } finally {
-        --this.fetching;
       }
-    };
+      const header = await remote.stat(ref, { documentId });
+      if (header.status === "pending") return "pending";
+      if (
+        header.hash !== hash ||
+        header.status !== "available" ||
+        !Number.isSafeInteger(header.sizeBytes) ||
+        header.sizeBytes < 0
+      )
+        throw Error("InvalidAttachmentHeader");
+      if (header.sizeBytes > maxBytes) throw tooLarge(maxBytes);
+      const { body } = await remote.get(ref, { documentId, signal });
+      const content = await readAttachment(
+        body,
+        { signal, onProgress: moved, maxBytes },
+        header.sizeBytes,
+      );
+      const stored = await verify("receive", { hash, header }, content);
+      await grant();
+      await binary("store", hash, { header: stored, content });
+      return "ok";
+    } catch (e) {
+      if (method === "push" && e instanceof AttachmentAlreadyExists)
+        return "ok";
+      if (e instanceof AttachmentPending) return "pending";
+      if (e instanceof AttachmentNotFound) return "missing";
+      signal.throwIfAborted();
+      throw e;
+    } finally {
+      --this.fetching;
+    }
   }
+  // A large file can take longer than one exchange of operations. The
+  // operations wait for it once, and then it continues beside them.
   async exchange(entry, authenticated) {
-    if (!this.enabled || entry.local) return;
+    if (!this.enabled || entry.local || this.running.has(entry)) return;
+    if (this.controller.signal.aborted) return;
+    const controller = new AbortController();
+    const done = this.reconcile(entry, authenticated, controller.signal);
+    this.running.set(entry, { controller, done });
+    let timer;
+    const wait = new Promise((resolve) => {
+      timer = setTimeout(resolve, this.network.host.fileLimits.stallMs);
+    });
+    done.finally(() => {
+      clearTimeout(timer);
+      this.running.delete(entry);
+    });
+    await Promise.race([done, wait]);
+  }
+  async reconcile(entry, authenticated, signal) {
     const instance = this.network.host.instance;
     try {
       const report = await instance.transfer(
@@ -242,7 +294,7 @@ export class Transfers {
         entry.url,
         authenticated,
         this.mode,
-        this.bind(entry),
+        this.bind(entry, signal),
       );
       this.reports.set(entry.id, JSON.parse(report));
     } catch {
@@ -256,7 +308,24 @@ export class Transfers {
       });
     }
   }
+  // The page waits for one file at a time, so that the files of several pages
+  // are not in memory together.
+  // `cached` tells whether an earlier request brought the file.
+  async pull(options, hash, signal, cached) {
+    const ended = AbortSignal.any([this.controller.signal, signal]);
+    const previous = this.turn;
+    const turn = Promise.withResolvers();
+    this.turn = previous.then(() => turn.promise);
+    try {
+      await until(previous, ended);
+      if (await cached()) return;
+      await this.request("pull", options, hash, signal);
+    } finally {
+      turn.resolve();
+    }
+  }
   async request(method, options, hash, signal) {
+    let reason;
     if (this.enabled)
       for (const entry of this.network.entries.values()) {
         if (entry.local) continue;
@@ -268,11 +337,13 @@ export class Transfers {
             options.expiresIn,
           );
           if (method === "target" || result === "ok") return result;
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
+          this.controller.signal.throwIfAborted();
           this.network.host.authorize();
+          if (error.message.startsWith("AttachmentTooLarge")) reason = error;
         }
       }
-    throw Error("AttachmentNotFound");
+    throw reason ?? Error("AttachmentNotFound");
   }
 }

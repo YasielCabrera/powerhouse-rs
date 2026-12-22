@@ -44,6 +44,7 @@ impl Task for Follower {
             tracing::debug!(channel=%self.session.remote.id,pushed=report.pushed,applied=report.applied,pending=report.pending,attachments_pending=report.attachments.pending,attachments_failed=report.attachments.failed,"replication cycle");
             tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(self.interval)=>{}}
         }
+        self.session.stop().await;
         Ok(())
     }
 }

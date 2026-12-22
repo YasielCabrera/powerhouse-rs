@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub const PROTOCOL_VERSION: u32 = 4;
 pub struct Service {
     files: attachments::Reservations,
+    pub max_attachment_bytes: u64,
     pub client: Client,
     pub sync: SyncManager,
     processors: processors::Processors,
@@ -81,6 +82,7 @@ impl Service {
         let analytics = ph_analytics::Analytics::new(client.reactor().clone());
         Self {
             files: Default::default(),
+            max_attachment_bytes: attachments::MAX_BYTES,
             client,
             sync,
             processors: Default::default(),

@@ -9,12 +9,15 @@ import {
   SizeMismatch,
   UploadTooLarge,
 } from "@powerhousedao/reactor-attachments/client";
-import { maxFile } from "./binary.mjs";
 
-export async function readAttachment(source, { signal, onProgress }, total) {
+export async function readAttachment(
+  source,
+  { signal, onProgress, maxBytes = Infinity },
+  total,
+) {
   signal?.throwIfAborted();
-  if (source instanceof Blob && source.size > maxFile)
-    throw new UploadTooLarge(maxFile);
+  if (source instanceof Blob && source.size > maxBytes)
+    throw new UploadTooLarge(maxBytes);
   const reader = (
     source instanceof Blob ? source.stream() : source
   ).getReader();
@@ -32,9 +35,9 @@ export async function readAttachment(source, { signal, onProgress }, total) {
       if (!(value instanceof Uint8Array))
         throw TypeError("Expected attachment bytes");
       size += value.byteLength;
-      if (size > maxFile) {
+      if (size > maxBytes) {
         cancel();
-        throw new UploadTooLarge(maxFile);
+        throw new UploadTooLarge(maxBytes);
       }
       parts.push(value);
       onProgress?.(size, total ?? source.size);
@@ -74,6 +77,8 @@ export function localAttachmentService(router) {
         throw new HashMismatch(reply.claimed, reply.actual);
       if (reply.error === "SizeMismatch")
         throw new SizeMismatch(reply.declared, reply.actual);
+      if (reply.error === "UploadTooLarge")
+        throw new UploadTooLarge(reply.limit);
       return reply;
     } catch (error) {
       signal?.throwIfAborted();
@@ -81,13 +86,12 @@ export function localAttachmentService(router) {
         throw new ReservationNotFound(options.reservationId);
       if (error.message === "AttachmentNotFound")
         throw new AttachmentNotFound(options.ref);
-      if (error.message === "UploadTooLarge") throw new UploadTooLarge(maxFile);
       throw error;
     }
   };
   return {
     async reserve(options) {
-      const { reservationId, ref, expiresAtUtc } = await call(
+      const { reservationId, ref, expiresAtUtc, maxBytes } = await call(
         "reserve",
         options,
       );
@@ -96,7 +100,19 @@ export function localAttachmentService(router) {
         ref,
         expiresAtUtc,
         async send(data, opts = {}) {
-          const bytes = await readAttachment(data, opts, options.sizeBytes);
+          // A reservation does not end while the page still reads the file.
+          let renewed = Date.now();
+          const onProgress = (loaded, total) => {
+            opts.onProgress?.(loaded, total);
+            if (Date.now() - renewed < 60000) return;
+            renewed = Date.now();
+            call("renew", { reservationId }).catch(() => {});
+          };
+          const bytes = await readAttachment(
+            data,
+            { signal: opts.signal, onProgress, maxBytes },
+            options.sizeBytes,
+          );
           const result = await call(
             "send",
             { reservationId },

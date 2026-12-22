@@ -56,6 +56,19 @@ try {
         return res.end();
       }
     }
+    if (req.url === "/upload") {
+      let size = 0;
+      for await (const block of req) {
+        size += block.length;
+        await delay(1);
+      }
+      return res.end(JSON.stringify(size));
+    }
+    if (req.url === "/redirected-upload") {
+      req.resume();
+      res.writeHead(307, { location: "/upload" });
+      return res.end();
+    }
     serveFixtures(req, res);
   });
   server.listen(0, "127.0.0.1");
@@ -80,6 +93,16 @@ try {
     return page;
   }
   const one = await tab();
+  const size = 24 * 1024 * 1024;
+  const sent = await one.evaluate((size) => upload("/upload", size), size);
+  assert.equal(sent.status, 200);
+  assert.equal(sent.received, size);
+  assert(sent.blocks > 3, "an upload reports its progress");
+  await assert.rejects(
+    one.evaluate(() => upload("/redirected-upload", 10)),
+    /Failed to fetch/,
+  );
+  console.log("PASS upload progress, and no upload to a redirected address");
   const info = await deadline(
     one.evaluate((ns) => boot(ns), namespace),
     "first worker",

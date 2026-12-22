@@ -1,6 +1,16 @@
 import { clearStorage, connect } from "../js/client.mjs";
 import { attachProfile } from "../js/profile.mjs";
+import { send } from "../js/transfer.mjs";
 import { Sprint } from "../../../interop/sprint.ts";
+// A page has the same request functions as a worker.
+globalThis.upload = async (path, size) => {
+  const { signal } = new AbortController();
+  let blocks = 0;
+  const init = { method: "PUT", body: new Blob([new Uint8Array(size)]) };
+  const url = new URL(path, location.href).href;
+  const answer = await send(url, init, signal, () => blocks++);
+  return { status: answer.status, received: await answer.json(), blocks };
+};
 const sql = "SELECT count(*)::int AS n FROM ph_events";
 globalThis.boot = async (
   namespace,

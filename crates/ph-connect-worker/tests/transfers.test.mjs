@@ -1,0 +1,264 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { localAttachmentService } from "../js/attachments.mjs";
+import { binary } from "../js/binary.mjs";
+import { ReactorHost } from "../js/host.mjs";
+import { Network } from "../js/network.mjs";
+import { attachmentLimits } from "../js/transfer.mjs";
+
+const MiB = 1024 * 1024;
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// The bytes and the checks of a worker, without its Reactor.
+function owner(options) {
+  const files = new Map();
+  const host = {
+    options: { localAttachments: true, ...options },
+    fileLimits: attachmentLimits(options),
+    info: {},
+    authorize: ReactorHost.prototype.authorize,
+    broadcast() {},
+    journal: {
+      async binary({ method, hash, header, content }) {
+        if (method === "store") files.set(hash, { header, content });
+        return files.get(hash);
+      },
+    },
+    instance: {
+      async attachment(session, method, options, bytes) {
+        const args = JSON.parse(options);
+        if (method === "read")
+          return JSON.stringify({ hash: args.ref.slice(-64) });
+        if (method === "reserve")
+          return JSON.stringify({ ...args, reservationId: "one" });
+        if (method !== "receive") return "null";
+        assert.equal(digest(bytes), args.hash);
+        return JSON.stringify(args.header);
+      },
+    },
+  };
+  host.serial = ReactorHost.prototype.serial;
+  host.tasks = Promise.resolve();
+  host.network = new Network(host);
+  return { host, files };
+}
+async function serve(t, answer) {
+  const server = createServer((req, res) => {
+    if (req.url.includes("/download-target")) {
+      const target = { kind: "presigned-get", method: "GET", headers: {} };
+      target.url = "http://" + req.headers.host + "/content";
+      target.expiresAtUtc = "2100-01-01T00:00:00.000Z";
+      return res.end(JSON.stringify(target));
+    }
+    answer(req, res).catch(() => res.destroy());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${server.address().port}/graphql/r`;
+  return { name: "hub", id: "hub", url, collectionId: "drive.main.id" };
+}
+async function until(ready) {
+  const end = performance.now() + 20000;
+  while (!ready()) {
+    assert(performance.now() < end, "the expected state did not occur");
+    await delay(10);
+  }
+}
+const metadata = (bytes) => ({
+  "attachment-metadata": JSON.stringify({
+    fileName: "film.bin",
+    mimeType: "application/octet-stream",
+    extension: null,
+    sizeBytes: bytes.length,
+    createdAtUtc: "2026-01-01T00:00:00.000Z",
+    lastAccessedAtUtc: "2026-01-01T00:00:00.000Z",
+  }),
+});
+
+test("a download that moves takes any time, and one that stalls ends", async (t) => {
+  const stallMs = 1500;
+  const film = Buffer.alloc(12 * 1024, 7);
+  const { host, files } = owner({ attachmentStallMs: stallMs });
+  let stuck = false;
+  const entry = await serve(t, async (req, res) => {
+    res.writeHead(200, metadata(film));
+    if (req.method === "HEAD") return res.end();
+    for (let at = 0; at < film.length; at += 1024) {
+      await delay(200);
+      res.write(film.subarray(at, at + 1024));
+      if (stuck) return;
+    }
+    res.end();
+  });
+  host.network.entries.set(entry.name, entry);
+  const pull = () =>
+    host.network.files.bind(entry)("pull", "doc", digest(film));
+  const started = performance.now();
+  assert.equal(await pull(), "ok");
+  assert(performance.now() - started > stallMs);
+  assert.deepEqual(Buffer.from(files.get(digest(film)).content), film);
+
+  stuck = true;
+  files.clear();
+  await assert.rejects(pull(), /AttachmentTransferStalled/);
+  assert.equal(files.size, 0);
+});
+
+test("an upload that moves takes any time, and one that stalls ends", async (t) => {
+  const stallMs = 1500;
+  const film = Buffer.alloc(24 * MiB, 7);
+  const hash = digest(film);
+  const { host, files } = owner({ attachmentStallMs: stallMs });
+  files.set(hash, {
+    header: { mimeType: "application/octet-stream", fileName: "film.bin" },
+    content: film,
+  });
+  let stuck = false;
+  const entry = await serve(t, async (req, res) => {
+    const ref = "attachment://v1:" + hash;
+    if (req.method === "POST") {
+      res.writeHead(201, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ reservationId: "one", ref }));
+    }
+    if (stuck) return;
+    const received = createHash("sha256");
+    let waited = 0;
+    for await (const block of req) {
+      received.update(block);
+      waited += block.length;
+      if (waited < MiB) continue;
+      waited = 0;
+      await delay(100);
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ hash: received.digest("hex"), ref }));
+  });
+  host.network.entries.set(entry.name, entry);
+  const push = () => host.network.files.bind(entry)("push", "doc", hash);
+  const started = performance.now();
+  assert.equal(await push(), "ok");
+  assert(performance.now() - started > stallMs);
+  stuck = true;
+  await assert.rejects(push(), /AttachmentTransferStalled/);
+});
+
+test("operations do not wait for a transfer that takes long", async () => {
+  const { host } = owner({ attachmentStallMs: 50 });
+  const entry = { name: "hub", id: "hub", url: "https://hub.example/graphql" };
+  host.network.entries.set(entry.name, entry);
+  let transfers = 0;
+  const film = Promise.withResolvers();
+  host.instance.transfer = async () => {
+    transfers++;
+    await film.promise;
+    return "{}";
+  };
+  const { files } = host.network;
+  await files.exchange(entry, true);
+  await files.exchange(entry, true);
+  assert.equal(transfers, 1);
+  let settled = false;
+  const stopping = host.network.stop().then(() => (settled = true));
+  await delay(20);
+  assert(!settled);
+  film.resolve();
+  await stopping;
+  // An exchange that ends now starts no transfer.
+  await files.exchange(entry, true);
+  assert.equal(transfers, 1);
+  host.options.autoSync = false;
+  host.network.schedule();
+  await files.exchange(entry, true);
+  assert.equal(transfers, 2);
+  host.network.ports.suspend();
+});
+
+test("a page that opens a file does not hold up the worker", async (t) => {
+  const { host } = owner();
+  const film = Buffer.from("film");
+  const asked = Promise.withResolvers();
+  const entry = await serve(t, async (req, res) => {
+    res.writeHead(200, metadata(film));
+    if (req.method === "HEAD") return res.end();
+    res.write(film.subarray(0, 1));
+    asked.resolve();
+  });
+  host.network.entries.set(entry.name, entry);
+  Object.assign(host, {
+    clients: new Set(),
+    inflight: new Set(),
+    accepted: new Set(),
+    track: ReactorHost.prototype.track,
+    call: async (session, method) => method,
+  });
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => port1.close());
+  const answers = new Map();
+  port1.onmessage = ({ data }) => answers.set(data.id, data);
+  ReactorHost.prototype.connect.call(host, port2);
+  for (const connection of host.clients) connection.ready = true;
+  const options = { ref: "attachment://v1:" + digest(film), documentId: "doc" };
+  port1.postMessage({ k: "ph-files", id: "file", method: "get", options });
+  await asked.promise;
+  port1.postMessage({
+    k: "req",
+    id: "read",
+    method: "read.get",
+    args: ["doc"],
+  });
+  await until(() => answers.get("read")?.value === "read.get");
+  assert(!answers.has("file"));
+
+  // A change of the profile ends the download, and waits for its end.
+  assert.equal(host.inflight.size, 1);
+  await host.network.stop();
+  await Promise.allSettled([...host.inflight]);
+  await until(() => answers.get("file")?.k === "err");
+  assert.equal(host.inflight.size, 0);
+});
+
+test("the host sets the size limit, and a larger file gets a clear error", async (t) => {
+  const film = Buffer.alloc(40 * MiB);
+  const ref = "attachment://v1:" + digest(film);
+  const entry = await serve(t, async (req, res) => {
+    res.writeHead(200, metadata(film));
+    res.end(req.method === "HEAD" ? undefined : film);
+  });
+  const page = (options) => {
+    const { host } = owner(options);
+    host.network.entries.set(entry.name, entry);
+    const request = async (message) => {
+      const { signal } = new AbortController();
+      return binary(host, "page", message("one"), signal);
+    };
+    return localAttachmentService({ request });
+  };
+  const options = { mimeType: "text/plain", fileName: "film.bin" };
+  const small = page({});
+  const tooLarge = { name: "UploadTooLarge", message: /33554432/ };
+  await assert.rejects(
+    small.reserve({ ...options, sizeBytes: film.length }),
+    tooLarge,
+  );
+  const upload = await small.reserve(options);
+  await assert.rejects(upload.send(new Blob([film])), tooLarge);
+  await assert.rejects(
+    small.get(ref, { documentId: "doc" }),
+    /AttachmentTooLarge: .* 33554432 bytes/,
+  );
+
+  const large = page({ maxAttachmentBytes: 64 * MiB });
+  await large.reserve({ ...options, sizeBytes: film.length });
+  const { header } = await large.get(ref, { documentId: "doc" });
+  assert.equal(header.sizeBytes, film.length);
+  for (const maxAttachmentBytes of [0, 1.5, "1", 1024 * MiB])
+    assert.throws(() => attachmentLimits({ maxAttachmentBytes }));
+});

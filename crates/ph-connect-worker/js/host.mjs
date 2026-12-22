@@ -8,6 +8,7 @@ import { appKey } from "./identity.mjs";
 import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { binary } from "./binary.mjs";
+import { attachmentLimits } from "./transfer.mjs";
 import { ProcessorOwner } from "./processors.mjs";
 import { TypescriptStore } from "./typescript.mjs";
 import { listsReactorTables, ownControls, requireAdmin } from "./access.mjs";
@@ -116,6 +117,7 @@ export class ReactorHost {
     this.accepted = new Set();
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
+    this.fileLimits = attachmentLimits(options);
     this.network = new Network(this);
     this.typescript = new TypescriptStore(this);
   }
@@ -185,9 +187,13 @@ export class ReactorHost {
       method,
       method === "page" ? args : JSON.stringify(args),
     );
+    return JSON.parse(await this.track(job));
+  }
+  // The Reactor and its journal close only after this work.
+  async track(job) {
     this.inflight.add(job);
     try {
-      return JSON.parse(await job);
+      return await job;
     } finally {
       this.inflight.delete(job);
     }
@@ -358,6 +364,7 @@ export class ReactorHost {
         this.options.documentDrive === true,
         JSON.stringify(this.options.protocol),
         old ? JSON.stringify(this.info.models) : undefined,
+        this.fileLimits.maxBytes,
       );
       // A locked wallet can answer the hello handshake before it owns a
       // session. Only touch its stale broker channels once the credentials
@@ -419,6 +426,8 @@ export class ReactorHost {
             this.proof,
             this.options.documentDrive === true,
             JSON.stringify(this.options.protocol),
+            undefined,
+            this.fileLimits.maxBytes,
           );
         } catch (cause) {
           // Without a Reactor this worker must not keep the profile.
@@ -801,13 +810,14 @@ class Connection {
     const exclusive =
       (k === "sync-op" &&
         ["add", "remove", "bindRemote"].includes(msg.method)) ||
+      // A download can take long, and changes nothing that others wait for.
+      (k === "ph-files" && !["stat", "get", "target"].includes(msg.method)) ||
       [
         "hello",
         "identity",
         "register-packages",
         "unregister-packages",
         "admin",
-        "ph-files",
         "adopt-sync-peer",
         "remove-sync-peer",
       ].includes(k);
@@ -878,7 +888,8 @@ class Connection {
     const { k, method, args = [], id } = msg;
     const call = (method, args) => this.host.call(this.session, method, args);
     const options = this.host.options;
-    if (k === "ph-files") return binary(this.host, this.session, msg, signal);
+    if (k === "ph-files")
+      return this.host.track(binary(this.host, this.session, msg, signal));
     if (k === "ph-copy") return this.host.typescript.call(method);
     if (k === "req") {
       if (

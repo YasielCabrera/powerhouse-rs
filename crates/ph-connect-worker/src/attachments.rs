@@ -6,8 +6,10 @@ use ph_attachment_core::{
 };
 use ph_wire::{millis_iso, parse_millis};
 
+/// The host can choose another limit.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PENDING: usize = 128;
+const RESERVATION_MS: i64 = 15 * 60 * 1000;
 
 #[derive(Default)]
 pub(crate) struct Reservations(Mutex<BTreeMap<String, (String, Reservation)>>);
@@ -31,7 +33,10 @@ impl Service {
         reactor.check_author()?;
         let now = i64::try_from(reactor.store().now_ms().await?)?;
         let time = millis_iso(now)?;
-        ensure!(data.len() as u64 <= MAX_BYTES, "UploadTooLarge");
+        ensure!(
+            data.len() as u64 <= self.max_attachment_bytes,
+            "UploadTooLarge"
+        );
         let mut requested = None;
         match method {
             "receive" if session == "network" => {
@@ -97,7 +102,8 @@ impl Service {
                 let opts: Options = serde_json::from_value(args.clone())?;
                 opts.validate()?;
                 ensure!(
-                    opts.size_bytes.is_none_or(|v| v <= MAX_BYTES),
+                    opts.size_bytes
+                        .is_none_or(|v| v <= self.max_attachment_bytes),
                     "UploadTooLarge"
                 );
                 if let Some(id) = &opts.document_id {
@@ -107,7 +113,7 @@ impl Service {
                     reservation_id: Uuid::new_v4().to_string(),
                     reference: opts.client_hash.as_deref().map(reference).transpose()?,
                     created_at_utc: time,
-                    expires_at_utc: millis_iso(now + 15 * 60 * 1000)?,
+                    expires_at_utc: millis_iso(now + RESERVATION_MS)?,
                     options: opts,
                 };
                 let mut pending = self
@@ -128,7 +134,7 @@ impl Service {
                 ensure!(hash(data) == args["hash"], "AttachmentIntegrityError");
                 return Ok(Value::Null);
             }
-            "send" | "finish" => {}
+            "send" | "finish" | "renew" => {}
             _ => anyhow::bail!("UnknownAttachmentMethod"),
         }
         let mut pending = self
@@ -146,11 +152,15 @@ impl Service {
         }
         let id = text(&args["reservationId"])?;
         let (_, r) = pending
-            .get(id)
+            .get_mut(id)
             .filter(|(s, _)| s == session)
             .context("ReservationNotFound")?;
         if method == "finish" {
             pending.remove(id);
+            return Ok(Value::Null);
+        }
+        if method == "renew" {
+            r.expires_at_utc = millis_iso(now + RESERVATION_MS)?;
             return Ok(Value::Null);
         }
         let opts = &r.options;

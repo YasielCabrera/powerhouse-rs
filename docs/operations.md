@@ -712,8 +712,8 @@ Other limits have their own place:
 
 | Limit | Setting or fixed value |
 | --- | --- |
-| Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60 |
-| Attachment size | `attachments.maxBytes`, 256 MiB |
+| Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60. For an attachment upload the time starts again with each block |
+| Attachment size and the time to upload | See [Attachment limits](#attachment-limits) |
 | Open reservations of one account for attachments | `attachments.maxOpenReservations` or `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS`, 1,000. `0` turns the limit off. The next request gets status 429 until an upload finishes, is cancelled or expires |
 | Attachment bytes of one account | `attachments.maxAccountBytes` or `PH_ATTACHMENT_ACCOUNT_MAX_BYTES`. Off (`0`) by default, as in TypeScript. A file counts for the account that stored it first. Above the limit an upload gets status 507 |
 | Attachment bytes of the server | `attachments.maxTotalBytes` or `PH_ATTACHMENT_TOTAL_MAX_BYTES`. Off (`0`) by default, as in TypeScript. Files from peers count too |
@@ -783,6 +783,23 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 - After the last attempt the job fails, and its error lists the reason of each attempt.
 
 **A write needs an answer from the service that knows its signer.** When that service does not answer, the request asks again for 2 seconds. One question can take up to 5 seconds. Then the request fails with status 503 and the code `TRUST_UNAVAILABLE`. The server stored nothing, and sync clients of Rust and TypeScript send the operations again.
+
+### Attachment limits
+
+The defaults of this server differ from the TypeScript Switchboard:
+
+| | This server | TypeScript |
+| --- | --- | --- |
+| Size of one attachment | 256 MiB. Set `attachments.maxBytes` or `PH_ATTACHMENT_MAX_BYTES`. A larger file gets status 413 | No limit |
+| Time that a reservation stays open | 1 hour. Set `attachments.reservationTtlSeconds` | 24 hours |
+| Time with direct S3 uploads | 15 minutes. Set `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` | The same |
+| Who can upload | An account that can create or change a document | Every verified account |
+
+**A slow upload can take any time.** The server ends an upload when no byte arrives for `server.requestSeconds`, and it extends the reservation while bytes arrive. It cannot see an upload that goes directly to S3, so such an upload must finish before its reservation ends.
+
+A transfer between two servers ends when nothing moves for 60 seconds. If it takes longer than one exchange of operations, it continues while the operations keep syncing. The desktop app and a single `ph-rs` sync start a file again with each exchange, so a file must arrive within the time of one exchange there. For the browser see [Connect](connect.md).
+
+**With direct S3 uploads the byte limits are less exact.** The server counts the announced sizes of the open uploads of an account. It sees the bytes only after the upload, so an upload can succeed and the server can still remove the file, when other uploads used the last bytes meanwhile.
 
 ### Remove unused attachments
 

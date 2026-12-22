@@ -5,7 +5,8 @@ use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::Mutex, task::JoinHandle};
 
 /// Channel IDs survive restarts. A change of endpoint must allocate a fresh
 /// ID. Authentication secrets never enter the channel or config file.
@@ -136,6 +137,7 @@ impl Peer {
             transport,
             manager: manager.clone(),
             attachments,
+            transfers: Default::default(),
         })
     }
 }
@@ -146,6 +148,14 @@ pub struct PeerSession {
     pub transport: Graphql,
     manager: SyncManager,
     attachments: Option<Replica>,
+    transfers: Arc<Mutex<Option<Transfers>>>,
+}
+/// A large file can take longer than one exchange of operations.
+struct Transfers(JoinHandle<Result<TransferReport>>);
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +196,8 @@ impl PeerSession {
         };
         Some(holds.into_iter().map(describe).collect())
     }
+    /// Exchange operations, then files. Transfers that take longer continue
+    /// between the calls, as long as this session exists.
     pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
         let started = tokio::time::Instant::now();
         let operations = self
@@ -197,9 +209,23 @@ impl PeerSession {
                 .manager
                 .load(ph_sync::Role::Request, &self.remote.id)
                 .await?;
-            let remaining = timeout.saturating_sub(started.elapsed());
-            match tokio::time::timeout(remaining, service.reconcile(&channel)).await {
-                Ok(report) => report?,
+            let mut transfers = self.transfers.lock().await;
+            // The operations do not wait for transfers of an earlier call.
+            let wait = match &*transfers {
+                None => timeout.saturating_sub(started.elapsed()),
+                Some(_) => Duration::ZERO,
+            };
+            let running = transfers.get_or_insert_with(|| {
+                let service = service.clone();
+                Transfers(tokio::spawn(
+                    async move { service.reconcile(&channel).await },
+                ))
+            });
+            match tokio::time::timeout(wait, &mut running.0).await {
+                Ok(report) => {
+                    *transfers = None;
+                    report??
+                }
                 Err(_) => TransferReport {
                     pending: 1,
                     ..Default::default()
@@ -212,6 +238,16 @@ impl PeerSession {
             operations,
             attachments,
         })
+    }
+}
+
+impl PeerSession {
+    /// End the transfers that still run.
+    pub async fn stop(&self) {
+        if let Some(mut running) = self.transfers.lock().await.take() {
+            running.0.abort();
+            let _ = (&mut running.0).await;
+        }
     }
 }
 
