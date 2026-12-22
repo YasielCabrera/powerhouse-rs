@@ -8,6 +8,29 @@ function pieceBlocks(piece, kind) {
     : (value ?? {});
 }
 
+// The timeout and retry of a step that sets none, as TypeScript reads them. A
+// package can hold anything, so only a valid declaration counts.
+function actionDefaults(action) {
+  const { defaultTimeoutSeconds: timeout, defaultRetry: retry } = action;
+  const defaults = {};
+  if (Number.isFinite(timeout) && timeout > 0)
+    defaults.defaultTimeoutSeconds = timeout;
+  if (Number.isInteger(retry?.maxAttempts) && retry.maxAttempts >= 1) {
+    const { maxAttempts, backoff, retryOn } = retry;
+    defaults.defaultRetry = { maxAttempts };
+    if (["FIXED", "EXPONENTIAL"].includes(backoff))
+      defaults.defaultRetry.backoff = backoff;
+    for (const key of ["initialDelaySeconds", "maxDelaySeconds"])
+      if (Number.isFinite(retry[key])) defaults.defaultRetry[key] = retry[key];
+    if (Array.isArray(retryOn))
+      defaults.defaultRetry.retryOn = retryOn.filter(
+        (entry) => typeof entry === "string",
+      );
+  } else if (action.errorHandlingOptions?.retryOnFailure?.defaultValue === true)
+    defaults.defaultRetry = { maxAttempts: 3 };
+  return defaults;
+}
+
 function describePiece(piece) {
   const fields = [
     "displayName",
@@ -62,6 +85,7 @@ function describePiece(piece) {
         requireReactor,
         classification,
         errorHandlingOptions,
+        ...(kind === "action" ? actionDefaults(block) : {}),
         props: items,
         propertyGroups,
         sampleData,

@@ -757,9 +757,8 @@ impl Engine {
             Err(f) => {
                 // A step test shows its failure. Only the step's own retry applies.
                 let testing = job.entry.run.test_step.is_some();
-                let default = (!testing)
-                    .then(|| flow.policy.default_retry.clone().or(block.default_retry()))
-                    .flatten();
+                let default = (!testing).then(|| flow.policy.retry().cloned());
+                let default = default.and_then(|retry| retry.or_else(|| block.default_retry()));
                 let delay = step
                     .retry
                     .as_ref()
@@ -817,8 +816,9 @@ impl Engine {
             .timeout_seconds
             .filter(|v| *v > 0)
             .map(Duration::from_secs)
+            .or_else(|| action.default_timeout())
             .unwrap_or(self.limits.step_timeout)
-            .min(Duration::from_secs(86_400));
+            .min(crate::pieces::MAX_TIMEOUT);
         let timeout = run.deadline.map_or(timeout, |d| {
             timeout.min(Duration::from_millis(d.saturating_sub(now)))
         });

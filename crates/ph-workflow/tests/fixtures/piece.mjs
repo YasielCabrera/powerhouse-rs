@@ -129,6 +129,20 @@ const actions = {
   connect: block("connect", { url: text(true) }, async ({ propsValue }) => ({
     status: (await fetch(propsValue.url)).status,
   })),
+  stubborn: block(
+    "stubborn",
+    {},
+    async () => {
+      throw new Error("not today");
+    },
+    { defaultRetry: { maxAttempts: 3, initialDelaySeconds: 0 } },
+  ),
+  sluggish: block(
+    "sluggish",
+    {},
+    () => new Promise((resolve) => setTimeout(resolve, 20_000)),
+    { defaultTimeoutSeconds: 1 },
+  ),
   // The name of the published HTTP piece's action.
   send_request: block(
     "send_request",

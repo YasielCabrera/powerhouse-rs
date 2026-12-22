@@ -120,6 +120,11 @@ pub struct Policy {
     pub on_failure: OnFailure,
 }
 impl Policy {
+    /// The retry of steps without their own. One attempt, which a new workflow
+    /// document has, counts as not set.
+    pub(crate) fn retry(&self) -> Option<&Retry> {
+        self.default_retry.as_ref().filter(|r| r.max_attempts > 1)
+    }
     /// When a run that starts or resumes at `now` has to be over.
     pub(crate) fn deadline(&self, now: u64) -> Option<u64> {
         self.run_timeout_seconds

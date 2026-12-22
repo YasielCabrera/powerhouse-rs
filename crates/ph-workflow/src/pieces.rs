@@ -93,6 +93,8 @@ pub(crate) struct Block {
     /// A general HTTP request, whose method says whether it only reads.
     request: bool,
 }
+/// The longest time for one attempt of a step.
+pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The published piece for HTTP requests, and its action that sends one.
 const REQUEST: (&str, &str) = ("@activepieces/piece-http", "send_request");
 impl Block {
@@ -146,17 +148,6 @@ impl Block {
             return Err(Failure::new(text("name"), text("message")));
         }
         Ok(reply)
-    }
-    /// Retries a step gets when neither it nor its workflow says otherwise.
-    fn default_retry(&self) -> Option<Retry> {
-        let on = &self.descriptor["errorHandlingOptions"]["retryOnFailure"]["defaultValue"];
-        (on == true).then(|| Retry {
-            max_attempts: 3,
-            initial_delay_seconds: 5.,
-            max_delay_seconds: 300.,
-            backoff: Some("EXPONENTIAL".into()),
-            retry_on: vec![],
-        })
     }
     /// An indeterminate failure means that the worker never answered. Every
     /// other failure is the piece's own answer.
@@ -274,8 +265,26 @@ impl Action for Block {
     fn reactor_access(&self) -> Option<&Access> {
         Some(&self.access)
     }
+    /// What the piece leaves out has the values of TypeScript.
     fn default_retry(&self) -> Option<Retry> {
-        Block::default_retry(self)
+        let declared = &self.descriptor["defaultRetry"];
+        let seconds = |name: &str| declared[name].as_f64();
+        let cap = seconds("maxDelaySeconds");
+        let first = cap.filter(|cap| *cap > 0.).map_or(5., |cap| cap.min(5.));
+        let entries = declared["retryOn"].as_array().into_iter().flatten();
+        Some(Retry {
+            max_attempts: declared["maxAttempts"].as_f64()? as u32,
+            initial_delay_seconds: seconds("initialDelaySeconds").unwrap_or(first),
+            max_delay_seconds: cap.unwrap_or(300.),
+            backoff: Some(declared["backoff"].as_str().unwrap_or("EXPONENTIAL").into()),
+            retry_on: entries
+                .filter_map(|e| Some(e.as_str()?.to_owned()))
+                .collect(),
+        })
+    }
+    fn default_timeout(&self) -> Option<Duration> {
+        let seconds = self.descriptor["defaultTimeoutSeconds"].as_f64()?;
+        Duration::try_from_secs_f64(seconds.min(MAX_TIMEOUT.as_secs_f64())).ok()
     }
     async fn execute(&self, c: Call<'_>) -> std::result::Result<Outcome, Failure> {
         let public = c.services.engine.public_url.as_deref();

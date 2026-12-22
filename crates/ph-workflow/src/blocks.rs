@@ -247,6 +247,10 @@ pub trait Action: Send + Sync + 'static {
     fn default_retry(&self) -> Option<crate::Retry> {
         None
     }
+    /// Used when the step sets no timeout.
+    fn default_timeout(&self) -> Option<Duration> {
+        None
+    }
     /// Default to the conservative behavior for a crash after request dispatch.
     fn effect(&self) -> Effect {
         Effect::External
