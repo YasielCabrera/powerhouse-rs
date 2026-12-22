@@ -300,42 +300,38 @@ pub(crate) async fn service(
             let doc = ctx.require(&key(args)?).await?;
             let incoming = args["incoming"] == true;
             let edges_only = args["edges"] == true;
-            let mut values = vec![];
-            let docs = if incoming {
-                ctx.find(&Filter {
-                    branch: Some(doc.header.branch.clone()),
-                    include_deleted: edges_only,
-                    ..Default::default()
-                })
-                .await?
+            let edges = if incoming {
+                ctx.sources(&doc.key()).await?
             } else {
-                vec![doc.clone()]
+                doc.relationships
             };
-            for origin in docs {
-                for edge in &origin.relationships {
-                    if incoming && edge.target_id != doc.header.id {
-                        continue;
-                    }
-                    if args["kind"]
-                        .as_str()
-                        .is_some_and(|k| k != edge.relationship_type)
-                    {
-                        continue;
-                    }
-                    let Some(target) = ctx
-                        .get(&DocumentKey::new(&edge.target_id, &origin.header.branch))
-                        .await?
-                    else {
-                        continue;
-                    };
-                    values.push(if edges_only {
-                        json!(edge)
-                    } else if incoming {
-                        select(origin.clone(), view)
-                    } else {
-                        select(target, view)
-                    });
+            let mut values = vec![];
+            for edge in edges {
+                if args["kind"]
+                    .as_str()
+                    .is_some_and(|k| k != edge.relationship_type)
+                {
+                    continue;
                 }
+                if edges_only && incoming {
+                    // The source can be a deleted document.
+                    values.push(json!(edge));
+                    continue;
+                }
+                let other = if incoming {
+                    &edge.source_id
+                } else {
+                    &edge.target_id
+                };
+                let other = DocumentKey::new(other, &doc.header.branch);
+                let Some(other) = ctx.get(&other).await? else {
+                    continue;
+                };
+                values.push(if edges_only {
+                    json!(edge)
+                } else {
+                    select(other, view)
+                });
             }
             page(values, paging)
         }

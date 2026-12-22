@@ -1,12 +1,13 @@
 use crate::execution::Head;
+use crate::links::{Linked, Published};
 use crate::{
-    ConsistencyToken, Document, DocumentKey, Edge, GROUP, Job, Reactor, Row, Subject, Targets,
-    VIEW, event_row,
+    ConsistencyToken, Document, DocumentKey, Edge, GROUP, Job, MAX_TRIES, Reactor, Row, Subject,
+    Targets, VIEW, event_row, over_limit,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{MemberChange, grouped_targets};
 use ph_policy::{Groups, ReadGate, referenced_group_ids};
-use ph_wire::{AUTH, GLOBAL, LOCAL, parse_millis};
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +15,7 @@ use web_time::Instant;
 
 /// The in-memory store never waits. Let other tasks and timers run between
 /// two pages of a long read.
-async fn pause() {
+pub(crate) async fn pause() {
     #[cfg(not(target_arch = "wasm32"))]
     tokio::task::yield_now().await;
 }
@@ -38,6 +39,36 @@ pub struct OperationFilter {
     pub timestamp_from: Option<String>,
     pub timestamp_to: Option<String>,
     pub effective: bool,
+}
+
+/// An operation filter with its times read once.
+pub(crate) struct Selection<'a> {
+    filter: &'a OperationFilter,
+    from: Option<i64>,
+    to: Option<i64>,
+}
+impl<'a> Selection<'a> {
+    pub fn new(filter: &'a OperationFilter) -> Result<Self> {
+        let time = |value: &Option<String>| value.as_deref().map(parse_millis).transpose();
+        Ok(Self {
+            from: time(&filter.timestamp_from)?,
+            to: time(&filter.timestamp_to)?,
+            filter,
+        })
+    }
+    pub fn contains(&self, op: &crate::Operation) -> Result<bool> {
+        let action = &op.action;
+        let ms = parse_millis(&action.timestamp_utc_ms)?;
+        let named = |names: &Option<Vec<String>>, name: &String| {
+            let names = names.as_ref();
+            names.is_none_or(|names| names.is_empty() || names.contains(name))
+        };
+        Ok(named(&self.filter.scopes, &action.scope)
+            && named(&self.filter.action_types, &action.kind)
+            && self.filter.since_revision.is_none_or(|r| op.index >= r)
+            && self.from.is_none_or(|from| ms >= from)
+            && self.to.is_none_or(|to| ms <= to))
+    }
 }
 
 type Permissions = std::sync::Arc<dyn Fn(&Subject, &str) -> bool + Send + Sync>;
@@ -91,11 +122,11 @@ impl Reactor {
                 !self.store().is_purged(&key.document_id).await?,
                 "DocumentPurgedError"
             );
-            let (_, view) = self.record::<Document>(VIEW, &key.storage_key()).await?;
+            let (_, view) = self.published(&key.storage_key()).await?;
             if view.is_none_or(|v| {
                 positions
                     .iter()
-                    .any(|(scope, &index)| v.revision(scope) <= index)
+                    .any(|(scope, &index)| v.document.revision(scope) <= index)
             }) {
                 return Ok(false);
             }
@@ -285,8 +316,8 @@ impl View {
             .map(DocumentKey::storage_key)
             .collect::<Vec<_>>();
         let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
-        let result = self.reactor.store().lookup(crate::HEAD, &refs).await?;
         self.reactor.verify_profile().await?;
+        let result = self.reactor.store().lookup(crate::HEAD, &refs).await?;
         result
             .into_iter()
             .map(|entry| {
@@ -309,11 +340,19 @@ impl View {
     ) -> Result<Vec<(DocumentKey, ReplicationBasis)>> {
         let mut result = Vec::new();
         for chunk in keys.chunks(64) {
-            for head in self.heads(chunk).await? {
+            for mut head in self.heads(chunk).await? {
                 let key = head.document.key();
-                if self.permitted(&key.document_id)
-                    && let Some(grant) = self.replication_basis(&key, &head).await?
-                {
+                if !self.permitted(&key.document_id) {
+                    continue;
+                }
+                let links = head.links;
+                if !self.reactor.link(&mut head.document, links).await? {
+                    let (_, Some(current)) = self.reactor.linked_head(&key).await? else {
+                        continue;
+                    };
+                    head = current;
+                }
+                if let Some(grant) = self.replication_basis(&key, &head).await? {
                     result.push((key, grant));
                 }
             }
@@ -378,22 +417,47 @@ impl View {
         deleted: bool,
     ) -> Result<Option<Document>> {
         let key = self.reactor.resolve(key).await?;
-        let (_, doc) = self
-            .reactor
-            .record::<Document>(VIEW, &key.storage_key())
-            .await?;
-        let Some(doc) = doc else { return Ok(None) };
-        if !doc.ready() || (!deleted && doc.deleted()) {
+        for _ in 0..MAX_TRIES {
+            let Some((mut doc, links)) = self.read(&key, scopes, deleted).await? else {
+                return Ok(None);
+            };
+            if self.reactor.link(&mut doc, links).await? {
+                return Ok(Some(doc));
+            }
+        }
+        Err(over_limit())
+    }
+    /// Like `get`, without the relationships and the folders. For a caller
+    /// that does not use them, because a drive can have very many.
+    pub async fn get_bare(&self, key: &DocumentKey) -> Result<Option<Document>> {
+        self.bare(key, false).await
+    }
+    /// Like `get_bare`. The caller selects whether to see a deleted document.
+    pub async fn bare(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Document>> {
+        let key = self.reactor.resolve(key).await?;
+        Ok(self.read(&key, None, deleted).await?.map(|(doc, _)| doc))
+    }
+    /// The visible part of a document, and which links its caller may add.
+    async fn read(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+        deleted: bool,
+    ) -> Result<Option<(Document, Linked)>> {
+        let (_, view) = self.reactor.published(&key.storage_key()).await?;
+        let Some(view) = view else { return Ok(None) };
+        if !view.document.ready() || (!deleted && view.document.deleted()) {
             return Ok(None);
         }
-        let allowed = self.access(&key).await?;
-        Ok(Self::filtered(doc, &allowed, scopes))
+        let allowed = self.access(key).await?;
+        Ok(Self::filtered(view, &allowed, scopes))
     }
     fn filtered(
-        mut doc: Document,
+        view: Published,
         allowed: &BTreeSet<String>,
         scopes: Option<&[String]>,
-    ) -> Option<Document> {
+    ) -> Option<(Document, Linked)> {
+        let mut doc = view.document;
         if allowed.is_empty() {
             return None;
         }
@@ -411,11 +475,8 @@ impl View {
         // positions remain in the header, except for unauthorized scopes.
         doc.revisions.retain(|s, _| allowed.contains(s));
         doc.hashes.retain(|s, _| keep(s));
-        if !keep(&"document".into()) {
-            doc.relationships.clear();
-            doc.folders = Default::default();
-        }
-        Some(doc)
+        let links = allowed.contains(DOCUMENT).then_some(view.links);
+        Some((doc, links.unwrap_or_default()))
     }
 
     /// Reconstruct the exact state after a delivered event, or the current
@@ -477,11 +538,13 @@ impl View {
             }
         } else {
             let mut after = None;
+            let kind = filter.document_type.as_deref();
             loop {
-                let page = store.scan(VIEW, "", after.as_deref(), 64).await?;
-                let done = page.len() < 64;
-                after = page.last().map(|e| e.key.clone());
-                self.project_page(page, filter, &mut result).await?;
+                let keys = self.reactor.documents(branch, kind, &mut after).await?;
+                let done = keys.len() < 64;
+                let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
+                self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
+                    .await?;
                 if done {
                     break;
                 }
@@ -514,13 +577,14 @@ impl View {
             {
                 continue;
             }
-            let doc: Document = serde_json::from_value(entry.value)?;
+            let view = Published::parse(entry.value)?;
+            let doc = &view.document;
             if !doc.ready() || (!filter.include_deleted && doc.deleted()) {
                 continue;
             }
             let key = doc.key();
             ensure!(key.storage_key() == entry.key, "projection key mismatch");
-            docs.insert(key, doc);
+            docs.insert(key, view);
         }
         let keys = docs.keys().cloned().collect::<Vec<_>>();
         for head in self.heads(&keys).await? {
@@ -529,9 +593,18 @@ impl View {
                 continue;
             }
             let scopes = self.access_head(&key, &head).await?;
-            let doc = docs.remove(&key).context("unexpected projection key")?;
-            if let Some(projected) = Self::filtered(doc, &scopes, filter.scopes.as_deref()) {
-                result.push(projected);
+            let view = docs.remove(&key).context("unexpected projection key")?;
+            let selected = filter.scopes.as_deref();
+            let Some((mut doc, links)) = Self::filtered(view, &scopes, selected) else {
+                continue;
+            };
+            if self.reactor.link(&mut doc, links).await? {
+                result.push(doc);
+            } else if let Some(doc) = self
+                .get_scopes(&key, selected, filter.include_deleted)
+                .await?
+            {
+                result.push(doc);
             }
         }
         Ok(())
@@ -542,40 +615,57 @@ impl View {
         incoming: bool,
         kind: Option<&str>,
     ) -> Result<Vec<Edge>> {
+        if incoming {
+            return match self.get_bare(key).await? {
+                Some(doc) => self.sources(&doc.key(), kind).await,
+                None => Ok(vec![]),
+            };
+        }
+        let mut result = vec![];
         let Some(doc) = self.get(key).await? else {
             return Ok(vec![]);
         };
-        let id = doc.header.id.clone();
-        let docs = if incoming {
-            self.find(&Filter {
-                branch: Some(key.branch.clone()),
-                // Edges survive a source's soft delete. Its document stays
-                // hidden in related(), and access() still gates the edge.
-                include_deleted: true,
-                ..Default::default()
-            })
-            .await?
-        } else {
-            vec![doc]
-        };
-        let mut result = vec![];
-        for doc in docs {
-            for edge in doc.relationships {
-                if incoming && edge.target_id != id
-                    || kind.is_some_and(|v| v != edge.relationship_type)
-                {
-                    continue;
-                }
-                if !incoming
-                    && self
-                        .get(&DocumentKey::new(&edge.target_id, &key.branch))
-                        .await?
-                        .is_none()
-                {
-                    continue;
-                }
+        for edge in doc.relationships {
+            if kind.is_none_or(|kind| kind == edge.relationship_type)
+                && self
+                    .get_bare(&DocumentKey::new(&edge.target_id, &key.branch))
+                    .await?
+                    .is_some()
+            {
                 result.push(edge);
             }
+        }
+        Ok(result)
+    }
+    /// The visible relationships to a document, also after its own deletion.
+    pub async fn sources(&self, key: &DocumentKey, kind: Option<&str>) -> Result<Vec<Edge>> {
+        let mut result = vec![];
+        let mut sources = BTreeMap::<DocumentKey, Vec<Edge>>::new();
+        for link in self.reactor.incoming(key).await? {
+            if let Some(edge) = link.edge
+                && kind.is_none_or(|kind| kind == edge.relationship_type)
+            {
+                sources.entry(link.source).or_default().push(edge);
+            }
+        }
+        let keys = sources.keys().cloned().collect::<Vec<_>>();
+        let mut found = vec![];
+        for chunk in keys.chunks(64) {
+            for head in self.heads(chunk).await? {
+                let key = head.document.key();
+                // Edges survive a source's soft delete. Its document stays
+                // hidden in related(), and access still gates the edge.
+                if head.document.ready() && self.access_head(&key, &head).await?.contains(DOCUMENT)
+                {
+                    let edges = sources.remove(&key).unwrap_or_default();
+                    found.push((head.document.header.created_at_utc_iso, key, edges));
+                }
+            }
+        }
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        for (_, _, mut edges) in found {
+            edges.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            result.extend(edges);
         }
         Ok(result)
     }
@@ -613,16 +703,7 @@ impl View {
         if allowed.is_empty() {
             return Ok(vec![]);
         }
-        let from = filter
-            .timestamp_from
-            .as_deref()
-            .map(parse_millis)
-            .transpose()?;
-        let to = filter
-            .timestamp_to
-            .as_deref()
-            .map(parse_millis)
-            .transpose()?;
+        let selection = Selection::new(filter)?;
         let effective = if filter.effective {
             Some(
                 self.reactor
@@ -657,25 +738,9 @@ impl View {
                     };
                     row.operation = op.clone();
                 }
-                let action = &row.operation.action;
-                let ms = parse_millis(&action.timestamp_utc_ms)?;
-                if filter
-                    .scopes
-                    .as_ref()
-                    .is_some_and(|v| !v.is_empty() && !v.contains(&action.scope))
-                    || filter
-                        .action_types
-                        .as_ref()
-                        .is_some_and(|v| !v.is_empty() && !v.contains(&action.kind))
-                    || filter
-                        .since_revision
-                        .is_some_and(|r| row.operation.index < r)
-                    || from.is_some_and(|t| ms < t)
-                    || to.is_some_and(|t| ms > t)
-                {
-                    continue;
+                if selection.contains(&row.operation)? {
+                    result.push(row);
                 }
-                result.push(row);
             }
             if done {
                 return Ok(result);

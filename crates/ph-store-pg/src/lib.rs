@@ -72,6 +72,7 @@ impl Backend for PgStore {
     const MIGRATIONS: &'static [&'static str] = &[
         include_str!("../migrations/0001_store.sql"),
         include_str!("../migrations/0002_operation_lookup.sql"),
+        include_str!("../migrations/0003_links_apart.sql"),
     ];
     fn pool(&self) -> &PgPool {
         &self.pool

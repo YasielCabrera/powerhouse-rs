@@ -84,7 +84,7 @@ pub(super) async fn resolve(
                 .readable()
                 .await
                 .context("INTERNAL_SERVER_ERROR: Failed to execute actions")?;
-            Ok(gql_document(&ctx.require(&handle.key).await?))
+            Ok(gql_document(&ctx.require_bare(&handle.key).await?))
         }
         "executeBatch" => batch(ctx, args, selection).await,
         "renameDocument" | "setPreferredEditor" => {
@@ -97,7 +97,7 @@ pub(super) async fn resolve(
                     json!({"preferredEditor":args["preferredEditor"]}),
                 )
             };
-            Ok(gql_document(&ctx.execute(&k, vec![action]).await?))
+            Ok(gql_document(&ctx.execute_bare(&k, vec![action]).await?))
         }
         "addRelationship" | "removeRelationship" | "updateRelationship" | "moveRelationship" => {
             relationship(ctx, field, args).await
@@ -125,13 +125,12 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
         .as_str()
         .or(args["parentIdentifier"].as_str())
         .map(DocumentKey::main);
-    let fresh;
-    let doc = if let Some(kind) = args["documentType"].as_str() {
-        fresh = ctx.draft(kind, None, Creation::default())?;
-        &fresh
-    } else {
-        &args["document"]
+    let draft = match args["documentType"].as_str() {
+        Some(kind) => Some(ctx.draft(kind, None, Creation::default())?),
+        None => None,
     };
+    let fresh = draft.is_some();
+    let doc = draft.as_ref().unwrap_or(&args["document"]);
     let header = &doc["header"];
     ensure!(
         header.is_object(),
@@ -157,19 +156,20 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
             ),
             "missing CREATE_DOCUMENT"
         );
-        let link = placement(ctx, parent.as_ref(), header).await?;
+        let link = placement(ctx, parent.as_ref(), header, fresh).await?;
         let job = ctx.submit(&key, actions).await?.readable().await?;
         job.ensure_applied()?;
         if let Some((parent, changes)) = link {
-            ctx.execute(&parent, changes).await?;
+            let job = ctx.submit(&parent, changes).await?.readable().await?;
+            job.ensure_applied()?;
         }
-        ctx.require(&key).await?
+        ctx.require_bare(&key).await?
     } else {
         ensure!(
             doc["state"]["auth"] == ph_policy::default_auth(),
             "SIGNED_ACTION_REQUIRED"
         );
-        store_draft(ctx, doc, parent.as_ref()).await?
+        store_draft(ctx, doc, parent.as_ref(), fresh).await?
     };
     Ok(gql_document(&created))
 }
@@ -179,12 +179,18 @@ async fn placement(
     ctx: &RequestContext,
     parent: Option<&DocumentKey>,
     header: &Value,
+    fresh: bool,
 ) -> Result<Option<(DocumentKey, Vec<Action>)>> {
     use ph_sdk::system_models::{DRIVE, document_drive};
     let Some(parent) = parent else {
         return Ok(None);
     };
-    let doc = ctx.require(parent).await?;
+    let doc = if fresh {
+        ctx.require_bare(parent).await?
+    } else {
+        // The caller chose the id. It can be the id of a folder of the drive.
+        ctx.require(parent).await?
+    };
     let key = doc.key();
     let child = id(header, &["id"])?;
     let changes = match doc.header.document_type.as_str() {
@@ -205,12 +211,15 @@ async fn placement(
     Ok(Some((key, changes)))
 }
 
+/// `fresh` tells that this server just made the id of the draft.
 pub(crate) async fn store_draft(
     ctx: &RequestContext,
     draft: &Value,
     parent: Option<&DocumentKey>,
+    fresh: bool,
 ) -> Result<Document> {
-    let child = if let Some((key, changes)) = placement(ctx, parent, &draft["header"]).await? {
+    let link = placement(ctx, parent, &draft["header"], fresh).await?;
+    let child = if let Some((key, changes)) = link {
         let (_, mut children) = ctx
             .link_drafts(&key, changes, std::slice::from_ref(draft))
             .await?;
@@ -218,23 +227,23 @@ pub(crate) async fn store_draft(
     } else {
         ctx.create_draft(draft).await?
     };
-    ctx.require(&child.key).await
+    ctx.require_bare(&child.key).await
 }
 
 async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
     let kind = id(args, &["relationshipType"])?;
     let target = ctx
-        .require(&key(args, &["targetIdOrSlug", "targetIdentifier"])?)
+        .require_bare(&key(args, &["targetIdOrSlug", "targetIdentifier"])?)
         .await?;
     if field == "moveRelationship" {
         let from = ctx
-            .require(&key(
+            .require_bare(&key(
                 args,
                 &["sourceParentIdOrSlug", "sourceParentIdentifier"],
             )?)
             .await?;
         let to = ctx
-            .require(&key(
+            .require_bare(&key(
                 args,
                 &["targetParentIdOrSlug", "targetParentIdentifier"],
             )?)
@@ -243,8 +252,8 @@ async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result
         let (removed, added) = ctx
             .move_relationship(&from.key(), &to.key(), &target.key(), kind)
             .await?;
-        let source = ctx.require(&removed.key).await?;
-        let destination = ctx.require(&added.key).await?;
+        let source = ctx.require_bare(&removed.key).await?;
+        let destination = ctx.require_bare(&added.key).await?;
         return Ok(json!({"source":gql_document(&source),"target":gql_document(&destination)}));
     }
     let source = key(args, &["sourceIdOrSlug", "sourceIdentifier"])?;
@@ -262,12 +271,12 @@ async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result
             args.get("metadata").cloned(),
         )
         .await?;
-    Ok(gql_document(&ctx.require(&result.key).await?))
+    Ok(gql_document(&ctx.require_bare(&result.key).await?))
 }
 
 impl RequestContext {
     pub async fn check_actions(&self, key: &DocumentKey, actions: &[Action]) -> Result<()> {
-        let key = self.require(key).await?.key();
+        let key = self.require_bare(key).await?.key();
         self.admission(&key, actions).await.map(drop)
     }
     /// Resolve both endpoints under the caller, then update inherited access.
@@ -290,8 +299,8 @@ impl RequestContext {
             ),
             "invalid relationship action"
         );
-        let source = self.require(source).await?;
-        let target = self.require(target).await?;
+        let source = self.require_bare(source).await?;
+        let target = self.require_bare(target).await?;
         let mut edge = Relationship::new(&source.key(), &target.header.id, kind);
         edge.metadata = metadata;
         let h = self
@@ -314,8 +323,8 @@ impl RequestContext {
             "relationship branch mismatch"
         );
         let from = self.require(from).await?;
-        let to = self.require(to).await?;
-        let target = self.require(target).await?;
+        let to = self.require_bare(to).await?;
+        let target = self.require_bare(target).await?;
         ensure!(from.key() != to.key(), "source and destination must differ");
         let previous = from
             .relationships
@@ -368,7 +377,7 @@ impl RequestContext {
     ) -> Result<(Vec<WriteHandle>, Vec<WriteHandle>)> {
         let mut roots = Vec::with_capacity(ids.len());
         for id in ids {
-            roots.push(self.require(&DocumentKey::main(id)).await?.key());
+            roots.push(self.require_bare(&DocumentKey::main(id)).await?.key());
         }
         let mode = if cascade {
             ph_sdk::Propagation::Cascade
@@ -416,7 +425,7 @@ impl RequestContext {
         key: &DocumentKey,
         actions: Vec<Action>,
     ) -> Result<Vec<Vec<Action>>> {
-        let key = self.require(key).await?.key();
+        let key = self.require_bare(key).await?.key();
         self.view.expand_retractions(&key, actions).await
     }
 }

@@ -5,6 +5,7 @@
 use crate::{
     Document, DocumentKey, HEAD, Operation, Reactor, Targets, event_row,
     execution::{Head, account},
+    links::Linked,
 };
 use anyhow::{Result, ensure};
 use ph_history::{Checkpoint, Evidence, Replay};
@@ -84,11 +85,11 @@ struct Meta {
     anchor_id: String,
     checksum: String,
     bytes: u64,
-    /// 0 is a copy of the whole head, which earlier versions stored.
+    /// 0 is a copy of the whole head, and 1 has the links inside the document.
     #[serde(default)]
     format: u8,
 }
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 impl Meta {
     fn seal(&mut self, name: &str, data: &serde_json::Value) -> Result<()> {
         self.format = FORMAT;
@@ -102,7 +103,11 @@ impl Meta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Saved {
+    #[serde(serialize_with = "crate::links::serialize")]
     document: Document,
+    /// An earlier version kept the links inside the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    links: Option<Linked>,
     targets: BTreeMap<String, Targets>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint: Option<Checkpoint>,
@@ -157,7 +162,13 @@ impl Reactor {
                 continue;
             }
             let name = slot(&key, scope, revision)?;
-            let data = json!({"document":doc,"targets":head.targets,"checkpoint":head.checkpoint});
+            let data = json!(Saved {
+                document: doc.clone(),
+                links: Some(head.links),
+                targets: head.targets.clone(),
+                checkpoint: head.checkpoint.clone(),
+                groups: BTreeSet::new(),
+            });
             let mut meta = Meta {
                 key: key.clone(),
                 document_type: ty.clone(),
@@ -298,7 +309,7 @@ impl Reactor {
             return Ok(None);
         };
         let usable = saved.usable();
-        let doc = saved.document;
+        let mut doc = saved.document;
         if doc.key() != *key
             || doc.revision(&meta.scope).checked_sub(1) != Some(meta.revision)
             || !usable
@@ -309,6 +320,12 @@ impl Reactor {
             return Ok(None);
         };
         if !cp.valid(&doc, &saved.targets) || !cp.matches(self.config().replay) {
+            return Ok(None);
+        }
+        // A later replay can have replaced the links that it had.
+        if let Some(links) = saved.links
+            && !self.link(&mut doc, links).await?
+        {
             return Ok(None);
         }
         // Suffix replay is limited to strict forward appends. On a rewrite,
@@ -397,7 +414,8 @@ pub(crate) struct Rewritten {
 
 impl Reactor {
     /// Replace the copies of the whole head that earlier versions stored. A
-    /// copy that no read can continue from is deleted. A damaged one stays, so
+    /// copy that no read can continue from, or that repeats every child of a
+    /// drive, is deleted. A damaged one stays, so
     /// that `doctor` still reports it.
     pub(crate) async fn rewrite_keyframes(
         &self,
@@ -431,7 +449,12 @@ impl Reactor {
                     continue;
                 };
                 batch.guard(INDEX, name, *revision);
-                if saved.usable() {
+                // The links of an earlier version repeat in every copy.
+                if saved.usable() && (saved.links.is_some() || !saved.document.has_links()) {
+                    let saved = Saved {
+                        links: saved.links.or_else(|| Some(Linked::default())),
+                        ..saved
+                    };
                     let data = json!(saved);
                     let mut meta = meta.clone();
                     meta.seal(name, &data)?;
@@ -458,6 +481,7 @@ impl Reactor {
     }
 
     pub async fn keyframe_targets(&self) -> Result<Vec<Target>> {
+        self.verify_profile().await?;
         let mut targets = Vec::new();
         let mut after = None;
         loop {

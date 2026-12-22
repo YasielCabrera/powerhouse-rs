@@ -1,13 +1,16 @@
 //! Fleet-wide options. Authority belongs to the operator, never to a sync
 //! message, a co-resident package or an untrusted document.
-use crate::{QUEUE, Reactor, ReplayOptions, Store};
+use crate::{
+    QUEUE, Reactor, ReplayOptions, Store,
+    links::{RECORDS, VERSION},
+};
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
-const SETTINGS: &str = "reactor.settings";
+pub(crate) const SETTINGS: &str = "reactor.settings";
 const PROFILE: &str = "replay";
 
 /// Wire keys used by host-core and Connect. Keep omissions until environment
@@ -165,14 +168,16 @@ async fn pinned(store: &dyn Store, options: ReplayOptions) -> Result<bool> {
 
 impl Reactor {
     /// Validate persisted consensus settings before recovery or any public
-    /// read. Cache only an observed, immutable pin.
+    /// read, and convert the records of an earlier version. Cache only an
+    /// observed, immutable pin.
     pub async fn verify_profile(&self) -> Result<()> {
         if !self.0.profile_checked.load(Ordering::Acquire)
             && pinned(self.store().as_ref(), self.config().replay).await?
         {
             self.0.profile_checked.store(true, Ordering::Release);
         }
-        Ok(())
+        // Boxed, because every read holds this future and nearly none needs it.
+        Box::pin(self.upgrade_records()).await
     }
 
     /// The first admission and its immutable replay profile either commit
@@ -183,6 +188,11 @@ impl Reactor {
             batch
                 .guard(SETTINGS, PROFILE, 0)
                 .put(SETTINGS, PROFILE, json!(self.config().replay));
+        }
+        if !self.0.records_checked.load(Ordering::Acquire) {
+            batch
+                .guard(SETTINGS, RECORDS, 0)
+                .put(SETTINGS, RECORDS, json!(VERSION));
         }
         Ok(())
     }

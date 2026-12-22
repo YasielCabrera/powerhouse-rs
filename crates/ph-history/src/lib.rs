@@ -3,8 +3,10 @@
 mod checkpoint;
 mod document;
 mod draft;
+mod links;
 mod placement;
 pub use checkpoint::Checkpoint;
+pub use links::{EdgeChange, Link};
 pub use placement::{DriveLayout, detach_file};
 mod replay;
 mod retraction;

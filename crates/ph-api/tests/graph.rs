@@ -367,5 +367,13 @@ async fn both_creation_routes_attach_drive_files_and_reject_foreign_or_protected
         nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
         ["Manual", "Typed"]
     );
+    // The id of a draft can be the id of a folder, which it would hide.
+    let taken = c.new_document(ph_examples::SPRINT, None, Creation::default())?;
+    let folder = taken["header"]["id"].as_str().unwrap();
+    c.apply(&key, ph_drive::add_folder(folder, "Folder", None))
+        .await?;
+    let taken = json!({"parent":key.document_id,"draft":taken});
+    let refused = graphql(&api, create, taken).await.unwrap_err();
+    assert!(refused.to_string().contains("invalid file id"), "{refused}");
     Ok(())
 }

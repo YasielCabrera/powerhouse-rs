@@ -97,20 +97,20 @@ async fn postgres_contract() -> Result<()> {
     let copy = PgStore::connect(&url.replace("/postgres?", "/ph_store_copy?")).await?;
     copy.restore(local.export().await?).await?;
     assert_eq!(snapshot, copy.export().await?);
-    sqlx::query("UPDATE ph_store_clock SET version=3")
+    sqlx::query("UPDATE ph_store_clock SET version=4")
         .execute(database.pool())
         .await?;
     assert!(matches!(
         database.commit(Commit::default()).await,
-        Err(StoreError::Schema(3))
+        Err(StoreError::Schema(4))
     ));
     assert!(matches!(
         database.export().await,
-        Err(StoreError::Schema(3))
+        Err(StoreError::Schema(4))
     ));
     assert!(matches!(
         PgStore::connect(&url).await,
-        Err(StoreError::Schema(3))
+        Err(StoreError::Schema(4))
     ));
     copy.close().await;
     local.close().await;
@@ -151,5 +151,59 @@ async fn both_databases_compact_a_store_of_an_earlier_version() -> anyhow::Resul
     let directory = tempfile::tempdir()?;
     let file = SqliteStore::open(directory.path().join("store.db")).await?;
     assert_eq!(postgres, compacted(Arc::new(file)).await?);
+    Ok(())
+}
+
+/// Another process converts the same database at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+async fn two_processes_convert_the_links_of_an_earlier_version() -> anyhow::Result<()> {
+    let fixture = include_str!("../../ph-reactor/tests/fixtures/inline-links.json");
+    let mut fixture: serde_json::Value = serde_json::from_str(fixture)?;
+    let earlier: ph_store::Snapshot = serde_json::from_value(fixture["store"].take())?;
+    let open = |store: Arc<dyn Store>| {
+        let mut registry = ph_examples::registry()?;
+        ph_system_models::register(&mut registry)?;
+        ph_reactor::Reactor::builder(registry)
+            .config(ph_reactor::Config {
+                keyframes: serde_json::from_value(json!({"default":{"interval":4}}))?,
+                ..Default::default()
+            })
+            .store(store)
+            .build()
+    };
+    let values = |image: ph_store::Snapshot| {
+        let rows = image.records.into_iter();
+        let rows = rows.filter(|r| r.namespace != "reactor.settings");
+        rows.filter_map(|r| Some(((r.namespace, r.key), r.value?)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let alone = Arc::new(ph_store::MemoryStore::resume(earlier.clone())?);
+    open(alone.clone())?.verify_profile().await?;
+    let expected = values(alone.export().await?);
+    assert!(
+        expected
+            .keys()
+            .any(|(namespace, _)| namespace == "reactor.link")
+    );
+
+    let cluster = Cluster::start();
+    let url = cluster.url();
+    for _ in 0..5 {
+        let first = Arc::new(PgStore::connect(&url).await?);
+        first.restore(earlier.clone()).await?;
+        let second = Arc::new(PgStore::connect(&url).await?);
+        let (a, b) = (open(first.clone())?, open(second)?);
+        let (a, b) = tokio::join!(a.verify_profile(), b.verify_profile());
+        a?;
+        b?;
+        assert_eq!(values(first.export().await?), expected);
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(first.pool())
+            .await?;
+        sqlx::query("CREATE SCHEMA public")
+            .execute(first.pool())
+            .await?;
+    }
     Ok(())
 }

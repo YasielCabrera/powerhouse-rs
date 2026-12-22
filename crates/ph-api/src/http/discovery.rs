@@ -17,7 +17,7 @@ pub(super) async fn drive(
     let ctx = api.host.request(identity);
     // A forbidden drive and an unknown slug intentionally have the same
     // response. Header-only access still lets a client connect and sign in.
-    let Ok(Some(document)) = ctx.get(&DocumentKey::main(drive)).await else {
+    let Ok(Some(document)) = ctx.get_bare(&DocumentKey::main(drive)).await else {
         return deny(StatusCode::NOT_FOUND, "Drive not found");
     };
     let Some(address) = api.host.trust.address(&headers) else {

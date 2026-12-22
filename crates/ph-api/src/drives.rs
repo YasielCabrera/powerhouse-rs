@@ -36,7 +36,7 @@ fn adapt(node: &Node) -> Value {
 /// None unless the caller may read the drive, for whatever reason.
 async fn listing(ctx: &RequestContext, drive: &str) -> Result<Option<Listing>> {
     let key = DocumentKey::main(drive);
-    if ctx.get(&key).await?.is_none() || !ctx.is_served(&key, None).await? {
+    if ctx.get_bare(&key).await?.is_none() || !ctx.is_served(&key, None).await? {
         return Ok(None);
     }
     Ok(Some(ctx.drive_listing(&key).await?))

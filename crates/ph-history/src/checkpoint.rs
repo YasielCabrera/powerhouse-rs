@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ph_wire::{
-    Action, DocumentKey, GLOBAL, LOCAL, Operation, compare_ids, parse_millis, state_hash,
+    Action, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, compare_ids, parse_millis, state_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,6 +29,14 @@ pub struct Checkpoint {
 impl Checkpoint {
     pub fn matches(&self, options: ReplayOptions) -> bool {
         self.options == options
+    }
+    /// Cover everything except the links, which can be stored apart.
+    fn seal(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
+        if doc.has_links() {
+            self.sum(&doc.without_links(), targets)
+        } else {
+            self.sum(doc, targets)
+        }
     }
     fn sum(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
         if let Some(last) = &self.through_action {
@@ -105,11 +113,24 @@ impl Checkpoint {
             }
         }
         checkpoint.forward.retain(|_, v| !v.is_empty());
-        checkpoint.checksum = checkpoint.sum(&p.document, &p.targets)?;
+        checkpoint.checksum = checkpoint.seal(&p.document, &p.targets)?;
         Ok(Some(checkpoint))
     }
     pub fn valid(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> bool {
-        self.sum(doc, targets).is_ok_and(|v| v == self.checksum)
+        let agrees = |sum: Result<String>| sum.is_ok_and(|v| v == self.checksum);
+        // Earlier versions also covered the links that the document had then.
+        agrees(self.seal(doc, targets)) || (doc.has_links() && agrees(self.sum(doc, targets)))
+    }
+    /// Keep a valid checkpoint valid when the links leave the document.
+    pub fn keep_links_apart(
+        &mut self,
+        doc: &Document,
+        targets: &BTreeMap<String, Targets>,
+    ) -> Result<()> {
+        if doc.has_links() && self.valid(doc, targets) {
+            self.checksum = self.seal(doc, targets)?;
+        }
+        Ok(())
     }
     /// Compare a stored checkpoint to a full rebuild. A v1 checkpoint has
     /// no action ID suffix. Its checksum still covers the complete v1
@@ -131,7 +152,7 @@ impl Checkpoint {
         self.options == options
             && !actions.is_empty()
             && actions.iter().all(|a| {
-                matches!(a.scope.as_str(), GLOBAL | LOCAL)
+                matches!(a.scope.as_str(), DOCUMENT | GLOBAL | LOCAL)
                     && !matches!(
                         a.kind.as_str(),
                         "RETRACT"
@@ -163,6 +184,9 @@ pub struct Suffix {
     pub next: Checkpoint,
 }
 impl Replay<'_> {
+    /// `doc` needs the relationships that the actions name. It can leave out
+    /// every other link.
+    ///
     /// The caller must verify that the operation IDs are absent in every
     /// physical stream of this document and guard the head and affected
     /// stream revisions on commit. Group-dependent heads use full replay. For
@@ -205,7 +229,7 @@ impl Replay<'_> {
             targets.clone(),
             evidence,
         )?;
-        next.checksum = next.sum(&projection.document, &projection.targets)?;
+        next.checksum = next.seal(&projection.document, &projection.targets)?;
         Ok(Some(Suffix {
             delta,
             projection,

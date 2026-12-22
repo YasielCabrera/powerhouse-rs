@@ -1,6 +1,7 @@
 use crate::{
     ACCOUNTS, ConsistencyToken, Document, DocumentKey, GROUP, GROUP_DIRTY, HEAD, History, Job,
     JobStatus, Outcome, Projection, Reactor, ResultSet, SLUG, Targets, admission::Input,
+    links::Linked,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{Evidence, MemberChange, Replay, SubjectBindings};
@@ -16,7 +17,10 @@ pub(crate) const DISPATCH: &str = "reactor.dispatch";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Head {
+    /// Without its links, unless `linked_head` read them.
+    #[serde(serialize_with = "crate::links::serialize")]
     pub document: Document,
+    pub links: Linked,
     /// Earlier versions kept the account of every operation here. The next
     /// write or `compact` moves them to `ACCOUNTS`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -27,9 +31,6 @@ pub(crate) struct Head {
     /// be authorized for every one before it can replay this history.
     #[serde(default)]
     pub snapshot_scopes: Option<BTreeSet<String>>,
-    /// Accepted collection links, including those closed by deletion.
-    #[serde(default)]
-    pub historical_children: BTreeSet<String>,
     pub last_auth: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<ph_history::Checkpoint>,
@@ -123,9 +124,8 @@ impl Reactor {
             .unwrap_or_else(|| key.clone()))
     }
     pub(crate) async fn head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {
-        let result = self.record(HEAD, &key.storage_key()).await?;
         self.verify_profile().await?;
-        Ok(result)
+        self.record(HEAD, &key.storage_key()).await
     }
     /// Internal, unfiltered physical history for trusted projection and sync
     /// adapters. Public application reads must go through `View`.
@@ -258,24 +258,11 @@ impl Reactor {
             } else {
                 None
             },
-            document: projection.document.clone(),
+            document: projection.document.without_links(),
+            links: Linked::default(),
             targets: projection.targets.clone(),
             groups: referenced,
             snapshot_scopes: Some(snapshot_scopes),
-            historical_children: projection
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.action.kind == "ADD_RELATIONSHIP"
-                        && r.error.is_none()
-                        && r.denied_reason.is_none()
-                        && matches!(
-                            r.action.input["relationshipType"].as_str(),
-                            Some("child" | ph_drive::CHILD)
-                        )
-                })
-                .filter_map(|r| r.action.input["targetId"].as_str().map(str::to_owned))
-                .collect(),
             bindings: SubjectBindings::new(),
             last_auth,
         };
@@ -289,7 +276,7 @@ impl Reactor {
         key: &DocumentKey,
         batch: &mut Commit,
     ) -> Result<Option<Document>> {
-        let (revision, head) = self.head(key).await?;
+        let (revision, head) = self.linked_head(key).await?;
         batch.guard(HEAD, key.storage_key(), revision);
         Ok(head
             .map(|h| h.document)
@@ -354,13 +341,15 @@ impl Reactor {
         Ok(())
     }
 
+    /// The new rows and their result. True if they only extend the head, and
+    /// `links` of the projection then has just their entries.
     async fn evaluate_input(
         &self,
         input: &Input,
         previous: Option<&Head>,
         actions: &[ph_wire::Action],
         batch: &mut Commit,
-    ) -> Result<(ph_history::Delta, Projection, Head)> {
+    ) -> Result<(ph_history::Delta, Projection, Head, bool)> {
         let key = &input.key;
         if let Some(head) = previous
             && let Some(checkpoint) = head.checkpoint.as_ref()
@@ -385,6 +374,7 @@ impl Reactor {
                 };
                 let mut next = head.clone();
                 next.bindings.clear();
+                next.document.relationships = self.named_edges(key, actions).await?;
                 let suffix = actions.to_vec();
                 if let Some((delta, mut projection, head)) = self
                     .compute(move || {
@@ -405,7 +395,7 @@ impl Reactor {
                         else {
                             return Ok(None);
                         };
-                        next.document = suffix.projection.document.clone();
+                        next.document = suffix.projection.document.without_links();
                         next.targets.clone_from(&suffix.projection.targets);
                         next.checkpoint = Some(suffix.next);
                         Ok(Some((suffix.delta, suffix.projection, next)))
@@ -414,7 +404,7 @@ impl Reactor {
                 {
                     membership.append(&mut projection.membership);
                     projection.membership = membership;
-                    return Ok((delta, projection, head));
+                    return Ok((delta, projection, head, true));
                 }
             }
         }
@@ -480,7 +470,7 @@ impl Reactor {
             log.history.push(row.clone())?;
         }
         let (projection, head) = self.derive(key, log, batch).await?;
-        Ok((delta, projection, head))
+        Ok((delta, projection, head, false))
     }
 
     /// The member changes that precede an append. Documents that rely on a
@@ -724,7 +714,7 @@ impl Reactor {
                 None => Err(missing.into()),
             };
         }
-        let (delta, projection, head) = self
+        let (delta, mut projection, mut head, appended) = self
             .evaluate_input(input, previous.as_ref(), &actions, batch)
             .await?;
         let mut touched = BTreeMap::new();
@@ -789,12 +779,12 @@ impl Reactor {
                     .put(crate::ADMISSIONS, id, json!(true));
             }
         }
-        let document = &head.document;
+        let document_type = head.document.header.document_type.clone();
         ensure!(
             input
                 .document_type
                 .as_ref()
-                .is_none_or(|v| v == &document.header.document_type),
+                .is_none_or(|v| v == &document_type),
             "document type mismatch"
         );
         let by_id: HashMap<_, _> = projection.rows.iter().map(|r| (r.id.as_str(), r)).collect();
@@ -808,7 +798,7 @@ impl Reactor {
             let op = by_id
                 .get(row.id.as_str())
                 .context("missing effective operation")?;
-            let mut payload = json!({"documentType":document.header.document_type,"operation":op});
+            let mut payload = json!({"documentType":document_type,"operation":op});
             // The first event of a replayed operation has its account.
             if !delta.incoming.contains(&op.id) {
                 payload[REPLAYED] = json!(true);
@@ -824,6 +814,13 @@ impl Reactor {
             });
         }
         if let Some(anchor) = delta.rows.last() {
+            let links = std::mem::take(&mut projection.links);
+            if appended {
+                self.append_links(&mut head, &links, batch)?;
+            } else {
+                self.replace_links(previous.as_ref(), &mut head, links, batch)
+                    .await?;
+            }
             self.write_keyframes(&head, touched.keys(), anchor, batch)
                 .await?;
             self.aliases(batch, key, previous.as_ref(), &head).await?;
@@ -837,7 +834,7 @@ impl Reactor {
                 self.move_accounts(previous, batch).await?;
             }
             batch.put(HEAD, key.storage_key(), json!(head));
-            if document.header.document_type == GROUP_DOCUMENT_TYPE && key.branch == "main" {
+            if document_type == GROUP_DOCUMENT_TYPE && key.branch == "main" {
                 batch
                     .put(GROUP, &key.document_id, json!(projection.membership))
                     .put(GROUP_DIRTY, &key.document_id, json!(job.id));

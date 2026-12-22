@@ -26,11 +26,28 @@ pub const NODE_ACTIONS: [&str; 7] = [
     "DELETE_NODE",
 ];
 
+/// One accepted row. A store can keep it apart from the rows before it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Row {
+pub struct Row {
     at: i64,
     kind: String,
     input: Value,
+}
+
+impl Row {
+    pub fn new(at: i64, kind: &str, input: Value) -> Self {
+        Self {
+            at,
+            kind: kind.into(),
+            input,
+        }
+    }
+}
+
+impl Extend<Row> for Tree {
+    fn extend<I: IntoIterator<Item = Row>>(&mut self, rows: I) {
+        self.0.extend(rows);
+    }
 }
 
 /// The accepted rows that shape a drive, oldest first.
@@ -98,11 +115,10 @@ fn owned(value: Option<&str>) -> Option<String> {
 
 impl Tree {
     pub fn push(&mut self, at: i64, kind: &str, input: Value) {
-        self.0.push(Row {
-            at,
-            kind: kind.into(),
-            input,
-        });
+        self.0.push(Row::new(at, kind, input));
+    }
+    pub fn into_rows(self) -> Vec<Row> {
+        self.0
     }
     /// Forget the files that `keep` refuses.
     pub fn retain_files(&mut self, keep: impl Fn(&str) -> bool) {

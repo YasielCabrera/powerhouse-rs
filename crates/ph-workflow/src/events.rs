@@ -86,6 +86,8 @@ impl Engine {
     }
 }
 
+const DOCUMENT_DRIVE: &str = ph_sdk::system_models::document_drive::ID;
+
 impl Feed {
     async fn fire(&self, id: &str, payload: Value) -> Result<()> {
         if self.engine.parked().await?.contains(&self.flow) {
@@ -104,31 +106,42 @@ impl Feed {
         ctx: &RequestContext,
         key: &DocumentKey,
     ) -> Result<(Option<String>, Option<String>)> {
-        for kind in [ph_sdk::system_models::DRIVE, "powerhouse/document-drive"] {
-            let filter = Filter {
-                branch: Some(key.branch.clone()),
-                document_type: Some(kind.into()),
-                ..Default::default()
+        let mut linked = None;
+        for link in ctx.sources(key).await? {
+            if !matches!(link.relationship_type.as_str(), "child" | "drive/child") {
+                continue;
+            }
+            let source = DocumentKey::new(&link.source_id, &key.branch);
+            let Some(drive) = ctx.get_bare(&source).await? else {
+                continue;
             };
-            for doc in ctx.find(&filter).await? {
-                if let Some(link) = doc.relationships.iter().find(|e| {
-                    e.target_id == key.document_id
-                        && matches!(e.relationship_type.as_str(), "child" | "drive/child")
-                }) {
-                    return Ok((
-                        Some(doc.header.id),
-                        link.metadata["parentFolderId"].as_str().map(str::to_owned),
-                    ));
+            let folder = link.metadata["parentFolderId"].as_str().map(str::to_owned);
+            match drive.header.document_type.as_str() {
+                ph_sdk::system_models::DRIVE => return Ok((Some(drive.header.id), folder)),
+                DOCUMENT_DRIVE => {
+                    linked.get_or_insert((Some(drive.header.id), folder));
                 }
-                if let Some(file) = doc.state[GLOBAL]["nodes"]
-                    .as_array()
-                    .and_then(|a| a.iter().find(|f| f["id"] == key.document_id))
-                {
-                    return Ok((
-                        Some(doc.header.id),
-                        file["parentFolder"].as_str().map(str::to_owned),
-                    ));
-                }
+                _ => (),
+            }
+        }
+        if let Some(parent) = linked {
+            return Ok(parent);
+        }
+        // The state of this model can name a file without a relationship.
+        let filter = Filter {
+            branch: Some(key.branch.clone()),
+            document_type: Some(DOCUMENT_DRIVE.into()),
+            ..Default::default()
+        };
+        for doc in ctx.find(&filter).await? {
+            if let Some(file) = doc.state[GLOBAL]["nodes"]
+                .as_array()
+                .and_then(|a| a.iter().find(|f| f["id"] == key.document_id))
+            {
+                return Ok((
+                    Some(doc.header.id),
+                    file["parentFolder"].as_str().map(str::to_owned),
+                ));
             }
         }
         Ok((None, None))

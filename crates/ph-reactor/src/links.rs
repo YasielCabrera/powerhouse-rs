@@ -1,0 +1,776 @@
+//! The relationships and folder rows of a document, stored apart from it. The
+//! head, the read view and each keyframe say how many entries belong to them,
+//! so that one more child adds one entry and rewrites none. Every record here
+//! changes in the commit that also changes the head, whose revision guards it.
+use crate::{
+    Action, Document, DocumentKey, Edge, HEAD, MAX_TRIES, Reactor, VIEW, conflict, execution::Head,
+    over_limit, protocol::SETTINGS,
+};
+use anyhow::{Context, Result, ensure};
+use ph_history::{EdgeChange, Link};
+use ph_store::{Commit, Entry};
+use ph_wire::DOCUMENT;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+};
+
+/// `<source>:<position>`, the entries of one document in their order.
+const LINKS: &str = "reactor.link";
+/// `<source>`, the entries that a replay replaced after the read view used
+/// them. The next publication of the document deletes them.
+const REPLACED: &str = "reactor.link-replaced";
+/// `<target>:<hash>`, each relationship by its target.
+const INCOMING: &str = "reactor.link-incoming";
+/// `<branch>:<hash of the type>:<document>`, every document by its type.
+const TYPES: &str = "reactor.type";
+/// The version of the stored records, beside the replay profile.
+pub(crate) const RECORDS: &str = "records";
+pub(crate) const VERSION: u32 = 1;
+
+/// Which entries belong to a stored document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Linked {
+    pub count: u32,
+    /// A replay that changes an entry starts a new generation.
+    pub generation: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Slot {
+    generation: u32,
+    link: Link,
+}
+
+/// An entry that a replay replaced, and the first generation without it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Replaced {
+    slot: Slot,
+    until: u32,
+}
+
+/// One relationship by its target. Without an edge it ended, and only shows
+/// that the target once belonged to the collection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Incoming {
+    pub source: DocumentKey,
+    pub target: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<Edge>,
+}
+
+/// Whether this relationship makes its target a member of a collection.
+pub(crate) fn is_child(kind: &str) -> bool {
+    matches!(kind, "child" | ph_drive::CHILD)
+}
+
+/// Leave the links out of a stored document. An older version then fails to
+/// read it, instead of showing a drive without its files.
+fn bare(document: &Document) -> serde_json::Result<Value> {
+    let mut value = if document.has_links() {
+        serde_json::to_value(document.without_links())?
+    } else {
+        serde_json::to_value(document)?
+    };
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("relationships");
+        fields.remove("folders");
+    }
+    Ok(value)
+}
+pub(crate) fn serialize<S: Serializer>(document: &Document, to: S) -> Result<S::Ok, S::Error> {
+    bare(document)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(to)
+}
+
+/// The read view of a document. Its links can be older than those of the head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Published {
+    pub document: Document,
+    pub links: Linked,
+}
+impl Published {
+    pub fn parse(mut value: Value) -> Result<Self> {
+        let links = serde_json::from_value(value["links"].take())?;
+        Ok(Self {
+            document: serde_json::from_value(value)?,
+            links,
+        })
+    }
+    pub fn value(document: &Document, links: Linked) -> Result<Value> {
+        let mut value = bare(document)?;
+        value["links"] = json!(links);
+        Ok(value)
+    }
+}
+
+fn hash(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string()))
+}
+fn slot(document: &str, position: usize) -> String {
+    format!("{document}:{position:010}")
+}
+fn incoming_key(source: &DocumentKey, target: &str, kind: &str) -> String {
+    let target = DocumentKey::new(target, &source.branch).storage_key();
+    format!("{target}:{}", hash(&json!([source.document_id, kind])))
+}
+fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
+    // A storage key starts with its branch.
+    let mut prefix = DocumentKey::new("", branch).storage_key();
+    if let Some(document_type) = document_type {
+        prefix.push_str(&hash(&json!(document_type)));
+        prefix.push(':');
+    }
+    prefix
+}
+fn type_key(document: &Document) -> String {
+    let key = document.key();
+    let prefix = type_prefix(&key.branch, Some(&document.header.document_type));
+    let id = key.storage_key();
+    format!("{prefix}{}", id.split_once(':').map_or("", |(_, id)| id))
+}
+
+fn insert(batch: &mut Commit, source: &DocumentKey, change: &EdgeChange) {
+    let edge = change.edge();
+    let key = incoming_key(source, &edge.target_id, &edge.relationship_type);
+    if change.present().is_none() && !is_child(&edge.relationship_type) {
+        batch.delete(INCOMING, key);
+        return;
+    }
+    let entry = Incoming {
+        source: source.clone(),
+        target: edge.target_id.clone(),
+        kind: edge.relationship_type.clone(),
+        edge: change.present().cloned(),
+    };
+    batch.put(INCOMING, key, json!(entry));
+}
+/// The last change of each relationship.
+fn last<'a>(
+    links: impl IntoIterator<Item = &'a Link>,
+) -> BTreeMap<(&'a str, &'a str), &'a EdgeChange> {
+    let changes = links.into_iter().filter_map(|link| link.edge.as_ref());
+    changes
+        .map(|change| {
+            let edge = change.edge();
+            let pair = (edge.target_id.as_str(), edge.relationship_type.as_str());
+            (pair, change)
+        })
+        .collect()
+}
+
+/// The parents that an append adds or ends for hosts that follow `child`, by
+/// the storage key of the parent.
+pub(crate) fn inherited(batch: &Commit) -> BTreeMap<String, BTreeMap<String, bool>> {
+    let mut changes = BTreeMap::<String, BTreeMap<String, bool>>::new();
+    for (namespace, _, value) in &batch.changes {
+        if namespace == INCOMING
+            && let Some(value) = value
+            && value["kind"] == "child"
+            && let Ok(entry) = serde_json::from_value::<Incoming>(value.clone())
+        {
+            let source = changes.entry(entry.source.storage_key()).or_default();
+            source.insert(entry.target, entry.edge.is_some());
+        }
+    }
+    changes
+}
+
+impl Reactor {
+    /// The entries of a stored document, or `None` if they changed since. The
+    /// caller then reads the document again.
+    async fn slots(&self, key: &str, at: Linked) -> Result<Option<Vec<Slot>>> {
+        if at.count == 0 {
+            return Ok(Some(vec![]));
+        }
+        let prefix = format!("{key}:");
+        let mut slots: Vec<Slot> = Vec::with_capacity(at.count as usize);
+        let mut old = None;
+        let mut after = None;
+        while slots.len() < at.count as usize {
+            let limit = (at.count - slots.len() as u32).min(1024);
+            let page = self.store().scan(LINKS, &prefix, after.as_deref(), limit);
+            let page = page.await?;
+            after = page.last().map(|row| row.key.clone());
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                if row.key != slot(key, slots.len()) {
+                    return Ok(None);
+                }
+                slots.push(serde_json::from_value(row.value)?);
+            }
+        }
+        for position in 0..at.count as usize {
+            if slots
+                .get(position)
+                .is_some_and(|s| s.generation <= at.generation)
+            {
+                continue;
+            }
+            let old = match &mut old {
+                Some(old) => old,
+                None => {
+                    let (_, rows) = self
+                        .record::<BTreeMap<usize, Replaced>>(REPLACED, key)
+                        .await?;
+                    old.insert(rows.unwrap_or_default())
+                }
+            };
+            let row = old
+                .remove(&position)
+                .filter(|old| old.slot.generation <= at.generation && at.generation < old.until);
+            let Some(Replaced { slot: row, .. }) = row else {
+                return Ok(None);
+            };
+            if position == slots.len() {
+                slots.push(row);
+            } else {
+                slots[position] = row;
+            }
+        }
+        Ok(Some(slots))
+    }
+    /// Give a stored document its links. False asks to read it again.
+    pub(crate) async fn link(&self, document: &mut Document, at: Linked) -> Result<bool> {
+        if at.count == 0 {
+            return Ok(true);
+        }
+        let key = document.key().storage_key();
+        // Boxed, because most of the documents that a caller reads have none.
+        let slots = Box::pin(self.slots(&key, at)).await?;
+        let Some(slots) = slots else { return Ok(false) };
+        document.set_links(slots.into_iter().map(|slot| slot.link));
+        Ok(true)
+    }
+    /// Like `head`, with the links of the document.
+    pub(crate) async fn linked_head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {
+        for _ in 0..MAX_TRIES {
+            let (revision, mut head) = self.head(key).await?;
+            let complete = match &mut head {
+                Some(head) => self.link(&mut head.document, head.links).await?,
+                None => true,
+            };
+            if complete {
+                return Ok((revision, head));
+            }
+        }
+        Err(over_limit())
+    }
+    pub(crate) async fn published(&self, key: &str) -> Result<(u64, Option<Published>)> {
+        self.verify_profile().await?;
+        let record = self.store().get(VIEW, key).await?;
+        let view = record.value.map(Published::parse).transpose()?;
+        Ok((record.revision, view))
+    }
+    /// The read view with the links of the document.
+    pub(crate) async fn linked_view(&self, key: &str) -> Result<(u64, Option<Document>)> {
+        for _ in 0..MAX_TRIES {
+            let (revision, view) = self.published(key).await?;
+            let Some(mut view) = view else {
+                return Ok((revision, None));
+            };
+            if self.link(&mut view.document, view.links).await? {
+                return Ok((revision, Some(view.document)));
+            }
+        }
+        Err(over_limit())
+    }
+
+    /// The relationships that these actions of a source name, as they are now.
+    pub(crate) async fn named_edges(
+        &self,
+        source: &DocumentKey,
+        actions: &[Action],
+    ) -> Result<Vec<Edge>> {
+        let named = actions.iter().filter(|a| a.scope == DOCUMENT);
+        let keys: BTreeSet<_> = named
+            .filter_map(|a| {
+                let name = |field: &str| {
+                    let name = a.input[field].as_str()?;
+                    ph_wire::validate_name(name).is_ok().then_some(name)
+                };
+                Some(incoming_key(
+                    source,
+                    name("targetId")?,
+                    name("relationshipType")?,
+                ))
+            })
+            .collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let rows = self.store().lookup(INCOMING, &keys).await?;
+        let edges = rows
+            .into_iter()
+            .map(|row| Ok(serde_json::from_value::<Incoming>(row.value)?.edge));
+        edges.filter_map(Result::transpose).collect()
+    }
+    /// Every relationship to a document, also from a deleted source.
+    pub(crate) async fn incoming(&self, target: &DocumentKey) -> Result<Vec<Incoming>> {
+        self.verify_profile().await?;
+        let prefix = format!("{}:", target.storage_key());
+        let rows = self.prefixed(INCOMING, &prefix).await?;
+        let rows = rows
+            .into_iter()
+            .map(|row| Ok(serde_json::from_value(row.value)?));
+        rows.collect()
+    }
+    /// The relationships of every document, for an inventory.
+    pub(crate) async fn all_incoming(&self) -> Result<Vec<(String, Incoming)>> {
+        let rows = self.entries(INCOMING).await?;
+        let rows = rows
+            .into_iter()
+            .map(|row| Ok((row.key, serde_json::from_value(row.value)?)));
+        rows.collect()
+    }
+    /// The next documents of a branch, of one type if it is given.
+    pub(crate) async fn documents(
+        &self,
+        branch: &str,
+        document_type: Option<&str>,
+        after: &mut Option<String>,
+    ) -> Result<Vec<String>> {
+        self.verify_profile().await?;
+        let prefix = type_prefix(branch, document_type);
+        let rows = self
+            .store()
+            .scan(TYPES, &prefix, after.as_deref(), 64)
+            .await?;
+        *after = rows.last().map(|row| row.key.clone());
+        let keys = rows.into_iter().map(|row| {
+            let key = row.value.as_str().context("invalid type index")?;
+            Ok(key.to_owned())
+        });
+        keys.collect()
+    }
+    async fn prefixed(&self, namespace: &str, prefix: &str) -> Result<Vec<Entry>> {
+        let mut rows: Vec<Entry> = vec![];
+        loop {
+            let after = rows.last().map(|row| row.key.as_str());
+            let page = self.store().scan(namespace, prefix, after, 512).await?;
+            let done = page.len() < 512;
+            rows.extend(page);
+            if done {
+                return Ok(rows);
+            }
+        }
+    }
+
+    /// Add what an append changed to the entries of the previous head.
+    pub(crate) fn append_links(
+        &self,
+        head: &mut Head,
+        links: &[Link],
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let key = head.document.key();
+        let name = key.storage_key();
+        let generation = head.links.generation;
+        for link in links {
+            let row = Slot {
+                generation,
+                link: link.clone(),
+            };
+            batch.put(LINKS, slot(&name, head.links.count as usize), json!(row));
+            head.links.count = head.links.count.checked_add(1).context("too many links")?;
+        }
+        for change in last(links).into_values() {
+            insert(batch, &key, change);
+        }
+        Ok(())
+    }
+    /// Replace the entries of the previous head with those of a replay, and
+    /// write only the ones that differ.
+    pub(crate) async fn replace_links(
+        &self,
+        previous: Option<&Head>,
+        head: &mut Head,
+        links: Vec<Link>,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let name = head.document.key().storage_key();
+        let old_type = previous.map(|old| type_key(&old.document));
+        let new_type = type_key(&head.document);
+        if old_type.as_ref() != Some(&new_type) {
+            if let Some(old) = old_type {
+                batch.delete(TYPES, old);
+            }
+            batch.put(TYPES, new_type, json!(name));
+        }
+        let before = previous.map(|old| old.links).unwrap_or_default();
+        let changed = || ph_store::StoreError::Conflict("the links changed".into());
+        let slots = self.slots(&name, before).await?.ok_or_else(changed)?;
+        self.rewrite_links(before, slots, head, links, batch).await
+    }
+    async fn rewrite_links(
+        &self,
+        before: Linked,
+        slots: Vec<Slot>,
+        head: &mut Head,
+        links: Vec<Link>,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let key = head.document.key();
+        let name = key.storage_key();
+        let kept = slots
+            .iter()
+            .zip(&links)
+            .take_while(|(old, new)| old.link == **new);
+        let kept = kept.count();
+        let rewritten = kept < slots.len();
+        let generation = before.generation + u32::from(rewritten);
+        head.links = Linked {
+            count: u32::try_from(links.len())?,
+            generation,
+        };
+        let old = last(slots.iter().map(|slot| &slot.link));
+        let new = last(&links);
+        for (pair, change) in &new {
+            if old.get(pair).map(|old| old.present()) != Some(change.present()) {
+                insert(batch, &key, change);
+            }
+        }
+        for (target, kind) in old.keys().filter(|pair| !new.contains_key(*pair)) {
+            batch.delete(INCOMING, incoming_key(&key, target, kind));
+        }
+        if rewritten {
+            let (revision, saved) = self
+                .record::<BTreeMap<usize, Replaced>>(REPLACED, &name)
+                .await?;
+            let mut saved = saved.unwrap_or_default();
+            for (position, old) in slots.iter().enumerate().skip(kept) {
+                // The view can still need the first version that it saw.
+                saved.entry(position).or_insert_with(|| Replaced {
+                    slot: old.clone(),
+                    until: generation,
+                });
+                if position >= links.len() {
+                    batch.delete(LINKS, slot(&name, position));
+                }
+            }
+            batch
+                .guard(REPLACED, &name, revision)
+                .put(REPLACED, &name, json!(saved));
+        }
+        for (position, link) in links.into_iter().enumerate().skip(kept) {
+            batch.put(
+                LINKS,
+                slot(&name, position),
+                json!(Slot { generation, link }),
+            );
+        }
+        Ok(())
+    }
+    /// The view caught up with the head, so nothing needs the old entries.
+    pub(crate) fn forget_replaced(
+        &self,
+        key: &str,
+        from: Option<Linked>,
+        to: Linked,
+        batch: &mut Commit,
+    ) {
+        if from.is_none_or(|from| from.generation != to.generation) && to.generation > 0 {
+            batch.delete(REPLACED, key);
+        }
+    }
+    /// Write the entries of a replay together with both of their indexes, even
+    /// if the stored ones are damaged. The same commit renews the read view.
+    pub(crate) async fn repair_links(
+        &self,
+        before: Linked,
+        head: &mut Head,
+        links: Vec<Link>,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let name = head.document.key().storage_key();
+        let index = links.clone();
+        match self.slots(&name, before).await? {
+            Some(slots) => {
+                self.rewrite_links(before, slots, head, links, batch)
+                    .await?
+            }
+            None => {
+                for row in self.prefixed(LINKS, &format!("{name}:")).await? {
+                    batch.delete(LINKS, row.key);
+                }
+                head.links = Linked {
+                    count: 0,
+                    generation: before.generation + 1,
+                };
+                self.append_links(head, &links, batch)?;
+            }
+        }
+        self.index_links(head, &index, batch);
+        if head.links.generation > 0 {
+            batch.delete(REPLACED, &name);
+        }
+        Ok(())
+    }
+    fn index_links(&self, head: &Head, links: &[Link], batch: &mut Commit) {
+        let key = head.document.key();
+        batch.put(TYPES, type_key(&head.document), json!(key.storage_key()));
+        for change in last(links).into_values() {
+            insert(batch, &key, change);
+        }
+    }
+    /// The relationships that changed between two versions of a document.
+    pub(crate) async fn changed_edges(
+        &self,
+        key: &str,
+        before: Linked,
+        after: Linked,
+    ) -> Result<Option<ChangedEdges>> {
+        let Some(slots) = self.slots_between(key, before, after).await? else {
+            return Ok(None);
+        };
+        let (old, new) = slots;
+        let mut changes = BTreeMap::new();
+        for (pair, is_new) in new {
+            if old.get(&pair).copied().unwrap_or_default() != is_new {
+                changes.insert(pair, is_new);
+            }
+        }
+        Ok(Some(changes))
+    }
+    /// Whether each relationship that can differ was there before and after.
+    async fn slots_between(
+        &self,
+        key: &str,
+        before: Linked,
+        after: Linked,
+    ) -> Result<Option<(ChangedEdges, ChangedEdges)>> {
+        let mut old = ChangedEdges::new();
+        let mut new = ChangedEdges::new();
+        if before.generation == after.generation {
+            // Only entries were added. The first change of a relationship says
+            // whether it was there before.
+            let mut position = before.count as usize;
+            while position < after.count as usize {
+                let previous = position.checked_sub(1).map(|n| slot(key, n));
+                let page = self
+                    .store()
+                    .scan(LINKS, &format!("{key}:"), previous.as_deref(), 1024)
+                    .await?;
+                if page.is_empty() {
+                    return Ok(None);
+                }
+                for row in page.into_iter().take(after.count as usize - position) {
+                    let row: Slot = serde_json::from_value(row.value)?;
+                    if row.generation > after.generation {
+                        return Ok(None);
+                    }
+                    if let Some(change) = &row.link.edge {
+                        let present = !matches!(change, EdgeChange::Added(_));
+                        old.entry(pair(change)).or_insert(present);
+                        new.insert(pair(change), change.present().is_some());
+                    }
+                    position += 1;
+                }
+            }
+            return Ok(Some((old, new)));
+        }
+        for (at, pairs) in [(before, &mut old), (after, &mut new)] {
+            let Some(slots) = self.slots(key, at).await? else {
+                return Ok(None);
+            };
+            for change in last(slots.iter().map(|slot| &slot.link)).into_values() {
+                pairs.insert(pair(change), change.present().is_some());
+            }
+        }
+        for pair in old.keys() {
+            new.entry(pair.clone()).or_insert(false);
+        }
+        Ok(Some((old, new)))
+    }
+
+    pub(crate) async fn purge_links(&self, document: &Document, batch: &mut Commit) -> Result<()> {
+        let key = document.key().storage_key();
+        for row in self.prefixed(LINKS, &format!("{key}:")).await? {
+            batch.delete(LINKS, row.key);
+        }
+        batch
+            .delete(REPLACED, &key)
+            .delete(TYPES, type_key(document));
+        Ok(())
+    }
+    pub(crate) fn purge_incoming(&self, key: &str, batch: &mut Commit) {
+        batch.delete(INCOMING, key);
+    }
+
+    /// Compare the entries and both indexes with a replay of every document.
+    pub(crate) async fn verify_links(
+        &self,
+        expected: BTreeMap<String, (Document, Vec<Link>)>,
+    ) -> Result<()> {
+        let mut incoming = BTreeMap::new();
+        let mut types = BTreeMap::new();
+        for (name, (document, links)) in &expected {
+            types.insert(type_key(document), json!(name));
+            let mut batch = Commit::default();
+            for change in last(links).into_values() {
+                insert(&mut batch, &document.key(), change);
+            }
+            for (_, key, value) in batch.changes {
+                if let Some(value) = value.filter(|v| v.get("edge").is_some()) {
+                    incoming.insert(key, value);
+                }
+            }
+        }
+        for (namespace, expected) in [(INCOMING, incoming), (TYPES, types)] {
+            let stored = self.entries(namespace).await?;
+            let stored: BTreeMap<_, _> = stored
+                .into_iter()
+                .filter(|row| namespace == TYPES || row.value.get("edge").is_some())
+                .map(|row| (row.key, row.value))
+                .collect();
+            ensure!(stored == expected, "{namespace} differs from replay");
+        }
+        Ok(())
+    }
+
+    /// Convert the records of a version that kept every link inside its
+    /// document. Each commit converts complete documents, so another process
+    /// can do the same work, and the next start continues after a stop.
+    pub(crate) async fn upgrade_records(&self) -> Result<()> {
+        if self.0.records_checked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _only = self.0.upgrading.lock().await;
+        loop {
+            let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
+            if let Some(version) = version {
+                ensure!(
+                    version == VERSION,
+                    "this version cannot read the stored records, version {version}"
+                );
+                self.0.records_checked.store(true, Ordering::Release);
+                return Ok(());
+            }
+            let mut converted = 0;
+            let mut after: Option<String> = None;
+            loop {
+                let page = self.store().scan(HEAD, "", after.as_deref(), 64).await?;
+                let Some(last) = page.last() else { break };
+                let next = last.key.clone();
+                if converted == 0 {
+                    tracing::info!("preparing the stored documents for this version");
+                }
+                converted += page.len();
+                match self.convert(page).await {
+                    Err(e) if conflict(&e) => continue,
+                    result => result?,
+                }
+                after = Some(next);
+            }
+            if converted == 0 {
+                // The first write creates the record together with its own.
+                return Ok(());
+            }
+            let mut batch = Commit::default();
+            batch
+                .guard(SETTINGS, RECORDS, revision)
+                .put(SETTINGS, RECORDS, json!(VERSION));
+            match self.store().commit(batch).await {
+                Err(e) if e.is_conflict() => continue,
+                result => result?,
+            };
+        }
+    }
+    async fn convert(&self, page: Vec<Entry>) -> Result<()> {
+        let mut batch = Commit::default();
+        for row in page {
+            if batch.changes.len() > 4096 {
+                self.store().commit(std::mem::take(&mut batch)).await?;
+            }
+            if row.value.get("links").is_some() {
+                continue;
+            }
+            let (mut head, past) = match earlier(&row.key, row.value) {
+                Ok(earlier) => earlier,
+                Err(error) => {
+                    // Its readers get an error, as before. Others still work.
+                    tracing::error!("cannot prepare document {}: {error:#}", row.key);
+                    continue;
+                }
+            };
+            let key = head.document.key();
+            let links = head.document.take_links();
+            let edges = links.iter().filter_map(|link| link.edge.as_ref());
+            let children: BTreeSet<_> = edges
+                .map(EdgeChange::edge)
+                .filter(|edge| is_child(&edge.relationship_type))
+                .map(|edge| edge.target_id.as_str())
+                .collect();
+            for target in past.iter().filter(|id| !children.contains(id.as_str())) {
+                // The earlier version did not keep which of both types it was.
+                let entry = Incoming {
+                    source: key.clone(),
+                    target: target.clone(),
+                    kind: ph_drive::CHILD.into(),
+                    edge: None,
+                };
+                let name = incoming_key(&key, target, ph_drive::CHILD);
+                batch.put(INCOMING, name, json!(entry));
+            }
+            self.index_links(&head, &[], &mut batch);
+            self.append_links(&mut head, &links, &mut batch)?;
+            let view = self.store().get(VIEW, &row.key).await?;
+            if view.value.is_some() {
+                // A pending job can still be ahead of it. Its publication then
+                // finds nothing left to change.
+                let document = Published::value(&head.document, head.links)?;
+                batch
+                    .guard(VIEW, &row.key, view.revision)
+                    .put(VIEW, &row.key, document);
+            }
+            batch
+                .guard(HEAD, &row.key, row.revision)
+                .put(HEAD, &row.key, json!(head));
+        }
+        if !batch.changes.is_empty() {
+            self.store().commit(batch).await?;
+        }
+        Ok(())
+    }
+}
+/// The head of an earlier version, and the children that it ever had.
+fn earlier(key: &str, mut value: Value) -> Result<(Head, BTreeSet<String>)> {
+    let past = match value.get_mut("historicalChildren") {
+        Some(past) => serde_json::from_value(past.take())?,
+        None => BTreeSet::new(),
+    };
+    value["links"] = json!(Linked::default());
+    let mut head: Head = serde_json::from_value(value)?;
+    ensure!(head.document.key().storage_key() == key, "the key differs");
+    if let Some(checkpoint) = &mut head.checkpoint {
+        checkpoint.keep_links_apart(&head.document, &head.targets)?;
+    }
+    Ok((head, past))
+}
+/// The target and type of a relationship, and whether it is there now.
+pub(crate) type ChangedEdges = BTreeMap<(String, String), bool>;
+pub(crate) fn difference(old: &[Edge], new: &[Edge]) -> ChangedEdges {
+    let pairs = |edges: &[Edge]| -> BTreeSet<_> {
+        let pairs = edges.iter();
+        pairs
+            .map(|e| (e.target_id.clone(), e.relationship_type.clone()))
+            .collect()
+    };
+    let (old, new) = (pairs(old), pairs(new));
+    let changed = old.symmetric_difference(&new);
+    changed
+        .map(|pair| (pair.clone(), new.contains(pair)))
+        .collect()
+}
+fn pair(change: &EdgeChange) -> (String, String) {
+    let edge = change.edge();
+    (edge.target_id.clone(), edge.relationship_type.clone())
+}

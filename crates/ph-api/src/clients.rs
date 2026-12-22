@@ -74,7 +74,7 @@ impl RequestContext {
     }
 
     pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<ph_reactor::Targets> {
-        let key = self.require(key).await?.key();
+        let key = self.require_bare(key).await?.key();
         if !self.view.access(&key).await?.contains(scope) {
             return Ok(Default::default());
         }
@@ -166,7 +166,7 @@ impl RequestContext {
         key: &DocumentKey,
         candidates: &[ph_sdk::ActionCandidate],
     ) -> Result<ph_sdk::ActionEvaluations> {
-        let doc = self.require(key).await?;
+        let doc = self.require_bare(key).await?;
         self.view.evaluate_actions(&doc.key(), candidates).await
     }
 
@@ -177,12 +177,12 @@ impl RequestContext {
         kind: &str,
         input: Option<&Value>,
     ) -> Result<ph_policy::Decision> {
-        let doc = self.require(key).await?;
+        let doc = self.require_bare(key).await?;
         self.view.evaluate(&doc.key(), scope, kind, input).await
     }
 
     pub async fn drive_listing(&self, key: &DocumentKey) -> Result<ph_drive::Listing> {
-        let drive = self.require(key).await?;
+        let drive = self.require_bare(key).await?;
         ph_sdk::listing_for(&self.view, &drive.key(), |id| self.can_read(id)).await
     }
 }

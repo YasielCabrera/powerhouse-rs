@@ -1,3 +1,4 @@
+use crate::EdgeChange;
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::{Model, Registry};
 use ph_signing::Identity;
@@ -137,6 +138,7 @@ pub struct Document {
     pub initial_state: Value,
     pub revisions: BTreeMap<String, u32>,
     pub hashes: BTreeMap<String, String>,
+    #[serde(default)]
     pub relationships: Vec<Edge>,
     /// The rows that place files and folders, for the listing of a drive.
     #[serde(default)]
@@ -348,7 +350,8 @@ impl Document {
         Ok(())
     }
 
-    pub(crate) fn change_relationship(&mut self, a: &Action) -> Result<()> {
+    /// Apply an accepted row to the relationships. `None` changed nothing.
+    pub(crate) fn change_relationship(&mut self, a: &Action) -> Result<Option<EdgeChange>> {
         let input = &a.input;
         ensure!(
             input["sourceId"] == self.header.id,
@@ -370,27 +373,32 @@ impl Document {
             metadata.is_object() || metadata.is_null(),
             "invalid relationship metadata"
         );
-        match (a.kind.as_str(), existing) {
+        Ok(match (a.kind.as_str(), existing) {
             ("REMOVE_RELATIONSHIP", Some(index)) => {
-                self.relationships.remove(index);
+                Some(EdgeChange::Removed(self.relationships.remove(index)))
             }
             // TypeScript accepts an update that arrives after the removal.
-            ("REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP", None) => {}
-            ("ADD_RELATIONSHIP", None) => self.relationships.push(Edge {
-                source_id: self.header.id.clone(),
-                target_id: target.into(),
-                relationship_type: kind.into(),
-                metadata: metadata.clone(),
-                created_at: a.timestamp_utc_ms.clone(),
-                updated_at: a.timestamp_utc_ms.clone(),
-            }),
+            ("REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP", None) => None,
+            ("ADD_RELATIONSHIP", None) => {
+                let edge = Edge {
+                    source_id: self.header.id.clone(),
+                    target_id: target.into(),
+                    relationship_type: kind.into(),
+                    metadata: metadata.clone(),
+                    created_at: a.timestamp_utc_ms.clone(),
+                    updated_at: a.timestamp_utc_ms.clone(),
+                };
+                self.relationships.push(edge.clone());
+                Some(EdgeChange::Added(edge))
+            }
             ("ADD_RELATIONSHIP" | "UPDATE_RELATIONSHIP", Some(index)) => {
-                self.relationships[index].metadata = metadata.clone();
-                self.relationships[index].updated_at = a.timestamp_utc_ms.clone();
+                let edge = &mut self.relationships[index];
+                edge.metadata = metadata.clone();
+                edge.updated_at = a.timestamp_utc_ms.clone();
+                Some(EdgeChange::Changed(edge.clone()))
             }
             _ => bail!("unknown relationship action"),
-        }
-        Ok(())
+        })
     }
 }
 

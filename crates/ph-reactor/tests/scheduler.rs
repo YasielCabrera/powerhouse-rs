@@ -143,12 +143,15 @@ async fn timestamp_ties_use_utf16_order_and_replay_on_older_or_damaged_checkpoin
         .as_object_mut()
         .unwrap()
         .remove("throughAction");
+    let mut document = data["document"].clone();
+    document["relationships"] = json!([]);
+    document["folders"] = json!({});
     data["checkpoint"]["checksum"] = json!(ph_wire::state_hash(&json!([
         1,
         data["checkpoint"]["through"],
         data["checkpoint"]["options"],
         data["checkpoint"]["forward"],
-        data["document"],
+        document,
         data["targets"]
     ]))?);
     let mut migration = Commit::default();

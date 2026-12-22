@@ -1,0 +1,160 @@
+use async_trait::async_trait;
+use ph_store::{
+    Commit, Entry, Event, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst},
+};
+
+/// A store that counts the work of its callers. It can also stop like a
+/// process that crashes, and it lets other tasks run between two calls.
+pub struct Watched {
+    inner: Arc<dyn Store>,
+    /// Every record and event that a read returned.
+    read: AtomicUsize,
+    /// Every record and event that a commit changed, and the size of its text.
+    written: AtomicUsize,
+    bytes: AtomicUsize,
+    /// How many commits still succeed.
+    pub commits: AtomicUsize,
+    /// While true, no commit that changes a read view goes through.
+    pub held: AtomicBool,
+    /// While true, a commit that adds events succeeds but does not answer.
+    pub silent: AtomicBool,
+    /// The next commit that adds events breaks the read of a head after it.
+    pub cut: AtomicBool,
+    broken: AtomicBool,
+    /// The largest page of a scan.
+    pub page: AtomicU32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub read: usize,
+    pub written: usize,
+    pub bytes: usize,
+}
+
+#[allow(dead_code, reason = "each test file uses its own part")]
+impl Watched {
+    pub fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            read: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            commits: AtomicUsize::new(usize::MAX),
+            held: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            page: AtomicU32::new(u32::MAX),
+        })
+    }
+    /// The work since the last call.
+    pub fn take(&self) -> Work {
+        Work {
+            read: self.read.swap(0, SeqCst),
+            written: self.written.swap(0, SeqCst),
+            bytes: self.bytes.swap(0, SeqCst),
+        }
+    }
+    fn rows<T>(&self, rows: Vec<T>) -> Vec<T> {
+        self.read.fetch_add(rows.len(), SeqCst);
+        rows
+    }
+}
+
+#[async_trait]
+impl Store for Watched {
+    async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
+        self.read.fetch_add(1, SeqCst);
+        if namespace == "reactor.head" && self.broken.swap(false, SeqCst) {
+            return Err(StoreError::Backend("the connection broke".into()));
+        }
+        self.inner.get(namespace, key).await
+    }
+    async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        Ok(self.rows(self.inner.lookup(namespace, keys).await?))
+    }
+    async fn scan(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        tokio::task::yield_now().await;
+        let limit = limit.min(self.page.load(SeqCst));
+        let rows = self.inner.scan(namespace, prefix, after, limit).await?;
+        Ok(self.rows(rows))
+    }
+    async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
+        Ok(self.rows(self.inner.stream(stream, from, limit).await?))
+    }
+    async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
+        Ok(self.rows(self.inner.document(id, branch, after, limit).await?))
+    }
+    async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
+        self.inner.has_operations(id, branch, ids).await
+    }
+    async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
+        Ok(self.rows(self.inner.feed(after, limit).await?))
+    }
+    async fn collection(
+        &self,
+        ids: &[&str],
+        branch: &str,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let rows = self.inner.collection(ids, branch, after, through, limit);
+        Ok(self.rows(rows.await?))
+    }
+    async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
+        Ok(self.rows(self.inner.events_at(ordinals).await?))
+    }
+    async fn head(&self) -> Result<u64> {
+        self.inner.head().await
+    }
+    async fn is_purged(&self, document_id: &str) -> Result<bool> {
+        self.inner.is_purged(document_id).await
+    }
+    async fn commit(&self, batch: Commit) -> Result<Receipt> {
+        tokio::task::yield_now().await;
+        let view = |change: &(String, _, _)| change.0 == "reactor.view";
+        while self.held.load(SeqCst) && batch.changes.iter().any(view) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let left = |left: usize| left.checked_sub(1);
+        if self.commits.try_update(SeqCst, SeqCst, left).is_err() {
+            return Err(StoreError::Backend("the process stopped".into()));
+        }
+        let values = batch.changes.iter().filter_map(|(_, _, v)| v.as_ref());
+        let payloads = batch.appends.iter().map(|append| &append.payload);
+        let bytes = values.chain(payloads).map(|v| v.to_string().len()).sum();
+        let written = batch.changes.len() + batch.appends.len();
+        let appends = !batch.appends.is_empty();
+        let receipt = self.inner.commit(batch).await?;
+        if appends && self.cut.swap(false, SeqCst) {
+            self.broken.store(true, SeqCst);
+        }
+        while appends && self.silent.load(SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        self.bytes.fetch_add(bytes, SeqCst);
+        self.written.fetch_add(written, SeqCst);
+        Ok(receipt)
+    }
+    async fn export(&self) -> Result<Snapshot> {
+        self.inner.export().await
+    }
+    async fn restore(&self, snapshot: Snapshot) -> Result<()> {
+        self.inner.restore(snapshot).await
+    }
+    async fn now_ms(&self) -> Result<u64> {
+        self.inner.now_ms().await
+    }
+}

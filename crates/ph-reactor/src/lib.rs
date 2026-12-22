@@ -22,6 +22,7 @@ mod jobs;
 mod scheduler;
 pub use scheduler::WorkerStats;
 pub mod keyframes;
+mod links;
 mod maintenance;
 mod paging;
 mod parents;
@@ -181,6 +182,8 @@ struct Inner {
     queue_paused: AtomicBool,
     scheduler: Arc<scheduler::Scheduler>,
     profile_checked: AtomicBool,
+    records_checked: AtomicBool,
+    upgrading: tokio::sync::Mutex<()>,
     parents: std::sync::OnceLock<ParentIndex>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
@@ -237,6 +240,8 @@ impl Builder {
                 scheduler: scheduler::Scheduler::new(self.config.executors),
                 config: self.config,
                 profile_checked: AtomicBool::new(false),
+                records_checked: AtomicBool::new(false),
+                upgrading: Default::default(),
                 parents: Default::default(),
                 read_only: Default::default(),
                 held: Default::default(),
@@ -345,6 +350,7 @@ impl Reactor {
         self.project_pending().await
     }
     async fn entries(&self, namespace: &str) -> Result<Vec<Entry>> {
+        self.verify_profile().await?;
         let mut result: Vec<Entry> = vec![];
         loop {
             let page = self
@@ -372,17 +378,17 @@ impl Reactor {
     }
 }
 
-async fn wait_tick() {
+async fn wait(ms: u32) {
     #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(Duration::from_millis(8)).await;
+    tokio::time::sleep(Duration::from_millis(ms.into())).await;
     #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(8).await;
+    gloo_timers::future::TimeoutFuture::new(ms).await;
 }
 
 // Subscribe before the first durable read. A lagged receiver or an event
 // from another process always falls back to the same authoritative lookup.
 async fn wake_on(events: &mut broadcast::Receiver<Event>, matches: impl Fn(Event) -> bool) {
-    let fallback = wait_tick();
+    let fallback = wait(8);
     tokio::pin!(fallback);
     loop {
         tokio::select! { biased;

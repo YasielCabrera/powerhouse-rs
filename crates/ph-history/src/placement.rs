@@ -3,14 +3,14 @@
 //! record on its own must never make a child readable or deletable.
 use crate::{Document, Edge};
 use anyhow::{Context, Result, ensure};
-use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Node, document_drive};
+use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Node, Row, document_drive};
 use ph_wire::{Action, DOCUMENT, DocumentKey, GLOBAL, Relationship, parse_millis};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Document {
     /// Keep an accepted row that shapes the tree of a drive.
-    pub(crate) fn place(&mut self, action: &Action) -> Result<()> {
+    pub(crate) fn place(&mut self, action: &Action) -> Result<Option<Row>> {
         let input = &action.input;
         let input = match (action.kind.as_str(), self.header.document_type.as_str()) {
             ("ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP", model) => {
@@ -18,7 +18,7 @@ impl Document {
                     .iter()
                     .any(|kind| input["relationshipType"] == *kind)
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 json!({"targetId":input["targetId"],"relationshipType":input["relationshipType"],
                     "metadata":input["metadata"]})
@@ -26,14 +26,15 @@ impl Document {
             // The state of this model has everything except the time.
             ("ADD_FILE" | "ADD_FOLDER", document_drive::ID) => json!({"id":input["id"]}),
             ("COPY_NODE", document_drive::ID) => json!({"targetId":input["targetId"]}),
-            (_, document_drive::ID) => return Ok(()),
+            (_, document_drive::ID) => return Ok(None),
             (kind, _) if drive::FOLDER_ACTIONS.contains(&kind) => input.clone(),
             (kind, drive::DRIVE) if drive::NODE_ACTIONS.contains(&kind) => input.clone(),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
         let at = parse_millis(&action.timestamp_utc_ms)?;
-        self.folders.push(at, &action.kind, input);
-        Ok(())
+        let row = Row::new(at, &action.kind, input);
+        self.folders.extend([row.clone()]);
+        Ok(Some(row))
     }
 
     /// Forget the children that a reader may not know about.
