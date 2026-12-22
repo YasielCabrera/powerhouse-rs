@@ -7,10 +7,8 @@ import { Sprint } from "../../../interop/sprint.ts";
 import { Reducers } from "../../../interop/reducers.ts";
 import { Sprint as EditedSprint } from "./edited-sprint.ts";
 import { labDrive } from "../../../interop/drive.ts";
-import {
-  processorFactory,
-  projectionQuery,
-} from "../../../interop/connect-processor.ts";
+import { processorFactory } from "../../../interop/connect-processor.ts";
+import { goalsFactory } from "../../../interop/connect-relational.ts";
 import { loadRustModels } from "../../ph-model-wasm/js/model.mjs";
 
 const ready = init();
@@ -50,8 +48,10 @@ const host = new ReactorHost({
           config: { source },
           allowDispatch: source === "writer",
         })),
-        relationalQueries: [projectionQuery],
       }
+    : {}),
+  ...(namespace.startsWith("ph-queries-")
+    ? { processors: [{ name: "goals", revision: "v1", create: goalsFactory }] }
     : {}),
   allowAdmin: (method) =>
     method === "repair.resetChannel" ||

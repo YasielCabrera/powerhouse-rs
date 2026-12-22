@@ -150,11 +150,36 @@ In a host that brokers an actual `MessagePort`, return `allowLocalPeer(spec)` in
 
 A package with `./processors` browser exports can install a browser processor during [package discovery](packages.md#mount-a-package-with-several-roles). Use the [Field Notes projection](../examples/field-notes/processor.ts) as an example. The rules in [Write a processor](packages.md#write-a-processor) also apply to it. It runs in the owning worker, so opening two tabs does not create two independent consumers.
 
+## Read processor tables in an editor
+
+An editor reads the tables of a browser processor with `useRelationalQuery`, as in TypeScript, and needs no setting. The rows stay current, also on a drive that the user creates later.
+
+**Every editor and app package of the site can read all tables of all processors of the open profile, for every drive.** So put nothing in these tables that one of these packages must not see. The packages cannot change the tables. They cannot read the documents, the operations, the keys or the settings of the worker in this way, because those are in another database. PostgreSQL enforces this with a read-only transaction and a role that has only the right to read these tables. This role cannot use the file functions, `pg_sleep` or other functions with an effect.
+
+The worker refuses these statements with `QueryNotApprovedError` and the reason:
+
+- everything except a single `SELECT`
+- a result with more than 10,000 rows
+- a query that would take longer than about five seconds, by the estimate of PostgreSQL
+- a recursive query, because its end is not known
+
+The time limit is an estimate made before the query starts. It can be wrong, and nothing in the browser can stop a query that runs. Edits and other tabs wait until it ends. So install only packages that you trust.
+
+To allow a refused statement, list its exact text in `worker.mjs`. A listed statement has none of these limits, and it can also change the tables. The list `queries` does the same for the database of the worker, which has no other access. Its tables can change with each release.
+
+```js
+export default () => ({
+  relationalQueries: ["SELECT name FROM reports.tree ORDER BY name"],
+});
+```
+
+The database tab and the SQL calls of the inspector have the same access to the processor tables if `allowAdmin` permits `db.query`.
+
 ## Restart, clear and inspect the local store
 
 A user of the page can always choose **Restart Worker** in the inspector and **Clear Storage** in **Settings > Danger Zone**. Clear Storage asks for a confirmation, then deletes the local documents, attached files and processor data of the open account in this browser, and every tab reloads. Edits that no server received are lost. The signing key and the documents of other accounts stay. Both controls also work before a user signs in, so use a separate browser profile for each person on a shared computer.
 
-The site refuses every other control that changes the worker, and the page shows the reason. Return `allowAdmin` in `worker.mjs` to permit them by name: `queue.pause`, `queue.resume`, `processors.retry`, `processors.rerun`, `catchUp.setPriority`, `catchUp.sweepNow`, `integrity.rebuildKeyframes`, `integrity.rebuildSnapshots`, `repair.resetChannel`, `deadLetters.requeue` and `deadLetters.clear`.
+The site refuses every other control that changes the worker, and the page shows the reason. Return `allowAdmin` in `worker.mjs` to permit them by name: `queue.pause`, `queue.resume`, `processors.retry`, `processors.rerun`, `catchUp.setPriority`, `catchUp.sweepNow`, `integrity.rebuildKeyframes`, `integrity.rebuildSnapshots`, `repair.resetChannel`, `deadLetters.requeue`, `deadLetters.clear` and [`db.query`](#read-processor-tables-in-an-editor).
 
 ```js
 export default function configure() {
@@ -164,7 +189,7 @@ export default function configure() {
 }
 ```
 
-Everyone who can open the page can then use these controls on their own local store. The callback does not change permissions on a server. The database tab of the inspector shows no tables, because the Rust store does not have the schema of the TypeScript Reactor.
+Everyone who can open the page can then use these controls on their own local store. The callback does not change permissions on a server. The database tab of the inspector lists no tables, because the Rust store does not have the schema of the TypeScript Reactor.
 
 ### Many edits at the same time
 
