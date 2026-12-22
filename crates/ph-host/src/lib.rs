@@ -104,6 +104,19 @@ impl Host {
         Ok(child)
     }
 
+    /// TypeScript can serve HTTPS itself, from a setting of the runner or of
+    /// the server.
+    fn https(&self) -> bool {
+        let server = |config: &Value| config["server"]["https"].clone();
+        [
+            self.runner["https"].clone(),
+            server(&self.config),
+            server(&self.config["switchboard"]),
+        ]
+        .iter()
+        .any(|value| !value.is_null() && *value != false)
+    }
+
     fn protocol(&self) -> Result<Protocol> {
         let mut protocol: Protocol = self
             .reactor
@@ -212,6 +225,11 @@ impl Export {
         let mut desktop = None;
         let mut client = None;
         for (key, folder, host) in self.members()? {
+            ensure!(
+                !host.https(),
+                "the host {} serves HTTPS itself. A Rust server needs a proxy for this. Remove the https setting, and see \"Serve HTTPS\" in docs/deployment.md of powerhouse-rs",
+                host.name
+            );
             match host.module()? {
                 "@powerhousedao/ph-cli/runners/switchboard" => {
                     ensure!(
@@ -268,5 +286,41 @@ impl Export {
             connect: browser,
             notices,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_https_host_points_to_the_guide() -> Result<()> {
+        let deploy = |runner: Value, config: Value| {
+            let mut host = json!({"name": "team",
+                "runner": {"module": "@powerhousedao/ph-cli/runners/switchboard"},
+                "reactor": {"backends": {}}, "config": config});
+            let settings = host["runner"].as_object_mut().context("runner")?;
+            settings.extend(runner.as_object().context("runner")?.clone());
+            let export = json!({"format": "ph-host-export", "version": 1, "name": "team",
+                "project": {"name": "team", "root": "/project"}, "host": host, "members": {}});
+            let export = Export::read(&serde_json::to_vec(&export)?)?;
+            let result = export.deploy(Sources::default());
+            anyhow::Ok(result.map_err(|error| format!("{error:#}")).err())
+        };
+        let certificate = json!({"keyPath": "key.pem", "certPath": "cert.pem"});
+        for (runner, config) in [
+            (json!({"https": true}), Value::Null),
+            (json!({}), json!({"server": {"https": certificate}})),
+            (
+                json!({}),
+                json!({"switchboard": {"server": {"https": certificate}}}),
+            ),
+        ] {
+            let error = deploy(runner, config)?.context("the host is accepted")?;
+            ensure!(error.contains("docs/deployment.md"), "{error}");
+        }
+        let error = deploy(json!({"https": false}), Value::Null)?;
+        ensure!(error.is_none_or(|error| !error.contains("HTTPS")));
+        Ok(())
     }
 }
