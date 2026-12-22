@@ -1,7 +1,8 @@
 mod connection;
+pub(crate) use connection::forward;
 mod http;
 mod listeners;
-use crate::{Result, Value, json};
+use crate::{Database, Result, Value, json};
 use anyhow::{Context, bail, ensure};
 use connection::Connection;
 pub use http::{ByteStream, HttpReply};
@@ -49,6 +50,7 @@ pub struct PackageEntry {
     pub(crate) kind: String,
     pub(crate) options: Value,
     pub(crate) package: Option<Arc<VerifiedPackage>>,
+    pub(crate) database: Option<Arc<Database>>,
 }
 impl PackageEntry {
     pub fn approved(package: Arc<VerifiedPackage>, index: usize) -> Result<Self> {
@@ -66,6 +68,7 @@ impl PackageEntry {
             kind: entry.kind.clone(),
             options: entry.options.clone(),
             package: Some(package),
+            database: None,
         })
     }
     /// Set a host-controlled option on top of the package's own.
@@ -74,6 +77,11 @@ impl PackageEntry {
             self.options = json!({});
         }
         self.options[name] = value;
+        self
+    }
+    /// The default database, for an entry that has no other one.
+    pub fn database(mut self, database: Arc<Database>) -> Self {
+        self.database = Some(database);
         self
     }
     /// Explicit development use only. No path in a received document is
@@ -85,6 +93,7 @@ impl PackageEntry {
             kind: kind.to_owned(),
             options,
             package: None,
+            database: None,
         }
     }
     pub fn kind(&self) -> &str {
@@ -184,13 +193,14 @@ impl Connection {
             "invalid resource limit"
         );
         let module = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             ph_model_js::SOURCE_LOADER,
             include_str!("../http.mjs"),
             include_str!("../../ph-model-wasm/js/materialize.mjs"),
             include_str!("../../ph-attachments/js/streams.mjs"),
             include_str!("../analytics.mjs"),
             include_str!("../services.mjs"),
+            include_str!("../database-client.mjs"),
             include_str!("../access.mjs"),
             include_str!("../processor-session.mjs"),
             include_str!("../processor.mjs"),
@@ -244,6 +254,7 @@ impl Connection {
                 json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,
             "export":entry.export,"options":entry.options,"approvedSources":approved,
             "package":entry.package.as_ref().map(|p|&p.name),"prefix":host.map(|h|&h.prefix),
+            "database":entry.database.as_ref().map(|d|d.description()),
             "key":host.map(|h|h.reactor.identity().did()),"host":host.map(describe_host).transpose()?,"publicOrigin":host.and_then(|h|h.trust.public())}),
                 setup.as_ref(),
                 false,None,

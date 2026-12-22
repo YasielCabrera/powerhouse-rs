@@ -50,7 +50,7 @@ function refuseMembers(target, owner, names) {
 }
 
 // Optional services. The operator chooses connections, never the package.
-let database, embeddedDb;
+let database, embeddedDb, databaseProblem;
 async function openServices(req) {
   if (!["processor", "subgraph", "job", "plugin"].includes(req.kind)) return;
   const uri = process.env.PH_EXTENSION_DATABASE_URL;
@@ -76,6 +76,13 @@ async function openServices(req) {
       dialect = new HardenedPGliteDialect(embeddedDb);
     }
     database = createRelationalDb(new Kysely({ dialect: withAccess(dialect) }));
+  } else if (req.database) {
+    try {
+      database = await openDefaultDatabase(req.database);
+    } catch (error) {
+      // Many packages never use it, so only the use of it fails.
+      databaseProblem = `Install kysely and @powerhousedao/shared for the package (${error.message}).`;
+    }
   }
 }
 function packageServices() {
@@ -84,7 +91,8 @@ function packageServices() {
       database ??
       missing(
         "relationalDb",
-        'Give the package a database with extensionDatabases, or a temporary one with the package option database: "memory".',
+        databaseProblem ??
+          'Give the package a database with extensionDatabases, or a temporary one with the package option database: "memory".',
       ),
     analyticsStore,
     attachments: { forSubject: () => attachments },

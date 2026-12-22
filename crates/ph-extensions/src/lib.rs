@@ -8,11 +8,13 @@ mod supervisor;
 pub use supervisor::{Monitor, Supervisor, TaskStatus};
 mod access;
 mod clients;
+mod database;
 mod factory;
 mod node;
 mod plugin;
 pub use plugin::{NodePlugin, PluginServices};
 mod subgraph;
+pub use database::{Database, Modules, Storage};
 pub use node::{
     ByteStream, HttpReply, Node, NodeOptions, Output, PackageEntry, PieceCall, PieceHost,
     execute_package, invoke,

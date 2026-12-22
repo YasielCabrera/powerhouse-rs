@@ -28,9 +28,9 @@ tokio-stream = "0.1"
 tracing.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 hex.workspace = true
 [dev-dependencies]
 ph-examples = { path="../ph-examples" }
 ph-store-sqlite = { path="../ph-store-sqlite" }
-tempfile.workspace = true
 async-graphql.workspace = true

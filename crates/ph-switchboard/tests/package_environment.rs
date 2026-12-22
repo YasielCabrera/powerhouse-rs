@@ -94,6 +94,36 @@ async fn a_value_reaches_no_error_no_log_and_no_operations_page() -> Result<()> 
     server.stop()
 }
 
+#[tokio::test]
+async fn a_value_in_the_error_of_a_processor_is_neither_logged_nor_stored() -> Result<()> {
+    let mut probe = probe()?;
+    probe.settings["node"]["drives"] = json!([{"slug": "work", "name": "Work"}]);
+    probe.package("@team/probe", &[("processor", "badProcessor")])?;
+    let server = probe.start()?;
+    until("the processor did not fail", || {
+        server.log().contains("Work refused the key [PROBE_SECRET]")
+    })
+    .await?;
+    ensure!(!server.log().contains(SECRET), "{}", server.log());
+    server.stop()?;
+    let mut stored = false;
+    for file in std::fs::read_dir(probe.path("data"))? {
+        let file = file?.path();
+        if file.is_file() {
+            let bytes = std::fs::read(&file)?;
+            let has = |text: &str| {
+                bytes
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+            };
+            ensure!(!has(SECRET), "{}", file.display());
+            stored |= has("refused the key [PROBE_SECRET]");
+        }
+    }
+    ensure!(stored, "the server did not store the error");
+    Ok(())
+}
+
 #[test]
 fn a_missing_or_reserved_variable_stops_the_start() -> Result<()> {
     let mut probe = Probe::new()?;

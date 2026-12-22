@@ -63,7 +63,6 @@ async fn an_unsupported_member_is_named() -> Result<()> {
             "args.credentials.invalidateCredential",
             "credentials",
         ),
-        ("graph", "args.relationalDb.createNamespace", "relationalDb"),
         (
             "graph",
             "args.authorizationService.other",

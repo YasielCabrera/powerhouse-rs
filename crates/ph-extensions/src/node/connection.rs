@@ -92,7 +92,39 @@ impl Drop for Connection {
     }
 }
 
-async fn read(stdout: ChildStdout, limit: usize, routes: Routes) -> Result<()> {
+/// Answer a call that belongs to the process and to no request of it.
+fn answer_process(
+    packet: &Value,
+    database: Option<&Arc<Database>>,
+    writer: &mpsc::Sender<Vec<u8>>,
+    running: &Arc<Semaphore>,
+) -> Result<()> {
+    ensure!(packet["method"] == "database", "unknown process call");
+    let call = packet["call"].as_u64().context("missing call id")?;
+    let database = database.context("this process has no database")?.clone();
+    let permit = running.clone().try_acquire_owned();
+    let permit = permit.context("too many process calls")?;
+    let writer = writer.clone();
+    tokio::spawn(async move {
+        let answer = match database.address().await {
+            Ok(value) => json!({"id":0,"call":call,"value":value}),
+            Err(error) => json!({"id":0,"call":call,"error":error.to_string()}),
+        };
+        drop(permit);
+        // The process may have ended in the meantime.
+        let _ = writer.send(format!("{answer}\n").into_bytes()).await;
+    });
+    Ok(())
+}
+
+async fn read(
+    stdout: ChildStdout,
+    limit: usize,
+    routes: Routes,
+    database: Option<Arc<Database>>,
+    writer: mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    let running = Arc::new(Semaphore::new(4));
     let mut reader = BufReader::new(stdout);
     let queued = Arc::new(Semaphore::new((64 * 1024 * 1024).max(limit)));
     loop {
@@ -111,6 +143,10 @@ async fn read(stdout: ChildStdout, limit: usize, routes: Routes) -> Result<()> {
             .context("extension backlog limit")?;
         let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
         let id = packet["id"].as_u64().context("missing response id")?;
+        if id == 0 {
+            answer_process(&packet, database.as_ref(), &writer, &running)?;
+            continue;
+        }
         let call = packet["call"].is_u64();
         let tx = {
             let mut table = lock(&routes);
@@ -136,7 +172,7 @@ async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) -> Res
     Ok(())
 }
 /// Read all output, so that a full pipe never stops the package.
-async fn forward(mut stderr: ChildStderr, mut log: Forwarder) {
+pub(crate) async fn forward(mut stderr: ChildStderr, mut log: Forwarder) {
     let mut bytes = vec![0; 16 * 1024];
     while let Ok(length @ 1..) = stderr.read(&mut bytes).await {
         log.push(&bytes[..length]);
@@ -171,6 +207,8 @@ impl Connection {
         let log = options.forwarder(&package, &extension);
         let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
         let (writer, rx) = mpsc::channel(32);
+        let process_writer = writer.clone();
+        let database = entry.database.clone();
         let routes = Routes::default();
         let stop = CancellationToken::new();
         let ended = CancellationToken::new();
@@ -192,7 +230,7 @@ impl Connection {
             let failure = tokio::select! {
                 _=stop.cancelled()=>None,
                 status=child.wait()=>status.ok().map(|s|describe(s,heap)),
-                result=read(stdout,limit,routes.clone())=>result.err().map(|e|e.to_string()),
+                result=read(stdout,limit,routes.clone(),database,process_writer)=>result.err().map(|e|e.to_string()),
                 result=write(stdin,rx)=>result.err().map(|e|e.to_string()),
             };
             stop.cancel();

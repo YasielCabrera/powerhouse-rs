@@ -260,6 +260,8 @@ if (pg && !ignored) {
     "relational",
     "--test",
     "package_access",
+    "--test",
+    "package_database",
     "--",
     "--include-ignored",
   );

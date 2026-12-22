@@ -43,8 +43,11 @@ pub struct Config {
     /// only the named plugin modules in the given order.
     pub host_plugins: Option<Vec<ph_host::plugins::Selection>>,
     /// Package name to operator-supplied PostgreSQL environment variable.
-    /// Never inferred from the Reactor's own database credentials.
+    /// The code of the package can read this URL.
     pub extension_databases: std::collections::BTreeMap<String, String>,
+    /// The variable with the PostgreSQL URL for the tables of all packages
+    /// that `extension_databases` does not name.
+    pub extension_database: Option<String>,
     /// Package name to the variables of this server that its code can read.
     /// This holds names, never values.
     pub extension_environment: std::collections::BTreeMap<String, Vec<String>>,
@@ -77,6 +80,7 @@ impl Default for Config {
             telemetry: None,
             host_plugins: None,
             extension_databases: Default::default(),
+            extension_database: None,
             extension_environment: Default::default(),
             extension_limits: Default::default(),
             workflows: vec![],
@@ -502,7 +506,12 @@ impl Config {
                 .all(|p| p.trim().starts_with('/') && !p.contains(['?', '#', '*'])),
             "use exact absolute paths for authentication exemptions"
         );
-        for (name, variable) in &self.extension_databases {
+        let shared = self.extension_database.iter().map(|v| ("all packages", v));
+        let named = self
+            .extension_databases
+            .iter()
+            .map(|(k, v)| (k.as_str(), v));
+        for (name, variable) in shared.chain(named) {
             ensure!(
                 !name.is_empty()
                     && !variable.is_empty()
@@ -853,6 +862,7 @@ impl Options {
         if self.memory {
             cfg.node.memory = true;
             cfg.node.postgres_env = None;
+            cfg.extension_database = None;
         }
         cfg.node.examples = (cfg.node.examples || self.examples) && !self.no_examples;
         if self.no_attachments {

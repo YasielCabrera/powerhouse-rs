@@ -1,6 +1,7 @@
 //! Map the public Switchboard environment onto the same typed settings
 //! used by files and builders. Never serialize provider or gate credentials.
 use super::{AccessMode, AuthorizationPolicy as Policy, Config, check_origin, with_scheme};
+use crate::provision::is_postgres;
 use anyhow::{Context, Result, ensure};
 
 type Read<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -17,10 +18,6 @@ fn boolean(read: Read<'_>, name: &str) -> Result<Option<bool>> {
 /// TypeScript settings that name something this server does not have. Report
 /// each one that is set, so a moved deployment never loses a choice silently.
 const IGNORED: &[(&[&str], &str)] = &[
-    (
-        &["DATABASE_URL"],
-        "it selects the TypeScript read-model database. Rust keeps views with the Reactor. Set PH_REACTOR_DATABASE_URL or PH_SWITCHBOARD_DATABASE_URL to use PostgreSQL",
-    ),
     (
         &[
             "DYNAMIC_MODEL_LOADING",
@@ -170,9 +167,12 @@ const IGNORED: &[(&[&str], &str)] = &[
             "PH_MIGRATE_PGLITE",
             "PH_FORCE_PG_VERSION",
         ],
-        "this server stores local data in SQLite, not PGlite",
+        "this server stores documents in SQLite. PGlite only has the tables of packages, without settings",
     ),
 ];
+
+/// The TypeScript name for the database of the tables of packages.
+const PACKAGE_DATABASE: &str = "DATABASE_URL";
 
 pub(super) fn ignored(read: Read<'_>) -> Vec<(&'static str, &'static str)> {
     let mut found = vec![];
@@ -182,6 +182,12 @@ pub(super) fn ignored(read: Read<'_>) -> Vec<(&'static str, &'static str)> {
                 found.push((*name, *advice));
             }
         }
+    }
+    if read(PACKAGE_DATABASE).is_some_and(|url| !is_postgres(&url)) {
+        found.push((
+            PACKAGE_DATABASE,
+            "only a PostgreSQL URL works here. The tables of packages stay below node.dataDir",
+        ));
     }
     // Rust always follows document policy for attachment reads.
     if read("ATTACHMENT_READS_FOLLOW_DOCUMENT_POLICY").is_some_and(|v| v != "true") {
@@ -416,6 +422,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     }
     workflow_limits(&mut config.workflow_limits, read)?;
     extension_limits(&mut config.extension_limits, read)?;
+    if read(PACKAGE_DATABASE).is_some_and(|url| is_postgres(&url)) {
+        config.extension_database = Some(PACKAGE_DATABASE.into());
+    }
     if let Some(enabled) = boolean(read, "PH_PRIVACY_ENABLED")? {
         if enabled {
             config.privacy.get_or_insert_default();
