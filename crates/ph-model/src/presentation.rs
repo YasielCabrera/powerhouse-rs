@@ -37,14 +37,16 @@ fn literal(v: &Value, ty: &Value, types: &Index<'_>) -> String {
                 .join(", ")
         ),
         Value::Object(fields) => {
-            let values = fields
+            // A JSON object here has no order. Authors write the declared one.
+            let declared = list(&target["fields"])
+                .filter_map(|f| Some((name(f), fields.get(name(f))?, &f["type"])));
+            let other = fields
                 .iter()
-                .map(|(key, item)| {
-                    let field = list(&target["fields"])
-                        .find(|f| name(f) == key)
-                        .unwrap_or(&Value::Null);
-                    format!("{key}: {}", literal(item, &field["type"], types))
-                })
+                .filter(|(key, _)| !list(&target["fields"]).any(|f| name(f) == *key))
+                .map(|(key, item)| (key.as_str(), item, &Value::Null));
+            let values = declared
+                .chain(other)
+                .map(|(key, item, ty)| format!("{key}: {}", literal(item, ty, types)))
                 .collect::<Vec<_>>();
             format!("{{{}}}", values.join(", "))
         }

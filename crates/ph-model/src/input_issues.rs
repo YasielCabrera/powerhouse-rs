@@ -1,7 +1,7 @@
 //! A rejected v3 row can persist the original validator's issue text. Render
 //! common shape failures in Zod's property and GraphQL field order. Validation
 //! itself remains in Contract. Unknown refinements keep their own diagnostics.
-use crate::Value;
+use crate::{Value, types::runs};
 use serde::Serialize;
 use std::{cmp::Ordering, collections::BTreeMap};
 
@@ -95,10 +95,8 @@ impl Issues<'_> {
         for field in fields {
             let key = field["key"].as_str()?;
             self.path.push(key.into());
-            let fallback = field.get("defaultValue").filter(|v| {
-                field["type"]["kind"] != "list"
-                    && (v.is_boolean() || v.is_number() || v.is_string())
-            });
+            let fallback = field.get("defaultValue");
+            let fallback = fallback.filter(|v| runs(field["type"]["kind"] == "list", v));
             self.field(&field["type"], obj.get(key).or(fallback))?;
             self.path.pop();
         }

@@ -11,6 +11,7 @@ pub enum Usage {
 pub trait ModelType: 'static {
     const REQUIRED: bool = true;
     const DESCRIPTION: Option<&'static str> = None;
+    const LIST: bool = false;
     /// Fill primitive defaults on the private input passed to a typed reducer.
     /// The signed action in ReducerContext remains unchanged.
     fn input_defaults(_value: &mut Value) {}
@@ -25,7 +26,30 @@ pub trait Record: ModelType {
     fn interfaces(_types: &mut TypeSet) -> Vec<Value> {
         vec![]
     }
+    /// Add types to the schema that no field of the state uses.
+    fn auxiliary(_types: &mut TypeSet) {}
     fn fields(types: &mut TypeSet, usage: Usage) -> Vec<Value>;
+}
+
+/// Whether a missing field gets this default when an operation runs. As in
+/// TypeScript, a default of a list or an object is only in the schema, where
+/// GraphQL applies it.
+pub(crate) fn runs(list: bool, default: &Value) -> bool {
+    !list && (default.is_boolean() || default.is_number() || default.is_string())
+}
+
+#[doc(hidden)]
+pub fn fill_default<T: ModelType>(
+    object: &mut serde_json::Map<String, Value>,
+    key: &str,
+    default: impl FnOnce() -> Value,
+) {
+    if !object.contains_key(key) {
+        let default = default();
+        if runs(T::LIST, &default) {
+            object.insert(key.into(), default);
+        }
+    }
 }
 
 macro_rules! scalar{
@@ -43,6 +67,7 @@ scalar!("Unknown":Value);
 
 impl<T: ModelType> ModelType for Option<T> {
     const REQUIRED: bool = false;
+    const LIST: bool = T::LIST;
     fn input_defaults(value: &mut Value) {
         if !value.is_null() {
             T::input_defaults(value);
@@ -61,6 +86,7 @@ impl<T: ModelType> ModelType for Option<T> {
 }
 impl<T: ModelType> ModelType for Box<T> {
     const REQUIRED: bool = T::REQUIRED;
+    const LIST: bool = T::LIST;
     fn input_defaults(value: &mut Value) {
         T::input_defaults(value);
     }
@@ -72,6 +98,7 @@ impl<T: ModelType> ModelType for Box<T> {
     }
 }
 impl<T: ModelType> ModelType for Vec<T> {
+    const LIST: bool = true;
     fn input_defaults(value: &mut Value) {
         if let Some(items) = value.as_array_mut() {
             for item in items {
@@ -92,6 +119,7 @@ pub struct TypeSet {
     pub(crate) types: Vec<Value>,
     owners: BTreeMap<String, TypeId>,
     conflicts: BTreeSet<String>,
+    auxiliary: Vec<fn(&mut TypeSet)>,
 }
 
 impl TypeSet {
@@ -132,8 +160,18 @@ impl TypeSet {
                 Usage::Input => input(&actual, fields),
             };
             self.types[index]["description"] = json!(T::DESCRIPTION);
+            self.auxiliary.push(T::auxiliary);
         }
         Self::named(&actual)
+    }
+    /// TypeScript puts these types after those of the state and before those
+    /// of the operations.
+    pub(crate) fn add_auxiliary(&mut self) {
+        while !self.auxiliary.is_empty() {
+            for add in std::mem::take(&mut self.auxiliary) {
+                add(self);
+            }
+        }
     }
     pub fn union<T: ModelType>(
         &mut self,
@@ -186,7 +224,8 @@ impl TypeSet {
         self.types.push(Value::Null);
         Some(index)
     }
-    pub(crate) fn finish(self) -> Result<Vec<Value>> {
+    pub(crate) fn finish(mut self) -> Result<Vec<Value>> {
+        self.add_auxiliary();
         if !self.conflicts.is_empty() {
             return Err(ModelError::Invalid(format!(
                 "conflicting type names: {:?}",

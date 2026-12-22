@@ -1,0 +1,262 @@
+{
+  "types": [
+    {
+      "kind": "object",
+      "name": "DefaultsState",
+      "description": null,
+      "fields": [
+        {
+          "key": "seen",
+          "name": "seen",
+          "description": null,
+          "deprecated": null,
+          "type": {
+            "kind": "scalar",
+            "name": "String",
+            "required": true
+          }
+        }
+      ]
+    },
+    {
+      "kind": "object",
+      "name": "Audit",
+      "description": "Written by an export",
+      "fields": [
+        {
+          "key": "at",
+          "name": "at",
+          "description": null,
+          "deprecated": null,
+          "type": {
+            "kind": "scalar",
+            "name": "String",
+            "required": true
+          }
+        },
+        {
+          "key": "priority",
+          "name": "priority",
+          "description": null,
+          "deprecated": null,
+          "type": {
+            "kind": "named",
+            "name": "Priority",
+            "required": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "enum",
+      "name": "Priority",
+      "description": null,
+      "values": [
+        {
+          "name": "LOW",
+          "description": null,
+          "deprecated": null
+        },
+        {
+          "name": "HIGH",
+          "description": null,
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "kind": "input",
+      "name": "WindowInput",
+      "description": null,
+      "unknownKeys": "preserve",
+      "fields": [
+        {
+          "key": "label",
+          "name": "label",
+          "description": null,
+          "deprecated": null,
+          "type": {
+            "kind": "scalar",
+            "name": "String",
+            "required": false
+          }
+        },
+        {
+          "key": "days",
+          "name": "days",
+          "description": null,
+          "deprecated": null,
+          "type": {
+            "kind": "scalar",
+            "name": "Int",
+            "required": true
+          },
+          "defaultValue": 7
+        }
+      ]
+    }
+  ],
+  "specification": {
+    "version": 1,
+    "state": {
+      "global": {
+        "schema": "type DefaultsState {\n  seen: String!\n}\n\n\"Written by an export\"\ntype Audit {\n  at: String!\n  priority: Priority\n}\n\nenum Priority {\n  LOW\n  HIGH\n}\n",
+        "initialValue": "{\"seen\":\"\"}",
+        "examples": []
+      },
+      "local": {
+        "schema": "",
+        "initialValue": "{}",
+        "examples": []
+      }
+    },
+    "modules": [
+      {
+        "id": "dc2a5c1f-dfeb-537a-b25a-160fbdd77d3e",
+        "name": "operations",
+        "description": null,
+        "operations": [
+          {
+            "id": "aa70450a-fccf-5798-94a6-254e0da0a5d3",
+            "name": "PLAN",
+            "description": null,
+            "schema": "input PlanInput {\n  tags: [String!]! = [\"new\", \"open\"]\n  window: WindowInput! = {label: \"short\", days: 3}\n  partial: WindowInput = {}\n  windows: [WindowInput!] = [{label: \"first\", days: 1}, {}]\n  priorities: [Priority!] = [HIGH]\n  note: String = \"none\"\n}\n\ninput WindowInput {\n  label: String\n  days: Int! = 7\n}\n",
+            "template": null,
+            "reducer": null,
+            "errors": [],
+            "examples": [],
+            "scope": "global"
+          }
+        ]
+      }
+    ],
+    "changeLog": []
+  },
+  "cases": [
+    {
+      "input": {},
+      "error": "[\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"tags\"\n    ],\n    \"message\": \"Invalid input: expected array, received undefined\"\n  },\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"window\"\n    ],\n    \"message\": \"Invalid input: expected object, received undefined\"\n  }\n]"
+    },
+    {
+      "input": {
+        "tags": [
+          "a"
+        ]
+      },
+      "error": "[\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"window\"\n    ],\n    \"message\": \"Invalid input: expected object, received undefined\"\n  }\n]"
+    },
+    {
+      "input": {
+        "window": {
+          "days": 1
+        }
+      },
+      "error": "[\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"tags\"\n    ],\n    \"message\": \"Invalid input: expected array, received undefined\"\n  }\n]"
+    },
+    {
+      "input": {
+        "tags": null,
+        "window": {
+          "days": 1
+        }
+      },
+      "error": "[\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"tags\"\n    ],\n    \"message\": \"Invalid input: expected array, received null\"\n  }\n]"
+    },
+    {
+      "input": {
+        "tags": "a",
+        "window": {
+          "days": 1
+        }
+      },
+      "error": "[\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"tags\"\n    ],\n    \"message\": \"Invalid input: expected array, received string\"\n  }\n]"
+    },
+    {
+      "input": {
+        "tags": [
+          "a"
+        ],
+        "window": {}
+      },
+      "seen": {
+        "tags": [
+          "a"
+        ],
+        "window": {}
+      }
+    },
+    {
+      "input": {
+        "tags": [
+          "a"
+        ],
+        "window": {
+          "days": "one"
+        }
+      },
+      "error": "[\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"window\",\n      \"days\"\n    ],\n    \"message\": \"Invalid input: expected number, received string\"\n  }\n]"
+    },
+    {
+      "input": {
+        "tags": [],
+        "window": {
+          "days": 1
+        },
+        "partial": null,
+        "windows": [
+          {}
+        ],
+        "priorities": []
+      },
+      "seen": {
+        "tags": [],
+        "window": {
+          "days": 1
+        },
+        "partial": null,
+        "windows": [
+          {}
+        ],
+        "priorities": []
+      }
+    },
+    {
+      "input": {
+        "tags": [
+          "a"
+        ],
+        "window": {
+          "days": 1
+        },
+        "priorities": [
+          "NONE"
+        ]
+      },
+      "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"HIGH\",\n      \"LOW\"\n    ],\n    \"path\": [\n      \"priorities\",\n      0\n    ],\n    \"message\": \"Invalid option: expected one of \\\"HIGH\\\"|\\\"LOW\\\"\"\n  }\n]"
+    },
+    {
+      "input": {
+        "tags": [
+          "a"
+        ],
+        "window": {
+          "days": 1
+        },
+        "windows": null,
+        "priorities": null,
+        "note": null
+      },
+      "seen": {
+        "tags": [
+          "a"
+        ],
+        "window": {
+          "days": 1
+        },
+        "windows": null,
+        "priorities": null,
+        "note": null
+      }
+    }
+  ]
+}

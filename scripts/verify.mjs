@@ -296,6 +296,7 @@ if (profiles.has("interop")) {
     "document-drive.mjs",
     "drive-cases.mjs",
     "model-schema.mjs",
+    "defaults.mjs",
     "reducer-cases.mjs",
     "reactor-api.mjs",
     "graphql-answers.mjs",

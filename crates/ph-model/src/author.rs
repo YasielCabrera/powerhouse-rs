@@ -343,6 +343,7 @@ impl Declaration {
         + Sync
         + 'static,
     ) {
+        self.types.add_auxiliary();
         let fields = I::fields(&mut self.types, Usage::Input);
         let reduce = Arc::new(move |state: &Value, action: &Value, context: &Value| {
             let mut next: S = decode_state(state)?;
