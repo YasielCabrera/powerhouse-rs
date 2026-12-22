@@ -1,13 +1,17 @@
 use crate::{
-    Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch,
+    Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     quarantine::{Quarantine, Rejection},
+    visible::{Basis, Visible},
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
 use ph_wire::{HoldReason, Refusal, validate_name};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -125,8 +129,20 @@ pub struct Channel {
     pub marker_refusals: BTreeSet<String>,
     #[serde(default)]
     pub(crate) outbox: VecDeque<Pointer>,
-    #[serde(default)]
-    pub(crate) visible: BTreeMap<String, BTreeSet<String>>,
+    /// Stored apart from this state, see `set`.
+    #[serde(
+        default,
+        serialize_with = "write_visible",
+        deserialize_with = "read_visible"
+    )]
+    pub(crate) visible: Arc<Visible>,
+    /// Names the stored documents that belong to this state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) set: Option<String>,
+    #[serde(skip)]
+    pub(crate) set_changed: bool,
+    #[serde(skip)]
+    pub(crate) basis: Option<Basis>,
     #[serde(default)]
     pub(crate) refused: BTreeSet<String>,
     /// Documents whose received rows wait for a retry.
@@ -145,6 +161,12 @@ pub struct Channel {
     pub(crate) revision: u64,
 }
 
+fn write_visible<S: Serializer>(visible: &Arc<Visible>, to: S) -> Result<S::Ok, S::Error> {
+    visible.as_ref().serialize(to)
+}
+fn read_visible<'de, D: Deserializer<'de>>(from: D) -> Result<Arc<Visible>, D::Error> {
+    Visible::deserialize(from).map(Arc::new)
+}
 fn is_zero(count: &u64) -> bool {
     *count == 0
 }
@@ -237,7 +259,10 @@ impl Channel {
             parts: 0,
             progress: Progress::default(),
             outbox: VecDeque::new(),
-            visible: BTreeMap::new(),
+            visible: Arc::default(),
+            set: None,
+            set_changed: false,
+            basis: None,
             holds: BTreeMap::new(),
             dead_letters: vec![],
             tracked_letters: Default::default(),
@@ -321,22 +346,34 @@ impl Channel {
 impl SyncManager {
     pub(crate) async fn maybe(&self, role: Role, id: &str) -> Result<(u64, Option<Channel>)> {
         validate_name(id)?;
-        let r = self.reactor.store().get(STATE, &role.key(id)).await?;
-        let mut channel: Option<Channel> = r.value.map(serde_json::from_value).transpose()?;
-        if let Some(ch) = &mut channel {
-            ch.revision = r.revision;
-            ch.track_letters();
+        loop {
+            let r = self.reactor.store().get(STATE, &role.key(id)).await?;
+            let mut channel: Option<Channel> = r.value.map(serde_json::from_value).transpose()?;
+            if let Some(ch) = &mut channel {
+                ch.revision = r.revision;
+                ch.track_letters();
+                if !self.load_visible(ch).await? {
+                    continue;
+                }
+            }
+            return Ok((r.revision, channel));
         }
-        Ok((r.revision, channel))
     }
     pub async fn load(&self, role: Role, id: &str) -> Result<Channel> {
         self.maybe(role, id).await?.1.context("Channel not found")
     }
     pub(crate) async fn save(&self, state: &mut Channel, mut batch: Commit) -> Result<()> {
         let key = state.storage_key();
+        self.save_visible(state, &mut batch)?;
+        let visible = std::mem::take(&mut state.visible);
+        let mut value = json!(state);
+        state.visible = visible;
+        if let Some(state) = value.as_object_mut() {
+            state.remove("visible");
+        }
         batch
             .guard(STATE, &key, state.revision)
-            .put(STATE, &key, json!(state));
+            .put(STATE, &key, value);
         let receipt = self.reactor.store().commit(batch).await?;
         if self.reactor.config().observer.is_some() {
             let count = state
@@ -355,6 +392,8 @@ impl SyncManager {
             .revisions
             .last()
             .context("missing channel revision")?;
+        state.set_changed = false;
+        self.remember(state);
         Ok(())
     }
     pub async fn channels(&self) -> Result<Vec<Channel>> {
@@ -372,7 +411,11 @@ impl SyncManager {
                 after = Some(entry.key);
                 channel.revision = entry.revision;
                 channel.track_letters();
-                result.push(channel)
+                if self.load_visible(&mut channel).await? {
+                    result.push(channel);
+                } else if let (_, Some(channel)) = self.maybe(channel.role, &channel.id).await? {
+                    result.push(channel);
+                }
             }
             if done {
                 return Ok(result);
@@ -391,8 +434,10 @@ impl SyncManager {
         batch
             .guard(STATE, &key, revision)
             .delete(STATE, &key)
+            .delete(VISIBLE, &key)
             .delete(INBOX, &key);
         self.reactor.store().commit(batch).await?;
+        self.forget(&key);
         Ok(())
     }
     /// The TypeScript create selector negotiates the reducer independently

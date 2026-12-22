@@ -1,13 +1,11 @@
-use crate::{Channel, Envelope, Hold, Role, Row, SyncManager, state::Pointer};
+use crate::{Channel, Envelope, Hold, Role, Row, SyncManager, state::Pointer, visible::Visible};
 use anyhow::{Context, Result, ensure};
 use ph_reactor::{DocumentKey, event_row, is_replay, may_send};
 use ph_wire::HoldReason;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-type Visibility = BTreeMap<String, BTreeSet<String>>;
-
 impl SyncManager {
-    async fn visibility(&self, ch: &mut Channel) -> Result<Visibility> {
+    async fn visibility(&self, ch: &mut Channel) -> Result<Visible> {
         let mut view = self.reactor.view(ch.owner.clone());
         if ch.role == Role::Serve {
             let permissions = self.access.clone();
@@ -136,18 +134,25 @@ impl SyncManager {
         // Never use the permissions from this walk to emit edits that were
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;
-        let visible = self.visibility(ch).await?;
-        ch.outbox
-            .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
-        self.queue_markers(ch).await?;
-        ch.catch_up.retain(|k, _| visible.contains_key(k));
-        for (id, scopes) in &visible {
-            if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
-                ch.catch_up.insert(id.clone(), 0);
-                ch.outbox.retain(|p| p.id != *id);
+        let basis = self.basis(ch).await?;
+        if basis.is_some() && basis == ch.basis {
+            // Nothing changed that decides which documents to exchange.
+            self.queue_markers(ch).await?;
+        } else {
+            let visible = self.visibility(ch).await?;
+            ch.outbox
+                .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
+            self.queue_markers(ch).await?;
+            ch.catch_up.retain(|k, _| visible.contains_key(k));
+            for (id, scopes) in &visible {
+                if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
+                    ch.catch_up.insert(id.clone(), 0);
+                    ch.outbox.retain(|p| p.id != *id);
+                }
             }
+            ch.show(visible);
+            ch.basis = basis;
         }
-        ch.visible = visible;
         for id in ch.catch_up.keys().cloned().collect::<Vec<_>>() {
             let mut after = ch.catch_up[&id];
             while ch.outbox.len() < self.max_buffered {
@@ -178,8 +183,8 @@ impl SyncManager {
                 return Ok(());
             }
         }
-        let ids = ch.visible.keys().cloned().collect::<Vec<_>>();
-        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let visible = ch.visible.clone();
+        let ids = visible.keys().map(String::as_str).collect::<Vec<_>>();
         while ch.progress.scanned < head && ch.outbox.len() < self.max_buffered {
             let limit = (self.max_buffered - ch.outbox.len()).min(512) as u32;
             let page = self

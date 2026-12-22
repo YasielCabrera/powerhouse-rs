@@ -1,0 +1,136 @@
+//! The documents that a channel exchanges. Finding them reads every document
+//! of the collection, so a channel keeps the answer together with all that it
+//! depends on. Anything uncertain finds them again.
+use crate::{Channel, Role, STATE, SyncManager, VISIBLE};
+use anyhow::{Context, Result};
+use ph_store::Commit;
+use ph_wire::Manifest;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// The scopes of each document.
+pub(crate) type Visible = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    set: String,
+    documents: Visible,
+}
+
+/// Everything that decides which documents a channel exchanges, apart from
+/// its fixed owner and filter. Read it before the documents.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Basis {
+    /// The last event. Each change of a document or a purge adds one.
+    head: u64,
+    /// A group can change what another document accepts without an event.
+    rebuilds: u64,
+    /// The rules of the host, including the parents that pass on a grant.
+    access: u64,
+    peer: Option<Manifest>,
+    refused: BTreeSet<String>,
+    rejected: BTreeSet<String>,
+}
+
+/// What this process knows about the stored state of a channel.
+pub(crate) struct Known {
+    revision: u64,
+    set: String,
+    visible: Arc<Visible>,
+    basis: Option<Basis>,
+}
+
+impl Channel {
+    pub(crate) fn show(&mut self, visible: Visible) {
+        if *self.visible != visible {
+            self.visible = Arc::new(visible);
+            self.set = Some(uuid::Uuid::new_v4().to_string());
+            self.set_changed = true;
+        }
+    }
+}
+
+impl SyncManager {
+    pub(crate) async fn basis(&self, ch: &Channel) -> Result<Option<Basis>> {
+        let access = match ch.role {
+            Role::Serve => self.access.version(),
+            Role::Request => Some(0),
+        };
+        let Some(access) = access else {
+            return Ok(None);
+        };
+        let store = self.reactor.store();
+        let rejected = ch.rejected.keys().filter(|id| ch.is_rejected(id));
+        Ok(Some(Basis {
+            rebuilds: self.reactor.rebuilds().await?,
+            head: store.head().await?,
+            access,
+            peer: ch.peer.clone(),
+            refused: ch.refused.clone(),
+            rejected: rejected.cloned().collect(),
+        }))
+    }
+    /// Add the documents to a channel that was read from the store. False if
+    /// another process changed them meanwhile.
+    pub(crate) async fn load_visible(&self, ch: &mut Channel) -> Result<bool> {
+        let key = ch.storage_key();
+        let Some(set) = ch.set.clone() else {
+            // An earlier version kept them in the state of the channel.
+            let visible = std::mem::take(&mut ch.visible);
+            ch.show(Arc::unwrap_or_clone(visible));
+            return Ok(true);
+        };
+        {
+            let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(known) = known.get(&key).filter(|known| known.set == set) {
+                ch.visible = known.visible.clone();
+                ch.basis = known
+                    .basis
+                    .clone()
+                    .filter(|_| known.revision == ch.revision);
+                return Ok(true);
+            }
+        }
+        let store = self.reactor.store();
+        if let Some(value) = store.get(VISIBLE, &key).await?.value {
+            let stored: Stored = serde_json::from_value(value)?;
+            if stored.set == set {
+                ch.visible = Arc::new(stored.documents);
+                self.remember(ch);
+                return Ok(true);
+            }
+        }
+        let now = store.get(STATE, &key).await?.revision;
+        anyhow::ensure!(now != ch.revision, "missing documents of channel {key}");
+        Ok(false)
+    }
+    pub(crate) fn save_visible(&self, ch: &Channel, batch: &mut Commit) -> Result<()> {
+        if ch.set_changed {
+            let stored = json!({"set":ch.set.as_ref().context("missing set")?,
+                "documents":*ch.visible});
+            batch.put(VISIBLE, ch.storage_key(), stored);
+        }
+        Ok(())
+    }
+    /// The store has this state of the channel now.
+    pub(crate) fn remember(&self, ch: &Channel) {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = &ch.set {
+            let entry = Known {
+                revision: ch.revision,
+                set: set.clone(),
+                visible: ch.visible.clone(),
+                basis: ch.basis.clone(),
+            };
+            known.insert(ch.storage_key(), entry);
+        }
+    }
+    pub(crate) fn forget(&self, key: &str) {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        known.remove(key);
+    }
+}
