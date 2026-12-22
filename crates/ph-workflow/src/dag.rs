@@ -22,7 +22,7 @@ fn reachable(d: &Definition, id: &str, each: bool) -> BTreeSet<String> {
     }
     seen
 }
-fn body(d: &Definition, id: &str) -> BTreeSet<String> {
+pub(crate) fn body(d: &Definition, id: &str) -> BTreeSet<String> {
     let mut each = reachable(d, id, true);
     let after = reachable(d, id, false);
     each.retain(|s| !after.contains(s));
