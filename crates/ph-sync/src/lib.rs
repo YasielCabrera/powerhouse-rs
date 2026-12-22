@@ -12,6 +12,7 @@ pub use repair::Repair;
 mod requester;
 mod responder;
 mod state;
+mod status;
 mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
@@ -21,6 +22,7 @@ pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Tou
 pub use requester::{Exchange, Remote, Transport};
 pub use responder::LocalPeer;
 pub use state::{Channel, ChannelInfo, DeadLetter, Hold, Progress, Role};
+pub use status::SyncStatus;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};

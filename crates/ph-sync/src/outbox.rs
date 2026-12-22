@@ -4,6 +4,28 @@ use ph_reactor::{DocumentKey, event_row, is_replay, may_send};
 use ph_wire::HoldReason;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+impl Channel {
+    /// Whether this event goes to the peer.
+    pub(crate) fn sends(&self, event: &ph_store::Event) -> Result<bool> {
+        // A replay repeats an operation from an earlier event, which this
+        // channel has already handled. Peers order operations themselves and
+        // drop known ids. Without this check one late edit resends the whole
+        // tail to every peer. A permission change or a reset scans from zero,
+        // so it still meets the first event of each operation.
+        if is_replay(event) || event.source_peer.as_deref() == Some(&self.storage_key()) {
+            return Ok(false);
+        }
+        let Some(allowed) = self.visible.get(&event.stream.document_id) else {
+            return Ok(false);
+        };
+        if event.stream.branch != self.filter.branch
+            || (!self.filter.scope.is_empty() && !self.filter.scope.contains(&event.stream.scope))
+        {
+            return Ok(false);
+        }
+        Ok(may_send(allowed, &event_row(event)?.operation))
+    }
+}
 impl SyncManager {
     async fn visibility(&self, ch: &mut Channel) -> Result<Visible> {
         let mut view = self.reactor.view(ch.owner.clone());
@@ -94,24 +116,7 @@ impl SyncManager {
         Ok(result)
     }
     fn queue_event(&self, ch: &mut Channel, event: ph_store::Event) -> Result<()> {
-        // A replay repeats an operation from an earlier event, which this
-        // channel has already handled. Peers order operations themselves and
-        // drop known ids. Without this check one late edit resends the whole
-        // tail to every peer. A permission change or a reset scans from zero,
-        // so it still meets the first event of each operation.
-        if is_replay(&event) || event.source_peer.as_deref() == Some(&ch.storage_key()) {
-            return Ok(());
-        }
-        let Some(allowed) = ch.visible.get(&event.stream.document_id) else {
-            return Ok(());
-        };
-        if event.stream.branch != ch.filter.branch
-            || (!ch.filter.scope.is_empty() && !ch.filter.scope.contains(&event.stream.scope))
-        {
-            return Ok(());
-        }
-        let row = event_row(&event)?;
-        if !may_send(allowed, &row.operation) {
+        if !ch.sends(&event)? {
             return Ok(());
         }
         // Backfilled history can predate already emitted rows. Allocate
@@ -130,7 +135,7 @@ impl SyncManager {
         Ok(())
     }
 
-    async fn derive_pending(&self, ch: &mut Channel) -> Result<()> {
+    pub(crate) async fn derive_pending(&self, ch: &mut Channel) -> Result<()> {
         // Never use the permissions from this walk to emit edits that were
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;

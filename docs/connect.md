@@ -172,6 +172,18 @@ The worker writes edits that arrive together to the browser storage in groups. I
 
 A tab can miss changes, for example while the browser holds a background tab still. The worker stores at most 1,024 messages for such a tab. When the tab answers again, the worker sends it each document of its open views that changed, once and in its current state. The page does not reload, so text that is not saved yet stays in its form.
 
+### Sync status of a document
+
+Each document in a shared drive has the status icon of TypeScript.
+
+| Status | Meaning |
+| --- | --- |
+| Synced | Every server confirmed every edit of this browser. |
+| Syncing | An edit waits for a server, or received edits are not applied yet. An edit waits until the server confirms it, also after the browser was closed. |
+| Error | A server refused an edit, or this browser cannot apply a received one. The dead letters in the inspector give the reason. |
+
+A new tab gets the status of every document at once. In TypeScript it stays empty until the next change. An edit that a server cannot receive, for example because it runs an older version, also counts as waiting.
+
 ### When the workspace does not open
 
 | Message | Cause and action |

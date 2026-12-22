@@ -24,6 +24,7 @@ const files = new Set([
 ]);
 const asset = (name) => "target/browser/" + name;
 let offline = false;
+let refuse = false;
 const hub = await rust();
 const server = createServer(async (req, res) => {
   const name = req.url.split("?")[0].slice(1);
@@ -60,6 +61,10 @@ const server = createServer(async (req, res) => {
       if (offline) {
         res.writeHead(503);
         return res.end();
+      }
+      if (refuse && kind === "pushSyncEnvelopes") {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end('{"errors":[{"message":"Forbidden"}]}');
       }
       const result = await fetch(hub.url, {
         method: "POST",
@@ -213,6 +218,12 @@ try {
     };
     const pull = (page) => page.evaluate(() => sync.triggerPull("hub"));
     const read = (page) => page.evaluate((id) => snapshot(id), id);
+    const status = (page) => page.evaluate((id) => sync.getSyncStatus(id), id);
+    const becomes = (page, expected) =>
+      until(
+        async () => assert.equal(await status(page), expected),
+        mode + " shows " + expected,
+      );
     const begin = performance.now();
     const first = await tab();
     const boot = Math.round(performance.now() - begin);
@@ -226,7 +237,10 @@ try {
         ),
       mode + " reads a Rust drive",
     );
+    await becomes(first.page, "SYNCED");
     const second = await tab();
+    // The Rust worker also tells a new tab what happened before.
+    if (mode === "owner") await becomes(second.page, "SYNCED");
     assert.equal(first.info.info.ownerId, second.info.info.ownerId);
     assert.deepEqual(second.info.remotes, ["hub"]);
     assert.equal(second.info.info.connectedClients, 2);
@@ -255,6 +269,8 @@ try {
       null,
       { timeout: 7000 },
     );
+    await becomes(first.page, "OUTGOING");
+    await becomes(second.page, "OUTGOING");
     const changed = await read(second.page);
     assert.equal(changed.ops.length, before.ops.length + 1);
     assert.equal((await hub.get(id)).state.tasks[0].done, false);
@@ -267,6 +283,8 @@ try {
     assert.notEqual(first.info.info.ownerId, third.info.info.ownerId);
     assert.deepEqual(await read(third.page), changed);
     if (mode === "owner") assert.deepEqual(third.info.remotes, ["hub"]);
+    if (mode === "owner") await becomes(third.page, "OUTGOING");
+    assert.notEqual(await status(third.page), "SYNCED");
     assert.equal((await hub.get(id)).state.tasks[0].done, false);
     const recovery = Math.round(performance.now() - restart);
     offline = false;
@@ -307,6 +325,7 @@ try {
         assert.equal((await read(third.page)).state.goal, "Rust update"),
       mode + " sees a new peer edit",
     );
+    await becomes(third.page, "SYNCED");
     if (mode === "owner") {
       const report = await third.page.evaluate(
         async ([drive, id]) => {
@@ -379,6 +398,16 @@ try {
         "PASS  Connect inspector cursors, agreement and live channel rebuild with no duplicate edit",
       );
     }
+    refuse = true;
+    await third.page.evaluate(async (id) => {
+      const goal = Sprint.actions.setGoal({ goal: "Refused" });
+      await (
+        await client.write.execute(id, "main", [goal])
+      ).readable;
+    }, id);
+    pull(third.page).catch(() => {});
+    await becomes(third.page, "ERROR");
+    refuse = false;
     const assets = [
       mode + ".mjs",
       ...(mode === "owner"

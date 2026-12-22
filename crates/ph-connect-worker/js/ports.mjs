@@ -114,6 +114,7 @@ export class LocalPorts {
             if (arg.kind === "hello")
               entry.peer = (await this.network.inspect(entry)).peer;
             if (changed) this.network.changed();
+            else this.network.track();
           }
         } catch {
           entry.state.failureCount++;

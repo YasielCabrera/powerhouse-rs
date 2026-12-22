@@ -343,3 +343,63 @@ test("only saved remotes get restore negotiation, until the first successful exc
   assert.deepEqual(flags, [true, true, false]);
   await network.stop();
 });
+
+test("tabs follow the sync status of each document", async () => {
+  let known = { a: "OUTGOING", b: "SYNCED" };
+  let checks = 0;
+  const all = [];
+  const host = {
+    options: { autoSync: false },
+    instance: {},
+    broadcast: (message) => all.push(message),
+    async call(_, method, [ids]) {
+      assert.equal(method, "sync.statuses");
+      assert.deepEqual(ids, ["hub-id"]);
+      checks++;
+      return known;
+    },
+  };
+  const network = new Network(host);
+  network.entries.set("hub", { id: "hub-id", name: "hub" });
+  const statuses = (messages) =>
+    messages
+      .splice(0)
+      .filter((m) => m.eventType === 90001)
+      .map(({ k, event }) => [k, event.documentId, event.status]);
+  const settled = async () => {
+    while (network.checking) await new Promise((r) => setTimeout(r, 5));
+    return statuses(all);
+  };
+  network.schedule();
+  assert.deepEqual(await settled(), [
+    ["bus-event", "a", "OUTGOING"],
+    ["bus-event", "b", "SYNCED"],
+  ]);
+  // A tab that opens later gets every status, and the others get nothing.
+  const tab = [];
+  network.introduce({ post: (message) => tab.push(message) });
+  assert.deepEqual(statuses(tab), [
+    ["bus-event", "a", "OUTGOING"],
+    ["bus-event", "b", "SYNCED"],
+  ]);
+  assert.deepEqual(await settled(), []);
+
+  checks = 0;
+  known = { a: "SYNCED", b: "SYNCED", c: "ERROR" };
+  for (let n = 0; n < 1000; n++) network.track();
+  assert.deepEqual(await settled(), [
+    ["bus-event", "a", "SYNCED"],
+    ["bus-event", "c", "ERROR"],
+  ]);
+  assert(checks <= 2, checks + " checks for one burst of changes");
+
+  network.entries.clear();
+  network.changed();
+  assert.deepEqual(await settled(), [
+    ["bus-event", "a", "SYNCED"],
+    ["bus-event", "b", "SYNCED"],
+    ["bus-event", "c", "SYNCED"],
+  ]);
+  network.introduce({ post: (message) => tab.push(message) });
+  assert.deepEqual(statuses(tab), []);
+});

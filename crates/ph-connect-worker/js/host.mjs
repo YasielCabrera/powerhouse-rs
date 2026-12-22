@@ -465,6 +465,7 @@ export class ReactorHost {
       this.processors.update(event);
       for (const client of this.clients) client.update(event);
       if (event.type === "CREATED") this.arrived(event.key);
+      if (event.type !== "JOB") this.network.track();
     });
   }
   // The list of a drive leaves out a file until its document is here, and a page
@@ -1054,7 +1055,10 @@ export class Connection {
       return result;
     }
     if (k === "page") return call("page", msg.token);
-    if (k === "sync-op") return this.host.network.op(method, args);
+    if (k === "sync-op") {
+      if (method === "list") this.host.network.introduce(this);
+      return this.host.network.op(method, args);
+    }
     if (k === "sub") {
       const { search, view } = msg;
       const sub = { id, search, view, seen: new Map(), opening: true };
