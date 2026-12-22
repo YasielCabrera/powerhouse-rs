@@ -8,7 +8,9 @@ mod metrics;
 mod package_http;
 mod packages;
 pub mod plugins;
+mod provision;
 use plugins::{Hook, Pipeline};
+use provision::Provision;
 mod renown;
 mod workflows;
 use anyhow::{Context, Result, ensure};
@@ -156,16 +158,16 @@ impl Builder {
     pub async fn prepare(mut self) -> Result<App> {
         self.config.node = self.runtime.config.clone();
         self.config.validate()?;
-        let pipeline =
-            Pipeline::prepare(&mut self.config, &self.javascript, &self.plugins, None).await?;
+        let provision = Provision::new(&self.config, self.javascript.clone())?;
+        let pipeline = Pipeline::prepare(&mut self.config, &provision, &self.plugins, None).await?;
         self.runtime.config = self.config.node.clone();
-        let result = self.prepare_with(pipeline.clone()).await;
+        let result = self.prepare_with(pipeline.clone(), provision).await;
         if result.is_err() {
             let _ = pipeline.close().await;
         }
         result
     }
-    async fn prepare_with(mut self, pipeline: Arc<Pipeline>) -> Result<App> {
+    async fn prepare_with(mut self, pipeline: Arc<Pipeline>, provision: Provision) -> Result<App> {
         let telemetry = if let Some(options) = self.config.telemetry.clone() {
             anyhow::ensure!(
                 self.runtime.reactor.observer.is_none(),
@@ -177,7 +179,7 @@ impl Builder {
         } else {
             None
         };
-        let result = self.assemble(telemetry.clone(), pipeline).await;
+        let result = self.assemble(telemetry.clone(), pipeline, provision).await;
         if result.is_err()
             && let Some(exporter) = telemetry
         {
@@ -226,15 +228,10 @@ impl Builder {
         );
         config.node = runtime.config.clone();
         config.validate()?;
-        let pipeline = Pipeline::prepare(
-            &mut config,
-            &installation.javascript,
-            &plugins,
-            Some(runtime),
-        )
-        .await?;
+        let provision = Provision::new(&config, installation.javascript.clone())?;
+        let pipeline = Pipeline::prepare(&mut config, &provision, &plugins, Some(runtime)).await?;
         let mut embedded = match installation
-            .configure(&config, runtime, Some(cache), pipeline.clone())
+            .configure(&config, runtime, Some(cache), pipeline.clone(), provision)
             .await
         {
             Ok(services) => services,
@@ -254,11 +251,12 @@ impl Builder {
         self,
         telemetry: Option<ph_telemetry::Telemetry>,
         pipeline: Arc<Pipeline>,
+        provision: Provision,
     ) -> Result<App> {
         let (builder, config, installation) = self.split();
         let runtime = builder.open().await?;
         let mut composition = match installation
-            .configure(&config, &runtime, None, pipeline.clone())
+            .configure(&config, &runtime, None, pipeline.clone(), provision)
             .await
         {
             Ok(c) => c,
@@ -330,25 +328,6 @@ pub struct Embedded {
     managed: packages::Packages,
     drain: Duration,
 }
-fn extension_options(
-    base: &NodeOptions,
-    databases: &std::collections::BTreeMap<String, String>,
-    name: &str,
-) -> Result<NodeOptions> {
-    let mut options = base.clone();
-    if let Some(variable) = databases.get(name) {
-        let dsn = std::env::var(variable)
-            .with_context(|| format!("missing database environment for {name}"))?;
-        ensure!(
-            dsn.starts_with("postgres://") || dsn.starts_with("postgresql://"),
-            "invalid package database URI for {name}"
-        );
-        options
-            .environment
-            .insert("PH_EXTENSION_DATABASE_URL".into(), dsn.into());
-    }
-    Ok(options)
-}
 impl Installation {
     async fn configure(
         mut self,
@@ -356,6 +335,7 @@ impl Installation {
         runtime: &Runtime,
         desktop: Option<&Service>,
         plugins: Arc<Pipeline>,
+        provision: Provision,
     ) -> Result<Embedded> {
         plugins.setup(
             runtime,
@@ -381,14 +361,10 @@ impl Installation {
             graphs,
             mut processors,
             mut tasks,
-            javascript: mut options,
             mut scopes,
             workflows,
             ..
         } = self;
-        if let Some(node) = &runtime.config.node_binary {
-            options.node = node.as_os_str().to_owned();
-        }
         let settings = &config.authorization;
         let reactor = runtime.reactor().clone();
         let auth = Authorization::new(
@@ -493,6 +469,11 @@ impl Installation {
                 true
             }
         });
+        let available = runtime.manager.available();
+        provision.check_names(|name| {
+            available.iter().any(|known| known == name)
+                || runtime.packages.iter().any(|package| package.name == name)
+        });
         let mut pieces = vec![];
         for package in &runtime.packages {
             for (i, entry) in package.extensions.iter().enumerate() {
@@ -504,7 +485,10 @@ impl Installation {
                             .is_some_and(|p| p.managed),
                         "workflow pieces require a fixed deployment"
                     );
-                    pieces.push(PackageEntry::approved(package.clone(), i)?);
+                    pieces.push((
+                        PackageEntry::approved(package.clone(), i)?,
+                        provision.options(&package.name)?,
+                    ));
                 }
             }
         }
@@ -565,10 +549,8 @@ impl Installation {
                     max_bytes,
                 });
             }
-            for entry in pieces {
-                setup = setup
-                    .piece(entry, options.clone(), piece_access.clone())
-                    .await?;
+            for (entry, options) in pieces {
+                setup = setup.piece(entry, options, piece_access.clone()).await?;
             }
             for flow in &config.workflows {
                 setup = setup.workflow(flow.clone())?;
@@ -671,7 +653,7 @@ impl Installation {
             {
                 continue;
             }
-            let options = extension_options(&options, &config.extension_databases, &package.name)?;
+            let options = provision.options(&package.name)?;
             for index in 0..package.extensions.len() {
                 let entry = PackageEntry::approved(package.clone(), index)?;
                 match entry.kind() {
@@ -729,7 +711,7 @@ impl Installation {
         let managed = packages::Packages::new(
             config,
             runtime,
-            options,
+            provision,
             priority.clone(),
             host.clone(),
             site.as_ref().and_then(|s| s.models.clone()),

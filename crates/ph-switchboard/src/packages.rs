@@ -62,12 +62,11 @@ impl Running {
 struct State {
     site: Option<Arc<ph_connect::Catalog>>,
     reserved_http: OnceLock<BTreeSet<String>>,
-    databases: BTreeMap<String, String>,
     host: Host,
     active: Mutex<BTreeMap<String, Running>>,
     permanent: OnceLock<BTreeSet<String>>,
     manager: PackageManager,
-    process: NodeOptions,
+    provision: Provision,
     priority: extensions::Priority,
     api: OnceLock<WeakApi>,
     running: AtomicBool,
@@ -83,7 +82,7 @@ impl Packages {
     pub fn new(
         config: &Config,
         runtime: &Runtime,
-        process: NodeOptions,
+        provision: Provision,
         priority: extensions::Priority,
         host: Host,
         site: Option<Arc<ph_connect::Catalog>>,
@@ -91,7 +90,6 @@ impl Packages {
         Self(Arc::new(State {
             site,
             reserved_http: Default::default(),
-            databases: config.extension_databases.clone(),
             host,
             manager: runtime.manager.clone(),
             reactor: runtime.reactor().clone(),
@@ -99,7 +97,7 @@ impl Packages {
             permanent: Default::default(),
             timeout: config.drain(),
             models: config.server.model_graphs,
-            process,
+            provision,
             priority,
             api: Default::default(),
             running: AtomicBool::new(false),
@@ -170,7 +168,7 @@ impl Packages {
         let mut running = Running::default();
         for index in 0..package.extensions.len() {
             let entry = PackageEntry::approved(package.clone(), index)?;
-            let options = extension_options(&self.0.process, &self.0.databases, &package.name)?;
+            let options = self.0.provision.options(&package.name)?;
             match entry.kind() {
                 "subgraph" => running
                     .graphs

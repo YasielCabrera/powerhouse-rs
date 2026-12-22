@@ -274,6 +274,22 @@ The command converts the old records, deletes expired receipts and gives the fre
 
 **An earlier version cannot open the store any more** after the new version wrote to it or compacted it. It stops with ``missing field `bindings` ``. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
+### Give variables to a package
+
+Code of a package starts without the environment of the server. List the variables that a package needs in the `--config` file:
+
+```json
+{ "extensionEnvironment": { "@team/billing": ["BILLING_API_KEY"] } }
+```
+
+- The setting has only names. The server reads the values from its environment or its [`.env` file](#where-a-server-reads-its-settings) at startup.
+- All code of the package gets the variables: subgraphs, processors, jobs, plugins and pieces. Other packages do not.
+- Startup fails if a listed variable is not set or is empty. The error names the package and the variable.
+- `PATH`, `NODE_OPTIONS` and `PH_EXTENSION_DATABASE_URL` cannot be listed, because the server sets them.
+- The server replaces the values with their names, such as `[BILLING_API_KEY]`, in errors of the package. Values shorter than 6 characters are not replaced. A package can still send a value anywhere, so only list what it needs.
+
+TypeScript runs packages in the server process, where they can read every variable. When you move such a package, list the variables that it reads.
+
 ### Addresses, browsers and proxies
 
 These settings decide who can reach a server and which address it gives to clients. They apply to GraphQL, WebSockets, event streams, MCP, attachments and package routes.

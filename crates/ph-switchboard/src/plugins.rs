@@ -1,6 +1,6 @@
 //! Switchboard host plugins share one ordered startup. Only a manifest
 //! approved in the local deployment can introduce executable code.
-use super::{Config, Host, NodeOptions, PackageEntry, Runtime, Services, extension_options};
+use super::{Config, Host, PackageEntry, Provision, Runtime, Services};
 use anyhow::{Context, Result, ensure};
 use ph_api::async_trait;
 use ph_extensions::{NodePlugin, PluginServices};
@@ -87,7 +87,7 @@ pub(super) struct Pipeline {
 impl Pipeline {
     pub async fn prepare(
         config: &mut Config,
-        base: &NodeOptions,
+        provision: &Provision,
         plugins: &[Arc<dyn Plugin>],
         embedded: Option<&Runtime>,
     ) -> Result<Arc<Self>> {
@@ -128,10 +128,6 @@ impl Pipeline {
         }
 
         let mut digests = BTreeMap::new();
-        let mut base = base.clone();
-        if let Some(path) = &config.node.node_binary {
-            base.node = path.as_os_str().to_owned();
-        }
         let mut available = BTreeMap::new();
         let mut defaults = vec![];
         for manifest in &config.node.packages {
@@ -194,7 +190,7 @@ impl Pipeline {
             let (package, index) = available
                 .get(module)
                 .with_context(|| format!("missing approved plugin module {module}"))?;
-            let options = extension_options(&base, &config.extension_databases, &package.name)?;
+            let options = provision.options(&package.name)?;
             let mut entry = PackageEntry::approved(package.clone(), *index)?;
             if let Some(settings) = settings {
                 entry = entry.plugin_config(settings)?;

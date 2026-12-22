@@ -2,6 +2,7 @@
 //! A cancelled resolver cannot leave a partial line on the pipe or consume
 //! somebody else's service response. The worker owns no Rust service handles.
 use super::*;
+use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
 use std::{
@@ -30,6 +31,7 @@ type Routes = Arc<StdMutex<HashMap<u64, mpsc::Sender<Packet>>>>;
 pub(super) struct Connection {
     owner: Option<String>,
     limit: usize,
+    secrets: Secrets,
     sequence: AtomicU64,
     routes: Routes,
     writer: mpsc::Sender<Vec<u8>>,
@@ -132,6 +134,7 @@ impl Connection {
         stdin: ChildStdin,
         stdout: ChildStdout,
         limit: usize,
+        secrets: Secrets,
     ) -> Arc<Self> {
         let (writer, rx) = mpsc::channel(32);
         let routes = Routes::default();
@@ -140,6 +143,7 @@ impl Connection {
         let data = Self {
             owner,
             limit,
+            secrets,
             sequence: AtomicU64::new(0),
             routes: routes.clone(),
             writer,
@@ -358,9 +362,10 @@ impl Connection {
                 oversized |= !self.answer(id, call, value).await?;
             } else {
                 if let Some(e) = result["error"].as_str() {
+                    let e = self.secrets.redact(e);
                     if oversized {
                         // Trying again would ask for the same answer.
-                        return Err(HandlerFailed(e.into()).into());
+                        return Err(HandlerFailed(e).into());
                     }
                     let message = format!("extension error: {e}");
                     let code = result["code"].as_str().unwrap_or_default();

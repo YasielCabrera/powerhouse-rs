@@ -221,6 +221,7 @@ impl Connection {
             stdin,
             stdout,
             options.max_frame_bytes,
+            ph_model_js::Secrets::new(&options.environment),
         );
         // The setup of a processor reads like its deliveries. Everything else
         // starts without rights and gets the context of each caller.
