@@ -19,7 +19,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 
 | Path | Purpose |
 | --- | --- |
-| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It answers 200 and names each model that stored documents need and the server lacks, and each [package subgraph that is left out](#packages-that-fail-at-startup) |
+| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It also answers 503 while the server [waits for its store](#one-writer-for-each-store), and `/health` still answers 200. It answers 200 and names each model that stored documents need and the server lacks, and each [package subgraph that is left out](#packages-that-fail-at-startup) |
 | `/graphql`, `/graphql/r`, `/graphql/{name}` | Composed API, Reactor API and individual subgraphs |
 | `/graphql/{name}/schema.graphql` | Schema for a named graph |
 | `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
@@ -267,11 +267,24 @@ A project that `ph-rs new` generates has its own server. It reads the same envir
 ### Storage, network and packages
 
 * Default persistent storage is SQLite. For PostgreSQL set `node.postgresEnv` to the **name** of an environment variable holding the connection URL. Switchboard also recognizes `PH_REACTOR_DATABASE_URL` and `PH_SWITCHBOARD_DATABASE_URL`. Keep `node.dataDir` private and durable on both backends. The data directory still contains identity and other deployment state. When PostgreSQL cannot be opened, the error names the database, the host, the port and the SQLSTATE of the server. It never has the user or the password. Percent-encode special characters such as `@` in every part of the URL. A server waits up to `node.postgresAcquireTimeoutMs` for a PostgreSQL that is still starting.
-* `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. Before restarting a crashed writer check that it is fenced and let the active lease expire. Never delete a lease record to take over a running writer. A server refuses the [store of a TypeScript server](#move-the-documents-of-a-typescript-server).
+* `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. A server refuses the [store of a TypeScript server](#move-the-documents-of-a-typescript-server).
 * `node.packages` lists approved manifests. `node.catalog` contains packages eligible for operator-controlled changes. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. `node.documentDrive` adds the drive model of [TypeScript clients](#drives-from-typescript). Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. See [addresses, browsers and proxies](#addresses-browsers-and-proxies).
 * The service stores files under `node.dataDir/attachments` by default. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. Only typed attachment references grant access. Limit object size and link lifetime independently.
 * The operations console requires an administrator outside local open mode. `PH_OTEL_ENDPOINT` enables OTLP export of metrics and traces. `OTEL_EXPORTER_OTLP_ENDPOINT` does the same when the first name is not set. `OTEL_SERVICE_NAME` and `OTEL_METRIC_EXPORT_INTERVAL` control labeling and cadence. `OTEL_SDK_DISABLED=true` disables export. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
+
+### One writer for each store
+
+One process at a time writes to a store. It holds a lease in the database and renews it while it runs. `node.leaseMs` sets the length, 30 seconds by default. Use the same length for all servers of a store. The database checks the lease inside each write, so two processes never both write. Never delete the lease record to take over from a running server.
+
+**A server waits for the lease of another one.** `ph-switchboard`, `ph-rs serve`, `ph-rs run` and `ph-rs dev` wait 5 seconds longer than their lease, so one start succeeds after a crash. Set another time with `server.leaseWaitMs` or `PH_LEASE_WAIT_MS`. `0` turns the wait off. During the wait, `/health` answers 200 and everything else answers 503. The log names the process that has the lease and the time left. `--check` and the other `ph-rs` commands do not wait. Their error names the same things.
+
+- **To replace a server with the same version**, start the new one and stop the old one. The new server becomes ready within a few seconds after a clean stop. If both use the same address, the new one answers health checks only after the old one has stopped.
+- **For an upgrade**, stop the old server first. The start of a new version can change the tables before it waits, and the old server cannot write to them after that.
+- The wait must be longer than the time between the two steps. A rolling update in Kubernetes stops the old pod only after the new one is ready, and the new one is never ready while the old one runs. Use the `Recreate` strategy.
+- Requests fail between the stop of the old server and the start of the new one. Clients that sync try again.
+
+**Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a server that only waits.
 
 ### Move the documents of a TypeScript server
 
@@ -315,7 +328,7 @@ The operation log keeps every signed operation. The records beside it stay small
 ph-rs --switchboard-config team.json compact
 ```
 
-The command converts the old records, deletes expired receipts and gives the free space back to the file system. It never changes the operation log. You can stop it at any time and run it again. After a forced stop, first wait 30 seconds, until the lease of the stopped process ends. It reports what it changed, and the size of the database before and after. When the database is busy or cannot give space back, `message` tells what to do. A large PostgreSQL table takes longer than the limit of 10 seconds. The database then reuses the free space, and `message` names the statement that makes the table smaller. A Hypercore store is append-only, so its directory does not become smaller. Connect converts the store in the browser by itself, one minute after it starts.
+The command converts the old records, deletes expired receipts and gives the free space back to the file system. It never changes the operation log. You can stop it at any time and run it again. After a forced stop, first wait until [the lease of the stopped process](#one-writer-for-each-store) ends. The error of the command tells how long. It reports what it changed, and the size of the database before and after. When the database is busy or cannot give space back, `message` tells what to do. A large PostgreSQL table takes longer than the limit of 10 seconds. The database then reuses the free space, and `message` names the statement that makes the table smaller. A Hypercore store is append-only, so its directory does not become smaller. Connect converts the store in the browser by itself, one minute after it starts.
 
 **The first start after an upgrade also converts the store** if the earlier version kept the children of a drive inside the record of the drive. This needs no command. It takes longer for a store with many documents, and it continues where it stopped after a crash. Stop every process of the earlier version before you start the new one, also when several servers share one PostgreSQL database.
 
@@ -494,6 +507,7 @@ More TypeScript names map onto a Rust option:
 | --- | --- |
 | `REACTOR_DB_POOL_SIZE_HOST`, `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresConnections` (default 8) and `node.postgresAcquireTimeoutMs` (default 30,000) |
 | `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase`, only in this port. See [move from TypeScript](#move-the-documents-of-a-typescript-server) |
+| `PH_LEASE_WAIT_MS` | `server.leaseWaitMs`, only in this port. See [one writer for each store](#one-writer-for-each-store) |
 | `MAX_SKIP_THRESHOLD` | `node.maxRewind`, the most operations one late edit may reorder |
 | `PH_KEYFRAMES` | `node.keyframes`, as JSON |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |

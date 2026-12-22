@@ -1,9 +1,17 @@
-//! How a server starts.
-use anyhow::Result;
-use std::{fs, path::Path, time::Duration};
-use tokio::{process::Command, time::timeout};
+//! How a server starts beside another one.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    time::timeout,
+};
 
+const WRITER: &str = "runtime/writer";
 const LIMIT: Duration = Duration::from_secs(30);
+const CREATE: &str =
+    r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;
 
 fn command(folder: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ph-switchboard"));
@@ -16,6 +24,15 @@ fn command(folder: &Path, args: &[&str]) -> Command {
         .args(args)
         .kill_on_drop(true);
     command
+}
+async fn get(url: &str, route: &str) -> Result<u16> {
+    let response = timeout(LIMIT, reqwest::get(format!("{url}{route}"))).await??;
+    Ok(response.status().as_u16())
+}
+async fn post(url: &str, route: &str, body: Value) -> Result<(u16, Value)> {
+    let request = reqwest::Client::new().post(format!("{url}{route}"));
+    let response = timeout(LIMIT, request.json(&body).send()).await??;
+    Ok((response.status().as_u16(), response.json().await?))
 }
 
 #[tokio::test]
@@ -32,6 +49,95 @@ async fn a_pglite_folder_is_refused_without_a_new_file() -> Result<()> {
         assert!(error.contains("docs/operations.md"), "{error}");
         assert_eq!(fs::read_dir(&folder)?.count(), 2);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_server_answers_health_checks_and_then_serves() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let other = ph_runtime::Config::at(dir.path().join("data"))
+        .database()
+        .await?;
+    let lease = other.acquire_lease(WRITER, "the other server", 600_000);
+    let lease = lease.await?;
+    fs::write(
+        dir.path().join("switchboard.json"),
+        json!({"server": {"leaseWaitMs": 600_000}}).to_string(),
+    )?;
+    let args = ["--config", "switchboard.json", "--data-dir", "data"];
+    let mut child = command(dir.path(), &[&args[..], &["--port", "0"]].concat())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut log = BufReader::new(child.stderr.take().context("stderr")?).lines();
+    let mut text = String::new();
+    let url = timeout(LIMIT, async {
+        while let Some(line) = log.next_line().await? {
+            text += &line;
+            if let Some((_, rest)) = line.split_once("127.0.0.1:") {
+                let port: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                return anyhow::Ok(format!("http://127.0.0.1:{port}"));
+            }
+        }
+        anyhow::bail!("the server stopped: {text}")
+    })
+    .await??;
+    // Nobody may close the log of a running server.
+    let log = tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+    assert!(text.contains("the other server"), "{text}");
+    assert!(text.contains("up to 600 seconds"), "{text}");
+    assert_eq!(get(&url, "/health").await?, 200);
+    assert_eq!(get(&url, "/ready").await?, 503);
+    assert_eq!(get(&url, "/graphql").await?, 503);
+
+    // A check and a server without a wait say at once who has the store.
+    fs::write(
+        dir.path().join("impatient.json"),
+        json!({"server": {"leaseWaitMs": 0}}).to_string(),
+    )?;
+    let impatient = ["--config", "impatient.json", "--data-dir", "data"];
+    for args in [[&args[..], &["--check"]].concat(), impatient.to_vec()] {
+        let output = timeout(LIMIT, command(dir.path(), &args).output()).await??;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{error}");
+        assert!(error.contains("the other server has it"), "{error}");
+        assert!(error.contains("reactor.sqlite3"), "{error}");
+    }
+
+    other.release_lease(&lease).await?;
+    let mut ready = String::new();
+    let mut output = BufReader::new(child.stdout.take().context("stdout")?);
+    timeout(LIMIT, output.read_line(&mut ready)).await??;
+    let ready: Value = serde_json::from_str(&ready)?;
+    assert_eq!(ready["url"], url);
+    assert_eq!(get(&url, "/ready").await?, 200);
+    let (status, body) = post(&url, "/graphql", json!({"query": CREATE})).await?;
+    assert_eq!(status, 200);
+    ensure!(body["errors"].is_null(), "{body}");
+    child.kill().await?;
+    log.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_start_succeeds_after_a_server_was_killed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The default wait follows the lease.
+    let settings = json!({"node": {"leaseMs": 3000}}).to_string();
+    fs::write(dir.path().join("switchboard.json"), settings)?;
+    let args = ["--config", "switchboard.json", "--data-dir", "data"];
+    let args = [&args[..], &["--port", "0"]].concat();
+    for _ in 0..2 {
+        let mut child = command(dir.path(), &args).stdout(Stdio::piped()).spawn()?;
+        let mut ready = String::new();
+        let mut output = BufReader::new(child.stdout.take().context("stdout")?);
+        timeout(LIMIT, output.read_line(&mut ready)).await??;
+        let ready: Value = serde_json::from_str(&ready)?;
+        let url = ready["url"].as_str().context("url")?;
+        assert_eq!(get(url, "/ready").await?, 200);
+        // This gives the server no time to release its lease.
+        child.kill().await?;
     }
     Ok(())
 }

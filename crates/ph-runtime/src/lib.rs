@@ -393,6 +393,7 @@ pub struct Builder {
     pub loader: ph_packages::PackageLoader,
     pub backend: Option<Arc<dyn Store>>,
     pub reactor: ph_reactor::Config,
+    wait: owner::Wait,
 }
 impl Builder {
     pub fn new(config: Config) -> Self {
@@ -406,7 +407,21 @@ impl Builder {
             loader,
             backend: None,
             reactor: Default::default(),
+            wait: Default::default(),
         }
+    }
+    /// Wait this long for another process that has the store. `started` runs
+    /// once, when the wait begins. The default is not to wait.
+    pub fn wait_for_store(
+        mut self,
+        time: Duration,
+        started: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        self.wait = owner::Wait {
+            time,
+            started: Some(Box::new(started)),
+        };
+        self
     }
     pub fn model(mut self, m: ph_model::Model) -> Result<Self> {
         self.registry.register(m)?;
@@ -450,14 +465,11 @@ impl Builder {
                 historical.record(&json)?;
             }
         }
-        let backend = if let Some(store) = self.backend {
-            store
-        } else {
-            cfg.database().await?
+        let (backend, name) = match self.backend {
+            Some(store) => (store, "the store".into()),
+            None => (cfg.database().await?, cfg.store_name()),
         };
-        let owner = owner::Owner::acquire(backend, cfg.lease_ms)
-            .await
-            .context("could not acquire the writer lease")?;
+        let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, self.wait).await?;
         let session = CancellationToken::new();
         let startup = async {
             let (catalog, manager) =

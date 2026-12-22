@@ -194,7 +194,7 @@ impl Run {
                 None
             }
         };
-        let mut app = if let Some(server) = &deployment.switchboard {
+        let app = if let Some(server) = &deployment.switchboard {
             let mut cfg = config(server, &[])?;
             // The launch record owns the listening address, site and data root.
             // Apply the same policy and service settings as a standalone server.
@@ -242,14 +242,16 @@ impl Run {
                 sha256: Some(bundle.inventory.sha256.clone()),
             });
             options.override_config(&mut cfg)?;
-            Some(Builder::new(cfg).prepare().await?)
+            Some(Builder::new(cfg))
         } else {
             None
         };
         let inventory = site.as_ref().map(|(_, site)| site.inventory.clone());
         if self.check {
-            let status = app.as_ref().map(|s| s.status());
-            if let Some(app) = app {
+            let mut status = None;
+            if let Some(builder) = app {
+                let app = builder.prepare().await?;
+                status = Some(app.status());
                 app.close().await?;
             }
             return crate::print(
@@ -257,9 +259,15 @@ impl Run {
             );
         }
         let lease = lease.as_mut().context("missing launch reservation")?;
-        if let Some(prepared) = app.take() {
-            let server = prepared.start().await?;
-            let result = serve(lease, &export, &deployment, &server, window.as_ref()).await;
+        if let Some(builder) = app {
+            // The start can wait for another server, so it also obeys a stop.
+            let mut signal = std::pin::pin!(shutdown_signal());
+            let server = tokio::select! {
+                server = builder.start() => server?,
+                stop = &mut signal => return stop,
+            };
+            let window = window.as_ref();
+            let result = serve(lease, &export, &deployment, &server, window, signal).await;
             return result.and(server.stop().await);
         }
         let (_, site) = site.context("empty host")?;
@@ -278,7 +286,7 @@ impl Run {
         let result=async {
             let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin)),window.is_some())?;
             ready(json!({"url":origin,"record":record,"connect":inventory,"notices":deployment.notices}))?;
-            wait(lease,&origin,window.as_ref(),None).await
+            wait(lease,&origin,window.as_ref(),None,shutdown_signal()).await
         }.await;
         result.and(server.stop().await)
     }
@@ -300,6 +308,7 @@ async fn serve(
     deployment: &Deployment,
     server: &Switchboard,
     window: Option<&WindowLaunch>,
+    signal: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     let origin = server.url();
     let outputs = deployment
@@ -315,5 +324,5 @@ async fn serve(
     ready(
         json!({"url":origin,"record":record,"status":server.app.status(),"notices":deployment.notices}),
     )?;
-    wait(lease, &origin, window, Some(server.lost())).await
+    wait(lease, &origin, window, Some(server.lost()), signal).await
 }

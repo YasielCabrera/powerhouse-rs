@@ -86,6 +86,14 @@ fn expires(now: u64, ttl: u64) -> Result<u64> {
         .ok_or_else(|| StoreError::Invalid("lease expiry overflow".into()))
 }
 
+pub(crate) async fn read<S: Store + ?Sized>(store: &S, name: &str) -> Result<Option<Lease>> {
+    let value = store.get(NAMESPACE, name).await?.value;
+    value
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| StoreError::Invalid("invalid persisted lease".into()))
+}
+
 pub(crate) async fn acquire<S: Store + ?Sized>(
     store: &S,
     name: &str,

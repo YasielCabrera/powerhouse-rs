@@ -1,34 +1,104 @@
 //! The writer fence is applied at the store boundary so it covers all
 //! Reactor, channel and processor transactions, including recovery work.
+use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
     Commit, Entry, Event, Lease, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::{
+    sync::RwLock,
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
 
 const NAME: &str = "runtime/writer";
+/// The pause between two attempts to get a lease.
+const RETRY: Duration = Duration::from_millis(500);
+
+/// Who has the lease. Another process shows this to its operator.
+fn label() -> String {
+    let named = |name| std::env::var(name).ok();
+    let host = named("HOSTNAME")
+        .or_else(|| named("COMPUTERNAME"))
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .map(|host| host.trim().chars().take(255).collect::<String>())
+        .filter(|host| !host.is_empty());
+    let on = host.map(|host| format!(" on {host}")).unwrap_or_default();
+    let id = uuid::Uuid::new_v4();
+    format!("Process {}{on} ({id})", std::process::id())
+}
 
 struct GuardedStore {
     backend: Arc<dyn Store>,
     lease: RwLock<Option<Lease>>,
 }
+/// How long a start waits for another process, and what it does meanwhile.
+#[derive(Default)]
+pub(crate) struct Wait {
+    pub time: Duration,
+    pub started: Option<Box<dyn FnOnce() + Send>>,
+}
+
 pub(crate) struct Owner {
     store: Arc<GuardedStore>,
     cancel: CancellationToken,
     renewal: Option<JoinHandle<()>>,
 }
 impl Owner {
-    pub(crate) async fn acquire(backend: Arc<dyn Store>, ttl_ms: u64) -> Result<Self> {
-        if !(1000..=3_600_000).contains(&ttl_ms) {
-            return Err(StoreError::Invalid(
-                "lease duration must be 1 second to 1 hour".into(),
-            ));
-        }
-        let lease = backend
-            .acquire_lease(NAME, &uuid::Uuid::new_v4().to_string(), ttl_ms)
-            .await?;
+    /// `name` describes the store to an operator.
+    pub(crate) async fn acquire(
+        backend: Arc<dyn Store>,
+        name: String,
+        ttl_ms: u64,
+        mut wait: Wait,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            (1000..=3_600_000).contains(&ttl_ms),
+            "lease duration must be 1 second to 1 hour"
+        );
+        let owner = label();
+        let start = Instant::now();
+        let mut seen = None;
+        let lease = loop {
+            match backend.acquire_lease(NAME, &owner, ttl_ms).await {
+                Ok(lease) => break lease,
+                Err(StoreError::Conflict(_)) => {}
+                Err(error) => return Err(error).context("could not acquire the writer lease"),
+            }
+            let Some(held) = backend.lease(NAME).await? else {
+                continue;
+            };
+            let left = held.expires_at_ms.saturating_sub(backend.now_ms().await?);
+            if left == 0 {
+                continue;
+            }
+            let left = left.div_ceil(1000);
+            let waited = start.elapsed();
+            if waited >= wait.time {
+                let after = match waited.as_secs() {
+                    0 => String::new(),
+                    n => format!(" after {n} seconds"),
+                };
+                bail!(
+                    "could not acquire the writer lease of {name}{after}. {} has it. The lease ends in {left} seconds if that process does not renew it",
+                    held.owner
+                );
+            }
+            if seen.as_ref() != Some(&held.owner) {
+                tracing::warn!(
+                    "waiting up to {} seconds for the writer lease of {name}. {} has it. The lease ends in {left} seconds if that process does not renew it",
+                    (wait.time - waited).as_secs_f32().ceil(),
+                    held.owner
+                );
+                seen = Some(held.owner);
+            }
+            if let Some(started) = wait.started.take() {
+                started();
+            }
+            sleep(RETRY.min(wait.time - waited)).await;
+        };
         let store = Arc::new(GuardedStore {
             backend,
             lease: RwLock::new(Some(lease)),

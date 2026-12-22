@@ -66,6 +66,20 @@ impl Config {
         Ok(())
     }
 
+    /// The store in the words of an operator, without credentials.
+    pub(crate) fn store_name(&self) -> String {
+        if self.memory {
+            return "the store in memory".into();
+        }
+        if let Some(path) = &self.hypercore {
+            return format!("the Hypercore store {}", path.display());
+        }
+        #[cfg(feature = "postgres")]
+        if let Ok(Some((source, _))) = self.postgres() {
+            return source.place().to_owned();
+        }
+        format!("the store {}", self.sqlite().display())
+    }
     fn sqlite(&self) -> std::path::PathBuf {
         self.data_dir.join("reactor.sqlite3")
     }

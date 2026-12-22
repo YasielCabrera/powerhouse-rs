@@ -101,6 +101,29 @@ pub struct Builder {
     processors: Vec<Arc<dyn Processor>>,
     tasks: Vec<Arc<dyn Task>>,
     pub javascript: NodeOptions,
+    /// Wait for another server that has the store.
+    waits: bool,
+}
+/// Open the store. While another server has it, answer health checks.
+async fn open_or_wait(
+    builder: runtime::Builder,
+    config: &Config,
+) -> Result<(Runtime, Option<api::Waiting>)> {
+    let held = Arc::new(tokio::sync::Notify::new());
+    let notice = held.clone();
+    let builder = builder.wait_for_store(config.lease_wait(), move || notice.notify_one());
+    let mut opening = std::pin::pin!(builder.open());
+    tokio::select! {
+        runtime = &mut opening => return Ok((runtime?, None)),
+        _ = held.notified() => {}
+    }
+    let (address, server) = (config.address(), &config.server);
+    let waiting = api::Waiting::serve(&server.prefix, address, &server.limits)
+        .await
+        // The other server can be on the same address. It then has to stop first.
+        .inspect_err(|e| tracing::warn!("no health checks on {address} during the wait: {e:#}"))
+        .ok();
+    Ok((opening.await?, waiting))
 }
 impl Builder {
     pub fn new(config: Config) -> Self {
@@ -122,6 +145,7 @@ impl Builder {
             processors: vec![],
             tasks: vec![],
             javascript,
+            waits: false,
         }
     }
     pub fn plugin(mut self, plugin: impl plugins::Plugin) -> Self {
@@ -270,8 +294,13 @@ impl Builder {
         pipeline: Arc<Pipeline>,
         provision: Provision,
     ) -> Result<App> {
+        let waits = self.waits;
         let (builder, config, installation) = self.split();
-        let runtime = builder.open().await?;
+        let (runtime, waiting) = if waits {
+            Box::pin(open_or_wait(builder, &config)).await?
+        } else {
+            (builder.open().await?, None)
+        };
         let mut composition = match Box::pin(installation.configure(
             &config,
             &runtime,
@@ -312,13 +341,17 @@ impl Builder {
                     }));
         }
         Ok(App {
+            waiting,
             telemetry,
             runtime,
             config,
             services: composition,
         })
     }
-    pub async fn start(self) -> Result<Switchboard> {
+    /// Prepare the application and serve it. If another server has the store,
+    /// wait for the time in `server.leaseWaitMs`. `prepare` alone never waits.
+    pub async fn start(mut self) -> Result<Switchboard> {
+        self.waits = true;
         self.prepare().await?.start().await
     }
 }
@@ -1013,6 +1046,8 @@ impl Embedded {
 }
 
 pub struct App {
+    /// The listener of a start that had to wait.
+    waiting: Option<api::Waiting>,
     pub telemetry: Option<ph_telemetry::Telemetry>,
     pub runtime: Runtime,
     pub config: Config,
@@ -1054,6 +1089,9 @@ impl App {
         }
         let starting = async {
             self.services.activate().await?;
+            if let Some(waiting) = self.waiting.take() {
+                return Ok(waiting.complete(self.router()));
+            }
             api::serve_with(
                 self.router(),
                 self.config.address(),

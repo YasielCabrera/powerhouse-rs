@@ -42,6 +42,9 @@ impl Service {
             config.node.data_dir = node.data_dir.join("switchboard");
             config.node.examples &= node.examples;
             config.node.node_binary = node.node_binary.clone();
+            // The user sees no window during a wait, so report another
+            // instance at once.
+            config.server.lease_wait_ms = config.server.lease_wait_ms.or(Some(0));
             config.node.packages.extend(node.packages.iter().cloned());
             let builder = match gate {
                 Some(identity) => identity.authorize(config)?,

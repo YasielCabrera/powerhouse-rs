@@ -561,10 +561,14 @@ async fn execute(options: Options) -> Result<()> {
             if let Some(port) = port {
                 settings.server.port = *port;
             }
-            let server = ph_switchboard::Switchboard::start(settings).await?;
+            let mut signal = std::pin::pin!(ph_switchboard::shutdown_signal());
+            let server = tokio::select! {
+                server = ph_switchboard::Switchboard::start(settings) => server?,
+                stop = &mut signal => return stop,
+            };
             print(&json!({"url":server.url(),"status":server.app.status()}))?;
             let lost = server.lost();
-            let result = tokio::select! {_=lost.cancelled()=>Err(anyhow::anyhow!("writer lease lost")),s=ph_switchboard::shutdown_signal()=>s};
+            let result = tokio::select! {_=lost.cancelled()=>Err(anyhow::anyhow!("writer lease lost")),s=signal=>s};
             return result.and(server.stop().await);
         }
         Command::Models | Command::Inspect { .. } => {
