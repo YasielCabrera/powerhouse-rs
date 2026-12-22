@@ -320,6 +320,43 @@ async fn load_filters_one_bad_signature_and_retains_independent_valid_rows() -> 
 }
 
 #[tokio::test]
+async fn another_operation_time_refuses_only_that_operation() -> Result<()> {
+    let page: Page = serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
+    let id = page.envelopes[0].rows()[0].context.document_id.clone();
+    let (client, mgr) = app()?;
+    let mut events = client.reactor().subscribe();
+    let remote = Remote::drive("p1", "contract").only(vec![id.clone()]);
+    mgr.register(&remote, None).await?;
+    let mut changed = page.envelopes.clone();
+    let last = changed.last_mut().and_then(|e| e.operations.as_mut());
+    let row = last.and_then(|rows| rows.last_mut()).unwrap();
+    row.operation.timestamp_utc_ms = "2020-01-01T00:00:00.000Z".into();
+    let receipt = mgr.receive(Role::Request, "p1", &changed).await?;
+    assert_eq!((receipt.applied, receipt.rejected), (2, 1));
+    let ch = mgr.load(Role::Request, "p1").await?;
+    assert_eq!(
+        (ch.progress.processed, ch.progress.signature_refusals),
+        (6, 1)
+    );
+    assert_eq!(ch.dead_letters.len(), 1);
+    assert_eq!(ch.dead_letters[0].error_type, "SIGNATURE_INVALID");
+    assert!(ch.dead_letters[0].error.contains("[TIMESTAMP_MISMATCH]"));
+    assert!(matches!(
+        events.try_recv()?,
+        ph_reactor::Event::SignatureRefused {
+            code: "TIMESTAMP_MISMATCH",
+            path: "load",
+            ..
+        }
+    ));
+    let receipt = mgr.receive(Role::Request, "p1", &page.envelopes).await?;
+    assert_eq!((receipt.applied, receipt.duplicates), (1, 2));
+    let ch = mgr.load(Role::Request, "p1").await?;
+    assert!(ch.dead_letters.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn rows_outside_the_filter_are_reported_and_not_stored() -> Result<()> {
     let page: Page = serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
     for remote in [

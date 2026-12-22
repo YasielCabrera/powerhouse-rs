@@ -145,3 +145,94 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     }
     Ok(())
 }
+
+/// A client signs an action again, and another one changes a signed action.
+/// The refusal names TypeScript's code in the answer and in the metric.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_refused_signature_has_its_code_in_the_answer_and_in_the_metric() -> Result<()> {
+    let log = Payloads::default();
+    let collector = Router::new()
+        .route("/v1/{signal}", post(accept))
+        .with_state(log.clone());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/", socket.local_addr()?);
+    let listener = tokio::spawn(async move { axum::serve(socket, collector).await });
+    let mut config = Config::default();
+    config.node.examples = true;
+    config.node.memory = true;
+    config.server.port = 0;
+    config.telemetry = Some(ph_telemetry::Options {
+        endpoint,
+        interval_ms: 60000,
+        ..Default::default()
+    });
+    let sb = Switchboard::start(config).await?;
+    let document = sb
+        .app
+        .runtime
+        .client
+        .create_named("lab/sprint", "Signed")
+        .await?;
+    let id = document.header.id.clone();
+    let signer = ph_signing::Identity::ephemeral();
+    // Sign again after the first signature, as the TypeScript clients do.
+    let signed = |goal: &str, times: usize| -> Result<ph_wire::Action> {
+        let mut action = ph_wire::Action::new("SET_GOAL", serde_json::json!({"goal":goal}));
+        let mut signatures = vec![];
+        for _ in 0..times {
+            signer.sign(&id, &mut action, "")?;
+            let context = action.context.as_ref().context("signer")?;
+            signatures.push(context["signer"]["signatures"][0].clone());
+        }
+        action.context.as_mut().context("signer")?["signer"]["signatures"] = signatures.into();
+        Ok(action)
+    };
+    let execute = |action: ph_wire::Action| {
+        let query = "mutation($id:String!,$actions:[JSONObject!]!){mutateDocument(documentIdentifier:$id,actions:$actions){id}}";
+        let body = serde_json::json!({"query":query,"variables":{"id":id,"actions":[action]}});
+        let request = reqwest::Client::new()
+            .post(format!("{}/graphql/r", sb.url()))
+            .json(&body);
+        async move { anyhow::Ok(request.send().await?.json::<serde_json::Value>().await?) }
+    };
+    for (goal, times) in [
+        ("once", 1),
+        ("twice", 2),
+        ("most", ph_signing::MAX_SIGNATURES),
+    ] {
+        let answer = execute(signed(goal, times)?).await?;
+        ensure!(answer["errors"].is_null(), "{answer}");
+        let document = sb
+            .app
+            .runtime
+            .client
+            .read()
+            .require(&document.key())
+            .await?;
+        assert_eq!(document.state["global"]["goal"], goal);
+    }
+    let mut changed = signed("changed", 2)?;
+    changed.input["goal"] = "forged".into();
+    let long = signed("long", ph_signing::MAX_SIGNATURES + 1)?;
+    for (action, code) in [(changed, "HASH_MISMATCH"), (long, "MALFORMED_TUPLE")] {
+        let answer = execute(action).await?;
+        let error = &answer["errors"][0];
+        assert_eq!(error["extensions"]["code"], "InvalidSignatureError");
+        let message = error["message"].as_str().context("message")?;
+        ensure!(message.contains(&format!("[{code}]")), "{message}");
+    }
+    let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
+    telemetry.flush().await?;
+    sb.stop().await?;
+    listener.abort();
+    let payloads = log.lock().unwrap();
+    let metric = payloads
+        .iter()
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes))
+        .find(|payload| payload.contains("reactor.signature.refusals"))
+        .context("missing refusal metric")?;
+    for label in ["HASH_MISMATCH", "MALFORMED_TUPLE", "mutation"] {
+        ensure!(metric.contains(label), "missing {label}");
+    }
+    Ok(())
+}

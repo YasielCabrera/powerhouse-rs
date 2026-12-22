@@ -55,10 +55,18 @@ pub(crate) struct Failure {
     pub error: anyhow::Error,
 }
 
+/// A refused signature. The rest of its message has names from the peer, which
+/// must not select another type.
+fn is_signature(message: &str) -> bool {
+    message.starts_with("InvalidSignatureError")
+}
+
 /// The type of a dead letter. A TypeScript peer reads it to decide whether to
 /// stop the document as well.
 pub(crate) fn classify(message: &str) -> &'static str {
-    if message.contains("ModelUnavailable") {
+    if is_signature(message) {
+        SIGNATURE
+    } else if message.contains("ModelUnavailable") {
         "MODEL_UNAVAILABLE"
     } else if message.contains("AuthTimestampNotMonotonic") {
         "AUTH_TIMESTAMP_NOT_MONOTONIC"
@@ -85,6 +93,9 @@ fn repairable(kind: &str) -> bool {
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}");
+    if is_signature(&message) {
+        return false;
+    }
     error.is::<StoreError>()
         || [
             "ReactorBusyError",

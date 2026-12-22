@@ -128,6 +128,31 @@ Run `ph-rs --data-dir client token --audience team-server` for a short-lived Gra
 
 For a self-hosted development authority, set `node.renownDirectory` to an object such as `{"chainId":1,"accounts":["<wallet address>"]}`. Choose a concrete list of accounts allowed to enroll with wallet proofs. A remote Renown authority and this local mode are mutually exclusive. When requiring a caller for all other routes, an enrollment client without an existing credential needs the exact exemption `authorization.requireAuthenticatedCallerExemptPaths: ["/graphql/renown"]`. Issuance and revocation still require proof. Inspect [the directory](../crates/ph-identity/src/directory.rs) and [the SDK rehearsal](../interop/renown-directory.mjs) before deploying. Never use a development seed or example wallet for a live account.
 
+### Refused signatures
+
+A server verifies the last signature of each action. A client can sign an action again, for example when it sends an edit that was prepared offline, and the earlier signatures stay in the list. An action can carry at most 16 signatures.
+
+A refusal has one of the codes of TypeScript. The code is in the GraphQL message, in brackets after `Invalid signature in document`, in the `SIGNATURE_REFUSED` event of the browser worker and in the `code` label of the `reactor.signature.refusals` metric. The `extensions.code` of the GraphQL error is `InvalidSignatureError`.
+
+| Code | Meaning |
+| --- | --- |
+| `UNSIGNED_REQUIRED` | The action has no signer or no key |
+| `MALFORMED_TUPLE` | The signer, the key or one of the signatures has the wrong form, or the list is too long |
+| `KEY_MISMATCH` | The last signature names another key than the signer |
+| `SCHEME_BELOW_POLICY` | The last signature is older than v2 |
+| `HASH_MISMATCH` | The action, its document or its account is not the signed one |
+| `BAD_SIGNATURE` | The key did not make the signature |
+| `TIMESTAMP_MISMATCH` | A received operation and its action have different times |
+| `ID_MISMATCH` | The id of a new document does not follow from its content |
+| `DUPLICATE_ACTION` | A client sent another action with an id that the document already has |
+| `SIGNER_UNAUTHORIZED` | The key may not sign as the account, or its delegation is not valid |
+
+A peer can send an action under an id that the document already has, with other content or other signatures. The server keeps its own action, skips the received one without a refusal and applies the rest of the page.
+
+The server also skips a received operation that fails its own check, for example with a bad signature, a bad delegation or another time than its action. It applies the rest of the page and reports the operation. If the server does not trust the signer, the received operations of that document wait, because the credential can still arrive. All other documents continue. TypeScript skips only the refused operation. See [repair one document](#repair-one-document-of-a-channel).
+
+A server always enforces signatures. The TypeScript setting `signatureVerification: "log"`, which reports a bad signature and accepts the action, does not exist here.
+
 ### Change the access settings
 
 The policy, the administrators and the default protection come from the settings of each start. Grants, owners and the protection of single documents are stored, and no settings change removes them.
@@ -259,7 +284,7 @@ Set `node.strictModels` to true to refuse a start with a missing model or with s
 
 A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation.
 
-An operation whose signature does not verify is dropped, and the other operations of the page are applied. Its dead letter has the type `SIGNATURE_INVALID` and names the document, the scope and the operation. Only the peer that received the operation has this report. The report stays until the valid operation arrives or someone clears it.
+An operation whose signature does not verify is dropped, and the other operations of the page are applied. Its dead letter has the type `SIGNATURE_INVALID` and names the document, the scope and the operation. Only the peer that received the operation has this report. The report stays until the valid operation arrives or someone clears it. When the message has the code `SIGNER_UNAUTHORIZED`, the operations were not dropped. The signature is valid, but the server does not trust the signer, so the document waits as described above.
 
 `ph-rs channels` lists the dead letters of a stopped server. On a running server an administrator can list and repair them over GraphQL. Set `server.inspectionAdmin` to `true` first, which requires administrators and a restricted policy.
 
