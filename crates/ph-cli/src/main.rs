@@ -8,6 +8,7 @@ mod backup;
 mod bindings;
 mod browser_packages;
 mod bundle;
+mod check;
 mod connect;
 mod desktop_import;
 mod generate;
@@ -588,7 +589,7 @@ async fn execute(options: Options) -> Result<()> {
             return print(&scaffold::create(path, sdk.as_deref(), *template)?);
         }
         Command::Build(build) => return print(&build.run()?),
-        Command::Model(guest::Model::Check(check)) => return print(&check.run()?),
+        Command::Model(guest::Model::Check(check)) => return Box::pin(check.run()).await,
         Command::List { project } => return print(&guest::packages(project)?),
         Command::Inspect { name, project } => return print(&guest::package(name, project)?),
         Command::Generate(generate) => return print(&generate.run()?),

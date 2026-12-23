@@ -42,6 +42,18 @@ try {
       "wasm32-unknown-unknown",
     );
   }
+  if (!process.env.PH_STARTER_BUILT) {
+    const checked = JSON.parse(
+      execFileSync(exe("ph-rs"), ["model", "check", "--project", project], {
+        env,
+        stdio: ["ignore", "pipe", "inherit"],
+      }),
+    );
+    assert.deepEqual(
+      checked.models.map(({ type, status }) => [type, status]),
+      [["team-planner/project-board", "ok"]],
+    );
+  }
   const m = loadRustModel(
     readFileSync(
       join(target, "wasm32-unknown-unknown/release/team_planner.wasm"),

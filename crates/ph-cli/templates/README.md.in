@@ -41,7 +41,7 @@ In the native editor, **Count notes** queries `NoteStats` on the open local data
 - In `src/editors/note.rs` edit the UI. Send an action to change the document.
 - In `web/src/lib.rs` edit the Yew component for Connect. The component receives the current note, a signed dispatcher and a context with undo, attached files and the open drive. Styles live in `web/style.css`.
 - In `src/subgraphs/notes.rs` add queries using the caller's request context.
-- Run `ph-rs model check` to compile the models to WebAssembly, load them as a host does, and run the cases. It needs `rustup target add wasm32-unknown-unknown`.
+- Run `ph-rs model check` before a release. It compiles the models to WebAssembly, runs the cases, and builds and loads the package without keeping it.
 - Back up each application key separately from exported documents. Keep both runtime directories private.
 
 ## Run in a browser

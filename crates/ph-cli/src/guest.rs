@@ -3,7 +3,7 @@
 use crate::{connect, project, shared};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
-use ph_model::{Registry, cases};
+use ph_model::Registry;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -12,15 +12,15 @@ use std::{
 };
 
 /// The compiled models of a project.
-struct Guest {
-    root: PathBuf,
-    name: String,
-    version: String,
-    wasm: Vec<u8>,
-    registry: Registry,
+pub struct Guest {
+    pub root: PathBuf,
+    pub name: String,
+    pub version: String,
+    pub wasm: Vec<u8>,
+    pub registry: Registry,
 }
 impl Guest {
-    fn compile(folder: &Path) -> Result<Self> {
+    pub fn compile(folder: &Path) -> Result<Self> {
         let root = root(folder)?.with_context(|| {
             format!(
                 "{} is not in a Rust project. Go to the folder of a project, or use --project PATH",
@@ -50,7 +50,7 @@ impl Guest {
         })
     }
     /// The behavior cases of the project, sorted by name.
-    fn cases(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    pub fn cases(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let folder = self.root.join("cases");
         if !folder.is_dir() {
             return Ok(vec![]);
@@ -85,8 +85,9 @@ pub fn summary(registry: &Registry) -> Value {
 
 #[derive(Subcommand)]
 pub enum Model {
-    /// Compile the models of this project, load them as a host does, and run
-    /// the cases in its folder `cases`.
+    /// Check that the models of this project are ready for a release. It
+    /// compiles them, runs the cases in the folder `cases`, builds the package
+    /// in a temporary folder, and loads it as a server does.
     Check(Check),
     /// Print the definition of a model, or the models of this project.
     #[command(args = shared::uses(shared::CATALOG))]
@@ -100,14 +101,8 @@ pub struct Check {
     project: PathBuf,
 }
 impl Check {
-    pub fn run(&self) -> Result<Value> {
-        let guest = Guest::compile(&self.project)?;
-        let mut results = Vec::new();
-        for (path, bytes) in guest.cases()? {
-            let result = cases::verify(&guest.registry, &bytes);
-            results.push(result.with_context(|| path.display().to_string())?);
-        }
-        Ok(json!({"status":"ok","models":summary(&guest.registry),"cases":results}))
+    pub async fn run(&self) -> Result<()> {
+        crate::check::run(&self.project).await
     }
 }
 

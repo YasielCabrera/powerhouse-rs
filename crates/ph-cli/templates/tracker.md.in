@@ -70,8 +70,8 @@ Run `cargo test --all-features` after editing the model. The portable cases in `
 - `src/search.graphql` declares the query surface. `src/bin` contains the two entry points.
 
 Run `cargo test --all-features` to exercise server behavior. `ph-rs model check`
-compiles the model to WebAssembly, loads it as a host does, and runs the cases.
-Install the target with `rustup target add wasm32-unknown-unknown` first.
+checks a release: it compiles the model to WebAssembly, runs the cases, and
+builds and loads the package without keeping it.
 
 `ph-rs build` prepares an installable package with typed actions and the checked
 board behavior. The next build replaces those files and
