@@ -47,6 +47,9 @@ pub async fn same_answers(analytics: &Analytics, rows: &[Series]) -> Result<()> 
     // A label belongs to the path, and the last one counts.
     let mut labels = std::collections::BTreeMap::new();
     let mut rows = rows.to_vec();
+    for row in &mut rows {
+        row.metric = ph_sdk::model::pascal_case(&row.metric);
+    }
     for value in rows.iter().flat_map(|row| row.dimensions.values()) {
         if !value.label.is_empty() {
             labels.insert(value.path.clone(), value.clone());
@@ -99,6 +102,11 @@ fn sample() -> Vec<Series> {
     rows.push(Series {
         end: Some("2024-08-01".into()),
         ..point("plan/vest", 40, 5.)
+    });
+    // An earlier version kept the name that the package wrote.
+    rows.push(Series {
+        metric: "budget".into(),
+        ..point("plan/other", 60, 3.)
     });
     let mut label = point("odd\0\u{1}/source", 5, 1.).dimension("path", "x/".repeat(900));
     label.dimensions.get_mut("team").unwrap().label = "Operations".into();
@@ -159,7 +167,7 @@ pub async fn converts(open: impl AsyncFn() -> Result<Arc<dyn Store>>) -> Result<
     let analytics = analytics(store)?;
     same_answers(&analytics, &rows).await?;
     assert_eq!(analytics.clear_source("plan/large").await?, 2500);
-    assert_eq!(analytics.clear_source("plan/other").await?, 40);
+    assert_eq!(analytics.clear_source("plan/other").await?, 41);
     assert_eq!(analytics.clear_source("plan/vest").await?, 2);
     assert_eq!(analytics.clear_source("odd\0\u{1}/source").await?, 1);
     assert!(analytics.local_series(&total).await?.is_empty());

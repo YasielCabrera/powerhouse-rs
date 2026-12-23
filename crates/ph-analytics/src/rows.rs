@@ -146,7 +146,8 @@ fn without_text(paths: BTreeMap<String, String>) -> BTreeMap<String, Dimension> 
         .collect()
 }
 impl From<Series> for Row {
-    fn from(row: Series) -> Self {
+    fn from(mut row: Series) -> Self {
+        row.name_metric();
         let dimensions = row.dimensions.into_iter();
         Self {
             dimensions: dimensions

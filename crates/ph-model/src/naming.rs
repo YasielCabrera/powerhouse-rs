@@ -51,7 +51,9 @@ fn joined(value: &str, camel: bool) -> String {
     result
 }
 
-pub(crate) fn pascal(value: &str) -> String {
+/// `pascalCase` of change-case. TypeScript names models and analytics metrics
+/// with it.
+pub fn pascal(value: &str) -> String {
     joined(value, false)
 }
 pub(crate) fn camel(value: &str) -> String {

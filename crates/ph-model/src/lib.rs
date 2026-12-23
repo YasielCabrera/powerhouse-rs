@@ -20,6 +20,7 @@ pub use binding::{ModelPin, ModelVersion, valid_digest};
 
 pub use author::{Empty, Example, ModelBuilder, OperationInfo, ReducerContext, Signal};
 pub use contract::definition_id;
+pub use naming::pascal as pascal_case;
 pub use ph_model_derive::ModelType;
 pub use registry::{Registry, family};
 pub use scalar::{Representation, Scalar};
