@@ -135,11 +135,13 @@ pub struct Operation {
 mod channel;
 mod fault;
 mod formats;
+mod reason;
 use anyhow::{Context, ensure};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 pub use channel::*;
 pub use fault::Fault;
 pub use formats::{action_from_json, expand_signatures, graphql_operation, normalize_signatures};
+pub use reason::{reason, redact};
 use serde_json::json;
 use sha2::Sha256;
 use std::cmp::Ordering;

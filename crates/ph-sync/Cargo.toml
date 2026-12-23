@@ -30,3 +30,4 @@ ph-identity = {path="../ph-identity"}
 ph-sdk = {path="../ph-sdk"}
 ph-store-sqlite = {path="../ph-store-sqlite"}
 tempfile.workspace = true
+tracing-subscriber.workspace = true

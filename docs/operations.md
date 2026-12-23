@@ -677,6 +677,31 @@ One channel, document or model with a problem does not stop the server. It makes
 
 Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is always refused while stored documents use its models.
 
+### Find out why a peer does not sync
+
+A background task that fails starts again after a delay of up to 26 seconds. This covers each peer in `peers`, the privacy workflow and the removal of old attachments. The reason is in three places:
+
+- **The log** has a line `restarting worker` with the name of the task, which is the ID of the peer, and `error`.
+- **`/operations`** has `lastFailure` and `lastFailureAt` for each task under `workers`. The admin console shows them too. They stay after the task recovers.
+- **The inspector** has the state of each connection. It needs `server.inspectionAdmin`, as in the next section.
+
+```graphql
+query { inspection { remotes { remoteName connection { stalenessMs snapshot } } } }
+```
+
+| `snapshot.state` | Meaning |
+| --- | --- |
+| `connecting` | No exchange has ended since this server started |
+| `connected` | The last exchange succeeded |
+| `error` | The last exchange failed. `failureCount` counts the failures since the last success, `lastFailureUtcMs` has the time and `lastError` the reason. `requiresAuth` is true when the peer refused the user of this server |
+| `disconnected` | The channel is stored, but the server has no such peer in its settings now |
+
+These states are for channels that this server opened. A channel that a client opened here is `connected` after its first request. The counts start again with the process.
+
+The inspector does not show a failed transfer of an attachment. Look at the task of the peer in `/operations`.
+
+The server replaces passwords, tokens, the query of a URL and the values that a parser or a reducer refused with `…`. It recognizes them by their usual forms. A package that puts a secret into the text of its own error can still expose it. A reason has at most about 500 characters.
+
 ### Repair one document of a channel
 
 A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation.

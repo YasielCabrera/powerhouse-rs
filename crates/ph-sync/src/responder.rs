@@ -114,7 +114,8 @@ impl SyncManager {
             // TypeScript client gives them up when it gets an error.
             Err(error) if temporary(&error) => tracing::warn!(
                 channel = channel.name,
-                "received operations wait for the next poll: {error:#}"
+                "received operations wait for the next poll: {}",
+                ph_wire::reason(&error)
             ),
             result => result?,
         }
@@ -132,7 +133,8 @@ impl SyncManager {
         {
             tracing::warn!(
                 channel = channel.name,
-                "received operations still wait: {error:#}"
+                "received operations still wait: {}",
+                ph_wire::reason(&error)
             );
             channel = self.load(Role::Serve, &input.channel_id).await?;
         }

@@ -220,7 +220,7 @@ impl SyncManager {
             document = letter.document_id,
             operations = letter.operation_count,
             "received operations wait for a retry: {}",
-            letter.error
+            ph_wire::redact(&letter.error)
         );
         let id = letter.document_id.clone();
         let entry = Quarantine {
@@ -410,7 +410,7 @@ impl SyncManager {
             channel = ch.name,
             document = letter.document_id,
             "the peer refuses a document: {}",
-            letter.error
+            ph_wire::redact(&letter.error)
         );
         let id = letter.document_id.clone();
         let previous = ch.rejected.get(&id).cloned();

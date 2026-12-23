@@ -588,7 +588,11 @@ impl SyncManager {
             if temporary(&error) {
                 return Err(error);
             }
-            tracing::error!(document = id, "refused a purge marker: {error:#}");
+            tracing::error!(
+                document = id,
+                "refused a purge marker: {}",
+                ph_wire::reason(&error)
+            );
             self.refuse_marker(state, id, &marker.operation.id);
             receipt.rejected += rows;
             return Ok(());

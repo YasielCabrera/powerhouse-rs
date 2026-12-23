@@ -2,7 +2,7 @@
 //! stay with the host. Pass documents obtained through the caller's read gate.
 use anyhow::{Context, Result, ensure};
 use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry};
-use ph_sync::Channel;
+use ph_sync::{Channel, Health, Role};
 use ph_wire::Fault;
 use serde_json::{Value, json};
 use std::{
@@ -135,7 +135,8 @@ where
     )
 }
 
-pub fn remote(ch: &Channel, now: i64) -> Value {
+/// `health` is `None` if this process does not exchange with the peer itself.
+pub fn remote(ch: &Channel, health: Option<&Health>, now: i64) -> Value {
     let info = ch.info();
     let p = &info.progress;
     let last = ch.last_exchange_at;
@@ -148,9 +149,27 @@ pub fn remote(ch: &Channel, now: i64) -> Value {
         "inboxCursor":cursor("inbox",p.processed,p.seen),"outboxCursor":cursor("outbox",p.acknowledged,p.emitted),
         "mailboxDepths":{"inbox":info.staged,"outbox":info.pending,"deadLetter":info.failed},
         "connection":{"neverSucceeded":last.is_none(),"stalenessMs":stale,
-            "snapshot":{"state":if last.is_some(){"connected"}else{"connecting"},"lastSuccessUtcMs":last}},
+            "snapshot":snapshot(ch, health)},
         "meta":{"id":ch.id,"name":ch.name,"role":ch.role,"collectionId":ch.collection_id,"filter":ch.filter,
             "peerManifest":ch.peer, "held":info.held}})
+}
+/// The fields of TypeScript, and the reason of the last failure.
+fn snapshot(ch: &Channel, health: Option<&Health>) -> Value {
+    let state = match (ch.role, health) {
+        (Role::Serve, _) if ch.last_exchange_at.is_some() => "connected",
+        (Role::Serve, _) => "connecting",
+        (Role::Request, None) => "disconnected",
+        (Role::Request, Some(h)) if h.failures > 0 => "error",
+        (Role::Request, Some(h)) if h.last_success_at.is_some() => "connected",
+        (Role::Request, Some(_)) => "connecting",
+    };
+    let health = health.filter(|_| ch.role == Role::Request);
+    let health = health.cloned().unwrap_or_default();
+    json!({"state":state,"failureCount":health.failures,
+        "lastSuccessUtcMs":health.last_success_at.or(ch.last_exchange_at).unwrap_or(0),
+        "lastFailureUtcMs":health.last_failure_at.unwrap_or(0),
+        "pushBlocked":health.push_failures>0,"pushFailureCount":health.push_failures,
+        "receivingPages":false,"requiresAuth":health.requires_auth,"lastError":health.last_error})
 }
 pub fn select<'a>(channels: &'a [Channel], id: &str) -> Result<&'a Channel> {
     let mut selected = channels

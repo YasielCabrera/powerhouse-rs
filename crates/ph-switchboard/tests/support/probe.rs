@@ -155,6 +155,7 @@ impl Server {
         Ok(serde_json::from_str(text)?)
     }
     /// Stop the server the way an operator does.
+    #[allow(dead_code)]
     pub fn stop(mut self) -> Result<()> {
         let pid = self.child.id();
         #[cfg(windows)]

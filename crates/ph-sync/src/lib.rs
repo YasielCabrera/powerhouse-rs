@@ -1,6 +1,8 @@
 //! Recoverable bidirectional channels. Outgoing mail references immutable
 //! local events. An incoming page is durably staged before invoking Reactor.
 //! Acknowledgements are advanced only after durable job completion.
+mod health;
+pub use health::Health;
 mod inbox;
 mod local;
 pub use local::{LocalChannel, LocalMessage};
@@ -86,6 +88,7 @@ pub struct SyncManager {
     purge_authorities: Arc<BTreeSet<String>>,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     known: Arc<std::sync::Mutex<BTreeMap<String, visible::Known>>>,
+    health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
     page_size: usize,
     max_buffered: usize,
     max_push: usize,
@@ -106,6 +109,7 @@ impl SyncManager {
             purge_authorities: Arc::default(),
             locks: Arc::default(),
             known: Arc::default(),
+            health: Arc::default(),
             page_size: 128,
             max_buffered: 8192,
             max_push: MAX_PUSH_OPERATIONS,
@@ -184,7 +188,8 @@ impl SyncManager {
                     channel = %state.name,
                     id = %state.id,
                     role = ?state.role,
-                    "the channel waits, because its stored operations cannot be applied: {error:#}"
+                    "the channel waits, because its stored operations cannot be applied: {}",
+                    ph_wire::reason(&error)
                 ),
             }
         }

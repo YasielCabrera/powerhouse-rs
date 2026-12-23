@@ -63,7 +63,8 @@ impl Task for Sweeper {
                 let removal = self.0.remove_unused();
                 match stop.run_until_cancelled(removal).await {
                     Some(Err(error)) => {
-                        tracing::warn!("unused attachments were not removed: {error:#}");
+                        let reason = ph_wire::reason(&error);
+                        tracing::warn!("unused attachments were not removed: {reason}");
                     }
                     Some(Ok(Some(_))) => {}
                     // Files can be closed until that removal ends.

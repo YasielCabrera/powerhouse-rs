@@ -87,7 +87,10 @@ impl Service {
             Ok(0) => {}
             Ok(files) => tracing::info!(files, "removed unfinished uploads"),
             Err(error) if !self.staging_failed.swap(true, Ordering::Relaxed) => {
-                tracing::warn!("unfinished uploads were not removed: {error:#}");
+                tracing::warn!(
+                    "unfinished uploads were not removed: {}",
+                    ph_wire::reason(&error)
+                );
             }
             Err(_) => {}
         }
