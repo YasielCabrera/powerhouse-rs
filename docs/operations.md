@@ -977,6 +977,32 @@ A server offers its documents to MCP clients at `/mcp`, as in TypeScript. **It a
 - A proxy on the same computer reaches a loopback server from everywhere. Set `mcp.allowWrites` to `false` there if its clients must not write with tools. GraphQL still lets them write what the policy allows.
 - A refused request gets a JSON-RPC error with the code `-32000` and `id: null`, as in TypeScript. This port adds a hint to the message and a name in `error.data.code`, such as `UNAUTHENTICATED`, `ORIGIN_NOT_ALLOWED` or `HOST_NOT_ALLOWED`.
 
+These tools change data. Without `allowWrites`, a server does not list them, and a call gets `FORBIDDEN` with the setting to change:
+
+| Tool | Who can use it |
+| --- | --- |
+| `createDocument`, `addActions`, `deleteDocument` | Everybody whom the policy lets do the same over GraphQL |
+| `addDrive`, `deleteDrive` | An administrator. On an `OPEN` server that is everybody |
+| `addRemoteDrive` | An administrator, but nobody on an `OPEN` server with a network address, because it would fetch addresses for everybody. Use `peers` there |
+
+- `addDrive` creates a `powerhouse/reactor-drive`. `deleteDrive` deletes a drive of either type and keeps its documents.
+- `addRemoteDrive` connects a drive of another server by its link, such as `https://example.org/d/team`. The [rules for the address of a peer](#enroll-a-client-and-synchronize-a-private-drive) apply: HTTPS, or plain HTTP on the same computer. The server follows no redirect, and the sync address must have the origin of the link.
+- The connection starts at once and uses no token. For a private drive, use `peers` in the settings. The store keeps the connection, so it continues after a restart, also when MCP is off then. A second call for the same drive changes nothing. **No tool or setting ends the connection yet**, so check the link first.
+- A link to a drive that this server already has gets `CONFLICT`. Sync goes both ways, so the link could make the server send its own drive to somebody else. Use `peers` to connect such a drive.
+- Deleting a drive does not end its connection, as in TypeScript. The deletion then goes to the other server like every other change.
+
+A failed call reports a code of TypeScript in `_meta.error`, and this port repeats it in `structuredContent.error`:
+
+| Code | Meaning |
+| --- | --- |
+| `NOT_FOUND` | The document, type, operation or tool does not exist |
+| `FORBIDDEN` | The caller has no permission, or the tool or action type is turned off. A caller who is not an administrator also gets this for a document that does not exist |
+| `INVALID_ACTION` | An argument or an action is wrong. `failures` lists each rejected action of the batch |
+| `REDUCER_ERROR` | The document model refused the change, or the server failed |
+| `CONFLICT` | Another change came first, or another server refused the connection |
+
+`addActions` checks the whole batch first. It then returns a result for each action, and `success` is false if the model or the permissions refused one. Some answers [differ from TypeScript](qualification.md#mcp-tools-that-differ).
+
 ### Additional services
 
 | Optional capability | Enable and verify |

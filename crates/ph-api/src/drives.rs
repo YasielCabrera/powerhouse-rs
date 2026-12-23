@@ -9,7 +9,7 @@ use ph_sdk::DocumentKey;
 use ph_wire::Fault;
 
 /// The types of TypeScript drives, which a `drive-id` header can name.
-pub(crate) fn is_drive(document_type: &str) -> bool {
+pub fn is_drive(document_type: &str) -> bool {
     [ph_drive::DRIVE, ph_drive::document_drive::ID].contains(&document_type)
 }
 

@@ -160,6 +160,23 @@ The `analyticsStore` of a package differs too:
 - A listener for a source in another process runs after the write has returned, and its error does not reach the writer. See [watch an analytics source](packages.md#watch-an-analytics-source).
 - With the setting `analytics: true`, a Rust server also has [rows for its documents](operations.md#analytics).
 
+### MCP tools that differ
+
+[The MCP check](../interop/mcp.mjs) sends the same calls to a TypeScript endpoint and to this port. It compares the names of the tools and the error codes. It fails for a new difference and for one of these that is gone:
+
+- Rust has no `getCodegenStatus`. It reports the state of the TypeScript code generator, and Rust has no such generator.
+- Rust gives a code when a tool is unknown (`NOT_FOUND`) and when an argument is missing or has a wrong type (`INVALID_ACTION`). TypeScript answers with the text of its MCP library.
+
+These differences are on purpose too:
+
+- Only an administrator can use `addDrive` and `deleteDrive`. TypeScript asks for the permission to create a document or to write to the drive.
+- `addDrive` creates a `powerhouse/reactor-drive`, and TypeScript a `powerhouse/document-drive`. `getDrives` of Rust lists both types.
+- Rust offers `addRemoteDrive` with the [address rules of peers](operations.md#mcp-tools). A TypeScript server leaves it out unless its host lists the allowed addresses.
+- `addRemoteDrive` refuses a link to a drive that the server already has. TypeScript connects it, and then sends its own operations to that address too.
+- When a drive cannot file a new document, `createDocument` of TypeScript deletes the document again. Rust keeps it and names it in the error.
+- The instructions of the server describe the tools that Rust has.
+- The [tools that write](operations.md#mcp-tools) are off by default on a network address, and a refusal has a hint.
+
 ## Reproduce the checks
 
 Use a clean SDK checkout, Node 24 with npm, rustup and the [desktop prerequisites](desktop.md#platform-requirements). `rust-toolchain.toml` selects the compiler and the Wasm target. Run commands from the SDK root. The full Cargo build includes native UI dependencies even if the display tests are not selected.

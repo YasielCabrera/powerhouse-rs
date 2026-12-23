@@ -14,6 +14,7 @@ use failures::Failures;
 use plugins::{Hook, Pipeline};
 pub use provision::ExtensionLimits;
 use provision::Provision;
+mod remotes;
 mod renown;
 mod workflows;
 use anyhow::{Context, Result, ensure};
@@ -432,6 +433,8 @@ pub struct Embedded {
     router: Router,
     /// Only `/metrics`, for `server.metricsAddress`.
     scrape_router: Option<Router>,
+    /// Absent in a desktop app.
+    remotes: Option<Arc<remotes::RemoteDrives>>,
     workers: Supervisor,
     managed: packages::Packages,
     provision: Provision,
@@ -908,9 +911,6 @@ impl Installation {
             hooks,
             scopes,
         )?);
-        if let Some(options) = config.tools() {
-            router = router.merge(mcp::router(host.clone(), options));
-        }
         if let Some(hooks) = workflow_routes {
             router = router.merge(hooks);
         }
@@ -941,6 +941,32 @@ impl Installation {
                 session,
                 interval: Duration::from_millis(peer.interval_ms),
             }));
+        }
+        // A desktop app has its own way to connect a drive.
+        let remotes = if desktop.is_none() {
+            let peers = config.peers.iter().chain(&declared);
+            let whole = peers.filter(|peer| peer.branch == "main" && peer.documents.is_empty());
+            let configured = whole.map(|peer| peer.drive.clone()).collect();
+            let store = reactor.store().clone();
+            let sync = host.sync.clone();
+            let remotes = remotes::RemoteDrives::load(
+                runtime.client.clone(),
+                sync,
+                store,
+                attachments.clone(),
+                configured,
+            )
+            .await?;
+            Some(Arc::new(remotes))
+        } else {
+            None
+        };
+        if let Some(options) = config.tools() {
+            let remotes = remotes.clone().map(|drives| mcp::Remotes {
+                drives,
+                local: config.server.host.is_loopback(),
+            });
+            router = router.merge(mcp::router(host.clone(), options, remotes));
         }
         tasks.push(Arc::new(background::Resume {
             host: host.clone(),
@@ -1049,6 +1075,7 @@ impl Installation {
             drain: config.drain(),
             connect,
             api,
+            remotes,
             workers,
             managed,
             attachments,
@@ -1139,6 +1166,9 @@ impl Embedded {
         for task in &self.tasks {
             self.workers.mount(task.clone())?;
         }
+        if let Some(remotes) = &self.remotes {
+            remotes.start(self.workers.monitor()).await?;
+        }
         self.managed.start();
         Ok(())
     }
@@ -1148,6 +1178,9 @@ impl Embedded {
         let mut result = self.plugins.close().await;
         self.api.host.shutdown.cancel();
         result = result.and(self.managed.stop().await);
+        if let Some(remotes) = &self.remotes {
+            result = result.and(remotes.stop(self.drain).await);
+        }
         result = result.and(self.workers.stop(self.drain).await);
         for graph in self.graphs {
             result = result.and(graph.close().await);

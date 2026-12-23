@@ -2,6 +2,8 @@
 //! Stdio has a fixed local identity. HTTP admits the callers that GraphQL
 //! admits and binds each one to just that request.
 mod actions;
+mod drives;
+mod error;
 mod schema;
 mod views;
 use anyhow::{Context, Result, bail, ensure};
@@ -17,8 +19,13 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
+pub use drives::{RemoteDrives, Remotes};
+pub use error::{Code, ToolError};
 use ph_api::{Host, Identity, authorization, rpc_failure};
-use ph_sdk::{DocumentKey, Filter, system_models::DRIVE};
+use ph_sdk::{
+    Document, DocumentKey, Fault, Filter,
+    system_models::{DRIVE, document_drive},
+};
 pub use rmcp;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde::{Deserialize, Serialize};
@@ -51,8 +58,22 @@ pub struct Tools {
     host: Host,
     options: Options,
     local: Option<Identity>,
+    remotes: Option<Remotes>,
     catalog: Arc<Vec<Tool>>,
 }
+
+/// What the tools are for and how to combine them.
+pub const INSTRUCTIONS: &str = include_str!("instructions.md");
+const INSTRUCTIONS_URI: &str = "reactor://instructions";
+/// The tools that change documents, and whether they delete.
+const WRITES: [(&str, bool); 6] = [
+    ("createDocument", false),
+    ("addActions", false),
+    ("addDrive", false),
+    ("addRemoteDrive", false),
+    ("deleteDocument", true),
+    ("deleteDrive", true),
+];
 
 fn tool(
     name: &'static str,
@@ -65,12 +86,15 @@ fn tool(
     Tool::new(name, description, schema.as_object().unwrap().clone()).with_annotations(
         ToolAnnotations::new()
             .read_only(!mutates)
-            .destructive(matches!(name, "deleteDocument" | "addActions"))
-            .open_world(false),
+            .destructive(matches!(
+                name,
+                "deleteDocument" | "deleteDrive" | "addActions"
+            ))
+            .open_world(name == "addRemoteDrive"),
     )
 }
 
-fn catalog(options: &Options) -> Vec<Tool> {
+fn catalog(options: &Options, remotes: bool) -> Vec<Tool> {
     let s = json!({"type":"string","minLength":1});
     let b = json!({"type":"boolean"});
     let mut list = vec![
@@ -120,6 +144,23 @@ fn catalog(options: &Options) -> Vec<Tool> {
             true,
         ));
         list.push(tool("addActions","Validate all actions first, then submit one batch. Inspect per-action results for reducer errors.",json!({"documentId":s,"id":s,"actions":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"type":s,"scope":s,"input":{}},"required":["type"],"additionalProperties":false}}}),&["actions"],true));
+        let icon = json!({"type":["string","null"]});
+        list.push(tool(
+            "addDrive",
+            "Create a drive. Pass its name and, optionally, an icon and the ID of its preferred editor. The older driveInput object is still accepted. Needs an administrator.",
+            json!({"name":s,"icon":icon,"preferredEditor":s,"driveInput":{"type":"object","description":"Older form. Prefer the fields at the top level."}}),
+            &[],
+            true,
+        ));
+        if remotes {
+            list.push(tool(
+                "addRemoteDrive",
+                "Connect a drive of another server by its link, such as https://example.org/d/team, and keep it synchronized. Needs an administrator.",
+                json!({"url":s}),
+                &["url"],
+                true,
+            ));
+        }
         if options.deletes() {
             list.push(tool(
                 "deleteDocument",
@@ -127,7 +168,14 @@ fn catalog(options: &Options) -> Vec<Tool> {
                 json!({"documentId":s,"id":s}),
                 &[],
                 true,
-            ))
+            ));
+            list.push(tool(
+                "deleteDrive",
+                "Delete a drive, passed as documentId. Its documents are retained. Needs an administrator.",
+                json!({"documentId":s,"driveId":s,"id":s}),
+                &[],
+                true,
+            ));
         }
     }
     list
@@ -137,27 +185,40 @@ fn target(args: &Value) -> Result<DocumentKey> {
     let mut names = ["documentId", "driveId", "parentId", "id"]
         .into_iter()
         .filter_map(|k| args[k].as_str());
-    let id = names.next().context("missing documentId")?;
-    ensure!(names.all(|other| other == id), "conflicting target ids");
+    let id = names
+        .next()
+        .ok_or_else(|| ToolError::invalid("pass the ID as documentId"))?;
+    ensure!(
+        names.all(|other| other == id),
+        ToolError::invalid("got different IDs in documentId and its aliases; pass only documentId")
+    );
     Ok(DocumentKey::main(id))
 }
 fn validate(tool: &Tool, args: &Value) -> Result<()> {
     let schema = &tool.input_schema;
     let props = &schema["properties"];
     for (key, value) in args.as_object().context("expected arguments")? {
-        let expected = props.get(key).context("unexpected argument")?;
+        let expected = props
+            .get(key)
+            .ok_or_else(|| ToolError::invalid(format!("unexpected argument {key}")))?;
+        let kind = &expected["type"];
+        let text = |least: bool| {
+            value
+                .as_str()
+                .is_some_and(|s| s.len() <= 4096 && !(least && s.is_empty()))
+        };
         ensure!(
-            match expected["type"].as_str() {
-                Some("string") => value.as_str().is_some_and(
-                    |s| s.len() <= 4096 && (expected["minLength"] != 1 || !s.is_empty())
-                ),
+            match kind.as_str() {
+                Some("string") => text(expected["minLength"] == 1),
                 Some("boolean") => value.is_boolean(),
                 Some("array") => value.is_array(),
+                Some("object") => value.is_object(),
+                _ if kind.is_array() => value.is_null() || text(false),
                 _ => expected["enum"]
                     .as_array()
                     .is_some_and(|v| v.contains(value)),
             },
-            "invalid argument {key}"
+            ToolError::invalid(format!("invalid argument {key}"))
         );
     }
     for key in schema["required"]
@@ -166,21 +227,76 @@ fn validate(tool: &Tool, args: &Value) -> Result<()> {
         .flatten()
         .filter_map(Value::as_str)
     {
-        ensure!(args.get(key).is_some(), "missing argument {key}");
+        ensure!(
+            args.get(key).is_some(),
+            ToolError::invalid(format!("missing argument {key}"))
+        );
     }
     Ok(())
+}
+
+/// Like TypeScript, tell only an administrator that a document is missing.
+/// Everybody else cannot tell it from one that they may not read.
+pub(crate) async fn read(ctx: &ph_api::RequestContext, key: &DocumentKey) -> Result<Document> {
+    let hidden = [Fault::DOCUMENT_NOT_FOUND, Fault::DOCUMENT_PURGED];
+    let refused = |error| match ctx.is_admin() {
+        Ok(false) if hidden.iter().any(|fault| fault.caused(&error)) => {
+            let message = format!("Forbidden: you may not read {}", key.document_id);
+            ToolError::forbidden(message).into()
+        }
+        _ => error,
+    };
+    ctx.require(key).await.map_err(refused)
+}
+pub(crate) fn not_a_drive(doc: &Document) -> ToolError {
+    let header = &doc.header;
+    ToolError::invalid(format!(
+        "{} is a {}, not a drive",
+        header.id, header.document_type
+    ))
 }
 
 impl Tools {
     /// A stdio service uses a single explicitly selected caller.
     pub fn local(host: Host, identity: Identity, options: Options) -> Self {
-        let catalog = Arc::new(catalog(&options));
+        Self::new(host, Some(identity), options, None)
+    }
+    fn new(
+        host: Host,
+        local: Option<Identity>,
+        options: Options,
+        remotes: Option<Remotes>,
+    ) -> Self {
+        let catalog = Arc::new(catalog(&options, remotes.is_some()));
         Self {
             host,
-            local: Some(identity),
+            local,
             options,
+            remotes,
             catalog,
         }
+    }
+    /// Why a tool is not in the list.
+    fn missing(&self, name: &str) -> ToolError {
+        let Some((_, deletes)) = WRITES.iter().find(|(known, _)| *known == name) else {
+            let known: Vec<_> = self.catalog.iter().map(|t| &*t.name).collect();
+            return ToolError::not_found(format!(
+                "Unknown tool \"{name}\". Known tools: {}",
+                known.join(", ")
+            ));
+        };
+        let hint = match (self.local.is_some(), self.options.writes(), deletes) {
+            (_, true, false) => "this server cannot connect remote drives",
+            (false, false, _) => {
+                "set mcp.allowWrites or PH_MCP_ALLOW_WRITES of the server to offer the tools that write"
+            }
+            (false, true, true) => {
+                "set mcp.allowDelete of the server to offer the tools that delete"
+            }
+            (true, false, _) => "start it with --allow-writes to offer the tools that write",
+            (true, true, true) => "start it with --allow-delete to offer the tools that delete",
+        };
+        ToolError::forbidden(format!("{name} is turned off: {hint}"))
     }
     pub fn tools(&self) -> &[Tool] {
         &self.catalog
@@ -197,12 +313,22 @@ impl Tools {
             })
             .ok_or_else(|| ErrorData::invalid_request("missing request identity", None))
     }
-    pub async fn call(&self, identity: Identity, name: &str, args: Value) -> Result<Value> {
+    pub async fn call(
+        &self,
+        identity: Identity,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, ToolError> {
+        self.run(identity, name, args)
+            .await
+            .map_err(|error| ToolError::of(&error))
+    }
+    async fn run(&self, identity: Identity, name: &str, args: Value) -> Result<Value> {
         let tool = self
             .catalog
             .iter()
             .find(|t| t.name == name)
-            .context("unknown or disabled tool")?;
+            .ok_or_else(|| self.missing(name))?;
         validate(tool, &args)?;
         let ctx = self.host.request(identity);
         ctx.valid()?;
@@ -214,16 +340,23 @@ impl Tools {
                 let parent = if drives {
                     None
                 } else {
-                    Some(ctx.require_bare(&target(&args)?).await?.header.id)
+                    Some(read(&ctx, &target(&args)?).await?.header.id)
                 };
-                let docs = ctx
-                    .find(&Filter {
-                        document_type: drives.then(|| DRIVE.to_owned()),
+                let types = if drives {
+                    vec![Some(DRIVE), Some(document_drive::ID)]
+                } else {
+                    vec![None]
+                };
+                let mut docs = vec![];
+                for document_type in types {
+                    let filter = Filter {
+                        document_type: document_type.map(str::to_owned),
                         branch: Some("main".into()),
-                        parent_id: parent,
+                        parent_id: parent.clone(),
                         ..Default::default()
-                    })
-                    .await?;
+                    };
+                    docs.extend(ctx.find(&filter).await?);
+                }
                 let items = docs.iter().map(views::summary).collect::<Vec<_>>();
                 if drives {
                     json!({"drives":items})
@@ -232,10 +365,9 @@ impl Tools {
                 }
             }
             "getDocument" | "getDrive" => {
-                let doc = ctx.require(&target(&args)?).await?;
+                let doc = read(&ctx, &target(&args)?).await?;
                 let value = views::document(&doc, &args)?;
                 if name == "getDrive" {
-                    ensure!(doc.header.document_type == DRIVE, "expected a drive");
                     json!({"drive":value})
                 } else {
                     json!({"document":value})
@@ -243,11 +375,17 @@ impl Tools {
             }
             "createDocument" => actions::create(&ctx, &args).await?,
             "deleteDocument" => {
-                let id = ctx.require_bare(&target(&args)?).await?.header.id;
+                let id = read(&ctx, &target(&args)?).await?.header.id;
                 ctx.delete(vec![id.clone()], false).await?;
                 json!({"documentId":id})
             }
             "addActions" => actions::add(&ctx, &target(&args)?, &args, &self.options).await?,
+            "addDrive" => drives::add(&ctx, args).await?,
+            "deleteDrive" => drives::delete(&ctx, &args).await?,
+            "addRemoteDrive" => {
+                let remotes = self.remotes.as_ref().context("no remote drives")?;
+                drives::connect(&ctx, remotes, &args).await?
+            }
             _ => bail!("unknown tool"),
         };
         ctx.valid()?;
@@ -257,7 +395,39 @@ impl Tools {
 
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        // The name is that of TypeScript, which clients show and match.
+        let server = Implementation::new("reactor-mcp-server", env!("CARGO_PKG_VERSION"))
+            .with_description(INSTRUCTIONS);
+        ServerConfig::new(capabilities)
+            .with_server_info(server)
+            .with_instructions(INSTRUCTIONS)
+    }
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let resource = Resource::new(INSTRUCTIONS_URI, "instructions")
+            .with_title("Instructions")
+            .with_description("General instructions on how to use the tools of this MCP")
+            .with_mime_type("text/plain");
+        Ok(ListResourcesResult::with_all_items(vec![resource]))
+    }
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != INSTRUCTIONS_URI {
+            let message = format!("Resource {} not found", request.uri);
+            return Err(ErrorData::resource_not_found(message, None));
+        }
+        let text = ResourceContents::text(INSTRUCTIONS, INSTRUCTIONS_URI);
+        Ok(ReadResourceResult::new(vec![text]).into())
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.catalog.iter().find(|t| t.name == name).cloned()
@@ -283,10 +453,7 @@ impl ServerHandler for Tools {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let result = match self.call(id, &request.name, args).await {
             Ok(value) => CallToolResult::structured(value),
-            Err(error) => {
-                let message = ph_api::Refusal::of(&error).to_string();
-                CallToolResult::structured_error(json!({"error":{"message":message}}))
-            }
+            Err(error) => error.result(),
         };
         Ok(result.into())
     }
@@ -360,8 +527,9 @@ async fn explain(response: Response) -> Response {
 
 /// Mount a stateless MCP endpoint for the callers of GraphQL. The origin check
 /// of the server applies in addition to its per-document policy. Serve this
-/// behind `Trust::protect`, which checks the host name.
-pub fn router(host: Host, options: Options) -> Router {
+/// behind `Trust::protect`, which checks the host name. Without `remotes`,
+/// there is no `addRemoteDrive`.
+pub fn router(host: Host, options: Options, remotes: Option<Remotes>) -> Router {
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
@@ -375,8 +543,7 @@ pub fn router(host: Host, options: Options) -> Router {
     if !options.allowed_hosts.is_empty() {
         config = config.with_allowed_hosts(options.allowed_hosts.clone())
     }
-    let mut handler = Tools::local(host.clone(), Identity::default(), options);
-    handler.local = None;
+    let handler = Tools::new(host.clone(), None, options, remotes);
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(LocalSessionManager::default()),

@@ -97,7 +97,8 @@ impl Peer {
             .only(self.documents.clone())
             .scopes(self.scopes.clone())
     }
-    pub fn transport(&self, runtime: &Runtime) -> Result<Graphql> {
+    /// The connection without a token.
+    fn channel(&self) -> Result<Graphql> {
         ph_wire::validate_name(&self.id)?;
         ph_wire::validate_name(&self.drive)?;
         ph_wire::validate_name(&self.branch)?;
@@ -105,7 +106,10 @@ impl Peer {
             self.interval_ms >= 50 && self.interval_ms <= 86_400_000,
             "invalid poll interval"
         );
-        let channel = self.graphql()?;
+        self.graphql()
+    }
+    pub fn transport(&self, runtime: &Runtime) -> Result<Graphql> {
+        let channel = self.channel()?;
         if !self.authenticated {
             return Ok(channel);
         }
@@ -128,7 +132,27 @@ impl Peer {
         manager: &SyncManager,
         service: Option<&Service>,
     ) -> Result<PeerSession> {
-        let transport = self.transport(runtime)?;
+        let token = || runtime.token_provider(60, self.audience.clone());
+        let token = self.authenticated.then(token);
+        self.connect(self.transport(runtime)?, token, manager, service)
+    }
+    /// A session with a peer that needs no token, and so no identity.
+    pub fn anonymous_session(
+        &self,
+        manager: &SyncManager,
+        service: Option<&Service>,
+    ) -> Result<PeerSession> {
+        ensure!(!self.authenticated, "this peer needs a token");
+        let token = None::<fn() -> Result<String>>;
+        self.connect(self.channel()?, token, manager, service)
+    }
+    fn connect(
+        &self,
+        transport: Graphql,
+        token: Option<impl Fn() -> Result<String> + Send + Sync + 'static>,
+        manager: &SyncManager,
+        service: Option<&Service>,
+    ) -> Result<PeerSession> {
         if transport.is_insecure() {
             tracing::warn!(
                 peer = self.id,
@@ -142,9 +166,8 @@ impl Peer {
             let remote = ph_attachments::Remote::from_graphql(&self.url);
             match remote {
                 Ok(mut remote) => {
-                    if self.authenticated {
-                        remote =
-                            remote.authorization(runtime.token_provider(60, self.audience.clone()));
+                    if let Some(token) = token {
+                        remote = remote.authorization(token);
                     }
                     attachments = Some(Replica::new(service.clone(), remote, self.attachments));
                 }

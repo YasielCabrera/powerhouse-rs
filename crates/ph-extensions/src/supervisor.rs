@@ -60,6 +60,13 @@ pub struct Supervisor {
     monitor: Monitor,
 }
 impl Supervisor {
+    /// Jobs that show up in the monitor of another supervisor.
+    pub fn reporting_to(monitor: Monitor) -> Self {
+        Self {
+            workers: BTreeMap::new(),
+            monitor,
+        }
+    }
     pub fn monitor(&self) -> Monitor {
         self.monitor.clone()
     }
@@ -174,7 +181,7 @@ impl Drop for Supervisor {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|name, _| !self.workers.contains_key(name));
         for worker in self.workers.values() {
             worker.stop.cancel();
             worker.handle.abort();

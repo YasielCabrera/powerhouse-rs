@@ -1,3 +1,4 @@
+use crate::error::ToolError;
 use anyhow::{Context, Result, ensure};
 use ph_sdk::Document;
 use serde_json::{Value, json};
@@ -5,6 +6,9 @@ use serde_json_path::JsonPath;
 
 /// A filter is a data selector. Never pass it through an evaluation runtime.
 pub(crate) fn select(root: &Value, filter: &str) -> Result<Value> {
+    matches(root, filter).map_err(|error| ToolError::invalid(error.to_string()).into())
+}
+fn matches(root: &Value, filter: &str) -> Result<Value> {
     // Avoid recursive or repeated selectors with exponential output.
     ensure!(
         filter.len() <= 512

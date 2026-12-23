@@ -20,6 +20,7 @@
     "@powerhousedao/reactor-browser": "6.3.0-dev.30",
     "@powerhousedao/reactor-drive": "6.3.0-dev.30",
     "@powerhousedao/reactor-hypercore": "6.3.0-dev.30",
+    "@powerhousedao/reactor-mcp": "6.3.0-dev.30",
     "@powerhousedao/shared": "6.3.0-dev.30",
     "@renown/sdk": "6.3.0-dev.30",
     "document-model": "6.3.0-dev.30",

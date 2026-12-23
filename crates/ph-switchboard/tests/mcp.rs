@@ -1,13 +1,20 @@
 //! `/mcp` of a real server: who gets in, what they see and how they are
 //! refused.
 use anyhow::Result;
+use axum::{Json, Router, response::Redirect, routing::get};
 use ph_identity::AuthorizationPolicy;
-use ph_runtime::AppKey;
-use ph_switchboard::{Config, Switchboard, mcp, sdk::system_models::DRIVE};
+use ph_runtime::{AppKey, Claims, now};
+use ph_switchboard::{
+    Config, Switchboard, api, mcp,
+    sdk::{DocumentKey, system_models::DRIVE},
+};
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
 
 const ADMIN: &str = "0x00000000000000000000000000000000000000aa";
+const GUEST: &str = "0x00000000000000000000000000000000000000bb";
+const SPRINT: &str = "lab/sprint";
 
 fn memory() -> Config {
     let mut config = Config::default();
@@ -31,10 +38,60 @@ async fn names(server: &Switchboard) -> Result<Vec<String>> {
     Ok(names.flatten().map(str::to_owned).collect())
 }
 async fn call(server: &Switchboard, name: &str, arguments: Value) -> Result<Value> {
+    call_as(server, None, name, arguments).await
+}
+async fn call_as(
+    server: &Switchboard,
+    bearer: Option<&str>,
+    name: &str,
+    arguments: Value,
+) -> Result<Value> {
     let body = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
         "params":{"name":name,"arguments":arguments}});
-    let answer: Value = post(server, &body).send().await?.json().await?;
+    let mut request = post(server, &body);
+    if let Some(bearer) = bearer {
+        request = request.header("authorization", bearer);
+    }
+    let answer: Value = request.send().await?.json().await?;
     Ok(answer["result"].clone())
+}
+/// The code of a failed call. It is in every place where a client looks.
+fn code(result: &Value) -> &str {
+    let error = &result["_meta"]["error"];
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(&result["structuredContent"]["error"], error);
+    let code = error["code"].as_str().unwrap_or_default();
+    let message = error["message"].as_str().unwrap_or_default();
+    let text = format!("Error: {code}: {message}");
+    assert_eq!(result["content"][0]["text"], text.as_str());
+    code
+}
+fn message(result: &Value) -> &str {
+    let message = &result["_meta"]["error"]["message"];
+    message.as_str().unwrap_or_default()
+}
+/// A server that hides documents, with tokens of an administrator and of
+/// another account.
+async fn restricted() -> Result<(Switchboard, String, String)> {
+    let mut config = memory();
+    config.node.examples = true;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    config.authorization.admins = vec![ADMIN.into()];
+    let server = Switchboard::start(config).await?;
+    let sign_in = |address: &str| -> Result<String> {
+        let key = AppKey::generate();
+        let account = Claims {
+            address: address.into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            app_key: key.did().into(),
+            expires_at: None,
+        };
+        server.app.api.host.credentials.grant(&account, None)?;
+        Ok(key.bearer(address, "eip155", 1, now(), 3600, None)?)
+    };
+    let (admin, guest) = (sign_in(ADMIN)?, sign_in(GUEST)?);
+    Ok((server, admin, guest))
 }
 
 #[tokio::test]
@@ -97,7 +154,7 @@ async fn every_refusal_is_a_json_rpc_error() -> Result<()> {
         ..Default::default()
     });
     let server = Switchboard::start(config).await?;
-    let unknown = AppKey::generate().bearer(ADMIN, "eip155", 1, ph_runtime::now(), 3600, None)?;
+    let unknown = AppKey::generate().bearer(ADMIN, "eip155", 1, now(), 3600, None)?;
     let named = |request: RequestBuilder| request.header("host", "tools.example.org");
     for (request, status, code, hint) in [
         (
@@ -168,4 +225,368 @@ async fn every_refusal_is_a_json_rpc_error() -> Result<()> {
         assert_eq!(body["error"]["data"]["code"], code, "{body}");
     }
     server.stop().await
+}
+
+#[tokio::test]
+async fn an_administrator_manages_drives_and_nobody_else() -> Result<()> {
+    let (server, admin, guest) = restricted().await?;
+    let admin = Some(admin.as_str());
+    let input = json!({"name":"Team","icon":"https://example.org/i.png",
+        "driveInput":{"global":{"name":"Team"},"preferredEditor":"board",
+            "local":{"sharingType":"public","availableOffline":true}}});
+    let made = call_as(&server, admin, "addDrive", input.clone()).await?;
+    let id = made["structuredContent"]["driveId"].as_str().unwrap_or("");
+    let drive = server
+        .app
+        .runtime
+        .client
+        .read()
+        .get(&DocumentKey::main(id))
+        .await?;
+    let drive = drive.unwrap_or_else(|| panic!("no drive: {made}"));
+    assert_eq!(drive.header.name, "Team");
+    assert_eq!(drive.header.document_type, DRIVE);
+    assert_eq!(drive.state["global"]["icon"], "https://example.org/i.png");
+    assert_eq!(
+        drive.state["local"],
+        json!({"sharingType":"public","availableOffline":true})
+    );
+    let read = call_as(&server, admin, "getDrive", json!({"driveId":id})).await?;
+    assert_eq!(read["structuredContent"]["drive"]["name"], "Team");
+
+    for bearer in [Some(guest.as_str()), None] {
+        for (name, arguments) in [
+            ("addDrive", input.clone()),
+            ("deleteDrive", json!({"documentId":id})),
+            (
+                "addRemoteDrive",
+                json!({"url":"https://example.org/d/team"}),
+            ),
+        ] {
+            let refused = call_as(&server, bearer, name, arguments).await?;
+            assert_eq!(code(&refused), "FORBIDDEN", "{name}");
+            assert!(message(&refused).contains("administrator"), "{refused}");
+        }
+    }
+    for arguments in [
+        json!({}),
+        json!({"name":"A","driveInput":{"name":"B"}}),
+        json!({"name":"A","driveInput":{"local":{"sharingType":"nobody"}}}),
+        json!({"name":"A","slug":"a"}),
+    ] {
+        let refused = call_as(&server, admin, "addDrive", arguments).await?;
+        assert_eq!(code(&refused), "INVALID_ACTION", "{refused}");
+    }
+
+    let client = &server.app.runtime.client;
+    let sprint = client.create_named(SPRINT, "Plan").await?.header.id;
+    let refused = call_as(&server, admin, "deleteDrive", json!({"id":sprint})).await?;
+    assert_eq!(code(&refused), "INVALID_ACTION");
+    assert!(message(&refused).contains("use deleteDocument"));
+    let deleted = call_as(&server, admin, "deleteDrive", json!({"id":id})).await?;
+    assert_eq!(deleted["structuredContent"], json!({"driveId":id}));
+    let gone = call_as(&server, admin, "getDrive", json!({"id":id})).await?;
+    assert_eq!(code(&gone), "NOT_FOUND");
+    server.stop().await
+}
+
+#[tokio::test]
+async fn failures_have_the_codes_of_typescript() -> Result<()> {
+    let (server, admin, guest) = restricted().await?;
+    let admin = Some(admin.as_str());
+    let client = &server.app.runtime.client;
+    let sprint = client.create_named(SPRINT, "Plan").await?.header.id;
+    let add = |actions: Value| json!({"documentId":sprint,"actions":actions});
+    let goal = json!({"type":"SET_GOAL","input":{"goal":"Ship"}});
+    for (name, arguments, expected) in [
+        ("getDocument", json!({"documentId":"unknown"}), "NOT_FOUND"),
+        ("deleteDocument", json!({"id":"unknown"}), "NOT_FOUND"),
+        ("createDocument", json!({"documentType":"a/b"}), "NOT_FOUND"),
+        ("getDocumentModelSchema", json!({"type":"a/b"}), "NOT_FOUND"),
+        (
+            "getDocumentModelSchema",
+            json!({"type":SPRINT,"operation":"NONE"}),
+            "NOT_FOUND",
+        ),
+        ("unknown", json!({}), "NOT_FOUND"),
+        ("getDocument", json!({}), "INVALID_ACTION"),
+        (
+            "getDocument",
+            json!({"id":sprint,"documentId":"other"}),
+            "INVALID_ACTION",
+        ),
+        (
+            "getDocument",
+            json!({"id":sprint,"filter":"$["}),
+            "INVALID_ACTION",
+        ),
+        (
+            "createDocument",
+            json!({"documentType":SPRINT,"driveId":sprint}),
+            "INVALID_ACTION",
+        ),
+        (
+            "addActions",
+            add(json!([{"type":"NONE"}])),
+            "INVALID_ACTION",
+        ),
+        (
+            "addActions",
+            add(json!([{"type":"UNDO"}])),
+            "INVALID_ACTION",
+        ),
+        (
+            "addActions",
+            add(json!([{"type":"UNDO","input":{"count":0}}])),
+            "INVALID_ACTION",
+        ),
+    ] {
+        let failed = call_as(&server, admin, name, arguments.clone()).await?;
+        assert_eq!(code(&failed), expected, "{name} {arguments}: {failed}");
+    }
+
+    // One invalid action refuses the batch, and each one says why.
+    let mixed = json!([goal, {"type":"SET_GOAL","input":{"goal":9}}, {"type":"DELETE_DOCUMENT"}]);
+    let failed = call_as(&server, admin, "addActions", add(mixed)).await?;
+    assert_eq!(code(&failed), "FORBIDDEN");
+    let failures = &failed["_meta"]["error"]["failures"];
+    let found: Vec<_> = failures.as_array().into_iter().flatten().collect();
+    assert_eq!(found.len(), 2, "{failed}");
+    assert_eq!(
+        (&found[0]["index"], &found[0]["type"], &found[0]["code"]),
+        (&json!(1), &json!("SET_GOAL"), &json!("INVALID_ACTION"))
+    );
+    assert_eq!(
+        (&found[1]["index"], &found[1]["code"]),
+        (&json!(2), &json!("FORBIDDEN"))
+    );
+    let state = call_as(&server, admin, "getDocument", json!({"id":sprint})).await?;
+    let state = &state["structuredContent"]["document"]["state"];
+    assert_eq!(state["global"]["goal"], "");
+
+    // The reducer refuses one action, and the other one still applies.
+    let actions = json!([{"type":"COMPLETE_TASK","input":{"id":"unknown"}}, goal]);
+    let partly = call_as(&server, admin, "addActions", add(actions)).await?;
+    let partly = &partly["structuredContent"];
+    assert_eq!(partly["success"], false, "{partly}");
+    assert_eq!(partly["results"][0]["error"]["kind"], "reducer-error");
+    assert_eq!(partly["results"][0]["error"]["code"], "MISSING_TASK");
+    assert!(partly["results"][1]["error"].is_null(), "{partly}");
+
+    // Another account cannot tell a hidden document from a missing one.
+    let guest = Some(guest.as_str());
+    for id in [sprint.as_str(), "unknown"] {
+        for (name, arguments) in [
+            ("getDocument", json!({"id":id})),
+            ("getDocuments", json!({"parentId":id})),
+            ("deleteDocument", json!({"id":id})),
+            ("addActions", json!({"id":id,"actions":[goal]})),
+        ] {
+            let refused = call_as(&server, guest, name, arguments).await?;
+            assert_eq!(code(&refused), "FORBIDDEN", "{name}");
+            assert_eq!(
+                message(&refused),
+                format!("Forbidden: you may not read {id}")
+            );
+        }
+    }
+    // A reader gets a result for each action that the permissions refuse.
+    let host = &server.app.api.host;
+    let bearer = host.authenticate_request(admin).await?;
+    let level = ph_identity::PermissionLevel::Read;
+    host.request(bearer).grant(&sprint, GUEST, level).await?;
+    let denied = call_as(&server, guest, "addActions", add(json!([goal]))).await?;
+    let denied = &denied["structuredContent"];
+    assert_eq!(denied["success"], false, "{denied}");
+    assert_eq!(
+        denied["results"][0]["error"],
+        json!({"kind":"denied","message":"Forbidden: you may not execute SET_GOAL"})
+    );
+    let refused = call_as(&server, guest, "deleteDocument", json!({"id":sprint})).await?;
+    assert_eq!(code(&refused), "FORBIDDEN");
+    let refused = call_as(
+        &server,
+        None,
+        "createDocument",
+        json!({"documentType":SPRINT}),
+    )
+    .await?;
+    assert_eq!(code(&refused), "FORBIDDEN");
+    assert!(message(&refused).starts_with("Authentication required"));
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_tool_that_is_off_says_how_to_turn_it_on() -> Result<()> {
+    let mut config = memory();
+    config.mcp = Some(mcp::Options {
+        allow_writes: Some(false),
+        ..Default::default()
+    });
+    let server = Switchboard::start(config).await?;
+    let refused = call(&server, "addDrive", json!({"name":"A"})).await?;
+    assert_eq!(code(&refused), "FORBIDDEN");
+    assert!(
+        message(&refused).contains("PH_MCP_ALLOW_WRITES"),
+        "{refused}"
+    );
+    server.stop().await?;
+
+    let mut config = memory();
+    config.mcp = Some(mcp::Options {
+        allow_delete: Some(false),
+        ..Default::default()
+    });
+    let server = Switchboard::start(config).await?;
+    let refused = call(&server, "deleteDrive", json!({"id":"a"})).await?;
+    assert_eq!(code(&refused), "FORBIDDEN");
+    assert!(message(&refused).contains("mcp.allowDelete"), "{refused}");
+    server.stop().await
+}
+
+#[tokio::test]
+async fn the_server_describes_the_tools_that_it_has() -> Result<()> {
+    let server = Switchboard::start(memory()).await?;
+    let read = json!({"jsonrpc":"2.0","id":1,"method":"resources/read",
+        "params":{"uri":"reactor://instructions"}});
+    let answer: Value = post(&server, &read).send().await?.json().await?;
+    let text = answer["result"]["contents"][0]["text"].as_str();
+    let text = text.unwrap_or_default();
+    let named = names(&server).await?;
+    assert_eq!(named.len(), 12, "{named:?}");
+    for name in &named {
+        let covered = text.contains(&format!("`{name}`")) || name == "deleteDocument";
+        assert!(covered, "{name} is not in the instructions");
+    }
+    assert!(!text.contains("getCodegenStatus"));
+    let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},
+        "clientInfo":{"name":"test","version":"1"}}});
+    let hello: Value = post(&server, &hello).send().await?.json().await?;
+    assert_eq!(hello["result"]["instructions"], text);
+    assert_eq!(hello["result"]["serverInfo"]["name"], "reactor-mcp-server");
+    server.stop().await
+}
+
+fn stored(folder: &Path) -> Config {
+    let mut config = Config::default();
+    config.node.data_dir = folder.into();
+    config.node.examples = true;
+    config.server.port = 0;
+    config
+}
+async fn arrives(server: &Switchboard, id: &str) -> Result<()> {
+    let key = DocumentKey::main(id);
+    for _ in 0..600 {
+        if server.app.runtime.client.read().get(&key).await?.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("{id} did not arrive: {}", server.app.status()["workers"])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connected_drive_is_followed_also_after_a_restart() -> Result<()> {
+    let office = Switchboard::start(memory_with_examples()).await?;
+    let client = &office.app.runtime.client;
+    let hub = client.create_named(DRIVE, "Hub").await?.key();
+    let file = async |name: &str| -> Result<String> {
+        let node = client.drive(&hub).create(SPRINT, name, None).await?;
+        Ok(node.key().document_id)
+    };
+    let first = file("First").await?;
+    let folder = tempfile::tempdir()?;
+    let branch = Switchboard::start(stored(folder.path())).await?;
+    let link = json!({"url":format!("{}/d/{}", office.url(), hub.document_id)});
+    for _ in 0..2 {
+        let connected = call(&branch, "addRemoteDrive", link.clone()).await?;
+        let id = &connected["structuredContent"]["driveId"];
+        assert_eq!(id, hub.document_id.as_str(), "{connected}");
+    }
+    arrives(&branch, &first).await?;
+    assert_eq!(
+        branch
+            .app
+            .runtime
+            .reactor()
+            .store()
+            .scan("server.remote-drives", "", None, 9)
+            .await?
+            .len(),
+        1
+    );
+    branch.stop().await?;
+
+    let second = file("Second").await?;
+    let branch = Switchboard::start(stored(folder.path())).await?;
+    arrives(&branch, &second).await?;
+    // It does not send a drive of its own to whoever answers the link.
+    let own = call(&office, "addRemoteDrive", link).await?;
+    assert_eq!(code(&own), "CONFLICT", "{own}");
+    assert!(message(&own).contains("peers"), "{own}");
+    branch.stop().await?;
+    office.stop().await
+}
+fn memory_with_examples() -> Config {
+    let mut config = memory();
+    config.node.examples = true;
+    config
+}
+
+#[tokio::test]
+async fn a_remote_drive_follows_the_address_rules_of_peers() -> Result<()> {
+    let elsewhere = || async {
+        Json(json!({"id":"a","name":"A","graphqlEndpoint":"https://example.org/graphql/r"}))
+    };
+    let router = Router::new()
+        .route(
+            "/d/moved",
+            get(|| async { Redirect::temporary("/d/elsewhere") }),
+        )
+        .route("/d/elsewhere", get(elsewhere))
+        .route("/d/page", get(|| async { "a page" }));
+    let site = api::serve_router(router, ([127, 0, 0, 1], 0).into()).await?;
+    let local = format!("http://{}", site.address);
+    let server = Switchboard::start(memory()).await?;
+    for (url, expected) in [
+        ("nowhere".into(), "INVALID_ACTION"),
+        (format!("{local}/graphql"), "INVALID_ACTION"),
+        ("http://192.0.2.1/d/team".into(), "FORBIDDEN"),
+        ("ftp://example.org/d/team".into(), "FORBIDDEN"),
+        ("https://user:secret@example.org/d/team".into(), "FORBIDDEN"),
+        (format!("{local}/d/moved"), "FORBIDDEN"),
+        (format!("{local}/d/elsewhere"), "FORBIDDEN"),
+        (format!("{local}/d/unknown"), "NOT_FOUND"),
+        (format!("{local}/d/page"), "NOT_FOUND"),
+    ] {
+        let refused = call(&server, "addRemoteDrive", json!({"url":url})).await?;
+        assert_eq!(code(&refused), expected, "{url}: {refused}");
+        assert!(!refused.to_string().contains("secret"), "{refused}");
+    }
+    server.stop().await?;
+
+    // Everybody is an administrator of an OPEN server. One that other
+    // computers reach must not fetch addresses for them.
+    let mut config = memory();
+    config.server.host = [0, 0, 0, 0].into();
+    config.server.allow_public_open = true;
+    config.mcp = Some(mcp::Options {
+        allow_writes: Some(true),
+        ..Default::default()
+    });
+    let server = Switchboard::start(config).await?;
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"addRemoteDrive","arguments":{"url":format!("{local}/d/unknown")}}});
+    let answer: Value = Client::new()
+        .post(format!("http://127.0.0.1:{}/mcp", server.address().port()))
+        .header("accept", "application/json, text/event-stream")
+        .json(&body)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(code(&answer["result"]), "FORBIDDEN", "{answer}");
+    server.stop().await?;
+    site.stop().await
 }
