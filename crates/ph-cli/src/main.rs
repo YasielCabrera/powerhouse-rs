@@ -59,16 +59,14 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Start a host export, or an installed host.js using the original exporter.
+    /// Start or package a host: a .json export, or a folder in hosts/ of a
+    /// TypeScript project.
     #[command(args = uses(shared::HOST))]
-    Run(host::Run),
+    Run(Box<host::Launch>),
     /// Open a host's Connect interface in a native window, or reload a package
     /// that you edit with --watch.
     #[command(args = uses(shared::HOST), mut_arg("host", |host| host.required(false).required_unless_present("watch")))]
     Dev(host::Dev),
-    /// Package a desktop host, its site and optional local services.
-    #[command(args = uses(shared::INSTALLER))]
-    Build(Box<host::Build>),
     /// List v2 project run records, including TypeScript hosts.
     Ps(host::Control),
     /// Ask an active Rust host to drain and quit.
@@ -458,7 +456,7 @@ impl Options {
     /// The project folder of a command that uses the settings of a server.
     fn server_folder(&self) -> Option<&Path> {
         match &self.command {
-            Command::Run(run) => Some(run.project()),
+            Command::Run(run) => run.served(),
             Command::Dev(dev) => Some(dev.project()),
             Command::Host(host) => host.folder(),
             _ if self.command.acts_on_server() => Some(Path::new(".")),
@@ -578,7 +576,6 @@ async fn execute(options: Options) -> Result<()> {
         Command::Connect(command) => return print(&command.run(&options.shared.package)?),
         Command::Run(run) => return run.start(&options).await,
         Command::Dev(dev) => return dev.start(&options).await,
-        Command::Build(build) => return print(&build.build(&options)?),
         Command::Ps(control) => return print(&json!(control.records()?.list()?)),
         Command::Stop { name, control } => {
             return print(

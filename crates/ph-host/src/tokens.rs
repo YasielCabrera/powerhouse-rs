@@ -1,5 +1,6 @@
 //! Typed host export expressions. All lookups use explicit inputs. Importing
 //! an export cannot copy arbitrary environment variables into a public app.
+use crate::Verb;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::{
@@ -9,6 +10,8 @@ use std::{
 
 #[derive(Default)]
 pub struct Sources {
+    /// What to do with the host.
+    pub verb: Verb,
     pub project_root: String,
     pub user_data: String,
     /// Values that the operator lists. They win over the environment.

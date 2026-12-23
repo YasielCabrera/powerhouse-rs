@@ -187,10 +187,7 @@ impl Server {
             ),
             (
                 "runner.defaultVerb",
-                runner
-                    .default_verb
-                    .as_deref()
-                    .is_some_and(|v| v != "run" && v != "serve"),
+                host.verb.ignores(runner.default_verb.as_deref()),
                 VERB,
             ),
         ] {

@@ -124,7 +124,7 @@ impl Dev {
         if self.serves_project() {
             return self.serve(options.config()?).await;
         }
-        self.run.start_mode(options, Some(self)).await
+        self.run.start_mode(options, Verb::Run, Some(self)).await
     }
     async fn serve(&self, mut config: ph_switchboard::Config) -> Result<()> {
         if let Some(port) = self.run.port {
@@ -245,10 +245,12 @@ pub(super) async fn wait(
     }
 }
 
+/// Only `build` uses the options under this heading.
+pub const PACKAGING: &str = "Options for the verb build";
+
 #[derive(Args)]
-pub struct Build {
-    #[command(flatten)]
-    run: Run,
+#[command(next_help_heading = PACKAGING)]
+pub(super) struct Package {
     #[command(flatten)]
     platform: crate::bundle::Platform,
     /// Override hosts/<host>/app.json.
@@ -264,27 +266,29 @@ pub struct Build {
     #[arg(long, requires = "tauri")]
     sign_updates: bool,
 }
-impl Build {
-    pub fn build(&self, options: &crate::Options) -> Result<Value> {
+impl Package {
+    pub fn build(&self, run: &Run, options: &crate::Options) -> Result<Value> {
         ensure!(
-            !self.run.check && (self.run.port.is_none() || self.tauri),
-            "--port needs --tauri for packaging. Use ph-rs dev --check for launch checks"
+            !run.check && (run.port.is_none() || self.tauri),
+            "--port needs --tauri for packaging. Check a host with ph-rs run HOST --check"
         );
-        let (export, deployment, hidden) = self.run.load()?;
-        let built = self.package(options, export, deployment);
+        // The installed app starts with this verb, so it has those plugins.
+        let (export, deployment, hidden) = run.load(Verb::Run)?;
+        let built = self.package(run, options, export, deployment);
         built.map_err(|error| hidden.error(error))
     }
     fn package(
         &self,
+        run: &Run,
         options: &crate::Options,
         export: Export,
         mut deployment: Deployment,
     ) -> Result<Value> {
         // An installer has only the packages of its options.
         let supplied = Supplied::read(options.shared.package.iter().cloned())?;
-        self.run.supplied(&mut deployment, &supplied)?;
+        run.supplied(&mut deployment, &supplied)?;
         let mut platform = self.platform.clone();
-        let root = self.run.control.root()?;
+        let root = run.control.root()?;
         let meta = Metadata::read(&root, &export, self.app_json.as_deref(), self.tauri)?;
         platform.name = platform.name.or(meta.name);
         platform.identifier = platform.identifier.or(meta.identifier);
@@ -304,7 +308,7 @@ impl Build {
             .as_ref()
             .context("expected a desktop or Connect host")?
             .clone();
-        let sdk = crate::connect::sdk_root(&self.run.sdk)?;
+        let sdk = crate::connect::sdk_root(&run.sdk)?;
         let shell = if self.tauri {
             let file = self
                 .app_json
@@ -314,7 +318,7 @@ impl Build {
                 &file,
                 &root,
                 &export,
-                self.run.port,
+                run.port,
                 self.shell_lock.as_deref(),
                 self.sign_updates,
             )?;
@@ -327,7 +331,7 @@ impl Build {
         } else {
             None
         };
-        let (site, bundle) = self.run.site(&config, &work, &options.shared.package)?;
+        let (site, bundle) = run.site(&config, &work, &options.shared.package)?;
         if let Some(shell) = &shell {
             shell.check_site(&bundle)?;
         }

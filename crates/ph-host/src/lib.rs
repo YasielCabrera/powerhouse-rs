@@ -8,6 +8,7 @@ pub mod plugins;
 pub mod runs;
 mod settings;
 pub mod tokens;
+mod verb;
 pub mod window;
 use anyhow::{Context, Result, bail, ensure};
 pub use native::Server;
@@ -20,6 +21,7 @@ use std::{
     path::Path,
 };
 pub use tokens::{Hidden, Sources};
+pub use verb::Verb;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +109,10 @@ impl Host {
         Ok(child)
     }
 
+    fn default_verb(&self) -> Option<&str> {
+        self.runner["defaultVerb"].as_str()
+    }
+
     /// TypeScript can serve HTTPS itself, from a setting of the runner or of
     /// the server.
     fn https(&self) -> bool {
@@ -192,6 +198,13 @@ impl Export {
             .collect()
     }
 
+    /// The verb of this host and the verb of its members. As in TypeScript,
+    /// `run` stands for the default verb at each level.
+    pub(crate) fn verbs(&self, verb: Verb) -> (Verb, impl Fn(&Host) -> Verb + use<>) {
+        let verb = verb.start(self.host.default_verb());
+        (verb, move |member| verb.start(member.default_verb()))
+    }
+
     /// Resolve the Switchboard before its consumers. URLs use the browser
     /// origin so the same archive works on a random port or behind a proxy.
     pub fn deploy(&self, mut sources: Sources) -> Result<Deployment> {
@@ -201,6 +214,7 @@ impl Export {
         let mut desktop = None;
         let mut client = None;
         let compound = self.host.children.is_some();
+        let (_, verb) = self.verbs(sources.verb);
         if compound {
             self.wiring(&sources, &mut notices)?;
         }
@@ -220,7 +234,8 @@ impl Export {
                         server.is_none(),
                         "{label}: a deployment has one Switchboard, and this host has several. Export and run each one as its own host with ph-rs run"
                     );
-                    let member = Member::read(label, &sources.host(&host)?)?;
+                    let verb = verb(&host);
+                    let member = Member::read(label, verb, &sources.host(&host)?)?;
                     let settings = Server::project(&member, &sources, &mut notices)?;
                     sources.outputs.insert((folder, key), settings.outputs());
                     server = Some(settings);
@@ -240,7 +255,7 @@ impl Export {
         }
         if let Some((label, host)) = client {
             let resolved = sources.host(&host)?;
-            let member = Member::read(label, &resolved)?;
+            let member = Member::read(label, verb(&host), &resolved)?;
             if let Some(settings) = &server {
                 ensure!(
                     settings.node.protocol.resolve()? == browser::protocol(&member)?.resolve()?,
@@ -347,10 +362,7 @@ impl Export {
             }
             name => bail!("{label}: no Rust host adapter for {name}"),
         }
-        if host.runner["defaultVerb"]
-            .as_str()
-            .is_some_and(|v| v != "run" && v != "serve")
-        {
+        if sources.verb.ignores(host.default_verb()) {
             unused("runner.defaultVerb", VERB);
         }
         Ok(())
@@ -364,7 +376,7 @@ const DESKTOP: &str = "@powerhousedao/desktop/runner";
 /// Why settings of the TypeScript package registry do nothing.
 const REGISTRY: &str = "A Rust host never loads packages from a registry while it runs.";
 const STRICT: &str = "A Rust server never moves to another port. Choose a free one with --port.";
-const VERB: &str = "ph-rs run starts the host, and ph-rs dev opens it in a window. Both activate the plugins of the verb run.";
+const VERB: &str = "ph-rs run starts the host with the verb run, so the plugins for other verbs stay off. ph-rs dev opens it in a window.";
 
 #[cfg(test)]
 mod tests {

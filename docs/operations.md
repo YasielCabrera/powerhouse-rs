@@ -63,6 +63,19 @@ ph-rs stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
 
 The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph-rs ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. It sends a signal on macOS and Linux and uses the pipe `\\.\pipe\ph-stop-PID` on Windows. The [stop check](../interop/host-stop.mjs) runs it. Use [`ph-rs dev` and `ph-rs build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
 
+### Verbs of a host
+
+`ph-rs run HOST VERB` takes the verbs of `ph run` that a Rust host has:
+
+| Verb | Rust | Difference from TypeScript |
+| --- | --- | --- |
+| `run`, or none | Starts the host | A Connect is a built site and never a dev server |
+| `serve` | Starts the host in the same way, with the plugins for `serve` | None |
+| `build` | Makes an app to install from a desktop or Connect host. See [Open Connect in a desktop window](desktop.md#open-connect-in-a-desktop-window) | The app starts with `run`, so it gets the plugins for `run`. For a site alone, use `ph-rs connect build` |
+| `dev`, `preview`, `migrate`, `migrate-status`, `reset` and others | An error that names what to use instead | Rust has no such verb |
+
+An entry in `runner.plugins` with a `verbs` list works only for those verbs, and an entry for another verb stays off. `runner.defaultVerb` replaces `run`, first for a compound host and then for each member that names one. Rust follows a default of `serve`. For any other, such as the `dev` that `ph init` writes into `hosts/vetra`, `ph-rs` prints a notice and starts the host with `run`. To open a host in a window, use `ph-rs dev HOST`.
+
 ### Variables of a host file
 
 `{ $env: "NAME" }` in a host reads `NAME` from the shell or from the `.env` file of the project, as in TypeScript. `--variables settings.json` is a JSON object of names and values, and it wins over both. A missing variable is an error that names it. Rust accepts `$env` for every value of a host. The types of TypeScript refuse it in some places, such as `runner.host`.
@@ -118,7 +131,8 @@ A valid setting that Rust does not have becomes a notice of `host inspect`, `hos
 | `runner.host`, `config.switchboard.server.host` | An IP address or `localhost`. The default is `127.0.0.1`, where TypeScript listens on every interface. A network address needs a sign-in, such as `config.switchboard.auth.enabled`. `PH_ALLOW_PUBLIC_OPEN` does not change this for a host file. Only a server with `auth.access.mode: "licensed"` and no other sign-in needs that variable too |
 | `runner.plugins` | The plugins of TypeScript that Rust has. Others need an approved [package](packages.md). Without the list, a Rust server has neither MCP nor attachments, where TypeScript has both. `config.switchboard.features.mcp` turns on MCP |
 | `runner.strictPort` | A Rust server is [always strict](#a-port-that-is-in-use). `false` gives a notice |
-| `runner.dev`, `runner.defaultVerb: "dev"` | A notice. Use [`ph-rs dev`](packages.md#reload-a-package-while-you-edit-it) |
+| `runner.dev` | A notice. Use [`ph-rs dev`](packages.md#reload-a-package-while-you-edit-it) |
+| `runner.defaultVerb` | `run` and `serve` work as in TypeScript. Another verb gives a notice, and the host [starts with `run`](#verbs-of-a-host) |
 | `runner.outDir`, `runner.openBrowser`, `runner.routes`, `runner.proxy`, `runner.devPlugins`, `cspRegistrySync` | A notice |
 | `config` of Connect | Supported, without packages from a registry |
 | `config.switchboard` | See the next table |

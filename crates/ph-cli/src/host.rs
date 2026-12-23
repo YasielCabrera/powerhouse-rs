@@ -1,12 +1,12 @@
 use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use ph_host::{Deployment, Export, Hidden, Sources};
+use ph_host::{Deployment, Export, Hidden, Sources, Verb};
 use ph_identity::AuthorizationPolicy;
 use serde_json::{Value, json};
 mod launch;
 mod missing;
-pub use launch::{Build, Control, Dev, Run};
+pub use launch::{Control, Dev, Launch, PACKAGING};
 use missing::{Supplied, missing};
 use std::{
     fs,
@@ -127,8 +127,9 @@ impl Input {
     }
     /// Resolve a host. The names of its variables take the place of their
     /// values in every message.
-    fn deploy(&self, export: &Export) -> Result<(Deployment, Hidden)> {
+    fn deploy(&self, export: &Export, verb: Verb) -> Result<(Deployment, Hidden)> {
         let mut sources = self.sources()?;
+        sources.verb = verb;
         sources.shell = Some(|name| std::env::var(name).ok());
         let hidden = sources.hidden.clone();
         let deployment = export.deploy(sources).map_err(|e| hidden.error(e))?;
@@ -136,7 +137,8 @@ impl Input {
     }
     /// The host and what a server of its project would not have.
     fn deployment(&self, packages: &[PathBuf]) -> Result<(Deployment, Hidden)> {
-        let (mut deployment, hidden) = self.deploy(&Export::read(&fs::read(&self.file)?)?)?;
+        let (mut deployment, hidden) =
+            self.deploy(&Export::read(&fs::read(&self.file)?)?, Verb::Run)?;
         if let Some(server) = &deployment.switchboard {
             let project = self.folder();
             let found = Supplied::with_project(project, packages)
@@ -171,10 +173,10 @@ fn config(s: &ph_host::Server, manifests: &[PathBuf]) -> Result<ph_switchboard::
     server.ai = s.ai.clone().map(serde_json::from_value).transpose()?;
     server.analytics = s.analytics.then_some(true);
     server.privacy = s.privacy.clone().map(serde_json::from_value).transpose()?;
-    Ok(server)
-}
     server.authorization.owner_claim = s.owner_claim == Some(true);
     server.authorization.offline_credentials = s.offline_credentials == Some(true);
+    Ok(server)
+}
 
 /// The same with `config.switchboard`, for a server that starts without the
 /// host file.
@@ -243,8 +245,6 @@ fn settings(
             access.remove(key);
         }
     }
-    access.retain(|key, _| {
-        !matches!(
     for (key, set) in [
         ("ownerClaim", s.owner_claim),
         ("offlineCredentials", s.offline_credentials),
@@ -253,6 +253,8 @@ fn settings(
             access.remove(key);
         }
     }
+    access.retain(|key, _| {
+        !matches!(
             key.as_str(),
             "purgeAuthorities" | "audience" | "maxTokenSeconds"
         )

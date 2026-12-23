@@ -1,6 +1,6 @@
 //! Host-core v2 run records. A record is an observation, never permission to
 //! signal a PID. A native host can also receive a stop through its own lease.
-use super::{Export, Value};
+use super::{Export, Value, Verb};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -219,7 +219,7 @@ impl Lease {
         server: Option<&Value>,
         browser: Option<&Value>,
     ) -> Result<Record> {
-        self.publish_host(export, server, browser, false)
+        self.publish_host(export, server, browser, Verb::Run, false)
     }
 
     /// The desktop dev verb owns a window while its member services
@@ -229,6 +229,7 @@ impl Lease {
         export: &Export,
         server: Option<&Value>,
         browser: Option<&Value>,
+        verb: Verb,
         desktop: bool,
     ) -> Result<Record> {
         ensure!(
@@ -237,8 +238,10 @@ impl Lease {
                 && self.records.project == export.project.name,
             "run record owner mismatch"
         );
+        let (verb, member_verb) = export.verbs(verb);
         let mut active = BTreeMap::new();
         for (key, host, member) in export.members()? {
+            let verb = member_verb(&member).name().into();
             let module = member.module()?;
             let data = match module {
                 "@powerhousedao/ph-cli/runners/switchboard" => server,
@@ -253,7 +256,7 @@ impl Lease {
                     host,
                     runner_module: module.into(),
                     kind: Kind::Reactor,
-                    verb: "run".into(),
+                    verb,
                     outputs: data.clone(),
                 },
             );
@@ -272,7 +275,7 @@ impl Lease {
             host: self.name.clone(),
             project_name: self.records.project.clone(),
             kind,
-            verb: if desktop { "dev" } else { "run" }.into(),
+            verb: if desktop { "dev" } else { verb.name() }.into(),
             pid: std::process::id(),
             started_at: ph_wire::timestamp(),
             outputs,
