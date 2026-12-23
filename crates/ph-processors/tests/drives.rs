@@ -10,6 +10,7 @@ use ph_sdk::{
     reactor::{MemoryStore, Row},
     system_models::DRIVE,
 };
+use ph_store::Store;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -210,5 +211,43 @@ async fn an_event_reads_only_its_own_drives() -> Result<()> {
         work.push(steps);
     }
     assert_eq!(work[0], work[1]);
+    Ok(())
+}
+
+/// One write sends several events. Only one of them brings something new.
+#[tokio::test]
+async fn a_running_processor_takes_its_lease_once_for_a_write() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let client = client(store.clone())?;
+    let file = client.create_named(FILE, "File").await?.key();
+    let log = Log::default();
+    let runner = runner("every", client.reactor(), &log)?;
+    runner.catch_up().await?;
+    let stop = ph_processors::CancellationToken::new();
+    let (running, done) = (runner.clone(), stop.clone());
+    let task = tokio::spawn(async move { running.run(done).await });
+    // The fence of a lease counts how often the lease was taken and given back.
+    let fence = async || {
+        store
+            .get("$ph/lease", "processor/every")
+            .await
+            .map(|r| r.revision)
+    };
+    let start = std::time::Instant::now();
+    let before = fence().await?;
+    const WRITES: u64 = 20;
+    for n in 0..WRITES {
+        let edit = Action::new("SET_GOAL", json!({"goal":n.to_string()}));
+        client.apply(&file, edit).await?;
+        let head = store.head().await?;
+        assert!(runner.wait_through(head, Duration::from_secs(20)).await?);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.cancel();
+    task.await??;
+    // It also looks every two seconds.
+    let ticks = start.elapsed().as_secs() / 2 + 2;
+    let steps = (fence().await? - before) / 2;
+    assert!(steps <= WRITES + ticks, "{steps} steps for {WRITES} writes");
     Ok(())
 }
