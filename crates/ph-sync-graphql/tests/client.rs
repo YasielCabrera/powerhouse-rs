@@ -1,0 +1,202 @@
+//! The client against a real server, and against answers that no client may
+//! accept.
+use anyhow::Result;
+use ph_api::{ApiBuilder, Host};
+use ph_sdk::{Action, Client, Reactor, Registry, system_models};
+use ph_sync::{Remote, SyncManager};
+use ph_sync_graphql::{DriveLinkError, Graphql, Refused};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+fn models() -> Result<Registry> {
+    let mut registry = ph_examples::registry()?;
+    registry.register(system_models::drive()?)?;
+    Ok(registry)
+}
+
+#[tokio::test]
+async fn a_drive_link_leads_to_an_exchange_in_both_directions() -> Result<()> {
+    let host = Host::open(Reactor::memory(models()?)?);
+    let origin = Client::new(host.reactor.clone());
+    let hub = origin.create_named(system_models::DRIVE, "Hub").await?;
+    let drive = origin.drive(&hub.key());
+    let plan = drive.create(ph_examples::SPRINT, "Plan", None).await?.key();
+    let api = ApiBuilder::new(host).build()?;
+    let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
+
+    let link = format!("http://{}/d/{}", server.address, hub.header.id);
+    let (peer, info) = Graphql::new(&link)?.discover_drive().await?;
+    assert_eq!((&info.id, info.name.as_str()), (&hub.header.id, "Hub"));
+    assert_eq!(peer.endpoint(), info.graphql_endpoint);
+
+    let local = Client::new(Reactor::memory(models()?)?);
+    let sync = SyncManager::new(local.reactor().clone());
+    let remote = Remote::drive("laptop", &info.id);
+    let limit = Duration::from_secs(20);
+    assert!(sync.sync(&remote, &peer, limit).await?.applied > 0);
+    let goal = Action::new("SET_GOAL", json!({"goal":"Shared"}));
+    local.apply(&plan, goal).await?;
+    assert_eq!(sync.sync(&remote, &peer, limit).await?.pushed, 1);
+    let received = origin.read().require(&plan).await?;
+    assert_eq!(received.state[ph_sdk::GLOBAL]["goal"], "Shared");
+    server.stop().await
+}
+
+#[test]
+fn an_address_that_shows_documents_or_credentials_is_refused() -> Result<()> {
+    for (url, reason) in [
+        ("http://example.org/graphql/r", "use HTTPS"),
+        ("ws://127.0.0.1/graphql/r", "http or https"),
+        ("https://me:secret@example.org/graphql/r", "bearer provider"),
+        ("https://me@example.org/graphql/r", "bearer provider"),
+        ("https://example.org/graphql/r?token=a", "bearer provider"),
+        ("https://example.org/graphql/r#token", "bearer provider"),
+    ] {
+        let Err(error) = Graphql::new(url) else {
+            panic!("{url} was accepted")
+        };
+        assert!(error.to_string().contains(reason), "{url}: {error}");
+    }
+    for url in [
+        "https://example.org/graphql/r",
+        "http://127.0.0.1:4001/graphql/r",
+        "http://[::1]:4001/graphql/r",
+        "http://localhost:4001/graphql/r",
+    ] {
+        assert!(!Graphql::new(url)?.is_insecure(), "{url}");
+    }
+    // The operator can permit plain HTTP, but no credentials in the address.
+    assert!(Graphql::for_peer("http://example.org/graphql/r", true)?.is_insecure());
+    assert!(Graphql::for_peer("http://me:secret@example.org/graphql/r", true).is_err());
+    Ok(())
+}
+
+/// Gives the same answer to each request and counts the requests.
+async fn answering(answer: impl Into<Vec<u8>>) -> Result<(String, Arc<AtomicUsize>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let (answer, count) = (Arc::new(answer.into()), Arc::<AtomicUsize>::default());
+    let requests = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            requests.fetch_add(1, Ordering::SeqCst);
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.split();
+                let (mut request, mut buffer) = (Vec::<u8>::new(), [0; 4096]);
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match reader.read(&mut buffer).await {
+                        Ok(length @ 1..) => request.extend(&buffer[..length]),
+                        _ => return,
+                    }
+                }
+                // The client can leave before it has the whole answer.
+                let _ = tokio::join!(writer.write_all(&answer), async {
+                    while reader.read(&mut buffer).await.is_ok_and(|n| n > 0) {}
+                });
+            });
+        }
+    });
+    Ok((origin, count))
+}
+fn json_answer(status: &str, body: &str) -> String {
+    let length = body.len();
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n{body}"
+    )
+}
+async fn ask(answer: impl Into<Vec<u8>>) -> Result<anyhow::Error> {
+    let (origin, _) = answering(answer).await?;
+    let peer = Graphql::new(&format!("{origin}/graphql/r"))?;
+    let answer = peer.request::<Value>("{value}", json!({}), "value").await;
+    Ok(answer.expect_err("the answer was accepted"))
+}
+async fn discover(answer: impl Into<Vec<u8>>) -> Result<anyhow::Error> {
+    let (origin, _) = answering(answer).await?;
+    let link = Graphql::new(&format!("{origin}/d/hub"))?;
+    let Err(error) = link.discover_drive().await else {
+        panic!("the answer was accepted")
+    };
+    Ok(error)
+}
+
+#[tokio::test]
+async fn an_answer_above_the_limit_ends_the_request() -> Result<()> {
+    // The announced length is enough. The body never arrives.
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 134217729\r\n\r\n";
+    assert_eq!(ask(head).await?.to_string(), "oversized GraphQL response");
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 1048577\r\n\r\n";
+    assert_eq!(
+        discover(head).await?.to_string(),
+        "oversized GraphQL response"
+    );
+    // Without a length the client counts what arrives.
+    let mut chunks = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    for _ in 0..17 {
+        chunks.extend_from_slice(b"10000\r\n");
+        chunks.resize(chunks.len() + 0x10000, b' ');
+        chunks.extend_from_slice(b"\r\n");
+    }
+    assert_eq!(
+        discover(chunks).await?.to_string(),
+        "oversized GraphQL response"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_request_tells_its_status_and_code() -> Result<()> {
+    let body = r#"{"errors":[{"message":"no access","extensions":{"code":"FORBIDDEN"}}]}"#;
+    let error = ask(json_answer("200 OK", body)).await?;
+    let refused = error.downcast_ref::<Refused>().unwrap();
+    assert_eq!(
+        (refused.status, refused.code.as_deref()),
+        (200, Some("FORBIDDEN"))
+    );
+    assert_eq!(refused.to_string(), "FORBIDDEN: no access");
+    let error = ask(json_answer("503 Service Unavailable", "later")).await?;
+    let refused = error.downcast_ref::<Refused>().unwrap();
+    assert_eq!((refused.status, refused.code.as_deref()), (503, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drive_link_never_leads_to_another_origin() -> Result<()> {
+    let info = |endpoint: &str| {
+        let info = json!({"id":"hub","slug":null,"name":"Hub","icon":null,
+            "graphqlEndpoint":endpoint});
+        json_answer("200 OK", &info.to_string())
+    };
+    let error = discover(info("https://example.org/graphql/r")).await?;
+    let reason = error.downcast_ref::<DriveLinkError>();
+    assert_eq!(reason, Some(&DriveLinkError::OtherOrigin));
+    let error = discover(json_answer("200 OK", "<html>")).await?;
+    let reason = error.downcast_ref::<DriveLinkError>();
+    assert_eq!(reason, Some(&DriveLinkError::Metadata));
+
+    // The token of this origin must not follow a redirect.
+    let (other, requests) = answering(json_answer("200 OK", "{}")).await?;
+    let redirect = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: {other}/d/hub\r\ncontent-length: 0\r\n\r\n"
+    );
+    let (origin, first) = answering(redirect).await?;
+    let link = Graphql::new(&format!("{origin}/d/hub"))?;
+    let link = link.authenticated(|| Ok("Bearer secret".into()));
+    let Err(error) = link.discover_drive().await else {
+        panic!("the redirect was followed")
+    };
+    assert_eq!(error.downcast_ref::<Refused>().unwrap().status, 307);
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    Ok(())
+}

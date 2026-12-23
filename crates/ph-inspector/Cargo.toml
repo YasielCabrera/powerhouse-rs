@@ -14,5 +14,6 @@ anyhow.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+async-trait.workspace=true
 ph-examples = {path="../ph-examples"}
 tokio.workspace=true
