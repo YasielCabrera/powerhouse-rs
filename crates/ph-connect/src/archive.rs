@@ -21,6 +21,9 @@ const MAX_FILE: u64 = 128 * 1024 * 1024;
 pub(crate) const SHELL: &str = "index.html";
 const CONFIG: &str = "powerhouse.config.json";
 const BASE: &str = "connect.app.basePath";
+/// In the public configuration, `${drive:SLUG}` stands for the id of a drive.
+/// A server creates its drives, so nobody knows their ids earlier.
+const DRIVE: &str = "${drive:";
 
 /// Reserved namespaces always belong to the API, including during SPA navigation.
 pub(crate) fn reserved(name: &str) -> bool {
@@ -214,6 +217,23 @@ impl Bundle {
         Ok(self)
     }
 
+    /// The same site with the ids of the drives that its server has, by slug.
+    pub fn with_drives(mut self, ids: &BTreeMap<String, String>) -> Result<Self> {
+        let Some(mut config) = self.configuration() else {
+            return Ok(self);
+        };
+        if !name_drives(&mut config, ids)? {
+            return Ok(self);
+        }
+        let mut files = BTreeMap::clone(&self.files);
+        files.insert(
+            CONFIG.into(),
+            Asset::new(CONFIG, serde_json::to_vec_pretty(&config)?)?,
+        );
+        self.files = Arc::new(files);
+        Ok(self)
+    }
+
     /// The same site with another Content-Security-Policy. An object adds
     /// sources to the rules of the default, a text replaces the policy and
     /// `false` turns it off.
@@ -284,6 +304,52 @@ impl Bundle {
             files: Arc::new(files),
         })
     }
+}
+
+/// Replaces every `${drive:SLUG}`. Returns whether there was one.
+fn name_drives(value: &mut serde_json::Value, ids: &BTreeMap<String, String>) -> Result<bool> {
+    let fill = |text: &str| -> Result<Option<String>> {
+        let mut parts = text.split(DRIVE);
+        let mut filled = parts.next().unwrap_or_default().to_owned();
+        if filled.len() == text.len() {
+            return Ok(None);
+        }
+        for part in parts {
+            let (slug, rest) = part
+                .split_once('}')
+                .with_context(|| format!("invalid drive in {CONFIG}: {text}"))?;
+            let id = ids.get(slug).with_context(|| {
+                format!("this site needs the id of the drive {slug}, and its server does not have this drive. Serve the site with the Switchboard of its host")
+            })?;
+            filled.push_str(id);
+            filled.push_str(rest);
+        }
+        Ok(Some(filled))
+    };
+    let mut changed = false;
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(filled) = fill(text)? {
+                *text = filled;
+                changed = true;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                changed |= name_drives(item, ids)?;
+            }
+        }
+        serde_json::Value::Object(object) => {
+            let entries = std::mem::take(object);
+            for (key, mut item) in entries {
+                let name = fill(&key)?;
+                changed |= name_drives(&mut item, ids)? || name.is_some();
+                object.insert(name.unwrap_or(key), item);
+            }
+        }
+        _ => {}
+    }
+    Ok(changed)
 }
 
 fn protect(files: &mut BTreeMap<String, Asset>, change: &serde_json::Value) -> Result<()> {

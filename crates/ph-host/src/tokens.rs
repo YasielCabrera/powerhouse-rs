@@ -132,9 +132,22 @@ impl Sources {
         Some(value)
     }
 
-    /// A copy of a host without tokens.
+    /// A copy of a host without tokens, and with the plain values of its
+    /// escapes. This is the last step before the settings are read.
     pub(crate) fn host(&self, host: &crate::Host) -> Result<crate::Host> {
-        Ok(serde_json::from_value(self.resolve(&json!(host))?)?)
+        Ok(serde_json::from_value(plain(self.resolve(&json!(host))?))?)
+    }
+}
+
+/// `{ $$: x }` protects x from the resolver. Inside x nothing changes.
+fn plain(value: Value) -> Value {
+    match value {
+        Value::Array(items) => items.into_iter().map(plain).collect(),
+        Value::Object(mut object) => match object.len() {
+            1 if object.contains_key("$$") => object.remove("$$").unwrap_or_default(),
+            _ => object.into_iter().map(|(k, v)| (k, plain(v))).collect(),
+        },
+        _ => value,
     }
 }
 

@@ -58,6 +58,17 @@ impl Server {
             _output: output,
         }
     }
+    /// The JSON file at this path.
+    fn read(&self, path: &str) -> Value {
+        let address = &self.address;
+        let mut stream = TcpStream::connect(address).unwrap();
+        // With this version the server sends the file in one piece.
+        write!(stream, "GET {path} HTTP/1.0\r\nHost: {address}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {answer}"))
+    }
     /// The whole HTTP answer to a GraphQL request.
     fn ask(&self, authorization: Option<&str>, query: &str) -> String {
         let address = &self.address;
@@ -613,6 +624,70 @@ fn a_host_is_exported_by_the_packages_of_its_project() {
     let (output, error) = outcome(command(folder.path(), &run));
     let status: Value = serde_json::from_str(&output).expect(&error);
     assert_eq!(status["project"], "direct");
+}
+
+/// A server creates its drives, so a host file can only refer to their ids.
+#[test]
+fn a_site_gets_the_ids_of_the_drives_and_the_plain_value_of_an_escape() {
+    let folder = tempfile::tempdir().unwrap();
+    let id = json!({"$output": {"host": "api", "path": ["drives", "team", "id"]}});
+    let url = json!({"$concat": ["${origin}/d/", id]});
+    let member = |module: &str, rest: Value| {
+        let mut host = json!({"name": module, "runner": {
+            "module": format!("@powerhousedao/ph-cli/runners/{module}"),
+        }});
+        host.as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        host
+    };
+    let drives = json!({"drives": [{"slug": "team", "name": "Team"}]});
+    let config = json!({
+        "branding": {"appName": {"$$": "${projectRoot}"}},
+        "drives": {"defaultDrives": [{"url": url, "name": "Team"}]},
+    });
+    let export = json!({
+        "format": "ph-host-export", "version": 1, "name": "both",
+        "project": {"name": "team", "root": "/project"},
+        "host": {
+            "name": "both",
+            "runner": {"module": "@powerhousedao/host-core/runners/compound"},
+            "children": {"api": {"host": "api"}, "web": {"host": "web"}},
+        },
+        "members": {
+            "api": member("switchboard", json!({"reactor": drives})),
+            "web": member("connect", json!({"config": config})),
+        },
+    });
+    let write = |name: &str, text: &str| fs::write(folder.path().join(name), text).unwrap();
+    write("host.json", &export.to_string());
+    let (output, error) = outcome(command(folder.path(), &["host", "inspect", "host.json"]));
+    let inspected: Value = serde_json::from_str(&output).expect(&error);
+
+    // A site that was built before the server has its drives.
+    fs::create_dir(folder.path().join("site")).unwrap();
+    write("site/index.html", "<!doctype html><title>Team</title>");
+    write(
+        "site/powerhouse.config.json",
+        &inspected["connect"].to_string(),
+    );
+    outcome(command(
+        folder.path(),
+        &["connect", "pack", "site", "-o", "site.zip"],
+    ));
+    let run = ["--memory", "run", "host.json", "--connect", "site.zip"];
+    let check = [&run[..], &["--check"]].concat();
+    let (output, error) = outcome(command(folder.path(), &check));
+    assert!(!output.is_empty(), "{error}");
+
+    let start = [&run[..], &["--port", "0"]].concat();
+    let server = Server::start(command(folder.path(), &start));
+    let site = server.read("/powerhouse.config.json");
+    let drive = server.read("/d/team")["id"].as_str().unwrap().to_owned();
+    let default = &site["connect"]["drives"]["defaultDrives"][0];
+    assert_eq!(default["url"], format!("${{origin}}/d/{drive}"));
+    let name = &site["connect"]["branding"]["appName"];
+    assert_eq!(*name, "${projectRoot}");
 }
 
 /// The error about workflows without an administrator is a set of instructions.
