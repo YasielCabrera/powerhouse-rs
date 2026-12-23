@@ -1391,8 +1391,6 @@ A document does not start in these cases, and the log names the reason:
 
 In the last two cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
 
-**These functions of the graph do not cover the documents yet:** `startOAuth` knows only the connections of the settings. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
-
 If several servers share a PostgreSQL database, the server that writes also runs the workflows. The next one takes over with the same workflows and waiting runs. If a drive synchronizes between servers with separate databases, each of them that has the setting runs the workflow. Turn the setting on for only one of them.
 
 #### Test a draft
@@ -1416,6 +1414,23 @@ Some blocks have rules of their own:
 
 `blockOptions` works for a block that is in no published workflow. It needs `READ` for the connections that the request names, and options from the Reactor have the access of the caller. If the caller cannot read `workflowId`, or the workflow did not synchronize yet, only the list of callable workflows is missing. A request that names nothing the caller can read needs the right to create documents.
 
+#### Sign in with OAuth2
+
+A connection document of the type `OAUTH2` needs no entry in the settings. `startOAuth` gives the address where a person signs in, and `oauthAttempt` says how the sign-in stands. `startOAuth` needs `READ` and `WRITE` for the connection, and the person must still have both when the provider sends the browser back. `oauthAttempt` needs `READ`.
+
+The connection names its client in one of two ways:
+
+- A client of its own: `client_id` in the config, and a secret with the name `client_secret`.
+- An app of the server: its ID as `oauth_app` in the config. List the app in `workflowOauth.apps`. A sign-in on this computer uses its `desktop` client, and any other one its `web` client or its relay. Everybody who can change a connection document can use these apps, but nobody sees their secrets. List in `tokenHosts` of the app where its secret may go, such as `"tokenHosts": ["oauth2.googleapis.com"]`, or `host:port` for another port than the usual one. The connection document chooses the piece, and some pieces take the host of the provider from the document. So without this list the server refuses the sign-in, and the error names the host. An app without a secret and a relay need no list.
+
+Everybody who can change a connection can also send its own `client_secret` to another provider, as with every other secret of a connection.
+
+`oauth_scopes` in the config replaces the scopes of the piece. After the sign-in the server writes the scopes that the provider granted to `oauth_granted_scopes`, checks the connection and records the result.
+
+The document only has a reference to the token. The value stays in the encrypted store of this server, and each server that runs the workflow needs a sign-in of its own. The server refreshes the token at most 15 minutes before it ends. If that fails, the old token is used until its end, and then the step fails and asks for a new sign-in. A provider that no longer accepts the sign-in also gives the connection the status `ERROR`. The server refreshes only tokens that its own sign-in stored, and not one that somebody wrote with `rotateSecret`.
+
+The addresses of the provider come from the piece and the config of the connection, so the server applies the [address rules of the pieces](#workflow-limits-and-addresses) to them. It connects to no private, loopback or link-local address unless `allowAddresses` has it, and uses plain HTTP only for the addresses in that list. A redirect is an error, and an answer may take 15 seconds and have 1 MiB. The address of a relay comes from the settings of the server, so it can also be a private one with HTTPS.
+
 ### Who may use a workflow
 
 This section is about the workflows of the settings. For the others, read [workflow documents](#run-workflow-documents).
@@ -1434,7 +1449,7 @@ mutation {
 | A token | The catalog of pieces and blocks, and `host`. The lists of runs and triggers are empty. |
 | `READ` | The runs, triggers and samples of the workflow, and its secrets without their values. |
 | `WRITE` | Also start, rerun, cancel and test the workflow, decide its approvals, read the address of its webhook, use its connections and add secrets. |
-| Administrator | Also OAuth sign-in, options that a piece reads from the Reactor, and the `/graphql/workflows` graph. |
+| Administrator | Also the OAuth sign-in of `workflowOauth.connections`, options that a piece reads from the Reactor, and the `/graphql/workflows` graph. |
 
 A grant for the operation `EXECUTE_WORKFLOW` replaces the `WRITE` grants for the actions of the second last row, and `UPDATE_SECRET` does so for secrets. Such a user also needs `READ`.
 
@@ -1552,7 +1567,7 @@ The samples of tests with data of the document go too. A step that is at work fi
 | None | `journalBytes` | 128 MiB of step records of one run. Its loops stop there, and the steps outside loops can use as much again |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
 
-Pieces cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
+Pieces, and the token requests of [connection documents](#sign-in-with-oauth2), cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
 

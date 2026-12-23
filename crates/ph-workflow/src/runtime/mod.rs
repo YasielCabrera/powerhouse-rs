@@ -279,7 +279,6 @@ impl RuntimeGraph {
             "connections" => self.connections(ctx).await?,
             "checkConnection" => self.check_connection(ctx, text(a, "connectionId")?).await?,
             "oauthSignIn" | "oauthRedirectUri" | "oauthAttempt" | "startOAuth" => {
-                ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
                 self.oauth(ctx, field, a).await?
             }
             _ => bail!("unknown workflow runtime field"),
@@ -288,21 +287,47 @@ impl RuntimeGraph {
     async fn oauth(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
         let user = &ctx.user().context(Fault::UNAUTHENTICATED)?.address;
         let oauth = self.engine.oauth.as_ref();
+        // Everybody can have a connection document. The sign-ins of the
+        // settings are for administrators.
+        let documents = self.engine.documents.as_ref();
+        ensure!(documents.is_some() || ctx.is_operator()?, Fault::FORBIDDEN);
         Ok(match field {
             "oauthSignIn" => json!(oauth.map_or("NONE", |o| o.mode(
                 a["appId"].as_str().unwrap_or_default(),
                 a["redirectUri"].as_str()
             ))),
             "oauthRedirectUri" => json!(oauth.map(|o| o.callback_url())),
-            "oauthAttempt" => match oauth {
-                Some(o) => o.view(text(a, "state")?, user).await?,
-                None => Value::Null,
-            },
+            "oauthAttempt" => {
+                let Some(oauth) = oauth else {
+                    return Ok(Value::Null);
+                };
+                let Some(seen) = oauth.view(text(a, "state")?).await? else {
+                    return Ok(Value::Null);
+                };
+                if seen.document {
+                    let docs = documents.context("no workflow documents")?;
+                    docs.connection(&seen.connection, Some(&ctx.subject))
+                        .await?;
+                    return Ok(seen.answer);
+                }
+                ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
+                let known = oauth.connection(&seen.connection).is_some();
+                match known && user.to_lowercase() == seen.actor {
+                    true => seen.answer,
+                    false => Value::Null,
+                }
+            }
             _ => {
                 let o = oauth.context("This host serves no OAuth2 callback")?;
-                let c = o
-                    .connection(text(a, "connectionId")?)
-                    .context("no OAuth connection with this identifier")?;
+                let id = text(a, "connectionId")?;
+                let Some(c) = o.connection(id) else {
+                    ensure!(
+                        documents.is_some(),
+                        "no OAuth connection with this identifier"
+                    );
+                    return self.engine.sign_in(ctx, id, a).await;
+                };
+                ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
                 self.starts(ctx, &c.workflow_id).await?;
                 o.start(c, user, ctx.origin(), a).await?
             }

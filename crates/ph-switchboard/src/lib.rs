@@ -716,21 +716,16 @@ impl Installation {
             if let Some(configure) = workflows {
                 setup = configure(setup, runtime)?;
             }
-            let oauth = match &config.workflow_oauth {
-                Some(settings) => Some(
-                    workflow::oauth::Manager::open(
-                        settings.clone(),
-                        reactor.store().clone(),
-                        vault.clone(),
-                        host.trust.public(),
-                        &config.server.prefix,
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
-            if let Some(manager) = &oauth {
-                setup = setup.oauth(manager.clone());
+            // A connection document can sign in without an app of the server.
+            if config.workflow_oauth.is_some() || config.workflow_documents {
+                let manager = workflow::oauth::Manager::open(
+                    config.workflow_oauth.clone().unwrap_or_default(),
+                    reactor.store().clone(),
+                    vault.clone(),
+                    host.trust.public(),
+                    &config.server.prefix,
+                );
+                setup = setup.oauth(manager.await?);
             }
             let engine = setup.observer(reactor.config().observer.clone()).build()?;
             workflow_engine = Some(engine.clone());
@@ -752,11 +747,9 @@ impl Installation {
                     shutdown: host.shutdown.clone(),
                 },
             )))?;
-            let mut routes = workflow::webhooks(engine.clone());
-            if let Some(manager) = oauth {
-                routes = routes.merge(manager.router());
-            }
-            workflow_routes = Some(routes);
+            let routes = workflow::webhooks(engine.clone());
+            let callback = workflow::oauth::router(engine.clone());
+            workflow_routes = Some(routes.merge(callback));
             builder.mount(Arc::new(engine.clone()))?;
             tasks.push(Arc::new(engine));
         }

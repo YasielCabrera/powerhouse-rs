@@ -93,6 +93,11 @@ async fn workflow_documents_run_only_after_the_setting() -> Result<()> {
     let run = fire(&server, id).await?;
     assert_eq!(run["status"], "SUCCEEDED", "{run}");
     assert_eq!(run["steps"][0]["output"]["value"], "hello", "{run}");
+    // A connection document can sign in without an app in the settings.
+    let callback = ask(&server, "{workflowRuntime{oauthRedirectUri}}", json!({})).await?;
+    let path = callback["workflowRuntime"]["oauthRedirectUri"].as_str();
+    let page = reqwest::get(format!("{}{}", server.url(), path.context("no route")?)).await?;
+    assert_eq!(page.status().as_u16(), 400);
     server.stop().await?;
 
     // An operator can still turn the whole runtime off.

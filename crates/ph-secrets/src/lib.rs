@@ -232,6 +232,18 @@ impl Vault {
         version: u64,
         value: Option<&str>,
     ) -> Result<SecretStat> {
+        self.update_with(reference, owner, version, value, Commit::default())
+            .await
+    }
+    /// The same, together with other changes of the host.
+    pub async fn update_with(
+        &self,
+        reference: &str,
+        owner: Option<&str>,
+        version: u64,
+        value: Option<&str>,
+        mut changes: Commit,
+    ) -> Result<SecretStat> {
         let (row, revision) = self.row(reference).await?;
         let mut stat = row.stat;
         if stat.owner_id.is_none()
@@ -244,7 +256,6 @@ impl Vault {
         }
         ensure!(stat.version == version, "secret changed since it was read");
         stat.replace(owner, value)?;
-        let mut changes = Commit::default();
         self.stage(&mut changes, &stat, revision, value)?;
         self.store.commit(changes).await?;
         Ok(stat)

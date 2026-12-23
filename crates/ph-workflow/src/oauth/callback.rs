@@ -1,4 +1,5 @@
 use super::*;
+use crate::Engine;
 use axum::{
     Router,
     extract::{Query, State},
@@ -12,23 +13,32 @@ pub(super) struct ResponseQuery {
     pub state: String,
     pub code: Option<String>,
     pub error: Option<String>,
+    pub error_description: Option<String>,
     pub iss: Option<String>,
 }
 
-impl Manager {
-    pub fn router(&self) -> Router {
-        Router::new()
-            .route(CALLBACK, get(callback))
-            .with_state(self.clone())
-    }
+/// The route that a provider sends the browser to, if this server has one.
+pub fn router(engine: Engine) -> Router {
+    let route = match engine.oauth {
+        Some(_) => Router::new().route(CALLBACK, get(callback)),
+        None => Router::new(),
+    };
+    route.with_state(engine)
 }
 
 async fn callback(
-    State(manager): State<Manager>,
+    State(engine): State<Engine>,
     query: Result<Query<ResponseQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let outcome = match query {
-        Ok(Query(q)) => manager.complete(q).await.ok(),
+        // The code is good for one exchange, so it goes on without the browser.
+        Ok(Query(q)) => {
+            let done = tokio::spawn(async move {
+                let manager = engine.oauth.clone().context("no OAuth2 callback")?;
+                manager.complete(&engine, q).await
+            });
+            done.await.ok().and_then(Result::ok)
+        }
         Err(_) => None,
     };
     // Do not reflect anything from the provider, including its error text.
