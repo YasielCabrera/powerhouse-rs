@@ -204,6 +204,7 @@ pub trait Action: Send + Sync + 'static {
         input: &Value,
         search: Option<&str>,
         _secret: Option<&Secret>,
+        _editing: Option<&crate::Editing<'_>>,
     ) -> Result<Option<Value>> {
         self.options(property, input, search).await
     }

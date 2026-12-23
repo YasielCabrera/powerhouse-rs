@@ -1391,7 +1391,7 @@ A document does not start in these cases, and the log names the reason:
 
 In the last two cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
 
-**These functions of the graph do not cover the documents yet:** `connections`, `checkConnection` and `startOAuth` know only the connections of the settings, and `blockOptions` cannot use a connection document. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
+**These functions of the graph do not cover the documents yet:** `startOAuth` knows only the connections of the settings. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
 
 If several servers share a PostgreSQL database, the server that writes also runs the workflows. The next one takes over with the same workflows and waiting runs. If a drive synchronizes between servers with separate databases, each of them that has the setting runs the workflow. Turn the setting on for only one of them.
 
@@ -1409,6 +1409,12 @@ Some blocks have rules of their own:
 - A delay, an approval and `waitForWebhook` cannot be tested, because only a run can wait.
 
 `blockResolutions` shows for each block of the draft whether this server has its piece, and which version is the newest here.
+
+#### Check a connection
+
+`connections` also lists the connection documents that the caller can read. `checkConnection` asks the piece whether it accepts the connection, for at most 30 seconds. It needs `READ` and `WRITE` for the connection, because the server writes the result to the document: the status `OK` or `ERROR`, the time, the reason, and the name of the account if the piece gives one. For a connection to the Reactor it checks only the settings. A check never changes a connection with the status `REVOKED`.
+
+`blockOptions` works for a block that is in no published workflow. It needs `READ` for the connections that the request names, and options from the Reactor have the access of the caller. If the caller cannot read `workflowId`, or the workflow did not synchronize yet, only the list of callable workflows is missing. A request that names nothing the caller can read needs the right to create documents.
 
 ### Who may use a workflow
 

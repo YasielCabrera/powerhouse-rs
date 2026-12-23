@@ -49,7 +49,16 @@ const actions = {
   ),
   leak: block(
     "leak",
-    {},
+    {
+      folder: {
+        type: "DROPDOWN",
+        displayName: "Folder",
+        required: false,
+        options: async ({ auth: { props } }) => ({
+          options: [{ label: props.user, value: props.password }],
+        }),
+      },
+    },
     async ({ auth }) => {
       throw new Error("login failed for " + auth.props.password);
     },

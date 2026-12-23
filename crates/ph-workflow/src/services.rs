@@ -57,6 +57,25 @@ pub struct Services<'a> {
     /// Already recorded for this step.
     pub(crate) handed: Mutex<BTreeSet<String>>,
 }
+/// What the options of a block may use while somebody edits a workflow
+/// document. Everything has the access of this person.
+pub struct Editing<'a> {
+    pub(crate) engine: &'a Engine,
+    pub(crate) person: &'a ph_sdk::Subject,
+    /// The Reactor connection of the block.
+    pub(crate) connection: Option<&'a str>,
+    /// The document, if this person can read it.
+    pub(crate) flow: Option<&'a str>,
+}
+#[async_trait]
+impl PieceHost for Editing<'_> {
+    async fn call(&self, method: &str, a: Value) -> Result<Value> {
+        ensure!(method == "flows", "{method} needs a workflow run");
+        let flow = self.flow.context("this workflow is not available")?;
+        let person = Some(self.person);
+        self.engine.callable_flows(flow, person, &a).await
+    }
+}
 fn partition(flow: &str, sandbox: Option<&str>, project: bool) -> Result<String> {
     Ok(match (sandbox, project) {
         (Some(id), project) => format!("test/{}/{project}/", digest(&(flow, id))?),
@@ -434,7 +453,10 @@ impl PieceHost for Services<'_> {
                     .insert(run.id.clone(), (step.path.clone(), value));
                 Value::Null
             }
-            "flows" => self.engine.callable_flows(self, &a).await?,
+            "flows" => {
+                let person = self.person.as_ref();
+                self.engine.callable_flows(self.flow, person, &a).await?
+            }
             "request" => self.engine.host_request(self, &a).await?,
             _ => bail!("unknown workflow service {method}"),
         })

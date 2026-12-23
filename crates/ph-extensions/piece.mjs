@@ -194,20 +194,36 @@ async function runPiece(piece, block, q, args, writable) {
   const value = (await method.call(block, ctx)) ?? null;
   return { value, ...(await controls.settle()) };
 }
-// auth.validate and its label receive the bare values, not the envelope.
+// auth.validate and its label receive the bare values, not the envelope. Only
+// an OAuth2 method gets all of it, because the token is next to the fields.
+function bareAuth(auth) {
+  switch (auth?.type) {
+    case "CUSTOM_AUTH":
+      return auth.props;
+    case "SECRET_TEXT":
+      return auth.secret_text;
+    case "BASIC_AUTH":
+      return { username: auth.username, password: auth.password };
+    default:
+      return auth;
+  }
+}
 async function checkPieceAuth(piece, args) {
   const envelope = pieceAuth(piece, args.credential, args.authProps);
   const method =
     [piece.auth].flat().find((m) => m?.type === envelope?.type) ?? undefined;
-  const auth = envelope?.props ?? envelope?.secret_text ?? envelope;
-  const ctx = { auth, server: unsupported("server") };
+  const ctx = { auth: bareAuth(envelope), server: unsupported("server") };
   if (typeof method?.validate === "function") {
     const result = await method.validate(ctx);
     if (result === false || result?.valid === false)
-      return { ok: false, detail: result?.error ?? "The piece refused it" };
+      return { ok: false, detail: result?.error || undefined };
   }
   let label;
   if (typeof method?.getConnectionIdentifier === "function")
-    label = await method.getConnectionIdentifier(ctx).catch(() => undefined);
+    try {
+      label = await method.getConnectionIdentifier(ctx);
+    } catch {
+      // The connection works. Only its name is missing.
+    }
   return { ok: true, label, checked: typeof method?.validate === "function" };
 }

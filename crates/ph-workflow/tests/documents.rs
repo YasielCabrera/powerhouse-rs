@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "documents/connections.rs"]
+mod connections;
 #[path = "documents/drafts.rs"]
 mod drafts;
 #[allow(dead_code)]

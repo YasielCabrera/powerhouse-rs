@@ -51,7 +51,7 @@ pub use observe::RunCounts;
 pub use pieces::{PieceTrigger, TriggerCall};
 pub use runtime::{RuntimeGraph, RuntimeOptions};
 pub use serde_json::{Value, json};
-pub use services::{File, Files, Services};
+pub use services::{Editing, File, Files, Services};
 use sha2::{Digest, Sha256};
 pub use template::{condition, resolve};
 pub use types::*;

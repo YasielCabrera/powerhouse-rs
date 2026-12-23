@@ -84,6 +84,15 @@ impl Access {
         ensure!(!write || g.write, "workflow has no Reactor write grant");
         Ok(g)
     }
+    /// What the person who edits a workflow document can read. The connection
+    /// has to be one that this person can use.
+    async fn editing(&self, editing: &crate::Editing<'_>) -> Result<RequestContext> {
+        let docs = self.documents.get().context("no workflow documents")?;
+        if let Some(id) = editing.connection {
+            docs.reactor(editing.person, Some(id), false).await?;
+        }
+        Ok(docs.acting_for(editing.person))
+    }
     /// What a block of this workflow may use, and whether it may write. Only
     /// workflow documents have a connection to look at. Without a person, a
     /// block acts for the publisher of the current version.
@@ -174,6 +183,8 @@ pub(crate) struct Block {
     /// A general HTTP request, whose method says whether it only reads.
     request: bool,
 }
+/// The longest time for the check of a connection.
+const CHECK: Duration = Duration::from_secs(30);
 /// The longest time for one attempt of a step.
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The published piece for HTTP requests, and its action that sends one.
@@ -246,9 +257,9 @@ impl Block {
     }
     pub(crate) async fn check_auth(
         &self,
-        secret: &crate::Secret,
+        secret: Option<&crate::Secret>,
     ) -> std::result::Result<Value, Failure> {
-        let context = json!({"credential":secret.expose()});
+        let context = json!({"credential":secret.map(crate::Secret::expose)});
         let arguments =
             json!({"task":"connection","kind":self.kind,"name":self.name,"context":context});
         let Runner::Node(node) = &self.runner else {
@@ -257,10 +268,20 @@ impl Block {
         let reply = node
             .piece(PieceCall {
                 arguments,
+                timeout: Some(CHECK),
                 ..Default::default()
             })
             .await
-            .map_err(|error| Failure::new("WorkerError", error.to_string()))?;
+            .map_err(|error| {
+                let refusal = error.downcast_ref::<ph_api::Refusal>();
+                Failure::new(
+                    "WorkerError",
+                    match refusal.is_some_and(|r| r.code() == "TIMEOUT") {
+                        true => format!("Connection check timed out after {}s", CHECK.as_secs()),
+                        false => error.to_string(),
+                    },
+                )
+            })?;
         if reply["ok"] == false && !reply["error"].is_null() {
             let text = |name: &str| reply["error"][name].as_str().unwrap_or("piece failed");
             return Err(Failure::new(text("name"), text("message")));
@@ -272,7 +293,7 @@ impl Block {
     pub(crate) async fn invoke(
         &self,
         task: &str,
-        mut context: Value,
+        context: Value,
         property: Option<&str>,
         services: Option<&Services<'_>>,
         timeout: Option<Duration>,
@@ -298,15 +319,37 @@ impl Block {
         } else {
             None
         };
+        let host = services.map(|s| s as &dyn ph_extensions::PieceHost);
+        self.send(
+            node,
+            task,
+            context,
+            property,
+            PieceCall {
+                context: ctx.as_ref(),
+                write,
+                host,
+                timeout,
+                process,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    async fn send(
+        &self,
+        node: &Node,
+        task: &str,
+        mut context: Value,
+        property: Option<&str>,
+        call: PieceCall<'_>,
+    ) -> std::result::Result<Reply, Failure> {
         context["version"] = json!(self.version);
+        let timeout = call.timeout;
         let reply = node
             .piece(PieceCall {
                 arguments: json!({"task":task,"kind":self.kind,"name":self.name,"context":context,"property":property}),
-                context: ctx.as_ref(),
-                write,
-                host: services.map(|s| s as &dyn ph_extensions::PieceHost),
-                timeout,
-                process,
+                ..call
             })
             .await
             .map_err(|error| {
@@ -427,17 +470,35 @@ impl Action for Block {
         input: &Value,
         search: Option<&str>,
         secret: Option<&crate::Secret>,
+        editing: Option<&crate::Editing<'_>>,
     ) -> Result<Option<Value>> {
-        if matches!(self.runner, Runner::Rust(_)) {
+        let Runner::Node(node) = &self.runner else {
             return Ok(None);
-        }
+        };
         let context = json!({"workflowId":workflow,"propsValue":input,"searchValue":search,
             "credential":secret.map(crate::Secret::expose)});
+        let reply = match editing {
+            None => {
+                self.invoke("options", context, Some(property), None, None, None)
+                    .await
+            }
+            Some(editing) => {
+                // It never writes, whatever the connection allows.
+                let reactor = match self.declaration() {
+                    Some(_) => Some(self.access.editing(editing).await?),
+                    None => None,
+                };
+                let call = PieceCall {
+                    context: reactor.as_ref(),
+                    host: Some(editing),
+                    ..Default::default()
+                };
+                self.send(node, "options", context, Some(property), call)
+                    .await
+            }
+        };
         let known = secret.map_or_else(Known::default, |secret| secret.known().clone());
-        match self
-            .invoke("options", context, Some(property), None, None, None)
-            .await
-        {
+        match reply {
             Ok(reply) => Ok(Some(known.value(&reply.value))),
             Err(e) => anyhow::bail!("{}", known.text(&e.message)),
         }
@@ -681,6 +742,13 @@ impl crate::Engine {
         self.pieces
             .iter()
             .map(|((name, version), block)| (name.as_str(), version.as_str(), block))
+    }
+    /// A block of the newest installed version of a piece. A connection names
+    /// no version.
+    pub(crate) fn newest(&self, piece: &str) -> Option<&Block> {
+        let versions = self.piece_blocks().filter(|(name, _, _)| *name == piece);
+        let newest = versions.max_by_key(|(_, version, _)| semver::Version::parse(version).ok());
+        newest.map(|(_, _, block)| block)
     }
     pub fn piece_workers(&self) -> impl Iterator<Item = Node> + '_ {
         self.workers.iter().cloned()

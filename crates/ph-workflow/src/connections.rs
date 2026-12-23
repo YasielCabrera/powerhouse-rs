@@ -3,7 +3,9 @@
 //! it was stored for.
 use crate::{Engine, Failure, Result, Secret, Value, json};
 use anyhow::{Context, bail, ensure};
-use ph_sdk::{GLOBAL, Subject, system_models::connection};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ph_sdk::{Action, GLOBAL, Subject, system_models::connection};
+use ph_store::StoreError;
 use std::collections::BTreeMap;
 
 /// The piece of a connector ID, which is `<package>[@version]#<short name>`.
@@ -102,7 +104,133 @@ fn tokens_in(value: &Value, key: &str, found: &mut Vec<String>) {
     }
 }
 
+/// The account of a sign-in, if the provider names a verified address. It is
+/// only shown to people, so nobody has to check the signature of the token.
+fn account(credential: &Secret) -> Option<String> {
+    let shaped: Value = serde_json::from_str(credential.expose()).ok()?;
+    let claims = shaped["data"]["id_token"].as_str()?.split('.').nth(1)?;
+    let claims = URL_SAFE_NO_PAD.decode(claims.trim_end_matches('=')).ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    if claims["email_verified"] == false || claims["email_verified"] == "false" {
+        return None;
+    }
+    text(&claims["email"])
+}
+fn text(value: &Value) -> Option<String> {
+    let text = value.as_str().filter(|text| !text.is_empty());
+    text.map(str::to_owned)
+}
+/// What the check of a connection document found.
+pub(crate) struct Checked {
+    pub ok: bool,
+    pub detail: Option<String>,
+    pub label: Option<String>,
+}
+
 impl Engine {
+    /// Ask the piece whether it accepts the connection, and write the result to
+    /// the document. The caller decides who may do this.
+    pub(crate) async fn check_connection(&self, id: &str) -> Result<Checked> {
+        let docs = self.documents.as_ref().context("no workflow documents")?;
+        let doc = docs.connection(id, None).await?;
+        let (id, state) = (&doc.header.id, &doc.state[GLOBAL]);
+        let before = text(&state["accountLabel"]);
+        let revoked = |state: &Value| {
+            (state["status"] == "REVOKED").then(|| Checked {
+                ok: false,
+                detail: Some("Connection is revoked".into()),
+                label: before.clone(),
+            })
+        };
+        if let Some(revoked) = revoked(state) {
+            return Ok(revoked);
+        }
+        let checked = match self.probe(id, state).await {
+            Ok((detail, label)) => Checked {
+                ok: true,
+                detail,
+                label: label.or_else(|| before.clone()),
+            },
+            Err(error) if error.is::<StoreError>() => return Err(error),
+            Err(error) => Checked {
+                ok: false,
+                detail: Some(error.to_string()),
+                label: before.clone(),
+            },
+        };
+        // The piece took its time, and a result must not undo a revocation.
+        let now = docs.connection(id, None).await?;
+        if let Some(revoked) = revoked(&now.state[GLOBAL]) {
+            return Ok(revoked);
+        }
+        let at = crate::blocks::iso(self.store.now_ms().await?)?;
+        let mut result = json!({"status":if checked.ok{"OK"}else{"ERROR"},"checkedAt":at});
+        if !checked.ok {
+            result["error"] = json!(checked.detail);
+        }
+        let mut actions = vec![Action::new("RECORD_CHECK_RESULT", result)];
+        if checked.label != before {
+            let label = json!({"accountLabel":checked.label});
+            actions.push(Action::new("SET_ACCOUNT_LABEL", label));
+        }
+        docs.write(id, actions).await?;
+        Ok(checked)
+    }
+    /// What there is to say about a connection that works, and its account.
+    async fn probe(&self, id: &str, state: &Value) -> Result<(Option<String>, Option<String>)> {
+        let kind = state["authType"].as_str().unwrap_or_default();
+        if kind == "REACTOR" {
+            let config = connection::reactor_config(&state["config"]);
+            let config = config.map_err(|error| anyhow::anyhow!("{error}"))?;
+            let access = config["access"].as_str().unwrap_or("write");
+            return Ok((Some(format!("Local reactor, {access} access")), None));
+        }
+        let filled = |key: &str| match &state[key] {
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+            _ => false,
+        };
+        ensure!(
+            kind == "NONE" || filled("secretRefs") || filled("config"),
+            "Connection is not configured"
+        );
+        ensure!(
+            kind != "OIDC",
+            "OIDC connections are not supported by the runtime yet"
+        );
+        let piece = piece_of(state["connectorId"].as_str().unwrap_or_default());
+        let block = self.newest(piece);
+        let block =
+            block.with_context(|| format!("This server does not have the piece \"{piece}\""))?;
+        let credential = self.connection_credential(id, state, piece).await?;
+        let known = credential.as_ref().map(|c| c.known().clone());
+        let known = known.unwrap_or_default();
+        let safe = |text: &str| known.text(text);
+        let found = block.check_auth(credential.as_ref()).await;
+        let found = found.map_err(|failure| anyhow::anyhow!("{}", safe(&failure.message)))?;
+        if found["ok"] == false {
+            let detail = found["detail"].as_str();
+            bail!("{}", safe(detail.unwrap_or("Connection check failed")));
+        }
+        let label = text(&found["label"]).map(|label| safe(&label));
+        let label = label.or_else(|| account(credential.as_ref()?));
+        let detail = (found["checked"] != true)
+            .then(|| "piece declares no auth.validate; credentials resolved".into());
+        Ok((detail, label))
+    }
+    /// The credential of a connection document, if this person may read it.
+    pub(crate) async fn document_credential(
+        &self,
+        id: &str,
+        piece: &str,
+        person: Option<&Subject>,
+    ) -> Result<Option<Secret>> {
+        let docs = self.documents.as_ref().context("no workflow documents")?;
+        // The document has to own its secrets, and `id` can be its slug.
+        let doc = docs.connection(id, person).await?;
+        self.connection_credential(&doc.header.id, &doc.state[GLOBAL], piece)
+            .await
+    }
     /// The credential of a step or trigger. In a workflow document it is a
     /// connection document, which the publisher must be able to read. Taking a
     /// trigger down needs no publisher: whoever registered it had this access.
@@ -114,19 +242,18 @@ impl Engine {
         publisher: Option<&Subject>,
     ) -> Result<Option<Secret>, Failure> {
         let unavailable = |message: String| Failure::new("ConnectionUnavailable", message);
-        let Some(docs) = self.documents.as_ref().filter(|docs| docs.covers(flow)) else {
+        if !self
+            .documents
+            .as_ref()
+            .is_some_and(|docs| docs.covers(flow))
+        {
             let secret = self.secrets.resolve(flow, piece, id).await;
             return secret
                 .map(Some)
                 .map_err(|_| unavailable("connection unavailable".into()));
-        };
-        let found = async {
-            // The document has to own its secrets, and `id` can be its slug.
-            let doc = docs.connection(id, publisher).await?;
-            self.connection_credential(&doc.header.id, &doc.state[GLOBAL], piece)
-                .await
-        };
-        found.await.map_err(|error| unavailable(error.to_string()))
+        }
+        let found = self.document_credential(id, piece, publisher).await;
+        found.map_err(|error| unavailable(error.to_string()))
     }
     async fn connection_credential(
         &self,
