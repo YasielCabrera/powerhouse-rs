@@ -590,11 +590,23 @@ impl Runner {
             if backfill {
                 continue;
             }
-            tokio::select! {
-                _=events.recv()=>{},
-                _=self.wake.notified()=>{backfill=self.backlog().await?;},
-                _=crate::pause(Duration::from_secs(2))=>{},
-                _=cancel.cancelled()=>return Ok(()),
+            let tick = crate::pause(Duration::from_secs(2));
+            tokio::pin!(tick);
+            loop {
+                tokio::select! {
+                    _=events.recv()=>{
+                        // One write sends several events, and the last step can
+                        // have delivered them all. A step takes the lease in the
+                        // store, so take it only for something to deliver.
+                        events = events.resubscribe();
+                        if self.backlog().await? {
+                            break;
+                        }
+                    },
+                    _=self.wake.notified()=>{backfill=self.backlog().await?;break;},
+                    _=&mut tick=>break,
+                    _=cancel.cancelled()=>return Ok(()),
+                }
             }
         }
     }
