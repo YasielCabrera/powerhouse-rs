@@ -999,7 +999,7 @@ impl Config {
         );
         // The TypeScript names select a source separately from its address.
         let (rest, graphql) = if rest.is_none() && graphql.is_none() {
-            environment::renown(read)?
+            environment::renown(read, self.node.renown_directory.is_some())?
         } else {
             (rest, graphql)
         };

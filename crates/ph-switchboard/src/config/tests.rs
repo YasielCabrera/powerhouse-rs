@@ -615,3 +615,34 @@ fn settings_of_a_site_do_not_depend_on_who_names_the_archive() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn credential_sources_of_typescript_map_or_name_their_replacement() -> Result<()> {
+    let hosted = json!({"node":{"renownDirectory":{"chainId":1,"accounts":[ADMIN]}}});
+    let folder = Folder::new(json!({}));
+    let own = ("RENOWN_SOURCE", "self");
+    // TypeScript ignores both addresses with this source.
+    let unused = [
+        own,
+        ("RENOWN_URL", "https://renown.example.test"),
+        ("SWITCHBOARD_URL", "https://a.example.test/graphql"),
+    ];
+    for pairs in [&[own][..], &unused] {
+        let (config, _) = folder.load(Some(hosted.clone()), pairs)?;
+        assert!(config.node.renown.is_none() && config.node.renown_directory.is_some());
+    }
+    for (name, value, advice) in [
+        ("RENOWN_SOURCE", "self", "node.renownDirectory"),
+        ("RENOWN_SOURCE", "kept", "identity grant"),
+        ("RENOWN_SOURCE", "local", "asks the remote Renown service"),
+        ("SKIP_CREDENTIAL_VERIFICATION", "true", "identity grant"),
+    ] {
+        let error = environment(&[(name, value)]).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains(advice), "{error}");
+    }
+    // A value that TypeScript would read as `remote` never turns into another source.
+    let local = [("RENOWN_SOURCE", "local")];
+    assert!(folder.load(Some(hosted.clone()), &local).is_err());
+    assert!(environment(&[("SKIP_CREDENTIAL_VERIFICATION", "false")]).is_ok());
+    Ok(())
+}
