@@ -65,6 +65,21 @@ An edit in the `global` or `local` scope continues from the checkpoint in the he
 
 **The records beside the log must not grow with the children of a drive.** A new child adds one `reactor.link` record and its index entries, in the commit that changes the head. The head tells how many entries belong to it, and a read adds them to the document. `get_bare` in the view skips them. Use it when the relationships are not needed, and `edges` or `sources` for those of one document. The first start after an upgrade [converts an older store](operations.md#storage-growth-and-cleanup). A [benchmark](qualification.md#growth-with-the-size-of-a-server) measures this kind of growth.
 
+**The rows of an analytics source must not make a new row or a query slower.** Each row is a record of its own. [The module of the rows](../crates/ph-analytics/src/rows.rs) lists all records:
+
+| Record | Contents |
+| --- | --- |
+| `analytics.rows`, `analytics.spans` | One row. Its key has the time, the source and a number. The spans are rows with an end or a vesting function |
+| `analytics.days` | The sum of the rows of one source, day, metric, unit and set of paths. |
+| `analytics.heads`, `analytics.index` | The next number of a source, and the place of each of its rows for a deletion |
+| `analytics.paths`, `analytics.labels` | The paths that rows used, and their labels. A label counts for its path in all sources |
+
+- A commit changes a row together with its sum and its index entry. A query reads all its ranges from one commit, so it never sees half of a write.
+- A result needs the balance of everything before its start. The query takes it from the sums of the earlier days, and reads single rows only for its own days. A query without a start reads all rows up to its end, because every row can be in a period.
+- Rows share a sum only if all their paths are equal. A processor that puts the number of an operation in a path gets a sum for each row. A query then still reads one record for each earlier row. The TypeScript stores read every earlier row in all cases.
+- A sum adds the values of a day first. So the last digits of a `sum` can differ from an engine that adds one row after another.
+- An earlier version kept all rows of a source in one value. The new version gives each row its own record, some rows in each commit. The commit that moves the last rows of a source deletes the old value. No query reads rows before all sources are done.
+
 A batch is a dependency graph of individual jobs. A job can touch several targets, for example creating a document and linking it to a parent. Do not assume that every sibling in a batch rolls back with a failed job. Check all receipts, including blocked descendants. The [scheduler tests](../crates/ph-reactor/tests/scheduler.rs) and [cross-target tests](../crates/ph-reactor/tests/targets.rs) exercise these cases.
 
 ## Follow a synchronization round

@@ -33,6 +33,15 @@ pub(crate) fn selected(path: &str, select: &str) -> bool {
                 })
         })
 }
+/// What every path that this selects begins with.
+pub(crate) fn fixed(select: &str) -> &str {
+    let select = select.trim_end_matches('/');
+    match select.find(['*', ',']) {
+        // Another name of the list can be in this place.
+        Some(open) => &select[..select[..open].rfind(['/', ':']).map_or(0, |i| i + 1)],
+        None => select,
+    }
+}
 pub(crate) fn reduce(path: &str, lod: usize) -> String {
     let parts = split(path.trim_end_matches('/'), '/');
     parts
@@ -48,4 +57,13 @@ fn escaped_paths() {
     assert_eq!(reduce(r"a\/b/n", 3), r"a\/b/n/*");
     assert!(!selected("ops/data", "op"));
     assert!(selected("ops/team:blue", "ops/*:blue"));
+    for (select, start) in [
+        ("ops/team/", "ops/team"),
+        ("ops/a,b/c", "ops/"),
+        ("a,b", ""),
+        ("ops/a:*", "ops/a:"),
+        (r"a\/b/n\,1", r"a\/b/"),
+    ] {
+        assert_eq!(fixed(select), start);
+    }
 }

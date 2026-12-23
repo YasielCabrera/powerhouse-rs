@@ -97,20 +97,20 @@ async fn postgres_contract() -> Result<()> {
     let copy = PgStore::connect(&url.replace("/postgres?", "/ph_store_copy?")).await?;
     copy.restore(local.export().await?).await?;
     assert_eq!(snapshot, copy.export().await?);
-    sqlx::query("UPDATE ph_store_clock SET version=4")
+    sqlx::query("UPDATE ph_store_clock SET version=5")
         .execute(database.pool())
         .await?;
     assert!(matches!(
         database.commit(Commit::default()).await,
-        Err(StoreError::Schema(4))
+        Err(StoreError::Schema(5))
     ));
     assert!(matches!(
         database.export().await,
-        Err(StoreError::Schema(4))
+        Err(StoreError::Schema(5))
     ));
     assert!(matches!(
         PgStore::connect(&url).await,
-        Err(StoreError::Schema(4))
+        Err(StoreError::Schema(5))
     ));
     copy.close().await;
     local.close().await;

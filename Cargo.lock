@@ -5443,6 +5443,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6328,15 +6329,21 @@ name = "ph-store-pg"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "chrono",
+ "hex",
  "percent-encoding",
+ "ph-analytics",
  "ph-examples",
  "ph-reactor",
+ "ph-sdk",
  "ph-signing",
  "ph-store",
  "ph-store-sqlite",
  "ph-system-models",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "tokio",

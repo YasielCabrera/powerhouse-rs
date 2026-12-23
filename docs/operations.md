@@ -483,6 +483,8 @@ The command converts the old records, deletes expired receipts and gives the fre
 
 **The first start after an upgrade also converts the store** if the earlier version kept the children of a drive inside the record of the drive. This needs no command. It takes longer for a store with many documents, and it continues where it stopped after a crash. Stop every process of the earlier version before you start the new one, also when several servers share one PostgreSQL database.
 
+The same is true for the rows of analytics sources, if analytics is on. The server moves them before it accepts requests. It writes "preparing the stored analytics rows for this version" to the log. Connect does it in the browser before the first use.
+
 **An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` `` or an unsupported schema version. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Give variables to a package

@@ -1,11 +1,12 @@
 //! Measure the work that must not grow with the size of a server: children of
-//! a drive, documents, history, drives of a processor, polls and accounts.
+//! a drive, documents, history, drives of a processor, polls, accounts and analytics rows.
 //! Each case runs on SQLite, over the same calls that a client uses.
 //!
 //!     cargo run --release -p ph-switchboard --example scale -- children 5000
 //!
 //! Without arguments every case runs with the sizes in `docs/qualification.md`.
 use anyhow::{Context, Result, ensure};
+use ph_analytics::{Analytics, Series};
 use ph_api::{Api, Host, Identity, Request, Value, async_trait, json};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_processors::{Commit, Delivery, DriveFactory, FactoryHost, Processor, Runner};
@@ -358,6 +359,54 @@ async fn accounts(count: usize) -> Result<()> {
     Ok(())
 }
 
+/// Analytics rows of one source, with one row for each hour.
+async fn analytics(rows: usize) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(dir.path().join("scale.sqlite")).await?);
+    let reactor = Reactor::builder(registry()?).store(store).build()?;
+    let analytics = Analytics::new(reactor);
+    let hour = |n: usize| -> Result<String> {
+        let start = ph_analytics::parse("2015-01-01")?;
+        Ok((start + chrono::Duration::hours(n as i64)).to_rfc3339())
+    };
+    let row = |source: &str, n: usize| -> Result<Series> {
+        let team = ["dev/web", "dev/mobile", "ops"][n % 3];
+        Ok(Series::single(source, hour(n)?, "Budget", 1.).dimension("team", team))
+    };
+    let start = Instant::now();
+    for first in (0..rows).step_by(5000) {
+        let page = first..rows.min(first + 5000);
+        let page = page.map(|n| row("events", n)).collect::<Result<Vec<_>>>()?;
+        analytics.add_series_values(&page).await?;
+    }
+    let seconds = start.elapsed().as_secs_f64().round();
+    let mut n = rows;
+    let add = median(async || {
+        n += 1;
+        analytics.add_series_values(&[row("events", n)?]).await
+    })
+    .await?;
+    let day = ph_analytics::Filter {
+        start: Some(hour(rows - 24)?),
+        end: Some(hour(rows)?),
+        metrics: vec!["Budget".into()],
+        dimensions: vec![ph_analytics::Selection::new("team", "*", 1)],
+        ..Default::default()
+    };
+    let query = median(async || {
+        let periods = analytics.local_series(&day).await?;
+        let sum: f64 = periods[0].rows.iter().map(|row| row.sum).sum();
+        ensure!(sum == rows as f64, "wrong balance {sum}");
+        Ok(())
+    })
+    .await?;
+    report(
+        json!({"case":"analytics","rows":rows,"secondsToFill":seconds,
+        "msAddOne":add,"msOneDay":query}),
+    );
+    Ok(())
+}
+
 async fn run(case: &str, size: usize) -> Result<()> {
     match case {
         "children" => children(size).await,
@@ -366,6 +415,7 @@ async fn run(case: &str, size: usize) -> Result<()> {
         "processors" => processors(size).await,
         "poll" => poll(size).await,
         "accounts" => accounts(size).await,
+        "analytics" => analytics(size).await,
         _ => anyhow::bail!("unknown case {case}"),
     }
 }
@@ -387,6 +437,7 @@ async fn main() -> Result<()> {
         ("processors", &[20, 200]),
         ("poll", &[100, 1_000]),
         ("accounts", &[0, 2_000]),
+        ("analytics", &[100, 100_000]),
     ] {
         for size in sizes {
             run(case, *size).await?;

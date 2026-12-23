@@ -74,6 +74,17 @@ pub(crate) fn scan(ns: &str, prefix: &str, after: Option<&str>, limit: u32) -> R
     page(0, limit)
 }
 
+pub(crate) fn ranges(ranges: &[crate::Keys<'_>]) -> Result<()> {
+    for range in ranges {
+        field(range.namespace, "namespace", 256)?;
+        field(&range.end, "end of a key range", 2048)?;
+        if !range.start.is_empty() {
+            field(&range.start, "start of a key range", 2048)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn page(cursor: u64, limit: u32) -> Result<()> {
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err(invalid(&format!("limit must be 1..={MAX_PAGE}")));

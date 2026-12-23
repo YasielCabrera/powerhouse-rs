@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
 
 - `get` returns revision zero for a key that has never existed. A deletion increments the revision and leaves a tombstone, so a writer that saw revision zero cannot overwrite a create and delete cycle. JSON `null` remains a live value.
 - `scan` returns live keys in UTF-8 byte order. It treats prefixes literally and starts after the supplied key. Separate pages can observe different commits. Guard a catalog key in the same batch if a decision depends on membership across a range.
+- `visit` gives the entries of several key ranges, all from the same commit, also while somebody writes. It hands over one entry at a time, so the caller decides what it keeps in memory.
 - `stream` starts at an inclusive zero-based physical index. The same operation ID can recur at another index. `document` returns all scopes on one branch. Both `document` and `feed` use an exclusive database ordinal.
 - Ordinals begin at one and follow database commit order. SQLite takes a write lock with `BEGIN IMMEDIATE`. PostgreSQL locks the clock row until commit. Writers serialize within a store. The adapters read and write affected keys and streams in batches.
 - A receipt lists ordinals in append order and revisions in metadata mutation order. A conflict rejects the full batch. Read the changed dependencies before retrying. If the connection breaks during commit, look up the guarded job result before submitting more work.

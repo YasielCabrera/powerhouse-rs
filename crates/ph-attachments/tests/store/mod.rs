@@ -61,6 +61,13 @@ impl Store for TestStore {
         self.rows.fetch_add(rows.len() + 1, Ordering::Relaxed);
         Ok(rows)
     }
+    async fn visit(
+        &self,
+        ranges: &[ph_store::Keys<'_>],
+        each: ph_store::Visitor<'_>,
+    ) -> Stored<()> {
+        self.inner.visit(ranges, each).await
+    }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Stored<Vec<Event>> {
         self.inner.stream(stream, from, limit).await
     }

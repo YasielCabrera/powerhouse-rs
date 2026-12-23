@@ -78,6 +78,7 @@ impl Backend for PgStore {
         include_str!("../migrations/0001_store.sql"),
         include_str!("../migrations/0002_operation_lookup.sql"),
         include_str!("../migrations/0003_links_apart.sql"),
+        include_str!("../migrations/0004_analytics_rows.sql"),
     ];
     fn pool(&self) -> &PgPool {
         &self.pool

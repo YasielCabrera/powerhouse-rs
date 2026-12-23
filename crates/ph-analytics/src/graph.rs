@@ -48,7 +48,9 @@ impl Subgraph for Analytics {
                     serde_json::from_value(Value::Object(args)).map_err(|error| {
                         Fault::BAD_USER_INPUT.because(format!("Invalid filter: {error}"))
                     })?;
-                let rows = self.load(crate::sources::Access::Request(ctx)).await?;
+                let need = filter.need()?;
+                let rows = self.load(crate::sources::Access::Request(ctx), &need);
+                let rows = rows.await?;
                 let multi = r.field == "multiCurrencySeries";
                 let data = tokio::task::spawn_blocking(move || {
                     if multi {

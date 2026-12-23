@@ -8,7 +8,8 @@ use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
-    Commit, Entry, Event, Lease, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
+    Commit, Entry, Event, Keys, Lease, Receipt, Record, Result, Snapshot, Store, StoreError,
+    Stream, Visitor,
 };
 use std::{
     sync::{
@@ -453,6 +454,9 @@ impl Store for GuardedStore {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         self.backend.scan(ns, prefix, after, limit).await
+    }
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        self.backend.visit(ranges, each).await
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.backend.stream(stream, from, limit).await
