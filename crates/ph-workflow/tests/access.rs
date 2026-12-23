@@ -105,8 +105,12 @@ impl Setup {
         );
         let after = json!({"id":"after","key":"after","pieceName":CORE,"pieceVersion":"1","actionName":"assert",
             "config":{"value":"{{steps.get.output.goal}}"}});
+        let fails = json!({"id":"fails","key":"fails","pieceName":CORE,"pieceVersion":"1","actionName":"assert",
+            "config":{"value":""}});
         let renews =
             json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":"renews"});
+        let mut parks = flow("parks", callable.clone(), vec![fails])?;
+        parks.policy = serde_json::from_value(json!({"onFailure":"PARK"}))?;
         for workflow in [
             flow("read", Value::Null, vec![read(), after])?,
             flow(
@@ -121,6 +125,12 @@ impl Setup {
             )?,
             flow("owned", Value::Null, vec![])?,
             flow("plain", Value::Null, vec![])?,
+            flow(
+                "caller",
+                Value::Null,
+                vec![step("call", "call", json!({"flow":"parks"}))],
+            )?,
+            parks,
             flow("renews", renews, vec![])?,
         ] {
             builder = builder.workflow(workflow)?;
@@ -325,6 +335,28 @@ async fn options_of_a_piece_need_a_workflow_that_the_caller_may_start() -> Resul
     }
     assert!(s.call(&s.admin, &options("choose", "")).await.is_ok());
     assert!(s.call(&s.admin, &options("pick", own)).await.is_ok());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_caller_goes_on_when_the_called_workflow_is_parked() -> Result<()> {
+    let s = Setup::start().await?;
+    s.enabled("parks").await?;
+    let poll = r#"mutation{workflowRuntime{pollNow(workflowId:"parks")}}"#;
+    for (event, name) in [("1", None), ("2", Some("WorkflowParked"))] {
+        let run = s.engine.fire("caller", event, json!({})).await?;
+        let run = ended(&s.engine, &run.id).await?;
+        let answer = &run.steps[0].output;
+        assert_eq!(answer["status"], "error", "{:?} {answer}", run.error);
+        let called = s.engine.list(None, 100).await?;
+        let called = called.iter().filter(|r| r.workflow_id == "parks");
+        assert!(name.is_none() || called.clone().any(|r| r.error_name.as_deref() == name));
+        until("the parked workflow", async || {
+            Ok(s.engine.parked().await?.contains("parks").then_some(()))
+        })
+        .await?;
+    }
+    assert_eq!(s.call(&s.admin, poll).await?["pollNow"], false);
     s.stop().await
 }
 

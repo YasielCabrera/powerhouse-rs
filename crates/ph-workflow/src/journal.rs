@@ -20,6 +20,8 @@ pub(crate) const RUNS: &str = "workflow.runs";
 const CLAIMS: &str = "workflow.claims";
 const CANCEL: &str = "workflow.cancel";
 pub(crate) const QUEUE_FULL: &str = "too many runs of this workflow are queued";
+pub(crate) const PARKED: &str = "Skipped: this workflow is PARKED";
+pub(crate) const PARKED_NAME: &str = "WorkflowParked";
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Pool {
@@ -232,7 +234,7 @@ impl Engine {
         ttl: Duration,
         payload: Value,
     ) -> Result<Option<Run>> {
-        let known = Known::For(ttl.as_millis() as u64);
+        let known = Known::For(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
         self.admit_as(id, delivery, payload, None, None, None, known)
             .await
     }
@@ -307,10 +309,7 @@ impl Engine {
             !delivery.trim().is_empty() && delivery.len() <= 2048,
             "missing delivery identifier"
         );
-        ensure!(
-            serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
-            "workflow input too large"
-        );
+        self.limits.admits(&payload, "workflow input")?;
         let flow = self.workflow(id)?;
         let claim = digest(&(id, delivery))?;
         let version = digest(flow)?;
@@ -341,19 +340,25 @@ impl Engine {
                     }
                     Known::For(ttl) => {
                         let stored = self.find(claimed).await?;
-                        if stored.is_some_and(|run| now <= run.fired_at.saturating_add(ttl)) {
+                        // Nothing happened for an event that a parked workflow
+                        // refused, so somebody can send it again later.
+                        let done = |run: Run| {
+                            run.error_name.as_deref() != Some(PARKED_NAME)
+                                && now <= run.fired_at.saturating_add(ttl)
+                        };
+                        if stored.is_some_and(done) {
                             return Ok(None);
                         }
                     }
                 }
             }
             let (revision, mut pool) = self.pool().await?;
-            ensure!(
-                !pool.parked.contains(id) || !automatic(kind),
-                "workflow parked"
-            );
             let queued = pool.pending.iter().filter(|(_, w)| w == id).count();
-            let refused = if policy.concurrency == Concurrency::Singleton
+            // The history shows a firing that was dropped.
+            let parked = pool.parked.contains(id) && automatic(kind);
+            let refused = if parked {
+                Some(PARKED)
+            } else if policy.concurrency == Concurrency::Singleton
                 && (pool.busy(id) > 0 || queued > 0)
             {
                 Some("SINGLETON workflow is busy")
@@ -391,7 +396,7 @@ impl Engine {
                 finished_at: refused.map(|_| now),
                 steps: vec![],
                 error: refused.map(str::to_owned),
-                error_name: None,
+                error_name: parked.then(|| PARKED_NAME.to_owned()),
                 trigger: payload.clone(),
                 test_step: test.as_ref().map(|(s, ..)| s.to_string()),
                 waiting: None,
@@ -419,6 +424,10 @@ impl Engine {
                 }
             }
             Self::note_documents(&mut b, &run_id, inherited.as_ref())?;
+            // A workflow that waits for a refused call has to go on.
+            if let Some((key, callback)) = failure_callback(&run)? {
+                b.put(CALLBACKS, key, callback);
+            }
             b.guard(POOL, "slots", revision)
                 .guard(CLAIMS, &claim, prior.revision)
                 .guard(RUNS, &run_id, 0)
@@ -477,10 +486,7 @@ impl Engine {
                     && waitpoint == waiting.waitpoint_id,
                 "invalid waitpoint"
             );
-            ensure!(
-                serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
-                "resume payload too large"
-            );
+            self.limits.admits(&payload, "resume payload")?;
             // The record and the output of the step show the same time.
             let now = self.store.now_ms().await?;
             let payload = if waiting.kind == WaitKind::Approval {

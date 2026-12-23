@@ -832,7 +832,7 @@ Other limits have their own place:
 | Attachment bytes of one account | `attachments.maxAccountBytes` or `PH_ATTACHMENT_ACCOUNT_MAX_BYTES`. Off (`0`) by default, as in TypeScript. A file counts for the account that stored it first. Above the limit an upload gets status 507 |
 | Attachment bytes of the server | `attachments.maxTotalBytes` or `PH_ATTACHMENT_TOTAL_MAX_BYTES`. Off (`0`) by default, as in TypeScript. Files from peers count too |
 | Attachments without a document | `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS`. Off (`0`) by default. See [Remove unused attachments](#remove-unused-attachments) |
-| Workflow webhook body | `workflowLimits.inputBytes` |
+| Workflow webhook with its body, headers and query | `workflowLimits.inputBytes` |
 | Package route without `maxBodyBytes` | 1 MiB, as in TypeScript. Routes with `body: "stream"` have no limit |
 | Actions in one MCP call | 256 |
 | Size of one job, jobs that wait and the time of a read | [`node.limits`](#job-and-model-limits) |
@@ -1074,7 +1074,9 @@ Each accepted delivery of a workflow webhook starts a run, also when an equal on
 
 The workflow gets all headers with names in lower case, for example `{{trigger.payload.headers.x-github-event}}`. Headers with credentials, such as `authorization`, `cookie` and the signature of the sender, have the value `[redacted]`. The headers that an identity proxy adds with its tokens are left out.
 
-An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run. The run is then `CANCELLED` with the reason. If 1,024 runs of all workflows together wait, the answer is 503 and the sender can repeat the delivery.
+A JSON body that cannot be parsed arrives as text. The headers and the query count against `inputBytes` too. A delivery that is larger with them gets 413.
+
+An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run or the workflow is parked. The run is then `CANCELLED` with the reason. A synchronous webhook answers 409 with this run, or 429 for a full queue. A delivery to a parked workflow does not use up its ID, so the sender can repeat it after `unparkWorkflow`. If 1,024 runs of all workflows together wait, the answer is 503 and the sender can repeat the delivery.
 
 ### Wait for a workflow run
 
@@ -1135,7 +1137,7 @@ A failed step uses the first retry that is set: its own `retry`, then `policy.de
 | --- | --- |
 | `IGNORE` | Nothing. This is the default. |
 | `NOTIFY` | The server log has an error with the workflow, the run and the reason. There is no other notification. |
-| `PARK` | The log has the same error, and the trigger starts no more runs. Runs that it already queued end as `CANCELLED` with `WorkflowParked`. |
+| `PARK` | The log has the same error, and the trigger starts no more runs. Runs that it already queued, and later deliveries of a core webhook, end as `CANCELLED` with `WorkflowParked`. |
 
 You can still start a parked workflow by hand or rerun a run, for example to test a fix. A restart does not end the parked state. A changed definition does. To let the trigger continue without a change, for example after an outage of another service, an administrator calls `unparkWorkflow` at `/graphql/workflows`:
 

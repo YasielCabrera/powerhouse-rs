@@ -267,3 +267,120 @@ async fn an_asynchronous_sender_gets_202_for_a_refused_run() -> Result<()> {
     }
     Ok(())
 }
+
+/// The sender did its part, and the history shows the run.
+#[tokio::test]
+async fn a_parked_workflow_records_what_it_refuses() -> Result<()> {
+    for (mode, expected) in [("async", 202), ("sync", 409)] {
+        let policy = json!({"onFailure":"PARK"});
+        let config = json!({"scheme":"none","responseMode":mode,"dedupeField":"n"});
+        let mut flow = workflow(config, policy)?;
+        flow.definition.steps[0].config = json!({"value":""});
+        let site = Site::open(flow, Limits::default()).await?;
+        let failed = site.engine.run("flow", "webhook/1", json!({})).await?;
+        assert_eq!(failed.status, Status::Failed);
+        assert!(site.engine.parked().await?.contains("flow"));
+        let (status, body) = site.post("", &json!({"n":1})).await?;
+        assert_eq!(status, expected, "{body}");
+        let id = serde_json::from_str::<Value>(&body)?["runId"].clone();
+        let run = site.engine.get(id.as_str().context("run")?).await?;
+        assert_eq!(run.status, Status::Cancelled);
+        assert_eq!(run.error_name.as_deref(), Some("WorkflowParked"));
+        assert_eq!(run.trigger["body"]["n"], 1);
+
+        // The event did nothing yet, so it can come again.
+        site.engine.unpark("flow").await?;
+        if mode == "async" {
+            let (status, body) = site.post("", &json!({"n":1})).await?;
+            assert_eq!(status, 202);
+            assert_eq!(serde_json::from_str::<Value>(&body)?["status"], "PENDING");
+            assert_eq!(site.post("", &json!({"n":1})).await?.0, 200);
+        }
+        site.server.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_body_arrives_as_text() -> Result<()> {
+    let config = json!({"scheme":"none"});
+    let site = Site::open(workflow(config, json!({}))?, Limits::default()).await?;
+    for kind in ["application/json", "application/cloudevents+json"] {
+        let request = site.http.post(&site.url).header("content-type", kind);
+        let answer = request.body("{\"open\":").send().await?;
+        assert_eq!(answer.status(), 202, "{kind}");
+    }
+    let mut kinds = Vec::new();
+    for run in site.runs().await? {
+        assert_eq!(run.trigger["body"], "{\"open\":");
+        kinds.push(run.trigger["headers"]["content-type"].clone());
+    }
+    kinds.sort_by_key(Value::to_string);
+    assert_eq!(kinds, ["application/cloudevents+json", "application/json"]);
+    site.server.stop().await
+}
+
+#[tokio::test]
+async fn numbers_can_be_text_and_fractions() -> Result<()> {
+    let refused = |config: Value| -> Result<bool> {
+        let builder = Builder::new(Arc::new(MemoryStore::default())).secrets(Vault);
+        Ok(builder
+            .workflow(workflow(config, json!({}))?)?
+            .build()
+            .is_err())
+    };
+    for (status, expected) in [
+        (json!("201"), 201),
+        (json!(203.0), 203),
+        (json!(" 2.04e2 "), 204),
+        // TypeScript takes the default for what is no number.
+        (json!(""), 202),
+        (json!("ok"), 202),
+        (json!(null), 202),
+    ] {
+        let config = json!({"scheme":"none","responseStatus":status,"dedupeTtlSeconds":"0.5"});
+        let site = Site::open(workflow(config, json!({}))?, Limits::default()).await?;
+        assert_eq!(site.post("", &json!({})).await?.0, expected, "{status}");
+        site.server.stop().await?;
+    }
+    for status in [json!(201.5), json!("199"), json!(600), json!(-1)] {
+        let config = json!({"scheme":"none","responseStatus":status});
+        assert!(refused(config)?, "{status}");
+    }
+    for ttl in [json!(0), json!("-1"), json!("Infinity")] {
+        let config = json!({"scheme":"none","dedupeTtlSeconds":ttl});
+        assert!(refused(config)?, "{ttl}");
+    }
+    let signed = json!({"scheme":"hmac-timestamped","secretRef":"x","toleranceSeconds":"0.5"});
+    assert!(!refused(signed)?);
+
+    let config = json!({"scheme":"none","dedupeField":"id","dedupeTtlSeconds":"600.5"});
+    let site = Site::open(workflow(config, json!({}))?, Limits::default()).await?;
+    let event = json!({"id":"1"});
+    assert_eq!(site.post("", &event).await?.0, 202);
+    let first = site.runs().await?.remove(0).id;
+    site.age(&first, 590_000).await?;
+    assert_eq!(site.post("", &event).await?.0, 200);
+    site.age(&first, 11_000).await?;
+    assert_eq!(site.post("", &event).await?.0, 202);
+    site.server.stop().await
+}
+
+/// The headers and the query also count, so a body under the limit can be too
+/// large. A sender that got 503 would send it again and again.
+#[tokio::test]
+async fn a_delivery_over_the_limit_gets_413() -> Result<()> {
+    let limits = Limits {
+        input_bytes: 4096,
+        ..Default::default()
+    };
+    let site = Site::open(workflow(json!({"scheme":"none"}), json!({}))?, limits).await?;
+    for (size, expected) in [(3000, 202), (4090, 413), (5000, 413)] {
+        let request = site.http.post(&site.url);
+        let request = request.header("content-type", "text/plain");
+        let answer = request.body("x".repeat(size)).send().await?;
+        assert_eq!(answer.status(), expected, "{size}");
+    }
+    assert_eq!(site.runs().await?.len(), 1);
+    site.server.stop().await
+}

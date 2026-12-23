@@ -423,6 +423,7 @@ impl RuntimeGraph {
                     "error":error,"errorName":step.and_then(|s|s.error_name.as_ref()),"output":step.map(|s|&s.output)})
             }
             "cancelTriggerTest" => json!(e.previews.cancel(id)),
+            "pollNow" if e.parked().await?.contains(id) => json!(false),
             "pollNow" if e.piece_trigger(id).is_some() => {
                 e.poll_now(id).await?;
                 json!(true)

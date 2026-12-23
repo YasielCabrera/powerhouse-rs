@@ -60,6 +60,15 @@ pub(crate) fn body_value(headers: &HeaderMap, body: &[u8]) -> Value {
     }
     json!(text)
 }
+/// A sender can repeat a request that failed, but not one that is too large.
+/// The limit also counts the headers and the query.
+pub(crate) fn refusal(error: &anyhow::Error) -> StatusCode {
+    if error.is::<crate::engine::TooLarge>() {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
 fn reply_json(status: StatusCode, body: &Value) -> Response {
     (
         status,
@@ -258,7 +267,7 @@ impl Request {
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "a resume link could not be used");
-                StatusCode::SERVICE_UNAVAILABLE
+                refusal(&error)
             })
     }
     fn outcome(&self, status: StatusCode, outcome: &str, message: &str) -> Response {

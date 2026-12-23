@@ -189,6 +189,13 @@ impl Engine {
     }
 }
 
+/// A number, or text with a number, as TypeScript reads the forms of its
+/// editor. Every other value counts as absent.
+fn number<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<f64>, D::Error> {
+    let value = Value::deserialize(from)?;
+    let text = || value.as_str()?.trim().parse::<f64>().ok();
+    Ok(value.as_f64().or_else(text).filter(|n| !n.is_nan()))
+}
 /// Shared wire formats for authenticated workflow and package deliveries.
 /// The secret is supplied at verification time and is never serialized.
 #[derive(Deserialize)]
@@ -199,7 +206,8 @@ pub struct WebhookVerification {
     algorithm: Option<String>,
     encoding: Option<String>,
     prefix: Option<String>,
-    tolerance_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "number")]
+    tolerance_seconds: Option<f64>,
 }
 impl WebhookVerification {
     fn validate(&self) -> Result<()> {
@@ -217,6 +225,11 @@ impl WebhookVerification {
                     None | Some("sha1" | "sha256" | "sha512")
                 ),
             "invalid webhook signature format"
+        );
+        ensure!(
+            self.tolerance_seconds
+                .is_none_or(|n| n.is_finite() && n >= 0.),
+            "invalid tolerance of a webhook"
         );
         axum::http::HeaderName::try_from(self.header())?;
         Ok(())
@@ -271,8 +284,8 @@ impl WebhookVerification {
                 let timestamp = times[0].1;
                 let seconds = timestamp.parse::<u64>()?;
                 ensure!(
-                    now.abs_diff(seconds.saturating_mul(1000))
-                        <= self.tolerance_seconds.unwrap_or(300).saturating_mul(1000),
+                    now.abs_diff(seconds.saturating_mul(1000)) as f64
+                        <= self.tolerance_seconds.unwrap_or(300.) * 1000.,
                     "expired webhook"
                 );
                 data.extend_from_slice(seconds.to_string().as_bytes());
@@ -322,13 +335,15 @@ struct Webhook {
 
     methods: Option<Value>,
 
-    response_status: Option<u16>,
+    #[serde(default, deserialize_with = "number")]
+    response_status: Option<f64>,
     response_mode: Option<String>,
     #[serde(default)]
     dedupe_field: Value,
     #[serde(default)]
     challenge_field: Value,
-    dedupe_ttl_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "number")]
+    dedupe_ttl_seconds: Option<f64>,
 }
 impl Webhook {
     fn parse(v: &Value) -> Result<Self> {
@@ -338,14 +353,18 @@ impl Webhook {
             ensure!(!secret.is_empty(), "missing webhook connection");
             h.verification.validate()?;
         }
-        ensure!(h.dedupe_ttl_seconds != Some(0), "invalid webhook interval");
+        ensure!(
+            h.dedupe_ttl_seconds.is_none_or(|n| n.is_finite() && n > 0.),
+            "dedupeTtlSeconds of a webhook must be a positive number"
+        );
         h.dedupe()?;
         h.challenge()?;
         ensure!(
             h.response_mode
                 .as_deref()
                 .is_none_or(|v| matches!(v, "async" | "sync"))
-                && h.response_status.is_none_or(|s| (200..=599).contains(&s)),
+                && h.response_status
+                    .is_none_or(|s| s.fract() == 0. && (200. ..=599.).contains(&s)),
             "invalid webhook response"
         );
         Ok(h)
@@ -504,14 +523,6 @@ async fn receive(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let secret = verified(&engine, &address, &hook, &headers, &body, now).await?;
     let value = crate::http::body_value(&headers, &body);
-    // A body that claims to be JSON, or claims nothing, has to be JSON.
-    let kind = headers.get("content-type").map(|v| v.as_bytes());
-    if value.is_string()
-        && kind.is_none_or(|kind| String::from_utf8_lossy(kind).contains("json"))
-        && serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_err()
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     let invalid = |_| StatusCode::SERVICE_UNAVAILABLE;
     let mut sent = (*ph_api::Headers::with_credentials(&headers)).clone();
     let read = |field: Field| field.read(&sent, &value, &query);
@@ -526,7 +537,8 @@ async fn receive(
     if let Some(secret) = secret {
         secret.scrub(&mut payload);
     }
-    let ttl = Duration::from_secs(hook.dedupe_ttl_seconds.unwrap_or(300));
+    let ttl = hook.dedupe_ttl_seconds.unwrap_or(300.);
+    let ttl = Duration::try_from_secs_f64(ttl).unwrap_or(Duration::MAX);
     let fired = engine.receive(&id, event, ttl, payload.clone()).await;
     if !matches!(fired, Ok(None)) {
         engine.previews.deliver(&id, payload);
@@ -535,14 +547,11 @@ async fn receive(
         Ok(Some(run)) => run,
         // The sender did its part, so it must not try again.
         Ok(None) => return Ok(StatusCode::OK.into_response()),
-        // Refused on purpose. A sender should not treat it as an outage.
-        Err(_) if engine.parked().await.is_ok_and(|p| p.contains(&id)) => {
-            return Err(StatusCode::CONFLICT);
-        }
-        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(error) => return Err(crate::http::refusal(&error)),
     };
     let sync = hook.response_mode.as_deref() == Some("sync");
-    let status = StatusCode::from_u16(hook.response_status.unwrap_or(if sync { 200 } else { 202 }))
+    let usual = if sync { 200. } else { 202. };
+    let status = StatusCode::from_u16(hook.response_status.unwrap_or(usual) as u16)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if sync {
         let run = engine

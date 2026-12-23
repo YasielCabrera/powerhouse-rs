@@ -3,7 +3,7 @@ use crate::{
     Secrets, Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
     blocks::{Core, TIMEOUT},
     digest,
-    journal::{Job, Slot},
+    journal::{Job, PARKED, PARKED_NAME, Slot},
     observe::Leg,
     resolve,
 };
@@ -89,6 +89,22 @@ mod millis {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
         u64::deserialize(from).map(Duration::from_millis)
+    }
+}
+/// This input of a run is larger than [`Limits::input_bytes`].
+#[derive(Debug)]
+pub(crate) struct TooLarge(&'static str);
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} too large", self.0)
+    }
+}
+impl std::error::Error for TooLarge {}
+impl Limits {
+    pub(crate) fn admits(&self, input: &Value, what: &'static str) -> Result<()> {
+        let size = serde_json::to_vec(input)?.len();
+        ensure!(size <= self.input_bytes, TooLarge(what));
+        Ok(())
     }
 }
 impl Default for Limits {
@@ -404,8 +420,7 @@ impl Engine {
             Slot::Taken => {}
             Slot::Busy => return Ok(job.entry.run),
             Slot::Parked => {
-                let reason = "Skipped: this workflow is PARKED";
-                return self.stop_run(job, lease, "WorkflowParked", reason).await;
+                return self.stop_run(job, lease, PARKED_NAME, PARKED).await;
             }
         }
         let previous = if let Some(p) = &job.entry.run.previous {
