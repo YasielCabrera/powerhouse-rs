@@ -653,7 +653,7 @@ if (desktop) {
     play("Desktop Connect and original host lifecycle", "window.mjs");
   }
   if (["darwin", "win32", "linux"].includes(process.platform)) {
-    play("Native command of a desktop window", "window-bridge.mjs");
+    play("Links and downloads of a desktop window", "window-bridge.mjs");
     js(
       "Build React editor",
       "crates/ph-desktop/js/bundle.mjs",

@@ -90,4 +90,7 @@
     follow(url);
     return null;
   };
+  // Each download goes through the save dialog of the host, which also reports
+  // a failure. A page uses a download when there is no picker.
+  delete window.showSaveFilePicker;
 })(__PH_ORIGIN__, __PH_TOKEN__);

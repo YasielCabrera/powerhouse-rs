@@ -128,6 +128,19 @@ A page of the site has one native command, `window.phDesktop.openExternal(url)`.
 
 Sign-in opens the page of Renown in the browser, and the window continues when the person has confirmed there. The account is still there after a restart. To use the account for local documents, the site needs a [`rustRenown` entry](connect.md#bind-an-account-and-trusted-peers), as in a browser.
 
+### Save a download
+
+Each download of the page opens the save dialog of the system, on macOS, Windows and Linux: an exported document, a folder as a ZIP, an attached file or any other link to a file. The dialog suggests the name that the page gives.
+
+- The browser engine writes the file to a private temporary folder first, and the dialog opens when the download is complete. The app shows one dialog at a time.
+- **Cancel** leaves no file.
+- When you select an existing file, the new one takes its place at once. A failed save leaves the earlier file as it was.
+- A message at the bottom of the window gives the reason when a download or a save fails.
+
+The page has no `showSaveFilePicker`, so all systems use this dialog. Connect then exports through a normal download, as in a browser without that function.
+
+On Linux the dialog needs a desktop portal or `zenity`. Without them the app saves nothing, and a message says what is missing.
+
 ## Keep the Powerhouse shell
 
 A TypeScript desktop project may already rely on `app.json` features such as the sign-in page, loading artwork, file associations or signed updates. Add `--tauri` to build that project around the published `ph-desktop-shell` crate. The shell keeps its own windows and sign-in. Rust Switchboard and the Rust browser worker replace the Node services behind it.
@@ -152,6 +165,8 @@ With `signIn` enabled, the shell creates or unlocks the wallet key and stores a 
 To produce updates, add `updates` with a public key and endpoints to `app.json`. Set `TAURI_SIGNING_PRIVATE_KEY`, its password and `PH_DESKTOP_RELEASE_URL`, then pass `--sign-updates`. The output's `updates` directory holds the signed archive and the platform feed. Upload them yourself. The CLI never publishes, and it withholds the signing key from builds without that flag.
 
 On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory and checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and signed updates. The update check uses a disposable key and a loopback feed. It refuses a changed archive, installs a newer version over an older one, restarts the app and reads the same document back. Untested are Windows and Linux builds of this shell.
+
+The published shell, version 0.1.2, does not save downloads on macOS: the system webview cancels a download when the app does not handle it. An export from Connect then gives no file. Use the window of `ph-rs build` when your users export files on macOS.
 
 ### Replace a TypeScript desktop app
 

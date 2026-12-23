@@ -15,6 +15,7 @@ import {
   existsSync,
   appendFileSync,
   mkdirSync,
+  readdirSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -169,9 +170,11 @@ async function verifyConnect(renown, settings) {
   const services = join(root, "services.json");
   writeFileSync(services, JSON.stringify(settings));
   const program = bin("ph-window");
-  const run = (name, action, onEvent) => {
+  const files = join(root, "exports");
+  mkdirSync(files);
+  const run = (name, action, options = {}, ...args) => {
     const file = join(root, name + ".js");
-    writeFileSync(file, script(action));
+    writeFileSync(file, script(action, ...args));
     return runWindow(
       program,
       [
@@ -182,12 +185,13 @@ async function verifyConnect(renown, settings) {
         "--window",
         windowConfig,
         "--data-dir",
-        join(root, "account"),
+        join(root, options.profile ?? "account"),
         "--probe",
         "--probe-script",
         file,
+        ...(options.save ? ["--probe-save", files] : []),
       ],
-      { cwd: root, env, onEvent },
+      { cwd: root, env, onEvent: options.onEvent },
     );
   };
 
@@ -202,9 +206,11 @@ async function verifyConnect(renown, settings) {
       }
       return window.ph.renown.user.address;
     },
-    // The system browser of the person.
-    async ({ opened }) => {
-      assert((await fetch(opened)).ok);
+    {
+      // The system browser of the person.
+      onEvent: async ({ opened }) => {
+        assert((await fetch(opened)).ok);
+      },
     },
   );
   const [page, ...more] = list(signed.events, "opened").map((x) => new URL(x));
@@ -213,44 +219,141 @@ async function verifyConnect(renown, settings) {
   assert.equal(page.searchParams.get("app"), signed.report.did);
   assert.equal(signed.report.result, renown.wallet.address);
 
-  const work = await run("work", async (tools) => {
-    const { click, count, enter, fill, find, until } = tools;
-    const account = window.ph.renown.user?.address;
-    const create = async (name, type) => {
-      await click("button", "Create New Document");
-      await fill('input[placeholder="Document name"]', name);
-      await click("p", "Select document type…");
-      await click("p", type);
-      await click("button", "Create");
-    };
-    await click("button", "Create New Drive");
-    await fill('input[placeholder="Drive name"]', "Research");
-    await click("button", "Create new drive");
-    await click("button", "Add new");
-    await enter('input[placeholder="New Folder"]', "Expedition");
-    await find("a", "Expedition");
-    await create("Rainfall log", "Sprint");
-    await fill('input[aria-label="New task"]', "Record first sample");
-    await click("button", "Add task");
-    const task = await find("span,p,label,li,div", "Record first sample");
-    // A link in the document leaves the window through the browser.
-    const link = document.createElement("a");
-    link.href = "https://example.org/samples?set=1#first";
-    link.textContent = "Samples";
-    task.append(link);
-    link.click();
-    await until(() => count("opened"), "page in the browser");
-    link.remove();
-    return { account };
-  });
+  const text = "Field notes\nSamples #1, #3\n";
+  const work = await run(
+    "work",
+    async (tools, text) => {
+      const { click, count, enter, fill, find, pause, until } = tools;
+      const account = window.ph.renown.user?.address;
+      const create = async (name, type) => {
+        await click("button", "Create New Document");
+        await fill('input[placeholder="Document name"]', name);
+        await click("p", "Select document type…");
+        await click("p", type);
+        await click("button", "Create");
+      };
+      const menu = async (name, action) => {
+        const row = await until(
+          () =>
+            [...document.querySelectorAll("a,div")].findLast(
+              (node) =>
+                node.offsetParent &&
+                node.textContent.includes(name) &&
+                node.querySelector("button"),
+            ),
+          "row " + name,
+        );
+        const button = row.querySelector("button");
+        button.dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, button: 0 }),
+        );
+        button.click();
+        const before = count("saved");
+        await click("[role=menuitem]", action);
+        await until(() => count("saved") > before, action + " " + name);
+      };
+      await click("button", "Create New Drive");
+      await fill('input[placeholder="Drive name"]', "Research");
+      await click("button", "Create new drive");
+      await click("button", "Add new");
+      await enter('input[placeholder="New Folder"]', "Expedition");
+      await find("a", "Expedition");
+      await create("Rainfall log", "Sprint");
+      await fill('input[aria-label="New task"]', "Record first sample");
+      await click("button", "Add task");
+      const task = await find("span,p,label,li,div", "Record first sample");
+      // A link in the document leaves the window through the browser.
+      const link = document.createElement("a");
+      link.href = "https://example.org/samples?set=1#first";
+      link.textContent = "Samples";
+      task.append(link);
+      link.click();
+      await until(() => count("opened"), "page in the browser");
+      link.remove();
+
+      await click("a", "Research");
+      await menu("Expedition", "Download as zip");
+      await click("a", "Expedition");
+      await menu("Rainfall log", "Download");
+      await click("a", "Research");
+      await create("Samples", "Files");
+      const input = await until(
+        () => document.querySelector('input[aria-label="Add a file"]'),
+        "file field",
+      );
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([text], "Blue Hill.txt"));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      const before = count("saved");
+      await click("button", "Download Blue Hill.txt");
+      await until(() => count("saved") > before, "attachment");
+      await pause(200);
+      return { account };
+    },
+    { save: true },
+    text,
+  );
   assert.equal(work.report.result.account, renown.wallet.address);
   assert.equal(work.report.did, signed.report.did);
   assert.deepEqual(list(work.events, "opened"), [
     "https://example.org/samples?set=1#first",
   ]);
   assert.deepEqual(list(work.events, "message"), []);
+  const names = readdirSync(files).sort();
+  assert.deepEqual(names, [
+    "Blue Hill.txt",
+    "Expedition.zip",
+    "Rainfall log.sprint.phd",
+  ]);
+  assert.equal(readFileSync(join(files, "Blue Hill.txt"), "utf8"), text);
+
+  // The native workspace writes the same kind of file.
+  invoke(bin("ph-desktop"), [
+    "--smoke-export",
+    files,
+    "--smoke-test",
+    join(target, "native-export.png"),
+  ]);
+  const archives = ["Rainfall log.sprint.phd", "Desktop beta.sprint.phd"];
+  const imported = await run(
+    "import",
+    async ({ click, fill, find, until }, archives) => {
+      await click("button", "Create New Drive");
+      await fill('input[placeholder="Drive name"]', "Copies");
+      await click("button", "Create new drive");
+      const zone = await find("button", "Create New Document");
+      const transfer = new DataTransfer();
+      for (const { name, data } of archives) {
+        const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+        transfer.items.add(new File([bytes], name));
+      }
+      zone.dispatchEvent(
+        new DragEvent("drop", { bubbles: true, dataTransfer: transfer }),
+      );
+      const { read } = window.ph.reactorClient;
+      return until(async () => {
+        const { results } = await read.find({ type: "lab/sprint" });
+        // A document is listed before all its operations are applied.
+        const found = results.flatMap((doc) => {
+          const task = doc.state.global?.tasks?.at(-1);
+          return task ? [[doc.header.name, task.title]] : [];
+        });
+        return found.length === archives.length && found;
+      }, "imported documents");
+    },
+    { profile: "copies" },
+    archives.map((name) => ({
+      name,
+      data: readFileSync(join(files, name)).toString("base64"),
+    })),
+  );
+  assert.deepEqual(imported.report.result.sort(), [
+    ["Desktop beta", "Verify the release build"],
+    ["Rainfall log", "Record first sample"],
+  ]);
   console.log(
-    "PASS  Renown sign-in through the system browser that survives a restart and a link in a document",
+    "PASS  Renown sign-in through the system browser that survives a restart, a link in a document, saved exports, and imports in a new profile",
   );
 }
 
