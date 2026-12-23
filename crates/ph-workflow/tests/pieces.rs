@@ -404,6 +404,125 @@ async fn polled_items_start_once_and_a_failed_poll_keeps_its_place() -> Result<(
     Ok(())
 }
 
+/// Counts up. A webhook delivery gives its body instead.
+struct Ticker(&'static str);
+#[async_trait]
+impl PieceTrigger for Ticker {
+    fn descriptor(&self) -> Value {
+        json!({"displayName":"Tick","strategy":self.0,"sampleData":{"n":1}})
+    }
+    async fn enable(&self, call: TriggerCall<'_>) -> Result<(), Failure> {
+        let store = |value| call.services.set_value("n", false, Some(value));
+        store(json!(0)).await.map_err(failed)?;
+        let address = call.webhook_url.map(|url| json!(url));
+        let shared = call.services.set_value("address", true, address).await;
+        shared.map_err(failed)
+    }
+    async fn disable(&self, call: TriggerCall<'_>) -> Result<(), Failure> {
+        let gone = Some(json!(call.input["name"]));
+        let shared = call.services.set_value("gone", true, gone).await;
+        shared.map_err(failed)
+    }
+    async fn run(&self, call: TriggerCall<'_>) -> Result<Vec<Value>, Failure> {
+        if let Some(request) = call.payload {
+            return Ok(vec![request["body"].clone()]);
+        }
+        if self.0 == "WEBHOOK" {
+            return Ok(vec![]);
+        }
+        let n = call.services.value("n", false).await.map_err(failed)?;
+        let n = n.and_then(|n| n.as_u64()).unwrap_or_default() + 1;
+        let kept = call.services.set_value("n", false, Some(json!(n))).await;
+        kept.map_err(failed)?;
+        match call.input["crash"].as_str() {
+            Some("yes") => return Err(Failure::new("Down", "provider is down")),
+            Some("panic") => panic!("a mistake of the author"),
+            _ => Ok(vec![json!({"n":n})]),
+        }
+    }
+}
+/// Asks for a hook that only a JavaScript trigger can have.
+struct Unsupported(&'static str);
+#[async_trait]
+impl PieceTrigger for Unsupported {
+    fn descriptor(&self) -> Value {
+        let mut descriptor = json!({});
+        descriptor[self.0] = json!({"cronExpression":"0 0 * * *"});
+        descriptor
+    }
+    async fn run(&self, _call: TriggerCall<'_>) -> Result<Vec<Value>, Failure> {
+        Ok(vec![])
+    }
+}
+fn failed(error: anyhow::Error) -> Failure {
+    Failure::new("Store", error.to_string())
+}
+
+#[tokio::test]
+async fn a_trigger_in_rust_polls_and_gets_deliveries() -> Result<()> {
+    let store = memory();
+    let native = |strategy| {
+        Builder::new(store.clone())
+            .describe(PIECE, "1", json!({"displayName":"Clock"}))?
+            .trigger(PIECE, "1", "tick", Ticker(strategy))
+    };
+    let clock = |config| flow("clock", trigger("tick", config), vec![]);
+    let numbers = async |engine: &Engine| -> Result<Vec<Value>> {
+        let runs = engine.list(None, 100).await?;
+        Ok(runs.iter().map(|run| run.trigger["n"].clone()).collect())
+    };
+    let calm = json!({"name":"calm"});
+    let engine = native("POLLING")?.workflow(clock(calm.clone())?)?.build()?;
+    engine.tick().await?;
+    assert!(numbers(&engine).await?.is_empty(), "enabling is not a poll");
+    engine.poll_now("clock").await?;
+    engine.poll_now("clock").await?;
+    assert_eq!(numbers(&engine).await?, [json!(1), json!(2)]);
+    // A restart goes on, and a new configuration starts over.
+    let engine = native("POLLING")?.workflow(clock(calm)?)?.build()?;
+    engine.poll_now("clock").await?;
+    assert_eq!(numbers(&engine).await?.len(), 3);
+    let crash = clock(json!({"crash":"yes"}))?;
+    let engine = native("POLLING")?.workflow(crash)?.build()?;
+    let error = engine.poll_now("clock").await.unwrap_err();
+    assert!(error.to_string().contains("provider is down"), "{error:#}");
+    assert_eq!(engine.shared_value("gone").await?, Some(json!("calm")));
+    assert_eq!(engine.stored_value("clock", "n").await?, Some(json!(0)));
+
+    // A mistake in the code of one trigger does not stop the other workflows.
+    let broken = flow("broken", trigger("tick", json!({"crash":"panic"})), vec![])?;
+    let engine = native("POLLING")?.workflow(broken)?.build()?;
+    let error = engine.poll_now("broken").await.unwrap_err();
+    assert!(
+        error.to_string().contains("the trigger crashed"),
+        "{error:#}"
+    );
+
+    let hook = clock(json!({"name":"hook"}))?;
+    let (engine, server) = serve(native("WEBHOOK")?.workflow(hook)?).await?;
+    let address = until("the registration", async || {
+        let stored = engine.shared_value("address").await?;
+        Ok(stored.and_then(|v| v.as_str().map(str::to_owned)))
+    })
+    .await?;
+    let http = reqwest::Client::new();
+    let sent = http.post(&address).json(&json!({"n":"sent"})).send();
+    assert_eq!(sent.await?.status(), 200);
+    until("the delivery", async || {
+        let found = numbers(&engine).await?.contains(&json!("sent"));
+        Ok(found.then_some(()))
+    })
+    .await?;
+    server.stop().await?;
+    assert!(native("SOMETIMES").is_err());
+    let add = |hook: &'static str| {
+        let more = Builder::new(store.clone());
+        more.trigger(PIECE, "1", "tick", Unsupported(hook))
+    };
+    assert!(add("renew").is_err() && add("handshake").is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> {
     let store = memory();

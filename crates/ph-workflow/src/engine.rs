@@ -141,6 +141,8 @@ pub struct Engine {
     pub(crate) blocks: Blocks,
     pub(crate) piece_triggers: BTreeMap<(String, String, String), crate::pieces::Block>,
     pub(crate) pieces: BTreeMap<(String, String), crate::pieces::Block>,
+    /// The pieces of the host in Rust, for the editor.
+    pub(crate) described: BTreeMap<(String, String), Value>,
     pub(crate) workers: Vec<ph_extensions::Node>,
     pub(crate) secrets: Arc<dyn Secrets>,
     pub(crate) oauth: Option<crate::oauth::Manager>,
@@ -164,6 +166,7 @@ impl Builder {
             blocks: BTreeMap::new(),
             piece_triggers: BTreeMap::new(),
             pieces: BTreeMap::new(),
+            described: BTreeMap::new(),
             workers: vec![],
             secrets: Arc::new(Environment::default()),
             oauth: None,

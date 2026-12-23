@@ -59,16 +59,23 @@ pub(super) fn installed(engine: &Engine) -> Pieces {
     for (name, version, block) in engine.piece_blocks() {
         pieces.insert((name.into(), version.into()), block.piece().clone());
     }
+    let title = |piece: &str| piece.rsplit('/').next().unwrap_or(piece).to_owned();
+    let empty = |piece: &str| json!({"displayName":title(piece),"actions":[],"triggers":[]});
+    for (key, own) in &engine.described {
+        let known = pieces.entry(key.clone()).or_insert_with(|| empty(&key.0));
+        for (field, value) in own.as_object().into_iter().flatten() {
+            known[field] = value.clone();
+        }
+    }
     // The host can register actions in Rust, and add blocks to a piece.
     let actions = engine.blocks.iter();
     let actions = actions.map(|(key, action)| (key, "actions", action.descriptor()));
     let triggers = engine.piece_triggers.iter();
     let triggers = triggers.map(|(key, trigger)| (key, "triggers", trigger.descriptor.clone()));
     for ((piece, version, name), key, own) in actions.chain(triggers) {
-        let title = piece.rsplit('/').next().unwrap_or(piece);
         let known = pieces
             .entry((piece.clone(), version.clone()))
-            .or_insert_with(|| json!({"displayName":title,"actions":[],"triggers":[]}));
+            .or_insert_with(|| empty(piece));
         if named(&known[key], name).is_some() {
             continue;
         }

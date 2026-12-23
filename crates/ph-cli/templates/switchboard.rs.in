@@ -1,4 +1,4 @@
-use @CRATE@::{models, processors, subgraphs};
+use @CRATE@::{models, pieces, processors, subgraphs};
 use clap::Parser;
 use ph_switchboard::{Builder, Options, dotenv};
 use std::path::Path;
@@ -27,7 +27,8 @@ async fn serve(options: Options) -> anyhow::Result<()> {
     for model in models::all()? {
         builder = builder.model(model)?;
     }
-    let app = processors::install(subgraphs::install(builder)).prepare().await?;
+    let builder = pieces::install(processors::install(subgraphs::install(builder)));
+    let app = builder.prepare().await?;
     if options.check {
         println!("{}", app.status());
         return app.close().await;

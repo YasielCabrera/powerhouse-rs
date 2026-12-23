@@ -1,0 +1,52 @@
+use ph_switchboard::workflow::{
+    Failure, PieceTrigger, TriggerCall, Value, async_trait, json,
+};
+
+pub const NAME: &str = "@FILE@";
+/// The time of the last poll, which the server stores for each workflow.
+const SINCE: &str = "since";
+
+pub struct Block;
+
+#[async_trait]
+impl PieceTrigger for Block {
+    // Each entry of `props` is a field that a person fills in on the trigger.
+    // The server polls each minute, or as pollEverySeconds in the workflow says.
+    fn descriptor(&self) -> Value {
+        json!({
+            "displayName": "@TITLE@",
+            "description": "",
+            "strategy": "POLLING",
+            "props": [],
+            "sampleData": {"since": 0, "until": 60000},
+        })
+    }
+
+    // A person switched the workflow on. Only what comes later starts a run.
+    async fn enable(&self, call: TriggerCall<'_>) -> Result<(), Failure> {
+        keep(&call).await
+    }
+
+    // Each value that this returns starts one run. Replace the example with a
+    // request for what is new in your service since the last poll.
+    async fn run(&self, call: TriggerCall<'_>) -> Result<Vec<Value>, Failure> {
+        let since = call.services.value(SINCE, false).await;
+        let since = since.map_err(|error| Failure::new("Store", error.to_string()))?;
+        keep(&call).await?;
+        Ok(vec![json!({"since": since, "until": call.now_ms})])
+    }
+}
+
+async fn keep(call: &TriggerCall<'_>) -> Result<(), Failure> {
+    let now = Some(json!(call.now_ms));
+    let kept = call.services.set_value(SINCE, false, now).await;
+    kept.map_err(|error| Failure::new("Store", error.to_string()))
+}
+@TEST@
+    engine.poll_now("example").await?;
+    engine.poll_now("example").await?;
+    let runs = engine.list(None, 10).await?;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.trigger["since"].is_u64()));
+    runtime.close().await
+}

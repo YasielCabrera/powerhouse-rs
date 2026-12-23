@@ -1,0 +1,19 @@
+//! Blocks for the steps and triggers of a workflow.
+pub mod actions;
+pub mod triggers;
+use ph_switchboard::workflow::{Builder, Result, json};
+
+/// A saved workflow names the piece, its version and the block. Do not change
+/// them while a workflow uses them.
+pub const NAME: &str = "@PIECE@";
+pub const VERSION: &str = "0.1.0";
+
+pub fn install(setup: Builder) -> Result<Builder> {
+    // The workflow editor shows these texts.
+    let setup = setup.describe(
+        NAME,
+        VERSION,
+        json!({"displayName": "@TITLE@", "description": @DESCRIPTION@}),
+    )?;
+    triggers::install(actions::install(setup)?)
+}

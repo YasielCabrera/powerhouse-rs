@@ -5,6 +5,7 @@ use crate::{names::Name, project, scaffold};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -35,10 +36,36 @@ enum Kind {
     Editor(Target),
     /// Add an editor for Connect, as a Yew component.
     WebEditor(Target),
+    /// Add an app for a drive in Connect, as a Yew component.
+    App {
+        #[command(flatten)]
+        name: Name,
+    },
     /// Add a GraphQL subgraph that reads one of the project's models.
     Subgraph(Target),
     /// Add a processor that keeps one row per document of a model.
     Processor(Target),
+    /// Add a piece: actions and triggers for the workflows of the server.
+    Piece {
+        #[command(flatten)]
+        name: Name,
+        /// What a workflow calls the piece. Defaults to @PROJECT/piece-NAME.
+        #[arg(long)]
+        id: Option<String>,
+        /// One line about the service that the piece connects to.
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Add an action to a piece.
+    PieceAction(Part),
+    /// Add a trigger to a piece.
+    PieceTrigger {
+        #[command(flatten)]
+        part: Part,
+        /// Ask for news, or get requests from the service.
+        #[arg(long, value_enum, default_value_t)]
+        strategy: Strategy,
+    },
     /// Refresh the indexes after removing or renaming a module by hand.
     Index,
 }
@@ -51,8 +78,24 @@ struct Target {
     model: Option<String>,
 }
 
-/// Names whose type would collide with one the generated modules import.
-const IMPORTED: [&str; 14] = [
+#[derive(clap::Args)]
+struct Part {
+    #[command(flatten)]
+    name: Name,
+    /// The module in src/pieces. Optional in a project with one piece.
+    #[arg(short, long)]
+    piece: Option<String>,
+}
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+enum Strategy {
+    #[default]
+    Polling,
+    Webhook,
+}
+
+/// Names whose type or module would collide with one that the generated modules
+/// and their indexes use.
+const IMPORTED: [&str; 18] = [
     "async-trait",
     "document",
     "domain-error",
@@ -61,6 +104,10 @@ const IMPORTED: [&str; 14] = [
     "model",
     "model-builder",
     "model-type",
+    "ph-desktop",
+    "ph-model",
+    "ph-switchboard",
+    "ph-web",
     "projection",
     "request-context",
     "result",
@@ -71,20 +118,30 @@ const IMPORTED: [&str; 14] = [
 
 impl Directory {
     fn module(&self) -> &str {
-        self.path.rsplit('/').next().unwrap_or(self.path)
+        self.path.rsplit('/').next().unwrap_or(&self.path)
     }
-    /// The crate root that declares the module.
+    /// The file that declares the module: a crate root, or the one of a piece.
     fn library(&self, root: &Path) -> PathBuf {
-        root.join(self.path).with_file_name("lib.rs")
+        let name = match self.path.starts_with(PIECES) && self.path != PIECES {
+            true => "mod.rs",
+            false => "lib.rs",
+        };
+        root.join(&*self.path).with_file_name(name)
     }
 }
 struct Directory {
-    path: &'static str,
-    render: fn(&[String]) -> String,
+    path: Cow<'static, str>,
+    render: Render,
 }
-const DIRECTORIES: [Directory; 5] = [
+/// Writes the body of an index from the names of its modules.
+type Render = fn(&[String]) -> String;
+const PIECES: &str = "src/pieces";
+const fn at(path: &'static str) -> Cow<'static, str> {
+    Cow::Borrowed(path)
+}
+const DIRECTORIES: [Directory; 6] = [
     Directory {
-        path: "src/models",
+        path: at("src/models"),
         render: |modules| {
             let models = list(modules, |m| format!("{m}::model()?"));
             format!(
@@ -93,7 +150,7 @@ const DIRECTORIES: [Directory; 5] = [
         },
     },
     Directory {
-        path: "src/editors",
+        path: at("src/editors"),
         render: |modules| {
             let calls = calls(modules, |m| format!("        .editor({m}::editor)"));
             format!(
@@ -102,7 +159,7 @@ const DIRECTORIES: [Directory; 5] = [
         },
     },
     Directory {
-        path: "web/src/editors",
+        path: at("web/src/editors"),
         render: |modules| {
             if modules.is_empty() {
                 return String::new();
@@ -114,7 +171,7 @@ const DIRECTORIES: [Directory; 5] = [
         },
     },
     Directory {
-        path: "src/subgraphs",
+        path: at("src/subgraphs"),
         render: |modules| {
             let calls = calls(modules, |m| format!("        .graph({m}::graph())"));
             format!(
@@ -123,23 +180,78 @@ const DIRECTORIES: [Directory; 5] = [
         },
     },
     Directory {
-        path: "src/processors",
+        path: at("src/processors"),
         render: |modules| {
             let signature =
                 "pub fn install(builder: ph_switchboard::Builder) -> ph_switchboard::Builder {\n";
             if modules.is_empty() {
                 return format!("{signature}    builder\n}}\n");
             }
-            let calls = modules
-                .iter()
-                .map(|m| format!("        services.processor({m}::processor(runtime)?);\n"))
-                .collect::<String>();
+            let calls = lines(modules, |m| {
+                format!("        services.processor({m}::processor(runtime)?);\n")
+            });
             format!(
                 "{signature}    builder.setup(|runtime, services| {{\n{calls}        Ok(())\n    }})\n}}\n"
             )
         },
     },
+    Directory {
+        path: at(PIECES),
+        render: |modules| {
+            let signature =
+                "pub fn install(builder: ph_switchboard::Builder) -> ph_switchboard::Builder {\n";
+            if modules.is_empty() {
+                return format!("{signature}    builder\n}}\n");
+            }
+            let calls = lines(modules, |m| {
+                format!("        let setup = {m}::install(setup)?;\n")
+            });
+            format!(
+                "/// A builder has one set of workflow blocks. To add others, call\n/// `workflows` yourself and install each piece there.\n{signature}    builder.workflows(|setup, _| {{\n{calls}        Ok(setup)\n    }})\n}}\n"
+            )
+        },
+    },
 ];
+/// The blocks of one piece, in the two directories beside its own file.
+fn blocks(modules: &[String], method: &str) -> String {
+    let names = if modules.is_empty() {
+        ""
+    } else {
+        "use super::{NAME, VERSION};\n"
+    };
+    let calls = lines(modules, |m| {
+        format!("    let setup = setup.{method}(NAME, VERSION, {m}::NAME, {m}::Block)?;\n")
+    });
+    format!(
+        "{names}use ph_switchboard::workflow::{{Builder, Result}};\n\npub fn install(setup: Builder) -> Result<Builder> {{\n{calls}    Ok(setup)\n}}\n"
+    )
+}
+/// Every indexed directory of a project. `new` is a piece that comes next.
+fn directories(root: &Path, new: Option<&str>) -> Result<Vec<Directory>> {
+    let mut all = Vec::from(DIRECTORIES);
+    let mut pieces = modules(&root.join(PIECES))?;
+    pieces.extend(new.map(str::to_owned));
+    for piece in pieces {
+        let blocks: [(&str, Render); 2] = [
+            ("actions", |modules| blocks(modules, "action")),
+            ("triggers", |modules| blocks(modules, "trigger")),
+        ];
+        for (kind, render) in blocks {
+            let path = format!("{PIECES}/{piece}/{kind}");
+            let created = new == Some(&piece);
+            if created || root.join(&path).is_dir() {
+                all.push(Directory {
+                    path: path.into(),
+                    render,
+                });
+            }
+        }
+    }
+    Ok(all)
+}
+fn lines(modules: &[String], item: impl Fn(&str) -> String) -> String {
+    modules.iter().map(|m| item(m)).collect()
+}
 fn list(modules: &[String], item: impl Fn(&str) -> String) -> String {
     modules
         .iter()
@@ -157,10 +269,17 @@ impl Generate {
         let (package, _) = project::package(&root, false)?;
         let package = package["name"].as_str().context("missing package name")?;
         let target = |directory, target: &Target, source| {
-            let model = select(&root, target.model.as_deref())?;
+            let model = select(&root, &MODEL, target.model.as_deref())?;
             let vars = [("@MODEL@", model)];
             files(&root, package, directory, target.name.get(), source, &vars)
         };
+        let block = |part: &Part, kind: &str, source: &str| {
+            let piece = select(&root, &PIECE, part.piece.as_deref())?;
+            let directory = format!("{PIECES}/{piece}/{kind}");
+            files(&root, package, &directory, part.name.get(), source, &[])
+        };
+        let mut piece = None;
+        let mut next = Vec::new();
         let created = match &self.kind {
             Kind::DocumentModel {
                 name,
@@ -213,6 +332,75 @@ impl Generate {
                 input,
                 include_str!("../templates/generate/processor.rs.in"),
             )?,
+            Kind::App { name } => files(
+                &root,
+                package,
+                "web/src/editors",
+                name.get(),
+                include_str!("../templates/generate/app.rs.in"),
+                &[],
+            )?,
+            Kind::Piece {
+                name,
+                id,
+                description,
+            } => {
+                let name = name.get();
+                let id = id.clone();
+                let id = id.unwrap_or_else(|| format!("@{package}/piece-{name}"));
+                ensure!(
+                    id.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"@/-_.".contains(&b))
+                        && id.bytes().any(|b| b.is_ascii_alphanumeric()),
+                    "use a piece id such as @team/piece-crm"
+                );
+                ensure!(
+                    id != ph_switchboard::workflow::CORE,
+                    "{id} is the piece of the server. Use an id of your own"
+                );
+                let module = name.replace('-', "_");
+                let mut created = files(
+                    &root,
+                    package,
+                    PIECES,
+                    name,
+                    include_str!("../templates/generate/piece.rs.in"),
+                    &[
+                        ("@PIECE@", id),
+                        ("@DESCRIPTION@", format!("{description:?}")),
+                    ],
+                )?;
+                ensure!(
+                    !created[0].0.try_exists()?,
+                    "{} already exists",
+                    created[0].0.display()
+                );
+                created[0].0 = root.join(PIECES).join(&module).join("mod.rs");
+                next.push(format!(
+                    "ph-rs generate piece-action NAME --piece {name}, or piece-trigger"
+                ));
+                next.push(
+                    "name an administrator in the settings of the server, because workflows need one".into(),
+                );
+                piece = Some(module);
+                created
+            }
+            Kind::PieceAction(part) => block(
+                part,
+                "actions",
+                include_str!("../templates/generate/piece-action.rs.in"),
+            )?,
+            Kind::PieceTrigger { part, strategy } => {
+                let source = match strategy {
+                    Strategy::Polling => include_str!("../templates/generate/piece-polling.rs.in"),
+                    Strategy::Webhook => include_str!("../templates/generate/piece-webhook.rs.in"),
+                };
+                if matches!(strategy, Strategy::Webhook) {
+                    next.push("set server.publicUrl, or PH_SWITCHBOARD_PUBLIC_URL, to the address that the service can reach. Without it, the trigger does not start".into());
+                }
+                let test = include_str!("../templates/generate/piece-trigger-test.rs.in");
+                block(part, "triggers", &source.replace("@TEST@\n", test))?
+            }
             Kind::Index => Vec::new(),
         };
         // Check every destination first, so a refusal leaves no partial module.
@@ -220,12 +408,16 @@ impl Generate {
             ensure!(!path.try_exists()?, "{} already exists", path.display());
         }
         let mut pending = Vec::new();
-        for directory in &DIRECTORIES {
-            let dir = root.join(directory.path);
+        for directory in directories(&root, piece.as_deref())? {
+            let dir = root.join(&*directory.path);
             let used = created.iter().any(|(path, _)| path.starts_with(&dir));
             if dir.is_dir() || used {
                 check(&dir.join("mod.rs"))?;
                 let library = directory.library(&root);
+                if created.iter().any(|(path, _)| *path == library) {
+                    pending.push((directory, None));
+                    continue;
+                }
                 let shown = library.strip_prefix(&root).unwrap_or(&library).display();
                 let source = fs::read_to_string(&library)
                     .with_context(|| format!("ph-rs generate needs a library in {shown}"))?;
@@ -236,8 +428,11 @@ impl Generate {
                 );
                 let declared = declares(&source, directory.module());
                 let hint = (!declared).then(|| {
-                    let install = match directory.path {
+                    let install = match &*directory.path {
                         "web/src/editors" => "",
+                        PIECES => {
+                            " and install its index in your server: `pieces::install(builder)`"
+                        }
                         _ => " and install its index in your binaries",
                     };
                     format!("add `pub mod {};` to {shown}{install}", directory.module())
@@ -249,9 +444,8 @@ impl Generate {
             fs::create_dir_all(path.parent().context("no parent folder")?)?;
             fs::File::create_new(path)?.write_all(source.as_bytes())?;
         }
-        let mut next = Vec::new();
         for (directory, hint) in pending {
-            index(&root, directory)?;
+            index(&root, &directory)?;
             next.extend(hint);
         }
         if !created.is_empty() {
@@ -268,7 +462,7 @@ impl Generate {
 /// Write the first index of a new project.
 pub fn initialize(root: &Path) -> Result<()> {
     for directory in &DIRECTORIES {
-        fs::create_dir_all(root.join(directory.path))?;
+        fs::create_dir_all(root.join(&*directory.path))?;
         index(root, directory)?;
     }
     Ok(())
@@ -327,14 +521,20 @@ fn modules(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn select(root: &Path, requested: Option<&str>) -> Result<String> {
-    let models = modules(&root.join("src/models"))?;
+/// What a new module belongs to: the directory, the option and the command.
+struct Owner(&'static str, &'static str, &'static str);
+const MODEL: Owner = Owner("src/models", "model", "document-model");
+const PIECE: Owner = Owner(PIECES, "piece", "piece");
+
+fn select(root: &Path, owner: &Owner, requested: Option<&str>) -> Result<String> {
+    let Owner(directory, option, command) = owner;
+    let known = modules(&root.join(directory))?;
     let requested = requested.map(|name| name.replace('-', "_"));
-    match (requested, models.as_slice()) {
-        (Some(name), _) if models.contains(&name) => Ok(name),
+    match (requested, known.as_slice()) {
+        (Some(name), _) if known.contains(&name) => Ok(name),
         (None, [only]) => Ok(only.clone()),
-        (_, []) => bail!("add a model first with `ph-rs generate document-model NAME`"),
-        _ => bail!("choose --model from {}", models.join(", ")),
+        (_, []) => bail!("add a {option} first with `ph-rs generate {command} NAME`"),
+        _ => bail!("choose --{option} from {}", known.join(", ")),
     }
 }
 
@@ -351,7 +551,7 @@ fn check(path: &Path) -> Result<()> {
 }
 
 fn index(root: &Path, directory: &Directory) -> Result<()> {
-    let dir = root.join(directory.path);
+    let dir = root.join(&*directory.path);
     let modules = modules(&dir)?;
     let mut source = MARKER.to_owned();
     for name in &modules {
@@ -359,6 +559,7 @@ fn index(root: &Path, directory: &Directory) -> Result<()> {
     }
     source.push('\n');
     source.push_str(&(directory.render)(&modules));
+    fs::create_dir_all(&dir)?;
     fs::write(dir.join("mod.rs"), scaffold::format(source))?;
     Ok(())
 }
@@ -434,6 +635,16 @@ mod tests {
         assert!(index.contains("note::ID") && index.contains("reader::ID"));
         let reader = fs::read_to_string(web.join("reader.rs"))?;
         assert!(reader.contains("team_notes::models::note::TYPE"));
+        // An app opens drives, and needs no model.
+        run(
+            &project,
+            Kind::App {
+                name: "overview".into(),
+            },
+        )?;
+        let index = fs::read_to_string(web.join("mod.rs"))?;
+        assert!(index.contains("overview::TYPE"));
+        assert!(fs::read_to_string(web.join("overview.rs"))?.contains("ph_web::DRIVE"));
         // The tracker exports its editor from lib.rs.
         let tracker = dir.path().join("team-board");
         scaffold::create(&tracker, None, Template::Tracker)?;
@@ -447,6 +658,60 @@ mod tests {
                 .contains("exports its editors itself")
         );
         assert!(!tracker.join("web/src/editors").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_piece_installs_its_blocks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("team-notes");
+        scaffold::create(&project, None, Template::Notes)?;
+        let read = |path: &str| fs::read_to_string(project.join("src/pieces").join(path));
+        assert!(read("mod.rs")?.contains("    builder\n"));
+        let part = |name: &str, piece: Option<&str>| Part {
+            name: name.into(),
+            piece: piece.map(Into::into),
+        };
+        let action = |name, piece| Kind::PieceAction(part(name, piece));
+        let refused = run(&project, action("send", None)).unwrap_err();
+        assert!(refused.to_string().contains("ph-rs generate piece NAME"));
+        let piece = |name: &str, id: Option<&str>| Kind::Piece {
+            name: name.into(),
+            id: id.map(Into::into),
+            description: "The \"old\" desk".into(),
+        };
+        run(&project, piece("help-desk", None))?;
+        let source = read("help_desk/mod.rs")?;
+        assert!(source.contains("\"@team-notes/piece-help-desk\""));
+        assert!(source.contains(r#""The \"old\" desk""#));
+        assert!(read("mod.rs")?.contains("help_desk::install(setup)?"));
+        run(&project, action("send", None))?;
+        let trigger = Kind::PieceTrigger {
+            part: part("answered", Some("help-desk")),
+            strategy: Strategy::Webhook,
+        };
+        run(&project, trigger)?;
+        assert!(read("help_desk/triggers/answered.rs")?.contains("\"WEBHOOK\""));
+        let index = read("help_desk/actions/mod.rs")?;
+        assert!(index.contains("send::NAME, send::Block"), "{index}");
+        // Its own file is not an index, so the generator leaves it alone.
+        fs::write(
+            project.join("src/pieces/help_desk/mod.rs"),
+            source.clone() + "// mine\n",
+        )?;
+        assert!(run(&project, piece("help-desk", None)).is_err());
+        for id in ["bad \"id", ph_switchboard::workflow::CORE] {
+            assert!(run(&project, piece("mail", Some(id))).is_err(), "{id}");
+        }
+        assert!(run(&project, piece("ph-switchboard", None)).is_err());
+        run(&project, piece("mail", Some("@acme/piece-mail")))?;
+        assert!(read("mail/mod.rs")?.contains("\"@acme/piece-mail\""));
+        assert!(read("help_desk/mod.rs")?.ends_with("// mine\n"));
+        let refused = run(&project, action("sent", None)).unwrap_err();
+        assert!(refused.to_string().contains("--piece from help_desk, mail"));
+        fs::remove_file(project.join("src/pieces/help_desk/actions/send.rs"))?;
+        run(&project, Kind::Index)?;
+        assert!(!read("help_desk/actions/mod.rs")?.contains("send"));
         Ok(())
     }
 
