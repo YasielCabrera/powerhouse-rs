@@ -1460,9 +1460,9 @@ An `approval` step waits for a decision with `resolveWaitpoint`. Everyone with `
 
 An approver also needs `WRITE`. If the setting has a value but gives no address, for example because the expression is empty, the step fails. If such a step waits since an earlier version, nobody can decide it, so cancel the run. `reasonRequiredOn` is `none`, `reject` or `both`, and any other value counts as `none`.
 
-### Conditions and dates
+### Conditions, dates and loops
 
-The `branch`, `router` and `assert` steps give the results and errors of TypeScript:
+The `branch`, `router`, `assert` and `loop` steps give the results and errors of TypeScript:
 
 - `EXISTS` and `DOES_NOT_EXIST` accept a value that is missing, for example `{{trigger.payload.reviewer}}` of a payload without a reviewer. With every other operator a missing value fails the step.
 - A value of the wrong type fails the step. The text `"7"` is a number for the `NUMBER` operators, and `"yes"` is not true or false.
@@ -1483,7 +1483,11 @@ A step can read the steps that ran before it:
 
 To accept a missing value, give another one with `{{steps.other.output || "none"}}`, or write `{{steps.other.output?}}` for `null`.
 
-A run that started before the upgrade goes on with these rules. A condition or a missing value can therefore have another result than before.
+A loop runs its steps once for each item. Each item starts without the outputs of the item before. After the loop, `{{steps.loop.output.iterations}}` has the outputs of the items, and the steps after the loop can also read the steps of the last item. The list ends at 240 KiB, and then `iterationsTruncated` is `true`. The history of the run has every step.
+
+A loop has no fixed number of items, but the list must fit in 1 MiB, like every other input of a step. A run stops its loops when it reaches `maxSteps` or `journalBytes` of the [limits](#workflow-limits-and-addresses). The outermost loop then fails with the error name `RunLimitExceeded` and a text with the item where it stopped. The run goes on at the `error` branch of this loop, and fails without one. Split a longer list into several runs. A delay or an approval in the body reads the history of the run again each time that it ends, so a loop with many of them takes longer with each item.
+
+An answer of GraphQL does not have every step of a long loop. `run`, `fire`, `rerun` and `workflowRun` show the first 1,000 steps of loop bodies, and also the last step that failed. `iterationsTotal` is the number of all when there are more. The lists of runs show only the steps outside loops, the last 100 waits of each run and, in the `workflowRuntime` graph, the steps of the last item. One answer has at most 64 MiB of payloads, inputs, outputs and errors. A longer value that no longer fits is replaced with the mark that TypeScript uses for values that are too large, and an error is cut.
 
 ### Workflow limits and addresses
 
@@ -1499,6 +1503,8 @@ A run that started before the upgrade goes on with these rules. A condition or a
 | `PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS` | `webhookTimeoutMs` | 30 seconds |
 | `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workerMemoryMb` | [`extensionLimits.workerMemoryMb`](#limit-the-code-of-packages) |
 | `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `allowAddresses` | None |
+| None | `maxSteps` | 100,000 step records of one run. Its loops stop there |
+| None | `journalBytes` | 128 MiB of step records of one run. Its loops stop there, and the steps outside loops can use as much again |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
 
 Pieces cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
@@ -1522,6 +1528,18 @@ The workflow gets all headers with names in lower case, for example `{{trigger.p
 A JSON body that cannot be parsed arrives as text. The headers and the query count against `inputBytes` too. A delivery that is larger with them gets 413.
 
 An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run or the workflow is parked. The run is then `CANCELLED` with the reason. A synchronous webhook answers 409 with this run, or 429 for a full queue. A delivery to a parked workflow does not use up its ID, so the sender can repeat it after `unparkWorkflow`. If 1,024 runs of all workflows together wait, the answer is 503 and the sender can repeat the delivery.
+
+### Upgrade a server with workflow runs
+
+Earlier versions stored a run with all its steps in one row. This version stores each step in a row of its own, and converts a run when it next changes. Runs that ended stay as they are and can be read. A run that waits or is in the middle of its steps goes on after the upgrade, and from then on follows the rules above. A condition or a missing value can therefore have another result than before the upgrade.
+
+If a server of an earlier version uses the same PostgreSQL database during the upgrade:
+
+- The new server reads and continues the runs of the earlier one.
+- The earlier server cannot read a run that the new one started or changed. It does not execute, change or delete such a run. Its answers that contain the run, including its lists of runs, are errors, and it may not accept decisions about other runs. Its scheduler logs a warning and tries again.
+- A run that the earlier server is executing stays with it until it pauses, ends or loses its lease.
+
+So stop the earlier servers soon. A return to the earlier version has the same effect: it cannot read the runs that this version stored.
 
 ### Wait for a workflow run
 

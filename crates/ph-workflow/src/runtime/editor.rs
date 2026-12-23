@@ -70,13 +70,12 @@ impl Engine {
     pub(super) fn live(&self, mut run: Run) -> Run {
         let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((path, value)) = progress.get(&run.id)
-            && let Some(step) = run
+            && let Some(index) = run
                 .steps
-                .iter_mut()
-                .rev()
-                .find(|s| &s.path == path && s.status == crate::StepStatus::Running)
+                .iter()
+                .rposition(|s| &s.path == path && s.status == crate::StepStatus::Running)
         {
-            step.output = value.clone();
+            run.steps.change(index).output = value.clone();
         }
         run
     }
@@ -436,7 +435,8 @@ impl RuntimeGraph {
                 let mut run = self.wait(&run.id).await?;
                 if !self.sees_data(ctx, &run, &mut known).await? {
                     run.error = Some(runs::HIDDEN.into());
-                    for step in &mut run.steps {
+                    for index in 0..run.steps.len() {
+                        let step = run.steps.change(index);
                         step.output = Value::Null;
                         step.error_name = None;
                     }

@@ -107,6 +107,7 @@ impl Waitpoint {
         Ok(Self {
             step_id: step.step_id.clone(),
             step_path: step.path.clone(),
+            step_index: None,
             kind,
             waitpoint_id: uuid::Uuid::new_v4().to_string(),
             resume_at,
@@ -119,28 +120,32 @@ impl Waitpoint {
         })
     }
     /// What a run says that this wait ended without an answer.
-    pub(crate) fn expiry_reason(&self, run: &Run) -> Result<String> {
+    pub(crate) fn expiry_reason(&self, step: &StepRecord) -> Result<String> {
         let what = match self.kind {
             WaitKind::Approval => "approval",
             _ => "wait for a resume",
         };
         let at = self.expires_at.map(iso).transpose()?.unwrap_or_default();
-        let key = &self.step(run)?.key;
+        let key = &step.key;
         Ok(format!(
             "The {what} at step \"{key}\" expired at {at} without being resolved"
         ))
+    }
+    pub(crate) fn is_of(&self, step: &StepRecord) -> bool {
+        step.step_id == self.step_id && (self.step_path.is_empty() || self.step_path == step.path)
     }
     pub fn step<'a>(&self, run: &'a Run) -> Result<&'a StepRecord> {
         run.steps
             .iter()
             .rev()
-            .find(|s| {
-                s.step_id == self.step_id && (self.step_path.is_empty() || self.step_path == s.path)
-            })
+            .find(|s| self.is_of(s))
             .context("waitpoint step missing")
     }
     pub fn record(&self, run: &Run) -> Result<Value> {
-        let s = self.step(run)?;
+        self.record_of(run, self.step(run)?)
+    }
+    /// `s` is the step that waited.
+    pub(crate) fn record_of(&self, run: &Run, s: &StepRecord) -> Result<Value> {
         let config = &s.input;
         let approval = if self.kind == WaitKind::Approval {
             json!({"title":config["title"].as_str().unwrap_or("Approval"),"body":config["body"],
@@ -176,47 +181,42 @@ impl Run {
             self.waitpoints.push(wait);
         }
     }
-    pub(crate) fn approval_payload(&self, payload: &Value, now: u64) -> Result<Value> {
-        let config = &self
-            .waiting
-            .as_ref()
-            .context("missing approval")?
-            .step(self)?
-            .input;
-        let body = payload.get("body").unwrap_or(payload);
-        let actor = body["decidedBy"].as_str();
-        let approved = body["approved"]
-            .as_bool()
-            .or_else(|| match body["decision"].as_str() {
-                Some("approve") => Some(true),
-                Some("reject" | "disapprove") => Some(false),
-                _ => None,
-            })
-            .context("approval must specify a decision")?;
-        let allowed = approvers(&config["approvers"])?;
-        if !allowed.is_empty() {
-            let actor = actor.context("a listed approver is required")?;
-            let tail = actor.rsplit(':').next().unwrap_or_default();
-            ensure!(
-                !tail.is_empty()
-                    && allowed.iter().any(|a| a
-                        .rsplit(':')
-                        .next()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(tail))),
-                "not one of this approval's approvers"
-            );
-        }
-        let reason = body["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let rule = reason_rule(config);
+}
+/// What an approval step gets for a decision. `config` is its input.
+pub(crate) fn approval_payload(config: &Value, payload: &Value, now: u64) -> Result<Value> {
+    let body = payload.get("body").unwrap_or(payload);
+    let actor = body["decidedBy"].as_str();
+    let approved = body["approved"]
+        .as_bool()
+        .or_else(|| match body["decision"].as_str() {
+            Some("approve") => Some(true),
+            Some("reject" | "disapprove") => Some(false),
+            _ => None,
+        })
+        .context("approval must specify a decision")?;
+    let allowed = approvers(&config["approvers"])?;
+    if !allowed.is_empty() {
+        let actor = actor.context("a listed approver is required")?;
+        let tail = actor.rsplit(':').next().unwrap_or_default();
         ensure!(
-            reason.is_some() || !(rule == "both" || !approved && rule == "reject"),
-            "a reason is required for this decision"
+            !tail.is_empty()
+                && allowed.iter().any(|a| a
+                    .rsplit(':')
+                    .next()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(tail))),
+            "not one of this approval's approvers"
         );
-        Ok(
-            json!({"body":{"approved":approved,"reason":reason,"decidedBy":actor,"decidedAt":iso(now)?}}),
-        )
     }
+    let reason = body["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rule = reason_rule(config);
+    ensure!(
+        reason.is_some() || !(rule == "both" || !approved && rule == "reject"),
+        "a reason is required for this decision"
+    );
+    Ok(
+        json!({"body":{"approved":approved,"reason":reason,"decidedBy":actor,"decidedAt":iso(now)?}}),
+    )
 }

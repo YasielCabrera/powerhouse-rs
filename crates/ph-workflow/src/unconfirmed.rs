@@ -6,7 +6,6 @@ use crate::{
     journal::RUNS, json,
 };
 use anyhow::{Context, ensure};
-use ph_store::Commit;
 use serde::{Deserialize, Serialize};
 
 /// Who settled a step, and why its outcome was unknown.
@@ -102,8 +101,9 @@ impl Engine {
         let mut job = self.read(id).await?;
         let run = &mut job.entry.run;
         ensure!(run.status.terminal(), "run is still active");
-        let step = run.steps.iter_mut().find(|step| step.path == path);
-        let step = step.with_context(|| format!("this run has no step \"{path}\""))?;
+        let index = run.steps.iter().position(|step| step.path == path);
+        let index = index.with_context(|| format!("this run has no step \"{path}\""))?;
+        let step = run.steps.change(index);
         ensure!(
             step.status == StepStatus::Indeterminate,
             "only an INDETERMINATE step can be settled, and \"{path}\" is {}",
@@ -137,10 +137,8 @@ impl Engine {
             }
             Settled::Failed => step.status = StepStatus::Failed,
         }
-        let mut batch = Commit::default();
-        batch
-            .guard(RUNS, id, job.revision)
-            .put(RUNS, id, serde_json::to_value(&job.entry)?);
+        let mut batch = job.changes()?;
+        batch.guard(RUNS, id, job.revision);
         self.store.commit(batch).await?;
         Ok(job.entry.run)
     }

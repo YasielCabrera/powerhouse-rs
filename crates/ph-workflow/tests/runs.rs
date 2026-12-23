@@ -446,16 +446,16 @@ async fn an_approval_that_an_earlier_version_left_open_accepts_nobody() -> Resul
     let wait = &run.waiting.as_ref().context("waiting")?.waitpoint_id;
 
     // That version let the run wait although the expression gave nothing.
-    let row = store.get("workflow.runs", &run.id).await?;
-    let mut stored = row.value.context("run")?;
-    let input = stored
-        .pointer_mut("/run/steps/0/input/approvers")
-        .context("approvers")?;
-    *input = Value::Null;
+    let rows = store.scan("workflow.steps", &run.id, None, 2).await?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("the run has {} steps", rows.len())
+    };
+    let mut stored = row.value.clone();
+    stored["input"]["approvers"] = Value::Null;
     let mut change = ph_store::Commit::default();
     change
-        .guard("workflow.runs", &run.id, row.revision)
-        .put("workflow.runs", &run.id, stored);
+        .guard("workflow.steps", &row.key, row.revision)
+        .put("workflow.steps", &row.key, stored);
     store.commit(change).await?;
     let answer = json!({"decidedBy":"0xeve","approved":true});
     let error = engine.resume(&run.id, wait, answer).await.err();

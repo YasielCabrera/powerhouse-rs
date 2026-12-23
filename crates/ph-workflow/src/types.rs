@@ -1,4 +1,4 @@
-use crate::{CORE, Effect, Result, RunResponse, Value};
+use crate::{CORE, Effect, Result, RunResponse, Steps, Value, history::Kept};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -336,6 +336,9 @@ pub struct Waitpoint {
     pub resume_at: Option<u64>,
     #[serde(default)]
     pub step_path: String,
+    /// The position of the step in the run, which makes it quick to find.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step_index: Option<usize>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -379,7 +382,9 @@ pub struct Run {
     pub deadline: Option<u64>,
     pub finished_at: Option<u64>,
     pub trigger: Value,
-    pub steps: Vec<StepRecord>,
+    /// The store has these in rows of their own.
+    #[serde(default)]
+    pub steps: Steps,
     pub waiting: Option<Waitpoint>,
     #[serde(default)]
     pub waitpoints: Vec<Waitpoint>,
@@ -443,10 +448,20 @@ pub(crate) struct Journal {
     /// The trigger's onStart hook has completed for this run.
     #[serde(default)]
     pub started: bool,
+    #[serde(default)]
+    pub kept: Kept,
+    /// The records of the last iteration of each loop that is not in another.
+    #[serde(default)]
+    pub latest: Vec<usize>,
+    /// The outputs of other steps, for the test of one step.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub samples: Value,
+    /// What expressions can read. It follows from the step records.
+    #[serde(skip)]
+    pub scope: Value,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Frame {
-    pub scope: Value,
     pub prefix: String,
     pub members: BTreeSet<String>,
     pub cursor: usize,
@@ -454,9 +469,20 @@ pub(crate) struct Frame {
     pub edges: BTreeMap<String, bool>,
     pub owner: Option<Iteration>,
 }
+/// The current item of a loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Iteration {
     pub record: usize,
     pub index: usize,
+    /// What the loop did so far. It follows from the step records.
+    #[serde(skip)]
+    pub past: Past,
+}
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Past {
+    /// The keys of the steps in the body, also of those in a loop in it.
+    pub keys: Vec<String>,
     pub iterations: Vec<Value>,
+    pub bytes: usize,
+    pub truncated: bool,
 }

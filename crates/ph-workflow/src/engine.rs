@@ -1,11 +1,13 @@
 use crate::{
-    Action, CORE, Call, Effect, Environment, Failure, Files, OnFailure, Outcome, Result, Run,
-    Secrets, Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
+    Action, CORE, Call, Effect, Environment, Failure, Files, Journal, OnFailure, Outcome, Result,
+    Run, Secrets, Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint,
+    Workflow,
     blocks::{Core, TIMEOUT},
     digest,
     documents::Documents,
     journal::{Job, PARKED, PARKED_NAME, Slot},
     observe::Leg,
+    replay::Before,
     template::step_input,
 };
 use anyhow::{Context, bail, ensure};
@@ -45,8 +47,11 @@ pub struct Limits {
     pub max_queued_per_workflow: usize,
     pub input_bytes: usize,
     pub output_bytes: usize,
+    /// The size of the step records of one run at which its loops stop. The
+    /// steps outside loops can use as much again.
     pub journal_bytes: usize,
     pub file_bytes: usize,
+    /// The number of step records of one run at which its loops stop.
     pub max_steps: usize,
     #[serde(with = "millis", rename = "stepTimeoutMs")]
     pub step_timeout: Duration,
@@ -118,9 +123,9 @@ impl Default for Limits {
             max_queued_per_workflow: 100,
             input_bytes: 1024 * 1024,
             output_bytes: 1024 * 1024,
-            journal_bytes: 16 * 1024 * 1024,
+            journal_bytes: 128 * 1024 * 1024,
             file_bytes: 8 * 1024 * 1024,
-            max_steps: 4096,
+            max_steps: 100_000,
             step_timeout: Duration::from_secs(30),
             webhook_timeout: Duration::from_secs(30),
             poll_interval: Duration::from_secs(60),
@@ -384,14 +389,18 @@ impl Engine {
     /// scheduler. Dropping the future abandons the step that it is in, so a
     /// request must leave the run to the scheduler and use [`Self::wait`].
     pub async fn drive(&self, id: &str) -> Result<Run> {
-        self.drive_until(id, &CancellationToken::new()).await
+        let run = self.drive_until(id, &CancellationToken::new()).await?;
+        if run.status.terminal() {
+            return Ok(run);
+        }
+        // Without this, a run that waits has no steps here.
+        self.get(id).await
     }
     /// Stops between steps when `stop` is cancelled. The run stays active and
     /// the next start goes on with it.
     async fn drive_until(&self, id: &str, stop: &CancellationToken) -> Result<Run> {
-        let prior = self.get(id).await?;
-        if prior.status.terminal() {
-            return Ok(prior);
+        if self.state(id).await?.status.terminal() {
+            return self.get(id).await;
         }
         let mut lease = match self
             .store
@@ -413,13 +422,17 @@ impl Engine {
         Ok(result)
     }
     async fn execute(&self, id: &str, lease: &mut Lease, stop: &CancellationToken) -> Result<Run> {
-        let mut job = self.read(id).await?;
+        // A run that waits is looked at often, and needs no steps for that.
+        let mut job = self.head(id).await?;
         if job.entry.run.status.terminal() {
-            return Ok(job.entry.run);
+            return Ok(self.complete(job).await?.entry.run);
         }
         let now = self.store.now_ms().await?;
-        if let Some(index) = job.entry.working {
-            let step = &mut job.entry.run.steps[index];
+        if job.entry.run.status == Status::Running {
+            job = self.complete(job).await?;
+        }
+        if let Some(index) = job.entry.working.filter(|_| job.complete) {
+            let step = job.entry.run.steps.change(index);
             if step.status == StepStatus::Running && step.effect == Effect::External {
                 step.give_up(LOST, now);
                 let step = step.clone();
@@ -438,7 +451,8 @@ impl Engine {
         }
         if let Some(wait) = &job.entry.run.waiting {
             if wait.expires_at.is_some_and(|d| d <= now) {
-                let reason = wait.expiry_reason(&job.entry.run)?;
+                let step = self.waiting_step(&job, wait).await?;
+                let reason = wait.expiry_reason(&step)?;
                 return self.stop_run(job, lease, EXPIRED, reason).await;
             }
             let due = wait.resume_at.is_some_and(|t| t <= now);
@@ -461,7 +475,7 @@ impl Engine {
         }
         if job.entry.run.waiting.is_some() {
             self.resume_due(id).await?;
-            job = self.read(id).await?;
+            job = self.head(id).await?;
         }
         if job.begins()
             && job.entry.run.test_step.is_none()
@@ -481,11 +495,9 @@ impl Engine {
                 return self.stop_run(job, lease, PARKED_NAME, PARKED).await;
             }
         }
-        let previous = if let Some(p) = &job.entry.run.previous {
-            Some(self.get(p).await?)
-        } else {
-            None
-        };
+        job = self.complete(job).await?;
+        job.entry.restore(&flow.definition);
+        let mut before = Before::new(&job.entry.run);
         job.entry.run.status = Status::Running;
         self.phase("journal.start", self.save(&mut job, lease))
             .await?;
@@ -515,7 +527,7 @@ impl Engine {
                 job.entry.run.deadline = flow.policy.deadline(now);
             }
             let transition = self
-                .transition(&mut job, &flow, previous.as_ref(), now, lease)
+                .transition(&mut job, &flow, &mut before, now, lease)
                 .await;
             match transition {
                 Ok(true) => return self.finish(job, lease, Status::Succeeded, None).await,
@@ -535,16 +547,6 @@ impl Engine {
                         .await;
                 }
             }
-            if serde_json::to_vec(&job.entry)?.len() > self.limits.journal_bytes {
-                return self
-                    .finish(
-                        job,
-                        lease,
-                        Status::Failed,
-                        Some("run journal limit exceeded".into()),
-                    )
-                    .await;
-            }
             if job.entry.run.paused() {
                 job.entry.run.deadline = None;
                 let leg = Leg::of(&job.entry.run);
@@ -563,11 +565,12 @@ impl Engine {
     /// End a run because of its workflow's state or policy, not its work.
     async fn stop_run(
         &self,
-        mut job: Job,
+        job: Job,
         lease: &Lease,
         name: &str,
         reason: impl Into<String>,
     ) -> Result<Run> {
+        let mut job = self.complete(job).await?;
         job.entry.run.error_name = Some(name.into());
         self.finish(job, lease, Status::Cancelled, Some(reason.into()))
             .await
@@ -598,29 +601,36 @@ impl Engine {
     }
     async fn finish(
         &self,
-        mut job: Job,
+        job: Job,
         lease: &Lease,
         status: Status,
         error: Option<String>,
     ) -> Result<Run> {
+        let mut job = self.complete(job).await?;
         let now = self.store.now_ms().await?;
         let r = &mut job.entry.run;
         // The leg of a paused run ended with its pause.
         let leg = if r.paused() { None } else { Leg::of(r) };
-        for step in &mut r.steps {
+        for index in 0..r.steps.len() {
+            if !matches!(
+                r.steps[index].status,
+                StepStatus::Running | StepStatus::Waiting
+            ) {
+                continue;
+            }
+            let step = r.steps.change(index);
             match step.status {
                 StepStatus::Running if status == Status::Cancelled => {
                     step.status = StepStatus::Skipped;
                 }
                 // The step did its part, so its record says why the wait ended.
-                StepStatus::Running | StepStatus::Waiting => {
+                _ => {
                     step.status = StepStatus::Failed;
                     if step.error.is_none() {
                         step.error.clone_from(&error);
                         step.error_name.clone_from(&r.error_name);
                     }
                 }
-                _ => continue,
             }
             step.ended_at = Some(now);
         }
@@ -633,7 +643,7 @@ impl Engine {
         };
         r.resolve_wait(resolution, now, None);
         job.entry.working = None;
-        job.entry.frames.clear();
+        job.entry.interrupted();
         job.entry.resume = None;
         if job.entry.run.test_step.is_some() {
             self.keep_test(&job.entry.run).await?;
@@ -649,25 +659,29 @@ impl Engine {
         &self,
         job: &mut Job,
         flow: &Workflow,
-        previous: Option<&Run>,
+        before: &mut Before,
         now: u64,
         lease: &mut Lease,
     ) -> Result<bool> {
         let d = &flow.definition;
         if job.entry.working.is_none() {
             let state = &mut job.entry;
-            let current = state.frames.last_mut().context("lost workflow frame")?;
-            let Some((idx, active)) = current.ready(d) else {
-                if current.owner.is_some() {
+            let (idx, active) = loop {
+                let current = state.frames.last_mut().context("lost workflow frame")?;
+                let next = current.ready(d);
+                let looping = current.owner.is_some();
+                if next.is_none() && looping {
                     state.end_iteration(d, now)?;
-                    return Ok(false);
+                } else if let Some(error) = next.and(self.exhausted(state, looping)) {
+                    ensure!(looping, "{}", error.message);
+                    state.fail_loops(d, &error, now)?;
+                } else if let Some(next) = next {
+                    break next;
+                } else {
+                    return Ok(true);
                 }
-                return Ok(true);
             };
-            ensure!(
-                state.run.steps.len() < self.limits.max_steps,
-                "workflow step limit exceeded"
-            );
+            let current = state.frames.last().context("lost workflow frame")?;
             let step = &d.steps[idx];
             let path = format!("{}{}", current.prefix, step.id);
             let skip = step.skip == Some(true) || !active;
@@ -675,7 +689,7 @@ impl Engine {
             let mut input = Value::Null;
             let mut refused = None;
             if !skip {
-                match step_input(&current.scope, step) {
+                match step_input(&state.scope, step) {
                     Ok(value) => {
                         refused = crate::dynamic::check(&value, step.property_settings.as_deref())
                             .and_then(|()| crate::waits::check(step, &value, now))
@@ -713,9 +727,10 @@ impl Engine {
                 settled: None,
             };
             let repeats = !skip && !step.is_core("loop") && effect != Effect::Read;
-            let old = match previous.filter(|_| repeats) {
-                Some(previous) => self.finished(state, previous, step, &entry).await?,
-                None => None,
+            let old = if repeats {
+                self.finished(state, before, step, &entry).await?
+            } else {
+                None
             };
             if skip {
                 entry.status = StepStatus::Skipped;
@@ -725,10 +740,7 @@ impl Engine {
                 entry.output = old.output.clone();
                 entry.port = old.port.clone();
             } else if let Some(failure) = refused {
-                entry.status = StepStatus::Failed;
-                entry.port = Some("error".into());
-                entry.error = Some(failure.message);
-                entry.error_name = Some(failure.name);
+                entry.fail(failure);
             }
             let i = state.run.steps.len();
             let invoke = entry.status == StepStatus::Running;
@@ -743,7 +755,7 @@ impl Engine {
         }
         let i = job.entry.working.context("missing active step")?;
         let step = job.entry.step(d)?;
-        let record = &mut job.entry.run.steps[i];
+        let record = job.entry.run.steps.change(i);
         let block = self.block(step)?;
         // The access of this server can have changed since the run started.
         block.validate(&flow.id, step)?;
@@ -786,7 +798,7 @@ impl Engine {
             }) => match self.link(&job.entry.run.id, &waitpoint).await? {
                 Some(row) if row.link.usable() => {
                     let link = row.link;
-                    let record = &mut job.entry.run.steps[i];
+                    let record = job.entry.run.steps.change(i);
                     record.status = StepStatus::Waiting;
                     record.output = value;
                     let mut wait = Waitpoint::new(record, link.kind, link.resume_at, now, None)?;
@@ -811,7 +823,7 @@ impl Engine {
             )),
             outcome => outcome,
         };
-        let record = &mut job.entry.run.steps[i];
+        let record = job.entry.run.steps.change(i);
         let mut stop = false;
         match outcome {
             Ok(Outcome::Loop) => {
@@ -898,6 +910,30 @@ impl Engine {
 }
 
 impl Engine {
+    /// Why this run gets no further step record. A loop stops at the limit. The
+    /// steps outside loops, of which there are only a few, can still run then,
+    /// so that the error branch of the loop works.
+    fn exhausted(&self, journal: &Journal, looping: bool) -> Option<Failure> {
+        let (records, bytes) = (self.limits.max_steps, self.limits.journal_bytes);
+        let reached = if looping && journal.run.steps.len() >= records {
+            format!("{records} step records (maxSteps)")
+        } else if looping && journal.kept.bytes >= bytes {
+            format!("{bytes} bytes of step records (journalBytes)")
+        } else if journal.kept.bytes >= bytes.saturating_mul(2) {
+            format!("two times {bytes} bytes of step records (journalBytes)")
+        } else {
+            return None;
+        };
+        let at = journal.progress().map_or(String::new(), |(item, count)| {
+            format!("Loop: stopped at item {item} of {count}, because ")
+        });
+        Some(Failure::new(
+            "RunLimitExceeded",
+            format!(
+                "{at}this run reached the limit of {reached}. A server can set another one in workflowLimits"
+            ),
+        ))
+    }
     async fn invoke(
         &self,
         job: &Job,

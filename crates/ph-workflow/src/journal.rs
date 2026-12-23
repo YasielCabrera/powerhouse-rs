@@ -3,7 +3,9 @@ use crate::{
     Answer, Concurrency, Engine, Journal, OnFailure, Parent, Result, Run, Status, Value, WaitKind,
     Workflow, automatic,
     definitions::DEFINITIONS,
-    digest, json,
+    digest,
+    history::{Kept, Listed},
+    json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
     observe::Leg,
 };
@@ -83,11 +85,41 @@ pub(crate) struct Test {
     /// Those that the outputs have data of. None if they are unknown.
     pub documents: Option<BTreeSet<String>>,
 }
+#[derive(Clone)]
 pub(crate) struct Job {
     pub entry: Journal,
     pub(crate) revision: u64,
+    /// The revision of the progress.
+    pub(crate) progressed: u64,
+    /// `entry` has all steps and former waits, and not only those that the
+    /// store does not have yet.
+    pub(crate) complete: bool,
+    pub(crate) saved: Kept,
+    /// How many of the former waits in `entry` the store has.
+    pub(crate) waits: usize,
+    /// An earlier version started this run and did not say of which documents
+    /// it has data.
+    pub(crate) undocumented: bool,
+    /// The row of the run in the store, without the payload.
+    pub(crate) state: Value,
+    /// The same after the next commit, if that changes it.
+    pub(crate) next: Option<Value>,
 }
 impl Job {
+    /// A run that the store does not have yet.
+    fn new(entry: Journal) -> Self {
+        Self {
+            revision: 0,
+            progressed: 0,
+            complete: true,
+            saved: Kept::default(),
+            waits: 0,
+            undocumented: !entry.run.documents_recorded,
+            state: Value::Null,
+            next: None,
+            entry,
+        }
+    }
     /// Not the next attempt at a step, which belongs to work that began.
     pub fn begins(&self) -> bool {
         !self.entry.started || self.entry.resume.is_some()
@@ -111,28 +143,26 @@ impl Engine {
         owns: impl Fn(&str) -> bool,
         document: &str,
     ) -> Result<()> {
+        self.clear_removed().await?;
         // Not a workflow of the settings that has the same ID.
         let erased = self.documents.as_ref().is_some_and(|d| d.covers(document));
         let mut after = None;
         loop {
-            let rows = self.store.scan(RUNS, "", after.as_deref(), 128).await?;
-            let done = rows.len() < 128;
+            let listed = self.listed(after.as_deref(), 128).await?;
+            let done = listed.len() < 128;
             let mut batch = Commit::default();
             let (revision, mut pool) = self.pool().await?;
-            for row in rows {
-                after = Some(row.key.clone());
-                let job: Journal = serde_json::from_value(row.value)?;
-                let own = erased && job.run.workflow_id == document;
-                let began = job.run.trigger["documentId"] == document;
-                if owns(&job.run.workflow_id) && (own || began) {
-                    pool.remove(&row.key);
-                    self.remove_links(&row.key, &mut batch).await?;
-                    self.clear_run(&row.key).await?;
+            for job in listed {
+                let run = &job.run;
+                after = Some(run.id.clone());
+                let own = erased && run.workflow_id == document;
+                let began = run.trigger["documentId"] == document;
+                if owns(&run.workflow_id) && (own || began) {
+                    pool.remove(&run.id);
+                    self.remove_links(&run.id, &mut batch).await?;
                     self.release_claim(&job, &mut batch).await?;
-                    batch
-                        .guard(RUNS, &row.key, row.revision)
-                        .delete(RUNS, &row.key)
-                        .delete(CANCEL, &row.key);
+                    Self::remove_run(&mut batch, &run.id, job.revision);
+                    batch.delete(CANCEL, &run.id);
                 }
             }
             if !batch.changes.is_empty() {
@@ -140,6 +170,7 @@ impl Engine {
                     .guard(POOL, "slots", revision)
                     .put(POOL, "slots", json!(pool));
                 self.store.commit(batch).await?;
+                self.clear_removed().await?;
             }
             if done {
                 return Ok(());
@@ -147,7 +178,7 @@ impl Engine {
         }
     }
     /// The claim goes with its run, unless a later run has it by now.
-    async fn release_claim(&self, job: &Journal, batch: &mut Commit) -> Result<()> {
+    async fn release_claim(&self, job: &Listed, batch: &mut Commit) -> Result<()> {
         let claim = self.store.get(CLAIMS, &job.claim).await?;
         if claim.value.is_some_and(|run| run == job.run.id.as_str()) {
             batch
@@ -203,27 +234,16 @@ impl Engine {
                 .unwrap_or_default(),
         ))
     }
-    pub(crate) async fn read(&self, id: &str) -> Result<Job> {
-        let row = self.store.get(RUNS, id).await?;
-        Ok(Job {
-            entry: serde_json::from_value(row.value.context("workflow run not found")?)?,
-            revision: row.revision,
-        })
-    }
     pub async fn get(&self, id: &str) -> Result<Run> {
         Ok(self.read(id).await?.entry.run)
     }
     pub(crate) async fn contains_run(&self, id: &str) -> Result<bool> {
         Ok(self.store.get(RUNS, id).await?.value.is_some())
     }
-    pub(crate) async fn find(&self, id: &str) -> Result<Option<Run>> {
-        let row = self.store.get(RUNS, id).await?.value;
-        let entry = row.map(serde_json::from_value::<Journal>).transpose()?;
-        Ok(entry.map(|entry| entry.run))
-    }
-    pub async fn waiting_for(&self, waitpoint: &str) -> Result<Option<Run>> {
+    /// The run that has this pending waitpoint, without its steps.
+    pub(crate) async fn waiting_for(&self, waitpoint: &str) -> Result<Option<Run>> {
         for id in self.pool().await?.1.waiting.keys() {
-            let run = self.get(id).await?;
+            let run = self.state(id).await?;
             if run
                 .waiting
                 .as_ref()
@@ -235,12 +255,15 @@ impl Engine {
         Ok(None)
     }
     pub async fn list(&self, after: Option<&str>, limit: u32) -> Result<Vec<Run>> {
-        self.store
-            .scan(RUNS, "", after, limit)
-            .await?
-            .into_iter()
-            .map(|v| Ok(serde_json::from_value::<Journal>(v.value)?.run))
-            .collect()
+        let mut runs = vec![];
+        for listed in self.listed(after, limit).await? {
+            if listed.complete {
+                runs.push(listed.run);
+            } else {
+                runs.push(self.get(&listed.run.id).await?);
+            }
+        }
+        Ok(runs)
     }
     /// The definition that a new run gets. An error says why none can start.
     pub fn workflow(&self, id: &str) -> Result<Arc<Workflow>> {
@@ -352,7 +375,7 @@ impl Engine {
         let source = previous.as_ref().or(parent.as_ref().map(|p| &p.run_id));
         let inherited = match (&test, source) {
             (Some(test), _) => test.documents.clone(),
-            (None, Some(source)) => self.documents_of(&self.get(source).await?).await?,
+            (None, Some(source)) => self.documents_of(&self.state(source).await?).await?,
             (None, None) => Some(BTreeSet::new()),
         };
         for _ in 0..32 {
@@ -420,7 +443,7 @@ impl Engine {
                 fired_at: now,
                 deadline,
                 finished_at: refused.map(|_| now),
-                steps: vec![],
+                steps: Default::default(),
                 error: refused.map(str::to_owned),
                 error_name: parked.then(|| PARKED_NAME.to_owned()),
                 trigger: payload.clone(),
@@ -436,13 +459,12 @@ impl Engine {
             };
             let journal = if let Some(test) = &test {
                 let one = flow.test_definition(&test.step)?;
-                let mut journal = Journal::new(run.clone(), claim.clone(), &one.definition)?;
-                journal.frames[0].scope["steps"] = test.outputs.clone();
-                journal
+                let outputs = test.outputs.clone();
+                Journal::new(run.clone(), claim.clone(), &one.definition, outputs)?
             } else {
-                Journal::new(run.clone(), claim.clone(), &flow.definition)?
+                Journal::new(run.clone(), claim.clone(), &flow.definition, Value::Null)?
             };
-            let mut b = Commit::default();
+            let mut b = Job::new(journal).changes()?;
             if refused.is_none() {
                 let stored = self.store.get(DEFINITIONS, &version).await?;
                 b.guard(DEFINITIONS, &version, stored.revision);
@@ -459,8 +481,7 @@ impl Engine {
                 .guard(CLAIMS, &claim, prior.revision)
                 .guard(RUNS, &run_id, 0)
                 .put(POOL, "slots", json!(pool))
-                .put(CLAIMS, &claim, json!(run_id))
-                .put(RUNS, &run_id, serde_json::to_value(journal)?);
+                .put(CLAIMS, &claim, json!(run_id));
             match self.store.commit(b).await {
                 Ok(_) => {
                     if run.status.terminal() {
@@ -492,6 +513,7 @@ impl Engine {
         self.wake.notify_one();
         Ok(())
     }
+    /// Go on with a run that waits. The answer does not have its steps.
     pub async fn resume(&self, id: &str, waitpoint: &str, payload: Value) -> Result<Run> {
         ensure!(
             self.can_continue(id).await?,
@@ -505,7 +527,7 @@ impl Engine {
             };
         }
         for _ in 0..32 {
-            let job = self.read(id).await?;
+            let job = self.head(id).await?;
             let run = &job.entry.run;
             let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
             ensure!(
@@ -519,11 +541,12 @@ impl Engine {
             let payload = if waiting.kind == WaitKind::Approval {
                 // Earlier versions let such a run wait.
                 let flow = self.pinned(run).await?;
+                let input = self.waiting_step(&job, waiting).await?.input;
                 let steps = flow.iter().flat_map(|flow| &flow.definition.steps);
                 for step in steps.filter(|step| step.id == waiting.step_id) {
-                    crate::waits::check_approvers(step, &waiting.step(run)?.input)?;
+                    crate::waits::check_approvers(step, &input)?;
                 }
-                run.approval_payload(&payload, now)?
+                crate::waits::approval_payload(&input, &payload, now)?
             } else {
                 payload.clone()
             };
@@ -546,7 +569,7 @@ impl Engine {
     /// Continue a run whose delay or retry pause has ended.
     pub(crate) async fn resume_due(&self, id: &str) -> Result<()> {
         for _ in 0..32 {
-            let job = self.read(id).await?;
+            let job = self.head(id).await?;
             // Somebody else may have resumed it a moment ago.
             let Some(waiting) = &job.entry.run.waiting else {
                 return Ok(());
@@ -587,14 +610,13 @@ impl Engine {
             "waitpoint expired"
         );
         job.entry.resumed(payload, now);
-        let run = job.entry.run.clone();
+        let mut b = job.changes()?;
+        let run = job.entry.run;
         pool.remove(&run.id);
         pool.pending.push((run.id.clone(), run.workflow_id.clone()));
-        let mut b = Commit::default();
         b.guard(POOL, "slots", revision)
             .guard(RUNS, &run.id, job.revision)
-            .put(POOL, "slots", json!(pool))
-            .put(RUNS, &run.id, serde_json::to_value(&job.entry)?);
+            .put(POOL, "slots", json!(pool));
         if let Some(row) = link {
             b.guard(LINKS, &row.key, row.revision).put(
                 LINKS,
@@ -607,7 +629,7 @@ impl Engine {
         Ok(run)
     }
     pub async fn cancel(&self, id: &str) -> Result<()> {
-        let job = self.read(id).await?;
+        let job = self.head(id).await?;
         if !job.entry.run.status.terminal() {
             let mut batch = Commit::default();
             batch
@@ -712,19 +734,19 @@ impl Engine {
                 continue;
             };
             let now = self.store.now_ms().await?;
-            let mut entry = job.entry.clone();
-            entry.resumed(Some(payload), now);
-            entry.run.status = Status::Running;
-            let mut b = Commit::default();
+            let mut next = job.clone();
+            next.entry.resumed(Some(payload), now);
+            next.entry.run.status = Status::Running;
+            let changes = next.changes()?;
+            let mut b = changes.clone();
             b.fence(lease)
-                .guard(RUNS, &entry.run.id, job.revision)
+                .guard(RUNS, &next.entry.run.id, job.revision)
                 .guard(LINKS, &row.key, row.revision)
-                .put(RUNS, &entry.run.id, serde_json::to_value(&entry)?)
                 .put(LINKS, &row.key, row.link.clone().consumed()?);
             match self.store.commit(b).await {
                 Ok(receipt) => {
-                    job.entry = entry;
-                    job.revision = receipt.revisions[0];
+                    next.stored(&changes, &receipt);
+                    *job = next;
                     return Ok(());
                 }
                 Err(e) if e.is_conflict() && self.owns(job).await? => continue,
@@ -733,18 +755,13 @@ impl Engine {
         }
         bail!("workflow checkpoint busy")
     }
-    async fn owns(&self, job: &Job) -> Result<bool> {
-        Ok(self.store.get(RUNS, &job.entry.run.id).await?.revision == job.revision)
-    }
     /// False when one of `links` changed first.
     async fn checkpoint(&self, job: &mut Job, lease: &Lease, links: &[StoredLink]) -> Result<bool> {
+        let changes = job.changes()?;
         let run = &job.entry.run;
-        let encoded = serde_json::to_value(&job.entry)?;
         for _ in 0..32 {
-            let mut b = Commit::default();
-            b.fence(lease)
-                .guard(RUNS, &run.id, job.revision)
-                .put(RUNS, &run.id, encoded.clone());
+            let mut b = changes.clone();
+            b.fence(lease).guard(RUNS, &run.id, job.revision);
             for row in links {
                 b.guard(LINKS, &row.key, row.revision);
             }
@@ -786,7 +803,7 @@ impl Engine {
             }
             match self.store.commit(b).await {
                 Ok(receipt) => {
-                    job.revision = receipt.revisions[0];
+                    job.stored(&changes, &receipt);
                     return Ok(true);
                 }
                 Err(e) if e.is_conflict() && self.owns(job).await? => {
@@ -804,27 +821,26 @@ impl Engine {
     /// Remove terminal runs and their delivery claims together. The caller
     /// chooses the deduplication horizon through the retention cutoff.
     pub async fn expire(&self, before: u64) -> Result<usize> {
+        self.clear_removed().await?;
         let mut after = None;
         let mut count = 0;
         loop {
-            let rows = self.store.scan(RUNS, "", after.as_deref(), 256).await?;
-            let last = rows.len() < 256;
+            let listed = self.listed(after.as_deref(), 256).await?;
+            let last = listed.len() < 256;
             let mut batch = Commit::default();
-            for row in rows {
-                let job: Journal = serde_json::from_value(row.value)?;
-                if job.run.finished_at.is_some_and(|t| t < before) && job.run.status.terminal() {
-                    self.remove_links(&row.key, &mut batch).await?;
-                    self.clear_run(&row.key).await?;
+            for job in listed {
+                let run = &job.run;
+                if run.finished_at.is_some_and(|t| t < before) && run.status.terminal() {
+                    self.remove_links(&run.id, &mut batch).await?;
                     self.release_claim(&job, &mut batch).await?;
-                    batch
-                        .guard(RUNS, &row.key, row.revision)
-                        .delete(RUNS, &row.key);
+                    Self::remove_run(&mut batch, &run.id, job.revision);
                     count += 1;
                 }
-                after = Some(row.key);
+                after = Some(run.id.clone());
             }
             if !batch.changes.is_empty() {
                 self.store.commit(batch).await?;
+                self.clear_removed().await?;
             }
             if last {
                 return Ok(count);

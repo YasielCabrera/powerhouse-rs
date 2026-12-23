@@ -89,11 +89,7 @@ impl Engine {
     }
     /// The documents that a run has data of. `None` if nobody knows them all.
     pub(crate) async fn documents_of(&self, run: &Run) -> Result<Option<BTreeSet<String>>> {
-        // Only pieces read documents, and only a piece calls a workflow.
-        let plain = run.parent.is_none()
-            && run.test_step.is_none()
-            && run.steps.iter().all(|step| step.piece_name == crate::CORE);
-        if !run.documents_recorded && !plain {
+        if !run.documents_recorded {
             return Ok(None);
         }
         let prefix = format!("{}/", run.id);

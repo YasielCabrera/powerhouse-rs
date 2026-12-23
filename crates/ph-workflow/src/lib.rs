@@ -13,6 +13,7 @@ mod ecma;
 mod engine;
 mod events;
 mod graph;
+mod history;
 mod http;
 mod journal;
 mod links;
@@ -40,6 +41,7 @@ pub use blocks::{
 };
 pub use definitions::unfinished_runs;
 pub use engine::{Builder, Engine, Limits};
+pub use history::Steps;
 pub use links::{Answer, CreatedWaitpoint, RunResponse, WaitRequest};
 pub use observe::RunCounts;
 pub use runtime::{RuntimeGraph, RuntimeOptions};

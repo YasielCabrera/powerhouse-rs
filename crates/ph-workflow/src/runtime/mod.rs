@@ -265,8 +265,8 @@ impl RuntimeGraph {
                 self.engine.cancel(&run.id).await?;
                 // A step that runs now ends first, which can take long.
                 let seen = |run: &Run| run.status.terminal() || run.status == Status::Running;
-                let state = self.engine.watch(&run.id, self.limit(), seen).await?;
-                self.shown(ctx, state.unwrap_or_else(|run| run)).await?
+                let _ = self.engine.watch(&run.id, self.limit(), seen).await?;
+                self.shown(ctx, &run.id).await?
             }
             "triggerStates" | "webhookEndpoint" | "pollNow" | "testTrigger"
             | "cancelTriggerTest" | "testStep" => self.editor(ctx, field, a).await?,

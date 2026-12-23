@@ -1,9 +1,15 @@
 use crate::{
-    Definition, Frame, Iteration, Journal, Result, Run, Step, StepRecord, StepStatus, Value,
-    condition, json,
+    Definition, Failure, Frame, Iteration, Journal, Past, Result, Run, Step, StepRecord,
+    StepStatus, Value, condition, history::iteration, json,
 };
-use anyhow::{Context, ensure};
-use std::collections::{BTreeSet, VecDeque};
+use anyhow::Context;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// As in TypeScript, the size of the iterations in the output of a loop. The
+/// step records show the others.
+const ITERATION_BYTES: usize = 240 * 1024;
+/// A limit of the engine, because each loop in a loop needs a frame.
+const NESTING: usize = 16;
 
 /// Steps under "each" are executed once for every item. A downstream join
 /// reachable on the loop's "next" port belongs to the enclosing graph.
@@ -42,13 +48,29 @@ fn members(d: &Definition, subset: BTreeSet<String>) -> BTreeSet<String> {
     members
 }
 impl Frame {
-    fn decide(&mut self, d: &Definition, id: &str, port: Option<&str>) -> Result<bool> {
+    fn new(prefix: String, members: BTreeSet<String>, owner: Option<Iteration>) -> Self {
+        Self {
+            prefix,
+            members,
+            cursor: 0,
+            done: Default::default(),
+            edges: Default::default(),
+            owner,
+        }
+    }
+    fn decide(
+        &mut self,
+        d: &Definition,
+        scope: &Value,
+        id: &str,
+        port: Option<&str>,
+    ) -> Result<bool> {
         let mut taken = false;
         for edge in d.edges.iter().filter(|e| e.from == id) {
             let match_port = Some(edge.port.as_str()) == port;
             let active = match_port
                 && match edge.condition.as_deref() {
-                    Some(s) if !s.is_empty() => condition(&self.scope, s)?,
+                    Some(s) if !s.is_empty() => condition(scope, s)?,
                     _ => true,
                 };
             self.edges.insert(edge.id.clone(), active);
@@ -102,23 +124,89 @@ fn entry(step: &StepRecord) -> Option<Value> {
         _ => None,
     }
 }
-impl Journal {
-    pub fn new(run: Run, claim: String, d: &Definition) -> Result<Self> {
-        let mut variables = json!({});
-        for v in &d.variables {
-            variables[&v.key] = v.value.clone();
+impl StepRecord {
+    pub(crate) fn fail(&mut self, failure: Failure) {
+        self.status = StepStatus::Failed;
+        self.port = Some("error".into());
+        self.error = Some(failure.message);
+        self.error_name = Some(failure.name);
+    }
+    fn item(&self, index: usize) -> &Value {
+        &self.input["items"][index - 1]
+    }
+}
+impl Iteration {
+    fn new(d: &Definition, loop_step: &StepRecord, record: usize) -> Self {
+        let body = body(d, &loop_step.step_id);
+        let steps = d.steps.iter().filter(|s| body.contains(&s.id));
+        // The other fields of the output count, too.
+        let empty = loop_output(loop_step, vec![], true);
+        Self {
+            record,
+            index: 1,
+            past: Past {
+                keys: steps.map(|s| s.key.clone()).collect(),
+                bytes: empty.to_string().len(),
+                ..Past::default()
+            },
         }
-        let mut frame = Frame {
-            scope: json!({"trigger":{"payload":run.trigger},"steps":{},"variables":variables}),
-            prefix: String::new(),
-            members: members(d, d.steps.iter().map(|s| s.id.clone()).collect()),
-            cursor: 0,
-            done: Default::default(),
-            edges: Default::default(),
-            owner: None,
-        };
+    }
+    fn forget(&self, scope: &mut Value) {
+        if let Some(steps) = scope["steps"].as_object_mut() {
+            for key in &self.past.keys {
+                steps.remove(key);
+            }
+        }
+    }
+    /// Each iteration starts without the values of the one before.
+    fn begin(&self, scope: &mut Value, loop_step: &StepRecord) {
+        self.forget(scope);
+        scope["steps"][&loop_step.key] =
+            json!({"output":{"item":loop_step.item(self.index),"index":self.index}});
+    }
+    fn end(&mut self, scope: &Value, loop_step: &StepRecord) {
+        if self.past.truncated {
+            return;
+        }
+        let mut steps = json!({});
+        for key in &self.past.keys {
+            if let Some(output) = scope["steps"].get(key).and_then(|s| s.get("output")) {
+                steps[key] = output.clone();
+            }
+        }
+        let iteration = json!({"index":self.index,"item":loop_step.item(self.index),"steps":steps});
+        let bytes = self.past.bytes + iteration.to_string().len() + 1;
+        if bytes <= ITERATION_BYTES {
+            self.past.bytes = bytes;
+            self.past.iterations.push(iteration);
+        } else {
+            self.past.truncated = true;
+        }
+    }
+}
+fn items(loop_step: &StepRecord) -> &[Value] {
+    let items = loop_step.input["items"].as_array();
+    items.map_or(&[], Vec::as_slice)
+}
+fn loop_output(loop_step: &StepRecord, iterations: Vec<Value>, truncated: bool) -> Value {
+    let items = items(loop_step);
+    let mut output = json!({"item":items.last(),"index":items.len(),"count":items.len(),
+        "iterations":iterations});
+    if truncated {
+        output["iterationsTruncated"] = json!(true);
+    }
+    output
+}
+impl Journal {
+    pub fn new(run: Run, claim: String, d: &Definition, samples: Value) -> Result<Self> {
+        let mut frame = Frame::new(
+            String::new(),
+            members(d, d.steps.iter().map(|s| s.id.clone()).collect()),
+            None,
+        );
+        let scope = first_scope(&run, d, &samples);
         if let Some(t) = &d.trigger {
-            frame.decide(d, &t.id, Some("next"))?;
+            frame.decide(d, &scope, &t.id, Some("next"))?;
         }
         Ok(Self {
             run,
@@ -127,22 +215,107 @@ impl Journal {
             working: None,
             resume: None,
             started: false,
+            kept: Default::default(),
+            latest: vec![],
+            samples,
+            scope,
         })
+    }
+    /// Work out from the step records what expressions can read, and what the
+    /// loops did so far. The store does not have it.
+    pub fn restore(&mut self, d: &Definition) {
+        let mut scope = first_scope(&self.run, d, &self.samples);
+        let steps = &self.run.steps;
+        let mut loops = BTreeMap::new();
+        let mut open: Vec<Iteration> = vec![];
+        let go_on = |it: &mut Iteration, index: usize, scope: &mut Value| {
+            while it.index < index {
+                it.end(scope, &steps[it.record]);
+                it.index += 1;
+                it.begin(scope, &steps[it.record]);
+            }
+        };
+        let close = |it: Iteration, scope: &mut Value| {
+            let step = &steps[it.record];
+            if step.status == StepStatus::Failed {
+                it.forget(scope);
+            }
+            if let Some(entry) = entry(step) {
+                scope["steps"][&step.key] = entry;
+            }
+        };
+        for (at, step) in steps.iter().enumerate() {
+            // "outer[2]/inner[1]/step" is in two loops.
+            let mut depth = 0;
+            for (end, _) in step.path.match_indices("]/") {
+                let Some((path, index)) = step.path[..end].rsplit_once('[') else {
+                    continue;
+                };
+                let (Some(record), Ok(index)) = (loops.get(path), index.parse()) else {
+                    continue;
+                };
+                if open.get(depth).is_none_or(|it| it.record != *record) {
+                    open.drain(depth..)
+                        .rev()
+                        .for_each(|it| close(it, &mut scope));
+                    let it = Iteration::new(d, &steps[*record], *record);
+                    it.begin(&mut scope, &steps[*record]);
+                    open.push(it);
+                }
+                if open[depth].index != index {
+                    let inner = open.drain(depth + 1..).rev();
+                    inner.for_each(|it| close(it, &mut scope));
+                    go_on(&mut open[depth], index, &mut scope);
+                }
+                depth += 1;
+            }
+            open.drain(depth..)
+                .rev()
+                .for_each(|it| close(it, &mut scope));
+            if step.is_core_loop() {
+                loops.insert(step.path.as_str(), at);
+            }
+            if let Some(entry) = entry(step) {
+                scope["steps"][&step.key] = entry;
+            }
+        }
+        let mut active = 0;
+        for owner in self.frames.iter_mut().filter_map(|f| f.owner.as_mut()) {
+            if open.get(active).is_none_or(|it| it.record != owner.record) {
+                open.drain(active..)
+                    .rev()
+                    .for_each(|it| close(it, &mut scope));
+                let it = Iteration::new(d, &steps[owner.record], owner.record);
+                it.begin(&mut scope, &steps[owner.record]);
+                open.push(it);
+            }
+            if open[active].index != owner.index {
+                let inner = open.drain(active + 1..).rev();
+                inner.for_each(|it| close(it, &mut scope));
+                go_on(&mut open[active], owner.index, &mut scope);
+            }
+            owner.past = open[active].past.clone();
+            active += 1;
+        }
+        open.drain(active..)
+            .rev()
+            .for_each(|it| close(it, &mut scope));
+        self.scope = scope;
     }
     pub fn completed(&mut self, d: &Definition, index: usize, now: u64) -> Result<()> {
         self.working = None;
         self.resume = None;
-        let step = &mut self.run.steps[index];
+        let step = self.run.steps.change(index);
         step.ended_at = Some(now);
-        let frame = self.frames.last_mut().context("missing workflow frame")?;
-        let steps = frame.scope["steps"].as_object_mut();
+        let steps = self.scope["steps"].as_object_mut();
         let steps = steps.context("missing workflow scope")?;
         match entry(step) {
             Some(entry) => steps.insert(step.key.clone(), entry),
             None => steps.remove(&step.key),
         };
+        let frame = self.frames.last_mut().context("missing workflow frame")?;
         frame.done.insert(step.step_id.clone());
-        let taken = frame.decide(d, &step.step_id, step.port.as_deref())?;
+        let taken = frame.decide(d, &self.scope, &step.step_id, step.port.as_deref())?;
         if step.status == StepStatus::Failed && !taken {
             anyhow::bail!("{}", step.error.as_deref().unwrap_or("step failed"))
         }
@@ -150,81 +323,89 @@ impl Journal {
     }
     pub fn begin_loop(&mut self, d: &Definition, idx: usize, now: u64) -> Result<()> {
         self.working = None;
-        let items = self.run.steps[idx].input["items"]
-            .as_array()
-            .context("loop expects items")?;
-        ensure!(items.len() <= 1000, "workflow loop limit exceeded");
-        if items.is_empty() {
-            let step = &mut self.run.steps[idx];
-            step.status = StepStatus::Succeeded;
-            step.output = json!({"item":null,"index":0,"count":0,"iterations":[]});
-            step.port = Some("next".into());
-            return self.completed(d, idx, now);
+        let step = &self.run.steps[idx];
+        if self.frames.len() > NESTING {
+            let error = format!("Loop: more than {NESTING} loops in one another");
+            return self.fail_loop(d, idx, Failure::new("LoopLimitExceeded", error), now);
         }
-        self.iterate(
-            d,
-            Iteration {
-                record: idx,
-                index: 1,
-                iterations: vec![],
-            },
-        )
+        if items(step).is_empty() {
+            let output = loop_output(step, vec![], false);
+            return self.end_loop(d, idx, output, now);
+        }
+        let it = Iteration::new(d, step, idx);
+        let members = members(d, body(d, &step.step_id));
+        self.iterate(d, it, members)
     }
-    fn iterate(&mut self, d: &Definition, it: Iteration) -> Result<()> {
-        ensure!(
-            self.frames.len() < 16,
-            "nested workflow loop limit exceeded"
-        );
-        let parent = self.frames.last().context("missing parent frame")?;
+    fn iterate(&mut self, d: &Definition, it: Iteration, members: BTreeSet<String>) -> Result<()> {
         let loop_step = &self.run.steps[it.record];
-        let mut child = Frame {
-            scope: parent.scope.clone(),
-            prefix: format!("{}[{}]/", loop_step.path, it.index),
-            members: members(d, body(d, &loop_step.step_id)),
-            cursor: 0,
-            done: Default::default(),
-            edges: Default::default(),
-            owner: Some(it),
-        };
-        let i = child.owner.as_ref().unwrap().index;
-        child.scope["steps"][&loop_step.key] =
-            json!({"output":{"item":loop_step.input["items"][i-1],"index":i}});
-        child.decide(d, &loop_step.step_id, Some("each"))?;
+        let prefix = format!("{}[{}]/", loop_step.path, it.index);
+        it.begin(&mut self.scope, loop_step);
+        let mut child = Frame::new(prefix, members, Some(it));
+        child.decide(d, &self.scope, &loop_step.step_id, Some("each"))?;
         self.frames.push(child);
         Ok(())
     }
     pub fn end_iteration(&mut self, d: &Definition, now: u64) -> Result<()> {
         let frame = self.frames.pop().context("missing loop frame")?;
         let mut it = frame.owner.context("missing loop state")?;
-        let mut steps = json!({});
-        // Also the steps of a loop in this one, as in TypeScript.
-        let body = body(d, &self.run.steps[it.record].step_id);
-        for s in d.steps.iter().filter(|s| body.contains(&s.id)) {
-            let entry = frame.scope["steps"].get(&s.key);
-            if let Some(output) = entry.and_then(|entry| entry.get("output")) {
-                steps[&s.key] = output.clone();
-            }
-        }
-        let step = &mut self.run.steps[it.record];
-        let items = step.input["items"]
-            .as_array()
-            .context("lost iteration data")?;
-        let item = &items[it.index - 1];
-        it.iterations
-            .push(json!({"index":it.index,"item":item,"steps":steps}));
-        if it.index < items.len() {
+        let step = &self.run.steps[it.record];
+        it.end(&self.scope, step);
+        if it.index < items(step).len() {
             it.index += 1;
-            return self.iterate(d, it);
+            return self.iterate(d, it, frame.members);
         }
-        let parent = self.frames.last_mut().context("missing loop parent")?;
-        for (key, value) in frame.scope["steps"].as_object().context("bad iteration")? {
-            parent.scope["steps"][key] = value.clone();
+        let output = loop_output(step, it.past.iterations, it.past.truncated);
+        self.end_loop(d, it.record, output, now)
+    }
+    /// Lists of runs show the steps of this iteration.
+    fn keep_iteration(&mut self, index: usize, count: usize) {
+        let last = iteration(&self.run.steps, index, count);
+        self.latest.extend(last);
+    }
+    /// The run ends in the middle of its loops.
+    pub fn interrupted(&mut self) {
+        let mut loops = self.frames.iter().filter_map(|f| f.owner.as_ref());
+        if let Some((index, count)) = loops.next().map(|it| (it.record, it.index)) {
+            self.keep_iteration(index, count);
         }
+        self.frames.clear();
+    }
+    fn end_loop(&mut self, d: &Definition, index: usize, output: Value, now: u64) -> Result<()> {
+        let step = self.run.steps.change(index);
         step.status = StepStatus::Succeeded;
         step.port = Some("next".into());
-        step.output =
-            json!({"count":it.index,"item":item,"index":it.index,"iterations":it.iterations});
-        self.completed(d, it.record, now)
+        step.output = output;
+        let count = items(step).len();
+        if self.frames.len() == 1 {
+            self.keep_iteration(index, count);
+        }
+        self.completed(d, index, now)
+    }
+    fn fail_loop(&mut self, d: &Definition, index: usize, error: Failure, now: u64) -> Result<()> {
+        let step = self.run.steps.change(index);
+        step.fail(error);
+        self.completed(d, index, now)
+    }
+    /// The item that the outermost loop is at, and the number of its items.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        let it = self.frames.iter().find_map(|f| f.owner.as_ref())?;
+        Some((it.index, items(&self.run.steps[it.record]).len()))
+    }
+    /// End all loops around the current step with this error. The run can go
+    /// on at the error branch of the outermost loop. An inner one would only
+    /// reach the same limit again.
+    pub fn fail_loops(&mut self, d: &Definition, error: &Failure, now: u64) -> Result<()> {
+        while let Some(it) = self.frames.pop_if(|f| f.owner.is_some()) {
+            let it = it.owner.context("missing loop state")?;
+            it.forget(&mut self.scope);
+            if self.frames.len() == 1 {
+                return self.fail_loop(d, it.record, error.clone(), now);
+            }
+            let step = self.run.steps.change(it.record);
+            step.fail(error.clone());
+            step.ended_at = Some(now);
+        }
+        Ok(())
     }
     pub(crate) fn step<'a>(&self, d: &'a Definition) -> Result<&'a Step> {
         let record = &self.run.steps[self.working.context("no current step")?];
@@ -233,4 +414,17 @@ impl Journal {
             .find(|s| s.id == record.step_id)
             .context("step definition unavailable")
     }
+}
+/// What expressions can read before the first step.
+fn first_scope(run: &Run, d: &Definition, samples: &Value) -> Value {
+    let mut variables = json!({});
+    for v in &d.variables {
+        variables[&v.key] = v.value.clone();
+    }
+    let steps = if samples.is_object() {
+        samples.clone()
+    } else {
+        json!({})
+    };
+    json!({"trigger":{"payload":run.trigger},"steps":steps,"variables":variables})
 }

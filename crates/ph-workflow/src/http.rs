@@ -169,7 +169,7 @@ impl Engine {
     }
     /// Follow a run until `done` holds or `limit` ends, and then give its
     /// current state as an error. The scheduler executes the run, so it goes on
-    /// whatever happens to the caller.
+    /// whatever happens to the caller. The answer does not have the steps.
     pub(crate) async fn watch(
         &self,
         id: &str,
@@ -179,12 +179,12 @@ impl Engine {
         tokio::pin!(limit);
         let mut pause = Duration::from_millis(5);
         loop {
-            let run = self.get(id).await?;
+            let run = self.state(id).await?;
             if done(&run) {
                 return Ok(Ok(run));
             }
             tokio::select! {
-                _ = &mut limit => return Ok(Err(self.get(id).await?)),
+                _ = &mut limit => return Ok(Err(self.state(id).await?)),
                 _ = tokio::time::sleep(pause) => {}
             }
             pause = (pause * 2).min(Duration::from_millis(100));
@@ -195,10 +195,8 @@ impl Engine {
     /// engine.
     pub async fn wait(&self, id: &str, limit: impl Future<Output = ()>) -> Result<Run> {
         let settled = |run: &Run| run.status.terminal() || run.paused();
-        Ok(self
-            .watch(id, limit, settled)
-            .await?
-            .unwrap_or_else(|run| run))
+        let _ = self.watch(id, limit, settled).await?;
+        self.get(id).await
     }
 }
 
@@ -508,7 +506,7 @@ impl Engine {
             return Ok(None);
         };
         let run = if self.contains_run(&row.link.run).await? {
-            Some(self.get(&row.link.run).await?)
+            Some(self.state(&row.link.run).await?)
         } else {
             None
         };
@@ -527,14 +525,11 @@ impl Engine {
         let mut facts = vec![];
         if let Some(run) = &run {
             facts.push(("Workflow", run.workflow_name.clone()));
-            if let Some(step) = run.steps.iter().rev().find(|s| s.path == row.link.path) {
-                let flow = self.pinned(run).await?;
-                let name = flow
-                    .iter()
-                    .flat_map(|f| &f.definition.steps)
-                    .find(|s| s.id == step.step_id)
-                    .and_then(|s| s.name.clone());
-                facts.push(("Step", name.unwrap_or_else(|| step.key.clone())));
+            let flow = self.pinned(run).await?;
+            let id = row.link.path.rsplit('/').next();
+            let mut steps = flow.iter().flat_map(|f| &f.definition.steps);
+            if let Some(step) = steps.find(|s| Some(s.id.as_str()) == id) {
+                facts.push(("Step", step.name.as_ref().unwrap_or(&step.key).clone()));
             }
             facts.push(("Started", clock(run.fired_at)?));
         }
