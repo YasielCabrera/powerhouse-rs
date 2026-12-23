@@ -1,5 +1,6 @@
 use crate::{
-    Definition, Frame, Iteration, Journal, Result, Run, Step, StepStatus, condition, json,
+    Definition, Frame, Iteration, Journal, Result, Run, Step, StepRecord, StepStatus, Value,
+    condition, json,
 };
 use anyhow::{Context, ensure};
 use std::collections::{BTreeSet, VecDeque};
@@ -90,6 +91,17 @@ impl Frame {
             .map(|idx| (idx, false))
     }
 }
+/// What later steps can read of a step. As in TypeScript, a step on a branch
+/// that was not taken has nothing, and a step that failed has no output.
+fn entry(step: &StepRecord) -> Option<Value> {
+    match step.status {
+        StepStatus::Succeeded | StepStatus::Replayed => Some(json!({"output":step.output})),
+        // The author switched it off.
+        StepStatus::Skipped if step.port.is_some() => Some(json!({"output":null})),
+        StepStatus::Failed => Some(json!({"error":step.error})),
+        _ => None,
+    }
+}
 impl Journal {
     pub fn new(run: Run, claim: String, d: &Definition) -> Result<Self> {
         let mut variables = json!({});
@@ -123,7 +135,12 @@ impl Journal {
         let step = &mut self.run.steps[index];
         step.ended_at = Some(now);
         let frame = self.frames.last_mut().context("missing workflow frame")?;
-        frame.scope["steps"][&step.key] = json!({"output":step.output,"error":step.error});
+        let steps = frame.scope["steps"].as_object_mut();
+        let steps = steps.context("missing workflow scope")?;
+        match entry(step) {
+            Some(entry) => steps.insert(step.key.clone(), entry),
+            None => steps.remove(&step.key),
+        };
         frame.done.insert(step.step_id.clone());
         let taken = frame.decide(d, &step.step_id, step.port.as_deref())?;
         if step.status == StepStatus::Failed && !taken {
@@ -180,8 +197,13 @@ impl Journal {
         let frame = self.frames.pop().context("missing loop frame")?;
         let mut it = frame.owner.context("missing loop state")?;
         let mut steps = json!({});
-        for s in d.steps.iter().filter(|s| frame.members.contains(&s.id)) {
-            steps[&s.key] = frame.scope["steps"][&s.key]["output"].clone();
+        // Also the steps of a loop in this one, as in TypeScript.
+        let body = body(d, &self.run.steps[it.record].step_id);
+        for s in d.steps.iter().filter(|s| body.contains(&s.id)) {
+            let entry = frame.scope["steps"].get(&s.key);
+            if let Some(output) = entry.and_then(|entry| entry.get("output")) {
+                steps[&s.key] = output.clone();
+            }
         }
         let step = &mut self.run.steps[it.record];
         let items = step.input["items"]
