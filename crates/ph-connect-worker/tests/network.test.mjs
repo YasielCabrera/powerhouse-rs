@@ -438,6 +438,7 @@ function connected(t, answer, options = {}, saved = []) {
   let remotes = JSON.stringify(saved);
   const sent = [];
   host.call = async (_, method, args) => {
+    if (method === "sync.statuses") return answer("statuses", ...args);
     if (!/^sync\.(greet|exchange)$/.test(method)) return {};
     sent.push(method.slice(5));
     return (await answer(method.slice(5), args[0])) ?? {};
@@ -550,4 +551,168 @@ test("a server that is away holds up neither a new remote nor other calls", asyn
   gate.resolve();
   while (sent.length < 2) await new Promise((r) => setTimer(r, 5));
   assert.deepEqual(sent, ["greet", "exchange"]);
+});
+
+// Simulated time. The work between two timers runs in full.
+function clock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  t.mock.method(performance, "now", () => Date.now());
+  const settle = async () => {
+    for (let n = 0; n < 5; n++) await new Promise(setImmediate);
+  };
+  return async (ms, step = 50) => {
+    await settle();
+    for (const end = Date.now() + ms; Date.now() < end; await settle())
+      t.mock.timers.tick(step);
+  };
+}
+// The times of the exchanges of each remote.
+function polled(t, remotes, options) {
+  const wait = clock(t);
+  const times = Object.fromEntries(remotes.map(({ name }) => [name, []]));
+  const server = { down: false, outgoing: false };
+  const saved = remotes.map((remote) => ({
+    id: remote.name,
+    collectionId: "drive.main." + remote.name,
+    url: "https://hub.example/graphql/r",
+    ...remote,
+  }));
+  const answer = (method, entry) => {
+    if (method === "statuses")
+      return {
+        held: server.held ?? "SYNCED",
+        note: server.outgoing || "SYNCED",
+      };
+    times[entry.name].push(Date.now());
+    if (server.down) throw Error("browser peer request failed");
+    server.outgoing = false;
+  };
+  const { network, host } = connected(t, answer, options, saved);
+  host.instance = {};
+  // Clears the list, so that each step sees only its own exchanges.
+  const during = async (ms, step) => {
+    for (const list of Object.values(times)) list.length = 0;
+    await wait(ms, step);
+    return structuredClone(times);
+  };
+  return { network, server, during };
+}
+
+test("each remote is polled at its own interval", async (t) => {
+  const { network, during } = polled(t, [
+    { name: "fast", parameters: { pollIntervalMs: 1000 } },
+    { name: "site" },
+    { name: "slow", parameters: { pollIntervalMs: 20_000 } },
+  ]);
+  await network.open();
+  const { fast, site, slow } = await during(58_900);
+  assert.deepEqual([fast.length, site.length, slow.length], [59, 20, 3]);
+});
+
+test("a manual remote exchanges only on request and for an edit", async (t) => {
+  const { network, server, during } = polled(t, [
+    { name: "hub", options: { pollBehavior: "manual" } },
+  ]);
+  await network.open();
+  network.refresh();
+  assert.deepEqual((await during(60_000)).hub, []);
+  await network.op("triggerPull", ["hub"]);
+  assert.deepEqual((await during(60_000)).hub, []);
+  // The second document waits for a repair, and its new edits do not.
+  for (const status of ["OUTGOING", "ERROR"]) {
+    server.outgoing = status;
+    network.edited("note");
+    assert.equal((await during(3100)).hub.length, 1);
+    assert.deepEqual((await during(60_000)).hub, []);
+  }
+  // Another document changed, and one of the edits cannot leave.
+  server.held = "OUTGOING";
+  network.edited("other");
+  assert.deepEqual((await during(60_000)).hub, []);
+
+  // The edit is still sent when the first try fails.
+  server.down = true;
+  server.outgoing = "OUTGOING";
+  network.edited("note");
+  assert.equal((await during(3100)).hub.length, 1);
+  server.down = false;
+  assert.equal((await during(60_000)).hub.length, 1);
+});
+
+test("the delay grows with each failure and starts again when there is a reason", async (t) => {
+  const { network, server, during } = polled(t, [{ name: "hub" }]);
+  await network.open();
+  await during(1000);
+  server.down = true;
+  const { hub } = await during(1_500_000);
+  const delays = hub.slice(1).map((time, n) => time - hub[n]);
+  assert(delays.length > 10);
+  for (const [n, delay] of delays.entries()) {
+    const longest = Math.min(300_000, 1000 * 2 ** n);
+    assert(delay >= longest / 2 && delay <= longest + 50, `${n}: ${delay}`);
+  }
+  // Many clients that fail together do not come back together.
+  assert(new Set(delays.slice(-4)).size > 1);
+
+  const quick = (times) => times.length >= 2 && times[1] - times[0] <= 1050;
+  network.refresh();
+  assert(quick((await during(4000)).hub), "online again");
+  await during(600_000, 1000);
+  server.outgoing = "OUTGOING";
+  network.edited("note");
+  assert(quick((await during(5000)).hub), "a new edit");
+  await during(600_000, 1000);
+  server.held = "OUTGOING";
+  let tries = 0;
+  for (let n = 0; n < 50; n++) {
+    network.edited("other");
+    tries += (await during(6000, 500)).hub.length;
+  }
+  assert(tries <= 3, `${tries} tries in 300 s after unrelated changes`);
+  server.down = false;
+  await during(300_000, 1000);
+  assert.equal((await during(30_000)).hub.length, 10);
+  server.down = true;
+  assert(quick((await during(5000)).hub), "after a success");
+});
+
+test("the delays of a remote and invalid settings", async (t) => {
+  const parameters = { retryBaseDelayMs: 100, retryMaxDelayMs: 400 };
+  const { network, server, during } = polled(t, [{ name: "hub", parameters }]);
+  server.down = true;
+  await network.open();
+  assert((await during(10_000)).hub.length > 25);
+  assert.deepEqual(network.list()[0].meta.channelConfig.parameters, {
+    url: "https://hub.example/graphql/r",
+    ...parameters,
+  });
+  const add = (parameters, options) =>
+    network.op("add", [
+      "other",
+      "drive.main.other",
+      { parameters: { url: "https://hub.example/graphql/r", ...parameters } },
+      null,
+      options,
+    ]);
+  for (const name of [...Object.keys(parameters), "pollIntervalMs"])
+    for (const value of ["5", -1, NaN])
+      await assert.rejects(add({ [name]: value }), RegExp(`"${name}" param`));
+  await assert.rejects(add({}, { pollBehavior: "never" }), /"pollBehavior"/);
+  assert.equal(network.list().length, 1);
+});
+
+test("the peers of an account limit only a signed-in user", async (t) => {
+  const { host, network } = connected(t, () => ({}), {
+    wallet: { resolve() {}, partitioned: true, peers: [] },
+  });
+  host.locked = false;
+  const add = (name, url = "https://hub.example/graphql/r") =>
+    network.op("add", [name, "drive.main.a", { parameters: { url } }]);
+  await add("public");
+  assert.equal(network.list().length, 1);
+  host.user = { address: "0x0a" };
+  await assert.rejects(
+    add("private", "https://other.example/graphql/r"),
+    /RemoteDenied: this site does not send your account .*rustRenown/,
+  );
 });

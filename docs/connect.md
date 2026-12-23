@@ -198,6 +198,20 @@ An origin has a scheme, a host and a port, and no path. `["*"]` permits all serv
 
 The default is strict to protect the account of the user. A token of Connect names no server that it is for, so a server that gets it can use it at another server until it expires. For the same reason the worker sends a token only to the [peers in `rustRenown`](#bind-an-account-and-trusted-peers), and a signed-in user can sync only with these peers. That list is fixed when the site is built, and `allowedOrigins` does not extend it. **The rule covers the worker, not the page.** Before the worker gets a new drive, Connect looks up its address and sends the token of a signed-in user with that request. Do not enter an address that you do not trust.
 
+### When a remote syncs
+
+The worker syncs each remote on its own schedule. An application can set these values when it adds a remote with `sync.add`. The names are those of TypeScript.
+
+| Value | Default | Meaning |
+| --- | --- | --- |
+| `channelConfig.parameters.pollIntervalMs` | `interval` of `worker.mjs`, or 3000 | Time between the end of an exchange and the next one |
+| `channelConfig.parameters.retryBaseDelayMs` | 1000 | Longest delay after the first failure. It doubles with each further failure |
+| `channelConfig.parameters.retryMaxDelayMs` | 300000 | Limit for the retry delay |
+| `channelConfig.parameters.requestTimeoutMs` | 15000 | Time for one request, at most 60000. A sign-out waits for a request that runs |
+| `options.pollBehavior` | `"auto"` | `"manual"` exchanges only after `sync.triggerPull` and for an edit |
+
+A retry waits for a random time between half of its delay and all of it, so that many clients do not come back to a server at the same moment. The delay starts again when the browser is online again, when a tab starts the worker and with each new edit. An edit never waits longer than the interval of the site, also for a manual remote.
+
 ### When a server refuses a drive
 
 When a server refuses a new drive, Connect asks a user without access to sign in, and shows the reason of any other refusal. The drive is then not added, so add it again after the sign-in. Connect does this itself for the drives in `defaultDrives`. A server that does not answer within 5 seconds does not hold up the user: the drive is added, and its documents arrive when the server is back. A drive that a server refuses later has the sync state `error`, and Connect shows its sign-in page for it.
