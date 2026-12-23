@@ -246,12 +246,18 @@ function bundleOnce(entry, name) {
       );
     });
 }
+// Whether code of the package ran before its modules were installed.
+let packageCodeRan = false;
+function runPackageCode(path) {
+  packageCodeRan = true;
+  return import(pathToFileURL(path).href);
+}
 // The bundler gives a CommonJS module a default export only. Published
 // workflow pieces are CommonJS, so load it once to learn its other names.
 async function namedExports(path, name, contents) {
   const probe = join(dir, "probe-" + name);
   writeFileSync(probe, contents, { flag: "wx" });
-  const loaded = (await import(pathToFileURL(probe).href)).default;
+  const loaded = (await runPackageCode(probe)).default;
   rmSync(probe);
   const names = Object.keys(Object(loaded)).filter(
     (key) => !["default", "__esModule"].includes(key),

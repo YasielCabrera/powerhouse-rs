@@ -1,10 +1,42 @@
 // Appended to import.mjs by the Rust CLI. npm chooses the transitive closure
 // and checks registry integrity from its cache. Do not copy a developer's
 // node_modules, npmrc, scripts, workspace links or registry credentials.
+// Only a project that npm prepared for this one build gives its modules away:
+// writing the many small files again takes as long as the installation.
 import { isBuiltin } from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, rmdirSync } from "node:fs";
 import { devNull } from "node:os";
+
+// Move the modules of the project, so that npm only has to remove some.
+function takeModules(from, to, lock) {
+  // Code of the package can have changed a file, or still use one.
+  if (!request.takeModules || packageCodeRan) return false;
+  // npm removes modules that an archive brings without saying so.
+  for (const path of Object.keys(lock.packages)) {
+    const folder = join(dirname(from), path, "node_modules");
+    if (!path || !existsSync(folder)) continue;
+    for (const name of readdirSync(folder)) {
+      const names = name.startsWith("@")
+        ? readdirSync(join(folder, name)).map((part) => name + "/" + part)
+        : [name];
+      if (names.some((n) => !lock.packages[path + "/node_modules/" + n]))
+        return false;
+    }
+  }
+  try {
+    renameSync(from, to);
+    return true;
+  } catch {
+    // On Windows another program can have a file open.
+    return false;
+  }
+}
+function removeEmpty(folder) {
+  for (const entry of readdirSync(folder, { withFileTypes: true }))
+    if (entry.isDirectory()) removeEmpty(join(folder, entry.name));
+  if (!readdirSync(folder).length) rmdirSync(folder);
+}
 
 function installOffline(result, candidates) {
   const projectDir = resolve(request.project ?? ".");
@@ -99,10 +131,14 @@ function installOffline(result, candidates) {
       flag: "wx",
       mode: 0o600,
     });
-  write("package.json", pkg);
+  const modules = join(dir, "node_modules");
+  const taken = takeModules(join(projectDir, "node_modules"), modules, lock);
+  // npm prune writes the name of the project to its state, and without one the
+  // name of this temporary folder.
+  write("package.json", taken ? { name: source.name, ...pkg } : pkg);
   write("package-lock.json", lock);
   const args = [
-    "ci",
+    taken ? "prune" : "ci",
     "--offline",
     "--ignore-scripts",
     "--no-bin-links",
@@ -132,7 +168,15 @@ function installOffline(result, candidates) {
       "Offline installation failed. Populate the local cache with npm ci --ignore-scripts in the runtime project and retry.",
     );
   }
-  mkdirSync(join(dir, "node_modules"), { recursive: true });
+  if (taken) {
+    // It also changes the lock, and leaves the folders of the scopes.
+    for (const name of ["package.json", "package-lock.json"])
+      rmSync(join(dir, name));
+    write("package.json", pkg);
+    write("package-lock.json", lock);
+    if (existsSync(modules)) removeEmpty(modules);
+  }
+  mkdirSync(modules, { recursive: true });
   for (const name of external) {
     if (!file(join(dir, "node_modules", name, "package.json")))
       throw Error("Missing runtime package after installation: " + name);

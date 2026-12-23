@@ -83,7 +83,8 @@ pub struct Options {
     /// Prefer the source files to a build of them.
     #[arg(skip)]
     development: bool,
-    /// The cache that has the packages of the runtime dependency project.
+    /// The cache of a runtime dependency project that npm made only for this
+    /// build. The build can take the modules of that project.
     #[arg(skip)]
     npm_cache: Option<PathBuf>,
 }
@@ -232,7 +233,8 @@ impl Options {
         let recipe = self.recipe()?;
         let request = json!({"source":self.source,"dir":dir,"sdk":root,"name":self.name,"recipe":recipe,"discover":self.discover,
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),
-                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development});
+                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development,
+                "takeModules":self.npm_cache.is_some()});
         let mut child = Command::new("node")
             .env_clear()
             .envs(
@@ -252,6 +254,7 @@ impl Options {
                 .iter()
                 .filter_map(|key| std::env::var_os(key).map(|value| (*key, value))),
             )
+            .envs(crate::npm::PLAIN_WRITES)
             .envs(self.npm_cache.iter().map(|path| ("npm_config_cache", path)))
             .args(self.development.then_some("--enable-source-maps"))
             .args([
