@@ -43,7 +43,7 @@ mod waits;
 pub use anyhow::Result;
 pub use async_trait::async_trait;
 pub use blocks::{
-    Action, Call, Effect, Environment, Failure, NodeAction, Outcome, Secret, Secrets,
+    Action, Call, Effect, Environment, Failure, NodeAction, Outcome, Secret, Secrets, SharedSecrets,
 };
 pub use definitions::unfinished_runs;
 pub use engine::{Builder, Engine, Limits};

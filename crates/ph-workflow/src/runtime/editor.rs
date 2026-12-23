@@ -346,22 +346,19 @@ impl RuntimeGraph {
         for flow in self.executable(ctx) {
             for (id, piece) in self.bindings(flow) {
                 let oauth = self.engine.oauth.as_ref().and_then(|m| m.connection(id));
-                let stat = self
-                    .vault
-                    .stat(id)
-                    .await
-                    .ok()
-                    .filter(|s| s.owned_by(Some(&flow.id)));
+                let secrets = &self.engine.secrets;
+                let ok = secrets.resolve(&flow.id, piece, id).await.is_ok();
+                // A workflow that may use it says more than one that may not.
+                if !ok && found.contains_key(id) {
+                    continue;
+                }
+                let stat = self.vault.stat(id).await.ok();
+                // Its label is for those who may use it.
+                let stat = stat.filter(|s| ok || s.owned_by(Some(&flow.id)));
                 let name = oauth
                     .map(|c| c.name.as_str())
                     .or_else(|| stat.as_ref().and_then(|s| s.label.as_deref()))
                     .unwrap_or(piece);
-                let ok = self
-                    .engine
-                    .secrets
-                    .resolve(&flow.id, piece, id)
-                    .await
-                    .is_ok();
                 let mut status = if ok { "ACTIVE" } else { "MISSING" };
                 // The next refresh cannot work, also if the token still does.
                 if let (Some(manager), Some(c)) = (&self.engine.oauth, oauth)
@@ -409,15 +406,18 @@ impl RuntimeGraph {
             )
     }
     pub(super) async fn check_connection(&self, ctx: &RequestContext, id: &str) -> Result<Value> {
+        let mut refused = None;
         for flow in self.executable(ctx) {
             if let Some((_, piece)) = self.bindings(flow).find(|(x, _)| *x == id) {
-                return Ok(
-                    match self.engine.check_credential(&flow.id, piece, id).await {
-                        Ok(result) => result,
-                        Err(error) => json!({"ok":false,"detail":error.to_string()}),
-                    },
-                );
+                match self.engine.check_credential(&flow.id, piece, id).await {
+                    Ok(result) => return Ok(result),
+                    // Another workflow can have the right to use it.
+                    Err(error) => refused = refused.or(Some(error)),
+                }
             }
+        }
+        if let Some(error) = refused {
+            return Ok(json!({"ok":false,"detail":error.to_string()}));
         }
         let Some(docs) = &self.engine.documents else {
             bail!("no connection with this identifier");

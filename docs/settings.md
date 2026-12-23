@@ -580,6 +580,7 @@ OAuth applications and connections for workflow pieces. See [the sign-in of a co
 | `workflowOauth.connections[].id` | text | Required | The ID that a step or trigger has as its `connectionId`. |
 | `workflowOauth.connections[].name` | text | Required | The name that an editor shows. |
 | `workflowOauth.connections[].workflowId` | text | Required | The workflow that may use the connection. |
+| `workflowOauth.connections[].sharedWorkflowIds` | list of text |  | More workflows that may use it, with the same sign-in. |
 | `workflowOauth.connections[].connectorId` | text | Required | The name of the piece that gets the token. |
 | `workflowOauth.connections[].appId` | text | Required | The app that signs in. |
 | `workflowOauth.connections[].authUrl` | text | Required | Where a person signs in. `{shop}` stands for the field `shop` of `config`. |
@@ -589,6 +590,10 @@ OAuth applications and connections for workflow pieces. See [the sign-in of a co
 | `workflowOauth.connections[].prompt` | text |  | The `prompt` of the sign-in. `omit` sends none. The default is `consent`. |
 | `workflowOauth.connections[].basicAuth` | `true` or `false` | `false` | Send the client ID and its secret in the `Authorization` header. |
 | `workflowOauth.connections[].issuer` | text |  | Providers using a shared callback can supply the issuer response parameter. Require an exact match when an issuer is configured. |
+
+### `workflowSecrets`
+
+The other workflows that may use a secret, by the reference of the secret. The workflow that the secret was created for always may. Value: list of text by name. See [share a secret or a connection](operations.md#share-a-secret-or-a-connection).
 
 ### `workflowAccess`
 

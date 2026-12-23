@@ -166,3 +166,50 @@ async fn options_have_the_access_of_the_caller() -> Result<()> {
     }
     s.stop().await
 }
+
+/// One credential for two workflows. A connection document has no list of
+/// workflows: its permissions decide who may publish one that uses it.
+#[tokio::test]
+async fn two_workflows_share_a_connection_and_its_rotation() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let connection = s.account(me, "first-password").await?;
+    let mut flows = vec![];
+    for (person, name) in [(me, "One"), (me, "Two"), (&w.reader, "Three")] {
+        let mut knows = step(
+            "knows",
+            "piece-test",
+            "knows",
+            json!({"guess":"first-password"}),
+        );
+        knows["connectionId"] = json!(connection.document_id);
+        let mut edits = vec![trigger(CORE, "manual", json!({}))];
+        edits.extend(add(knows));
+        edits.extend([publish(), status("ENABLED")]);
+        let flow = s.create(person, WORKFLOW, name).await?;
+        s.edit(person, &flow, edits).await?;
+        flows.push(flow);
+    }
+    let right = async |flow| {
+        let run = s.fire(me, flow).await?;
+        anyhow::ensure!(run["status"] == "SUCCEEDED", "{run}");
+        Ok(run["steps"][0]["output"]["right"].clone())
+    };
+    for flow in &flows[..2] {
+        assert_eq!(right(flow).await?, true);
+    }
+    // The publisher of the third one may not read the connection.
+    let refused = s.fire(&w.reader, &flows[2]).await;
+    says_why(refused, "cannot read connection")?;
+
+    let reference = s.state(&connection).await?["secretRefs"][0]["ref"].take();
+    let rotate = format!(
+        r#"mutation{{workflowRuntime{{rotateSecret(ref:{reference},value:"second-password"){{version}}}}}}"#
+    );
+    s.call(me, &rotate).await?;
+    for flow in &flows[..2] {
+        assert_eq!(right(flow).await?, false);
+    }
+    s.stop().await
+}

@@ -301,3 +301,5 @@ mod access;
 mod oauth;
 #[path = "workflow_runtime/requests.rs"]
 mod requests;
+#[path = "workflow_runtime/shared.rs"]
+mod shared;

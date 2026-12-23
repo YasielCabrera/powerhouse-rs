@@ -669,3 +669,48 @@ async fn each_piece_gets_a_sign_in_in_its_form() -> Result<()> {
     assert_eq!(found, json!({"shop":"acme","team":"T42"}));
     d.stop().await
 }
+
+#[tokio::test]
+async fn the_workflows_of_a_list_share_one_sign_in() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let provider = Provider::default();
+    let port = provider.listen().await?;
+    let client = folder.path().join("client.json");
+    let mut w = World::new().await?;
+    // The first settings have one workflow, as before there was a list.
+    w.sign_ins = Some(shop(port, &client, json!({}))?);
+    let d = Desk::run_flows(&w, vec![orders("orders")?], provider.clone(), port).await?;
+    let (state, _) = d.start_id(&w.admin, "shop").await?;
+    d.provider
+        .says(shop_tokens("access-first", "refresh-first", 2));
+    assert_eq!(d.back(&state).await?, 200);
+    d.stop().await?;
+
+    let both = json!({"sharedWorkflowIds":["returns"]});
+    w.sign_ins = Some(shop(port, &client, both)?);
+    // Nobody can use the connection without being on the list.
+    let flows = ["orders", "returns", "other"].map(orders);
+    let flows = flows.into_iter().collect::<Result<Vec<_>>>()?;
+    let refused = w.serve(flows.clone(), true).await.err().context("other")?;
+    let reason = "the workflow \"other\" may not use the OAuth connection \"shop\"";
+    assert!(refused.to_string().starts_with(reason), "{refused}");
+    let missing = w.serve(flows[..1].to_vec(), true).await.err();
+    let missing = missing.context("returns")?.to_string();
+    assert!(missing.contains("\"returns\""), "{missing}");
+
+    // The sign-in from before goes on, and one refresh is for both.
+    let d = Desk::run_flows(&w, flows[..2].to_vec(), provider, port).await?;
+    d.provider.heard();
+    d.provider
+        .says(shop_tokens("access-refreshed", "refresh-next", 3600));
+    for id in ["orders", "returns"] {
+        until("the next token", async || {
+            let run = d.run(&w.admin, &named(id)).await?;
+            assert_eq!(run["status"], "SUCCEEDED", "{run}");
+            Ok((run["output"]["refreshed"] == true).then_some(()))
+        })
+        .await?;
+    }
+    assert_eq!(d.provider.heard().len(), 1);
+    d.stop().await
+}

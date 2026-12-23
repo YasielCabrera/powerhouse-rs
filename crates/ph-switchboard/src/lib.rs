@@ -690,7 +690,10 @@ impl Installation {
             let limits = config.workflow_limits.clone();
             let max_bytes = limits.file_bytes as u64;
             let mut setup = workflow::Builder::new(reactor.store().clone())
-                .secrets(vault.clone())
+                .secrets(workflow::SharedSecrets::new(
+                    vault.clone(),
+                    config.workflow_secrets.clone(),
+                ))
                 .limits(limits);
             if let Some(origin) = host.trust.public() {
                 setup = setup.public_url(&format!("{origin}{}", config.server.prefix))?;
@@ -729,6 +732,13 @@ impl Installation {
                 setup = setup.oauth(manager.await?);
             }
             let engine = setup.observer(reactor.config().observer.clone()).build()?;
+            for id in config.workflow_secrets.values().flatten() {
+                engine.workflow(id).ok().with_context(|| {
+                    format!(
+                        "workflowSecrets names the workflow \"{id}\", which the settings do not have"
+                    )
+                })?;
+            }
             workflow_engine = Some(engine.clone());
             workflow_nodes.extend(engine.piece_workers());
             processors.extend(engine.document_triggers().await?);
