@@ -5,7 +5,7 @@
 
 Build local-first desktop applications, write code-first document models and run a Switchboard with Rust. Each Reactor keeps its own signed history. Peers can exchange edits across Rust and TypeScript over the Powerhouse GraphQL sync API.
 
-**Development release.** The workspace targets the code-first API in `6.3.0-dev.30`. Read the [compatibility and test matrix](docs/qualification.md) before selecting a package, client or store. The examples use private local data directories and open loopback servers.
+**Development release.** The workspace targets the code-first API in `6.3.0-dev.30`. Read the [differences from TypeScript](docs/differences.md) and the [compatibility and test matrix](docs/qualification.md) before selecting a package, client or store. The examples use private local data directories and open loopback servers.
 
 ## Run a desktop app
 
@@ -57,6 +57,7 @@ Add to the project later with `ph-rs generate document-model`, `editor`, `web-ed
 | Learn the words of Powerhouse | [Powerhouse in five minutes](docs/concepts.md) |
 | Install the command line tool and the server | [Install guide](docs/install.md) |
 | Move from the TypeScript CLI and servers | [Moving guide](docs/moving.md) |
+| Find what differs from TypeScript, and what is not tested | [Differences](docs/differences.md) |
 | Build a Rust model, editor, processor and subgraph | [Application guide](docs/applications.md) and [runnable tracker](crates/ph-tracker) |
 | Ship a desktop application or embed Switchboard | [Desktop guide](docs/desktop.md) and [native workspace](crates/ph-desktop) |
 | Find a command of the TypeScript CLI | [Command map](docs/commands.md) |

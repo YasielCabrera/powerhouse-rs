@@ -147,7 +147,7 @@ A valid setting that Rust does not have becomes a notice of `host inspect`, `hos
 
 | Key in `config.switchboard` | On a Rust host |
 | --- | --- |
-| `auth.enabled`, `auth.admins`, `auth.documentPermissions.enabled`, `auth.defaultProtection` | Supported. Without `defaultProtection` a Rust server [protects documents by default](qualification.md#boundaries-to-preserve) |
+| `auth.enabled`, `auth.admins`, `auth.documentPermissions.enabled`, `auth.defaultProtection` | Supported. Without `defaultProtection` a Rust server [protects documents by default](differences.md#access) |
 | `auth.requireAuthenticatedCaller`, `auth.requireAuthenticatedCallerExemptPaths`, `auth.resolveIdentity`, `auth.credentialCacheTtlMs` | Supported |
 | `auth.access` | `mode`, `gateUrl`, `appId` and `graceMs`. `gateToken` is an error. Set `VETRA_GATE_TOKEN` |
 | `auth.renown` | `url`, `switchboardUrl` and the source `remote`. Other sources are an error. Set `node.renownDirectory` in a `--config` file |
@@ -1215,7 +1215,7 @@ A server has the `analytics` query and the `analyticsStore` of packages, as in T
 - With the policy `OPEN`, everybody can read and change the rows. With every other policy, the query needs a supreme administrator, as in TypeScript. In this port, so does a package that calls the store in a resolver. The processors of packages can always use it.
 - A metric gets the Pascal case of the name that a package writes, by the rule of TypeScript. A query for `OpenTasks` finds the rows of `open_tasks`, and a query for `open_tasks` finds nothing. The conversion below gives existing rows these names, too. So change a query that uses another spelling.
 - `start` and `end` of a query take the short ISO forms of TypeScript, such as `2024-02`, `20240201`, `2024-W05` and `2024-02-01T00:00`, in UTC. A text that is not a date is an error with the code `BAD_USER_INPUT`. TypeScript ignores it and returns another period. A time without a date, and the name of a time zone, are such errors in Rust only.
-- Some other queries have [another result than in TypeScript](qualification.md#analytics-that-differ).
+- Some other queries have [another result than in TypeScript](differences.md#analytics-that-differ).
 - When a currency conversion without a `start` has no price for a period, `value` is `null` there. The other periods keep their values. TypeScript also returns `null`, with a GraphQL error for each such value. With a `start`, the periods before the first price have the value 0, as in TypeScript.
 - `dimensions` lists each path with a slash at the end, as TypeScript does. Its `label`, `description` and `icon` are `null` until a package sets one of them. A label counts for all sources, and for each dimension that has the path at that time. The last label replaces the one before it.
 - The store of a server that had analytics before is [converted at the first start](#storage-growth-and-cleanup).

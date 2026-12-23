@@ -1,0 +1,310 @@
+# Differences from TypeScript
+
+This page lists the known differences between this port and Powerhouse `6.3.0-dev.30` in TypeScript, with their effects and what to do. Four topics have more details in a list of their own, [which this page links](#about-this-page). Read it before you [move a project](moving.md). Documents, operations, hashes, signatures, the GraphQL API and the sync protocol are the same, unless a row says otherwise.
+
+| Area | Most important |
+| --- | --- |
+| [Documents](#documents) | Only code-first models, and one document protocol |
+| [Sync](#sync) | HTTPS between servers, and one refused document does not stop the others |
+| [Connect](#connect) | Its own browser store, fixed packages, and a list of permitted servers |
+| [Desktop](#desktop) | An import before the first start, and updates only with the Powerhouse shell |
+| [Workflows](#workflows) | An administrator is necessary, and an unknown result of a step is not repeated |
+| [Packages](#packages) | An operator approves each package, and it runs in its own process |
+| [Commands and tools](#commands-and-tools) | The names of `ph`, without Vetra and Studio |
+| [Server](#server) | Its own store, `127.0.0.1` for a host file, and limits for requests |
+| [Access](#access) | Documents are protected by default, and credentials are always checked |
+| [Not decided or not tested](#not-decided-or-not-tested) | Signed releases, a security review, live providers and long load |
+
+## Documents
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| Only code-first models load. TypeScript also loads models in the earlier format | A package with only earlier models stops the import with `Package has no code-first document-model exports` | [Convert the models](packages.md#convert-models-of-the-earlier-format) with the TypeScript CLI |
+| A document needs base-reducer 3 and signature 2. TypeScript also opens earlier protocols | A sync, an import and a check refuse the document and name its protocol | [Copy it in TypeScript](operations.md#copy-documents-of-an-earlier-protocol) first |
+| `powerhouse/document-model`, the design of a model in Vetra, is not supported | The design does not open. The other documents of its drive synchronize | [Edit designs in TypeScript](interop.md#designs-of-document-models) |
+| A document whose model is not installed is read-only. TypeScript can still rename or delete it | Each write fails with `ModelUnavailable` | [Install the model](operations.md#models-that-change-or-disappear) |
+| A JavaScript reducer gets the state as stored JSON for every operation. TypeScript keeps the live value until it reads a stored copy | A reducer that puts `NaN`, `undefined` in a list, a `Date` or a `Map` into the state can compute another state, or fail | Keep only JSON values in the state |
+| A state with an unpaired surrogate fails the job | The edit is not stored | Do not cut a text in the middle of a character |
+| The result of a model in Rust must fit its schema. TypeScript and [the JavaScript hosts of this port](interop.md#unusual-reducer-results) do not check it | The same wrong reducer is refused in Rust and stored in TypeScript | Return a declared error for a change that the model cannot do |
+| The typed input of a reducer in Rust has the simple defaults of the schema. A reducer in TypeScript gets the action as it is | An action without the field can give another state, if the two reducers treat it differently | Send the field, as the GraphQL API does, or [use the default in both reducers](../crates/ph-model/README.md#shapes-and-metadata) |
+| JavaScript engines word their own errors differently | A model in QuickJS or in a browser that is not Chromium can store another error text than Node. TypeScript has this in those browsers too | Throw errors with a text of your own |
+| An action can have at most 16 signatures, and each needs all five fields. TypeScript reads only the last one | An action with more is refused | Sign an action again only when it is necessary |
+| [Some signatures get another code](#signatures-that-differ) | A client that reads the code can see another one | See the list |
+| The drive `powerhouse/document-drive` sorts ids as English does, and characters outside ASCII come last. TypeScript uses the locale of its host | An id such as `é` can give another hash | Use ids with ASCII characters |
+| Equal names in a drive get their number by the time of each entry. In TypeScript the order of arrival decides | After edits at the same time, peers can show `Docs (2)` and `Docs (3)` for different files, and another order of the list. The ids are equal | Use the id and not the shown name |
+| A drive list leaves out a file whose document is missing or hidden from the reader, and does not count its name | Two readers can see different numbers in names | Use the id |
+| The Rust client refuses an empty folder name, and a move of a folder into itself | The call fails. Such an entry from a peer is accepted, as in TypeScript | Correct the call |
+| Workflow and connection documents do not keep the order of keys in JSON | A change of only this order does not set `updatedAt`. An error can name another unknown key first | Nothing |
+| [A job runs again](operations.md#temporary-failures) only when its model process ended or ran out of time. TypeScript repeats each error that it does not know as final | Some errors arrive at once, and not after four attempts | Repeat the request if the cause is temporary |
+| The receipt of a finished job stays for [7 days](operations.md#storage-growth-and-cleanup), also after a restart. TypeScript keeps it until the process ends | `jobStatus` answers `Job not found` after that time | Set `node.jobRetentionDays` |
+| Jobs and models have [limits](operations.md#job-and-model-limits) for size, time and memory | A very large document or a slow reducer can fail | Raise `node.limits` or `node.modelLimits` |
+
+[Drive cases](../interop/drive-cases.json), [workflow documents](../interop/workflow-documents.json), [reducer results](../interop/reducer-cases.json) and [signatures](../interop/signature-cases.mjs) are recorded from TypeScript and compared in the tests.
+
+### Signatures that differ
+
+Rust reports [the codes of TypeScript](operations.md#refused-signatures), with these exceptions:
+
+- `UNSIGNED_IDENTITY` does not occur, because every document needs v2 signatures.
+- There is no `signatureVerification: "log"`, which accepts a bad signature and only reports it.
+- A delegation is refused if its carrier names another issuer than its statement, fills the unused fields, or is for another document or workflow.
+- A client action that repeats an id and also has a bad signature gets the code of the bad signature. TypeScript can report `DUPLICATE_ACTION`.
+
+## Sync
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| A server connects to a peer over HTTPS only, except on the same computer. TypeScript accepts every address | A peer with plain HTTP in a private network is refused | [Set `allowInsecureHttp`](operations.md#enroll-a-client-and-synchronize-a-private-drive) for that peer |
+| Without `node.protocol`, a Rust server turns on document decisions, authorization, groups and conditions. In TypeScript they are off by default | Peers with different values can decide differently about the same edit | [Set the same values](operations.md#match-peer-behavior) on all peers |
+| A server opens a `powerhouse/document-drive` only with a setting | A drive of Connect or of `client.drives.create` is refused with `ModelUnavailable` | [Set `node.documentDrive`](operations.md#drives-from-typescript) |
+| When a server refuses a push, the client sends each document alone. A TypeScript client stops all documents of the push | Only the refused document stops | [Repair that document](operations.md#repair-one-document-of-a-channel) |
+| Operations that cannot be applied wait for each channel, and are tried again after a restart. TypeScript waits for a person, and stops the document for all channels | The document can continue by itself. Three more types of dead letters exist: `MODEL_UNAVAILABLE`, `FORBIDDEN` and `OUTSIDE_FILTER` | [Remove the cause](operations.md#repair-one-document-of-a-channel) |
+| An operation with a bad signature is a dead letter on the receiving peer. TypeScript only emits an event | The operator sees it. In both, the sender is not told | Look at `SIGNATURE_INVALID` |
+| If the signer of a received operation is not trusted, its document waits. TypeScript skips only that operation | The later edits of this document wait too | Give the server [the credential](operations.md#choose-the-trust-boundary) |
+| A drive whose state differs at a peer is reported as `HASH_MISMATCH` | The edits stay. A difference that starts after edits at the same time can be missed | [Compare the models](operations.md#drives-from-typescript) of both peers |
+| Both refuse an edit that moves more than 1,000 operations, but Rust does not count operations that came from the same peer | Rust can accept an edit that TypeScript refuses | [Keep the default limit](interop.md#how-late-an-edit-may-be) in a mixed fleet |
+| One push has at most 100,000 operations | A longer time offline than that ends in a dead letter | [Raise `maxPushOperations`](operations.md#request-limits) |
+| A server ignores the start time in a `touchChannel` request | It sends the whole history. The client drops what it has | Nothing |
+| The owner of a channel is checked on every server, also for a push, and the letter case of the address has no effect. TypeScript checks it only with permissions | `ChannelOwnerMismatchError` where TypeScript permits the request | [Use a channel for each device and user](operations.md#replace-the-server-behind-an-address) |
+| An administrator can repair a channel over GraphQL. TypeScript has these calls only inside its process | More control for the operator | [See the mutations](operations.md#repair-one-document-of-a-channel) |
+| The inspector adds `lastError`. `receivingPages` is always false, and `reconnecting` does not occur | A monitor sees `error` instead | [Read the states](operations.md#find-out-why-a-peer-does-not-sync) |
+| An erasure that `failed` is tried again without a request, and a drive waits for a document that failed | A drive can stay until its last document is erased | [Remove the cause](operations.md#an-erasure-that-does-not-finish) |
+
+## Connect
+
+These rows are about a site with the Rust worker. The Connect of TypeScript also works with a Rust server.
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| The worker has a browser store of its own | The site offers to copy the earlier documents. It does not copy the application key, the sign-in, attached files and processor data | [Replace a TypeScript site](connect.md#replace-a-typescript-site) |
+| Documents of the `legacy` signature policy are not supported | The build stops at that setting | [Change the policy in TypeScript](connect.md#a-site-with-the-legacy-signature-policy) first |
+| The Reactor needs a shared worker that is a module. TypeScript can also run it inside the page | An older browser gets a message, and the online mode if the site has a server | [Supported browsers](connect.md#supported-browsers) |
+| Chromium refuses a stored file above 127 MiB. The history of a profile is one such file, and the attachments are another | A profile with a long history stops accepting edits. It keeps the last complete copy | Use [the `remote` mode](connect.md#select-a-deployment) for very large collections. See [the limit](connect.md#when-the-workspace-does-not-open) |
+| The browser keeps attached files and sends them later. TypeScript stores them on a Switchboard | Files work offline, up to 32 MiB each by default | [Set `maxAttachmentBytes`](connect.md#a-typescript-editor-and-a-rust-model) |
+| The packages are fixed when the site is built. TypeScript also installs them from a registry | A user cannot add a package | [Build the site again](connect.md#the-packages-of-a-site-are-fixed) |
+| A build stops at a setting that it cannot apply, such as Vetra Studio or an image that does not exist. TypeScript skips the image | The message names the key | [Settings that a build refuses](connect.md#settings-that-a-build-refuses) |
+| The base path is fixed at build time | `PH_CONNECT_BASE_PATH` has no effect | [Set it in the project](connect.md#serve-a-site-below-a-base-path) |
+| A deployment can change only some settings. The container of TypeScript accepts every key | The server does not start with another key or a wrong type | [See which ones](connect.md#change-the-settings-of-one-deployment) |
+| The worker syncs only with the servers that the site permits. TypeScript syncs with every address | A drive of another server is refused, and the message names its origin | [Permit the server](connect.md#permit-other-servers) |
+| Only Clear Storage and Restart Worker are open to everyone. TypeScript permits every control of the inspector | Other controls give a reason and do nothing. The database explorer lists no tables | [Set `allowAdmin`](connect.md#restart-clear-and-inspect-the-local-store) |
+| SQL of a page can only read the processor tables, within limits | Other statements fail with `QueryNotApprovedError` | [List the statement](connect.md#read-processor-tables-in-an-editor) |
+| Pages have a stricter policy for scripts and frames, as a header | Another site cannot show Connect in a frame | [Add it to `frame-ancestors`](connect.md#limit-what-the-pages-can-load) |
+| A remote is asked every 3 seconds, and a request can take 15 seconds. In TypeScript these are 2 and 60 seconds | A change can arrive a little later | [Set the values](connect.md#when-a-remote-syncs) |
+| `sync.add` refuses options that this port does not have, such as `persistence: "session"` | The error names the option | [Use the supported ones](connect.md#when-a-remote-syncs) |
+| A drive is added when its server does not answer. In TypeScript `sync.add` fails | The documents arrive later | Nothing |
+| A new drive that a server refuses is forgotten. TypeScript tries it again at the next start | The user adds it again after the sign-in | [See when a server refuses a drive](connect.md#when-a-server-refuses-a-drive) |
+| A drive list shows a file when its document has arrived. TypeScript shows it before | A file appears a moment later, and opens at once | Nothing |
+| The sync status stays after a restart and is there for a new tab. The events 20001 to 20004 for a single job are not sent | Code that listens to these events gets nothing. Connect does not use them | [Use the status of the document](connect.md#sync-status-of-a-document) |
+| A refused account, a store that does not open and a worker that stops give a message. TypeScript reloads or shows nothing | The user can act | [Read the messages](connect.md#when-the-workspace-does-not-open) |
+
+## Desktop
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| There are three ways to build an app. TypeScript has one, the Powerhouse shell | Only `--tauri` has a sign-in page, a tray and updates | [Choose a way](desktop.md#build-and-distribute-a-desktop-app) |
+| The app has another database and does not open the TypeScript one | An update of an installed app stops with a message until its documents are imported | [Import them](desktop.md#replace-a-typescript-desktop-app) before you publish the update |
+| The import does not take attached files, the application key and processor data | Only the earlier app has these files | Keep a backup of its data folder |
+| The address, data, site, replay rules and administrators of an app are fixed. In TypeScript, variables of the computer can change them | The log names each variable without an effect | [Set them before the build](desktop.md#settings-of-the-person-who-uses-the-app) |
+| Some entries of `settings.json` tune only the TypeScript service, such as `concurrency.workflowRuns` | The log names them | [See the entries](desktop.md#settings-of-the-person-who-uses-the-app) |
+
+The other rows are about an app without `--tauri`:
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| The page has one native command, which opens an address in the system browser. The Powerhouse shell has more | Code for another command of that shell does not work. One click opens one page, and an address with a password is refused | [Use `openExternal`](desktop.md#open-a-page-in-the-system-browser) |
+| Each download opens the save dialog of the system, and the page has no `showSaveFilePicker` | Code that calls this function needs the normal download | [See downloads](desktop.md#save-a-download) |
+| A start error is a dialog, and the log leaves out details that can quote a document | The log has less than the one of the shell | [See the log](desktop.md#start-log-and-error-message) |
+| The app opens only `.phd` and `.phdm` files of up to 64 MiB | A larger file is refused with a reason | [Synchronize the document](desktop.md#share-documents-and-files) instead |
+
+The published shell cannot export a file or open one from the Finder on macOS, in its TypeScript apps too. See [the ways around it](desktop.md#limits-of-the-published-shell).
+
+## Workflows
+
+This table has the differences that you can notice first. [Workflows that differ](qualification.md#workflows-that-differ) has the details and some smaller ones.
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| Workflows need an administrator and a policy other than `OPEN`. A local TypeScript server runs them without a sign-in | The server does not start with workflows in its settings. It stores workflow documents but does not run them | [Set up the first workflow](operations.md#run-the-first-workflow) |
+| Workflow documents need a setting of their own. In TypeScript, the setting for workflows is enough | A published document is stored and does nothing | [Turn them on](operations.md#run-workflow-documents) |
+| A draft never starts | Only a published version runs | Publish the workflow |
+| A workflow does not start if its piece is unknown, its publisher cannot use a connection, or a variable has a wrong value. In TypeScript the run starts and fails | The log has the reason, and there is no failed run | [See the reasons](operations.md#run-workflow-documents) |
+| A run that waited continues with the access of the person who published its version. TypeScript takes the last publisher | A new publisher does not change runs that wait | Start the run again |
+| A step whose result is not known, for example after a timeout, is `INDETERMINATE`. TypeScript follows the retry and the `error` branch | The run fails, and a rerun is refused until somebody decides. So nothing happens twice | [Settle the step](operations.md#settle-a-step-whose-outcome-is-unknown), or say that a repetition is safe |
+| Tests, also of a draft, `fire`, `rerun` and the use of connections need `WRITE`. In TypeScript `READ` is often enough | `FORBIDDEN` for a reader | [Give the grant](operations.md#who-may-use-a-workflow) |
+| A workflow of the settings is no document. Drives and owners give no access to it | Only a grant for its id counts | [Give the grant](operations.md#who-may-use-a-workflow) |
+| Administrators see every run. In TypeScript the signed policy of a document can hide a run from them too | A run can show them data of a document that they cannot open | Choose administrators with care |
+| A run that goes on after a pause or a restart gets the real values of its secrets, which the vault stores encrypted until the run ends. TypeScript has only the redacted history then | The step works. In TypeScript it fails | Nothing |
+| The Reactor piece of a workflow document cannot query an index, change permissions or pass on an action that it signed itself | The step fails | Do this outside the workflow |
+| The workflow screens are in a Connect site only if they are on when it is built. TypeScript always has their code | A setting of a deployment cannot add them | Set `connect.app.workflowsEnabled` in the project, and build the site again |
+| The MCP tools for workflows belong to the server. In TypeScript they belong to the assistant of Connect. `checkConnection` counts as a tool that writes | It gets `FORBIDDEN` without the setting | [Set `mcp.allowWrites`](operations.md#mcp-tools) |
+| The catalog of pieces needs a sign-in | An anonymous page gets `null` | Sign in |
+| The secret of an OAuth app goes only to the hosts that the settings of the app list | The sign-in of a connection document fails for another host | List the token host of the provider |
+| A run has limits for its steps, and its loops fail at a limit | A very long loop stops | [See the limits](operations.md#conditions-dates-and-loops) |
+| An approval, a delay or a wait works inside a loop. TypeScript refuses it | Such a workflow does not run in TypeScript | Do not use it if the workflow must run on both |
+| An `approvers` setting without an address fails the step. TypeScript lets everyone who can change the workflow decide | The run fails | [Name the approvers](operations.md#decide-who-approves) |
+| A parked workflow still accepts deliveries of its core webhook. TypeScript answers 404 | Each one leaves a `CANCELLED` run | [Stop the sender](operations.md#deliveries-that-start-a-workflow) |
+| A repeated delivery starts a run again when `retentionDays` removed the first one | A very late repetition runs twice | [Keep runs longer](operations.md#deliveries-that-start-a-workflow) than the sender repeats |
+| Runs of a removed workflow stay until somebody cancels them | They do not go on, and stay in the lists | [Cancel them](operations.md#change-a-workflow-that-has-unfinished-runs) |
+| The fields of an object in a text are in alphabetical order | The text of `{{trigger.payload}}` can differ | Select single fields |
+
+## Packages
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| A server never downloads a package. TypeScript loads each name of `PH_PACKAGES` and `installPackage` from its registry | `installPackage` fails for a name that is not approved | [Approve it once](packages.md#install-a-package-in-a-project) |
+| `installPackage` also starts the subgraphs, processors and jobs, and replaces an installed package. TypeScript loads only models, and refuses the second call | The whole package works without a restart | [A piece or a plugin](packages.md#add-a-published-package-to-a-server) still needs a restart |
+| Package code runs in processes of its own. In TypeScript it runs inside the server | It does not see objects of the server, and it has [limits](operations.md#limit-the-code-of-packages) for time, memory and messages | [See what it can use](packages.md#what-package-code-can-use) |
+| A missing member of the host is an error with its name, such as `graphqlManager is not supported by this host` | Code that uses private objects needs a change | [See the members](packages.md#what-package-code-can-use) |
+| Package code sees only the variables that the operator lists | Another variable is `undefined`, without an error | [List them](operations.md#give-variables-to-a-package) |
+| Each package has its own tables. In TypeScript all share one database | A package cannot read the tables of another one | [Use its subgraph](packages.md#store-tables) |
+| Authorization services answer only for the caller of the current request. TypeScript answers for each address at each time | A question about another person, or in a timer, is an error | [Ask during the request](packages.md#decide-who-can-read-your-data) |
+| `documentPermissionService` applies the rules of the `auth` subgraph. TypeScript leaves them to the package | A change without the right to manage a document fails | Call it for a user who has the right |
+| Readable documents are computed for each query. TypeScript keeps a table | A filter costs more on a large server | [Filter only where necessary](packages.md#decide-who-can-read-your-data) |
+| Resolvers do not get `authorization`, `cookie` and other credentials. For a WebSocket they get its headers, not the `connectionParams` | Code that reads a token finds nothing | [Use `ctx.user`](packages.md#read-the-headers-of-a-request) |
+| Some error codes are for the server only, and large `extensions` are left out | The client gets `INTERNAL_SERVER_ERROR` | [Use a code of your own](packages.md#throw-an-error-from-a-resolver) |
+| A schema has only the shared types that it names, and cannot add a resolver to them | A subgraph that does so is refused | [Use `extend type`](packages.md#types-that-packages-share) |
+| If two schemas conflict, only the first package is served, and the log names both. TypeScript keeps both endpoints, but the combined schema can fail | The second subgraph is missing | [Change the order or a name](operations.md#packages-that-fail-at-startup) |
+| `schema.entity(...)` for GraphQL federation is refused | The import stops, or the subgraph is left out | [Use a query field](packages.md#graphql-federation) |
+| A processor gets the operations of its drive, of the documents in it and of purges. TypeScript gives it every operation that matches | A processor does not see other drives | [Create it for each drive](packages.md#write-a-processor) |
+| A write of a processor is checked as the write of an anonymous caller. TypeScript does not check it | A write to a protected document fails | [See `dispatch`](packages.md#write-a-processor) |
+| The list of processors also has those of a drive whose factory failed | They show the error of the factory | Correct the factory, and [retry the processor](operations.md#inspect-retry-and-replay-processors) |
+| An operation without an installed model has no `resultingState`, and there is no `document-indexer` | Code must handle both | [See processors](packages.md#write-a-processor) |
+| The package of `ph-rs build` has models only | It brings no editors, subgraphs or processors to TypeScript | [Publish those from TypeScript](packages.md#export-an-npm-package) |
+
+`analyticsStore` has [a list of its own](#analytics-that-differ).
+
+## Commands and tools
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| `ph-rs` has the names of `ph`, but not all commands and options | A missing command fails with exit code 2 and names the closest one | [Look it up](commands.md) |
+| Nothing is published: no binaries, no crates and no image | The first installation compiles the source | [Install from Git](install.md) |
+| Vetra, Vetra Studio and DevTools are not ported | A Rust project has no visual tools | [Write the source, or stay in TypeScript](applications.md#visual-tools) for designs |
+| `ph-rs login` replaces an earlier sign-in, and stops at an unknown answer of the service. `ph login` asks for a logout first | No logout is necessary | Nothing |
+| `ph-rs` has its own key, and does not look for the one of the TypeScript tools | Grants to the earlier key do not apply | [Import the key](operations.md#sign-in-with-a-renown-service) |
+| A host file can have settings that a Rust server cannot follow | A harmless one gives a notice. Another one is an error that names what to use | [See each setting](operations.md#settings-of-a-host-file) |
+| `ph-rs run HOST` has no `dev`, `preview`, `migrate` and `reset` | The error names what to use | [See the verbs](operations.md#verbs-of-a-host) |
+| `ph-rs mcp` needs a running server. `ph mcp` can start one | It fails without a server | [Start the server first](operations.md#connect-an-mcp-client-over-stdio) |
+
+## Server
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| The store has another format, in SQLite or PostgreSQL. TypeScript migrates its own earlier stores | A server refuses a TypeScript store and changes nothing in it | [Move the documents](operations.md#move-the-documents-of-a-typescript-server) |
+| A server stops when its port is in use. TypeScript tries the next 20 | The start fails with the port in the message | [Set another port](operations.md#a-port-that-is-in-use) |
+| A host file without an address listens on `127.0.0.1`. TypeScript listens on every interface | Other computers cannot connect | [Set `runner.host`](operations.md#settings-of-a-host-file) and a sign-in |
+| A server speaks HTTP only. TypeScript has `server.https` | A host with this setting stops with an error | [Put a proxy in front](deployment.md#serve-https) |
+| A server refuses pages of other origins, and a local or `OPEN` server refuses unknown host names. TypeScript accepts both | A web app on another address is blocked | [Set `server.origins` or `allowedHosts`](operations.md#addresses-browsers-and-proxies) |
+| Forwarded headers count only after a setting. TypeScript always trusts them | Links have the wrong address behind a proxy | [Set `publicUrl`](operations.md#addresses-browsers-and-proxies) |
+| Only one server writes to a store. TypeScript has no such rule for PostgreSQL | A second server waits, and a rolling update never finishes | [Stop the first one before](operations.md#one-writer-for-each-store) |
+| While the database is away, GraphQL answers with status 503. TypeScript answers with 200 and an error | A proxy sees the failure | [Run it under a supervisor](operations.md#one-writer-for-each-store) |
+| Queries, connections, subscriptions and requests have limits. TypeScript has only the body size and the timeouts of Node | A very large query gets `QUERY_TOO_COMPLEX` | [Change the limits](operations.md#request-limits) |
+| Attachments have a limit of 256 MiB, and a reservation ends after 1 hour. TypeScript has no limit, and 24 hours | A larger file gets status 413 | [Change the limits](operations.md#attachment-limits) |
+| Some variables and settings of TypeScript have no effect | The start logs a warning for each variable, and one for all server keys of `powerhouse.config.json`. It does not name keys for Connect, Studio or the generators | [See the variables](settings.md#typescript-variables-without-an-effect) and [the keys](operations.md#the-project-file) |
+| A `.env` or `powerhouse.config.json` that cannot be read stops the start. TypeScript continues without it | A typing mistake is visible at once | [Correct the file](operations.md#where-a-server-reads-its-settings) |
+| Without a list of plugins, a host has no MCP and no attachments. TypeScript has both | The endpoints are missing | [Name the plugins](operations.md#settings-of-a-host-file) |
+| Metrics of the Node process do not exist, there is no profiler, and Sentry gets errors only | Some charts stay empty | [See the metrics](operations.md#exported-metrics) and [the reports](operations.md#metrics-traces-and-error-reports) |
+| Reactor Monitor can view a server, but not start or configure it. The inspector lists both types of drives | The host builder and the routing panel do not work | [See what works](operations.md#view-a-server-in-reactor-monitor) |
+| The router for several servers refuses a document that no backend has. TypeScript selects a backend. A few calls are missing | An error where TypeScript sends the request on | [See the differences](../crates/ph-router/README.md#differences-from-typescript) |
+| There is no gateway for GraphQL federation | A gateway cannot resolve entities | [Use one server](packages.md#graphql-federation) |
+| `newDocument()` of the TypeScript client writes `toVersion: 0` for a `powerhouse/reactor-drive`, and Rust refuses it | `createDocument` with that document fails | [Set it to 1](deployment.md#spread-drives-over-several-servers) |
+| The tools of MCP that write are off on a network address. TypeScript always offers them | A call gets `FORBIDDEN` with the setting | [Set `mcp.allowWrites`](operations.md#mcp-tools) |
+| Some answers of MCP differ, and `getCodegenStatus` does not exist | An assistant can see another code | [See the list](qualification.md#mcp-tools-that-differ) |
+
+### GraphQL answers that differ
+
+For invalid requests, reads of missing documents and errors that a model declares, a Rust server gives the same codes and HTTP status as TypeScript. The text of a declared error is the same too, and the text for a missing document is always `Document not found: <id>`. [The comparison](../interop/graphql-answers.mjs) sends the same requests to both servers. This table has the answers that are known to differ, and why. `INTERNAL` stands for `INTERNAL_SERVER_ERROR`.
+
+| Request | TypeScript | Rust | Reason |
+| --- | --- | --- | --- |
+| Read a deleted document, also with a typed query or with `get` in package code | `NOT_FOUND` by default. The state at the deletion with `REACTOR_DOCUMENT_DECISIONS=true` | Always `NOT_FOUND` | A client must not show a deleted document. `documentOperations` keeps the history, and `documentServed` is true, so that a peer can fetch the deletion. TypeScript hides this history too, unless that setting is on. |
+| Write to a deleted document with `execute` or `executeAsync` | Refused with the text `Document <id> was deleted at <time>`: `INTERNAL` for `execute`, a failed job for `executeAsync` | `INTERNAL`, `Failed to execute actions: Document not found: <id>` | It is the same answer as for a missing document. |
+| `evaluateActions` on a deleted document | `allAllowed` is false | `NOT_FOUND` | It answers like the other queries of a client. |
+| Rename, delete or edit a missing document, or create one below a missing parent. `evaluateActions` or a list of relationships for a missing document | `INTERNAL` | `NOT_FOUND` | The client can tell a missing document from a failure of the server. |
+| `execute` on a missing document | `INTERNAL`, `Failed to execute actions: Document <id> not found` | `INTERNAL`, `Failed to execute actions: Document not found: <id>` | One text for all missing documents. The TypeScript browser client looks for this one. |
+| `executeAsync` or `executeBatch` on a missing document | A failed job | An error, `INTERNAL` for `executeAsync` and `NOT_FOUND` for `executeBatch` | Permissions are checked before a job starts, and a missing document has none. |
+| `findDocuments` below a missing parent | An empty list | `NOT_FOUND` | An empty list would say that the parent exists. |
+| A page limit below 0 in `findDocuments`, `documentModels` or `documentOperations`. A limit of 0, a cursor of another form or a negative `sinceRevision` in `documentOperations` | A list: empty, complete or without its last items | `BAD_USER_INPUT` | The request has a mistake, and the list would hide it. |
+| An empty ID, or one that is too long | `NOT_FOUND` | `BAD_USER_INPUT` | No document can have such an ID. |
+| `addRelationship` or `removeRelationship` with a missing target | Succeeds | `NOT_FOUND` | A relationship to nothing gives a parent a child that nobody can open. |
+| `removeRelationship` from a document to itself | Succeeds | `OPERATION_REJECTED` | No such relationship can exist. |
+| `addRelationship` from a document to itself | `INTERNAL` | `OPERATION_REJECTED` | The document refuses it, not the server. |
+| An action with an unknown scope | Stored | `INTERNAL`, `Failed to execute actions: unknown scope` | No reducer and no permission rule covers such a scope. |
+| An action with an unknown type | Stored without an error | Stored with the error `undeclared operation <type>` | The history shows that the action did nothing. |
+| An action with an invalid signature | `INTERNAL`, `Failed to execute actions: Invalid signature …` | `InvalidSignatureError` with the same reason | Peers and clients can tell it from a failure of the server. |
+| `createDocument` with an unsigned document whose state has no default `auth` part | Creates the document | `SIGNED_ACTION_REQUIRED` | Only a signed action may choose the permissions of a document. |
+| `createDocument` with an operation that is not valid | Ignores it | `BAD_USER_INPUT` | A part of the import would be lost without a message. |
+| A sync call for the channel of another user | `FORBIDDEN` | `ChannelOwnerMismatchError` | A Rust peer keeps its operations and tries again. After `FORBIDDEN` it gives them up. |
+| An unknown remote in the inspector | `INTERNAL` | `NOT_FOUND` | The client can tell a missing remote from a failure of the server. |
+| The `_empty` field of an input without fields | Stored in the action | Not stored | The schema needs the field, and the model does not have it. |
+| A database or file error in a resolver | The text of the error | `Internal server error`, and the text in the log | The text can contain paths, addresses and table names. |
+| A store that does not answer | Status 200 and an error | Status 503 and `STORE_UNAVAILABLE` | A proxy and a client can see that a later try can succeed. |
+| A write whose signer cannot be checked, because the service for it does not answer | A failed job after 4 attempts | Status 503 and `TRUST_UNAVAILABLE` after 2 seconds, or after 5 when the service holds the connection | The operations are not lost. A sync client sends them again. |
+| A query that is too large or costs too much | Runs | `QUERY_TOO_COMPLEX` | One caller cannot block the server. See [request limits](operations.md#request-limits). |
+| A request with the hash of a persisted query instead of its text | `PERSISTED_QUERY_NOT_FOUND`, and the client sends the text once | `BAD_REQUEST` with status 400 | Rust does not store queries. Turn persisted queries off in the client. |
+
+The text of a syntax or validation error comes from the GraphQL library, so its words differ. Other texts can differ in their words too, and a Rust text has no prefix such as `Failed to fetch document:`, except in `execute`, `executeAsync` and `findDocuments`.
+
+### Analytics that differ
+
+For the same rows, Rust and TypeScript return the same periods, values and labels, except in the cases below. The [analytics comparison](../interop/analytics-contract.mjs) uses the browser store of TypeScript. The store of its server is another class with the same rules. The comparison stores the same rows in both, runs the same queries, and checks the result of each side for the cases of this table.
+
+| Query | TypeScript | Rust | Reason |
+| --- | --- | --- | --- |
+| No `start`, and the first row that was stored is not the earliest | Begins at the first stored row. The sum still includes the earlier rows | Begins at the earliest row | The order of the writes must not decide which periods the answer has. |
+| No `start`, and a value that is spread over a time, which ends after the `end` of the query | Goes on until the value ends | Stops at `end` | The caller asked for this end. |
+| `*` or a list such as `web,mobile` in the `select` of a dimension | Finds no rows | Finds the rows of each path that matches | The path syntax of TypeScript has both forms, but its store compares them as plain text. |
+| Two dimensions whose paths have labels | Both have the label of the last one | Each path has its own label | One label would be wrong. |
+| One path in two dimensions, such as `team` and `area` | Counts a row once for each of these dimensions, so the values are too large | Counts each row once | A value must not depend on the dimensions of other rows. |
+| A `start` or `end` that is not a date | Ignores it | `BAD_USER_INPUT` | The answer would have other periods than the caller asked for. |
+| A currency conversion without a `start` and without a price for a period | `value` is `null`, with a GraphQL error for each such value | `value` is `null` | The other periods are complete, and many clients drop an answer with errors. |
+
+The `analyticsStore` of a package differs too:
+
+- In a resolver, Rust gives it the rights of the caller, and it can write only in a mutation. TypeScript checks neither. `onSetup` of a subgraph cannot write either.
+- `getMatchingSeries` sorts the rows by their start and has no row numbers in `id`. TypeScript sorts them in the order of the writes. In both, the answer has every row before the `end` of the query. In Rust, it must also fit in one message to the package, 16 MiB by default.
+- A listener for a source in another process runs after the write has returned, and its error does not reach the writer. See [watch an analytics source](packages.md#watch-an-analytics-source).
+- With the setting `analytics: true`, a Rust server also has [rows for its documents](operations.md#analytics).
+
+## Access
+
+| Difference | Effect | What to do |
+| --- | --- | --- |
+| A document without permissions of its own is protected. TypeScript opens it to every caller | Users lose access to such documents after a move. A server with the variables of TypeScript logs a warning | [Set `DEFAULT_PROTECTION`](operations.md#execution-and-service-settings) |
+| An `OPEN` server listens only on this computer. TypeScript also opens it to the network | The start fails with a network address | [Turn on a sign-in](operations.md#choose-the-trust-boundary), or set `PH_ALLOW_PUBLIC_OPEN` for a network that you trust |
+| New settings that open protected documents need a confirmation. TypeScript applies them at once | The start stops | [Add `--confirm-open`](operations.md#change-the-access-settings) to one start |
+| A token needs an end, at most 7 days from now. TypeScript also accepts a token without an end | An older script gets `UNAUTHENTICATED` | [Make a shorter token, or raise the limit](operations.md#which-tokens-a-server-accepts) |
+| A token can name the server that it is for. TypeScript refuses each token with an audience | A token for another server is refused in both | [Set `authorization.audience`](operations.md#which-tokens-a-server-accepts) |
+| The credential behind a token is always checked | The start fails with `SKIP_CREDENTIAL_VERIFICATION=true` | [Approve your own identity](operations.md#develop-without-a-renown-service) |
+| A `RENOWN_SOURCE` other than `remote` needs a step before the first start. TypeScript uses `remote` for an unknown value | The start fails, and the message names the value | [Move the credential checks](operations.md#move-the-credential-checks-of-a-typescript-server) |
+| A kept credential ends at the date that its wallet signed. TypeScript accepts it longer while the Renown service is away | Users sign in again after that date | [See a private server](operations.md#run-a-private-server-on-your-own-computer) |
+| A server makes a new key. It does not take the one of the TypeScript server | A policy that names the earlier key does not apply | [Give a grant to an account address](moving.md#what-does-not-move-by-itself) first |
+| An upload needs an account that can create or change a document. TypeScript accepts each verified account | Status 403 for a reader | [See attachment limits](operations.md#attachment-limits) |
+| Secrets in a host file are errors, such as the URL of a database | The import stops and names the variable to use | [Set the variable](operations.md#settings-of-a-host-file) |
+
+## Not decided or not tested
+
+These points are open. Decide yourself if you need them before you depend on this port.
+
+| Open point | State |
+| --- | --- |
+| Independent security review | Nobody outside the project has reviewed the code. The [tests](qualification.md#what-is-compared) check expected decisions only |
+| Signed desktop releases | No release is signed or notarized for macOS or Windows. The [publisher](desktop.md#package-an-application) must do it |
+| Updates of a desktop app | Tested with a throwaway key and a feed on the same computer, never from a hosted feed |
+| Desktop apps on Windows and Linux | The Windows installers and the [Powerhouse shell](desktop.md#keep-the-powerhouse-shell) on Windows and Linux were never installed and tested |
+| Live provider accounts | OAuth, workflow pieces, S3, Renown, the licence check and AI models ran against local replacements. Try each provider that you need |
+| Safari and Firefox | The tests use the WebKit and Firefox engines of Playwright. The released browsers were never tested |
+| Long load | There is no test that runs for days or with many real users. [The benchmarks](qualification.md#growth-with-the-size-of-a-server) are short |
+| Kubernetes | [The example](deployment.md#restart-replace-and-upgrade-the-container) is not tested |
+| Published releases | Binaries, crates, an image and the [contract kit](../contracts/KIT.md#get-the-kit) are not published. The owner of the port decides about them |
+
+## About this page
+
+This page and the lists that it links are complete as far as the differences are known. These lists have more details:
+
+- [Workflows](qualification.md#workflows-that-differ)
+- [MCP tools](qualification.md#mcp-tools-that-differ)
+- [The router for several servers](../crates/ph-router/README.md#differences-from-typescript)
+- [Variables without an effect](settings.md#typescript-variables-without-an-effect)
+
+A change that adds or removes a difference also changes its row here. The owner of the port can still change this form and each difference that is a decision.

@@ -583,7 +583,7 @@ try {
     { a, b },
   );
   // With document decisions, TypeScript shows the state at the deletion. Rust
-  // answers as TypeScript does by default. See docs/qualification.md.
+  // answers as TypeScript does by default. See docs/differences.md.
   const [kept, missing] = tombstones;
   for (const { document } of [kept.data.one, kept.data.two])
     assert.equal(document.state.document.isDeleted, true);
