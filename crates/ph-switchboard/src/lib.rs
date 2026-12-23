@@ -599,7 +599,8 @@ impl Installation {
         let mut pieces = vec![];
         for package in &runtime.packages {
             for (i, entry) in package.extensions.iter().enumerate() {
-                if entry.kind == "piece" {
+                // Without the runtime, nothing can call a piece.
+                if entry.kind == "piece" && config.workflow_runtime != Some(false) {
                     ensure!(
                         !runtime.manager.replaceable(&package.name),
                         "workflow pieces require a fixed deployment"

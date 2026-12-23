@@ -13,6 +13,7 @@ import {
   mkdirSync,
   rmSync,
   realpathSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -75,7 +76,7 @@ const stopApp = async () => {
     application = null;
   }
 };
-function supervisor(admin = account) {
+function supervisor(admin = account, settings = {}) {
   const child = spawn(node, [launcher, "run", "desktop"], {
     cwd: stack,
     env: {
@@ -83,13 +84,14 @@ function supervisor(admin = account) {
       PH_USER_DATA_DIR: join(root, "local"),
       PH_STOP_ON_STDIN: "1",
       ...(admin ? { ADMINS: admin, RENOWN_SOURCE: "kept" } : {}),
+      ...settings,
     },
     stdio: ["pipe", "ignore", "pipe"],
   });
   return child;
 }
-async function start() {
-  service = supervisor();
+async function start(settings) {
+  service = supervisor(account, settings);
   service.stderr.pipe(process.stderr, { end: false });
   closed = once(service, "exit");
   await waitFor("/ready", "Rust service", closed);
@@ -259,6 +261,37 @@ async function denied() {
     clearTimeout(timer);
   }
 }
+// The shell turns the settings.json of the person into variables. Others can
+// come from the computer, and they must not change what the build fixed.
+async function followsSettings() {
+  const settings = join(root, "settings.json");
+  writeFileSync(settings, JSON.stringify({ memory: { mainMb: 2048 } }));
+  const started = start({
+    LOG_LEVEL: "debug",
+    PH_WORKFLOWS_ENABLED: "false",
+    PORT: "1",
+    AUTH_ENABLED: "false",
+    PH_REACTOR_DATABASE_URL: "postgres://127.0.0.1:1/other",
+  });
+  let log = "";
+  service.stderr.on("data", (chunk) => (log += chunk));
+  await started;
+  for (const name of ["PORT", "AUTH_ENABLED", "PH_REACTOR_DATABASE_URL"])
+    assert.match(log, new RegExp(`^${name} has no effect in this app`, "m"));
+  assert.match(log, /^memory\.mainMb in settings\.json has no effect/m);
+  assert.match(log, /DEBUG/);
+  const guest = await fetch(origin + "/graphql/r", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: '{"query":"{__typename}"}',
+  });
+  assert.equal(guest.status, 401);
+  await stop();
+  rmSync(settings);
+  console.log(
+    "PASS settings of the person in the service, and a fixed address, store and sign-in",
+  );
+}
 async function enter(page) {
   await page.goto(origin + "/");
   await page.waitForFunction(() => !!window.ph?.reactorClient?.read);
@@ -334,6 +367,7 @@ try {
     await signIn(page);
     await stopApp();
     await denied();
+    await followsSettings();
     await start();
     assert.equal(
       (
