@@ -34,18 +34,23 @@ pub async fn listing_for(
     layout.listing(&documents)
 }
 
+/// The files and folders of one drive.
 #[derive(Clone)]
 pub struct Drive {
     client: Client,
+    /// The drive document.
     pub key: DocumentKey,
 }
 impl Drive {
+    /// Use a document as a drive.
     pub fn new(client: Client, key: DocumentKey) -> Self {
         Self { client, key }
     }
+    /// Read all files and folders.
     pub async fn listing(&self) -> Result<Listing> {
         listing(&self.client.read(), &self.key).await
     }
+    /// Find a file or a folder by its ID.
     pub async fn node(&self, id: &str) -> Result<Node> {
         self.listing()
             .await?
@@ -89,9 +94,11 @@ impl Drive {
         handle.readable().await?.ensure_applied()?;
         Ok(handle)
     }
+    /// Add a folder.
     pub async fn mkdir(&self, name: &str, parent: Option<&str>) -> Result<Node> {
         Ok(self.mkdir_with_receipt(name, parent).await?.0)
     }
+    /// As [`Self::mkdir`], with the jobs of the write.
     pub async fn mkdir_with_receipt(
         &self,
         name: &str,
@@ -113,9 +120,11 @@ impl Drive {
             .await?;
         Ok((self.node(id).await?, h.into()))
     }
+    /// Add an existing document as a file.
     pub async fn add(&self, child: &Document, parent: Option<&str>) -> Result<Node> {
         Ok(self.add_with_receipt(child, parent).await?.0)
     }
+    /// As [`Self::add`], with the jobs of the write.
     pub async fn add_with_receipt(
         &self,
         child: &Document,
@@ -135,9 +144,11 @@ impl Drive {
         let h = self.commit(actions).await?;
         Ok((self.node(&child.header.id).await?, h.into()))
     }
+    /// Create a document as a file of this drive.
     pub async fn create(&self, model: &str, name: &str, parent: Option<&str>) -> Result<Document> {
         self.create_at(model, None, name, parent).await
     }
+    /// As [`Self::create`], with a version of the model.
     pub async fn create_at(
         &self,
         model: &str,
@@ -147,6 +158,7 @@ impl Drive {
     ) -> Result<Document> {
         self.create_file(model, version, name, parent, false).await
     }
+    /// As [`Self::create`], with permissions for this app key alone.
     pub async fn create_protected(
         &self,
         model: &str,
@@ -155,6 +167,7 @@ impl Drive {
     ) -> Result<Document> {
         self.create_protected_at(model, None, name, parent).await
     }
+    /// As [`Self::create_protected`], with a version of the model.
     pub async fn create_protected_at(
         &self,
         model: &str,
@@ -217,9 +230,11 @@ impl Drive {
         }
         Ok(doc)
     }
+    /// Rename a file or a folder.
     pub async fn rename(&self, id: &str, name: &str) -> Result<Node> {
         Ok(self.rename_with_receipt(id, name).await?.0)
     }
+    /// As [`Self::rename`], with the jobs of the write.
     pub async fn rename_with_receipt(&self, id: &str, name: &str) -> Result<(Node, WriteSet)> {
         let node = self.node(id).await?;
         ensure!(!name.trim().is_empty(), "missing node name");
@@ -250,9 +265,11 @@ impl Drive {
         };
         Ok((self.node(id).await?, result))
     }
+    /// Move a file or a folder. No parent is the top of the drive.
     pub async fn move_node(&self, id: &str, parent: Option<&str>) -> Result<Node> {
         Ok(self.move_with_receipt(id, parent).await?.0)
     }
+    /// As [`Self::move_node`], with the jobs of the write.
     pub async fn move_with_receipt(
         &self,
         id: &str,

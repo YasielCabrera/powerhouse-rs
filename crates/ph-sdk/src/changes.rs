@@ -8,19 +8,27 @@ use serde_json::{Value, json};
 use std::pin::Pin;
 use tokio::sync::broadcast::error::RecvError;
 
+/// Which changes to follow. An empty field permits all.
 #[derive(Default, Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ChangeSearch {
+    /// The document type.
     #[serde(rename = "type")]
     pub document_type: Option<String>,
+    /// Only children of this document.
     pub parent_id: Option<String>,
+    /// Only these document IDs.
     pub ids: Option<Vec<String>>,
+    /// Only these slugs.
     pub slugs: Option<Vec<String>>,
+    /// The branch.
     pub branch: Option<String>,
+    /// Only these scopes.
     pub scopes: Option<Vec<String>>,
 }
 
 impl ChangeSearch {
+    /// Read the filters of a GraphQL subscription.
     pub fn from_filters(search: &Value, view: &Value) -> Result<Self> {
         anyhow::ensure!(
             view["revision"].is_null(),
@@ -54,20 +62,28 @@ impl ChangeSearch {
     }
 }
 
+/// The relationship that a change is about.
 #[derive(Default, Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeContext {
+    /// The parent document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// The child document.
     pub child_id: String,
+    /// Whether the child was erased and not only deleted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub purged: bool,
 }
 
+/// One change of documents.
 #[derive(Clone, Debug)]
 pub struct DocumentChange {
+    /// What happened.
     pub kind: Change,
+    /// The documents after the change.
     pub documents: Vec<Document>,
+    /// The relationship, if the change is about one.
     pub context: Option<ChangeContext>,
 }
 
@@ -106,6 +122,7 @@ impl DocumentChange {
     }
 }
 
+/// A stream of changes. It ends when you drop it.
 pub type ChangeFeed = Pin<Box<dyn Stream<Item = Result<DocumentChange>> + Send>>;
 
 impl Client {
@@ -116,6 +133,8 @@ impl Client {
     }
 }
 
+/// Turn one event of the Reactor into a change, if the search and the view
+/// permit it.
 pub async fn project_change(
     view: &View,
     search: &ChangeSearch,

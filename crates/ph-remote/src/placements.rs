@@ -6,6 +6,7 @@ use ph_wire::Fault;
 use ph_wire::{DOCUMENT, GLOBAL, validate_name};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The files and folders of one drive on a server.
 #[derive(Clone)]
 pub struct Drive {
     writer: Writer,
@@ -13,6 +14,7 @@ pub struct Drive {
 }
 
 impl Writer {
+    /// The files and folders of a drive.
     pub fn drive(&self, id: &str) -> Drive {
         Drive {
             writer: self.clone(),
@@ -51,6 +53,7 @@ impl Drive {
         Ok(())
     }
 
+    /// Create a document from its JSON as a file of the drive.
     pub async fn add_draft(&self, draft: &Value, parent: Option<&str>) -> Result<Document> {
         let (key, layout) = self.layout().await?;
         self.parent(&key, parent).await?;
@@ -119,6 +122,7 @@ impl Drive {
         );
         Ok(node)
     }
+    /// Find a file or a folder by its ID.
     pub async fn node(&self, id: &str) -> Result<drive::Node> {
         self.lookup(&self.layout().await?.0, id).await
     }
@@ -199,6 +203,7 @@ impl Drive {
         }
         Ok(())
     }
+    /// Add a folder.
     pub async fn mkdir(&self, name: &str, parent: Option<&str>) -> Result<drive::Node> {
         ensure!(!name.trim().is_empty(), "missing folder name");
         let (key, layout) = self.layout().await?;
@@ -236,6 +241,7 @@ impl Drive {
         self.commit(&key, changes).await?;
         self.lookup(&key, &file.id).await
     }
+    /// Rename a file or a folder.
     pub async fn rename(&self, id: &str, name: &str) -> Result<drive::Node> {
         ensure!(!name.trim().is_empty(), "missing node name");
         let (key, layout) = self.layout().await?;
@@ -252,6 +258,7 @@ impl Drive {
         }
         self.lookup(&key, id).await
     }
+    /// Move a file or a folder. No parent is the top of the drive.
     pub async fn move_node(&self, id: &str, parent: Option<&str>) -> Result<drive::Node> {
         let (key, layout) = self.layout().await?;
         self.parent(&key, parent).await?;

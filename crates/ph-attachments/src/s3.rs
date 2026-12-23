@@ -11,10 +11,14 @@ const SECRET: &str = "PH_ATTACHMENT_S3_SECRET_ACCESS_KEY";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct S3Config {
+    /// The address of the S3 service.
     pub endpoint: String,
+    /// The region of the bucket.
     pub region: String,
+    /// The start of each object name.
     #[serde(default = "default_prefix")]
     pub prefix: String,
+    /// Put the bucket in the path and not in the host name.
     #[serde(default)]
     pub force_path_style: bool,
 }

@@ -2,31 +2,45 @@ use super::*;
 
 const NODE: &str = "__typename ... on DriveFileNode{id driveId name parentFolder documentType} ... on DriveFolderNode{id driveId name parentFolder}";
 
+/// A file or a folder of a drive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "__typename", rename_all_fields = "camelCase")]
 pub enum DriveNode {
+    /// A document in the drive.
     #[serde(rename = "DriveFileNode")]
     File {
+        /// The ID of the document.
         id: String,
+        /// The drive.
         drive_id: String,
+        /// The name.
         name: String,
+        /// The folder that holds it. None is the top of the drive.
         parent_folder: Option<String>,
+        /// The type of the document.
         document_type: String,
     },
+    /// A folder.
     #[serde(rename = "DriveFolderNode")]
     Folder {
+        /// The ID of the folder.
         id: String,
+        /// The drive.
         drive_id: String,
+        /// The name.
         name: String,
+        /// The folder that holds it. None is the top of the drive.
         parent_folder: Option<String>,
     },
 }
 impl DriveNode {
+    /// The ID.
     pub fn id(&self) -> &str {
         match self {
             Self::File { id, .. } | Self::Folder { id, .. } => id,
         }
     }
+    /// The name.
     pub fn name(&self) -> &str {
         match self {
             Self::File { name, .. } | Self::Folder { name, .. } => name,
@@ -68,17 +82,24 @@ impl From<DriveNode> for drive::Node {
         }
     }
 }
+/// One page of files and folders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveNodes {
+    /// The files and folders.
     pub results: Vec<DriveNode>,
+    /// Where the next page starts.
     pub next_cursor: Option<String>,
+    /// Whether there is another page.
     pub has_more: bool,
 }
+/// Files or folders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Kind {
+    /// Files.
     File,
+    /// Folders.
     Folder,
 }
 
@@ -86,11 +107,15 @@ pub enum Kind {
 /// three different operations in the Drive API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parent<'a> {
+    /// The whole drive.
     Any,
+    /// The top of the drive.
     Root,
+    /// One folder, by its ID.
     Folder(&'a str),
 }
 impl Client {
+    /// Find a file or a folder by its ID.
     pub async fn drive_node(&self, drive: &str, id: &str) -> Result<Option<DriveNode>> {
         self.0
             .request(
@@ -112,6 +137,7 @@ impl Client {
             )
             .await
     }
+    /// List files and folders, page by page.
     pub async fn drive_nodes(
         &self,
         drive: &str,

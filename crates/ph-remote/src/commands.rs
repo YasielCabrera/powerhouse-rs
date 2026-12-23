@@ -13,6 +13,7 @@ use std::{
 type Gate = futures::lock::Mutex<()>;
 type Chains = Arc<Mutex<BTreeMap<(String, String), Weak<Gate>>>>;
 
+/// Sends edits to a server, with a signature if it has a signer.
 #[derive(Clone)]
 pub struct Writer {
     pub(crate) client: Client,
@@ -22,8 +23,10 @@ pub struct Writer {
     chains: Chains,
 }
 
+/// How to upgrade a document.
 #[derive(Clone, Copy, Debug)]
 pub struct UpgradeOptions {
+    /// How often to try again after another write came first.
     pub max_conflict_retries: u32,
 }
 impl Default for UpgradeOptions {
@@ -35,6 +38,7 @@ impl Default for UpgradeOptions {
 }
 
 impl Client {
+    /// A writer without a signer. It waits up to 30 seconds for a job.
     pub fn writer(&self) -> Writer {
         Writer {
             client: self.clone(),
@@ -47,10 +51,12 @@ impl Client {
 }
 
 impl Writer {
+    /// Sign the actions with this key.
     pub fn signed_by(mut self, signer: Identity) -> Self {
         self.signer = Some(Arc::new(signer));
         self
     }
+    /// How long to wait for a job.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -61,6 +67,7 @@ impl Writer {
         self.models = Arc::new(models);
         self
     }
+    /// The client behind this writer.
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -71,6 +78,7 @@ impl Writer {
             ..self.clone()
         }
     }
+    /// Whether the writer has a signer.
     pub fn is_signed(&self) -> bool {
         self.signer.is_some()
     }
@@ -156,6 +164,7 @@ impl Writer {
         })
     }
 
+    /// Send actions to a document as one job.
     pub async fn submit(&self, key: &DocumentKey, mut actions: Vec<Action>) -> Result<WriteHandle> {
         let (key, doc) = self.resolve(key).await?;
         ensure!(
@@ -171,9 +180,11 @@ impl Writer {
         let accepted = self.client.submit(&key, &actions).await?;
         self.handle(key, accepted)
     }
+    /// Send actions and read the document after them.
     pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<Document> {
         self.submit(key, actions).await?.document().await
     }
+    /// Send one action and read the document after it.
     pub async fn apply(&self, key: &DocumentKey, action: Action) -> Result<Document> {
         self.execute(key, vec![action]).await
     }
@@ -231,14 +242,17 @@ impl Writer {
         Ok(result)
     }
 
+    /// Rename a document.
     pub async fn rename(&self, key: &DocumentKey, name: &str) -> Result<Document> {
         self.apply(key, Action::new("SET_NAME", json!({"name":name})))
             .await
     }
+    /// Change the slug.
     pub async fn slug(&self, key: &DocumentKey, slug: &str) -> Result<Document> {
         self.apply(key, Action::new("SET_SLUG", json!({"slug":slug})))
             .await
     }
+    /// Choose the editor that opens the document.
     pub async fn editor(&self, key: &DocumentKey, editor: Option<&str>) -> Result<Document> {
         self.apply(
             key,
@@ -247,9 +261,11 @@ impl Writer {
         .await
     }
 
+    /// Undo the last edit of a scope that can be undone.
     pub async fn undo(&self, key: &DocumentKey, scope: &str) -> Result<Document> {
         self.retract(key, scope, false).await
     }
+    /// Apply the last undone edit of a scope again.
     pub async fn redo(&self, key: &DocumentKey, scope: &str) -> Result<Document> {
         self.retract(key, scope, true).await
     }

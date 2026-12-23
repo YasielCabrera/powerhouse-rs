@@ -20,9 +20,13 @@ pub struct Options {
     pub traces_endpoint: Option<String>,
     /// False sends traces only.
     pub metrics: bool,
+    /// The name of this server in the exported data.
     pub service_name: String,
+    /// The time between two exports of metrics.
     pub interval_ms: u64,
+    /// The time for one export.
     pub timeout_ms: u64,
+    /// The part of the traces to send, from 0 to 1.
     pub sample_ratio: f64,
     /// Describe this server in all exported data, such as `tenant.id`.
     pub attributes: BTreeMap<String, String>,

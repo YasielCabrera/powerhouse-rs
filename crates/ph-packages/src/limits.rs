@@ -15,12 +15,14 @@ pub struct ModelLimits {
     /// One call of a reducer, a validator or an upgrade.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_seconds: Option<u64>,
+    /// The heap of the model in MiB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_memory_mb: Option<u32>,
     /// One message between the server and the model, in each direction. It
     /// holds the state of the document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_message_bytes: Option<usize>,
+    /// Other limits by package name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub packages: BTreeMap<String, PackageLimits>,
 }
@@ -28,10 +30,13 @@ pub struct ModelLimits {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PackageLimits {
+    /// As `callSeconds` above, for this package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_seconds: Option<u64>,
+    /// As `workerMemoryMb` above, for this package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_memory_mb: Option<u32>,
+    /// As `maxMessageBytes` above, for this package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_message_bytes: Option<usize>,
 }

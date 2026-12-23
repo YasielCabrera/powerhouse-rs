@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 impl Drive {
+    /// Copy a file, or a folder with its content.
     pub async fn copy(&self, id: &str, parent: Option<&str>, name: Option<&str>) -> Result<Node> {
         Ok(self.copy_with_receipt(id, parent, name).await?.0)
     }
@@ -83,6 +84,7 @@ impl Drive {
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<usize> {
         Ok(self.remove_with_receipt(id, delete_files).await?.0)
     }
+    /// As [`Self::remove`], with the jobs of the write.
     pub async fn remove_with_receipt(
         &self,
         id: &str,

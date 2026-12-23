@@ -3,27 +3,41 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+/// An action that had no effect.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RejectedAction {
+    /// The document.
     pub document_id: String,
+    /// The ID of the action.
     pub action_id: String,
+    /// The type of the action.
     pub action_type: String,
+    /// The scope of the action.
     pub scope: String,
+    /// The index of its operation in the scope.
     pub index: u32,
+    /// `denied` by a permission, or `reducer-error`.
     pub kind: &'static str,
+    /// The reason.
     pub message: String,
+    /// The name of the error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_name: Option<String>,
+    /// The code that the model declares for the error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
 }
+/// The result of a write, with the actions that were refused.
 #[derive(Clone, Debug)]
 pub struct DispatchOutcome {
+    /// The document after the write.
     pub document: Document,
+    /// The actions without an effect.
     pub rejected: Vec<RejectedAction>,
 }
 impl DispatchOutcome {
+    /// Read the refused actions from a finished job.
     pub fn from_job(document: Document, job: &Job) -> Self {
         let rejected = job
             .result
@@ -50,6 +64,7 @@ impl DispatchOutcome {
             .collect();
         Self { document, rejected }
     }
+    /// The result in the form that a TypeScript editor expects.
     pub fn editor_result(&self) -> Value {
         json!({"document":self.document.as_ph_document(),"rejected":self.rejected})
     }

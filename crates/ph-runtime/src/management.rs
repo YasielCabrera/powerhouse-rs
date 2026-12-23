@@ -24,11 +24,15 @@ fn local_registry() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Approved {
+    /// The `powerhouse.json` of the package.
     pub manifest: PathBuf,
+    /// The registry that the package came from.
     #[serde(default = "local_registry")]
     pub registry_url: String,
+    /// The version to expect.
     #[serde(default)]
     pub version: Option<String>,
+    /// The digest to expect. Another package is refused.
     #[serde(default)]
     pub digest: Option<String>,
 }

@@ -18,6 +18,7 @@ const CURRENT: &str = "current";
 /// document that was created and never initialized.
 pub type ModelSet = BTreeSet<(String, u32)>;
 
+/// The types and versions of a registry.
 pub fn model_set(catalog: &Registry) -> ModelSet {
     catalog
         .iter()
@@ -25,6 +26,7 @@ pub fn model_set(catalog: &Registry) -> ModelSet {
         .collect()
 }
 
+/// What a change of the installed models may do.
 #[derive(Clone, Debug, Default)]
 pub struct ModelPolicy {
     /// Refuse a missing model, and an edit that can change stored results.
@@ -36,18 +38,23 @@ pub struct ModelPolicy {
 /// An installed version whose definition is not the one that ran before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelChange {
+    /// The document type.
     pub document_type: String,
+    /// The version.
     pub version: u32,
     /// Differences that can change stored results. Empty for a harmless edit.
     pub effects: Vec<String>,
 }
 
+/// What a check of the installed models found.
 #[derive(Clone, Debug, Default)]
 pub struct ModelReport {
     /// Every version in history that is not installed, including versions
     /// that documents have since left.
     pub missing: ModelSet,
+    /// Versions whose definition changed.
     pub changed: Vec<ModelChange>,
+    /// Documents without a model, which nobody can change.
     pub read_only: Vec<ReadOnlyModel>,
     /// Accepted writes that wait for a missing model.
     pub held: usize,

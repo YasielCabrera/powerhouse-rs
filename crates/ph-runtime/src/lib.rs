@@ -57,9 +57,11 @@ pub fn now() -> i64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
+    /// The folder of the store, the keys and the attachments.
     pub data_dir: PathBuf,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
+    /// Drives that the first start creates.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<DriveDeclaration>,
     /// An optional host-selected Node runtime for executable package models.
@@ -73,12 +75,16 @@ pub struct Config {
     pub allow_typescript_database: bool,
     /// Exclusive append-only Hyperbee directory. Requires the Node reference adapter.
     pub hypercore: Option<PathBuf>,
+    /// Keep all documents in memory. They are gone after a stop.
     pub memory: bool,
+    /// Offer the `lab/*` example models of the tutorials.
     pub examples: bool,
+    /// Offer the models of drives and groups.
     pub system_models: bool,
     /// Opt in to the drive that TypeScript's `client.drives.create` and
     /// Connect make. It takes the GraphQL name of the example drive.
     pub document_drive: bool,
+    /// Manifests of the model packages to load, `powerhouse.json`.
     pub packages: Vec<PathBuf>,
     /// Optional, operator-approved manifests that are available on demand.
     pub catalog: Vec<Approved>,
@@ -89,24 +95,43 @@ pub struct Config {
     /// that changed in a way that can change stored results.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub strict_models: bool,
+    /// The account that the application key acts for. Without proof of a
+    /// sign-in, other peers do not accept it.
     pub actor: Option<String>,
+    /// The name of this program in the credential of a sign-in.
     pub app_name: String,
+    /// The chain of the accounts, as in `eip155:1`.
     pub chain_id: u32,
+    /// The namespace of the chain.
     pub network_id: String,
+    /// How long the store stays reserved after a process stops without a
+    /// release.
     pub lease_ms: u64,
+    /// Apply the stored operations of every document again at each start.
     pub rebuild: bool,
+    /// The remote service that confirms credentials.
     pub renown: Option<Renown>,
     /// Opt into hosting the SDK's credential and profile API on this node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renown_directory: Option<ph_identity::Enrollment>,
+    /// Files with signed credentials, for operations of earlier signers.
     pub issued_credentials: Vec<PathBuf>,
+    /// Refuse an operation without a credential of its signer.
     pub require_credentials: bool,
+    /// Hide documents without permissions of their own from readers who are not
+    /// administrators.
     pub withhold_uninitialized: bool,
+    /// The replay rules. All peers of a drive need the same ones.
     pub protocol: Protocol,
+    /// How often to keep a snapshot in the history of a document.
     pub keyframes: ph_reactor::keyframes::Settings,
+    /// The most reducers at the same time, from 0 to 256. The default follows
+    /// the number of processors, from 1 to 8.
+    ///
     /// Local execution limits do not participate in the replay fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workers: Option<usize>,
+    /// Update the read models in a separate task.
     pub projection_worker: bool,
     /// Most PostgreSQL connections this process may hold.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +142,7 @@ pub struct Config {
     /// Refuse a late edit that would reorder more operations than this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rewind: Option<usize>,
+    /// What one job can hold, and how many jobs can wait.
     pub limits: Limits,
     /// Limits of the code of model packages.
     pub model_limits: ModelLimits,

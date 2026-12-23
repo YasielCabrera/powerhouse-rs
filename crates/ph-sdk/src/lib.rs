@@ -1,4 +1,5 @@
 //! Rust application surface over the embedded Reactor.
+#![warn(missing_docs)]
 pub mod access;
 pub use access::{Grant, Principal, Roster, Sharing};
 mod archive;
@@ -49,6 +50,7 @@ use std::marker::PhantomData;
 pub use subscriptions::{Subscription, Update, subscribe};
 pub use tokio_util::sync::CancellationToken;
 
+/// Reads and writes the documents of a Reactor in this process.
 #[derive(Clone)]
 pub struct Client {
     reactor: Reactor,
@@ -60,6 +62,7 @@ impl From<Reactor> for Client {
     }
 }
 impl Client {
+    /// A client of a Reactor.
     pub fn new(reactor: Reactor) -> Self {
         Self::from(reactor)
     }
@@ -80,21 +83,27 @@ impl Client {
             .await?
             .all_allowed)
     }
+    /// The Reactor behind this client.
     pub fn reactor(&self) -> &Reactor {
         &self.reactor
     }
+    /// Read as the owner of the store.
     pub fn read(&self) -> View {
         self.reactor.local()
     }
+    /// Read as another subject, with its permissions.
     pub fn as_subject(&self, subject: Subject) -> View {
         self.reactor.view(subject)
     }
+    /// The files and folders of a drive.
     pub fn drive(&self, key: &DocumentKey) -> Drive {
         Drive::new(self.clone(), key.clone())
     }
+    /// Create a document with the latest version of a model.
     pub async fn create(&self, model: &str, options: Creation) -> Result<WriteHandle> {
         self.reactor.create(model, options).await
     }
+    /// As [`Self::create`], with a version of the model.
     pub async fn create_at(
         &self,
         model: &str,
@@ -103,6 +112,7 @@ impl Client {
     ) -> Result<WriteHandle> {
         self.reactor.create_at(model, version, options).await
     }
+    /// Create a document with a name, and wait until it can be read.
     pub async fn create_named(&self, model: &str, name: &str) -> Result<Document> {
         self.create(
             model,
@@ -115,13 +125,16 @@ impl Client {
         .document()
         .await
     }
+    /// Send actions to a document as one job.
     pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
         let key = self.reactor.resolve(key).await?;
         self.reactor.submit(&key, actions).await
     }
+    /// Send several jobs, which can depend on each other.
     pub async fn execute_batch(&self, plans: Vec<Plan>) -> Result<Batch> {
         self.reactor.submit_batch(plans, Admission::Local).await
     }
+    /// Store operations of a peer.
     pub async fn load_batch(
         &self,
         peer: &str,
@@ -129,9 +142,11 @@ impl Client {
     ) -> Result<std::collections::BTreeMap<String, Job>> {
         self.reactor.load_batch(peer, plans).await
     }
+    /// Whether a document has this ID, or had it before a deletion.
     pub async fn is_document_id_taken(&self, id: &str) -> Result<bool> {
         self.reactor.is_document_id_taken(id).await
     }
+    /// The model for the type and the version of a document.
     pub fn model_for_document(&self, doc: &Document) -> Result<ph_model::Model> {
         self.reactor
             .registry()
@@ -139,6 +154,7 @@ impl Client {
             .cloned()
             .context("UnsupportedDocumentModelVersionError")
     }
+    /// Send one action and wait until the result can be read.
     pub async fn apply(&self, key: &DocumentKey, action: Action) -> Result<Document> {
         self.execute(key, vec![action]).await?.document().await
     }
@@ -155,9 +171,11 @@ impl Client {
         }
         self.execute(key, actions).await
     }
+    /// Undo the last edit of a scope that can be undone.
     pub async fn undo(&self, key: &DocumentKey, scope: &str) -> Result<Document> {
         self.retract(key, scope, false).await
     }
+    /// Apply the last undone edit of a scope again.
     pub async fn redo(&self, key: &DocumentKey, scope: &str) -> Result<Document> {
         self.retract(key, scope, true).await
     }
@@ -170,14 +188,17 @@ impl Client {
             .collect();
         self.execute(key, actions).await?.document().await
     }
+    /// Rename a document.
     pub async fn rename(&self, key: &DocumentKey, name: &str) -> Result<Document> {
         self.apply(key, Action::new("SET_NAME", json!({"name":name})))
             .await
     }
+    /// Change the slug.
     pub async fn slug(&self, key: &DocumentKey, slug: &str) -> Result<Document> {
         self.apply(key, Action::new("SET_SLUG", json!({"slug":slug})))
             .await
     }
+    /// Choose the editor that opens the document.
     pub async fn editor(&self, key: &DocumentKey, editor: Option<&str>) -> Result<Document> {
         self.apply(
             key,
@@ -185,6 +206,7 @@ impl Client {
         )
         .await
     }
+    /// Copy the current state to a new document. The history is not copied.
     pub async fn duplicate(&self, key: &DocumentKey, name: &str) -> Result<Document> {
         let (key, actions) = self.prepare_copy(key, name).await?;
         self.execute(&key, actions).await?.document().await
@@ -220,6 +242,7 @@ impl Client {
         )?;
         Ok((prepared.key, prepared.actions))
     }
+    /// Open a document with a Rust type for its global state.
     pub async fn open<S: DeserializeOwned>(
         &self,
         key: &DocumentKey,
@@ -239,6 +262,7 @@ impl Client {
         typed.decode(doc)?;
         Ok(typed)
     }
+    /// Create a document with a Rust type for its global state.
     pub async fn create_typed<S: DeserializeOwned>(
         &self,
         model: &str,
@@ -249,9 +273,12 @@ impl Client {
     }
 }
 
+/// An open document with a Rust type for its global state.
 pub struct Typed<S> {
     client: Client,
+    /// The ID and the branch.
     pub key: DocumentKey,
+    /// The document type.
     pub model: String,
     state: PhantomData<fn() -> S>,
 }
@@ -263,9 +290,11 @@ impl<S: DeserializeOwned> Typed<S> {
         );
         Ok(serde_json::from_value(doc.state[GLOBAL].take())?)
     }
+    /// Read the current state.
     pub async fn state(&self) -> Result<S> {
         self.decode(self.client.read().require(&self.key).await?)
     }
+    /// Send one action by its type, and read the state after it.
     pub async fn send<I: Serialize>(&self, kind: &str, input: I) -> Result<S> {
         self.decode(
             self.client

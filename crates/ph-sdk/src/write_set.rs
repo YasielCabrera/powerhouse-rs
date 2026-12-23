@@ -4,9 +4,12 @@ use crate::{Batch, ConsistencyToken, Document, WriteHandle};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
+/// The jobs of one write that changes several documents.
 #[derive(Clone)]
 pub struct WriteSet {
+    /// The job of the main document.
     pub primary: WriteHandle,
+    /// The other jobs.
     pub related: Vec<WriteHandle>,
 }
 
@@ -20,6 +23,7 @@ impl From<WriteHandle> for WriteSet {
 }
 
 impl WriteSet {
+    /// Choose the main job of a batch by its key.
     pub fn for_batch(mut batch: Batch, primary_key: &str) -> Result<Self> {
         let i = batch
             .jobs
@@ -32,12 +36,15 @@ impl WriteSet {
             related: batch.jobs.into_iter().map(|(_, h)| h).collect(),
         })
     }
+    /// All jobs, the main one first.
     pub fn handles(&self) -> impl Iterator<Item = &WriteHandle> {
         std::iter::once(&self.primary).chain(&self.related)
     }
+    /// Wait until all jobs are stored.
     pub async fn written(&self) -> Result<ConsistencyToken> {
         self.wait(false).await
     }
+    /// Wait until reads have the results of all jobs.
     pub async fn readable(&self) -> Result<ConsistencyToken> {
         self.wait(true).await
     }
@@ -89,6 +96,7 @@ impl WriteSet {
         result.coordinates = versions.into_values().collect();
         Ok(result)
     }
+    /// Wait, and read the main document.
     pub async fn document(&self) -> Result<Document> {
         self.readable().await?;
         self.primary.document().await

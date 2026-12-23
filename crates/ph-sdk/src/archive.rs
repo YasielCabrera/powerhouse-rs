@@ -11,16 +11,22 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 /// The packed and the expanded size of one archive. No setting changes it.
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const TOO_LARGE: &str = "document archive too large: the packed and the expanded file can have at most 64 MiB, a fixed limit";
+/// One document with its history, as in a `.phd` file.
 pub struct Archive {
+    /// The header of the document.
     pub header: Value,
+    /// The state before the first operation.
     pub initial_state: Value,
+    /// The current state, if the file has it.
     pub state: Option<Value>,
+    /// The operations of each scope.
     pub operations: BTreeMap<String, Vec<Operation>>,
 }
 
 /// The result of an import.
 #[derive(Clone, Debug)]
 pub struct Imported {
+    /// The document in this store.
     pub document: Document,
     /// How many operations of the history had no effect, because a reducer or
     /// an access rule refused them. Each one keeps its reason.
@@ -28,6 +34,7 @@ pub struct Imported {
 }
 
 impl Archive {
+    /// The ID and the branch of the document.
     pub fn key(&self) -> Result<DocumentKey> {
         let key = DocumentKey::new(
             self.header["id"]
@@ -38,6 +45,7 @@ impl Archive {
         key.validate()?;
         Ok(key)
     }
+    /// Write the bytes of a file.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
         let mut operations = json!(self.operations);
@@ -60,6 +68,7 @@ impl Archive {
         }
         Ok(archive.finish()?.into_inner())
     }
+    /// Read the bytes of a file.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() as u64 <= MAX_ARCHIVE_BYTES, TOO_LARGE);
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
@@ -109,6 +118,7 @@ impl Archive {
     }
 }
 impl Client {
+    /// Read a document of this store with its history.
     pub async fn export(&self, key: &DocumentKey) -> Result<Archive> {
         let view = self.read();
         let doc = view.require(key).await?;
@@ -143,6 +153,7 @@ impl Client {
             operations,
         })
     }
+    /// Add an archive to this store with its ID and its history.
     pub async fn import(&self, archive: Archive) -> Result<WriteHandle> {
         let key = archive.key()?;
         let document_type = archive.header["documentType"]

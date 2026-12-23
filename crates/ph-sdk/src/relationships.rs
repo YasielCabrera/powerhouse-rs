@@ -5,6 +5,7 @@ use ph_wire::Fault;
 pub use ph_wire::Relationship;
 
 impl Client {
+    /// Send a relationship action by its type, such as `ADD_RELATIONSHIP`.
     pub async fn relate(&self, edge: &Relationship, mutation: &str) -> Result<Document> {
         ensure!(
             matches!(
@@ -22,15 +23,20 @@ impl Client {
         edge.target = target.document_id;
         self.apply(&edge.source, edge.action(mutation)).await
     }
+    /// Add a relationship.
     pub async fn link(&self, edge: &Relationship) -> Result<Document> {
         self.relate(edge, "ADD_RELATIONSHIP").await
     }
+    /// Replace the metadata of a relationship.
     pub async fn update_link(&self, edge: &Relationship) -> Result<Document> {
         self.relate(edge, "UPDATE_RELATIONSHIP").await
     }
+    /// Remove a relationship.
     pub async fn unlink(&self, edge: &Relationship) -> Result<Document> {
         self.relate(edge, "REMOVE_RELATIONSHIP").await
     }
+    /// Move a relationship to another parent. Gives the earlier and the new
+    /// parent.
     pub async fn move_link(
         &self,
         edge: &Relationship,

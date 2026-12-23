@@ -7,33 +7,44 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+/// A drive on another server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteDrive {
+    /// The `/d/` link of the drive.
     pub url: String,
     /// Permit an `http://` address outside this computer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_http: bool,
 }
 
+/// Who a drive is for, as Connect shows it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SharingType {
+    /// Everybody.
     #[default]
     Public,
+    /// Only the owner.
     Private,
+    /// The people that the owner names.
     Shared,
 }
 
+/// How to derive the ID of a drive from the project folder.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ProjectHash {
+    /// `true` also uses the ID as the slug.
     Enabled(bool),
+    /// Keep the slug.
     Id(IdOnly),
 }
+/// The word `id`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IdOnly {
+    /// Derive only the ID.
     Id,
 }
 
@@ -41,31 +52,45 @@ fn yes() -> bool {
     true
 }
 
+/// A drive that a program creates at its first start.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DriveDeclaration {
+    /// The name in the address of the drive. One URL segment.
     pub slug: String,
+    /// Use the drive with this ID if it exists. A new drive gets another ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Derive the ID from the project folder. `true` also uses it as the slug,
+    /// and `"id"` keeps the slug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_hash: Option<ProjectHash>,
+    /// The model of the drive, `powerhouse/reactor-drive` or
+    /// `powerhouse/document-drive`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_type: Option<String>,
+    /// The title. The default is the slug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// An image file in the project, or its URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The ID of the editor that opens the drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_editor: Option<String>,
+    /// Who the drive is for, as Connect shows it. It gives no permission.
     #[serde(default)]
     pub sharing_type: SharingType,
+    /// Tell Connect to keep the drive in the browser.
     #[serde(default = "yes")]
     pub available_offline: bool,
+    /// The `/d/` link of a drive on another server, instead of a new drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteDrive>,
 }
 
 impl DriveDeclaration {
+    /// A new document drive with this slug.
     pub fn new(slug: impl Into<String>) -> Self {
         Self {
             slug: slug.into(),
@@ -80,6 +105,7 @@ impl DriveDeclaration {
             remote: None,
         }
     }
+    /// The document type of the drive.
     pub fn model(&self) -> &str {
         self.document_type.as_deref().unwrap_or(ID)
     }
@@ -105,6 +131,8 @@ impl DriveDeclaration {
         store.commit(commit).await?;
         Ok(())
     }
+    /// Create the drive if it does not exist, and add the result to the
+    /// report.
     pub async fn seed(&self, client: &Client, report: &mut DriveReport) -> Result<()> {
         if self.remote.is_some() {
             return Ok(());
@@ -171,11 +199,16 @@ impl DriveDeclaration {
     }
 }
 
+/// What the seeding of drives did, by slug.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveReport {
+    /// Drives that are new.
     pub created: Vec<String>,
+    /// Drives that existed.
     pub existing: Vec<String>,
+    /// Drives that were deleted here. Their slug is not used again.
     pub reserved: Vec<String>,
+    /// The document ID of each drive.
     pub ids: BTreeMap<String, String>,
 }

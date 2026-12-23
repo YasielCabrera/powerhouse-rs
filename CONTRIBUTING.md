@@ -15,7 +15,7 @@ This repository is an unofficial Rust port of [Powerhouse](https://github.com/po
 3. Test the crates you changed with `cargo test --locked -p <crate>`. A plain `cargo test` covers only the root demo package.
 4. Run `npm run format` and `npm run check`.
 5. If you changed the wire format, sync, signing, policy, replay or GraphQL, also run `npm run verify -- core interop`.
-6. Update the guide in `docs/` when behavior, a setting or a public API changes.
+6. Update the guide in `docs/` when behavior, a setting or a public API changes. The [settings reference](docs/settings.md) comes from the doc comments in the source, and a test fails until you generate it again. The page names the command.
 7. Open a pull request against `main`. Say why the change is needed, what users will notice and how you tested it. Do not edit `CHANGELOG.md`. It is written from the merged pull requests.
 
 ## Checks on a pull request
@@ -24,7 +24,7 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 
 | Job | Run the same check locally |
 | --- | --- |
-| Format, types and Clippy | `npm run check` |
+| Format, types and Clippy | `npm run check` and `npm run docs` |
 | Rust tests | `npm run verify -- rust` |
 | Model hosts and contracts | `npm run verify -- hosts` |
 | Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
@@ -35,6 +35,10 @@ A pull request that changes the container image also starts the [container workf
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
 The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
+
+## API documentation
+
+`ph-model`, `ph-model-derive`, `ph-sdk`, `ph-remote` and `ph-router` are the crates that an application or client calls directly. Each public item in them needs a doc comment. `npm run docs` builds their pages in `target/doc` and fails for a missing comment or a broken link. The other crates are internal and have no such rule.
 
 ## Update the toolchain
 

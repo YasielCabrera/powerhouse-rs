@@ -8,24 +8,37 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+/// A drive in the format of an earlier protocol.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EarlierDrive {
+    /// The ID of the earlier drive.
     pub id: String,
+    /// The slug.
     pub slug: Option<String>,
+    /// The name.
     pub name: String,
+    /// The document type.
     #[serde(rename = "type")]
     pub document_type: String,
+    /// The icon.
     pub icon: Option<String>,
+    /// The editor that opens the drive.
     pub preferred_editor: Option<String>,
+    /// The files and folders.
     pub nodes: Vec<EarlierNode>,
 }
+/// A file or a folder of an earlier drive.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EarlierNode {
+    /// The ID. For a file it is the ID of the document.
     pub id: String,
+    /// The name.
     pub name: String,
+    /// `file` or `folder`.
     pub kind: String,
+    /// The folder that holds it.
     pub parent_folder: Option<String>,
 }
 

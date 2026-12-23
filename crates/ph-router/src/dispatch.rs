@@ -247,6 +247,7 @@ impl Router {
         })
     }
 
+    /// Whether a backend has the document.
     pub async fn has(&self, key: &DocumentKey) -> Result<bool> {
         key.validate()?;
         let none = BTreeSet::new();
@@ -258,6 +259,7 @@ impl Router {
         ensure!(unknown.is_empty(), Error::Partial(unknown));
         Ok(false)
     }
+    /// The backend that has the document.
     pub async fn locate(&self, key: &DocumentKey) -> Result<&Backend> {
         key.validate()?;
         self.holder(key, &BTreeSet::new())

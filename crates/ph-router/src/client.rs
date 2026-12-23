@@ -18,9 +18,12 @@ const JOB: &str = "id documentId status result error errorName createdAt complet
 const OP: &str = "id index timestampUtcMs hash skip error deniedReason action{id type scope input timestampUtcMs context{signer{user{address networkId chainId}app{name key}signatures}}}";
 
 impl Router {
+    /// Read a document.
     pub async fn get(&self, key: &DocumentKey) -> Result<Value> {
         self.at(key, None, None).await
     }
+    /// Read a document. `drive` helps to find its backend, and `token` waits
+    /// for an earlier write.
     pub async fn at(
         &self,
         key: &DocumentKey,
@@ -39,6 +42,7 @@ impl Router {
         ensure!(v["document"]["id"].is_string(), Error::Unavailable);
         Ok(v)
     }
+    /// Read the operations of a document, page by page.
     pub async fn operations(
         &self,
         key: &DocumentKey,
@@ -147,12 +151,15 @@ impl Router {
             None => ask(self.call(self.home_of_new())).await,
         }
     }
+    /// Send actions and read the document after them.
     pub async fn execute(&self, key: &DocumentKey, actions: &[Action]) -> Result<Value> {
         self.write(key, None, actions, false).await
     }
+    /// Send actions as one job.
     pub async fn submit(&self, key: &DocumentKey, actions: &[Action]) -> Result<Value> {
         self.write(key, None, actions, true).await
     }
+    /// Send actions to a document, and choose whether to wait.
     pub async fn write(
         &self,
         key: &DocumentKey,
@@ -187,6 +194,7 @@ impl Router {
         );
         self.dispatch(key, drive, req).await
     }
+    /// Read a job.
     pub async fn job(&self, id: &str) -> Result<Value> {
         ph_wire::validate_name(id)?;
         let q = Request::new(
@@ -276,6 +284,7 @@ impl Router {
             _ => error,
         })
     }
+    /// Add a relationship. Both documents must be on one backend.
     pub async fn link(
         &self,
         source: &DocumentKey,
@@ -288,6 +297,7 @@ impl Router {
         let doc = self.related_write(&ends, |client| async move { client.link(edge).await });
         Ok(json!(doc.await?))
     }
+    /// Replace the metadata of a relationship.
     pub async fn update_link(
         &self,
         source: &DocumentKey,
@@ -336,6 +346,7 @@ impl Router {
         )
         .await
     }
+    /// Delete a document.
     pub async fn delete(&self, id: &str, mode: Propagation) -> Result<bool> {
         let key = DocumentKey::main(id);
         let delete = |call: Call| async move { call.client().delete(id, mode).await };
@@ -370,6 +381,7 @@ impl Router {
         let edit = |call: Call| run(call.writer());
         self.attempt(Aim::document(key), Kind::Write, edit).await
     }
+    /// Rename a document.
     pub async fn rename(&self, key: &DocumentKey, name: &str) -> Result<Document> {
         self.edit(key, |writer| async move { writer.rename(key, name).await })
             .await
@@ -382,14 +394,17 @@ impl Router {
         )
         .await
     }
+    /// Undo the last edit of a scope that can be undone.
     pub async fn undo(&self, key: &DocumentKey, scope: &str) -> Result<Document> {
         self.edit(key, |writer| async move { writer.undo(key, scope).await })
             .await
     }
+    /// Apply the last undone edit of a scope again.
     pub async fn redo(&self, key: &DocumentKey, scope: &str) -> Result<Document> {
         self.edit(key, |writer| async move { writer.redo(key, scope).await })
             .await
     }
+    /// Upgrade a document to a later version of its model.
     pub async fn upgrade(
         &self,
         key: &DocumentKey,
@@ -414,6 +429,7 @@ impl Router {
         let ask = |call: Call| run(call.client());
         self.attempt(Aim::document(key), Kind::Read, ask).await
     }
+    /// Read some scopes of a document. `after` waits for an earlier write.
     pub async fn read(
         &self,
         key: &DocumentKey,
@@ -438,6 +454,7 @@ impl Router {
         let found: Vec<_> = stream::iter(reads).buffered(8).try_collect().await?;
         Ok(found.into_iter().map(|found| found.document).collect())
     }
+    /// Find the document ID for a slug.
     pub async fn resolve_id_or_slug(&self, key: &DocumentKey) -> Result<String> {
         self.ask(
             key,
@@ -445,6 +462,7 @@ impl Router {
         )
         .await
     }
+    /// What undo and redo would change now.
     pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<Targets> {
         self.ask(
             key,
@@ -452,6 +470,7 @@ impl Router {
         )
         .await
     }
+    /// Ask which actions the backend would accept. It changes nothing.
     pub async fn evaluate(
         &self,
         key: &DocumentKey,
@@ -462,6 +481,8 @@ impl Router {
         })
         .await
     }
+    /// List the documents at the other end of a type of relationship, page by
+    /// page.
     pub async fn related(
         &self,
         key: &DocumentKey,
@@ -475,6 +496,7 @@ impl Router {
         })
         .await
     }
+    /// List the relationships of a document, page by page.
     pub async fn edges(
         &self,
         key: &DocumentKey,
@@ -488,6 +510,7 @@ impl Router {
         })
         .await
     }
+    /// List files and folders of a drive, page by page.
     pub async fn nodes(
         &self,
         key: &DocumentKey,

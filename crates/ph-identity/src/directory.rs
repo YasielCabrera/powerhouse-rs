@@ -15,7 +15,9 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Enrollment {
+    /// The chain of the accounts.
     pub chain_id: u64,
+    /// The addresses that may sign in.
     pub accounts: BTreeSet<String>,
 }
 impl Enrollment {

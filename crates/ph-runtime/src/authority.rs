@@ -8,8 +8,11 @@ use std::time::Duration;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Renown {
+    /// The kind of service: its REST interface, or the graph of a Switchboard.
     pub source: Source,
+    /// The address of the service.
     pub url: String,
+    /// How long an answer counts before the server asks again.
     #[serde(default = "default_ttl")]
     pub cache_ttl_ms: u64,
 }

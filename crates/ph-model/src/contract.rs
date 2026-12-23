@@ -99,6 +99,8 @@ pub(crate) fn date_time(s: &str) -> bool {
         && chrono::DateTime::parse_from_rfc3339(s).is_ok()
 }
 
+/// The stable ID of a part of a definition. It has the same value in
+/// TypeScript.
 pub fn definition_id(document_type: &str, kind: &str, parts: &[&str]) -> Result<String> {
     if document_type.is_empty()
         || !is_nfc(document_type)

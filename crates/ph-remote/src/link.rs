@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub trait Link: Send + Sync {
     /// The value of `field` in the answer.
     async fn request(&self, query: &str, variables: Value, field: &str) -> Result<Value>;
+    /// The changes of a subscription. A link without subscriptions gives an
+    /// error.
     #[cfg(not(target_arch = "wasm32"))]
     async fn subscribe(&self, _query: &str, _variables: Value, _field: &str) -> Result<Changes> {
         bail!("this link has no subscriptions")

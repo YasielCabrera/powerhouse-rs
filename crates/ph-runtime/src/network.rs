@@ -13,22 +13,31 @@ use tokio::{sync::Mutex, task::JoinHandle};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Peer {
+    /// A name for this connection. Use a new one when the address changes.
     pub id: String,
+    /// The GraphQL address of the peer, or the `/d/` link of its drive.
     pub url: String,
+    /// The ID of the drive.
     pub drive: String,
+    /// The branch to synchronize.
     #[serde(default = "main")]
     pub branch: String,
+    /// Only these documents. An empty list is the whole drive.
     #[serde(default)]
     pub documents: Vec<String>,
     /// Empty selects all authorized operation scopes, as on the TS wire.
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Send a token of this server.
     #[serde(default)]
     pub authenticated: bool,
+    /// The audience of that token.
     #[serde(default)]
     pub audience: Option<String>,
+    /// Which files to exchange.
     #[serde(default)]
     pub attachments: TransferMode,
+    /// The time between two exchanges.
     #[serde(default = "interval")]
     pub interval_ms: u64,
     /// Permit an `http://` address outside this computer. Everybody on the

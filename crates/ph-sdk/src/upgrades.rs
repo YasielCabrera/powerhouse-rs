@@ -6,9 +6,11 @@ use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// How to upgrade a document.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UpgradeOptions {
+    /// How often to try again after another write came first.
     pub max_conflict_retries: u32,
 }
 impl Default for UpgradeOptions {
@@ -19,11 +21,15 @@ impl Default for UpgradeOptions {
     }
 }
 
+/// The result of an upgrade.
 pub enum Upgrade {
+    /// The document has the version already.
     Unchanged(DocumentKey),
+    /// The document changed.
     Applied(WriteHandle),
 }
 impl Upgrade {
+    /// The ID and the branch of the document.
     pub fn key(&self) -> &DocumentKey {
         match self {
             Self::Unchanged(key) => key,
@@ -88,6 +94,7 @@ where
 }
 
 impl Client {
+    /// Upgrade to a version, or to the latest one.
     pub async fn upgrade_document(
         &self,
         key: &DocumentKey,
@@ -104,6 +111,7 @@ impl Client {
         )
         .await
     }
+    /// Upgrade to a version and read the document.
     pub async fn upgrade(&self, key: &DocumentKey, to: u32) -> Result<Document> {
         let result = self
             .upgrade_document(key, Some(to), UpgradeOptions::default())

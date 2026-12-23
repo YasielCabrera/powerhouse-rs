@@ -12,12 +12,16 @@ use std::marker::PhantomData;
 /// the declared default) from a present null (clear the value).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Field<T> {
+    /// The field is not in the input.
     #[default]
     Missing,
+    /// The field is `null`.
     Null,
+    /// The field has a value.
     Value(T),
 }
 impl<T> Field<T> {
+    /// Whether the field is not in the input.
     pub fn is_missing(&self) -> bool {
         matches!(self, Self::Missing)
     }
@@ -42,17 +46,28 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Field<T> {
     }
 }
 
+/// A typed action of a generated binding.
 pub trait Command {
+    /// The action for the Reactor.
     fn into_action(self) -> serde_json::Result<Action>;
 }
+/// A model with generated Rust types. `ph-rs bindings` writes the
+/// implementation.
 pub trait DocumentModel {
+    /// The document type.
     const ID: &'static str;
+    /// The version of the model.
     const VERSION: u32;
+    /// The digest of the specification that the types came from.
     const SPECIFICATION_SHA256: &'static str;
+    /// The global state.
     type Global: DeserializeOwned;
+    /// The local state.
     type Local: DeserializeOwned;
+    /// The actions.
     type Command: Command;
 
+    /// The version that the store must have.
     fn binding() -> ModelVersion {
         ModelVersion {
             id: Self::ID.into(),
@@ -62,11 +77,15 @@ pub trait DocumentModel {
     }
 }
 
+/// The state of a document in Rust types.
 pub struct BoundState<M: DocumentModel> {
+    /// The state of the scope `global`.
     pub global: M::Global,
+    /// The state of the scope `local`.
     pub local: M::Local,
 }
 impl<M: DocumentModel> BoundState<M> {
+    /// Read the state of a document. Another model is an error.
     pub fn decode(document: &Document) -> Result<Self> {
         ensure!(
             document.header.document_type == M::ID && document.version() == M::VERSION,
@@ -82,6 +101,7 @@ impl<M: DocumentModel> BoundState<M> {
         })
     }
 }
+/// An open document with typed actions and states.
 pub struct BoundDocument<M: DocumentModel> {
     client: Client,
     key: DocumentKey,
@@ -89,6 +109,7 @@ pub struct BoundDocument<M: DocumentModel> {
 }
 
 impl<M: DocumentModel> BoundDocument<M> {
+    /// Open a document of this model.
     pub async fn open(client: &Client, key: &DocumentKey) -> Result<Self> {
         M::binding().resolve(&client.reactor().registry())?;
         let doc = client.read().require(key).await?;
@@ -99,6 +120,7 @@ impl<M: DocumentModel> BoundDocument<M> {
             model: PhantomData,
         })
     }
+    /// Create a document of this model.
     pub async fn create(client: &Client, creation: Creation) -> Result<Self> {
         let registry = client.reactor().registry();
         let expected = M::binding();
@@ -111,13 +133,16 @@ impl<M: DocumentModel> BoundDocument<M> {
             .await?;
         Self::open(client, &doc.key()).await
     }
+    /// The ID and the branch.
     pub fn key(&self) -> &DocumentKey {
         &self.key
     }
+    /// Read the current state.
     pub async fn state(&self) -> Result<BoundState<M>> {
         M::binding().resolve(&self.client.reactor().registry())?;
         BoundState::decode(&self.client.read().require(&self.key).await?)
     }
+    /// Send actions as one job.
     pub async fn submit(
         &self,
         commands: impl IntoIterator<Item = M::Command>,
@@ -131,6 +156,7 @@ impl<M: DocumentModel> BoundDocument<M> {
             .submit_bound(&self.key, M::binding(), actions)
             .await
     }
+    /// Send one action and read the state after it.
     pub async fn send(&self, command: M::Command) -> Result<BoundState<M>> {
         BoundState::decode(&self.submit([command]).await?.document().await?)
     }

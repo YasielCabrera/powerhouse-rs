@@ -12,6 +12,7 @@ pub struct Drive<'a> {
     key: DocumentKey,
 }
 impl Router {
+    /// The files and folders of a drive.
     pub fn drive(&self, id: &str) -> Drive<'_> {
         Drive {
             router: self,
@@ -43,11 +44,13 @@ impl Drive<'_> {
         self.router.attempt(aim, Kind::Write, edit).await
     }
 
+    /// Find a file or a folder by its ID.
     pub async fn node(&self, id: &str) -> Result<Option<DriveNode>> {
         let drive = &self.key.document_id;
         self.ask(|client| async move { client.drive_node(drive, id).await })
             .await
     }
+    /// List files and folders, page by page.
     pub async fn nodes(
         &self,
         parent: Parent<'_>,
@@ -68,6 +71,7 @@ impl Drive<'_> {
             .await
     }
 
+    /// Add a folder.
     pub async fn add_folder(&self, name: &str, parent: Option<&str>) -> Result<Node> {
         self.edit(|drive| async move { drive.mkdir(name, parent).await })
             .await
@@ -121,10 +125,12 @@ impl Drive<'_> {
         let aim = Aim::drive(&self.key);
         self.router.attempt(aim, Kind::Write, create).await
     }
+    /// Rename a file or a folder.
     pub async fn rename_node(&self, id: &str, name: &str) -> Result<Node> {
         self.edit(|drive| async move { drive.rename(id, name).await })
             .await
     }
+    /// Move a file or a folder. No parent is the top of the drive.
     pub async fn move_node(&self, id: &str, parent: Option<&str>) -> Result<Node> {
         self.edit(|drive| async move { drive.move_node(id, parent).await })
             .await

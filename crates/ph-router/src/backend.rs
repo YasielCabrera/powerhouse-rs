@@ -15,9 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Carries a request to one backend.
 #[async_trait]
 pub trait Endpoint: Send + Sync + 'static {
+    /// Run a query or a mutation and give the value of its field.
     async fn call(&self, request: &Request) -> Result<Value>;
+    /// The changes of a subscription. Without it, the backend has none.
     async fn subscribe(&self, _: &Request) -> Result<Changes> {
         anyhow::bail!("subscriptions are unsupported by this backend")
     }
@@ -142,23 +145,35 @@ impl Endpoint for Embedded {
     }
 }
 
+/// What a backend can do.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Facts {
+    /// Whether the backend answered the question.
     pub known: bool,
+    /// Whether it runs workflows.
     pub workflows: bool,
+    /// Whether it keeps its documents after a stop.
     pub durable_storage: bool,
+    /// Whether it has the inspection graph.
     pub inspectable: bool,
+    /// The names of its channels to peers.
     pub sync_channels: BTreeSet<String>,
+    /// The document types that it has models for. None if that is not known.
     pub document_types: Option<BTreeSet<String>>,
 }
 
+/// What a document needs from its backend.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Requirements {
+    /// It must run workflows.
     pub workflows: bool,
+    /// It must keep its documents after a stop.
     pub durable_storage: bool,
+    /// It must have the inspection graph.
     pub inspectable: bool,
+    /// It must have these channels to peers.
     pub sync_channels: Vec<String>,
 }
 impl Requirements {
@@ -170,6 +185,7 @@ impl Requirements {
     }
 }
 impl Facts {
+    /// The first requirement that the backend does not meet.
     pub fn missing(&self, required: &Requirements) -> Option<String> {
         let mut missing = if required.workflows && !self.workflows {
             "workflows unavailable".into()
@@ -207,8 +223,10 @@ struct Known {
     declared: bool,
 }
 
+/// One Reactor behind the router.
 #[derive(Clone)]
 pub struct Backend {
+    /// The name in the options, routes and errors.
     pub name: String,
     pub(crate) endpoint: Arc<dyn Endpoint>,
     facts: Arc<Mutex<Known>>,
@@ -228,6 +246,7 @@ fn is_drive(kind: &Value) -> bool {
     )
 }
 impl Backend {
+    /// A backend behind an endpoint of your own.
     pub fn new(name: impl Into<String>, endpoint: impl Endpoint) -> Self {
         Self {
             name: name.into(),
@@ -242,6 +261,7 @@ impl Backend {
             drives: Arc::new(Mutex::new(LruCache::new(KNOWN_DRIVES))),
         }
     }
+    /// A backend in this process, for one identity.
     pub fn embedded(name: impl Into<String>, api: Api, identity: Identity) -> Self {
         let endpoint = Embedded { api, identity };
         let facts = endpoint.read_facts();
@@ -257,6 +277,7 @@ impl Backend {
         };
         self
     }
+    /// What the router knows about this backend now.
     pub fn current_facts(&self) -> Facts {
         lock(&self.facts).facts.clone()
     }
@@ -297,9 +318,11 @@ impl Backend {
         self.pause = pause;
         self
     }
+    /// Take the backend out of use, or put it back.
     pub fn set_available(&self, up: bool) {
         self.live.store(up, Ordering::Release)
     }
+    /// Whether the router sends requests to the backend now.
     pub fn available(&self) -> bool {
         self.live.load(Ordering::Acquire)
             && lock(&self.health).until.is_none_or(|t| Instant::now() >= t)
@@ -361,6 +384,7 @@ impl Backend {
     fn answered(&self) {
         *lock(&self.health) = Health::default();
     }
+    /// Send a request to this backend alone, if it is in use.
     pub async fn execute(&self, request: &Request) -> Result<Value> {
         self.admit()?;
         let result = self.endpoint.call(request).await;

@@ -1,0 +1,621 @@
+# Settings and environment variables
+
+This page lists every option, variable and setting of the server, and every variable of `ph-rs` and the desktop apps. The other guides explain when to use them.
+
+- `ph-switchboard`, `ph-rs switchboard`, `ph-rs run` and `ph-rs dev` use the same settings.
+- Settings come from several places, and [each layer wins over the ones before it](operations.md#where-a-server-reads-its-settings): defaults, `powerhouse.config.json`, the `--config` file, `.env`, the shell and the options.
+- `ph-switchboard --check` tests the settings and exits.
+- A settings file holds the name of the variable with a secret, and not the secret itself. The exception is `errorReports.dsn`. Prefer `SENTRY_DSN` for it.
+
+A test compares this page with the source, and fails for a missing setting or variable. To change the text of a setting, change its doc comment in the source. Then run `PH_WRITE_REFERENCE=1 cargo test --locked -p ph-switchboard --lib reference`.
+
+## Options
+
+These are the options of `ph-switchboard`. The options of `ph-rs` are in `ph-rs COMMAND --help` and [the table of runtime options](operations.md#configuration-and-services).
+
+<!-- options -->
+
+| Option | Variable | Purpose |
+| --- | --- | --- |
+| `--config` | `PH_SWITCHBOARD_CONFIG` | JSON settings. Relative paths resolve from this file |
+| `--host` |  | The address to listen on |
+| `--port` |  | The port to listen on. 0 takes a free one |
+| `--data-dir` |  | The folder of the store, the keys and the attachments |
+| `--memory` |  | Keep all documents in memory. They are gone after a stop |
+| `--examples` |  | Serve the example models of the tutorials |
+| `--no-examples` |  | Remove the example models that the settings file enables |
+| `--no-attachments` |  | Do not store or serve files |
+| `--connect` |  | Serve the ZIP of a Connect web application at the root of the server |
+| `--connect-sha256` |  | The digest that the web application must have |
+| `--rebuild` |  | Apply the stored operations of every document again at the start |
+| `--confirm-open` |  | Accept, for this start, access settings that open documents which were protected before. Later starts do not need it |
+| `--workers` |  | The most reducers at the same time. 0 runs one after the other |
+| `--projection-worker` |  | Update the read models in a separate task |
+| `--package` |  | The `powerhouse.json` of a package. Repeat it for more packages |
+| `--check` |  | Prepare the store, models and schemas and exit without listening |
+
+<!-- /options -->
+
+## Environment variables
+
+Booleans are `true` or `false`. Lists have commas between their items. A wrong value stops the start, except for `LOG_LEVEL` and `RUST_LOG`, which then have no effect, and for a `DATABASE_URL` of another database, which gives a warning.
+
+### Address and store
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `PH_SWITCHBOARD_CONFIG` | | The path of the settings file, as `--config` |
+| `PH_NO_DOTENV` | | `1` ignores the `.env` file. Set it in the shell |
+| `PH_SWITCHBOARD_HOST` | `server.host` | The address to listen on |
+| `PH_SWITCHBOARD_PORT`, `PORT` | `server.port` | The port. The first name wins |
+| `BASE_PATH` | `server.prefix` | The path of all routes |
+| `PH_SWITCHBOARD_PUBLIC_URL`, `PUBLIC_URL`, `RENDER_EXTERNAL_URL`, `HEROKU_APP_DEFAULT_DOMAIN_NAME` | `server.publicUrl` | The address that clients use. The first name wins. A domain without a scheme gets `https://` |
+| `PH_SWITCHBOARD_ORIGINS` | `server.origins` | The web pages that can use the server |
+| `PH_SWITCHBOARD_ALLOWED_HOSTS` | `server.allowedHosts` | More host names for requests |
+| `PH_ALLOW_PUBLIC_OPEN` | `server.allowPublicOpen` | Accept the policy `OPEN` on a network address |
+| `PH_USER_DATA_DIR` | `node.dataDir` | The folder of the server |
+| `PH_REACTOR_DATABASE_URL`, `PH_SWITCHBOARD_DATABASE_URL` | `node.postgresEnv` | The URL of PostgreSQL for the documents. The first name wins |
+| `DATABASE_URL` | `extensionDatabase` | The URL of PostgreSQL for [the tables of packages](operations.md#store-the-tables-of-packages) |
+| `REACTOR_DB_POOL_SIZE_HOST` | `node.postgresConnections` | The most connections to PostgreSQL. 8 when nothing sets it |
+| `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresAcquireTimeoutMs` | The wait for a connection. 30,000 when nothing sets it |
+| `PH_LEASE_WAIT_MS` | `server.leaseWaitMs` | [The wait for another server](operations.md#one-writer-for-each-store) with the same store |
+| `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase` | Use a database that [a TypeScript server](moving.md) used |
+
+### Identity and access
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `PH_SWITCHBOARD_AUTH_POLICY` | `authorization.policy` | `OPEN`, `ADMIN_ONLY` or `DOCUMENT_PERMISSIONS` |
+| `AUTH_ENABLED` | `authorization.policy` | `true` selects `ADMIN_ONLY` |
+| `DOCUMENT_PERMISSIONS_ENABLED` | `authorization.policy` | `true` selects `DOCUMENT_PERMISSIONS`. It needs `AUTH_ENABLED` or a policy with sign-in |
+| `PH_SWITCHBOARD_ADMINS`, `ADMINS` | `authorization.admins` | The addresses of the administrators. The first name wins |
+| `DEFAULT_PROTECTION` | `authorization.protectedByDefault` | Protect documents without permissions of their own |
+| `REQUIRE_AUTHENTICATED_CALLER` | `authorization.requireAuthenticatedCaller` | Refuse every request without a valid token |
+| `REQUIRE_AUTHENTICATED_CALLER_EXEMPT_PATHS` | `authorization.requireAuthenticatedCallerExemptPaths` | Paths that need no token then |
+| `PH_TOKEN_MAX_SECONDS` | `authorization.maxTokenSeconds` | The longest time that a token can still be valid |
+| `RENOWN_SOURCE` | `node.renown` | `remote`, or `self` with `node.renownDirectory` |
+| `PH_RENOWN_URL`, `RENOWN_URL` | `node.renown.url` | A Renown service with the REST interface |
+| `PH_RENOWN_SWITCHBOARD_URL`, `SWITCHBOARD_URL` | `node.renown.url` | A Switchboard with the credentials. `SWITCHBOARD_URL` wins over `RENOWN_URL` |
+| `PH_RENOWN_CACHE_TTL_MS`, `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` | How long an answer of the service counts |
+| `PH_RENOWN_PRIVATE_KEY` | | Secret. The application key as a JSON Web Key pair, in place of the key file in `node.dataDir` |
+| `ACCESS` | `authorization.access.mode` | `open` or `licensed` |
+| `VETRA_GATE_URL` | `authorization.access.gateUrl` | The address of the gate service |
+| `VETRA_GATE_TOKEN` | `authorization.access.gateTokenEnv` | Secret. The token for the gate service |
+| `VETRA_APP_ID` | `authorization.access.appId` | The ID of this application there |
+| `ACCESS_GATE_GRACE_MS` | `authorization.access.graceMs` | How long an earlier answer of the gate counts |
+| `RESOLVE_CALLER_IDENTITY` | | `false` is only accepted with the policy `OPEN` |
+| `SKIP_CREDENTIAL_VERIFICATION` | | `true` stops the start. See [develop without a Renown service](operations.md#develop-without-a-renown-service) |
+
+### Reactor and models
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `REACTOR_WORKERS` | `node.workers` | `auto`, or 0 to 256 reducers at the same time |
+| `REACTOR_PROJECTION_WORKER` | `node.projectionWorker` | Update the read models in a separate task |
+| `MAX_SKIP_THRESHOLD` | `node.maxRewind` | [How many operations a late edit can move](operations.md#execution-and-service-settings). 1,000 when nothing sets it |
+| `PH_KEYFRAMES` | `node.keyframes` | The keyframe settings as JSON |
+| `PH_JOB_RETENTION_DAYS` | `node.jobRetentionDays` | Days to keep the receipt of a job |
+| `REACTOR_DOCUMENT_DECISIONS` | `node.protocol.featureFlags.documentDecisions` | A replay rule. All peers need the same one |
+| `REACTOR_AUTH_ENFORCEMENT` | `node.protocol.featureFlags.authEnforcement` | The same |
+| `REACTOR_AUTH_GROUPS` | `node.protocol.featureFlags.authGroups` | The same |
+| `REACTOR_AUTH_CONDITIONS` | `node.protocol.featureFlags.authConditions` | The same |
+| `REACTOR_UNDO_V3` | `node.protocol.featureFlags.undoV3` | Only `true` is supported |
+| `CREATE_SIGNATURE_POLICY` | `node.protocol.createSignaturePolicy` | Only `v2-required` is supported |
+| `REACTOR_UNSUPPORTED_STORED_DOCUMENTS` | `node.protocol.unsupportedStoredDocuments` | Only `refuse` is supported |
+| `PH_MODEL_CALL_SECONDS` | `node.modelLimits.callSeconds` | [Limits of model packages](operations.md#job-and-model-limits) |
+| `PH_MODEL_WORKER_MEMORY_MB` | `node.modelLimits.workerMemoryMb` | The same |
+| `PH_MODEL_MAX_MESSAGE_BYTES` | `node.modelLimits.maxMessageBytes` | The same |
+
+### Files
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `PH_ATTACHMENT_STORAGE` | `attachments.bucket`, `attachments.s3` | `filesystem` or `s3`. `s3` needs the first five names below |
+| `PH_ATTACHMENT_S3_BUCKET` | `attachments.bucket` | The bucket |
+| `PH_ATTACHMENT_S3_ENDPOINT` | `attachments.s3.endpoint` | The address of the service |
+| `PH_ATTACHMENT_S3_REGION` | `attachments.s3.region` | The region |
+| `PH_ATTACHMENT_S3_ACCESS_KEY_ID` | | Secret. The access key |
+| `PH_ATTACHMENT_S3_SECRET_ACCESS_KEY` | | Secret. The secret of the access key |
+| `S3_ATTACHMENT_PREFIX` | `attachments.s3.prefix` | The start of each object name |
+| `PH_ATTACHMENT_S3_FORCE_PATH_STYLE` | `attachments.s3.forcePathStyle` | Put the bucket in the path |
+| `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` | `attachments.reservationTtlSeconds` | The time for an upload to S3. 900 when nothing sets it |
+| `PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS` | `attachments.downloadTtlSeconds` | The time for a download from S3. 300 when nothing sets it |
+| `ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS` | `attachments.downloadTtlSeconds` | The longest time that a download link works |
+| `PH_ATTACHMENT_URL_SIGNING_SECRET` | `attachments.signingSecretEnv` | Secret. It signs the download links, with at least 32 characters |
+| `PH_ATTACHMENT_MAX_BYTES` | `attachments.maxBytes` | The largest file |
+| `PH_ATTACHMENT_ACCOUNT_MAX_BYTES` | `attachments.maxAccountBytes` | The most bytes of one account |
+| `PH_ATTACHMENT_TOTAL_MAX_BYTES` | `attachments.maxTotalBytes` | The most bytes of all files |
+| `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS` | `attachments.maxOpenReservations` | Open uploads of one account |
+| `PH_ATTACHMENT_UNUSED_DAYS` | `attachments.unusedDays` | Days to keep an unused file |
+| `ATTACHMENT_READS_FOLLOW_DOCUMENT_POLICY` | | Always `true` here. Another value has no effect |
+
+### Parts of the server
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `PH_CONNECT_BUNDLE` | `server.connect.bundle` | The ZIP of a Connect site, as `--connect` |
+| `PH_CONNECT_SHA256` | `server.connect.sha256` | The digest of the ZIP |
+| `PH_CONNECT_CONFIG_JSON` | `server.connect.settings` | [Settings of the site](connect.md#change-the-settings-of-one-deployment) as JSON |
+| `PH_CONNECT_CONTENT_SECURITY_POLICY` | `server.connect.contentSecurityPolicy` | [The policy of the pages](connect.md#limit-what-the-pages-can-load) |
+| `DOCUMENT_MODEL_SUBGRAPHS_ENABLED` | `server.modelGraphs` | A GraphQL schema for each model |
+| `INSPECTION_ENABLED` | `server.inspection` | The integrity and progress graph |
+| `INSPECTION_ADMIN_ENABLED` | `server.inspectionAdmin` | The inspection calls that change something |
+| `PH_INSPECTION_CALLS_PER_MINUTE` | `server.inspectionCallsPerMinute` | Integrity checks of one caller |
+| `PH_ANALYTICS_ENABLED` | `analytics` | [Analytics](operations.md#analytics) |
+| `MCP_ENABLED` | `mcp` | `false` turns [the MCP tools](operations.md#mcp-tools) off |
+| `PH_MCP_ALLOW_WRITES` | `mcp.allowWrites` | Offer the tools that change documents |
+| `PH_PRIVACY_ENABLED` | `privacy` | The graph that erases documents |
+| `PH_PRIVACY_DEPLOYMENT_SECRET` | | Secret. `privacy` needs it |
+| `PH_PRIVACY_INTERVAL_MS` | `privacy.intervalMs` | The time between two looks at open requests |
+| `PH_PRIVACY_DEADLINE_DAYS` | `privacy.deadlineMs` | The time for a request, in days |
+| `PH_PRIVACY_MARKER_GRACE_DAYS` | `privacy.markerGraceMs` | The wait for peers, in days |
+| `PH_PRIVACY_PURGE_TIMEOUT_MINUTES` | `privacy.purgeTimeoutMs` | The time for one document, in minutes |
+
+### Code of packages
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `PH_STRICT_EXTENSIONS` | `strictExtensions` | Stop the start when a package subgraph fails |
+| `PH_EXTENSION_CALL_SECONDS` | `extensionLimits.callSeconds` | [Limits of package code](operations.md#limit-the-code-of-packages) |
+| `PH_EXTENSION_PROCESSOR_SECONDS` | `extensionLimits.processorSeconds` | The same |
+| `PH_EXTENSION_WORKER_MEMORY_MB` | `extensionLimits.workerMemoryMb` | The same |
+| `PH_EXTENSION_MAX_MESSAGE_BYTES` | `extensionLimits.maxMessageBytes` | The same |
+| `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` | | The parts that the PostgreSQL URL does not have |
+| `PH_HYPERCORE_ROOT` | | A folder with the npm packages for `node.hypercore` |
+
+### Workflows
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `PH_WORKFLOWS_ENABLED` | `workflowRuntime` | Run workflows. `1` and `0` work too |
+| `PH_WORKFLOWS_DOCUMENTS` | `workflowDocuments` | Also run [workflow documents](operations.md#run-workflow-documents) |
+| `PH_WORKFLOWS_SECRETS_MASTER_KEY` | | Secret. The key that encrypts the secrets of workflows, in place of the key in `node.dataDir` |
+| `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY` | | Secret. The next key, for `ph-rs workflow secrets rotate` |
+| `PH_WORKFLOWS_RUNS_IN_FLIGHT` | `workflowLimits.maxParallel` | [Limits of workflow runs](operations.md#workflow-limits-and-addresses) |
+| `PH_WORKFLOWS_MAX_QUEUED_FIRINGS` | `workflowLimits.maxQueuedPerWorkflow` | The same |
+| `PH_WORKFLOWS_PIECE_MAX_FILE_BYTES` | `workflowLimits.fileBytes` | The same |
+| `PH_WORKFLOWS_POLL_INTERVAL_MS` | `workflowLimits.pollIntervalMs` | The same |
+| `PH_WORKFLOWS_WEBHOOK_RECONCILE_MS` | `workflowLimits.webhookReconcileMs` | The same |
+| `PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS` | `workflowLimits.webhookTimeoutMs` | The same |
+| `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workflowLimits.workerMemoryMb` | The same |
+| `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `workflowLimits.allowAddresses` | The same |
+| `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `workflowLimits.retentionDays` | The same. `0` keeps every run |
+
+### Logs, metrics and errors
+
+| Variable | Setting | Purpose |
+| --- | --- | --- |
+| `RUST_LOG` | | Log levels by module, such as `info,ph_sync=debug` |
+| `LOG_LEVEL` | | One log level, when `RUST_LOG` is not set |
+| `PH_METRICS_ADDRESS` | `server.metricsAddress` | Another address that only serves `/metrics` |
+| `PH_METRICS_TOKEN` | `server.metricsTokenEnv` | Secret. A token that can only read `/metrics` |
+| `PH_OTEL_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | `telemetry.endpoint` | The collector for metrics and traces. The first name wins |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `TEMPO_ENDPOINT` | `telemetry.tracesEndpoint` | The full URL for traces. The first name wins |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `telemetry.intervalMs` | The time between two exports |
+| `OTEL_SERVICE_NAME` | `telemetry.serviceName` | The name of the server in the data |
+| `OTEL_RESOURCE_ATTRIBUTES` | `telemetry.attributes` | More attributes, such as `key=value,key=value` |
+| `TENANT_ID` | `telemetry.attributes` | The attribute `tenant.id` |
+| `NODE_ENV` | `telemetry.attributes` | The attribute `deployment.environment` |
+| `OTEL_SDK_DISABLED` | `telemetry` | `true` turns the export off |
+| `SENTRY_DSN` | `errorReports.dsn` | Secret. Where to send error reports |
+| `SENTRY_ENV` | `errorReports.environment` | The environment in each report |
+| `SENTRY_RELEASE` | `errorReports.release` | The release in each report |
+
+### TypeScript variables without an effect
+
+The start logs a warning for each one that is set.
+
+<!-- ignored -->
+
+| Variable | Reason |
+| --- | --- |
+| `PH_CONNECT_BASE_PATH` | The base path of a Connect site is fixed when the site is built. Set connect.app.basePath in its powerhouse.config.json |
+| `DYNAMIC_MODEL_LOADING`, `PH_PACKAGES`, `PH_REGISTRY_PACKAGES` | This server never downloads packages. Run `ph-rs package add NAME --at-start` on this machine for each package, before the start |
+| `PH_REGISTRY_URL` | This server never downloads packages. Only the package commands of `ph-rs` read it |
+| `PH_DEFAULT_DRIVE_TYPE` | Declare drives in node.drives |
+| `GATEWAY_ADAPTER`, `PH_HOST_VALIDATION`, `REACTOR_LEGACY_PROCESSOR_IDS`, `FEATURE_PLUGIN_HOST_ENABLED`, `FEATURE_UNIFORM_RUNNERS_ENABLED` | It configures a TypeScript component |
+| `DOCUMENT_PERMISSION_CACHE_TTL_MS`, `WS_CREDENTIAL_RECHECK_INTERVAL_MS` | Permissions are not cached, and open subscriptions are checked every second |
+| `REACTOR_DB_POOL_SIZE_WORKER`, `REACTOR_DB_POOL_SIZE_PROJECTION` | One pool serves every worker. Size it with REACTOR_DB_POOL_SIZE_HOST |
+| `PH_CATCH_UP_PRIORITY` | Catch-up work shares the execution pool. Size it with REACTOR_WORKERS |
+| `PH_WORKFLOWS_RUN_CONCURRENCY`, `PH_WORKFLOWS_RUN_QUEUE_DEPTH`, `PH_WORKFLOWS_TRIGGER_SLOTS`, `PH_WORKFLOWS_ADMIT_MAX_ELU`, `PH_WORKFLOWS_WORKER_MIN`, `PH_WORKFLOWS_WORKER_MAX_REQUESTS` | Each piece package has one worker that serves its calls concurrently. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT |
+| `PH_WORKFLOWS_SINGLETON_OWNER` | Servers sharing a store lease each run and each trigger |
+| `PH_WORKFLOWS_HOST_CALL_TIMEOUT_MS`, `PH_WORKFLOWS_ATTACHMENT_CACHE_BYTES`, `PH_WORKFLOWS_PIECE_INSTALL_TIMEOUT_MS`, `PH_WORKFLOWS_WORKER_COMPILE_CACHE`, `PH_WORKFLOWS_WORKER_CPU_PROF_DIR` | It tunes the TypeScript workflow runtime. workflowLimits holds the limits of this one |
+| `PH_TELEMETRY`, `PH_TELEMETRY_DIR`, `PH_PROCESSOR_TIMING`, `PH_PROCESSOR_TIMING_WINDOW_MS`, `PH_PROCESSOR_TIMING_LOG_MS`, `PH_PROCESSOR_SLOW_BATCH_MS`, `PH_MEMORY_TELEMETRY`, `PH_MEMORY_TELEMETRY_CONSOLE`, `PH_MEMORY_TELEMETRY_CONSOLE_INTERVAL_MS`, `PH_MEMORY_TELEMETRY_FILE`, `PH_MEMORY_TELEMETRY_FILE_KEEP`, `PH_MEMORY_TELEMETRY_FILE_MAX_MB`, `PH_MEMORY_TELEMETRY_INTERVAL_MS`, `PH_MEMORY_TELEMETRY_OUTPUT`, `PH_MEMORY_TELEMETRY_RING`, `PH_MEMORY_TELEMETRY_WINDOW_MIN`, `PH_MEMORY_TELEMETRY_WORKERS`, `PH_HEAP_SNAPSHOT_DIR` | Use /metrics or PH_OTEL_ENDPOINT |
+| `SENTRY_TRACES_SAMPLE_RATE`, `SENTRY_TRACING_ENABLED` | SENTRY_DSN reports errors only. TEMPO_ENDPOINT or PH_OTEL_ENDPOINT exports traces |
+| `ENABLE_TRACING` | TEMPO_ENDPOINT or PH_OTEL_ENDPOINT alone turns traces on |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Set telemetry.sampleRatio in the --config file |
+| `PYROSCOPE_APPLICATION_NAME`, `PYROSCOPE_HEAP_ENABLED`, `PYROSCOPE_PASSWORD`, `PYROSCOPE_SERVER_ADDRESS`, `PYROSCOPE_USER`, `PYROSCOPE_WALL_ENABLED` | This server has no profiler of its own. Attach an external one |
+| `SKIP_DB_MIGRATIONS` | Database migrations always run at startup |
+| `ADMIN_USERS` | It does not make anyone an administrator. Use ADMINS |
+| `ALLOW_INSECURE_SKIP_CREDENTIAL_VERIFICATION` | Credentials are always verified. For development, approve your own identity with `ph-rs identity grant` |
+| `PH_SECRETS_MASTER_KEY` | PH_WORKFLOWS_SECRETS_MASTER_KEY replaces it |
+| `PH_PGLITE_IN_MEMORY`, `PH_PGLITE_FSYNC`, `PH_PGLITE_WORKERS`, `PH_PGLITE_WORKER_MEMORY_MB`, `PH_PGLITE_VACUUM_FULL`, `PH_PGLITE_VACUUM_FULL_ABOVE_MB`, `PH_PGLITE_VACUUM_FULL_MAX_DEFER_MS`, `PH_PGLITE_VACUUM_FULL_QUIET_MS`, `PGLITE_FLUSH_INTERVAL_MS`, `PH_MIGRATE_PGLITE`, `PH_FORCE_PG_VERSION` | This server stores documents in SQLite. PGlite only has the tables of packages, without settings |
+
+<!-- /ignored -->
+
+## Variables of `ph-rs`
+
+| Variable | Commands | Purpose |
+| --- | --- | --- |
+| `PH_DATA_DIR` | Commands with `--data-dir` | The folder of the store and the keys |
+| `PH_SWITCHBOARD_CONFIG` | `switchboard` and maintenance | As `--switchboard-config` |
+| `PORT` | `run`, `dev` | `0` takes a free port and keeps it when the app starts again |
+| `PH_CONNECT_RENOWN_URL` | `login` | The Renown site to sign in with |
+| `BROWSER` | `login` | The program that opens the sign-in page |
+| `PH_ACCESS_TOKEN` | `keyframes` | Secret. The token for a running server |
+| `PH_REGISTRY_URL` | `install`, `publish` and the other commands with a registry | The npm registry |
+| `NPM_CONFIG_USERCONFIG` | The commands with a registry | Another file than `~/.npmrc` |
+| `NPM_CONFIG_CACHE` | The commands that run npm | The folder of downloaded packages |
+| `CI` | `publish` | With a value, a prerelease needs `--tag`, because the command does not ask |
+| `PH_CONNECT_SHELL`, `PH_CONNECT_SHELL_SHA256` | `connect build`, `run`, `dev` | An archive of `ph-rs connect shell` and its digest |
+| `PH_TS_SOURCE` | `connect`, `host` | A built checkout of Powerhouse in TypeScript |
+| `PH_DESKTOP_SHELL` | `run HOST desktop` | An archive of the Powerhouse desktop shell |
+| `PH_CARGO_PACKAGER` | `bundle` | The `cargo-packager` program |
+| `TAURI_SIGNING_PRIVATE_KEY` | `bundle --sign-updates` | Secret. [The key for updates](desktop.md#keep-the-powerhouse-shell) |
+| `WASM_BINDGEN` | `connect` | The `wasm-bindgen` program |
+
+## Variables of a desktop app
+
+A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` for an embedded web page. An app with [the Powerhouse shell](desktop.md#keep-the-powerhouse-shell) reads the variables of the server, except those that would change its address, its data or its sign-in. It logs a warning for each of those.
+
+| Variable | Purpose |
+| --- | --- |
+| `DISPLAY` | The X11 display |
+| `PH_NO_TELEMETRY`, `DO_NOT_TRACK` | A value other than `0` turns error reports off |
+
+## Settings file
+
+The file of `ph-switchboard --config` is one JSON object. Every part is optional, and an unknown name stops the start. `NAME` stands for a name that you choose, and `[]` for each item of a list. An empty default means that nothing is set. If the server then uses a value of its own, the guide of that part names it. Relative paths start at the folder of the file.
+
+`ph-rs --config` and the desktop apps take only the content of `node`. Without a value, `examples` is `true` there and `appName` is `"Powerhouse"` or the name of the app.
+
+<!-- settings -->
+
+### `node`
+
+The store, the identity and the models. `ph-rs --config` and the desktop app read this object alone. See [storage, network and packages](operations.md#storage-network-and-packages), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `node.dataDir` | path | `".powerhouse"` | The folder of the store, the keys and the attachments. |
+| `node.drives` | list of object |  | Drives that the first start creates. |
+| `node.drives[].slug` | text | Required | The name in the address of the drive. One URL segment. |
+| `node.drives[].id` | text |  | Use the drive with this ID if it exists. A new drive gets another ID. |
+| `node.drives[].projectHash` | object |  | Derive the ID from the project folder. `true` also uses it as the slug, and `"id"` keeps the slug. |
+| `node.drives[].documentType` | text |  | The model of the drive, `powerhouse/reactor-drive` or `powerhouse/document-drive`. |
+| `node.drives[].name` | text |  | The title. The default is the slug. |
+| `node.drives[].icon` | text |  | An image file in the project, or its URL. |
+| `node.drives[].preferredEditor` | text |  | The ID of the editor that opens the drive. |
+| `node.drives[].sharingType` | `public`, `private`, `shared` | `"public"` | Who the drive is for, as Connect shows it. It gives no permission. |
+| `node.drives[].availableOffline` | `true` or `false` | `true` | Tell Connect to keep the drive in the browser. |
+| `node.drives[].remote` | object |  | The `/d/` link of a drive on another server, instead of a new drive. |
+| `node.postgresEnv` | text |  | Name of an environment variable containing a PostgreSQL URL. |
+| `node.allowTypescriptDatabase` | `true` or `false` | `false` | Create the tables of this port in a database that holds a TypeScript reactor. The documents of that reactor stay unread. |
+| `node.hypercore` | path |  | Exclusive append-only Hyperbee directory. Requires the Node reference adapter. |
+| `node.memory` | `true` or `false` | `false` | Keep all documents in memory. They are gone after a stop. |
+| `node.examples` | `true` or `false` | `false` | Offer the `lab/*` example models of the tutorials. |
+| `node.systemModels` | `true` or `false` | `true` | Offer the models of drives and groups. |
+| `node.documentDrive` | `true` or `false` | `false` | Opt in to the drive that TypeScript's `client.drives.create` and Connect make. It takes the GraphQL name of the example drive. |
+| `node.packages` | list of path |  | Manifests of the model packages to load, `powerhouse.json`. |
+| `node.catalog` | list of object |  | Optional, operator-approved manifests that are available on demand. |
+| `node.catalog[].manifest` | path | Required | The `powerhouse.json` of the package. |
+| `node.catalog[].registryUrl` | text | `"ph+local://approved"` | The registry that the package came from. |
+| `node.catalog[].version` | text |  | The version to expect. |
+| `node.catalog[].digest` | text |  | The digest to expect. Another package is refused. |
+| `node.strictModels` | `true` or `false` | `false` | Refuse to start when stored documents need a model that is missing, or that changed in a way that can change stored results. |
+| `node.actor` | text |  | The account that the application key acts for. Without proof of a sign-in, other peers do not accept it. |
+| `node.appName` | text | `"Switchboard"` | The name of this program in the credential of a sign-in. |
+| `node.chainId` | number | `1` | The chain of the accounts, as in `eip155:1`. |
+| `node.networkId` | text | `"eip155"` | The namespace of the chain. |
+| `node.leaseMs` | number | `30000` | How long the store stays reserved after a process stops without a release. |
+| `node.rebuild` | `true` or `false` | `false` | Apply the stored operations of every document again at each start. |
+| `node.renown` | object |  | The remote service that confirms credentials. |
+| `node.renown.source` | `rest`, `switchboard` | Required | The kind of service: its REST interface, or the graph of a Switchboard. |
+| `node.renown.url` | text | Required | The address of the service. |
+| `node.renown.cacheTtlMs` | number | `60000` | How long an answer counts before the server asks again. |
+| `node.renownDirectory` | object |  | Opt into hosting the SDK's credential and profile API on this node. |
+| `node.renownDirectory.chainId` | number | Required | The chain of the accounts. |
+| `node.renownDirectory.accounts` | list of text | Required | The addresses that may sign in. |
+| `node.issuedCredentials` | list of path |  | Files with signed credentials, for operations of earlier signers. |
+| `node.requireCredentials` | `true` or `false` | `false` | Refuse an operation without a credential of its signer. |
+| `node.withholdUninitialized` | `true` or `false` | `false` | Hide documents without permissions of their own from readers who are not administrators. |
+| `node.protocol` | object |  | The replay rules. All peers of a drive need the same ones. |
+| `node.protocol.featureFlags` | object |  | Without this object the first four flags are on. In an object, a missing flag is off. |
+| `node.protocol.featureFlags.documentDecisions` | `true` or `false` |  | Decide about each operation from the rules in its document. |
+| `node.protocol.featureFlags.authEnforcement` | `true` or `false` |  | Refuse operations that the permissions of a document do not allow. |
+| `node.protocol.featureFlags.authGroups` | `true` or `false` |  | Use group documents in permissions. |
+| `node.protocol.featureFlags.authConditions` | `true` or `false` |  | Use conditions in permissions. |
+| `node.protocol.featureFlags.undoV3` | `true` or `false` |  | The undo of base reducer 3. Only `true` is supported. |
+| `node.protocol.createSignaturePolicy` | text |  | The signature that a new document needs. Only `v2-required` is supported. |
+| `node.protocol.unsupportedStoredDocuments` | text |  | What to do with stored documents of an older protocol. Only `refuse` is supported. |
+| `node.keyframes` | object |  | How often to keep a snapshot in the history of a document. |
+| `node.keyframes.default` | object |  | The rule for every document type. |
+| `node.keyframes.default.interval` | number |  | Operations between two keyframes. 10 when nothing sets it. |
+| `node.keyframes.default.keep` | number |  | The number of newest keyframes to keep. `null` keeps all. |
+| `node.keyframes.types` | object by name |  | Other rules by document type. |
+| `node.keyframes.types.NAME.interval` | number |  | Operations between two keyframes. 10 when nothing sets it. |
+| `node.keyframes.types.NAME.keep` | number |  | The number of newest keyframes to keep. `null` keeps all. |
+| `node.workers` | number |  | The most reducers at the same time, from 0 to 256. The default follows the number of processors, from 1 to 8. |
+| `node.projectionWorker` | `true` or `false` | `false` | Update the read models in a separate task. |
+| `node.postgresConnections` | number |  | Most PostgreSQL connections this process may hold. |
+| `node.postgresAcquireTimeoutMs` | number |  | Longest wait for a free PostgreSQL connection. |
+| `node.maxRewind` | number |  | Refuse a late edit that would reorder more operations than this. |
+| `node.limits` | object |  | What one job can hold, and how many jobs can wait. |
+| `node.limits.maxActions` | number |  | Actions in one job. |
+| `node.limits.maxJobBytes` | number |  | The actions of one job as JSON. |
+| `node.limits.maxQueuedJobs` | number |  | Jobs that can wait for one document. |
+| `node.limits.maxRetries` | number |  | Runs of a job after a failure that can go away, such as a model process that ended. |
+| `node.limits.readSeconds` | number |  | The wait for a job, or for a write that a read asks for. |
+| `node.modelLimits` | object |  | Limits of the code of model packages. |
+| `node.modelLimits.callSeconds` | number |  | One call of a reducer, a validator or an upgrade. |
+| `node.modelLimits.workerMemoryMb` | number |  | The heap of the model in MiB. |
+| `node.modelLimits.maxMessageBytes` | number |  | One message between the server and the model, in each direction. It holds the state of the document. |
+| `node.modelLimits.packages` | object by name |  | Other limits by package name. |
+| `node.modelLimits.packages.NAME.callSeconds` | number |  | As `callSeconds` above, for this package. |
+| `node.modelLimits.packages.NAME.workerMemoryMb` | number |  | As `workerMemoryMb` above, for this package. |
+| `node.modelLimits.packages.NAME.maxMessageBytes` | number |  | As `maxMessageBytes` above, for this package. |
+| `node.jobRetentionDays` | number | `7` | Days to keep the receipt of a finished job. 0 keeps every receipt. |
+
+### `server`
+
+The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies), [request limits](operations.md#request-limits) and [the settings of a Connect site](connect.md#change-the-settings-of-one-deployment).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `server.connect` | object |  | A public Connect site. GraphiQL remains available at /explorer. |
+| `server.connect.bundle` | path |  | The ZIP of the site. The command line or the environment can name it for the other settings. |
+| `server.connect.sha256` | text |  | The digest that the ZIP must have. |
+| `server.connect.settings` | JSON |  | Changes to the public `powerhouse.config.json` of the site for this deployment, in the shape of the whole file. |
+| `server.connect.contentSecurityPolicy` | JSON |  | The Content-Security-Policy of the pages. An object adds sources to the default, a text replaces it and `false` turns it off. |
+| `server.host` | IP address | `"127.0.0.1"` | The address to listen on. |
+| `server.port` | number | `4001` | The port to listen on. 0 takes a free one. |
+| `server.allowPublicOpen` | `true` or `false` | `false` | Accept the policy `OPEN` on a network address. Everybody who reaches it can then read and write. |
+| `server.publicUrl` | text |  | The origin that clients use, such as `https://docs.example.org`. |
+| `server.trustForwardedHeaders` | `true` or `false` | `false` | Take the client address, host and protocol from the headers of a proxy. |
+| `server.origins` | list of text |  | Origins of the web pages that can use this server, or `*` for all. |
+| `server.allowedHosts` | list of text |  | More host names that requests can use, or `*` for all. |
+| `server.modelGraphs` | `true` or `false` | `true` | Serve a GraphQL schema for each document model. |
+| `server.driveNodes` | `true` or `false` | `false` | Serve drives as paged trees at `/graphql/reactor-drive-nodes`. |
+| `server.metrics` | `true` or `false` | `true` | Serve `/metrics`. |
+| `server.metricsTokenEnv` | text |  | The variable with a token that can read `/metrics` and nothing else. The default is `PH_METRICS_TOKEN`, which can be missing. |
+| `server.metricsAddress` | IP address with port |  | Another listener that only serves `/metrics`. |
+| `server.inspection` | `true` or `false` | `true` | Serve the read-only integrity and progress graph. |
+| `server.inspectionAdmin` | `true` or `false` | `false` | Also serve the inspection calls that change something. They need a listed administrator. |
+| `server.inspectionCallsPerMinute` | number | `6` | Integrity checks that one caller may start in a minute. Operators have no limit. |
+| `server.drainSeconds` | number | `30` | How long a stop waits for requests in progress. |
+| `server.requestSeconds` | number | `60` | The time for a response to start. |
+| `server.leaseWaitMs` | number |  | How long a start waits for another server that has the store. 0 does not wait. The default is 5 seconds more than `node.leaseMs`, so that one start after a crash succeeds. |
+| `server.limits` | object |  | What one client can ask for. |
+| `server.limits.maxBodyBytes` | number | `52428800` | The largest request body. |
+| `server.limits.routeBodyBytes` | number by name |  | Other body limits by GraphQL path without the mount prefix, for instance `/graphql/r` for sync pushes. |
+| `server.limits.maxPushOperations` | number | `100000` | The most operations in one sync push. |
+| `server.limits.maxMessageBytes` | number | `52428800` | The largest WebSocket message. |
+| `server.limits.maxConnections` | number | `1024` | Open connections, including WebSocket and event streams. |
+| `server.limits.headerSeconds` | number | `60` | How long a connection may wait for a complete request header. |
+| `server.limits.maxSubscriptions` | number | `256` | Running operations on one WebSocket. |
+| `server.limits.maxPackageSubscriptions` | number | `1024` | Open subscriptions of package subgraphs, for all clients together. |
+| `server.limits.maxRunningQueries` | number | `64` | Running queries and mutations of one caller. Others wait in line. |
+| `server.limits.maxQueryCost` | number | `1000000` | Estimated work in one operation. |
+| `server.prefix` | text |  | The path below which all routes are, such as `/api`. |
+
+### `authorization`
+
+Who can use the server. See [choose the trust boundary](operations.md#choose-the-trust-boundary).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `authorization.access` | object |  | Ask an external service who can use this server. |
+| `authorization.access.mode` | `open`, `licensed` | `"open"` | `licensed` asks a gate service about each caller. |
+| `authorization.access.gateUrl` | text |  | The address of the gate service. `licensed` needs it. |
+| `authorization.access.gateTokenEnv` | text | `"VETRA_GATE_TOKEN"` | The variable with the token for the gate service. |
+| `authorization.access.appId` | text |  | The ID of this application at the gate service. |
+| `authorization.access.graceMs` | number | `86400000` | How long an earlier answer counts while the gate service does not answer. |
+| `authorization.requireAuthenticatedCaller` | `true` or `false` | `false` | Refuse every request without a valid token. |
+| `authorization.requireAuthenticatedCallerExemptPaths` | list of text |  | Exact paths that need no token then. |
+| `authorization.purgeAuthorities` | list of text |  | The `did:key` of each server whose purge messages this one follows. A purge cannot be undone. |
+| `authorization.policy` | `OPEN`, `ADMIN_ONLY`, `DOCUMENT_PERMISSIONS` | `"OPEN"` | `OPEN` checks nobody, `ADMIN_ONLY` accepts the administrators, and `DOCUMENT_PERMISSIONS` follows the grants of each document. |
+| `authorization.admins` | list of text |  | The addresses of the administrators. |
+| `authorization.protectedByDefault` | `true` or `false` | `true` | Refuse callers without a grant on documents that have no permissions of their own. |
+| `authorization.audience` | text |  | The name that every token must have as its audience. Without it, a token without an audience is accepted too, because Connect sends none. |
+| `authorization.maxTokenSeconds` | number | `604800` | The longest time that a token can still be valid. |
+| `authorization.ownerClaim` | `true` or `false` | `false` | The first verified account becomes the administrator of a server that has none. Only on a loopback address. |
+| `authorization.offlineCredentials` | `true` or `false` | `false` | Keep credentials that Renown confirmed, and accept them until their own end while it does not answer. Only on a loopback address. |
+
+### `attachments`
+
+The files of documents. See [attachment limits](operations.md#attachment-limits) and [direct S3 uploads](operations.md#direct-s3-uploads).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `attachments.enabled` | `true` or `false` | `true` | Store and serve files. |
+| `attachments.bucket` | text |  | The S3 bucket for the files. |
+| `attachments.s3` | object |  | Let clients upload to S3 directly. |
+| `attachments.s3.endpoint` | text | Required | The address of the S3 service. |
+| `attachments.s3.region` | text | Required | The region of the bucket. |
+| `attachments.s3.prefix` | text | `"attachments"` | The start of each object name. |
+| `attachments.s3.forcePathStyle` | `true` or `false` | `false` | Put the bucket in the path and not in the host name. |
+| `attachments.directory` | path |  | The folder for the files. The default is `attachments` in `node.dataDir`. |
+| `attachments.maxBytes` | number | `268435456` | The largest file. |
+| `attachments.signingSecretEnv` | text | `"PH_ATTACHMENT_URL_SIGNING_SECRET"` | The variable with the secret that signs download links, at least 32 characters. |
+| `attachments.downloadTtlSeconds` | number | `3600` | How long a download link works. |
+| `attachments.reservationTtlSeconds` | number | `3600` | How long an upload can take to start or, with S3, to finish. |
+| `attachments.maxOpenReservations` | number | `1000` | Reservations that one account can have open. 0 turns the limit off. |
+| `attachments.maxAccountBytes` | number | `0` | Bytes that one account can store. 0 turns the limit off. |
+| `attachments.maxTotalBytes` | number | `0` | Bytes of all files together. 0 turns the limit off. |
+| `attachments.unusedDays` | number | `0` | Remove a file after this many days without a document that uses it. 0 keeps every file. |
+
+### `privacy`
+
+The graph that erases documents. It is off without this object, and needs an administrator. See [an erasure that does not finish](operations.md#an-erasure-that-does-not-finish).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `privacy.maxPurgeOperations` | number | `200000` | The most operations that one purge removes without `allowLarge`. |
+| `privacy.intervalMs` | number | `60000` | The time between two looks at open requests. |
+| `privacy.markerGraceMs` | number | `604800000` | How long an erasure waits for peers that did not confirm it. |
+| `privacy.deadlineMs` | number | `2592000000` | The time for a request, if the request names none. |
+| `privacy.purgeTimeoutMs` | number | `900000` | The time for the purge of one document. |
+
+### `mcp`
+
+The tools for MCP clients at `/mcp`, which a server has unless this is `false`. `true` takes the defaults of an absent setting. See [MCP tools](operations.md#mcp-tools).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `mcp.allowWrites` | `true` or `false` |  | Offer the tools that change documents. A server that leaves this out offers them only on a loopback address. |
+| `mcp.allowDelete` | `true` or `false` |  | `false` leaves out the tools that delete. Otherwise they follow `allowWrites`. |
+| `mcp.allowedActionTypes` | list of text |  | Only these action types, if set. |
+| `mcp.allowedHosts` | list of text |  | More host names for `/mcp` alone. |
+
+### `analytics`
+
+The analytics graph and the `analyticsStore` of packages, which a server has unless this is false. `true` also adds a `Count` row for each document, which TypeScript does not have. Value: `true` or `false`. See [analytics](operations.md#analytics).
+
+### `ai`
+
+The gateway to a language model. It is off without this object. See [additional services](operations.md#additional-services).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `ai.defaultModel` | text |  | The model for a request that names none. The gateway needs it. |
+| `ai.upstreamUrl` | text | `"https://openrouter.ai/api/v1"` | The address of a service with the interface of OpenRouter. |
+| `ai.appTitle` | text | `"Powerhouse"` | The name of this application for that service. |
+| `ai.appUrl` | text | `"https://powerhouse.inc"` | The site of this application for that service. |
+| `ai.maxOutputTokens` | number | `4096` | The most tokens in one answer. |
+| `ai.allowWithoutAuth` | `true` or `false` | `false` | Offer the gateway on an `OPEN` server too. Everybody who reaches it can then use and change the key, so it needs a loopback address. |
+| `ai.demoKeyFile` | path |  | A file with a key that an operator can take over. |
+
+### `telemetry`
+
+Send metrics and traces to an OpenTelemetry collector. It is off without this object. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `telemetry.endpoint` | text | `"http://127.0.0.1:4318"` | Collector base URL. Per-signal OTLP paths are appended here. |
+| `telemetry.tracesEndpoint` | text |  | The full URL for traces, if they go to another collector. |
+| `telemetry.metrics` | `true` or `false` | `true` | False sends traces only. |
+| `telemetry.serviceName` | text | `"powerhouse-rs"` | The name of this server in the exported data. |
+| `telemetry.intervalMs` | number | `15000` | The time between two exports of metrics. |
+| `telemetry.timeoutMs` | number | `3000` | The time for one export. |
+| `telemetry.sampleRatio` | number | `1.0` | The part of the traces to send, from 0 to 1. |
+| `telemetry.attributes` | text by name |  | Describe this server in all exported data, such as `tenant.id`. |
+
+### `errorReports`
+
+Report failures to a service that understands the Sentry protocol. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `errorReports.dsn` | text |  | Where to send events. It has a key, so do not log it. |
+| `errorReports.environment` | text |  | The environment in each report, such as `production`. |
+| `errorReports.release` | text |  | The release in each report. |
+
+### `hostPlugins`
+
+The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `hostPlugins[].module` | text | Required | The name of the plugin module. |
+| `hostPlugins[].config` | object |  | The settings of the plugin. |
+
+### `extensionDatabases`
+
+The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL. Value: text by name.
+
+### `extensionDatabase`
+
+The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages).
+
+### `extensionEnvironment`
+
+The variables of this server that the code of a package can read, by package name. This holds names, never values. Value: list of text by name. See [variables for a package](operations.md#give-variables-to-a-package).
+
+### `strictExtensions`
+
+Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`.
+
+### `extensionLimits`
+
+Limits of each process of package code. See [limits of package code](operations.md#limit-the-code-of-packages).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `extensionLimits.callSeconds` | number |  | One call of a resolver, a route, a hook or a piece, or one run of a job. |
+| `extensionLimits.processorSeconds` | number |  | One operation in a processor. |
+| `extensionLimits.workerMemoryMb` | number |  | The JavaScript heap of the process in MiB. |
+| `extensionLimits.maxMessageBytes` | number |  | One message between the server and the process, in each direction. |
+
+### `workflows`
+
+Workflow definitions that this server runs. Value: list of object. See [the first workflow](operations.md#run-the-first-workflow).
+
+### `workflowRuntime`
+
+Run workflows, also before there is a definition. `false` refuses the workflows of the settings. Workflows need an administrator. Value: `true` or `false`.
+
+### `workflowDocuments`
+
+Also run the published version of each `powerhouse/workflow` document. Otherwise a server only stores and syncs these documents. `workflowRuntime: false` wins. Value: `true` or `false`. Default: `false`.
+
+### `workflowOauth`
+
+OAuth applications and connections for workflow pieces.
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `workflowOauth.apps` | list of object | Required | The OAuth applications. |
+| `workflowOauth.connections` | list of object | Required | The connections that an account can authorize. |
+
+### `workflowAccess`
+
+What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `workflowAccess.NAME.connectionId` | text |  | The connection that the pieces of the workflow can use. |
+| `workflowAccess.NAME.write` | `true` or `false` | `false` | Let the pieces change documents. |
+| `workflowAccess.NAME.indexes` | list of text |  | The package routes that the pieces can query. |
+
+### `workflowLimits`
+
+Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and-addresses).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `workflowLimits.leaseMs` | number | `60000` | How long a run stays reserved after its server stops. |
+| `workflowLimits.maxParallel` | number | `16` | Runs executing at once on this server. |
+| `workflowLimits.maxQueued` | number | `1024` | Runs queued or waiting, over all workflows. |
+| `workflowLimits.maxQueuedPerWorkflow` | number | `100` | More queued runs of one workflow are recorded as cancelled. |
+| `workflowLimits.inputBytes` | number | `1048576` | The largest input of a run. |
+| `workflowLimits.outputBytes` | number | `1048576` | The largest output of a step. |
+| `workflowLimits.journalBytes` | number | `134217728` | The size of the step records of one run at which its loops stop. The steps outside loops can use as much again. |
+| `workflowLimits.fileBytes` | number | `8388608` | The largest file of a piece. |
+| `workflowLimits.maxSteps` | number | `100000` | The number of step records of one run at which its loops stop. |
+| `workflowLimits.stepTimeoutMs` | number | `30000` | The time for a step that sets none. |
+| `workflowLimits.webhookTimeoutMs` | number | `30000` | How long a synchronous webhook or resume request is held. |
+| `workflowLimits.pollIntervalMs` | number | `60000` | The time between two polls of a trigger. |
+| `workflowLimits.webhookReconcileMs` | number | `900000` | Webhook triggers also poll, to find deliveries their sender dropped. |
+| `workflowLimits.retentionDays` | number | `30` | Days to keep a finished run. `null` keeps every run. |
+| `workflowLimits.allowAddresses` | list of text |  | Private addresses every piece may connect to, as IPs or CIDR ranges. |
+| `workflowLimits.workerMemoryMb` | number |  | JavaScript heap of each piece worker. |
+
+### `peers`
+
+Other servers to synchronize with. Value: list of object. See [synchronize with a server that keeps running](operations.md#synchronize-with-a-server-that-keeps-running).
+
+| Setting | Value | Default | Purpose |
+| --- | --- | --- | --- |
+| `peers[].id` | text | Required | A name for this connection. Use a new one when the address changes. |
+| `peers[].url` | text | Required | The GraphQL address of the peer, or the `/d/` link of its drive. |
+| `peers[].drive` | text | Required | The ID of the drive. |
+| `peers[].branch` | text | `"main"` | The branch to synchronize. |
+| `peers[].documents` | list of text |  | Only these documents. An empty list is the whole drive. |
+| `peers[].scopes` | list of text |  | Empty selects all authorized operation scopes, as on the TS wire. |
+| `peers[].authenticated` | `true` or `false` | `false` | Send a token of this server. |
+| `peers[].audience` | text |  | The audience of that token. |
+| `peers[].attachments` | `off`, `download`, `auto` | `"auto"` | Which files to exchange. |
+| `peers[].intervalMs` | number | `2000` | The time between two exchanges. |
+| `peers[].allowInsecureHttp` | `true` or `false` | `false` | Permit an `http://` address outside this computer. Everybody on the network can read the documents and the tokens of this connection. |
+
+<!-- /settings -->
