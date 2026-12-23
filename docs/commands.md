@@ -1,0 +1,140 @@
+# Commands of `ph-rs`
+
+`ph-rs` uses the command names of the TypeScript CLI. A name means the same in both, and a feature that only Rust has uses another name. The reference is `clis/ph-cli/COMMANDS.json` and `clis/ph-cmd/COMMANDS.json` of the pinned version. A test compares this page and the program with [a copy of the names](../crates/ph-cli/tests/fixtures/typescript-commands.json), and fails when a command has no row.
+
+`ph-rs COMMAND --help` lists the options. The commands print JSON, except where this page names another output.
+
+## Commands of TypeScript
+
+- **Same**: the command does the same job. It can lack options of TypeScript.
+- **Different**: the command has the same purpose, and the row names what differs.
+- **Not yet available**: the command fails with exit code 2 and names the closest one.
+- **Not applicable**: a Rust project does not have what the command manages. It fails in the same way.
+
+An option that Rust does not have is an error.
+
+| Command | Status | In Rust |
+| --- | --- | --- |
+| `init` | Different | `ph-rs init my-app` or `ph-rs init --name my-app` creates a Rust project in `./my-app`. It needs a name, because it asks no questions. `--template` selects notes or the tracker, and `--sdk` the checkout of the SDK |
+| `generate` | Different | Each command below works on a Rust project, in the folder of `--project` |
+| `generate all` | Not applicable | Each command writes complete code. `ph-rs generate index` refreshes the indexes after you rename a module |
+| `generate document-model` | Different | Also `generate doc`. It writes the Rust source of a model and its cases. It reads no `.phdm` file. `--type` sets the document type |
+| `generate editor` | Different | It adds an editor to the native app. `ph-rs generate web-editor` adds one to Connect |
+| `generate app` | Not yet available | Use `ph-rs generate editor` or `web-editor` |
+| `generate processor` | Different | It keeps one row for each document of a model |
+| `generate subgraph` | Different | It counts the documents of a model |
+| `generate piece` | Not yet available | A Rust server runs the pieces of npm packages |
+| `generate piece-action` | Not yet available | The same |
+| `generate piece-trigger` | Not yet available | The same |
+| `generate migration-file` | Not applicable | A generated processor keeps its rows without a migration file |
+| `generate connect-routes` | Not applicable | `ph-rs connect build` makes the routes |
+| `generate desktop-shell` | Not applicable | A new project has a desktop app. `ph-rs bundle` packages it |
+| `generate hosts` | Not applicable | The [apps of a project](applications.md#run-the-apps-of-a-project) need no host files |
+| `vetra` | Not yet available | Use `ph-rs run switchboard`, `ph-rs run connect` and `ph-rs dev --watch` |
+| `connect` | Different | The group has `build`, and `shell`, `pack` and `inspect` of Rust alone |
+| `connect studio` | Not yet available | Use `ph-rs run connect` |
+| `connect build` | Different | `ph-rs connect build PROJECT -o SITE.zip` writes one archive. The settings come from `powerhouse.config.json` and not from options. See [Ship a Connect application](connect.md) |
+| `connect preview` | Not yet available | Use `ph-rs run connect` |
+| `connect config` | Not yet available | Change `connect` in `powerhouse.config.json`, and build the site again |
+| `build` | Different | It compiles the models of a Rust project to WebAssembly, runs the cases in `cases/`, and writes an npm package. `--out-dir` is `dist/package`, because `ph-rs bundle` writes installers to `dist`. The next build replaces its own files there and keeps the ones that you added. It refuses a folder that is not a package |
+| `publish` | Not yet available | Run `ph-rs build`, and `npm publish` in `dist/package` |
+| `unpublish` | Not yet available | Use `npm unpublish` |
+| `access-token` | Different | It prints the token on stdout and its details on stderr. The app key is in the data folder and not in `.ph`. A token cannot last longer than the [limit of a server](operations.md#which-tokens-a-server-accepts), which is 7 days |
+| `registry-login` | Not yet available | Use `npm login`, or `ph-rs registry --token-env` |
+| `inspect` | Different | Also `is`. It reads an approved package of the project, or its manifest in `node_modules`, and prints JSON |
+| `keyframes` | Not yet available | `node.keyframes` configures them for a server |
+| `list` | Different | Also `l`. It prints JSON with the approved packages in `ph-packages/catalog.json` and the packages of `powerhouse.config.json`. `approved` tells which ones a Rust server loads |
+| `mcp` | Different | It connects to the running server of `--url` and starts none. See [MCP tools](operations.md#mcp-tools) |
+| `migrate` | Not applicable | The SDK crates in `Cargo.toml` decide the version of a project |
+| `model` | Different | Each command below compiles the models of a Rust project to WebAssembly first |
+| `model check` | Different | It loads the models as a host does, and runs the cases in `cases/`. It prints JSON without `--json`, and a wrong model is exit code 1 |
+| `model inspect` | Different | With `TYPE` or `TYPE@VERSION` it prints the definition, also of an installed model. `--sdl` prints the GraphQL schema |
+| `switchboard` | Different | Also `reactor`. It serves the installed packages of the [settings](operations.md). The models of a Rust project are part of its own server, so use `ph-rs run switchboard` there |
+| `login` | Different | It opens the console page of `https://www.renown.id`, or of `--renown-url` or `PH_CONNECT_RENOWN_URL`. It keeps the credential in the data folder. `--no-browser` only prints the address |
+| `logout` | Same | It keeps the app key |
+| `install` | Not yet available | Also `add` and `i`. `ph-rs package add NAME@VERSION` approves a package for a server |
+| `uninstall` | Not yet available | Also `remove`. Delete the entry in `ph-packages/catalog.json` |
+| `run` | Different | It starts a `.json` export, then an app of a Rust project, then a folder in `hosts/`. See the [apps](applications.md#run-the-apps-of-a-project) and the [verbs of a host](operations.md#verbs-of-a-host). There is no `--explain` |
+| `host` | Different | The group has `export`, and `import`, `inspect`, `resolve` and `protocol` of Rust alone |
+| `host check` | Not yet available | Use `ph-rs run NAME --check` |
+| `host export` | Different | It writes the file of `--out` or `--output`, and never prints the host |
+| `use` | Not applicable | `Cargo.toml` decides the version |
+| `update` | Not applicable | The same |
+| `self-update` | Not applicable | Build `ph-rs` again from the checkout that you want |
+| `setup-globals` | Not applicable | `ph-rs` works without a global project |
+| `use-local` | Not applicable | A project always uses a checkout. `ph-rs init --sdk PATH` selects it |
+
+## Commands of Rust alone
+
+| Command | Purpose |
+| --- | --- |
+| `document` | Create, read, change, export and share documents, in a store or on a server with `--url` |
+| `drive` | Folders and files of a drive |
+| `sync` | Sync a drive with a server |
+| `channels` | The state of each sync channel |
+| `dev` | Open a host in a window, or reload a package that you edit |
+| `ps` | List the running hosts and apps of a project |
+| `stop` | Stop one of them |
+| `bundle` | Package a native app |
+| `worker` | Build the browser worker |
+| `package` | Add, verify, archive and lock packages. `package export-npm` packages a guest that you compiled |
+| `registry` | Find packages and pin releases |
+| `identity` | The app key, a local wallet, grants, and a token of the app key |
+| `models` | List the installed models |
+| `cases` | Run portable model cases |
+| `bindings` | Write typed Rust access to a model |
+| `doctor` | Replay and check a store |
+| `rebuild` | Replay the projections |
+| `compact` | Make a store smaller |
+| `backup` | Save a store |
+| `restore` | Restore a backup |
+| `processors` | Inspect and replay processors |
+| `workflow` | Maintain workflow data |
+| `import-desktop` | Move the documents of a TypeScript desktop app |
+| `import-server` | Move the documents of a TypeScript server |
+| `hypercore` | Move a Hypercore log |
+
+## Earlier names of Rust commands
+
+These names are gone, because nothing was published with them. Each one fails with exit code 2 and names the new one.
+
+| Earlier | Now |
+| --- | --- |
+| `new` | `init` |
+| `serve` | `switchboard` |
+| `token` | `access-token` |
+| `create` | `document create` |
+| `get` | `document get` |
+| `apply` | `document apply` |
+| `undo` | `document undo` |
+| `redo` | `document redo` |
+| `history` | `document history` |
+| `upgrade` | `document upgrade` |
+| `rename` | `document rename` |
+| `duplicate` | `document duplicate` |
+| `delete` | `document delete` |
+| `access` | `document access` |
+| `export` | `document export` |
+| `import` | `document import` |
+| `generate model` | `generate document-model` |
+| `identity logout` | `logout` |
+
+Some names have a new meaning, and a use of the earlier options names the new command:
+
+- `list` listed documents. Now it is `document list`.
+- `inspect` printed a model. Now it is `model inspect`, with `TYPE@VERSION` in place of `--version`.
+- `build` packaged a host. Now it is `run HOST build`.
+- `identity login --renown URL` is `login --renown-url URL`. `identity login` still opens a wallet file.
+- `token` printed `{"token":"Bearer …"}` with a lifetime of 60 seconds, also without a sign-in. `access-token` prints only the token, lasts 7 days, and needs a sign-in. `identity token` prints one for the account of the app key.
+
+## Decisions
+
+The owner of the port can still change these.
+
+- A name of TypeScript keeps its meaning. The Rust feature with that name moved, without an alias.
+- The commands for documents are under `document`, so `list` and `inspect` are free for packages.
+- `login`, `logout` and `access-token` work as in TypeScript. The other ways to sign in are under `identity`.
+- `init` takes a name in both forms of TypeScript. `--template` and `--sdk` are options of Rust alone.
+- A command that Rust lacks fails and names the closest one. It does not do a part of the job.
+- `run` looks for a `.json` export, then for an app of the project, and then for a TypeScript host. No name starts the desktop app and the server together, and the headless example has no name.
+- `run`, `serve` and `build` are the verbs of hosts and apps. A `defaultVerb` that Rust does not have is only a notice, and a plugin for another verb stays off.

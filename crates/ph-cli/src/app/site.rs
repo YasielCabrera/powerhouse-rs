@@ -117,15 +117,7 @@ impl Site {
         let sdk = connect::sdk_root(&self.sdk)?;
         let folder = project.target.join("ph-connect");
         fs::create_dir_all(&folder)?;
-        let lock = project.target.with_file_name("Cargo.lock");
-        if !lock.is_file() {
-            // The browser parts use the versions of the lockfile.
-            let status = Command::new("cargo")
-                .current_dir(&project.root)
-                .arg("generate-lockfile")
-                .status()?;
-            ensure!(status.success(), "cargo generate-lockfile failed");
-        }
+        crate::project::lock(&project.root)?;
         let (site, record) = (folder.join("site.zip"), folder.join("site.json"));
         let inputs = self.inputs(project, &sdk)?;
         let known = fs::read(&record)
@@ -212,6 +204,9 @@ mod tests {
             fs::create_dir_all(path.parent().context("folder")?)?;
             Ok(fs::write(path, text)?)
         };
+        let manifest = "[package]\nname = \"site\"\nversion = \"0.1.0\"\n[workspace]\n";
+        write("app/Cargo.toml", manifest)?;
+        write("app/src/lib.rs", "")?;
         write("app/Cargo.lock", "")?;
         write("app/web/src/lib.rs", "// one")?;
         write("sdk/crates/ph-web/lib.rs", "// sdk")?;

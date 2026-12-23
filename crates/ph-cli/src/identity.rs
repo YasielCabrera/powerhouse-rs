@@ -26,17 +26,8 @@ pub enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Sign in with a wallet file, or in the browser with a Renown service.
+    /// Sign in with a wallet file.
     Login {
-        /// The address of a Renown service. Approve this app key on its page.
-        #[arg(long, value_name = "URL", conflicts_with_all = ["wallet", "days", "password_stdin"])]
-        renown: Option<String>,
-        /// Only print the address of the page. Open it in any browser.
-        #[arg(long, requires = "renown")]
-        no_browser: bool,
-        /// How many seconds to wait for the approval.
-        #[arg(long, requires = "renown", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
-        timeout: u64,
         /// A Web3 V3 keystore with the cipher aes-128-ctr. Its key derivation
         /// is scrypt (n up to 262144, r 8, p 1) or pbkdf2 (hmac-sha256, c up
         /// to 10000000). The default is the wallet of `identity create`.
@@ -62,8 +53,10 @@ pub enum Command {
         #[arg(long, requires = "replace")]
         abandon_documents: bool,
     },
-    /// End the wallet session on this device. Keeps local files and app key.
-    Logout,
+    /// Print a token of the account of this data directory. Without a sign-in,
+    /// it is the account of the app key. `ph-rs access-token` prints one only
+    /// after a sign-in.
+    Token(Token),
     /// Print the active signed credential or add it to a TS credential file.
     Credential {
         #[arg(long)]
@@ -182,10 +175,7 @@ async fn browser_login(service: &str, key: &AppKey, browser: bool, seconds: u64)
 
 impl Command {
     pub async fn run(&self, cfg: &Config) -> Result<Value> {
-        ensure!(
-            !cfg.memory,
-            "select a persistent data directory for identity commands"
-        );
+        persistent(cfg)?;
         if let Self::Rotate { abandon_documents } = self {
             let rotation = cfg.rotate_identity(*abandon_documents).await?;
             let (_, account) = cfg.identity()?;
@@ -247,16 +237,6 @@ impl Command {
                     Ok(proof)
                 };
             }
-            Self::Login {
-                renown: Some(service),
-                no_browser,
-                timeout,
-                ..
-            } => {
-                let (key, _) = cfg.identity()?;
-                let credential = browser_login(service, &key, !no_browser, *timeout).await?;
-                cfg.activate(&key, &credential)?;
-            }
             Self::Create {
                 wallet,
                 days,
@@ -266,7 +246,6 @@ impl Command {
                 wallet,
                 days,
                 password_stdin,
-                ..
             } => {
                 let create = matches!(self, Self::Create { .. });
                 ensure!(*days > 0, "choose a positive credential lifetime");
@@ -289,16 +268,150 @@ impl Command {
                 let (key, _) = cfg.identity()?;
                 cfg.activate(&key, &read(credential)?)?;
             }
-            Self::Logout => cfg.profile().deactivate()?,
-            Self::Status | Self::Rotate { .. } | Self::ImportKey { .. } => {}
+            Self::Status | Self::Token(_) | Self::Rotate { .. } | Self::ImportKey { .. } => {}
         }
-        let (_, account) = cfg.identity()?;
-        let mode = match account.expires_at {
-            Some(expiry) if expiry <= now() => "expired",
-            Some(_) => "wallet",
-            None if cfg.actor.is_some() => "configured",
-            None => "device",
-        };
-        Ok(json!({"mode":mode,"account":account,"walletAvailable":cfg.wallet_path().is_file()}))
+        status(cfg)
     }
+}
+
+fn status(cfg: &Config) -> Result<Value> {
+    let (_, account) = cfg.identity()?;
+    let mode = match account.expires_at {
+        Some(expiry) if expiry <= now() => "expired",
+        Some(_) => "wallet",
+        None if cfg.actor.is_some() => "configured",
+        None => "device",
+    };
+    Ok(json!({"mode":mode,"account":account,"walletAvailable":cfg.wallet_path().is_file()}))
+}
+
+/// The options of `ph login`.
+#[derive(clap::Args)]
+pub struct Login {
+    /// The address of the Renown service.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "PH_CONNECT_RENOWN_URL",
+        default_value = "https://www.renown.id"
+    )]
+    renown_url: String,
+    /// How many seconds to wait for the approval.
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    timeout: u64,
+    /// Only print the address of the page. Open it in any browser.
+    #[arg(long)]
+    no_browser: bool,
+    /// End the session, like `ph-rs logout`.
+    #[arg(long, conflicts_with_all = ["status", "show_did"])]
+    logout: bool,
+    /// Print the account of this device.
+    #[arg(long, conflicts_with = "show_did")]
+    status: bool,
+    /// Print only the DID of the app key.
+    #[arg(long)]
+    show_did: bool,
+}
+impl Login {
+    pub async fn run(&self, cfg: &Config) -> Result<Value> {
+        persistent(cfg)?;
+        if self.logout {
+            return logout(cfg);
+        }
+        let (key, _) = cfg.identity()?;
+        if self.show_did {
+            println!("{}", key.did());
+            return Ok(Value::Null);
+        }
+        if !self.status {
+            let service = &self.renown_url;
+            let credential = browser_login(service, &key, !self.no_browser, self.timeout).await?;
+            cfg.activate(&key, &credential)?;
+        }
+        status(cfg)
+    }
+}
+
+pub fn logout(cfg: &Config) -> Result<Value> {
+    persistent(cfg)?;
+    cfg.profile().deactivate()?;
+    status(cfg)
+}
+
+/// The options of `ph access-token`.
+#[derive(clap::Args)]
+pub struct Token {
+    /// The lifetime, such as 7d, 24h or 3600s. A plain number is seconds. The
+    /// default is 7d, or the limit in the settings when that is shorter.
+    #[arg(long, value_name = "TIME", value_parser = lifetime)]
+    expiry: Option<u64>,
+    /// The server that may accept the token.
+    #[arg(long)]
+    audience: Option<String>,
+}
+impl Token {
+    /// Only the token goes to stdout, so that a script can take it.
+    pub fn print(&self, settings: &ph_switchboard::Config, signed_in: bool) -> Result<()> {
+        let config = &settings.node;
+        persistent(config)?;
+        let (key, account) = config.identity()?;
+        ensure!(
+            !signed_in || account.expires_at.is_some() || config.actor.is_some(),
+            "not signed in. Run `ph-rs login` first. `ph-rs identity token` prints a token of the account of the app key"
+        );
+        let limit = u64::from(settings.authorization.max_token_seconds);
+        let seconds = self.expiry.unwrap_or(limit.min(7 * DAY));
+        ensure!(
+            seconds <= limit,
+            "a token can last {limit} seconds at most, and servers refuse a longer one. If your server accepts more, set authorization.maxTokenSeconds or PH_TOKEN_MAX_SECONDS here too"
+        );
+        let token = config.bearer(seconds, self.audience.as_deref())?;
+        // It ends with the sign-in, if that is earlier.
+        let left = account.expires_at.map(|end| end.saturating_sub(now()));
+        let seconds = left.map_or(seconds, |left| seconds.min(left.max(0) as u64));
+        eprintln!("App DID: {}", key.did());
+        eprintln!("ETH address: {}", account.address);
+        eprintln!("Token expires in: {}", duration(seconds));
+        println!("{}", token.strip_prefix("Bearer ").unwrap_or(&token));
+        Ok(())
+    }
+}
+
+const DAY: u64 = 24 * 60 * 60;
+/// The durations of `ph access-token --expiry`.
+fn lifetime(text: &str) -> Result<u64, String> {
+    let text = text.trim().to_ascii_lowercase();
+    let digits = text.trim_end_matches(['d', 'h', 's']);
+    let unit = match &text[digits.len()..] {
+        "d" => DAY,
+        "h" => 60 * 60,
+        "s" | "" => 1,
+        _ => 0,
+    };
+    let count = digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits);
+    count
+        .and_then(|digits| digits.parse::<u64>().ok()?.checked_mul(unit))
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| "use a whole number with d, h or s, such as 7d, 24h or 3600s".into())
+}
+fn duration(seconds: u64) -> String {
+    let count = |count: u64, unit: &str| {
+        let end = if count == 1 { "" } else { "s" };
+        format!("{count} {unit}{end}")
+    };
+    match (seconds / DAY, seconds % DAY / 3600) {
+        (0, 0) => count(seconds, "second"),
+        (0, hours) => count(hours, "hour"),
+        (days, 0) => count(days, "day"),
+        (days, hours) => format!("{} and {}", count(days, "day"), count(hours, "hour")),
+    }
+}
+
+/// An identity in memory is gone after the command.
+fn persistent(cfg: &Config) -> Result<()> {
+    ensure!(
+        !cfg.memory,
+        "select a persistent data directory for identity commands"
+    );
+    Ok(())
 }

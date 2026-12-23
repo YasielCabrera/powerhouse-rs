@@ -234,20 +234,22 @@ The two syncs surround a local write. The client can close between calls. Reuse 
 
 **A peer needs HTTPS, except on the same computer.** Two servers in one container network, where TLS ends at the edge, can use plain HTTP with `"allowInsecureHttp": true` in that peer. `node.drives[].remote` has the same setting, and `ph-rs sync` has `--allow-insecure-http`. Everybody on that network can then read the documents and the tokens of the connection, so the server logs a warning at each start. TypeScript accepts every address without a setting. The browser worker has no such setting: a page that was itself opened over plain HTTP can use peers over plain HTTP, and a page over HTTPS cannot.
 
-Run `ph-rs --data-dir client token --audience team-server` for a short-lived GraphiQL credential. This also works while a server uses the data directory. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
+Run `ph-rs --data-dir client access-token --expiry 1h --audience team-server` for a short-lived GraphiQL credential. This also works while a server uses the data directory. The command prints only the token, so the value of the `Authorization` header is `Bearer` and then the token. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `ph-rs logout` only ends the client session. Previously downloaded data remains on the device.
 
 ### Sign in with a Renown service
 
-`identity login --renown` signs `ph-rs` in like `ph login` of TypeScript. Your wallet stays in the browser:
+`ph-rs login` signs in like `ph login` of TypeScript. Your wallet stays in the browser:
 
 ```sh
-ph-rs --data-dir client identity login --renown https://<your Renown service>
+ph-rs --data-dir client login --renown-url https://<your Renown service>
 ```
 
 The command prints the address of a page and opens it. Connect the wallet there and approve the app key. The command waits, checks the credential, and stores it in the data directory like every other sign-in.
 
 - **Without a browser on this computer**, open the printed address on another one. `--no-browser` never opens a browser. On macOS and Windows the variable `BROWSER` names another program to open the page with, and on Linux `xdg-open` decides.
-- The command waits 300 seconds, or the time in `--timeout`. A failed sign-in keeps the earlier account. A finished one replaces it, so no `identity logout` is needed first. TypeScript asks for it.
+- Without `--renown-url`, the command uses the variable `PH_CONNECT_RENOWN_URL` or `https://www.renown.id`, as TypeScript does.
+- The command waits 300 seconds, or the time in `--timeout`. A failed sign-in keeps the earlier account. A finished one replaces it, so no `ph-rs logout` is needed first. TypeScript asks for it.
+- `--status` prints the account, `--show-did` prints only the DID of the app key, and `--logout` does the same as `ph-rs logout`.
 - The address must start with `https`, except for a service on this computer.
 - The account must use the network of the data directory, which is chain 1 unless `node.chainId` names another one. TypeScript takes the chain that the page reports.
 
@@ -261,15 +263,17 @@ ph-rs --data-dir client identity import-key .ph/.keypair.json
 - To take over the sign-in too, save the value of `user.credential` in `.ph/.renown.json` as a file and run `identity bind` with it. Or sign in again.
 - A data directory that already has another key refuses the import. `--replace` gives up that key in the same way as [`identity rotate`](#2-replace-the-keys): stop the server first. The command lists the protected documents that nobody else could manage, and continues only with `--abandon-documents`. It also asks for that option when it finds no store, because it cannot check the documents then.
 
-**For scripts, `token --raw` prints only the token**, without JSON and without `Bearer`:
+**For scripts, `access-token` prints only the token**, without `Bearer`. The account and the lifetime go to stderr:
 
 ```sh
-TOKEN="$(ph-rs --data-dir client token --raw --expiry 1d)"
+TOKEN="$(ph-rs --data-dir client access-token --expiry 1d)"
 curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"query":"{__typename}"}' http://127.0.0.1:4001/graphql
 ```
 
-`--expiry` takes days, hours or seconds, such as `7d`, `24h` or `3600s`. A token lasts at most `authorization.maxTokenSeconds`, 7 days by default, and never longer than the sign-in. A longer time is an error, because servers refuse such a token.
+`--expiry` takes days, hours or seconds, such as `7d`, `24h` or `3600s`. A token lasts at most `authorization.maxTokenSeconds`, 7 days by default, and never longer than the sign-in. A longer time is an error, because servers refuse such a token. Without `--expiry`, a token lasts 7 days, or as long as that limit when it is shorter.
+
+`access-token` needs a sign-in, as in TypeScript. A wallet file counts too. `ph-rs identity token` takes the same options and also prints a token for the account of the app key, which exists without a sign-in.
 
 ### Choose the trust boundary
 
@@ -339,7 +343,7 @@ These clients work with the defaults:
 | Connect, for a link to a document on a server | 10 minutes | The sync address, such as `https://docs.example.org/graphql/r`. The link needs a public address in the settings |
 | `ph access-token` of TypeScript | 7 days, or `--expiry` | None, or `--audience` |
 | `ph keyframes` of TypeScript | 1 hour | None |
-| `ph-rs token` | 60 seconds, or `--expiry` or `--seconds` | None, or `--audience` |
+| `ph-rs access-token` and `ph-rs identity token` | 7 days, or `--expiry` | None, or `--audience` |
 
 If you set less than 600 seconds, Connect can sync but its queries fail. `ph keyframes` needs at least 3600 seconds. `ph access-token --expiry 30d` needs a higher limit. An application that calls `signIn` of the Renown SDK with a `username` or a `userImage` can sign in, but the SDK then saves the profile with a token that has no end time. A server with `node.renownDirectory` refuses that, so the profile stays empty. Call `upsertUserProfile` with a token from `getBearerToken({ expiresIn: 600 })` instead.
 
@@ -444,23 +448,23 @@ A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` se
 
 `ph-rs --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file.
 
-A `ph-rs` command accepts only the runtime options that it uses, before or after its name. Any other option is an error, for example `--data-dir` with `ph-rs new`. `ph-rs COMMAND --help` lists the options of a command:
+A `ph-rs` command accepts only the runtime options that it uses, before or after its name. Any other option is an error, for example `--data-dir` with `ph-rs init`. `ph-rs COMMAND --help` lists the options of a command:
 
 | Commands | Runtime options |
 | --- | --- |
-| `serve` | All options except `--branch` |
-| `run`, `dev` | As `serve`, without `--config` and `--switchboard-config`. The host file has these settings |
-| `doctor`, `import`, `backup`, `channels`, `rebuild`, `compact`, `processors`, `token` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
-| `create`, `get`, `list`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename`, `duplicate`, `delete`, `drive`, `access`, `export`, `sync` | The same options and `--branch` |
+| `switchboard` | All options except `--branch` |
+| `run`, `dev` | As `switchboard`, without `--config` and `--switchboard-config`. The host file has these settings |
+| `doctor`, `document import`, `backup`, `channels`, `rebuild`, `compact`, `processors` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
+| The other `document` commands, `drive`, `sync` | The same options and `--branch` |
 | `restore`, `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
 | `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
-| `models`, `inspect`, `bindings`, `cases` | The settings file and the model options |
-| `identity` | The settings file and `--data-dir`. `identity rotate` and `identity import-key` also take `--postgres-env` and `--hypercore` |
+| `models`, `model inspect`, `bindings`, `cases` | The settings file and the model options |
+| `login`, `logout`, `access-token`, `identity` | The settings file and `--data-dir`. `identity rotate` and `identity import-key` also take `--postgres-env` and `--hypercore` |
 | `workflow secrets rotate` | The settings file, `--data-dir`, `--postgres-env` and `--hypercore` |
 | `import-desktop` | The settings file, `--package`, `--examples` and `--no-examples`. The command chooses the database. See [Replace a TypeScript desktop app](desktop.md#replace-a-typescript-desktop-app) |
 | `connect build`, `host inspect`, `host import` | `--package` |
-| `build`, `bundle` | `--package` and `--no-examples` |
-| `new`, `generate`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |
+| `run HOST build`, `bundle` | `--package` and `--no-examples` |
+| `init`, `generate`, `build`, `model check`, `list`, `inspect`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |
 
 The settings file is `--config` or `--switchboard-config`. Repeat `--package` on one side of the command name. Values on both sides are not combined, and the later side counts.
 
@@ -553,17 +557,17 @@ A server keeps its store for itself, so most `ph-rs` commands cannot open that s
 
 ```sh
 ph-rs list --url http://localhost:4001
-export TEAM_TOKEN="$(ph-rs --data-dir client token --seconds 3600 | jq -r .token)"
+export TEAM_TOKEN="$(ph-rs --data-dir client access-token --expiry 1h)"
 ph-rs drive list team --url https://docs.example.org --token-env TEAM_TOKEN
 ```
 
 | Command | With `--url` |
 | --- | --- |
-| `create`, `list`, `get`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename`, `delete` | Yes |
+| `document create`, `list`, `get`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename` and `delete` | Yes |
 | `drive create`, `list`, `mkdir`, `add`, `move`, `rename` and `remove` | Yes |
 | `mcp` | Always. It [connects an MCP client](#connect-an-mcp-client-over-stdio) |
-| `duplicate`, `drive copy`, `access`, `export`, `import`, `sync`, and the commands for the store | No. Stop the server first |
-| `token`, `identity status`, `models` | They never open the store |
+| `document duplicate`, `access`, `export` and `import`, `drive copy`, `sync`, and the commands for the store | No. Stop the server first |
+| `access-token`, `identity status`, `models` | They never open the store |
 
 - The address can have the prefix of the server, or end in `/graphql`, `/graphql/r` or `/mcp`. It must use HTTPS. Plain HTTP works only on the same computer.
 - `--token-env` takes the **name** of an environment variable, never the token, because every user of the computer can read the arguments of a process. The value works with and without `Bearer`. An `OPEN` server needs no token.
@@ -717,7 +721,7 @@ This server always checks credentials, because with `SKIP_CREDENTIAL_VERIFICATIO
   ```sh
   ph-rs --data-dir data identity create
   ph-rs --data-dir data identity grant
-  ph-rs --data-dir data token --seconds 3600
+  ph-rs --data-dir data access-token --expiry 1h
   ```
 
   To approve the identity of the TypeScript command line, save the value of `user.credential` in `.ph/.renown.json` as a file, and name that file after `identity grant`.
@@ -1339,10 +1343,10 @@ A server with the `OPEN` policy checks nobody, so every local page and program c
 
    ```sh
    ph-rs --switchboard-config server.json serve
-   ph-rs --data-dir data token --seconds 3600
+   ph-rs --data-dir data access-token --expiry 1h
    ```
 
-4. Send the value of `token` in the `Authorization` header of a request to `/graphql`. The value includes `Bearer`.
+4. Send `Bearer` and the token in the `Authorization` header of a request to `/graphql`.
 
    ```graphql
    mutation { workflowRuntime { fire(workflowId: "hello") { status error } } }

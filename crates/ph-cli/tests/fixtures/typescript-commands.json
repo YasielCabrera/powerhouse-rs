@@ -1,0 +1,68 @@
+{
+  "ph-cli": {
+    "init": [],
+    "generate": [],
+    "generate all": [],
+    "generate document-model": [
+      "doc"
+    ],
+    "generate editor": [],
+    "generate app": [],
+    "generate processor": [],
+    "generate subgraph": [],
+    "generate piece": [],
+    "generate piece-action": [],
+    "generate piece-trigger": [],
+    "generate migration-file": [],
+    "generate connect-routes": [],
+    "generate desktop-shell": [],
+    "generate hosts": [],
+    "vetra": [],
+    "connect": [],
+    "connect studio": [],
+    "connect build": [],
+    "connect preview": [],
+    "connect config": [],
+    "build": [],
+    "publish": [],
+    "unpublish": [],
+    "access-token": [],
+    "registry-login": [],
+    "inspect": [
+      "is"
+    ],
+    "keyframes": [],
+    "list": [
+      "l"
+    ],
+    "mcp": [],
+    "migrate": [],
+    "model": [],
+    "model check": [],
+    "model inspect": [],
+    "switchboard": [
+      "reactor"
+    ],
+    "login": [],
+    "logout": [],
+    "install": [
+      "add",
+      "i"
+    ],
+    "uninstall": [
+      "remove"
+    ],
+    "run": [],
+    "host": [],
+    "host check": [],
+    "host export": []
+  },
+  "ph-cmd": {
+    "init": [],
+    "use": [],
+    "update": [],
+    "self-update": [],
+    "setup-globals": [],
+    "use-local": []
+  }
+}

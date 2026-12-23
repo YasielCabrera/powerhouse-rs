@@ -1,7 +1,7 @@
 //! Add modules to an existing Rust project. Each kind has one directory.
 //! Its `mod.rs` is an index derived from the files beside it, so adding,
 //! removing or renaming a module needs only `ph-rs generate index`.
-use crate::{project, scaffold};
+use crate::{names::Name, project, scaffold};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -23,8 +23,10 @@ pub struct Generate {
 #[derive(clap::Subcommand)]
 enum Kind {
     /// Add a document model with its portable behavior cases.
-    Model {
-        name: String,
+    #[command(visible_alias = "doc")]
+    DocumentModel {
+        #[command(flatten)]
+        name: Name,
         /// Defaults to PROJECT/NAME.
         #[arg(long = "type")]
         document_type: Option<String>,
@@ -42,7 +44,8 @@ enum Kind {
 }
 #[derive(clap::Args)]
 struct Target {
-    name: String,
+    #[command(flatten)]
+    name: Name,
     /// The module in src/models. Optional in a project with one model.
     #[arg(long)]
     model: Option<String>,
@@ -156,13 +159,14 @@ impl Generate {
         let target = |directory, target: &Target, source| {
             let model = select(&root, target.model.as_deref())?;
             let vars = [("@MODEL@", model)];
-            files(&root, package, directory, &target.name, source, &vars)
+            files(&root, package, directory, target.name.get(), source, &vars)
         };
         let created = match &self.kind {
-            Kind::Model {
+            Kind::DocumentModel {
                 name,
                 document_type,
             } => {
+                let name = name.get();
                 let document_type = document_type
                     .clone()
                     .unwrap_or_else(|| format!("{package}/{name}"));
@@ -386,7 +390,7 @@ mod tests {
         }
     }
     fn model(name: &str) -> Kind {
-        Kind::Model {
+        Kind::DocumentModel {
             name: name.into(),
             document_type: None,
         }

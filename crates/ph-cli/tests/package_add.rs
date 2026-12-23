@@ -230,6 +230,32 @@ fn one_command_prepares_a_published_package_for_the_server() -> Result<()> {
     project.add(&["@team/notes@1.0.0"])?;
     assert_eq!(project.catalog()?, catalog);
 
+    // The project lists it beside one that only TypeScript loads.
+    let named = r#"{"packages":[{"packageName":"@team/notes"},{"packageName":"@team/typescript","version":"2.0.0"}]}"#;
+    project.save("powerhouse.config.json", named)?;
+    let (ok, out, err) = project.run(&["list"])?;
+    ensure!(ok, "{err}");
+    let list: Value = serde_json::from_str(&out)?;
+    let list = list.as_array().context("a list")?.iter();
+    let list: Vec<_> = list
+        .map(|p| (&p["name"], &p["version"], &p["approved"]))
+        .collect();
+    assert_eq!(
+        json!(list),
+        json!([
+            ["@team/notes", "1.0.0", true],
+            ["@team/typescript", "2.0.0", false]
+        ])
+    );
+    let (ok, out, err) = project.run(&["inspect", "@team/notes"])?;
+    ensure!(ok && out.contains("team/notes"), "{out}{err}");
+    let (ok, _, err) = project.run(&["inspect", "@team/typescript"])?;
+    ensure!(
+        !ok && err.contains("has no package @team/typescript"),
+        "{err}"
+    );
+    fs::remove_file(project.path("powerhouse.config.json"))?;
+
     // No file has the token, and no script of a package ran.
     let mut all = vec![];
     files(&project.path("ph-packages"), &mut all)?;

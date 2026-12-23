@@ -1,0 +1,308 @@
+//! The document models of a Rust project as a WebAssembly guest: check, print
+//! and package them. Also the packages that a project uses.
+use crate::{connect, project, shared};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Subcommand;
+use ph_model::{Registry, cases};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+/// The compiled models of a project.
+struct Guest {
+    root: PathBuf,
+    name: String,
+    version: String,
+    wasm: Vec<u8>,
+    registry: Registry,
+}
+impl Guest {
+    fn compile(folder: &Path) -> Result<Self> {
+        let root = root(folder)?.with_context(|| {
+            format!(
+                "{} is not in a Rust project. Go to the folder of a project, or use --project PATH",
+                folder.display()
+            )
+        })?;
+        let models = root.join("models");
+        let models = if models.join("Cargo.toml").is_file() {
+            &models
+        } else {
+            &root
+        };
+        connect::wasm_target(models)?;
+        project::lock(models)?;
+        let path = connect::project_wasm(models, false)?;
+        let wasm = fs::read(path)?;
+        let mut registry = Registry::new();
+        registry.register_all(ph_model_wasm::load_all(&wasm)?)?;
+        let (package, _) = project::package(&root, false)?;
+        let text = |key: &str| package[key].as_str().map(str::to_owned);
+        Ok(Self {
+            name: text("name").context("missing package name")?,
+            version: text("version").context("missing package version")?,
+            root,
+            wasm,
+            registry,
+        })
+    }
+    /// The behavior cases of the project, sorted by name.
+    fn cases(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let folder = self.root.join("cases");
+        if !folder.is_dir() {
+            return Ok(vec![]);
+        }
+        let files = fs::read_dir(&folder)?.collect::<std::io::Result<Vec<_>>>()?;
+        let files = files.into_iter().map(|entry| entry.path());
+        let mut files: Vec<_> = files
+            .filter(|path| path.extension().is_some_and(|end| end == "json"))
+            .collect();
+        files.sort();
+        let read = |path: PathBuf| Ok((path.clone(), fs::read(path)?));
+        files.into_iter().map(read).collect()
+    }
+}
+
+/// The Rust project that contains this folder.
+fn root(folder: &Path) -> Result<Option<PathBuf>> {
+    let folder = dunce::canonicalize(folder)
+        .with_context(|| format!("missing project folder {}", folder.display()))?;
+    let found = project::enclosing(&folder).map(Path::to_owned);
+    let own = || folder.join("Cargo.toml").is_file().then(|| folder.clone());
+    Ok(found.or_else(own))
+}
+
+/// The ID, version and name of each model.
+pub fn summary(registry: &Registry) -> Value {
+    let models = registry.iter().map(
+        |m| json!({"type":m.id(),"version":m.version(),"name":m.definition()["model"]["name"]}),
+    );
+    Value::Array(models.collect())
+}
+
+#[derive(Subcommand)]
+pub enum Model {
+    /// Compile the models of this project, load them as a host does, and run
+    /// the cases in its folder `cases`.
+    Check(Check),
+    /// Print the definition of a model, or the models of this project.
+    #[command(args = shared::uses(shared::CATALOG))]
+    Inspect(Inspect),
+}
+
+#[derive(clap::Args)]
+pub struct Check {
+    /// The folder of the project.
+    #[arg(long, default_value = ".")]
+    project: PathBuf,
+}
+impl Check {
+    pub fn run(&self) -> Result<Value> {
+        let guest = Guest::compile(&self.project)?;
+        let mut results = Vec::new();
+        for (path, bytes) in guest.cases()? {
+            let result = cases::verify(&guest.registry, &bytes);
+            results.push(result.with_context(|| path.display().to_string())?);
+        }
+        Ok(json!({"status":"ok","models":summary(&guest.registry),"cases":results}))
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Inspect {
+    /// The document type, such as team/task or team/task@2. Without a version,
+    /// this is the latest one. Without a type, print the models of the project.
+    #[arg(value_name = "TYPE[@VERSION]")]
+    model: Option<String>,
+    /// Print the generated GraphQL schema.
+    #[arg(long, requires = "model")]
+    sdl: bool,
+    /// The folder of the project.
+    #[arg(long, default_value = ".")]
+    project: PathBuf,
+}
+impl Inspect {
+    pub fn run(&self, config: ph_runtime::Config) -> Result<()> {
+        let Some(name) = &self.model else {
+            return crate::print(&summary(&Guest::compile(&self.project)?.registry));
+        };
+        let (id, version) = match name.rsplit_once('@') {
+            Some((id, version)) => {
+                let version = version.parse::<u32>();
+                (
+                    id,
+                    Some(version.context("use a version such as team/task@2")?),
+                )
+            }
+            None => (name.as_str(), None),
+        };
+        let find = |registry: &Registry| match version {
+            Some(version) => registry.get(id, version).cloned(),
+            None => registry.latest(id).cloned(),
+        };
+        let catalog = ph_runtime::Builder::new(config).catalog()?;
+        let model = match find(&catalog.registry) {
+            Some(model) => Some(model),
+            // Only a project that has this model must compile.
+            None if root(&self.project)?.is_some() => {
+                find(&Guest::compile(&self.project)?.registry)
+            }
+            None => None,
+        };
+        let model = model.with_context(|| {
+            format!("no model {name}. `ph-rs models` lists the installed ones, and `ph-rs model inspect` the ones of a project")
+        })?;
+        if self.sdl {
+            use ph_api::Subgraph;
+            println!("{}", ph_api::ModelGraph::new(&model)?.sdl());
+            return Ok(());
+        }
+        crate::print(model.definition())
+    }
+}
+
+/// The options of `ph-rs build`.
+#[derive(clap::Args)]
+pub struct Build {
+    /// The folder of the project.
+    #[arg(long, default_value = ".")]
+    project: PathBuf,
+    /// The folder of the package. The default is dist/package in the project.
+    /// The files of an earlier build are replaced, and the ones that you
+    /// added stay.
+    #[arg(long, value_name = "FOLDER")]
+    out_dir: Option<PathBuf>,
+    /// The npm name. The default is the name in Cargo.toml.
+    #[arg(long)]
+    name: Option<String>,
+}
+impl Build {
+    pub fn run(&self) -> Result<Value> {
+        let guest = Guest::compile(&self.project)?;
+        let name = self.name.as_ref().unwrap_or(&guest.name);
+        let suites: Vec<_> = guest.cases()?.into_iter().map(|(_, bytes)| bytes).collect();
+        let package =
+            ph_packages::npm::Distribution::build(name, &guest.version, &guest.wasm, &suites)?;
+        let output = self.out_dir.clone();
+        let output = output.unwrap_or_else(|| guest.root.join("dist/package"));
+        let output = std::path::absolute(output)?;
+        let old = output.try_exists()?;
+        if old && fs::read_dir(&output)?.next().is_some() {
+            let file = fs::read(output.join("package.json")).unwrap_or_default();
+            let file = serde_json::from_slice::<Value>(&file).unwrap_or_default();
+            ensure!(
+                file["powerhouse"]["abi"].is_number() && output.join("model.wasm").is_file(),
+                "{} has other files. Choose another folder with --out-dir",
+                output.display()
+            );
+        }
+        let parent = output.parent().context("missing output folder")?;
+        fs::create_dir_all(parent)?;
+        let work = tempfile::tempdir_in(parent)?;
+        let next = work.path().join("package");
+        let digest = package.write(&next)?.digest()?;
+        if old {
+            // Keep what the author added, such as a README or an .npmrc.
+            for entry in fs::read_dir(&output)? {
+                let entry = entry?;
+                let place = next.join(entry.file_name());
+                if entry.file_name() != "cases" && !place.try_exists()? {
+                    fs::rename(entry.path(), place)?;
+                }
+            }
+            fs::rename(&output, work.path().join("old"))?;
+        }
+        fs::rename(&next, &output)?;
+        Ok(json!({
+            "name": name,
+            "version": guest.version,
+            "directory": output,
+            "manifest": output.join("powerhouse.json"),
+            "digest": digest,
+            "models": summary(&guest.registry),
+            "cases": suites.len(),
+        }))
+    }
+}
+
+/// The approved packages of a project by name, with the paths of their manifests.
+fn approved(folder: &Path) -> Result<BTreeMap<String, (PathBuf, Option<String>)>> {
+    let mut settings = ph_switchboard::Config::default();
+    settings.approve_project(folder)?;
+    let packages = settings.node.packages.into_iter().map(|path| (path, None));
+    let catalog = settings.node.catalog.into_iter();
+    let mut found = BTreeMap::new();
+    for (path, version) in packages.chain(catalog.map(|p| (p.manifest, p.version))) {
+        let text = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let manifest: ph_packages::PackageManifest = serde_json::from_slice(&text)
+            .with_context(|| format!("{} is not a package manifest", path.display()))?;
+        found.insert(manifest.name, (path, version));
+    }
+    Ok(found)
+}
+
+/// The project of a command about packages. It can also be a TypeScript one.
+fn home(folder: &Path) -> Result<PathBuf> {
+    let own = || Ok(dunce::canonicalize(folder)?);
+    root(folder)?.map_or_else(own, Ok)
+}
+
+/// `ph list`: the approved packages, and the ones that powerhouse.config.json
+/// names. A server in Rust loads only the approved ones.
+pub fn packages(folder: &Path) -> Result<Value> {
+    let folder = home(folder)?;
+    let mut list = Vec::new();
+    let approved = approved(&folder)?;
+    for (name, (manifest, version)) in &approved {
+        list.push(json!({"name":name,"version":version,"approved":true,"manifest":manifest}));
+    }
+    let path = folder.join("powerhouse.config.json");
+    if path.is_file() {
+        let config: Value = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("read {}", path.display()))?;
+        for package in config["packages"].as_array().into_iter().flatten() {
+            let Some(name) = package["packageName"].as_str() else {
+                continue;
+            };
+            if !approved.contains_key(name) {
+                list.push(json!({"name":name,"version":package["version"],"approved":false}));
+            }
+        }
+    }
+    Ok(Value::Array(list))
+}
+
+/// `ph inspect`: the manifest of a package that this project uses.
+pub fn package(name: &str, folder: &Path) -> Result<Value> {
+    let folder = home(folder)?;
+    if let Some((manifest, version)) = approved(&folder)?.get(name) {
+        let package = ph_packages::verify(manifest)?;
+        return Ok(json!({
+            "name": name,
+            "version": version,
+            "manifest": manifest,
+            "documentModels": package.models().collect::<Vec<_>>(),
+            "extensions": package.extensions.iter()
+                .map(|e| json!({"kind":e.kind,"export":e.export})).collect::<Vec<_>>(),
+        }));
+    }
+    let plain = Path::new(name).components();
+    if plain.clone().count() > 0 && plain.into_iter().all(|c| matches!(c, Component::Normal(_))) {
+        let installed = folder.join("node_modules").join(name);
+        // A package from `ph-rs build` has the file at its top.
+        for file in ["dist/powerhouse.manifest.json", "powerhouse.manifest.json"] {
+            let path = installed.join(file);
+            if path.is_file() {
+                return serde_json::from_slice(&fs::read(&path)?)
+                    .with_context(|| format!("read {}", path.display()));
+            }
+        }
+    }
+    bail!(
+        "the project in {} has no package {name}. `ph-rs list` lists its packages, and `ph-rs model inspect TYPE` prints a document model",
+        folder.display()
+    )
+}

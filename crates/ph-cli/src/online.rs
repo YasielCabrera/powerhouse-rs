@@ -1,6 +1,6 @@
 //! The document commands on a running server. They use its GraphQL API, so its
 //! policy and its key apply, and no local store is open.
-use crate::{Command, Drive, batch, shared::Shared};
+use crate::{Command, Document as Task, Drive, batch, shared::Shared};
 use anyhow::{Context, Result, bail, ensure};
 use ph_remote::{Client, Document, DocumentKey, Filter, Graphql, Parent, Propagation, drive};
 use ph_sync_graphql::Refused;
@@ -72,7 +72,7 @@ impl Server {
                 "the server refused the token in the variable of `--token-env`. It can have ended, or its account has no permission",
             ),
             401 | 403 => Some(
-                "the server needs a token. Put one in an environment variable, and add `--token-env` with the name of that variable. `ph-rs token` prints a token",
+                "the server needs a token. Put one in an environment variable, and add `--token-env` with the name of that variable. `ph-rs access-token` prints a token",
             ),
             404 => {
                 Some("this address has no such endpoint. Give `--url` the address of the server")
@@ -129,20 +129,20 @@ fn header(doc: &Document, branch: &str) -> Value {
 /// Refuses what only a local store can do.
 pub fn check(command: &Command, branch: &str) -> Result<()> {
     let options: &[(bool, &str)] = match command {
-        Command::Create {
+        Command::Document(Task::Create {
             protected, version, ..
-        } => &[
+        }) => &[
             (*protected, "--protected"),
             (version.is_some(), "--version"),
         ],
-        Command::List { deleted, .. } => &[(*deleted, "--deleted")],
-        Command::Apply { group, .. } => &[(*group, "--group")],
-        Command::History { effective, .. } => &[(*effective, "--effective")],
-        Command::Delete {
+        Command::Document(Task::List { deleted, .. }) => &[(*deleted, "--deleted")],
+        Command::Document(Task::Apply { group, .. }) => &[(*group, "--group")],
+        Command::Document(Task::History { effective, .. }) => &[(*effective, "--effective")],
+        Command::Document(Task::Delete {
             cascade_files,
             keep_slug,
             ..
-        } => &[
+        }) => &[
             (*cascade_files, "--cascade-files"),
             (*keep_slug, "--keep-slug"),
         ],
@@ -150,11 +150,11 @@ pub fn check(command: &Command, branch: &str) -> Result<()> {
         Command::Drive(Drive::Remove { delete_files, .. }) => &[(*delete_files, "--delete-files")],
         Command::Drive(Drive::Copy { .. }) => &[(true, "drive copy")],
         Command::Drive(_)
-        | Command::Get { .. }
-        | Command::Undo { .. }
-        | Command::Redo { .. }
-        | Command::Upgrade { .. }
-        | Command::Rename { .. } => &[],
+        | Command::Document(Task::Get { .. })
+        | Command::Document(Task::Undo { .. })
+        | Command::Document(Task::Redo { .. })
+        | Command::Document(Task::Upgrade { .. })
+        | Command::Document(Task::Rename { .. }) => &[],
         _ => &[(true, "this command")],
     };
     if let Some((_, name)) = options.iter().find(|(used, _)| *used) {
@@ -162,7 +162,9 @@ pub fn check(command: &Command, branch: &str) -> Result<()> {
     }
     let main = matches!(
         command,
-        Command::Create { .. } | Command::Delete { .. } | Command::Drive(_)
+        Command::Document(Task::Create { .. })
+            | Command::Document(Task::Delete { .. })
+            | Command::Drive(_)
     );
     ensure!(
         !main || branch == "main",
@@ -201,13 +203,13 @@ async fn change(client: &Client, command: Command, branch: &str) -> Result<Value
     let key = |id: &str| DocumentKey::new(id, branch);
     let writer = client.writer();
     let doc = match command {
-        Command::Create {
+        Command::Document(Task::Create {
             model,
             name,
             drive,
             folder,
             ..
-        } => match drive {
+        }) => match drive {
             Some(drive) => {
                 let drive = writer.drive(&drive);
                 drive.create(&model, &name, folder.as_deref()).await?
@@ -217,8 +219,8 @@ async fn change(client: &Client, command: Command, branch: &str) -> Result<Value
         Command::Drive(command) => {
             return drive_command(client, command).await;
         }
-        Command::Get { id } => client.get(&key(&id)).await?,
-        Command::List { model, parent, .. } => {
+        Command::Document(Task::Get { id }) => client.get(&key(&id)).await?,
+        Command::Document(Task::List { model, parent, .. }) => {
             // A server refuses a search without a type and a parent.
             let searches = match (model, &parent) {
                 (None, None) => types(client).await?.into_iter().map(Some).collect(),
@@ -239,20 +241,20 @@ async fn change(client: &Client, command: Command, branch: &str) -> Result<Value
             }
             return Ok(json!(documents));
         }
-        Command::Apply {
+        Command::Document(Task::Apply {
             id,
             kind,
             input,
             scope,
             actions,
             ..
-        } => {
+        }) => {
             let actions = batch(kind, input, &scope, actions)?;
             writer.execute(&key(&id), actions).await?
         }
-        Command::Undo { id, scope } => writer.undo(&key(&id), &scope).await?,
-        Command::Redo { id, scope } => writer.redo(&key(&id), &scope).await?,
-        Command::History { id, scope, .. } => {
+        Command::Document(Task::Undo { id, scope }) => writer.undo(&key(&id), &scope).await?,
+        Command::Document(Task::Redo { id, scope }) => writer.redo(&key(&id), &scope).await?,
+        Command::Document(Task::History { id, scope, .. }) => {
             let filter = Filter {
                 scopes: scope.map(|scope| vec![scope]),
                 ..Default::default()
@@ -269,12 +271,12 @@ async fn change(client: &Client, command: Command, branch: &str) -> Result<Value
                 cursor = next;
             }
         }
-        Command::Upgrade { id, version } => {
+        Command::Document(Task::Upgrade { id, version }) => {
             let options = Default::default();
             writer.upgrade(&key(&id), version, options).await?
         }
-        Command::Rename { id, name } => writer.rename(&key(&id), &name).await?,
-        Command::Delete { id, cascade, .. } => {
+        Command::Document(Task::Rename { id, name }) => writer.rename(&key(&id), &name).await?,
+        Command::Document(Task::Delete { id, cascade, .. }) => {
             let mode = if cascade {
                 Propagation::Cascade
             } else {

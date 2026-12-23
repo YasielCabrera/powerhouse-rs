@@ -106,3 +106,19 @@ pub fn package(root: &Path, locked: bool) -> Result<(Value, PathBuf)> {
     );
     Ok((package.clone(), workspace.join("target")))
 }
+
+/// A build for the browser uses the versions of the lockfile, so create a
+/// missing one.
+pub fn lock(root: &Path) -> Result<()> {
+    let (_, target) = package(root, false)?;
+    if target.with_file_name("Cargo.lock").is_file() {
+        return Ok(());
+    }
+    let mut command = Command::new("cargo");
+    let status = command
+        .current_dir(root)
+        .arg("generate-lockfile")
+        .status()?;
+    ensure!(status.success(), "cargo generate-lockfile failed");
+    Ok(())
+}

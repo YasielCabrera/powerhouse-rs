@@ -114,11 +114,14 @@ impl Options {
         if let Some(app) = crate::app::read(&line)? {
             return Ok(app);
         }
-        let mut root = Self::command();
-        let matches = root.try_get_matches_from_mut(line)?;
+        let mut root = crate::names::with_missing(Self::command());
+        let matches = root
+            .try_get_matches_from_mut(&line)
+            .map_err(|error| crate::names::explain(error, &line))?;
         let shared = Shared::augment_args(Command::new("shared"));
         let mut unused = Vec::<Arg>::new();
         let mut given = BTreeMap::<String, Arg>::new();
+        let mut path = Vec::new();
         let (mut command, mut found): (_, &ArgMatches) = (&mut root, &matches);
         loop {
             for arg in command.get_arguments() {
@@ -141,7 +144,11 @@ impl Options {
                 break;
             };
             command = command.find_subcommand_mut(name).expect("a parsed command");
+            path.push(name);
             found = next;
+        }
+        if let Some(message) = crate::names::missing(&path) {
+            return Err(command.error(ErrorKind::InvalidSubcommand, message));
         }
         // `package run` has no verb.
         if command.get_arguments().any(|arg| arg.get_id() == "verb") {
@@ -168,7 +175,8 @@ impl Options {
         if let Some(option) = unused.first().and_then(Arg::get_long) {
             let name = command.get_bin_name().unwrap_or_default();
             let message = format!("'{name}' does not use the option '--{option}'");
-            return Err(command.error(ErrorKind::UnknownArgument, message));
+            let error = command.error(ErrorKind::UnknownArgument, message);
+            return Err(crate::names::explain(error, &line));
         }
         // PH_DATA_DIR in the environment is no choice for this command.
         let url = given.contains_key("server_url");
@@ -212,7 +220,7 @@ mod tests {
     fn a_command_accepts_only_the_options_it_uses_before_and_after_it() {
         // Each letter stands for the option at that position in ALL.
         for (used, line) in [
-            ("------------", "new app"),
+            ("------------", "init app"),
             ("------------", "generate index"),
             ("------------", "licenses a.json app out"),
             ("------------", "ps"),
@@ -231,12 +239,12 @@ mod tests {
             ("--dmpgheno--", "run host.json"),
             ("--dmpgheno--", "run host.json serve"),
             ("--dmpgheno--", "dev host"),
-            ("csdmpgheno--", "serve"),
+            ("csdmpgheno--", "switchboard"),
             ("csd---------", "identity status"),
             ("csd--gh-----", "identity rotate"),
             ("csd--gh-----", "workflow secrets rotate"),
             ("cs--p--en---", "models"),
-            ("cs--p--en---", "inspect lab/sprint"),
+            ("cs--p--en---", "model inspect lab/sprint"),
             ("cs--p--en---", "bindings lab/sprint"),
             ("cs--p--en---", "cases x.json"),
             ("csdmp--en---", "hypercore check x"),
@@ -244,27 +252,34 @@ mod tests {
             ("csd-pghen---", "restore x"),
             ("csd-pghen---", "import-server --from x"),
             ("csdmpghen---", "doctor"),
-            ("csdmpghen---", "import x"),
+            ("csdmpghen---", "document import x"),
             ("csdmpghen---", "backup x"),
             ("csdmpghen---", "channels"),
             ("csdmpghen---", "rebuild"),
             ("csdmpghen---", "compact"),
             ("csdmpghen---", "processors list"),
-            ("csdmpghen---", "token"),
-            ("csdmpghen-bu", "create lab/sprint x"),
-            ("csdmpghen-bu", "list"),
-            ("csdmpghen-bu", "get x"),
-            ("csdmpghen-bu", "apply x SET_NAME"),
-            ("csdmpghen-bu", "undo x"),
-            ("csdmpghen-bu", "redo x"),
-            ("csdmpghen-bu", "history x"),
-            ("csdmpghen-bu", "upgrade x 2"),
-            ("csdmpghen-bu", "rename x y"),
-            ("csdmpghen-b-", "duplicate x y"),
-            ("csdmpghen-bu", "delete x"),
+            ("csd---------", "access-token"),
+            ("csd---------", "identity token"),
+            ("csd---------", "login"),
+            ("csd---------", "logout"),
+            ("------------", "build"),
+            ("------------", "model check"),
+            ("------------", "list"),
+            ("------------", "inspect notes"),
+            ("csdmpghen-bu", "document create lab/sprint x"),
+            ("csdmpghen-bu", "document list"),
+            ("csdmpghen-bu", "document get x"),
+            ("csdmpghen-bu", "document apply x SET_NAME"),
+            ("csdmpghen-bu", "document undo x"),
+            ("csdmpghen-bu", "document redo x"),
+            ("csdmpghen-bu", "document history x"),
+            ("csdmpghen-bu", "document upgrade x 2"),
+            ("csdmpghen-bu", "document rename x y"),
+            ("csdmpghen-b-", "document duplicate x y"),
+            ("csdmpghen-bu", "document delete x"),
             ("csdmpghen-bu", "drive create x"),
-            ("csdmpghen-b-", "access x show"),
-            ("csdmpghen-b-", "export x y"),
+            ("csdmpghen-b-", "document access x show"),
+            ("csdmpghen-b-", "document export x y"),
             ("csdmpghen-b-", "sync http://x"),
         ] {
             let line: Vec<_> = line.split(' ').collect();
@@ -272,8 +287,17 @@ mod tests {
             for (option, used) in ALL.into_iter().zip(used.chars()) {
                 let before = [&["ph-rs"], option, &line].concat();
                 // Before the command of a group. Else this is the same as before or after.
-                let group =
-                    usize::from(["connect", "host", "hypercore", "identity"].contains(&line[0]));
+                let group = usize::from(
+                    [
+                        "connect",
+                        "document",
+                        "host",
+                        "hypercore",
+                        "identity",
+                        "model",
+                    ]
+                    .contains(&line[0]),
+                );
                 let within = [&["ph-rs"], &line[..group], option, &line[group..]].concat();
                 let after = [&["ph-rs"], &line[..], option].concat();
                 for args in [before, within, after].into_iter().skip(1 - group) {
@@ -292,8 +316,8 @@ mod tests {
     fn a_server_replaces_the_options_of_a_local_store() {
         let read = |line: &str| Options::read(line.split(' ')).map(|options| options.shared);
         for line in [
-            "ph-rs --url http://x --token-env X list",
-            "ph-rs --token-env X list --url http://x",
+            "ph-rs --url http://x --token-env X document list",
+            "ph-rs --token-env X document list --url http://x",
             "ph-rs drive --url http://x list x --token-env X --branch draft",
         ] {
             let shared = read(line).unwrap_or_else(|e| panic!("{e}"));
@@ -302,8 +326,8 @@ mod tests {
         }
         for option in ["--data-dir x", "--memory", "--postgres-env X", "--config x"] {
             for line in [
-                format!("ph-rs {option} list --url http://x"),
-                format!("ph-rs list --url http://x {option}"),
+                format!("ph-rs {option} document list --url http://x"),
+                format!("ph-rs document list --url http://x {option}"),
             ] {
                 let error = read(&line).err().expect(&line).to_string();
                 let option = option.split(' ').next().unwrap();
@@ -316,7 +340,10 @@ mod tests {
         ] {
             read(line).unwrap_or_else(|e| panic!("{e}"));
         }
-        let error = read("ph-rs list --token-env X").err().unwrap().to_string();
+        let error = read("ph-rs document list --token-env X")
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("--url"), "{error}");
     }
 

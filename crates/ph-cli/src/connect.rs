@@ -69,6 +69,21 @@ pub enum Command {
 
 pub(crate) const NO_SHELL: &str = "the browser app needs the Connect UI. Set PH_CONNECT_SHELL or --shell to an archive of `ph-rs connect shell`, or PH_TS_SOURCE or --source to a prepared Powerhouse TypeScript checkout";
 
+/// The toolchain of this folder must be able to build for the browser.
+pub(crate) fn wasm_target(folder: &Path) -> Result<()> {
+    const TARGET: &str = "wasm32-unknown-unknown";
+    let mut command = Process::new("rustc");
+    command.args(["--print", "target-libdir", "--target", TARGET]);
+    let output = command.current_dir(folder).output()?;
+    let library = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    ensure!(
+        Path::new(&library).is_dir(),
+        "this build needs the Rust target {TARGET}. Run `rustup target add {TARGET}` in {}",
+        folder.display()
+    );
+    Ok(())
+}
+
 /// Name each missing tool before the slow part of a build.
 fn tools(sdk: &Path, project: &Path, compile: bool) -> Result<()> {
     let node = |script: &str| {
@@ -84,18 +99,8 @@ fn tools(sdk: &Path, project: &Path, compile: bool) -> Result<()> {
         sdk.display()
     );
     if compile {
-        const TARGET: &str = "wasm32-unknown-unknown";
-        for folder in [sdk, project] {
-            let mut command = Process::new("rustc");
-            command.args(["--print", "target-libdir", "--target", TARGET]);
-            let output = command.current_dir(folder).output()?;
-            let library = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            ensure!(
-                Path::new(&library).is_dir(),
-                "the browser app needs the Rust target {TARGET}. Run `rustup target add {TARGET}` in {}",
-                folder.display()
-            );
-        }
+        wasm_target(sdk)?;
+        wasm_target(project)?;
     }
     let found = node(
         "import { program } from './crates/ph-connect-worker/js/bindgen.mjs';
@@ -393,7 +398,7 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
     Ok((public, replay))
 }
 
-fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
+pub(crate) fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
     let (package, target) = crate::project::package(root, true)?;
     let name = package["targets"]
         .as_array()
