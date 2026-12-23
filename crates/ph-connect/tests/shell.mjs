@@ -61,15 +61,20 @@ try {
     "PASS reusable Connect shell, release metadata and refusals",
     digest,
   );
-  for (const browser of (env.PH_BROWSER ?? "chromium").split(",")) {
-    for (const test of ["site.mjs", "settings.mjs"])
+  const browsers = (env.PH_BROWSER ?? "chromium").split(",");
+  for (const browser of browsers) {
+    const tests = ["site.mjs", "settings.mjs"];
+    // The browsers differ in the page and not in how the shell gave it.
+    if (browser === browsers[0]) tests.push("workflows.mjs");
+    for (const test of tests)
       execFileSync(
         process.execPath,
         ["crates/ph-connect/tests/" + test, "--shell", shell],
         {
           env: { ...env, PH_BROWSER: browser },
           stdio: "inherit",
-          timeout: 240000,
+          // The workflow test builds two sites and waits for slow engines.
+          timeout: test === "workflows.mjs" ? 1500000 : 240000,
         },
       );
   }
