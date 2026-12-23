@@ -1577,7 +1577,7 @@ The samples of tests with data of the document go too. A step that is at work fi
 
 | Setting | `workflowLimits` | Default |
 | --- | --- | --- |
-| `PH_WORKFLOWS_RUNS_IN_FLIGHT` | `maxParallel` | 16 |
+| `PH_WORKFLOWS_RUNS_IN_FLIGHT` | `maxParallel` | 16 runs at the same time, over all workflows of the store |
 | `PH_WORKFLOWS_MAX_QUEUED_FIRINGS` | `maxQueuedPerWorkflow` | 100 |
 | `PH_WORKFLOWS_PIECE_MAX_FILE_BYTES` | `fileBytes` | 8 MiB |
 | `PH_WORKFLOWS_POLL_INTERVAL_MS` | `pollIntervalMs` | 1 minute |
@@ -1588,6 +1588,8 @@ The samples of tests with data of the document go too. A step that is at work fi
 | None | `maxSteps` | 100,000 step records of one run. Its loops stop there |
 | None | `journalBytes` | 128 MiB of step records of one run. Its loops stop there, and the steps outside loops can use as much again |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
+
+`maxParallel` is a limit for the whole store. Only [one server](#one-writer-for-each-store) can write to a store and execute its runs, so more servers for the same store do not execute more runs at the same time. Set a higher `maxParallel`, or give another server its own store. To limit the runs of one workflow, set `maxParallelRuns` in its policy.
 
 Pieces, and the token requests of [connection documents](#sign-in-with-oauth2), cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
 

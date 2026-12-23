@@ -42,7 +42,8 @@ type Blocks = BTreeMap<(String, String, String), Arc<dyn Action>>;
 pub struct Limits {
     /// How long a run stays reserved after its server stops.
     pub lease_ms: u64,
-    /// Runs executing at once on this server.
+    /// Runs executing at once, over all workflows of the store. Only one server
+    /// can write to a store, so more servers do not add places.
     pub max_parallel: usize,
     /// Runs queued or waiting, over all workflows.
     pub max_queued: usize,
