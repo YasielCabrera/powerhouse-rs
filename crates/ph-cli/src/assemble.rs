@@ -80,6 +80,9 @@ pub struct Options {
     /// Leave out what only a browser or a desktop app uses.
     #[arg(skip)]
     server: bool,
+    /// Prefer the source files to a build of them.
+    #[arg(skip)]
+    development: bool,
     /// The cache that has the packages of the runtime dependency project.
     #[arg(skip)]
     npm_cache: Option<PathBuf>,
@@ -159,6 +162,19 @@ impl Options {
             ..Default::default()
         }
     }
+    /// Everything that a server can load from a project that somebody edits.
+    /// Its modules stay where they are.
+    pub fn development(source: &Path, output: PathBuf, sdk: Option<PathBuf>) -> Self {
+        Self {
+            source: source.to_string_lossy().into_owned(),
+            output,
+            sdk,
+            discover: true,
+            server: true,
+            development: true,
+            ..Default::default()
+        }
+    }
     fn recipe(&self) -> Result<Recipe> {
         let mut recipe = if let Some(file) = &self.recipe {
             serde_json::from_slice::<Recipe>(&fs::read(file)?)?
@@ -219,7 +235,7 @@ impl Options {
         let recipe = self.recipe()?;
         let request = json!({"source":self.source,"dir":dir,"sdk":root,"name":self.name,"recipe":recipe,"discover":self.discover,
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),
-                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server});
+                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development});
         let mut child = Command::new("node")
             .env_clear()
             .envs(
@@ -240,6 +256,7 @@ impl Options {
                 .filter_map(|key| std::env::var_os(key).map(|value| (*key, value))),
             )
             .envs(self.npm_cache.iter().map(|path| ("npm_config_cache", path)))
+            .args(self.development.then_some("--enable-source-maps"))
             .args([
                 "--experimental-import-meta-resolve",
                 "--input-type=module",

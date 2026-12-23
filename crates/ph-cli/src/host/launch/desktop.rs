@@ -72,7 +72,12 @@ impl Metadata {
 #[derive(Args)]
 pub struct Dev {
     #[command(flatten)]
-    run: Run,
+    pub(super) run: Run,
+    /// Serve the package in this folder from its source, and replace it in the
+    /// running server after each change. Without a HOST this starts the server
+    /// of the project folder. It works only with a loopback address.
+    #[arg(long, value_name = "SOURCE", conflicts_with = "check")]
+    pub(super) watch: Option<PathBuf>,
     /// Override hosts/<host>/app.json.
     #[arg(long)]
     app_json: Option<PathBuf>,
@@ -97,8 +102,39 @@ impl Dev {
     pub fn project(&self) -> &Path {
         self.run.project()
     }
+    /// The server has the settings of the project folder and not of a host.
+    pub fn serves_project(&self) -> bool {
+        self.run.host.is_none()
+    }
     pub async fn start(&self, options: &crate::Options) -> Result<()> {
+        if self.serves_project() {
+            return self.serve(options.config()?).await;
+        }
         self.run.start_mode(options, Some(self)).await
+    }
+    async fn serve(&self, mut config: ph_switchboard::Config) -> Result<()> {
+        if let Some(port) = self.run.port {
+            config.server.port = port;
+        }
+        if let Some(bundle) = &self.run.connect {
+            let sha256 = self.run.connect_sha256.clone();
+            config.server.select_site(bundle.clone(), sha256);
+        }
+        let mut signal = std::pin::pin!(shutdown_signal());
+        let opened = Box::pin(open(Some(self), config));
+        let (server, watch) = tokio::select! {
+            opened = opened => opened?,
+            stop = &mut signal => return stop,
+        };
+        let said = ready(json!({"url":server.url(),"status":server.app.status()}));
+        attend(server, watch, |lost| async move {
+            said?;
+            tokio::select! {
+                _ = lost.cancelled() => anyhow::bail!(ph_runtime::LOST),
+                stop = signal => stop,
+            }
+        })
+        .await
     }
     pub(super) fn prepare(
         &self,

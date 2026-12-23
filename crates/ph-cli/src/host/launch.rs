@@ -1,7 +1,9 @@
 //! Run a deployed host or explicitly export a trusted project by name.
 //! Keep project control files separate from the Reactor storage profile.
 use super::*;
+use crate::watch::Watch;
 use ph_host::runs::{Lease, Records};
+use ph_sdk::CancellationToken;
 use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal};
 use std::net::{Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
@@ -53,7 +55,8 @@ impl Control {
 #[derive(Args)]
 pub struct Run {
     /// A portable .json export, or a host folder name in a trusted project.
-    host: String,
+    #[arg(required = true)]
+    host: Option<String>,
     #[command(flatten)]
     control: Control,
     /// Prepared TypeScript checkout for host.js or Connect compilation.
@@ -93,11 +96,12 @@ impl Run {
     }
     fn load(&self) -> Result<(Export, Deployment)> {
         let root = self.control.root()?;
-        let export = if self.host.ends_with(".json") {
-            Export::read(&fs::read(&self.host)?)?
+        let host = self.host.as_deref().context("missing host")?;
+        let export = if host.ends_with(".json") {
+            Export::read(&fs::read(host)?)?
         } else {
             export_host(
-                &self.host,
+                host,
                 &root,
                 self.source
                     .as_deref()
@@ -108,7 +112,7 @@ impl Run {
             ensure!(*name == export.project.name, "foreign project export");
         }
         let input = Input {
-            file: PathBuf::from(&self.host),
+            file: PathBuf::from(host),
             project_root: Some(root),
             user_data: self.control.user_data.clone(),
             variables: self.variables.clone(),
@@ -194,7 +198,7 @@ impl Run {
                 None
             }
         };
-        let app = if let Some(server) = &deployment.switchboard {
+        let config = if let Some(server) = &deployment.switchboard {
             let mut cfg = config(server, &[])?;
             // The launch record owns the listening address, site and data root.
             // Apply the same policy and service settings as a standalone server.
@@ -244,13 +248,13 @@ impl Run {
                 None => cfg.server.connect = None,
             }
             options.override_config(&mut cfg)?;
-            Some(Builder::new(cfg))
+            Some(cfg)
         } else {
             None
         };
         // A host with only a site serves it without Switchboard.
         let alone = match &site {
-            Some((path, found)) if app.is_none() => {
+            Some((path, found)) if config.is_none() => {
                 let mut connect = Connect {
                     bundle: path.clone(),
                     sha256: Some(found.inventory.sha256.clone()),
@@ -265,8 +269,8 @@ impl Run {
         let base = site.as_ref().map(|(_, site)| site.base().to_owned());
         if self.check {
             let mut status = None;
-            if let Some(builder) = app {
-                let app = builder.prepare().await?;
+            if let Some(config) = config {
+                let app = Builder::new(config).prepare().await?;
                 status = Some(app.status());
                 app.close().await?;
             }
@@ -275,17 +279,31 @@ impl Run {
             );
         }
         let lease = lease.as_mut().context("missing launch reservation")?;
-        if let Some(builder) = app {
+        if let Some(config) = config {
             // The start can wait for another server, so it also obeys a stop.
             let mut signal = std::pin::pin!(shutdown_signal());
-            let server = tokio::select! {
-                server = builder.start() => server?,
+            let opened = Box::pin(open(dev, config));
+            let (server, watch) = tokio::select! {
+                opened = opened => opened?,
                 stop = &mut signal => return stop,
             };
-            let window = window.as_ref();
-            let result = serve(lease, &export, base, &deployment, &server, window, signal).await;
-            return result.and(server.stop().await);
+            let session = Session {
+                export: &export,
+                base,
+                deployment: &deployment,
+                window: window.as_ref(),
+            };
+            let prepared = session.publish(lease, &server);
+            return attend(server, watch, |lost| async {
+                let page = prepared?;
+                wait(lease, &page, session.window, Some(lost), signal).await
+            })
+            .await;
         }
+        ensure!(
+            dev.is_none_or(|dev| dev.watch.is_none()),
+            "--watch needs a host with a Switchboard"
+        );
         let site = alone.context("empty host")?;
         let port = self
             .port
@@ -319,26 +337,62 @@ fn ready(data: Value) -> Result<()> {
     stdout.flush()?;
     Ok(())
 }
-async fn serve(
-    lease: &mut Lease,
-    export: &Export,
+struct Session<'a> {
+    export: &'a Export,
     base: Option<String>,
-    deployment: &Deployment,
-    server: &Switchboard,
-    window: Option<&WindowLaunch>,
-    signal: impl Future<Output = Result<()>>,
+    deployment: &'a Deployment,
+    window: Option<&'a WindowLaunch>,
+}
+impl Session<'_> {
+    /// Tell other programs where the server is. Returns the page to open.
+    fn publish(&self, lease: &mut Lease, server: &Switchboard) -> Result<String> {
+        let origin = server.url();
+        let outputs = self
+            .deployment
+            .switchboard
+            .as_ref()
+            .context("missing Switchboard")?
+            .live_outputs(&origin, &server.app.runtime.drives.ids)?;
+        let base = self.base.as_deref();
+        let browser = base.map(|base| connect_outputs(&origin, base));
+        let window = self.window.is_some();
+        let record = lease.publish_host(self.export, Some(&outputs), browser.as_ref(), window)?;
+        ready(
+            json!({"url":origin,"record":record,"status":server.app.status(),"notices":self.deployment.notices}),
+        )?;
+        Ok(format!("{origin}{}", base.unwrap_or("/")))
+    }
+}
+/// Start the server, with the package that somebody edits if there is one.
+async fn open(
+    dev: Option<&Dev>,
+    config: ph_switchboard::Config,
+) -> Result<(Switchboard, Option<Watch>)> {
+    let Some((dev, source)) = dev.and_then(|dev| Some((dev, dev.watch.as_ref()?))) else {
+        return Ok((Box::pin(Builder::new(config).start()).await?, None));
+    };
+    let watch = Watch::open(source, dev.run.sdk.clone(), &config).await?;
+    Ok((watch.start().await?, Some(watch)))
+}
+/// Keep the server until the session ends, and then stop it.
+async fn attend<F: Future<Output = Result<()>>>(
+    server: Switchboard,
+    watch: Option<Watch>,
+    session: impl FnOnce(CancellationToken) -> F,
 ) -> Result<()> {
-    let origin = server.url();
-    let outputs = deployment
-        .switchboard
-        .as_ref()
-        .context("missing Switchboard")?
-        .live_outputs(&origin, &server.app.runtime.drives.ids)?;
-    let page = format!("{origin}{}", base.as_deref().unwrap_or("/"));
-    let browser = base.map(|base| connect_outputs(&origin, &base));
-    let record = lease.publish_host(export, Some(&outputs), browser.as_ref(), window.is_some())?;
-    ready(
-        json!({"url":origin,"record":record,"status":server.app.status(),"notices":deployment.notices}),
-    )?;
-    wait(lease, &page, window, Some(server.lost()), signal).await
+    let Some(watch) = watch else {
+        let result = session(server.lost()).await;
+        return result.and(server.stop().await);
+    };
+    // The server of the start can be replaced, so its own token is not enough.
+    let (stop, lost) = (CancellationToken::new(), CancellationToken::new());
+    let session = async {
+        let result = session(lost.clone()).await;
+        stop.cancel();
+        result
+    };
+    let follow = Box::pin(watch.follow(server, stop.clone(), lost.clone()));
+    let (session, followed) = tokio::join!(session, follow);
+    // A server that did not start again is the reason of a lost session.
+    followed.and(session)
 }

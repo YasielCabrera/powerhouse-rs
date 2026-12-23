@@ -23,6 +23,7 @@ mod scaffold;
 mod server_import;
 mod shared;
 mod typescript_store;
+mod watch;
 mod worker;
 mod workflow;
 use anyhow::{Context, Result, ensure};
@@ -59,8 +60,9 @@ enum Command {
     /// Start a host export, or an installed host.js using the original exporter.
     #[command(args = uses(shared::HOST))]
     Run(host::Run),
-    /// Open a host's Connect interface in a native window.
-    #[command(args = uses(shared::HOST))]
+    /// Open a host's Connect interface in a native window, or reload a package
+    /// that you edit with --watch.
+    #[command(args = uses(shared::HOST), mut_arg("host", |host| host.required(false).required_unless_present("watch")))]
     Dev(host::Dev),
     /// Package a desktop host, its site and optional local services.
     #[command(args = uses(shared::INSTALLER))]
@@ -333,6 +335,9 @@ enum Command {
 impl Command {
     /// These find the store of a server in the same places as the server.
     fn acts_on_server(&self) -> bool {
+        if let Self::Dev(dev) = self {
+            return dev.serves_project();
+        }
         matches!(
             self,
             Self::Serve { .. }
@@ -508,7 +513,9 @@ fn main() -> Result<()> {
         // Options such as PH_DATA_DIR can come from the file.
         let data_dir = options.shared.data_dir.take();
         options = read();
-        if matches!(options.command, Command::Run(_) | Command::Dev(_)) {
+        if matches!(options.command, Command::Run(_) | Command::Dev(_))
+            && !options.command.acts_on_server()
+        {
             // A host file names its own storage. Only a flag or the shell moves it.
             options.shared.data_dir = data_dir;
         }

@@ -29,7 +29,8 @@ pub fn load_packages(
 ) -> Result<Catalog> {
     let mut remaining = BTreeMap::new();
     let mut owned = BTreeSet::new();
-    for path in &config.packages {
+    let development = config.development.iter().map(|d| &d.manifest);
+    for path in config.packages.iter().chain(development) {
         let package =
             verify(path).with_context(|| format!("could not approve {}", path.display()))?;
         for pin in package.models() {
