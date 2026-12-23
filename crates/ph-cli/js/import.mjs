@@ -401,8 +401,16 @@ const result = {
 };
 if (request.standalone) installOffline(result, candidates);
 if (request.discover) await resolveCandidates(candidates);
+// The class describes itself, so its module has to run once.
+for (const { kind, path, export: name } of extensions) {
+  if (kind !== "subgraph") continue;
+  const module = await import(pathToFileURL(join(dir, path)).href);
+  refuseEntities(name.split(".").reduce((value, key) => value?.[key], module));
+}
 if (!models.length && !extensions.length)
   throw Error("No usable models or extensions selected");
 writeFileSync(join(dir, "entrypoints.json"), JSON.stringify(result), {
   flag: "wx",
 });
+// A timer or a connection of the package must not keep this process alive.
+process.exit(0);

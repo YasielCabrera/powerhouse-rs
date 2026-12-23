@@ -321,3 +321,33 @@ async fn typescript_package_receives_job_sets_and_unchanged_upgrade_receipts() -
     assert_eq!(response.data.into_json()?["tryReceipts"], true);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_subgraph_with_a_federation_entity_is_refused_before_its_setup() -> Result<()> {
+    let files = tempfile::tempdir_in(root().join("target"))?;
+    let base = root().join("crates/ph-extensions/tests/fixtures");
+    std::fs::copy(base.join("entities.ts"), files.path().join("entities.ts"))?;
+    let mut package = PackageManifest::new("builders");
+    let source = Artifact::capture(files.path(), "entities.ts")?;
+    package.artifacts.push(source);
+    for export in ["Builders", "open", "Plain"] {
+        package.extensions.push(ExtensionEntry {
+            kind: "subgraph".into(),
+            export: export.into(),
+            path: "entities.ts".into(),
+            options: json!({}),
+        });
+    }
+    let file = files.path().join("powerhouse.json");
+    std::fs::write(&file, serde_json::to_vec(&package)?)?;
+    let approved = Arc::new(ph_packages::verify(&file)?);
+    let limit = "schema.entity(...): Builder. This host does not support entities";
+    for index in [0, 1] {
+        let entry = PackageEntry::approved(approved.clone(), index)?;
+        let refused = NodeGraph::open(entry, opts()).await.err();
+        let refused = format!("{:#}", refused.expect("an entity is not supported"));
+        ensure!(refused.contains(limit), "{refused}");
+    }
+    let plain = PackageEntry::approved(approved, 2)?;
+    NodeGraph::open(plain, opts()).await?.close().await
+}

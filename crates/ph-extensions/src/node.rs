@@ -201,13 +201,14 @@ impl Connection {
             "invalid resource limit"
         );
         let module = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             ph_model_js::SOURCE_LOADER,
             include_str!("../http.mjs"),
             include_str!("../../ph-model-wasm/js/materialize.mjs"),
             include_str!("../../ph-attachments/js/streams.mjs"),
             include_str!("../analytics.mjs"),
             include_str!("../services.mjs"),
+            include_str!("../federation.mjs"),
             include_str!("../database-client.mjs"),
             include_str!("../access.mjs"),
             include_str!("../processor-session.mjs"),

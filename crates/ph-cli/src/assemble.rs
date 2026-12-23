@@ -268,7 +268,9 @@ impl Options {
                     "\n",
                     include_str!("../js/discovery.mjs"),
                     "\n",
-                    include_str!("../js/offline.mjs")
+                    include_str!("../js/offline.mjs"),
+                    "\n",
+                    include_str!("../../ph-extensions/federation.mjs")
                 ),
             ])
             .stdin(Stdio::piped())

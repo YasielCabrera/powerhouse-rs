@@ -61,6 +61,7 @@ function pluginGraphService() {
       pluginGraphs.has(value.name)
     )
       throw Error("Invalid or duplicate plugin subgraph");
+    refuseEntities(value.constructor);
     pluginGraphs.set(value.name, value);
     const pending = Promise.resolve(value.onSetup?.()).then(() => value);
     pending.catch(() => {});
