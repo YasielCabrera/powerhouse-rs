@@ -95,12 +95,33 @@ jobs:
       - run: cargo build --locked --workspace --all-features --bins --examples
       - run: npm run verify -- rust --keep-going
 
+  # A new advisory must not stop unrelated work, so the nightly workflow has them.
+  dependencies:
+    name: Licenses and sources of dependencies
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/tools
+          key: dependencies-${{ runner.os }}-${{ hashFiles('scripts/dependencies.mjs', 'rust-toolchain.toml') }}
+      - run: rustup toolchain install --no-self-update
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run dependencies -- policy
+
   # The only check that main requires. Add a job to `needs` to make it block a
   # pull request.
   required:
     name: required
     if: always()
-    needs: [check, rust, hosts, macos, windows]
+    needs: [check, dependencies, rust, hosts, macos, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

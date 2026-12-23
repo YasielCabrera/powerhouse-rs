@@ -1,0 +1,57 @@
+# Checked by `npm run dependencies`. CONTRIBUTING.md explains it.
+
+[graph]
+all-features = true
+
+[licenses]
+# Licenses that the AGPL-3.0 of this project can include.
+allow = [
+    "0BSD",
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+unused-allowed-license = "deny"
+
+# Data and fonts that a program contains, not code that is linked to it.
+[[licenses.exceptions]]
+name = "epaint_default_fonts" # the fonts of the native windows
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[[licenses.exceptions]]
+name = "webpki-roots" # the list of certificate authorities
+allow = ["CDLA-Permissive-2.0"]
+
+[[licenses.exceptions]]
+name = "webpki-root-certs" # the same list with whole certificates
+allow = ["CDLA-Permissive-2.0"]
+
+[bans]
+wildcards = "deny"
+allow-wildcard-paths = true
+# Other crates decide this, and an update that removes one copy adds another.
+multiple-versions = "allow"
+
+# The defaults accept only crates.io, and no Git repository.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[advisories]
+unused-ignored-advisory = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0387", reason = "Only p256 and k256 0.13 use this crypto-bigint, and the fixed one needs their version 0.14. jwt-compact has no stable release for it." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, without a known weakness. croner, oauth2, object_store and jwt-compact have it in their API." },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained, without a known weakness. It has the time zones of workflow schedules and goes away with chrono." },
+]

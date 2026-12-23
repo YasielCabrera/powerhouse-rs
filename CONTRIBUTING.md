@@ -25,6 +25,7 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Job | Run the same check locally |
 | --- | --- |
 | Format, types and Clippy | `npm run check` and `npm run docs` |
+| Licenses and sources of dependencies | `npm run dependencies -- policy` |
 | Rust tests | `npm run verify -- rust` |
 | Model hosts and contracts | `npm run verify -- hosts` |
 | Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
@@ -34,11 +35,31 @@ A pull request that changes the container image also starts the [container workf
 
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
-The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
+The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, the advisories of the dependencies, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
 
 ## API documentation
 
 `ph-model`, `ph-model-derive`, `ph-sdk`, `ph-remote` and `ph-router` are the crates that an application or client calls directly. Each public item in them needs a doc comment. `npm run docs` builds their pages in `target/doc` and fails for a missing comment or a broken link. The other crates are internal and have no such rule.
+
+## Check the dependencies
+
+```sh
+npm run dependencies
+```
+
+The command checks `Cargo.lock`, the lock file of the desktop shell in `crates/ph-cli/templates` and both npm lock files. It uses [cargo-deny](https://embarkstudios.github.io/cargo-deny/) and `npm audit`. The first run builds cargo-deny in `target/tools`.
+
+- **Licenses.** The project is AGPL-3.0-only, so a dependency needs a license that is compatible with it. [deny.toml](deny.toml) lists the accepted ones.
+- **Sources.** Only crates.io and the npm registry are accepted, not Git repositories.
+- **Advisories.** The command reports each known weakness and each crate that nobody maintains.
+
+A pull request runs only the first two, with `-- policy`. The nightly workflow runs `-- advisories`, because a new advisory must not stop unrelated work.
+
+When a check fails, update or replace the dependency. If this is not possible, add an exception with its reason. Exceptions for crates are in `deny.toml`, and exceptions for npm licenses in [scripts/dependencies.mjs](scripts/dependencies.mjs). `npm audit` has no exceptions now. The command also fails when an exception is no longer needed. These are the largest accepted exceptions:
+
+- `crypto-bigint` 0.5 can leak secrets through its timing. The signing crates need this version until `jwt-compact` supports the next one.
+- `chrono` and `chrono-tz` have no maintainer. No weakness is known.
+- Five `@apollo` packages have the Elastic License 2.0. They are part of the TypeScript Switchboard, which commands and tests load from `node_modules`. No program or image of this project contains them.
 
 ## Update the toolchain
 
