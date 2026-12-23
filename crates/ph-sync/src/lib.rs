@@ -87,7 +87,7 @@ pub struct SyncManager {
     access: Arc<dyn Access>,
     purge_authorities: Arc<BTreeSet<String>>,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
-    known: Arc<std::sync::Mutex<BTreeMap<String, visible::Known>>>,
+    known: Arc<std::sync::Mutex<visible::Memory>>,
     health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
     page_size: usize,
     max_buffered: usize,

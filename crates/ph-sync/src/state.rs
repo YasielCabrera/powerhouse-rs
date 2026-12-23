@@ -471,6 +471,18 @@ impl SyncManager {
     }
     pub async fn channels(&self) -> Result<Vec<Channel>> {
         let mut result = vec![];
+        for mut channel in self.states().await? {
+            if self.load_visible(&mut channel).await? {
+                result.push(channel);
+            } else if let (_, Some(channel)) = self.maybe(channel.role, &channel.id).await? {
+                result.push(channel);
+            }
+        }
+        Ok(result)
+    }
+    /// The channels without their documents.
+    async fn states(&self) -> Result<Vec<Channel>> {
+        let mut result = vec![];
         let mut after = None;
         loop {
             let page = self
@@ -485,11 +497,7 @@ impl SyncManager {
                 channel.revision = entry.revision;
                 channel.saved_exchange_at = channel.last_exchange_at;
                 channel.track_letters();
-                if self.load_visible(&mut channel).await? {
-                    result.push(channel);
-                } else if let (_, Some(channel)) = self.maybe(channel.role, &channel.id).await? {
-                    result.push(channel);
-                }
+                result.push(channel);
             }
             if done {
                 return Ok(result);
@@ -525,7 +533,7 @@ impl SyncManager {
     ) -> Result<Value> {
         let mut base = if available { 3 } else { 2 };
         if let Some(doc) = parent {
-            let channels = self.channels().await?;
+            let channels = self.states().await?;
             if !channels.is_empty() {
                 let mut ids = BTreeSet::from([doc.header.id.clone()]);
                 for rel in view.edges(&doc.key(), true, None).await? {

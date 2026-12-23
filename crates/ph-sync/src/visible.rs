@@ -10,7 +10,9 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
+use web_time::Instant;
 
 /// The scopes of each document.
 pub(crate) type Visible = BTreeMap<String, BTreeSet<String>>;
@@ -44,6 +46,24 @@ pub(crate) struct Known {
     visible: Arc<Visible>,
     basis: Option<Basis>,
     last_exchange_at: Option<i64>,
+    used: Instant,
+}
+/// The channels of closed clients stay in the store, but not in the memory of
+/// this process. A client that returns finds its documents again.
+#[derive(Default)]
+pub(crate) struct Memory {
+    channels: BTreeMap<String, Known>,
+    swept: Option<Instant>,
+}
+const FORGET_AFTER: Duration = Duration::from_secs(600);
+impl Memory {
+    fn sweep(&mut self, now: Instant) {
+        let due = |last: Instant| now.saturating_duration_since(last) >= FORGET_AFTER;
+        if self.swept.is_none_or(due) {
+            self.channels.retain(|_, known| !due(known.used));
+            self.swept = Some(now);
+        }
+    }
 }
 
 impl Channel {
@@ -87,7 +107,7 @@ impl SyncManager {
         };
         {
             let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(known) = known.get(&key).filter(|known| known.set == set) {
+            if let Some(known) = known.channels.get(&key).filter(|known| known.set == set) {
                 ch.visible = known.visible.clone();
                 if known.revision == ch.revision {
                     ch.basis = known.basis.clone();
@@ -101,7 +121,6 @@ impl SyncManager {
             let stored: Stored = serde_json::from_value(value)?;
             if stored.set == set {
                 ch.visible = Arc::new(stored.documents);
-                self.remember(ch);
                 return Ok(true);
             }
         }
@@ -121,18 +140,55 @@ impl SyncManager {
     pub(crate) fn remember(&self, ch: &Channel) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = &ch.set {
+            let now = Instant::now();
+            known.sweep(now);
             let entry = Known {
                 revision: ch.revision,
                 set: set.clone(),
                 visible: ch.visible.clone(),
                 basis: ch.basis.clone(),
                 last_exchange_at: ch.last_exchange_at,
+                used: now,
             };
-            known.insert(ch.storage_key(), entry);
+            known.channels.insert(ch.storage_key(), entry);
         }
     }
     pub(crate) fn forget(&self, key: &str) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        known.remove(key);
+        known.channels.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_client_leaves_the_memory() {
+        let mut memory = Memory::default();
+        let start = Instant::now();
+        let mut used = |id: u64, at| {
+            memory.sweep(at);
+            let known = Known {
+                revision: 1,
+                set: "set".into(),
+                visible: Arc::default(),
+                basis: None,
+                last_exchange_at: None,
+                used: at,
+            };
+            memory.channels.insert(format!("serve:{id}"), known);
+            memory.channels.len()
+        };
+        // One client stays, and each minute another one comes and goes.
+        let sizes: Vec<_> = (1..=500)
+            .map(|minute| {
+                let at = start + Duration::from_secs(60 * minute);
+                used(0, at);
+                used(minute, at)
+            })
+            .collect();
+        assert!(sizes.iter().all(|size| *size <= 22), "{sizes:?}");
+        assert!(memory.channels.contains_key("serve:0"));
     }
 }
