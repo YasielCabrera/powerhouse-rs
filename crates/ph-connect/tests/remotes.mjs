@@ -1,4 +1,5 @@
-// A site and a drive of another server, which is a real second Switchboard.
+// A site and a drive of another server, which is a real second Switchboard. Then
+// the same site in a browser that cannot run its worker.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -207,6 +208,33 @@ try {
   await hub.stop();
   console.log(
     "PASS a drive without access shows the sign-in page, for an open drive and for a new one",
+  );
+
+  // Only this API is missing, as in Chrome for Android before version 148.
+  const old = () => delete globalThis.SharedWorker;
+  page = await open(host.url, old);
+  const problem = () => page.getByRole("dialog");
+  await problem().getByText("This browser cannot keep documents").waitFor();
+  assert.equal(await problem().getByRole("button").count(), 0);
+  await close();
+  const own = await create(host, "Team board");
+  await host.stop();
+  const team = { name: "team", url: "${origin}/d/" + own };
+  host = await site({ instance: { remoteBackends: [team] } }, host.port);
+  page = await open(host.url, old);
+  await page.getByRole("button", { name: "Work online" }).click();
+  await page.getByText("Team board").first().waitFor();
+  // The browser remembers the choice.
+  await page.goto(host.url);
+  await page.getByText("Team board").first().waitFor();
+  assert.equal(await problem().count(), 0);
+  await close();
+  // An older browser cannot run the rest of the site either.
+  page = await open(host.url, () => delete Promise.withResolvers);
+  await problem().getByText("This browser cannot keep documents").waitFor();
+  assert.equal(await problem().getByRole("button").count(), 0);
+  console.log(
+    "PASS a browser without shared workers explains itself, and works online when the site has a server for it",
   );
 } finally {
   await close();

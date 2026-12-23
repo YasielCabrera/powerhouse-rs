@@ -176,6 +176,21 @@ For a remote client, use these values inside `connect` and set `app.offline` to 
 
 The [default worker](../crates/ph-connect-worker/js/connect.mjs) syncs with its own origin and [the servers that the settings name](#permit-other-servers). A project can replace that rule with an `allowRemote` policy in `worker.mjs`. The [wallet adapter](../crates/ph-connect-worker/js/session.mjs) takes a trusted `wallet.resolve` callback and a list of permitted peer URLs with audiences. It pins the account, chain and app key to the profile. Resolve a current delegation and expiry on each login. The [protected browser test](../crates/ph-connect-worker/tests/protected.mjs) covers admission, logout, rejection of a second account and resumption of a pending signed write.
 
+## Supported browsers
+
+The `worker` and `router` modes keep the Reactor in a shared worker that is a module. The site also uses `Promise.withResolvers`, `URL.canParse` and `AbortSignal.any`. These browsers have all of them:
+
+| Browser | First version |
+| --- | --- |
+| Chrome and Edge on a computer | 120 |
+| Firefox on a computer and on Android | 124 |
+| Safari on macOS and iOS | 17.4 |
+| Chrome on Android | 148 |
+
+Another browser on Android that is based on Chromium needs the same version of Chromium. The versions come from the [compatibility data of MDN](https://developer.mozilla.org/en-US/docs/Web/API/SharedWorker/SharedWorker#browser_compatibility).
+
+In another browser the site says so instead of starting. When only the shared worker is missing and `connect.instance.remoteBackends` has a server, the message also offers to **work online**, as in the `remote` mode, and the browser remembers that choice until it supports the worker. TypeScript can also run the Reactor inside the page with `reactorWorker: false`. A Rust site has no such mode.
+
 ## Permit other servers
 
 A user can add a drive by its address. The worker of a site syncs only with these servers:

@@ -1,4 +1,5 @@
 import { attachProfile } from "./profile.mjs";
+import { localWorkspace } from "./support.mjs";
 import { showProblem } from "../../ph-connect/js/problem.mjs";
 
 // A tab of the TypeScript site keeps its worker alive. That worker can have the
@@ -13,6 +14,7 @@ const earlierWorker = async (namespace) => {
 export async function prepareConnect({ namespace, version }) {
   if (!/^[A-Za-z0-9._-]{1,128}$/.test(namespace ?? ""))
     throw new Error("Set connect.instance.namespace");
+  if (!(await localWorkspace(namespace))) return;
   const url = new URL("./reactor.worker.js", import.meta.url);
   if (version) url.searchParams.set("v", version);
   const key = "ph-reactor-gen:" + namespace;
