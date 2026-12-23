@@ -13,6 +13,7 @@ import { positionalOperations } from "@powerhousedao/shared/document-model";
 import { hashDocumentStateForScope } from "document-model";
 import { verifyActionSignature } from "@powerhousedao/reactor";
 import { packWorker } from "../../js/package.mjs";
+import { assistant, composition, features } from "./features.mjs";
 const debug = !!process.env.PH_DEBUG_BROWSER;
 const root = "target/browser/";
 const dir = root + "product/";
@@ -84,6 +85,7 @@ try {
         packages: [],
         packageRegistryUrl: null,
         connect: {
+          composition,
           instance: {
             namespace,
             reactorWorker: mode !== "remote" && !local,
@@ -126,6 +128,7 @@ try {
             : mime[part.split(".").at(-1)],
         );
     }
+    if (assistant(req, res)) return;
     if (path === "/__reactor_worker__/worker-meta.json")
       return json({ sourceDigest });
     if (path === "/__reactor_worker__/packages/manifest.json") return json([]);
@@ -211,7 +214,8 @@ try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   origin = "http://127.0.0.1:" + server.address().port;
-  const errors = [];
+  const errors = [],
+    warnings = [];
   async function open() {
     const ctx = await launch(browserName, profile);
     browser = ctx;
@@ -234,6 +238,7 @@ try {
         console.log("exception", err.stack?.slice(0, 670) ?? err.message);
       });
       p.on("console", (m) => {
+        if (m.type() === "warning") warnings.push(m.text());
         if (debug || m.type() === "error")
           console.log(m.type(), m.text().slice(0, 430));
       });
@@ -339,6 +344,7 @@ try {
     );
     assert.ok(check.ok, "signature " + op.id);
   }
+  await features({ page, origin, id, warnings, temp: profile, online });
   assert.deepEqual(errors, []);
   console.log(
     "PASS Connect UI",

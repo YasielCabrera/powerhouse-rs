@@ -123,6 +123,12 @@ try {
     url: "${origin}",
     switchboardUrl: "${origin}/graphql",
   };
+  // Connect applies its own plugins, and reports and skips the last one.
+  settings.connect.composition = [
+    { module: "@powerhousedao/connect/plugins/generic" },
+    { module: "@powerhousedao/connect/plugins/assistant" },
+    { module: "@lab/sample-plugin" },
+  ];
   writeFileSync(file, JSON.stringify(settings));
   const { sha256 } = ph("connect", "build", project, "-o", site);
   server = spawn(join(target, "debug/switchboard"), [], {
@@ -178,6 +184,12 @@ try {
     page = await browser.newPage();
     page.setDefaultTimeout(26000);
     page.on("pageerror", (e) => console.error(e.message));
+    await page.addInitScript(() =>
+      localStorage.setItem("ph-ai-chat-settings", '{"enabled":true}'),
+    );
+    const skipped = page.waitForEvent("console", (message) =>
+      /@lab\/sample-plugin .*SKIPPED/.test(message.text()),
+    );
     if (process.env.PH_DEBUG_BROWSER)
       page.on("console", (m) => console.log(m.type(), m.text().slice(0, 300)));
     const find = (name) => page.getByText(name, { exact: true }).first();
@@ -194,6 +206,8 @@ try {
         window.ph.allowList = list;
       }, list);
     await page.goto(origin);
+    await skipped;
+    await page.getByRole("button", { name: "Open AI chat" }).waitFor();
     await page
       .getByRole("link", { name: "Notebook", exact: true })
       .first()

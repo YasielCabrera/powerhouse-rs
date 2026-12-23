@@ -54,6 +54,8 @@ export async function buildClient({
   shell,
   // The public path of the site, with a slash at both ends.
   base = "/",
+  // More directories to find packages in.
+  modules = [],
 }) {
   if (!root && !shell)
     throw Error("Set PH_TS_SOURCE to a prepared read-only Powerhouse checkout");
@@ -92,7 +94,7 @@ export async function buildClient({
       : production
         ? { main: entry, "dist/browser/document-models/index": models }
         : [entry],
-    nodePaths: [resolve("node_modules")],
+    nodePaths: [resolve("node_modules"), ...modules],
     bundle: true,
     platform: "browser",
     format: "esm",

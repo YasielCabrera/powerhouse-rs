@@ -149,6 +149,23 @@ For a trusted external project run `ph-rs package import PROJECT OUTPUT --discov
 
 The browser receives selected model and editor builds. Server-only resolvers, Node environments, credentials and database paths stay out of the public package. Anything in an approved browser module is public. Review transitive imports. The CLI inspects the modules at build time, checks family pins and writes `powerhouse.models.json`. Switchboard checks shared versions at startup and during package replacement. A server may host a site with a client-only model. To synchronize that model, register it on both peers and run its behavior cases.
 
+### The features of Connect around an editor
+
+A React editor uses the components and hooks of the original packages. [The journey of the original UI](../crates/ph-connect-worker/tests/product/journey.mjs) opens the same site with the worker of TypeScript and with the one of Rust. [Its last part](../crates/ph-connect-worker/tests/product/features.mjs) checks these features with both:
+
+| Feature | What works |
+| --- | --- |
+| `DocumentToolbar` | Undo, redo, download and revision history |
+| Revision history | The screen lists each edit with its action |
+| Export and import | Another Rust peer imports the downloaded `.phd` file. Connect imports a file of that peer. The extensions `.phd`, `.phdm` and `.zip` have the same content |
+| `connect.composition` | The plugins `generic` and `assistant` of Connect turn their parts on. The page reports another plugin in the console and skips it, because Connect of the pinned version does not load plugins of other packages. A package adds a page or a settings tab with `registerConnectRoutes` |
+| Assistant | The panel opens, sends a message to the model and reads a document with a tool |
+| Analytics hooks | `useAnalyticsQuery` and `useAddSeriesValue` work on a store that the package opens in the page. Connect does not open one, in TypeScript either. The series of the processors in the worker are not in it |
+
+Connect asks when the profile already has the document of an imported file. **Create Copy** then fails for a signed document with `HASH_MISMATCH`, with both workers: the copy gets a new id, and the signatures in the file are for the old one. The copy stays in the drive without the edits. Use **Duplicate** in the menu of the document.
+
+In the `remote` and `router` modes, the online client of TypeScript cannot add a document to a `powerhouse/reactor-drive`. A new or imported document gets stored, but the drive does not list it. Use a `powerhouse/document-drive` for such a site, or the `worker` mode.
+
 ### Settings that a build refuses
 
 `ph-rs connect build` checks `powerhouse.config.json` with the schema of TypeScript and stops at these settings, because a Rust site has nothing for them. The message names the key.
@@ -157,7 +174,7 @@ The browser receives selected model and editor builds. Server-only resolvers, No
 | --- | --- |
 | `connect.app.studioMode` | Remove it. Studio is not part of a Rust site. |
 | `connect.app.workflowsEnabled` | Remove it. A Rust site has no workflow screens. |
-| `connect.composition` | Remove the entries for Studio and the workflow screens. |
+| `connect.composition` | Remove the entries for Studio and the workflow screens. The build accepts every other entry. |
 | `workflows.enabled` | It also turns on the workflow screens of Connect. To run workflows only on the server, set `connect.app.workflowsEnabled` to `false`. |
 | `connect.packages.liveReload` | Remove it. [The packages of a site are fixed](#the-packages-of-a-site-are-fixed). |
 | `connect.instance.reactorClient` | Use `worker`, `router` or `remote`. See [Select a deployment](#select-a-deployment). |
