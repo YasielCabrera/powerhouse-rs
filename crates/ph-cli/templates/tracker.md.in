@@ -69,20 +69,18 @@ Run `cargo test --all-features` after editing the model. The portable cases in `
 - `src/service.rs` registers the model, search projection and subgraph. The search resolver checks current authorization before returning any cards.
 - `src/search.graphql` declares the query surface. `src/bin` contains the two entry points.
 
-Run `cargo test --all-features` to exercise server behavior. Build the standalone
-model with `cargo build --lib --release --no-default-features --target wasm32-unknown-unknown`.
+Run `cargo test --all-features` to exercise server behavior. `ph-rs model check`
+compiles the model to WebAssembly, loads it as a host does, and runs the cases.
 Install the target with `rustup target add wasm32-unknown-unknown` first.
-The output `target/wasm32-unknown-unknown/release/@CRATE@.wasm` loads through
-`loadRustModel` in the SDK's `crates/ph-model-wasm/js/model.mjs`. TypeScript
-and Rust peers must both register the model before synchronizing a drive.
 
-Use the SDK's `ph-rs` binary to prepare an installable package with typed
-actions and the checked board behavior. This command writes a new directory.
+`ph-rs build` prepares an installable package with typed actions and the checked
+board behavior. The next build replaces those files and
+keeps the ones that you add. TypeScript and Rust peers must both
+register the model before synchronizing a drive.
 
 ```sh
-ph-rs package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
-  dist/board --name @PROJECT@ --version 0.1.0 --case cases/board.json
-npm pack ./dist/board
+ph-rs build
+npm pack ./dist/package
 ```
 
 Install the resulting archive and its declared peers in the TypeScript app.

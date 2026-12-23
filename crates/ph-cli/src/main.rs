@@ -11,10 +11,12 @@ mod bundle;
 mod connect;
 mod desktop_import;
 mod generate;
+mod guest;
 mod host;
 mod hypercore;
 mod identity;
 mod mcp;
+mod names;
 mod notices;
 mod npmrc;
 mod online;
@@ -99,9 +101,10 @@ enum Command {
     /// Build, package or inspect a browser application for Switchboard.
     #[command(subcommand, args = within(shared::PACKAGES))]
     Connect(connect::Command),
-    /// Generate a code-first model, SDK app, GraphQL server and native editor.
-    New {
-        path: PathBuf,
+    /// Create a Rust project with a model, editors and a server.
+    Init {
+        #[command(flatten)]
+        name: names::Name,
         #[arg(long)]
         sdk: Option<PathBuf>,
         /// Start from a small note editor or a multi-user project tracker.
@@ -110,13 +113,42 @@ enum Command {
     },
     /// Add a model, editor, subgraph or processor to a Rust project.
     Generate(generate::Generate),
+    /// Sign in with a wallet on the console page of Renown.
+    #[command(args = uses(shared::IDENTITY))]
+    Login(identity::Login),
+    /// End the session of `login` on this device. Keeps the app key.
+    #[command(args = uses(shared::IDENTITY))]
+    Logout,
+    /// Print a token of the signed-in account for the API of a server.
+    #[command(args = uses(shared::IDENTITY))]
+    AccessToken(identity::Token),
     /// Manage the app DID, local wallet and signed Renown credentials.
     #[command(subcommand, args = shared::identity())]
     Identity(identity::Command),
     /// Maintain the workflow data of a stopped server.
     #[command(subcommand, args = uses(shared::STORE))]
     Workflow(workflow::Command),
-    /// Add, build, verify and inspect packages.
+    /// Compile the models of this project and write them as an npm package.
+    Build(guest::Build),
+    /// Check or print document models.
+    #[command(subcommand, args = within(shared::CATALOG))]
+    Model(guest::Model),
+    /// List the packages of the project.
+    #[command(visible_alias = "l")]
+    List {
+        /// The folder of the project.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Print the models, editors and other parts of a package of the project.
+    #[command(visible_alias = "is")]
+    Inspect {
+        name: String,
+        /// The folder of the project.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Add, verify and archive packages.
     #[command(subcommand)]
     Package(packages::Package),
     /// Discover packages, pin npm releases and retrieve workflow pieces.
@@ -147,18 +179,9 @@ enum Command {
     /// Generate a typed Rust consumer of a registered code-first model.
     #[command(args = uses(shared::CATALOG))]
     Bindings(bindings::Options),
-    /// Print a model's code-first definition or generated GraphQL schema.
-    #[command(args = uses(shared::CATALOG))]
-    Inspect {
-        model: String,
-        #[arg(long)]
-        version: Option<u32>,
-        #[arg(long)]
-        sdl: bool,
-    },
     /// Start Switchboard over the selected runtime.
-    #[command(args = uses(shared::SERVER))]
-    Serve {
+    #[command(visible_alias = "reactor", args = uses(shared::SERVER))]
+    Switchboard {
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
@@ -166,127 +189,15 @@ enum Command {
         #[arg(long, requires = "connect")]
         connect_sha256: Option<String>,
     },
-    #[command(args = uses(shared::ONLINE))]
-    Create {
-        model: String,
-        name: String,
-        /// Sign with a creator-only policy from the first revision.
-        #[arg(long)]
-        protected: bool,
-        /// Pin the initial model version. Defaults to the latest installed version.
-        #[arg(long)]
-        version: Option<u32>,
-        #[arg(long)]
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        drive: Option<String>,
-        #[arg(long, requires = "drive")]
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        folder: Option<String>,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    List {
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        parent: Option<String>,
-        #[arg(long)]
-        deleted: bool,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    Get {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-    },
-    /// Send an action or send a JSON array with --actions.
-    #[command(args = uses(shared::ONLINE))]
-    Apply {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        #[arg(required_unless_present = "actions")]
-        kind: Option<String>,
-        #[arg(requires = "kind",value_parser=crate::json_arg)]
-        input: Option<Value>,
-        #[arg(long, default_value = "global")]
-        scope: String,
-        #[arg(long, conflicts_with = "kind",value_parser=crate::json_arg)]
-        actions: Option<Value>,
-        #[arg(long)]
-        group: bool,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    Undo {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        #[arg(long, default_value = "global")]
-        scope: String,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    Redo {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        #[arg(long, default_value = "global")]
-        scope: String,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    History {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        #[arg(long)]
-        scope: Option<String>,
-        #[arg(long)]
-        effective: bool,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    Upgrade {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        version: u32,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    Rename {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        name: String,
-    },
-    #[command(args = uses(shared::DOCUMENTS))]
-    Duplicate {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        name: String,
-    },
-    #[command(args = uses(shared::ONLINE))]
-    Delete {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        /// Also delete child documents with no other incoming references.
-        #[arg(long)]
-        cascade: bool,
-        /// Also follow drive/child placements, preserving files with other references.
-        #[arg(long, conflicts_with = "cascade")]
-        cascade_files: bool,
-        /// Reserve this document's slug even after deleting it.
-        #[arg(long)]
-        keep_slug: bool,
-    },
+    /// Create, change, export and share documents.
+    #[command(subcommand, args = within(shared::ONLINE))]
+    Document(Document),
+    /// Manage the folders and files of a drive.
     #[command(subcommand, args = uses(shared::ONLINE))]
     Drive(Drive),
-    /// Manage document grants, access and group membership.
-    #[command(args = uses(shared::DOCUMENTS))]
-    Access(access::Access),
     /// Connect an MCP client over stdio to the running server of --url.
     #[command(args = uses(shared::REMOTE))]
     Mcp,
-    /// Export a signed document archive to a new file.
-    #[command(args = uses(shared::DOCUMENTS))]
-    Export {
-        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
-        id: String,
-        path: PathBuf,
-    },
-    /// Verify and import a signed document archive.
-    #[command(args = uses(shared::RUNTIME))]
-    Import { path: PathBuf },
     /// Save a consistent store backup and the local attachment cache. Keys stay separate.
     #[command(args = uses(shared::RUNTIME))]
     Backup { path: PathBuf },
@@ -331,35 +242,6 @@ enum Command {
     /// Inspect, retry or replay the processors of a stopped server.
     #[command(subcommand, args = uses(shared::RUNTIME))]
     Processors(processors::Processors),
-    /// Print a short-lived Authorization header value (including Bearer).
-    #[command(args = uses(shared::RUNTIME))]
-    Token {
-        #[arg(long)]
-        audience: Option<String>,
-        #[arg(long, default_value_t = 60)]
-        seconds: u64,
-        /// The lifetime, such as 7d, 24h or 3600s. A plain number is seconds.
-        #[arg(long, value_name = "TIME", value_parser = lifetime, conflicts_with = "seconds")]
-        expiry: Option<u64>,
-        /// Print only the token, for a header that already has `Bearer`.
-        #[arg(long)]
-        raw: bool,
-    },
-}
-/// The durations of `ph access-token --expiry`.
-fn lifetime(text: &str) -> Result<u64, String> {
-    let digits = text.trim_end_matches(['d', 'h', 's']);
-    let unit = match &text[digits.len()..] {
-        "d" => 24 * 60 * 60,
-        "h" => 60 * 60,
-        "s" | "" => 1,
-        _ => 0,
-    };
-    let count = digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits);
-    count
-        .and_then(|digits| digits.parse::<u64>().ok()?.checked_mul(unit))
-        .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| "use a whole number with d, h or s, such as 7d, 24h or 3600s".into())
 }
 impl Command {
     /// These find the store of a server in the same places as the server.
@@ -369,12 +251,143 @@ impl Command {
         }
         matches!(
             self,
-            Self::Serve { .. }
+            Self::Switchboard { .. }
                 | Self::ImportServer(_)
                 | Self::Identity(identity::Command::Rotate { .. })
                 | Self::Workflow(_)
         )
     }
+}
+/// The commands for documents. `list` and `inspect` alone are about packages, as
+/// in the TypeScript CLI.
+#[derive(Subcommand)]
+enum Document {
+    /// Create a document, alone or in a drive.
+    #[command(args = uses(shared::ONLINE))]
+    Create {
+        model: String,
+        name: String,
+        /// Sign with a creator-only policy from the first revision.
+        #[arg(long)]
+        protected: bool,
+        /// Pin the initial model version. Defaults to the latest installed version.
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        drive: Option<String>,
+        #[arg(long, requires = "drive")]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        folder: Option<String>,
+    },
+    /// List the headers of the documents.
+    #[command(args = uses(shared::ONLINE))]
+    List {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        parent: Option<String>,
+        #[arg(long)]
+        deleted: bool,
+    },
+    /// Print a document.
+    #[command(args = uses(shared::ONLINE))]
+    Get {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+    },
+    /// Send an action or send a JSON array with --actions.
+    #[command(args = uses(shared::ONLINE))]
+    Apply {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(required_unless_present = "actions")]
+        kind: Option<String>,
+        #[arg(requires = "kind",value_parser=crate::json_arg)]
+        input: Option<Value>,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, conflicts_with = "kind",value_parser=crate::json_arg)]
+        actions: Option<Value>,
+        #[arg(long)]
+        group: bool,
+    },
+    /// Undo the last change of a scope.
+    #[command(args = uses(shared::ONLINE))]
+    Undo {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+    /// Redo the last undone change of a scope.
+    #[command(args = uses(shared::ONLINE))]
+    Redo {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+    /// Print the operations of a document.
+    #[command(args = uses(shared::ONLINE))]
+    History {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        effective: bool,
+    },
+    /// Move a document to a later version of its model.
+    #[command(args = uses(shared::ONLINE))]
+    Upgrade {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        version: u32,
+    },
+    /// Change the name of a document.
+    #[command(args = uses(shared::ONLINE))]
+    Rename {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        name: String,
+    },
+    /// Copy a document.
+    #[command(args = uses(shared::DOCUMENTS))]
+    Duplicate {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        name: String,
+    },
+    /// Delete a document.
+    #[command(args = uses(shared::ONLINE))]
+    Delete {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        /// Also delete child documents with no other incoming references.
+        #[arg(long)]
+        cascade: bool,
+        /// Also follow drive/child placements, preserving files with other references.
+        #[arg(long, conflicts_with = "cascade")]
+        cascade_files: bool,
+        /// Reserve this document's slug even after deleting it.
+        #[arg(long)]
+        keep_slug: bool,
+    },
+    /// Manage document grants, access and group membership.
+    #[command(args = uses(shared::DOCUMENTS))]
+    Access(access::Access),
+    /// Export a signed document archive to a new file.
+    #[command(args = uses(shared::DOCUMENTS))]
+    Export {
+        #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
+        id: String,
+        path: PathBuf,
+    },
+    /// Verify and import a signed document archive.
+    #[command(args = uses(shared::RUNTIME))]
+    Import { path: PathBuf },
 }
 #[derive(Subcommand)]
 enum Drive {
@@ -558,11 +571,18 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn execute(options: Options) -> Result<()> {
     match &options.command {
-        Command::New {
-            path,
+        Command::Init {
+            name,
             sdk,
             template,
-        } => return print(&scaffold::create(path, sdk.as_deref(), *template)?),
+        } => {
+            let path = Path::new(name.get());
+            return print(&scaffold::create(path, sdk.as_deref(), *template)?);
+        }
+        Command::Build(build) => return print(&build.run()?),
+        Command::Model(guest::Model::Check(check)) => return print(&check.run()?),
+        Command::List { project } => return print(&guest::packages(project)?),
+        Command::Inspect { name, project } => return print(&guest::package(name, project)?),
         Command::Generate(generate) => return print(&generate.run()?),
         Command::Bundle(bundle) => {
             return print(&bundle.build(&options.shared.package, options.shared.no_examples)?);
@@ -622,28 +642,13 @@ async fn execute(options: Options) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             return print(&json!(results));
         }
+        Command::Identity(identity::Command::Token(token)) => return token.print(&settings, false),
         Command::Identity(command) => return print(&command.run(&config).await?),
         Command::Workflow(command) => return print(&command.run(&config).await?),
-        Command::Token {
-            seconds,
-            expiry,
-            audience,
-            raw,
-        } => {
-            let seconds = expiry.unwrap_or(*seconds);
-            let limit = settings.authorization.max_token_seconds;
-            ensure!(
-                seconds <= limit.into(),
-                "a token can last {limit} seconds at most, and servers refuse a longer one. If your server accepts more, set authorization.maxTokenSeconds or PH_TOKEN_MAX_SECONDS here too"
-            );
-            let token = config.bearer(seconds, audience.as_deref())?;
-            if *raw {
-                println!("{}", token.strip_prefix("Bearer ").unwrap_or(&token));
-                return Ok(());
-            }
-            return print(&json!({ "token": token }));
-        }
-        Command::Serve {
+        Command::Login(login) => return print(&login.run(&config).await?),
+        Command::Logout => return print(&identity::logout(&config)?),
+        Command::AccessToken(token) => return token.print(&settings, true),
+        Command::Switchboard {
             port,
             connect,
             connect_sha256,
@@ -656,6 +661,15 @@ async fn execute(options: Options) -> Result<()> {
             if let Some(port) = port {
                 settings.server.port = *port;
             }
+            if let Some(project) = project::enclosing(&std::env::current_dir()?)
+                && fs::read_to_string(project.join("Cargo.toml"))?
+                    .contains("metadata.powerhouse.switchboard]")
+            {
+                eprintln!(
+                    "This server does not have the models of the project in {}. `ph-rs run switchboard` starts the one of the project",
+                    project.display()
+                );
+            }
             let mut signal = std::pin::pin!(ph_switchboard::shutdown_signal());
             let server = tokio::select! {
                 server = ph_switchboard::Switchboard::start(settings) => server?,
@@ -666,28 +680,11 @@ async fn execute(options: Options) -> Result<()> {
             let result = tokio::select! {_=lost.cancelled()=>Err(anyhow::anyhow!(ph_runtime::LOST)),s=signal=>s};
             return result.and(server.stop().await);
         }
-        Command::Models | Command::Inspect { .. } => {
+        Command::Models => {
             let catalog = ph_runtime::Builder::new(config).catalog()?;
-            if let Command::Inspect {
-                model,
-                version,
-                sdl,
-            } = &options.command
-            {
-                let m = match version {
-                    Some(v) => catalog.registry.get(model, *v),
-                    None => catalog.registry.latest(model),
-                }
-                .context("model or version unavailable")?;
-                if *sdl {
-                    use ph_api::Subgraph;
-                    println!("{}", ph_api::ModelGraph::new(m)?.sdl());
-                    return Ok(());
-                }
-                return print(m.definition());
-            }
-            return print(&Value::Array(catalog.registry.iter().map(|m|json!({"type":m.id(),"version":m.version(),"name":m.definition()["model"]["name"]})).collect()));
+            return print(&guest::summary(&catalog.registry));
         }
+        Command::Model(guest::Model::Inspect(inspect)) => return inspect.run(config),
         Command::Restore { path } => {
             return print(&backup::restore(config, &settings.attachments, path).await?);
         }
@@ -708,7 +705,7 @@ async fn execute(options: Options) -> Result<()> {
         error.context(if online {
             "another process uses this store. If it is a server, add `--url` with its address, such as `--url http://localhost:4001`, to send this command to it"
         } else {
-            "another process uses this store, and this command needs the store for itself. Stop that process first. Commands such as `ph-rs list` can use a running server with `--url`"
+            "another process uses this store, and this command needs the store for itself. Stop that process first. Commands such as `ph-rs document list` can use a running server with `--url`"
         })
     })?;
     let result = run(
@@ -741,7 +738,7 @@ fn action(v: Value, scope: &str) -> Result<Action> {
     action.validate()?;
     Ok(action)
 }
-/// The actions of `ph-rs apply`: the array, or the one that the arguments name.
+/// The actions of `ph-rs document apply`: the array, or the one that the arguments name.
 fn batch(
     kind: Option<String>,
     input: Option<Value>,
@@ -779,14 +776,14 @@ async fn run(
             let channels = sync.channels().await?;
             json!({"head":r.store().head().await?,"key":runtime.key.did(),"address":runtime.account.address,"verifiedDocuments":verified,"models":r.registry().iter().count(),"channels":channels.len(),"held":channels.iter().map(|c|c.holds.len()).sum::<usize>(),"drives":runtime.drives,"replayFingerprint":r.config().replay.fingerprint(),"featureFlags":ph_sdk::FeatureFlags::from(r.config().replay)})
         }
-        Command::Create {
+        Command::Document(Document::Create {
             model,
             name,
             protected,
             version,
             drive: parent,
             folder,
-        } => {
+        }) => {
             let doc = if let Some(parent) = parent {
                 let drive = drive(&parent);
                 if protected {
@@ -813,13 +810,15 @@ async fn run(
             };
             doc.as_ph_document()
         }
-        Command::Access(access) => access.run(c, branch).await?,
-        Command::Get { id } => c.read().require(&key(&id)).await?.as_ph_document(),
-        Command::List {
+        Command::Document(Document::Access(access)) => access.run(c, branch).await?,
+        Command::Document(Document::Get { id }) => {
+            c.read().require(&key(&id)).await?.as_ph_document()
+        }
+        Command::Document(Document::List {
             model,
             parent,
             deleted,
-        } => json!(
+        }) => json!(
             c.read()
                 .find(&Filter {
                     document_type: model,
@@ -833,14 +832,14 @@ async fn run(
                 .map(|d| d.as_ph_document()["header"].clone())
                 .collect::<Vec<_>>()
         ),
-        Command::Apply {
+        Command::Document(Document::Apply {
             id,
             kind,
             input,
             scope,
             actions,
             group,
-        } => {
+        }) => {
             let actions = batch(kind, input, &scope, actions)?;
             let handle = if group {
                 c.group(&key(&id), actions).await?
@@ -849,13 +848,17 @@ async fn run(
             };
             handle.document().await?.as_ph_document()
         }
-        Command::Undo { id, scope } => c.undo(&key(&id), &scope).await?.as_ph_document(),
-        Command::Redo { id, scope } => c.redo(&key(&id), &scope).await?.as_ph_document(),
-        Command::History {
+        Command::Document(Document::Undo { id, scope }) => {
+            c.undo(&key(&id), &scope).await?.as_ph_document()
+        }
+        Command::Document(Document::Redo { id, scope }) => {
+            c.redo(&key(&id), &scope).await?.as_ph_document()
+        }
+        Command::Document(Document::History {
             id,
             scope,
             effective,
-        } => json!(
+        }) => json!(
             c.read()
                 .operations(
                     &key(&id),
@@ -867,15 +870,21 @@ async fn run(
                 )
                 .await?
         ),
-        Command::Upgrade { id, version } => c.upgrade(&key(&id), version).await?.as_ph_document(),
-        Command::Rename { id, name } => c.rename(&key(&id), &name).await?.as_ph_document(),
-        Command::Duplicate { id, name } => c.duplicate(&key(&id), &name).await?.as_ph_document(),
-        Command::Delete {
+        Command::Document(Document::Upgrade { id, version }) => {
+            c.upgrade(&key(&id), version).await?.as_ph_document()
+        }
+        Command::Document(Document::Rename { id, name }) => {
+            c.rename(&key(&id), &name).await?.as_ph_document()
+        }
+        Command::Document(Document::Duplicate { id, name }) => {
+            c.duplicate(&key(&id), &name).await?.as_ph_document()
+        }
+        Command::Document(Document::Delete {
             id,
             cascade,
             cascade_files,
             keep_slug,
-        } => {
+        }) => {
             let mode = if cascade_files {
                 Propagation::CascadeFiles
             } else if cascade {
@@ -946,12 +955,12 @@ async fn run(
                 delete_files,
             } => json!({"removed":drive(&parent).remove(&id,delete_files).await?}),
         },
-        Command::Export { id, path } => {
+        Command::Document(Document::Export { id, path }) => {
             let data = c.export(&key(&id)).await?.encode()?;
             backup::write(&path, &data)?;
             json!({"path":path,"bytes":data.len()})
         }
-        Command::Import { path } => {
+        Command::Document(Document::Import { path }) => {
             ensure!(
                 fs::metadata(&path)?.len() <= ph_sdk::MAX_ARCHIVE_BYTES,
                 "archive too large"
@@ -1073,16 +1082,17 @@ mod parser_tests {
         for args in [
             vec![
                 "ph-rs",
+                "document",
                 "create",
                 "lab/sprint",
                 "Field notes",
                 "--drive",
                 drive,
             ],
-            vec!["ph-rs", "get", id],
-            vec!["ph-rs", "apply", drive, "SET_NAME", "{}"],
+            vec!["ph-rs", "document", "get", id],
+            vec!["ph-rs", "document", "apply", drive, "SET_NAME", "{}"],
             vec!["ph-rs", "drive", "move", drive, id, "--folder", drive],
-            vec!["ph-rs", "access", id, "show"],
+            vec!["ph-rs", "document", "access", id, "show"],
             vec![
                 "ph-rs",
                 "sync",
@@ -1091,13 +1101,14 @@ mod parser_tests {
                 "--document",
                 id,
             ],
-            vec!["ph-rs", "history", "--effective", "notes"],
+            vec!["ph-rs", "document", "history", "--effective", "notes"],
         ] {
             Options::read(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
         assert!(
             Options::read([
                 "ph-rs",
+                "document",
                 "create",
                 "lab/sprint",
                 "n",

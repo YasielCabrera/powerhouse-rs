@@ -203,4 +203,4 @@ For a custom [processor](../crates/ph-processors/src/processor.rs), stage local 
 
 ## Ship and test
 
-Run the generated project's portable cases with `cargo test --all-features`. Build the guest with `cargo build --release --lib --no-default-features --target wasm32-unknown-unknown` after installing the target. The generated README gives the exact package export command. Continue with [publishing and consuming models](packages.md), [hosting and backups](operations.md), and [compatibility qualification](qualification.md).
+Run the generated project's portable cases with `cargo test --all-features`. After you install the `wasm32-unknown-unknown` target, `ph-rs model check` runs the same cases against the WebAssembly build, and `ph-rs build` writes an npm package to `dist/package`. Continue with [publishing and consuming models](packages.md), [hosting and backups](operations.md), and [compatibility qualification](qualification.md).

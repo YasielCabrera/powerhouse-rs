@@ -41,7 +41,7 @@ In the native editor, **Count notes** queries `NoteStats` on the open local data
 - In `src/editors/note.rs` edit the UI. Send an action to change the document.
 - In `web/src/lib.rs` edit the Yew component for Connect. The component receives the current note, a signed dispatcher and a context with undo, attached files and the open drive. Styles live in `web/style.css`.
 - In `src/subgraphs/notes.rs` add queries using the caller's request context.
-- Run `rustup target add wasm32-unknown-unknown` and `cargo build --release --lib --no-default-features --target wasm32-unknown-unknown` to create `target/wasm32-unknown-unknown/release/@CRATE@.wasm`. A JavaScript host can load this guest with the SDK's `ph-model-wasm/js` adapter.
+- Run `ph-rs model check` to compile the models to WebAssembly, load them as a host does, and run the cases. It needs `rustup target add wasm32-unknown-unknown`.
 - Back up each application key separately from exported documents. Keep both runtime directories private.
 
 ## Run in a browser
@@ -58,15 +58,14 @@ ph-rs run switchboard --connect site.zip
 
 ## Distribute the model
 
-With the SDK's `ph-rs` executable on your path, run this after the Wasm build.
-
 ```sh
-ph-rs package export-npm target/wasm32-unknown-unknown/release/@CRATE@.wasm \
-  dist/notes --name @PROJECT@ --version 0.1.0 --case cases/note.json
-npm pack ./dist/notes
+ph-rs build
+npm pack ./dist/package
 ```
 
-Use `NoteV1` from `@PROJECT@/document-models` in TypeScript. The TypeScript consumer needs the runtime peers listed in the generated package. The Rust host loads `dist/notes/powerhouse.json`. Keep the output directory immutable and select a new path for the next release.
+`ph-rs build` compiles the models, runs the cases and writes an npm package with the name and the version of `Cargo.toml`. The next build replaces those files and keeps the ones that you add, such as a README.
+
+Use `NoteV1` from `@PROJECT@/document-models` in TypeScript. The TypeScript consumer needs the runtime peers listed in the generated package. A Rust host loads `dist/package/powerhouse.json`. Choose a new version for each release.
 
 ## License
 

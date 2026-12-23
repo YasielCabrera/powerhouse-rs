@@ -54,6 +54,65 @@ fn git_ignores_the_signing_key_of_a_new_project() {
         }
     }
 }
+#[test]
+fn a_project_takes_its_name_in_both_forms_of_typescript() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = command(root.path(), args);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    // Both work with a path, and with the same name they write the same files.
+    assert_eq!(run(&["init", "one/team-app"]), (Some(0), String::new()));
+    assert_eq!(run(&["init", "--name", "two/team-app"]).0, Some(0));
+    let project = |parent: &str| {
+        let folder = root.path().join(parent).join("team-app");
+        let mut files = Vec::new();
+        let mut folders = vec![folder.clone()];
+        while let Some(next) = folders.pop() {
+            for entry in fs::read_dir(next).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(&folder).unwrap().to_owned();
+                    files.push((name, fs::read(path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let first = project("one");
+    assert!(
+        first
+            .iter()
+            .any(|(name, _)| name == Path::new("Cargo.toml"))
+    );
+    assert!(first == project("two"));
+    let (code, error) = run(&["init", "one/team-app"]);
+    assert!(code == Some(1) && error.contains("team-app"), "{error}");
+    for args in [&["init"][..], &["init", "a", "--name", "b"]] {
+        assert_eq!(run(args).0, Some(2), "{args:?}");
+    }
+    let (code, error) = run(&["new", "third-app"]);
+    assert_eq!(code, Some(2));
+    assert!(error.contains("`ph-rs new` is now `ph-rs init`"), "{error}");
+    assert!(!root.path().join("third-app").exists());
+
+    // Its models are only in its own server, so this one says so. The unknown
+    // site stops it before it opens a port.
+    let args = ["switchboard", "--connect", "missing.zip"];
+    let notice = |folder: &str| {
+        let output = command(&root.path().join(folder), &args);
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).contains("`ph-rs run switchboard` starts")
+    };
+    assert!(notice("one/team-app/src"));
+    assert!(!notice("."));
+}
 fn command(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ph-rs"))
         .current_dir(dir)

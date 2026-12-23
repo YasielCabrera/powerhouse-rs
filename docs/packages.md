@@ -146,7 +146,7 @@ A binding checks the document type, version and digest of its particular specifi
 
 ## Export an npm package
 
-This versioned example includes migrations, a custom scalar, nested records, enum defaults, a union, local state and child signals.
+**In a project, run `ph-rs build`.** It compiles the models, checks the cases in `cases/`, and writes the package to `dist/package`. The rest of this section packages a guest that you compiled yourself. This versioned example includes migrations, a custom scalar, nested records, enum defaults, a union, local state and child signals.
 
 ```sh
 cargo build --locked -p ph-sprint-example --example board_model \

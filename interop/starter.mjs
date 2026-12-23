@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
@@ -11,6 +17,9 @@ import { reduceOne, stateReducerOf } from "document-model";
 const target = resolve(process.env.CARGO_TARGET_DIR ?? "target");
 const dir = mkdtempSync(join(tmpdir(), "ph-generated-"));
 const project = join(dir, "team-notes");
+const guest = process.env.PH_STARTER_BUILT
+  ? join(target, "wasm32-unknown-unknown/release/team_notes.wasm")
+  : join(project, "dist/package/model.wasm");
 const cargo = (...args) =>
   execFileSync("cargo", args, {
     cwd: project,
@@ -24,12 +33,12 @@ const app = ["switchboard", "--project", project];
 let server, closed;
 try {
   if (!process.env.PH_STARTER_BUILT) {
-    execFileSync(exe("ph-rs"), ["new", project], { stdio: "inherit" });
+    execFileSync(exe("ph-rs"), ["init", project], { stdio: "inherit" });
     const generate = (...args) =>
       execFileSync(exe("ph-rs"), ["generate", ...args, "--project", project], {
         stdio: ["ignore", "ignore", "inherit"],
       });
-    generate("model", "sprint-report");
+    generate("document-model", "sprint-report");
     for (const [kind, name] of [
       ["editor", "sprint-report"],
       ["web-editor", "sprint-report"],
@@ -52,20 +61,62 @@ try {
       env,
       stdio: ["ignore", "ignore", "inherit"],
     });
-    cargo(
-      "build",
-      "--release",
-      "--lib",
-      "--no-default-features",
-      "--target",
-      "wasm32-unknown-unknown",
+    const print = (...args) =>
+      JSON.parse(
+        execFileSync(exe("ph-rs"), args, {
+          cwd: join(project, "src"),
+          env,
+          stdio: ["ignore", "pipe", "inherit"],
+        }),
+      );
+    const names = [
+      ["team-notes/note", 1],
+      ["team-notes/sprint-report", 1],
+    ];
+    const ids = (models) => models.map(({ type, version }) => [type, version]);
+    const checked = print("model", "check");
+    assert.deepEqual(ids(checked.models), names);
+    assert.deepEqual(
+      checked.cases.map((suite) => suite.status),
+      ["PASS", "PASS"],
     );
+    assert.deepEqual(ids(print("model", "inspect")), names);
+    const { model } = print("model", "inspect", "team-notes/note@1");
+    assert.equal(model.documentType, "team-notes/note");
+    // The second build replaces the package of the first one.
+    const digest = print("build").digest;
+    const readme = join(project, "dist/package/README.md");
+    writeFileSync(readme, "Notes of the author");
+    const built = print("build");
+    assert.equal(built.digest, digest);
+    assert.deepEqual(ids(built.models), names);
+    assert.equal(readFileSync(readme, "utf8"), "Notes of the author");
+    const packed = join(project, "dist/package");
+    assert.equal(built.directory, realpathSync(packed));
+    // A folder with other files stays as it is.
+    const other = spawnSync(exe("ph-rs"), ["build", "--out-dir", "src"], {
+      cwd: project,
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(other.status, 1);
+    assert.match(other.stderr, /has other files/);
+    // A wrong expectation in a case fails the check.
+    const suite = join(project, "cases/note.json");
+    const text = readFileSync(suite, "utf8");
+    writeFileSync(suite, text.replace('"pinned": true', '"pinned": false'));
+    assert.notEqual(readFileSync(suite, "utf8"), text);
+    const wrong = spawnSync(exe("ph-rs"), ["model", "check"], {
+      cwd: project,
+      encoding: "utf8",
+      env,
+    });
+    writeFileSync(suite, text);
+    assert.equal(wrong.status, 1);
+    assert.match(wrong.stderr, /note\.json/);
+    console.log("PASS ph-rs model check, model inspect and build in a project");
   }
-  const { documentModels } = loadRustModels(
-    readFileSync(
-      join(target, "wasm32-unknown-unknown/release/team_notes.wasm"),
-    ),
-  );
+  const { documentModels } = loadRustModels(readFileSync(guest));
   // The Wasm package carries the generated model beside the original one.
   const [model, report] = documentModels;
   assert.equal(model.definition.model.documentType, "team-notes/note");
@@ -75,10 +126,6 @@ try {
       "team-notes/sprint-report",
     );
   if (!process.env.PH_STARTER_BUILT) {
-    const artifact = join(
-      target,
-      "wasm32-unknown-unknown/release/team_notes.wasm",
-    );
     const suite = join(project, "cases/note.json");
     execFileSync(
       process.execPath,
@@ -88,11 +135,7 @@ try {
         suite,
         "--driver",
         "wasm=" +
-          JSON.stringify([
-            process.execPath,
-            "interop/model-driver.mjs",
-            artifact,
-          ]),
+          JSON.stringify([process.execPath, "interop/model-driver.mjs", guest]),
       ],
       { stdio: "inherit" },
     );
@@ -114,6 +157,7 @@ try {
   server = spawn(exe("ph-rs"), ["run", ...app, "--port", "0"], {
     stdio: ["ignore", "pipe", "inherit"],
     env,
+    detached: process.platform !== "win32",
   });
   closed = once(server, "exit");
   const lines = createInterface({ input: server.stdout });
@@ -161,11 +205,16 @@ try {
         count: 1,
       });
     console.log(
-      "PASS ph-rs generate model, native and web editor, subgraph and processor in an existing project",
+      "PASS ph-rs generate document-model, native and web editor, subgraph and processor in an existing project",
     );
   }
-  execFileSync(exe("ph-rs"), ["stop", ...app], { stdio: "ignore" });
+  if (process.platform === "win32")
+    execFileSync(exe("ph-rs"), ["stop", ...app], { stdio: "ignore" });
+  // Like Ctrl+C in a terminal, which reaches the server too.
+  else process.kill(-server.pid, "SIGINT");
+  const stopping = Date.now();
   assert.deepEqual(await closed, [0, null]);
+  assert(Date.now() - stopping < 20000, "the server stopped late");
   // The project's own server follows its .env, here an unfinished policy.
   writeFileSync(join(project, ".env"), "AUTH_ENABLED=true\n");
   const refused = spawnSync(exe("ph-rs"), ["run", ...app], {

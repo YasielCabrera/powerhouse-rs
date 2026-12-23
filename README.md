@@ -54,6 +54,7 @@ Add to the project later with `ph-rs generate model`, `editor`, `subgraph` or `p
 | --- | --- |
 | Build a Rust model, editor, processor and subgraph | [Application guide](docs/applications.md) and [runnable tracker](crates/ph-tracker) |
 | Ship a desktop application or embed Switchboard | [Desktop guide](docs/desktop.md) and [native workspace](crates/ph-desktop) |
+| Find a command of the TypeScript CLI | [Command map](docs/commands.md) |
 | Serve Connect with an offline Rust worker and Yew editors | [Connect guide](docs/connect.md) and [browser tracker](crates/ph-tracker/web) |
 | Mount a trusted TypeScript model, package or editor | [Package guide](docs/packages.md) and [tested import](interop/import.mjs) |
 | Consume a TypeScript model through typed Rust commands | [Rust bindings](docs/packages.md#generate-rust-bindings) and [typed client](interop/typed-client/main.rs) |

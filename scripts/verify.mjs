@@ -157,6 +157,18 @@ if (!values["no-build"] && !onlyRust) {
   js("QuickJS bundle", "interop/bundle.ts");
   js("Model definitions", "interop/definitions.ts");
 }
+if (source && !ignored)
+  cargo(
+    "Names of the TypeScript commands",
+    "test",
+    "-p",
+    "ph-cli",
+    "--all-features",
+    "--bin",
+    "ph-rs",
+    "--",
+    "--ignored",
+  );
 lane = "rust";
 if (rust)
   cargo(

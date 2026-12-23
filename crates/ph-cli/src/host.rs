@@ -27,7 +27,7 @@ pub enum Command {
         /// host-core package that is installed in the project.
         #[arg(long, env = "PH_TS_SOURCE")]
         source: Option<PathBuf>,
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "out")]
         output: PathBuf,
     },
     /// Inspect one data-only ph-host-export file without loading a project module.

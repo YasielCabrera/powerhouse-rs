@@ -128,10 +128,13 @@ impl Server {
     fn start(folder: &Path, settings: Value) -> Self {
         fs::write(folder.join("server.json"), settings.to_string()).unwrap();
         let args = ["--switchboard-config", "server.json"];
-        let mut child = command(folder, &[&args[..], &["serve", "--port", "0"]].concat())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = command(
+            folder,
+            &[&args[..], &["switchboard", "--port", "0"]].concat(),
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let url = (&mut output).lines().find_map(|line| {
             let line = line.unwrap();
@@ -166,7 +169,7 @@ fn a_browser_login_gives_tokens_that_a_server_accepts() {
     let (service, asked) = renown(Page::Approve(proof.clone()));
 
     // This computer has no browser. The page can be open on another one.
-    let args = ["identity", "login", "--renown", &service, "--timeout", "60"];
+    let args = ["login", "--renown-url", &service, "--timeout", "60"];
     let output = command(&client, &args)
         .env("PATH", folder.path().join("none"))
         .env("BROWSER", "no-such-browser")
@@ -201,18 +204,40 @@ fn a_browser_login_gives_tokens_that_a_server_accepts() {
         }),
     );
     assert_eq!(server.status(None), 401);
-    let raw = text(
-        command(&client, &["token", "--raw", "--expiry", "1h"])
-            .output()
-            .unwrap(),
+    let output = command(&client, &["access-token", "--expiry", "1h"])
+        .output()
+        .unwrap();
+    // The details stay out of the output that a script reads.
+    for detail in [&did, &wallet.address(), "1 hour"] {
+        assert!(stderr(&output).contains(detail), "{detail}");
+    }
+    let token = text(output);
+    let token = token.trim_end();
+    assert!(!token.contains([' ', '"', '\n']), "one bare token");
+    assert_eq!(server.status(Some(format!("Bearer {token}"))), 200);
+
+    let status = ph(&client, &["login", "--status"]);
+    assert_eq!(status["account"]["address"], wallet.address());
+    let ended = ph(&client, &["logout"]);
+    assert_eq!(
+        (&ended["mode"], &ended["account"]["appKey"]),
+        (&json!("device"), &json!(did))
     );
-    let raw = raw.trim_end();
-    assert!(!raw.contains([' ', '"', '\n']), "one bare token");
-    assert_eq!(server.status(Some(format!("Bearer {raw}"))), 200);
-    let token = ph(&client, &["token", "--seconds", "3600"]);
-    let header = token["token"].as_str().unwrap().to_owned();
-    assert!(header.starts_with("Bearer "));
-    assert_eq!(server.status(Some(header)), 200);
+    assert!(refused(&client, &["access-token"]).contains("ph-rs login"));
+    let shown = text(command(&client, &["login", "--show-did"]).output().unwrap());
+    assert_eq!(shown.trim_end(), did);
+}
+
+#[test]
+fn the_variable_of_typescript_names_the_renown_service() {
+    let folder = tempfile::tempdir().unwrap();
+    let (service, _) = renown(Page::Deny);
+    let output = command(folder.path(), &["login", "--no-browser"])
+        .env("PH_CONNECT_RENOWN_URL", &service)
+        .output()
+        .unwrap();
+    page(&output, &service);
+    assert!(stderr(&output).contains("denied"), "{}", stderr(&output));
 }
 
 #[test]
@@ -235,12 +260,11 @@ fn an_unfinished_browser_login_says_why_and_changes_nothing() {
         ),
     ] {
         let args = [
-            "identity",
             "login",
             "--no-browser",
             "--timeout",
             seconds,
-            "--renown",
+            "--renown-url",
             &service,
         ];
         let output = command(folder, &args).output().unwrap();
@@ -255,7 +279,7 @@ fn an_unfinished_browser_login_says_why_and_changes_nothing() {
         "http://renown.example.test",
         "https://a:secret@example.test",
     ] {
-        let error = refused(folder, &["identity", "login", "--renown", bad]);
+        let error = refused(folder, &["login", "--renown-url", bad]);
         assert!(error.contains("https"), "{error}");
         assert!(!error.contains("secret"), "{error}");
     }
@@ -330,14 +354,14 @@ fn a_token_lasts_as_long_as_its_caller_says_within_the_limit() {
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path();
     let lasts = |args: &[&str]| {
-        let args = [&["token", "--raw"], args].concat();
+        let args = [&["identity", "token"], args].concat();
         let token = text(command(folder, &args).output().unwrap());
         let claims = token.split('.').nth(1).unwrap();
         let claims: Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap()
     };
-    let default = lasts(&["--seconds", "600"]) - 600;
+    let default = lasts(&["--expiry", "600s"]) - 600;
     for (expiry, seconds) in [
         ("1d", 86_400),
         ("24h", 86_400),
@@ -348,12 +372,12 @@ fn a_token_lasts_as_long_as_its_caller_says_within_the_limit() {
         assert_eq!(lasts(&["--expiry", expiry]) - default, seconds, "{expiry}");
     }
     for bad in ["8d", "604801"] {
-        let error = refused(folder, &["token", "--expiry", bad]);
+        let error = refused(folder, &["identity", "token", "--expiry", bad]);
         assert!(error.contains("604800 seconds at most"), "{error}");
     }
-    assert!(refused(folder, &["token", "--seconds", "9999999"]).contains("at most"));
+    assert_eq!(lasts(&[]) - default, 604_800, "the default of TypeScript");
     for bad in ["", "0", "1w", "1.5h", "-1d", "d", "1ds"] {
-        refused(folder, &["token", &format!("--expiry={bad}")]);
+        refused(folder, &["identity", "token", &format!("--expiry={bad}")]);
     }
     let settings = json!({"authorization":{"maxTokenSeconds":864_000}});
     fs::write(folder.join("server.json"), settings.to_string()).unwrap();
