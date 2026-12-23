@@ -129,12 +129,22 @@ pub fn verify_renown_response(
     body: &Value,
     now_seconds: i64,
 ) -> Result<Claims> {
+    active_credential(source, claims, body, now_seconds).map(|(accepted, _)| accepted)
+}
+
+/// Like [`verify_renown_response`], with the credential that proves it.
+pub(crate) fn active_credential(
+    source: RenownSource,
+    claims: &Claims,
+    body: &Value,
+    now_seconds: i64,
+) -> Result<(Claims, Value)> {
     renown_account(claims)?;
     if claims.expires_at.is_some_and(|exp| exp <= now_seconds) {
         return Err(IdentityError::Time);
     }
-    let credential = match source {
-        RenownSource::Rest => verify_credential(rest_credential(body)?, now_seconds)?,
+    let proof = match source {
+        RenownSource::Rest => rest_credential(body)?.clone(),
         RenownSource::Switchboard => {
             let parse_date = |value: &Value| DateTime::parse_from_rfc3339(value.as_str()?).ok();
             let latest = rows(body)?
@@ -146,9 +156,10 @@ pub fn verify_renown_response(
                 })
                 .max_by_key(|row| parse_date(&row["issuanceDate"]))
                 .ok_or(IdentityError::NotAdmitted)?;
-            verify_credential(&reshape(latest)?, now_seconds)?
+            reshape(latest)?
         }
     };
+    let credential = verify_credential(&proof, now_seconds)?;
     if !credential.same_binding(claims) {
         return Err(IdentityError::NotAdmitted);
     }
@@ -158,7 +169,7 @@ pub fn verify_renown_response(
         .into_iter()
         .chain(credential.expires_at)
         .min();
-    Ok(accepted)
+    Ok((accepted, proof))
 }
 
 /// Verify an original issuer signature when admitting an ordinary historical

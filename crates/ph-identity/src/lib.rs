@@ -21,6 +21,8 @@ mod http;
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
 pub use authority::{Authority, RemoteGrant};
 mod key;
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use key::store::LockedFile;
 mod proof;
@@ -32,6 +34,7 @@ mod renown;
 
 pub use authorization::{
     Authorization, AuthorizationPolicy, DocumentPermissions, GrantRecord, PermissionLevel,
+    local_owner,
 };
 pub use bearer::{Claims, TokenRules, verify_bearer, websocket_authorization};
 pub use credentials::{Credentials, IssuedCredentials};
@@ -87,4 +90,4 @@ pub enum IdentityError {
     Io(#[from] std::io::Error),
 }
 
-pub type Result<T> = std::result::Result<T, IdentityError>;
+pub type Result<T, E = IdentityError> = std::result::Result<T, E>;

@@ -74,6 +74,29 @@ fn address(user: Option<&str>) -> Option<String> {
     user.filter(|s| !s.is_empty()).map(str::to_ascii_lowercase)
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    owner: String,
+}
+impl Owner {
+    fn read(file: &LockedFile) -> Result<Option<String>> {
+        let Some(bytes) = file.read(4096)? else {
+            return Ok(None);
+        };
+        let record: Self =
+            serde_json::from_slice(&bytes).map_err(|_| IdentityError::Unavailable)?;
+        address(Some(&record.owner))
+            .map(Some)
+            .ok_or(IdentityError::Unavailable)
+    }
+}
+
+/// The account that [`Authorization::claim_local_owner`] recorded, if any.
+pub fn local_owner(path: impl AsRef<Path>) -> Result<Option<String>> {
+    Owner::read(&LockedFile::acquire(path.as_ref())?)
+}
+
 impl Authorization {
     pub fn new(
         policy: AuthorizationPolicy,
@@ -128,19 +151,15 @@ impl Authorization {
 
     /// Only enable this on a private, local host. The caller supplies the real
     /// bound socket IP and an independently authenticated, current account.
-    /// An explicitly configured admin list always takes precedence.
+    /// An explicitly configured admin list always takes precedence. The file
+    /// decides who came first, also between processes, and after a restart
+    /// [`local_owner`] reads it again.
     pub fn claim_local_owner(
         &mut self,
         path: impl AsRef<Path>,
         bound_ip: IpAddr,
         verified: &Claims,
     ) -> Result<bool> {
-        #[derive(Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Owner {
-            owner: String,
-        }
-
         if !self.admins.is_empty() || self.policy == AuthorizationPolicy::Open {
             return Ok(false);
         }
@@ -149,19 +168,17 @@ impl Authorization {
         }
         verified.validate()?;
         let file = LockedFile::acquire(path.as_ref())?;
-        let record = match file.read(4096)? {
-            Some(bytes) => {
-                serde_json::from_slice::<Owner>(&bytes).map_err(|_| IdentityError::Unavailable)?
-            }
+        let owner = match Owner::read(&file)? {
+            Some(owner) => owner,
             None => {
+                let owner = verified.address.to_ascii_lowercase();
                 let record = Owner {
-                    owner: verified.address.to_ascii_lowercase(),
+                    owner: owner.clone(),
                 };
                 file.write(&serde_json::to_vec(&record).map_err(|_| IdentityError::Unavailable)?)?;
-                record
+                owner
             }
         };
-        let owner = address(Some(&record.owner)).ok_or(IdentityError::Unavailable)?;
         let matches = owner.eq_ignore_ascii_case(&verified.address);
         self.admins.insert(owner);
         Ok(matches)
