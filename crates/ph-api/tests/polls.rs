@@ -327,3 +327,23 @@ async fn the_work_of_an_idle_poll_does_not_grow_with_the_drive() -> Result<()> {
     assert_eq!(work[0], work[1]);
     Ok(())
 }
+
+#[tokio::test]
+async fn an_idle_poll_writes_nothing_and_is_still_seen() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let peers = Peers::open(store.clone(), AuthorizationPolicy::Open).await?;
+    let file = peers.file("File").await?;
+    peers.expect("a file", &[&file]).await?;
+    let seen = async || {
+        let channel = peers.host.sync.load(Role::Serve, "open").await?;
+        Ok::<_, anyhow::Error>(channel.last_exchange_at.unwrap())
+    };
+    let before = seen().await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store.take();
+    peers.poll().await?;
+    assert_eq!(store.take().written, 0);
+    assert!(seen().await? > before);
+    assert!(peers.delivered(&file, "after the idle polls").await?);
+    Ok(())
+}

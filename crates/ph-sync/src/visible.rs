@@ -43,6 +43,7 @@ pub(crate) struct Known {
     set: String,
     visible: Arc<Visible>,
     basis: Option<Basis>,
+    last_exchange_at: Option<i64>,
 }
 
 impl Channel {
@@ -89,10 +90,10 @@ impl SyncManager {
             let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(known) = known.get(&key).filter(|known| known.set == set) {
                 ch.visible = known.visible.clone();
-                ch.basis = known
-                    .basis
-                    .clone()
-                    .filter(|_| known.revision == ch.revision);
+                if known.revision == ch.revision {
+                    ch.basis = known.basis.clone();
+                    ch.last_exchange_at = ch.last_exchange_at.max(known.last_exchange_at);
+                }
                 return Ok(true);
             }
         }
@@ -126,6 +127,7 @@ impl SyncManager {
                 set: set.clone(),
                 visible: ch.visible.clone(),
                 basis: ch.basis.clone(),
+                last_exchange_at: ch.last_exchange_at,
             };
             known.insert(ch.storage_key(), entry);
         }

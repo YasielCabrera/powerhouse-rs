@@ -209,6 +209,7 @@ impl SyncManager {
                 .await?;
             let done = page.len() < limit as usize;
             for e in page {
+                ch.scanned_events = true;
                 ch.progress.scanned = e.ordinal;
                 self.queue_event(ch, e)?;
             }
