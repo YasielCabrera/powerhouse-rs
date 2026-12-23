@@ -658,6 +658,9 @@ test("the delay grows with each failure and starts again when there is a reason"
   network.refresh();
   assert(quick((await during(4000)).hub), "online again");
   await during(600_000, 1000);
+  // A retry that is due within 3 s takes the edit along and starts no new
+  // delay. Right after a retry, the next one is far away.
+  while (!(await during(1000, 1000)).hub.length);
   server.outgoing = "OUTGOING";
   network.edited("note");
   assert(quick((await during(5000)).hub), "a new edit");
