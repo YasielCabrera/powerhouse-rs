@@ -17,11 +17,12 @@ pub struct ShellInfo {
 }
 pub const MANIFEST: &str = "ph-shell.json";
 /// Raise it with each change that a site build expects of the shell.
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const REQUIRED: &[&str] = &[
     MANIFEST,
     "connect.js",
     "generic.js",
+    "design.js",
     "workbox.js",
     "style.css",
     "template.html",

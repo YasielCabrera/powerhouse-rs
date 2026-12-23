@@ -12,25 +12,31 @@ import {
 import { dirname, resolve, join } from "node:path";
 import { createRequire } from "node:module";
 import { defaultIcons } from "./brand.mjs";
+import { workflowPackage } from "./workflows.mjs";
 import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
 // The packages of a site are fixed when it is built. Connect's read-only list
-// of packages replaces the screen that installs them.
+// of packages replaces the screen that installs them. The workflow screens are
+// one of these packages, so the build and not the public settings turns them
+// on.
 const fixedPackages = {
-  "settings-tabs.ts": [
+  "connect.config.ts": [
+    ["runtime.app?.workflowsEnabled ?? false", "globalThis.__PH_WORKFLOWS__"],
+  ],
+  "generic/settings-tabs.ts": [
     [
       '"package-manager": tab({',
       '"package-manager": tab({\n    enabled: () => false,',
     ],
   ],
-  "ui.tsx": [
+  "generic/ui.tsx": [
     ['"/_app/settings/packages": { staticData: { settings: undefined } },', ""],
   ],
-  "editors/editors.tsx": [
+  "generic/editors/editors.tsx": [
     ['settings: "package-manager"', 'settings: "packages"'],
     ["Open package manager", "Show packages"],
   ],
-  "modals/DocumentVersionUnsupportedModal.tsx": [
+  "generic/modals/DocumentVersionUnsupportedModal.tsx": [
     ['settings: "package-manager"', 'settings: "packages"'],
     ["Open package manager", "Show packages"],
   ],
@@ -49,6 +55,8 @@ export async function buildClient({
   localAttachments = false,
   // The worker of the site can offer the documents of a TypeScript store.
   typescriptStore = false,
+  // A module with the workflow package, for a site with its screens.
+  workflows,
   profileNamespace,
   capture = false,
   shell,
@@ -90,7 +98,7 @@ export async function buildClient({
       );
   const result = await build({
     entryPoints: capture
-      ? { connect: entry, generic }
+      ? { connect: entry, generic, design: "ph-shell:design" }
       : production
         ? { main: entry, "dist/browser/document-models/index": models }
         : [entry],
@@ -108,6 +116,9 @@ export async function buildClient({
     assetNames: "asset-[hash]",
     define: {
       "process.env.NODE_ENV": '"production"',
+      ...(capture
+        ? {}
+        : { "globalThis.__PH_WORKFLOWS__": String(!!workflows) }),
       "import.meta.env": JSON.stringify({
         MODE: "production",
         PROD: true,
@@ -148,11 +159,14 @@ export async function buildClient({
           "react-dom": resolve(require.resolve("react-dom/package.json"), ".."),
         },
     plugins: [
+      ...(workflows
+        ? [workflowPackage({ entry: workflows, models, app, shell })]
+        : []),
       {
         name: "code-first-project",
         setup(b) {
           for (const name of [...unpatched]) {
-            const path = join(app, "src/generic", name);
+            const path = join(app, "src", name);
             const filter = RegExp(
               "[/\\\\]" + name.replaceAll("/", "[/\\\\]") + "$",
             );
@@ -201,6 +215,15 @@ export async function buildClient({
             }));
           }
           if (capture) {
+            b.onResolve({ filter: /^ph-shell:design$/ }, () => ({
+              path: "design",
+              namespace: "project",
+            }));
+            b.onLoad({ filter: /^design$/, namespace: "project" }, () => ({
+              resolveDir: app,
+              contents:
+                'export {ConnectTooltip,ConnectTooltipProvider,Modal} from "@powerhousedao/design-system/connect";',
+            }));
             b.onResolve({ filter: /^@renown\/sdk$/ }, (args) =>
               args.importer === join(app, "src/store/reactor.ts")
                 ? { path: "ph-shell:identity", external: true }
@@ -218,7 +241,7 @@ export async function buildClient({
             b.onResolve(
               {
                 filter:
-                  /^(react|react-dom|@renown\/sdk$|@powerhousedao\/(reactor|reactor-browser|reactor-attachments|shared|powerhouse-vetra-packages)|document-model|ph-bundled-packages-virtual)(\/|$)/,
+                  /^(react|react-dom|@renown\/sdk$|@powerhousedao\/(reactor|reactor-browser|reactor-attachments|shared|powerhouse-vetra-packages|workflow)|document-model|ph-bundled-packages-virtual)(\/|$)/,
               },
               ({ path, kind }) =>
                 kind === "require-call"
@@ -368,7 +391,10 @@ export async function buildClient({
           }));
           b.onResolve(
             { filter: /^@powerhousedao\/(vetra|workflow)$/ },
-            (args) => ({ path: args.path, namespace: "disabled" }),
+            (args) =>
+              args.importer === workflows
+                ? undefined
+                : { path: args.path, namespace: "disabled" },
           );
           b.onLoad({ filter: /.*/, namespace: "disabled" }, () => ({
             contents:

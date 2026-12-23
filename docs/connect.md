@@ -158,7 +158,7 @@ A React editor uses the components and hooks of the original packages. [The jour
 | `DocumentToolbar` | Undo, redo, download and revision history |
 | Revision history | The screen lists each edit with its action |
 | Export and import | Another Rust peer imports the downloaded `.phd` file. Connect imports a file of that peer. The extensions `.phd`, `.phdm` and `.zip` have the same content |
-| `connect.composition` | The plugins `generic` and `assistant` of Connect turn their parts on. The page reports another plugin in the console and skips it, because Connect of the pinned version does not load plugins of other packages. A package adds a page or a settings tab with `registerConnectRoutes` |
+| `connect.composition` | The plugins `generic` and `assistant` of Connect turn their parts on, and the build applies the plugin [`workflows`](#edit-and-run-workflows). The page reports another plugin in the console and skips it, because Connect of the pinned version does not load plugins of other packages. A package adds a page or a settings tab with `registerConnectRoutes` |
 | Assistant | The panel opens, sends a message to the model and reads a document with a tool |
 | Analytics hooks | `useAnalyticsQuery` and `useAddSeriesValue` work on a store that the package opens in the page. Connect does not open one, in TypeScript either. The series of the processors in the worker are not in it |
 
@@ -166,16 +166,70 @@ Connect asks when the profile already has the document of an imported file. **Cr
 
 In the `remote` and `router` modes, the online client of TypeScript cannot add a document to a `powerhouse/reactor-drive`. A new or imported document gets stored, but the drive does not list it. Use a `powerhouse/document-drive` for such a site, or the `worker` mode.
 
+### Edit and run workflows
+
+A site can contain the workflow screens of TypeScript: the editor of a workflow, the editor of a connection and Workflow Studio, which lists the workflows of a drive with their runs. They are off by default. Turn on each part that you need:
+
+| To do this | You need |
+| --- | --- |
+| See and edit workflows | `"connect": { "app": { "workflowsEnabled": true } }` in `powerhouse.config.json`, and a new build of the site |
+| Store them on a server | A drive on that server. Workflow Studio opens by itself in a drive with the app `workflow-studio` |
+| Run what somebody publishes | [`workflows.documents`](operations.md#run-workflow-documents) on the server, an administrator and a policy other than `OPEN` |
+| Let the steps use documents | The person who publishes signs in, and the server has the piece `@powerhousedao/piece-reactor` |
+
+A project from `ph-rs init` has `workflows.documents` on and the screens off.
+
+As in TypeScript, `workflows.enabled` also turns on the screens if `connect.app.workflowsEnabled` is missing. If `connect.composition` exists, only an entry for `@powerhousedao/connect/plugins/workflows` turns them on, and `drive` in its `config` adds that drive to the site. `ph-rs run connect` follows the same rules. So does a [host file](operations.md#settings-of-a-host-file), with its `runner.plugins`, its `config.app.workflowsEnabled` and then its `reactor.workflows`. It does not read `powerhouse.config.json`, so `workflows.enabled` of the project has no effect there.
+
+**The drive.** A workflow runs only if its drive is on a server. A drive that somebody creates in the browser stays there. Declare the drive in the `--config` file of the server, and open it in the site:
+
+```json
+{
+  "node": {
+    "drives": [
+      { "slug": "workflows", "name": "Workflows", "preferredEditor": "workflow-studio" }
+    ]
+  },
+  "workflowDocuments": true
+}
+```
+
+```json
+"connect": {
+  "app": { "workflowsEnabled": true },
+  "drives": { "defaultDrives": [{ "url": "${origin}/d/workflows" }] }
+}
+```
+
+**The piece for documents.** The npm package of the screens contains it. Import it once in your project, and start the server with `--package target/reactor-piece/powerhouse.json`:
+
+```sh
+npm install --save-exact @powerhousedao/workflow@6.3.0-dev.30
+ph-rs package import node_modules/@powerhousedao/workflow/dist/node/pieces/reactor \
+  target/reactor-piece --no-models --piece reactor
+```
+
+**A published version runs at once**, without a restart of the server. Until you publish, an edit changes only the draft. The editor also works without the server, and the browser sends the edits later. In the `remote` and `router` modes, use a `powerhouse/document-drive`: the limit for a new document in a `powerhouse/reactor-drive` also applies to a new workflow.
+
+**Secrets.** The value of a credential goes to the server that stores it, and the server never sends it back. The connection document and the store of the browser have only its reference.
+
+These choices can still change:
+
+- **The screens are the published ones** of `@powerhousedao/workflow`, the same as in TypeScript. This port has no copy of them. Rust checks and applies every edit, in the browser and on the server, with the same code.
+- **A site without the setting has no code of the screens.** With them, the ZIP grows by about 1 MB to 21.5 MB. The WebAssembly file of the worker grows by 543 KB, or 95 KB compressed, for the two document types.
+- **A site without the screens can open a drive that has workflows.** It shows `Document type not supported` for them, or does not list them if the browser never had them. The other documents work as usual, and nothing is lost: edits that wait in the browser still reach the server, and the documents appear after you build the site with the screens.
+- **Vetra Studio is not part of a Rust site**, because TypeScript 6.4 removes it.
+
+[A browser test](../crates/ph-connect/tests/workflows.mjs) does all of this in Chromium, Firefox and WebKit. For what the server does with these documents, see [workflow documents](operations.md#run-workflow-documents).
+
 ### Settings that a build refuses
 
 `ph-rs connect build` checks `powerhouse.config.json` with the schema of TypeScript and stops at these settings, because a Rust site has nothing for them. The message names the key.
 
 | Key | What to do |
 | --- | --- |
-| `connect.app.studioMode` | Remove it. Studio is not part of a Rust site. |
-| `connect.app.workflowsEnabled` | Remove it. A Rust site has no workflow screens. |
-| `connect.composition` | Remove the entries for Studio and the workflow screens. The build accepts every other entry. |
-| `workflows.enabled` | It also turns on the workflow screens of Connect. To run workflows only on the server, set `connect.app.workflowsEnabled` to `false`. |
+| `connect.app.studioMode` | Remove it. It is for Vetra Studio, which TypeScript 6.4 removes. Workflow Studio has [its own setting](#edit-and-run-workflows). |
+| `connect.composition` | Remove the entry for Vetra Studio. The build accepts every other entry. |
 | `connect.packages.liveReload` | Remove it. [The packages of a site are fixed](#the-packages-of-a-site-are-fixed). |
 | `connect.instance.reactorClient` | Use `worker`, `router` or `remote`. See [Select a deployment](#select-a-deployment). |
 | `connect.reactor` | See [the legacy signature policy](#a-site-with-the-legacy-signature-policy). |

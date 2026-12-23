@@ -145,6 +145,15 @@ if (new Set(localDrives.map((d) => d.slug)).size !== localDrives.length)
   throw Error("Duplicate browser drive");
 if (localDrives.length)
   config.connect.drives.defaultDrives = drives.filter((d) => !d.local);
+// `ph-rs` has already applied `workflows.enabled` and the composition to it.
+// The client has the screens in it. Its public settings do not turn them on,
+// because a browser can still have the client of an earlier site.
+const workflows = config.connect.app?.workflowsEnabled === true;
+if (workflows) {
+  delete config.connect.app.workflowsEnabled;
+  // For the server, which accepts a setting that repeats this choice.
+  config.connect.app.workflowScreens = true;
+}
 const localAttachments = instance.reactorClient === "worker";
 const typescriptStore = !storeless && instance.storage !== "memory";
 const input = (name) => join(project, name);
@@ -188,10 +197,11 @@ try {
     `
     import {documentModels} from "./project.mjs";
     import {inspectDocumentModelDefinition} from "document-model";
-    import {loadRustModel} from ${quote(wasm)};
+    import {loadRustModel${workflows ? ",loadRustModels" : ""}} from ${quote(wasm)};
     import drive from ${quote(example("reactor_drive"))};
     import structuredDrive from ${quote(example("document_drive"))};
     import group from ${quote(example("reactor_group"))};
+    ${workflows ? `import workflows from ${quote(resolve("target/wasm32-unknown-unknown/release/examples/workflow_models.wasm"))};` : ""}
     export {documentModels};
     export {approvedModels} from "./project.mjs";
     export const baseDocumentModels=[...documentModels];
@@ -199,10 +209,28 @@ try {
       const model=loadRustModel(extra);
       if(!documentModels.some(m=>m.documentModel.global.id===model.documentModel.global.id))baseDocumentModels.push(model);
     }
+    ${
+      workflows
+        ? `const own=loadRustModels(workflows).documentModels.filter(model=>!documentModels.some(m=>m.documentModel.global.id===model.documentModel.global.id));
+    baseDocumentModels.push(...own);
+    export const workflowDocumentModels=own;`
+        : ""
+    }
     for(const model of baseDocumentModels)if(inspectDocumentModelDefinition(model).kind!=="structured")throw Error("Code-first models required");
     export const baseDocumentModelsMap=Object.fromEntries(baseDocumentModels.map(m=>[m.documentModel.global.id,m]));
   `,
   );
+  // The editors, tools and description of the published package, with the Rust
+  // models in place of its own ones.
+  if (workflows)
+    writeFileSync(
+      local("workflow"),
+      `
+    export {aiTools,editors,manifest} from "@powerhousedao/workflow";
+    export {workflowDocumentModels as documentModels} from "./models.mjs";
+    export const upgradeManifests=[];
+  `,
+    );
   const types = await observe({ approved, local });
   // The official drive explorer is available even when the project has
   // no local editor. Other editors can come from approved packages.
@@ -223,9 +251,9 @@ try {
       export const manifest={name:${quote(namespace)},category:"app"};
     `
     }
-    import {baseDocumentModels} from "./models.mjs";
+    import {baseDocumentModels${workflows ? ",workflowDocumentModels" : ""}} from "./models.mjs";
     import {application,dependencies} from "./project.mjs";
-    const provided=new Set(dependencies.flatMap(p=>p.documentModels));
+    const provided=new Set([...dependencies.flatMap(p=>p.documentModels)${workflows ? ",...workflowDocumentModels" : ""}]);
     export const documentModels=baseDocumentModels.filter(m=>!provided.has(m));
     export const upgradeManifests=application.upgradeManifests;
     export const editors=[GenericDriveExplorer,...applicationEditors,...nativeEditors];
@@ -270,6 +298,7 @@ try {
     bundled: local("register"),
     localAttachments,
     typescriptStore,
+    workflows: workflows ? local("workflow") : undefined,
     profileNamespace: wallet ? namespace : undefined,
     production: true,
     base,
@@ -277,7 +306,8 @@ try {
   copy(out);
   const index = file("index.html");
   writeFileSync(index, page(readFileSync(index, "utf8")));
-  if (!storeless) await packWorker(local("owner"), file("__reactor_worker__"));
+  if (!storeless)
+    await packWorker(local("owner"), file("__reactor_worker__"), { workflows });
   writeFileSync(
     file("bootstrap.js"),
     storeless || desktop

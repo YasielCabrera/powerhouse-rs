@@ -117,7 +117,7 @@ A valid setting that Rust does not have becomes a notice of `host inspect`, `hos
 | --- | --- |
 | `profile` | `name` names the app. `appId`, `icon` and `description` are for the installer |
 | `reactor.protocol`, `reactor.drives`, `reactor.renown` | Supported |
-| `reactor.workflows` | Supported on a server. A notice for Connect, which has no workflow screens |
+| `reactor.workflows` | Supported. On Connect it adds [the workflow screens](connect.md#edit-and-run-workflows). If `runner.plugins` exists, only its entry for the workflows of Connect does. Otherwise `config.app.workflowsEnabled` wins over this setting |
 | `reactor.backends` of a Switchboard | One `in-process` backend with `memory`, `path` or `postgres` storage. PostgreSQL needs `PH_REACTOR_DATABASE_URL`. [Approve](#models-and-packages-of-a-host) the packages in `packages.specs`. `dynamic` and `cdnUrl` give a notice |
 | `kind: "worker"` of a Switchboard | An error. Use `in-process`, and set the number of workers with `config.switchboard.workers.executor.count` or `REACTOR_WORKERS` |
 | `kind: "remote"` of a Switchboard | An error. Declare the drive in `reactor.drives` with `remote.url` |
@@ -1381,6 +1381,8 @@ Every server stores and synchronizes documents of the types `powerhouse/workflow
 | `powerhouse.config.json` | `"workflows": { "documents": true }` |
 
 A project from `ph-rs init` has the setting. The server also needs an administrator and a policy other than `OPEN`, as for [the first workflow](#run-the-first-workflow). Without them it starts, logs a message and only stores the documents. `workflowRuntime: false` or `PH_WORKFLOWS_ENABLED=false` turns off the whole runtime.
+
+People draw these documents in [the workflow screens of Connect](connect.md#edit-and-run-workflows), which a site has only if you turn them on.
 
 The document decides what runs, and no change needs a restart:
 
