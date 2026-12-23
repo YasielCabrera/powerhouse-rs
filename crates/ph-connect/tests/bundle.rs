@@ -200,6 +200,122 @@ async fn a_base_path_moves_the_site_and_not_the_api() -> Result<()> {
 }
 
 #[test]
+fn a_deployment_changes_only_what_the_build_leaves_open() -> Result<()> {
+    use serde_json::{Value, json};
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("site");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("index.html"), "page")?;
+    let packaged = json!({"schemaVersion":2,"packages":[],"connect":{
+        "app":{"basePath":"/","logLevel":"info","offline":false},
+        "instance":{"namespace":"field","reactorWorker":true},
+        "renown":{"url":"https://one.example","chainId":1},
+        "drives":{"defaultDrives":[{"url":"${origin}/d/one"}]},
+        "reactor":{"featureFlags":{"authGroups":true}}}});
+    fs::write(dir.join("powerhouse.config.json"), packaged.to_string())?;
+    let path = temp.path().join("site.zip");
+    pack(&dir, &path)?;
+    let site = |settings: &Value| Bundle::open(&path, None)?.with_settings(settings);
+    let served = |settings: Value| -> Result<Value> {
+        site(&settings)?.configuration().context("no configuration")
+    };
+    let error = |settings: &Value| format!("{:#}", site(settings).err().unwrap());
+
+    // Lists are replaced and null keeps a value, as in the TypeScript container.
+    let mut expected = packaged.clone();
+    expected["connect"]["renown"]["url"] = "https://two.example".into();
+    expected["connect"]["drives"]["defaultDrives"] =
+        json!([{"url":"https://two.example/d/x","name":"X"}]);
+    expected["connect"]["sentry"] = json!({"dsn":"https://key@sentry.example/1"});
+    let settings = json!({"connect":{
+        "renown":{"url":"https://two.example","chainId":null,"switchboardUrl":null},
+        "drives":{"defaultDrives":[{"url":"https://two.example/d/x","name":"X"}]},
+        "sentry":{"dsn":"https://key@sentry.example/1"}}});
+    assert_eq!(served(settings)?, expected);
+    // A copy of the packaged file changes nothing, nor does the form of the
+    // path that the project file has.
+    assert_eq!(served(packaged.clone())?, packaged);
+    let authored = json!({"connect":{"app":{"basePath":""}}});
+    assert_eq!(served(authored)?, packaged);
+    // An empty address turns off what the build turned on.
+    let off = json!({"connect":{"renown":{"url":"","adapters":{"privy":{"clientId":"a"}}}}});
+    assert_eq!(served(off)?["connect"]["renown"]["url"], "");
+
+    for (key, settings) in [
+        (
+            "connect.instance.namespace",
+            json!({"connect":{"instance":{"namespace":"b"}}}),
+        ),
+        (
+            "connect.instance.storage",
+            json!({"connect":{"instance":{"storage":"memory"}}}),
+        ),
+        (
+            "connect.reactor.featureFlags",
+            json!({"connect":{"reactor":{"featureFlags":{"authGroups":false}}}}),
+        ),
+        (
+            "connect.reactor.createSignaturePolicy",
+            json!({"connect":{"reactor":{"createSignaturePolicy":"legacy"}}}),
+        ),
+        (
+            "connect.app.basePath",
+            json!({"connect":{"app":{"basePath":"/x"}}}),
+        ),
+        (
+            "connect.app.studioMode",
+            json!({"connect":{"app":{"studioMode":true}}}),
+        ),
+        (
+            "connect.app.offline",
+            json!({"connect":{"app":{"offline":true}}}),
+        ),
+        (
+            "connect.packages.externalEnabled",
+            json!({"connect":{"packages":{"externalEnabled":true}}}),
+        ),
+        (
+            "packages",
+            json!({"packages":[{"packageName":"@acme/todo"}]}),
+        ),
+        (
+            "packageRegistryUrl",
+            json!({"packageRegistryUrl":"https://registry.example"}),
+        ),
+        (
+            "connect.drives.defaultDrives[0].id",
+            json!({"connect":{"drives":{"defaultDrives":[{"local":true,"id":"a"}]}}}),
+        ),
+        (
+            "connect.drives.defaultDrives[0].url",
+            json!({"connect":{"drives":{"defaultDrives":[{"name":"a"}]}}}),
+        ),
+        (
+            "connect.drives.defaultDrives[0]",
+            json!({"connect":{"drives":{"defaultDrives":[null]}}}),
+        ),
+        (
+            "connect.renown.chainId",
+            json!({"connect":{"renown":{"chainId":"1"}}}),
+        ),
+        (
+            "connect.renown.url",
+            json!({"connect":{"renown":{"url":"javascript:alert(1)"}}}),
+        ),
+        (
+            "connect.home.background.layers[0].src",
+            json!({"connect":{"home":{"background":{"layers":[{"src":"a.png"}]}}}}),
+        ),
+        ("connect.colour", json!({"connect":{"colour":"red"}})),
+        ("must be a JSON object", json!([])),
+    ] {
+        let error = error(&settings);
+        assert!(error.contains(key), "{key}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_nonpublic_input_before_publishing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let output = temp.path().join("site.zip");

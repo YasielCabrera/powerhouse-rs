@@ -515,3 +515,37 @@ fn the_environment_wins_over_the_model_limits_of_the_file() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn settings_of_a_site_do_not_depend_on_who_names_the_archive() -> Result<()> {
+    let folder = Folder::new(json!({}));
+    let name = |n: u8| format!(r#"{{"connect":{{"branding":{{"appName":"{n}"}}}}}}"#);
+    let file = json!({"server":{"connect":{"bundle":"site.zip","settings":{
+        "connect":{"branding":{"appName":"0"},"app":{"logLevel":"warn"}}}}}});
+    let merged = json!({"connect":{"branding":{"appName":"1"},"app":{"logLevel":"warn"}}});
+
+    let (config, notices) = folder.load(
+        Some(file),
+        &[
+            ("PH_CONNECT_CONFIG_JSON", &name(1)),
+            ("PH_CONNECT_BUNDLE", "other.zip"),
+            ("PH_CONNECT_BASE_PATH", "/team"),
+        ],
+    )?;
+    let mut server = config.server;
+    server.select_site("last.zip".into(), None);
+    let connect = server.connect.unwrap();
+    assert_eq!(connect.settings, merged);
+    assert_eq!(connect.bundle, Path::new("last.zip"));
+    assert!(notices[0].contains("PH_CONNECT_BASE_PATH"), "{notices:?}");
+
+    // The environment of a Connect container does not stop a server.
+    let (config, _) = folder.load(None, &[("PH_CONNECT_CONFIG_JSON", &name(2))])?;
+    assert!(config.server.site().is_none());
+    for text in ["{", "[]"] {
+        let error = folder.load(None, &[("PH_CONNECT_CONFIG_JSON", text)]);
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("PH_CONNECT_CONFIG_JSON"), "{error}");
+    }
+    Ok(())
+}

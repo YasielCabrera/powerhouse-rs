@@ -724,6 +724,8 @@ More TypeScript names map onto a Rust option:
 | `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase`, only in this port. See [move from TypeScript](#move-the-documents-of-a-typescript-server) |
 | `PH_LEASE_WAIT_MS` | `server.leaseWaitMs`, only in this port. See [one writer for each store](#one-writer-for-each-store) |
 | `MAX_SKIP_THRESHOLD` | `node.maxRewind`, the most operations one late edit may reorder |
+| `PH_CONNECT_CONFIG_JSON` | `server.connect.settings`, as JSON. See [the settings of one deployment](connect.md#change-the-settings-of-one-deployment) |
+| `PH_CONNECT_BUNDLE`, `PH_CONNECT_SHA256` | `server.connect.bundle` and `server.connect.sha256`, only in this port |
 | `PH_KEYFRAMES` | `node.keyframes`, as JSON |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
 | `PH_WORKFLOWS_*` | [`workflowLimits`](#workflow-limits-and-addresses) |

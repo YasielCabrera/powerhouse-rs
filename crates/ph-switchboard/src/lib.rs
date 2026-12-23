@@ -823,11 +823,8 @@ impl Installation {
                 .map(|r| r.controlled_by(priority.clone()))
                 .collect();
         }
-        let site = if let Some(site) = config.server.connect.clone() {
-            let bundle = tokio::task::spawn_blocking(move || {
-                ph_connect::Bundle::open(&site.bundle, site.sha256.as_deref())
-            })
-            .await??;
+        let site = if let Some(site) = config.server.site() {
+            let bundle = tokio::task::spawn_blocking(move || site.open()).await??;
             if let Some(catalog) = &bundle.models {
                 if let Some(browser) = &catalog.replay_fingerprint {
                     let server = reactor.config().replay.fingerprint();

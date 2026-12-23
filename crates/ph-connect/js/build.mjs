@@ -229,7 +229,8 @@ try {
       ${
         wallet
           ? `if(options.wallet||options.keyProvider||options.user)throw Error("Choose one Connect identity provider");
-      options.wallet=renownWallet(${quote(wallet)});`
+      const {switchboardUrl}=context.settings.connect?.renown??{};
+      options.wallet=renownWallet({...${quote(wallet)},...(switchboardUrl?{authority:switchboardUrl}:{})});`
           : ""
       }
       return {...options,processors:[...(options.processors??[]),...processors],protocol:${quote(config.connect.reactor)},documentDrive:true,localDrives:${quote(localDrives)},storage:${instance.storage === "memory" ? ' {...options.storage,directory:"memory://"}' : "options.storage"},localAttachments:${localAttachments},typescriptStore:${typescriptStore},catalog:models.documentModels.length?{...options.catalog,project:{load:async()=>models}}:options.catalog,packages:[...new Set([...(models.documentModels.length?["project"]:[]),...(options.packages??[])])]};

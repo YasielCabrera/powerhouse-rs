@@ -174,7 +174,7 @@ For a remote client, use these values inside `connect` and set `app.offline` to 
 }
 ```
 
-The [default worker](../crates/ph-connect-worker/js/connect.mjs) accepts same-origin endpoints. For other servers supply an explicit `allowRemote` policy in `worker.mjs`. The [wallet adapter](../crates/ph-connect-worker/js/session.mjs) takes a trusted `wallet.resolve` callback and a list of permitted peer URLs with audiences. It pins the account, chain and app key to the profile. Resolve a current delegation and expiry on each login. The [protected browser test](../crates/ph-connect-worker/tests/protected.mjs) covers admission, logout, rejection of a second account and resumption of a pending signed write.
+The [default worker](../crates/ph-connect-worker/js/connect.mjs) accepts endpoints of its own origin and of the servers in `connect.drives.defaultDrives`. For other servers supply an explicit `allowRemote` policy in `worker.mjs`. The [wallet adapter](../crates/ph-connect-worker/js/session.mjs) takes a trusted `wallet.resolve` callback and a list of permitted peer URLs with audiences. It pins the account, chain and app key to the profile. Resolve a current delegation and expiry on each login. The [protected browser test](../crates/ph-connect-worker/tests/protected.mjs) covers admission, logout, rejection of a second account and resumption of a pending signed write.
 
 ## Bind an account and trusted peers
 
@@ -279,11 +279,50 @@ A browser keeps each database file as one value, and Chromium refuses a value ab
 ## Deploy or replace a site
 
 1. Record the ZIP SHA-256 independently at build time. Run `ph-rs connect inspect site.zip --sha256 EXPECTED` on the deployment machine.
-2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. A custom product binary can pass these to the same builder.
+2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. Each deployment can have [its own settings](#change-the-settings-of-one-deployment). A custom product binary can pass these to the same builder.
 3. Open `/` and verify the application and the drive. Check `/ready`, `/graphql/r` and `/explorer`. The ZIP server supports compressed responses and cache validators. API routes remain separate from client navigation.
 4. Keep the previous ZIP and compatible model versions. Test the update with pending edits and an offline browser restart. A code rollback is safe only while the previous code can read the stored profile and signed model history.
 
 Tabs of two releases can be open during an update. The first tab of the new release makes the old worker finish the writes that it accepted and stop. All tabs then reload and connect to one worker of the new release. An old tab that is served from the offline cache can keep the old release until it reloads.
+
+## Change the settings of one deployment
+
+One ZIP can serve several environments. Put the differences in `server.connect.settings` of the Switchboard configuration, or as JSON in the environment variable `PH_CONNECT_CONFIG_JSON`. Both have the shape of the whole `powerhouse.config.json`, as in the TypeScript container.
+
+```json
+{
+  "server": {
+    "connect": {
+      "bundle": "site.zip",
+      "sha256": "EXPECTED",
+      "settings": {
+        "connect": {
+          "drives": { "defaultDrives": [{ "url": "${origin}/d/DRIVE_ID" }] },
+          "renown": { "switchboardUrl": "https://renown.example/graphql" },
+          "sentry": { "dsn": "https://KEY@sentry.example/1", "env": "staging" }
+        }
+      }
+    }
+  }
+}
+```
+
+The server merges the settings into the packaged file in memory. The ZIP and its digest do not change. The settings win over the packaged file, and the environment variable wins over `server.connect.settings`. A list replaces the whole list, and `null` keeps the packaged value. An empty text turns off an address or an image that the build has, such as `connect.sentry.dsn`. **The served file is public.** Never put a secret in it.
+
+| A deployment can change | The build decides |
+| --- | --- |
+| `connect.app.logLevel`, `cookieBanner`, `offline` | `connect.app.basePath`, `studioMode`, `workflowsEnabled` |
+| `connect.branding.appName` and `icon`, `connect.home`, `connect.ai` | `connect.branding.favicon` and `loader`, `connect.pwa` |
+| `connect.drives` | Local drives in `connect.drives.defaultDrives`, `rustLocalDrives` |
+| `connect.renown`, `connect.sentry`, `connect.openPanel` | `rustRenown` |
+| `connect.instance.remoteBackends`, `collections`, `router` | The rest of `connect.instance`, such as the namespace, the mode and the storage |
+| | `connect.reactor`, `connect.packages`, `packages`, `packageRegistryUrl` |
+
+The server does not start when a setting is not in the first column or has the wrong type, and the message names the key. A value that is equal to the packaged one is accepted. `offline` can be `true` only for a site that was built for offline use. An image must be an address or a data URI. A server without a site logs a warning and ignores the settings.
+
+- **The worker** reads the same settings when it starts. It uses `connect.renown.switchboardUrl` as the authority for accounts, which must then be an HTTPS address without a query, and it permits the servers of `connect.drives.defaultDrives` when `worker.mjs` has no `allowRemote` policy. The peers that receive the token of an account are always the ones in `rustRenown`. A changed setting reaches the worker after all tabs of the site are closed or reloaded.
+- **Offline**, a tab sees the settings that it last loaded from the server. The service worker stores them when it installs and with each later visit.
+- `ph-rs host start` accepts the environment variable. A desktop app has no such settings.
 
 ## Replace a TypeScript site
 

@@ -44,11 +44,13 @@ function build(config, output = archive) {
 }
 
 let server;
-async function start(port = 0) {
+async function start(settings, port = 0) {
   const args = ["--host", "127.0.0.1", "--port", String(port), "--examples"];
   args.push("--data-dir", join(temp, "store"), "--connect", archive);
   const child = spawn("target/debug/ph-switchboard", args, {
-    env,
+    env: settings
+      ? { ...env, PH_CONNECT_CONFIG_JSON: JSON.stringify(settings) }
+      : env,
     stdio: ["ignore", "pipe", "inherit"],
   });
   server = { child, done: once(child, "close") };
@@ -263,8 +265,59 @@ try {
   page = await open("profile");
   await page.goto(route);
   await page.getByText("Label the second jar").first().waitFor();
+  await context.close();
   console.log(
     "PASS the site below /connect opened, reloaded a document address and worked without the server, also in a new browser process",
+  );
+
+  // The same archive with the settings of one deployment.
+  const deployed = {
+    connect: {
+      branding: { appName: "Harbor desk", icon: null },
+      app: { logLevel: "warn" },
+      drives: { sections: { local: { allowDelete: false } } },
+    },
+  };
+  await start(deployed, Number(new URL(origin).port));
+  const changed = await (await get("powerhouse.config.json")).json();
+  assert.equal(changed.connect.branding.appName, "Harbor desk");
+  assert.equal(changed.connect.app.logLevel, "warn");
+  // The rest stays, and null keeps the packaged value.
+  changed.connect.branding.appName = visible.connect.branding.appName;
+  delete changed.connect.app.logLevel;
+  delete changed.connect.drives.sections;
+  assert.deepEqual(changed, visible);
+  page = await open("second");
+  await page.goto(home);
+  await page.getByRole("heading", { name: "Create New Drive" }).waitFor();
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  // A browser can lose the copies of the visited pages. The one of the
+  // installation must have the settings of the deployment too.
+  await page.evaluate(() =>
+    Promise.all(["ph-runtime-config", "ph-shell"].map((c) => caches.delete(c))),
+  );
+  await context.close();
+  await stop();
+  page = await open("second");
+  await page.goto(home);
+  await page.getByRole("heading", { name: "Create New Drive" }).waitFor();
+  assert.deepEqual(
+    await page.evaluate(async () => {
+      const file = await (await fetch("powerhouse.config.json")).json();
+      return [file.connect.branding.appName, document.title.trim()];
+    }),
+    ["Harbor desk", "Harbor desk"],
+  );
+  for (const [key, connect] of Object.entries({
+    "connect.instance.namespace": { instance: { namespace: "other" } },
+    "connect.reactor.featureFlags.authGroups": {
+      reactor: { featureFlags: { authGroups: false } },
+    },
+  }))
+    await assert.rejects(start({ connect }), /Switchboard exited with 1/, key);
+  server = undefined;
+  console.log(
+    "PASS a deployment changed the settings of the same archive, also after a cold start without the server",
   );
 } finally {
   await context?.close();

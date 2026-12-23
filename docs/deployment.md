@@ -177,7 +177,7 @@ The compose file sets both sides of the connection. If you change one address, c
 - `PH_SWITCHBOARD_ORIGINS` of the server lists the address of Connect. Without it, the browser may not use the server.
 - `PH_SWITCHBOARD_PUBLIC_URL` is the address of the server that browsers use. The compose file also gives it to Connect as its first drive server, in `PH_CONNECT_CONFIG_JSON`.
 
-The Connect image of TypeScript runs the TypeScript worker in the browser. To serve Connect with the Rust worker from the server itself, build [a site](connect.md#deploy-or-replace-a-site), mount the ZIP file and set `PH_CONNECT_BUNDLE` and `PH_CONNECT_SHA256`.
+The Connect image of TypeScript runs the TypeScript worker in the browser. To serve Connect with the Rust worker from the server itself, build [a site](connect.md#deploy-or-replace-a-site), mount the ZIP file and set `PH_CONNECT_BUNDLE` and `PH_CONNECT_SHA256`. `PH_CONNECT_CONFIG_JSON` then belongs to the server and [changes the settings of the site](connect.md#change-the-settings-of-one-deployment).
 
 ## Collect metrics and errors
 

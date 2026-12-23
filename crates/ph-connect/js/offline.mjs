@@ -66,15 +66,9 @@ export async function offline({
   };
   // A reusable Workbox program keeps identifiers for the new application's
   // public resources. Esbuild substitutes values into the program as JSON.
-  const site = {
-    PH_SHELL_HTML: "index.html",
-    PH_SHELL_RUNTIME: "powerhouse.config.json",
-  };
   if (shell) {
     const code = readFileSync(join(shell, "workbox.js"), "utf8");
     const define = { PH_SHELL_CACHE: JSON.stringify(assets) };
-    for (const [name, path] of Object.entries(site))
-      define[name] = JSON.stringify(readFileSync(join(out, path), "utf8"));
     for (const [name, value] of Object.entries(settings))
       define["PH_SHELL_" + name] = JSON.stringify(value);
     const output = await transform(code, {
@@ -91,12 +85,9 @@ export async function offline({
   );
   // Connect's NetworkFirst strategy caches one entry per visited route.
   // A cold start can target a different route, or go offline before the
-  // activated worker ever sees a navigation or runtime config request.
-  // Keep a copy from this public build for those cache misses only.
-  const literal = (name) =>
-    capture
-      ? name
-      : JSON.stringify(readFileSync(join(out, site[name]), "utf8"));
+  // activated worker ever sees a navigation or runtime config request. The
+  // install stores what this server gives, because a deployment can have its
+  // own settings, and uses it for those cache misses only.
   const result = await build({
     external: ["node:*"],
     metafile: true,
@@ -112,6 +103,12 @@ export async function offline({
         import {setCatchHandler,registerRoute} from "workbox-routing";
         import {matchPrecache} from "workbox-precaching";
         const scope=new URL(self.registration.scope).pathname;
+        const kept=[scope,scope+"powerhouse.config.json"];
+        self.addEventListener("install",(event)=>event.waitUntil(
+          caches.open("ph-offline").then((cache)=>cache.addAll(
+            kept.map((url)=>new Request(url,{cache:"no-cache"}))))));
+        const keep=async(url)=>
+          await caches.match(url,{cacheName:"ph-offline",ignoreVary:true})??Response.error();
         registerRoute(({url})=>url.origin===self.location.origin&&url.pathname===scope+"dist/browser/document-models/index.js",
           async ({request})=>{
             const module=await matchPrecache(request.url);
@@ -123,9 +120,9 @@ export async function offline({
           if(request.method!=="GET"||origin!==self.location.origin)return Response.error();
           const path=pathname.startsWith(scope)?pathname.slice(scope.length):undefined;
           if(path==="powerhouse.config.json")
-            return new Response(${literal("PH_SHELL_RUNTIME")},{headers:{"Content-Type":"application/json"}});
+            return keep(kept[1]);
           if(request.mode==="navigate"&&path!==undefined&&/^(?:index\\.html|(?:d|settings)(?:\\/.*)?)?$/.test(path))
-            return new Response(${literal("PH_SHELL_HTML")},{headers:{"Content-Type":"text/html;charset=utf-8","X-Content-Type-Options":"nosniff","Referrer-Policy":"same-origin"}});
+            return keep(scope);
           return Response.error();
         });
       `,

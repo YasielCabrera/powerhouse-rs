@@ -19,6 +19,10 @@ fn boolean(read: Read<'_>, name: &str) -> Result<Option<bool>> {
 /// each one that is set, so a moved deployment never loses a choice silently.
 const IGNORED: &[(&[&str], &str)] = &[
     (
+        &["PH_CONNECT_BASE_PATH"],
+        "the base path of a Connect site is fixed when the site is built. Set connect.app.basePath in its powerhouse.config.json",
+    ),
+    (
         &[
             "DYNAMIC_MODEL_LOADING",
             "PH_PACKAGES",
