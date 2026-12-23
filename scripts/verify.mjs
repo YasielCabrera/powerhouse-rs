@@ -312,6 +312,7 @@ if (profiles.has("interop")) {
     "host-stop.mjs",
     "renown.mjs",
     "renown-directory.mjs",
+    "credential-move.mjs",
     "licensed.mjs",
     "mesh.mjs",
     "late-edit.mjs",
