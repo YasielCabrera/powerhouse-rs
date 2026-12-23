@@ -811,7 +811,11 @@ impl Installation {
         let workers = Supervisor::default();
         let priority = extensions::Priority::default();
         // Later packages can also have processors.
-        if !runners.is_empty() || config.approvals.exist() || !config.node.catalog.is_empty() {
+        if !runners.is_empty()
+            || config.approvals.exist()
+            || !config.node.catalog.is_empty()
+            || config.node.development.is_some()
+        {
             tasks.push(Arc::new(priority.clone()));
             runners = runners
                 .into_iter()
@@ -1101,6 +1105,11 @@ impl Attachments {
     }
 }
 impl Embedded {
+    /// Replace the package of `node.development` by the build with this
+    /// manifest, as [`packages::Packages::develop`] does.
+    pub async fn develop(&self, manifest: &std::path::Path) -> Result<bool> {
+        self.managed.develop(manifest).await
+    }
     pub fn plugin_names(&self) -> Vec<&str> {
         self.plugins.names()
     }

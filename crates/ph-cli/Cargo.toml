@@ -19,6 +19,8 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 indexmap = { version = "2", features = ["serde"] }
 url = "2"
+# It watches the source for `ph-rs dev`. Version 9 is only a few weeks old.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 tokio.workspace = true
 ph-runtime = { path = "../ph-runtime" }
 ph-sdk = { path = "../ph-sdk" }

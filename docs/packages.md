@@ -47,6 +47,24 @@ mutation { Packages { installPackage(name: "@team/boards") { package { name vers
 
 The command needs Node, npm and an SDK checkout with its npm dependencies. Editors are not included, because a server does not use them. [A test](../crates/ph-cli/tests/package_add.rs) runs the command against a local registry. The next sections do the same steps by hand.
 
+## Reload a package while you edit it
+
+```sh
+ph-rs dev --watch .
+```
+
+This starts the server of the current folder with the package in it, and replaces the package a few seconds after you save a file. The documents stay. Give the folder of the package after `--watch`. It needs its npm dependencies, and the conventional folders `document-models`, `subgraphs`, `processors` or `pieces`. The source is used, not a build in `dist`.
+
+- **A mistake** leaves the previous version running. The terminal shows the error with its file and line. The types are not checked, so run `tsc` for that.
+- **Many saved files** cause one build.
+- **A workflow piece or a lifecycle plugin** cannot be replaced in a running server. Then the server restarts at the same address, and the terminal says so. It also restarts for a model that stored documents need, for example after you rename its type. If the new version does not start as well as the old one, the old one starts again. With `--memory` a restart loses the documents.
+- **Only a loopback address** is possible. The command refuses another `server.host`, because it serves code that nobody approved.
+- Changes in `node_modules`, `target`, `ph-packages`, the data folder and names that start with a dot are ignored. Restart the command after you install dependencies.
+- The package must not also be an approved package of the same server.
+- An open editor in Connect does not reload.
+
+`ph-rs dev HOST --watch SOURCE` does the same for a [host](desktop.md#open-connect-in-a-desktop-window) with a window, which stays open.
+
 ## Locate and pin a published package
 
 `ph-rs registry` resolves a project registry, `PH_REGISTRY_URL` or an explicit `--registry URL`. The following example uses a project-specific release stream. Replace the example origin and package names before running it. For a public registry omit `--token-env`. The flag takes the name of a variable that contains a registry token.

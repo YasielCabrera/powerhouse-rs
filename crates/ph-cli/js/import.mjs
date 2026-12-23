@@ -19,6 +19,12 @@ import {
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
+// The code of this script says nothing about a mistake in a package.
+class SourceError extends Error {}
+process.on("uncaughtException", (error) => {
+  console.error(error instanceof SourceError ? error.message : error);
+  process.exit(1);
+});
 const request = JSON.parse(readFileSync(0, "utf8"));
 const { source, dir, sdk, recipe } = request;
 const project = createRequire(join(process.cwd(), "package.json"));
@@ -129,9 +135,15 @@ function choose(
     entryPoint(pkg.exports?.["."] ?? pkg.exports, web) ??
     pkg.module ??
     pkg.main;
+  const sources = part
+    ? [part + "/index.ts", part + "/index.tsx", part + "/index.js"]
+    : [];
   const candidates = explicit
     ? [explicit]
     : [
+        // Somebody edits the source. A build of it can be old.
+        ...(request.development ? sources : []),
+        ...(request.development && !dedicated ? ["index.ts"] : []),
         part && entryPoint(pkg.exports?.["./" + part], web),
         ...(kind === "web-tools"
           ? [
@@ -177,6 +189,20 @@ function choose(
   }
   if (!dedicated) throw Error("Cannot find " + kind + " entrypoint in " + root);
 }
+// A package can import itself by its name. Its exports can name a build.
+function ownSource(build) {
+  build.onResolve({ filter: /^[^./]/ }, ({ path }) => {
+    if (!pkg.name || (path !== pkg.name && !path.startsWith(pkg.name + "/")))
+      return;
+    const name = path.slice(pkg.name.length + 1);
+    const names = name ? ["", "/index"].map((end) => name + end) : ["index"];
+    for (const start of names)
+      for (const end of ["", ".ts", ".tsx", ".js", ".mjs"]) {
+        const own = join(root, start + end);
+        if (file(own)) return { path: own };
+      }
+  });
+}
 const modules = new Map();
 const externals = new Set();
 function bundleOnce(entry, name) {
@@ -198,9 +224,18 @@ function bundleOnce(entry, name) {
       jsx: "automatic",
       logLevel: "silent",
       legalComments: "inline",
+      ...(request.development && {
+        // Errors name the source file, and imports of the own name use it.
+        sourcemap: "inline",
+        plugins: [{ name: "own-source", setup: ownSource }],
+      }),
     })
     .catch((error) => {
-      throw Error(error.errors?.map((e) => e.text).join("\n") ?? error.message);
+      const place = ({ location: at }) =>
+        at ? `${join(root, at.file)}:${at.line}:${at.column + 1}: ` : "";
+      throw new SourceError(
+        error.errors?.map((e) => place(e) + e.text).join("\n") ?? error.message,
+      );
     });
 }
 // The bundler gives a CommonJS module a default export only. Published

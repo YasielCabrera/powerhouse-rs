@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -83,6 +83,14 @@ pub struct Available {
     pub installed: bool,
 }
 
+/// A package whose source changes while the server runs. The server can
+/// replace it, and never records it as an installation of the operator.
+#[derive(Clone, Debug)]
+pub struct Development {
+    pub name: String,
+    pub manifest: PathBuf,
+}
+
 /// Stored documents, waiting work or another package need what a change takes
 /// away. A server that starts with the change can open them again.
 #[derive(Debug)]
@@ -125,6 +133,7 @@ pub struct PackageManager {
     allowed: Arc<RwLock<Sources>>,
     /// Packages that were approved for the next start since this one.
     waiting: Arc<RwLock<BTreeSet<String>>>,
+    development: Option<String>,
     current: Arc<RwLock<State>>,
     loader: PackageLoader,
     gate: Arc<Mutex<()>>,
@@ -264,6 +273,7 @@ impl PackageManager {
             .transpose()?
             .unwrap_or_default();
         let approved = cfg.catalog.clone();
+        let development = cfg.development.as_ref().map(|d| d.name.clone());
         let factory = loader.clone();
         let (allowed, catalog, records, changed) = tokio::task::spawn_blocking(move || {
             let fixed = catalog.packages.iter().map(|p| p.name.clone()).collect();
@@ -291,6 +301,7 @@ impl PackageManager {
             Self {
                 allowed: Arc::new(RwLock::new(allowed)),
                 waiting: Default::default(),
+                development,
                 current: Arc::new(RwLock::new(state)),
                 loader,
                 gate: Default::default(),
@@ -346,7 +357,7 @@ impl PackageManager {
     /// Whether the package can change while the server runs. The others are
     /// a part of its start.
     pub fn replaceable(&self, name: &str) -> bool {
-        self.get(name).is_some_and(|p| p.managed)
+        self.development.as_deref() == Some(name) || self.get(name).is_some_and(|p| p.managed)
     }
     /// Take over what the operator approved since the start. Nothing changes
     /// if one of the manifests is not valid, and no package changes by itself.
@@ -430,6 +441,33 @@ impl PackageManager {
             ))
         );
         self.stage(guard, reactor, info, None).await
+    }
+    /// Replace the package that is under development by a new build. None if
+    /// the build is the one that runs.
+    pub async fn develop(
+        &self,
+        reactor: &Reactor,
+        manifest: &Path,
+    ) -> Result<Option<PackageChange>> {
+        let guard = self.gate.clone().lock_owned().await;
+        let manifest = manifest.to_owned();
+        let package = tokio::task::spawn_blocking(move || verify(&manifest)).await??;
+        let name = self.development.as_ref();
+        ensure!(
+            name == Some(&package.name),
+            "{} is not the package under development",
+            package.name
+        );
+        let info = Installed::entry(&package, None)?;
+        if self
+            .get(&package.name)
+            .is_some_and(|p| p.digest == info.digest)
+        {
+            return Ok(None);
+        }
+        self.stage(guard, reactor, info, Some(Arc::new(package)))
+            .await
+            .map(Some)
     }
     /// Prepare the registry in which `new` takes the place of the package with
     /// this name. Without `new` the package leaves.

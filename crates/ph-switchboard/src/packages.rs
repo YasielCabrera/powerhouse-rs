@@ -7,6 +7,7 @@ use ph_wire::Fault;
 use runtime::{Approval, Approved, PackageChange, PackageManager};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -404,6 +405,21 @@ impl Packages {
             state.manager.reload(approved).await
         });
         Ok(json!(approved.await.map_err(explained)?))
+    }
+    /// Serve a new build of the package under development. False if it is the
+    /// one that runs. After an error the previous build still runs.
+    pub async fn develop(&self, manifest: &Path) -> Result<bool> {
+        let (packages, manifest) = (self.clone(), manifest.to_owned());
+        let changed = self.exclusive(async move {
+            packages.open()?;
+            let reactor = &packages.0.reactor;
+            let Some(change) = packages.manager().develop(reactor, &manifest).await? else {
+                return Ok(false);
+            };
+            packages.apply(change, || packages.open()).await?;
+            Ok(true)
+        });
+        changed.await
     }
     /// Start the new package, publish its routes with the commit, and stop the
     /// old one after that. An error leaves everything as it was.

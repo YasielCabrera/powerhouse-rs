@@ -16,7 +16,8 @@ mod rotation;
 mod storage;
 use anyhow::{Context, Result, ensure};
 pub use management::{
-    Approval, Approved, Available, Installed, PackageChange, PackageInUse, PackageManager,
+    Approval, Approved, Available, Development, Installed, PackageChange, PackageInUse,
+    PackageManager,
 };
 pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachments::{self as attachments, TransferMode};
@@ -77,6 +78,9 @@ pub struct Config {
     pub packages: Vec<PathBuf>,
     /// Optional, operator-approved manifests that are available on demand.
     pub catalog: Vec<Approved>,
+    /// Loaded like `packages`, and replaceable while the server runs.
+    #[serde(skip)]
+    pub development: Option<Development>,
     /// Refuse to start when stored documents need a model that is missing, or
     /// that changed in a way that can change stored results.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -131,6 +135,7 @@ impl Default for Config {
             document_drive: false,
             packages: vec![],
             catalog: vec![],
+            development: None,
             strict_models: false,
             actor: None,
             app_name: "Powerhouse".into(),
