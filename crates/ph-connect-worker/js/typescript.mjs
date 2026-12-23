@@ -91,7 +91,10 @@ export class TypescriptStore {
           return host.call("network", method, args);
         },
         remotes: host.network.list(),
-        connect: (...args) => host.serial(() => host.network.op("add", args)),
+        connect: async (...args) =>
+          host.network.begin(
+            await host.serial(() => host.network.op("add", args)),
+          ),
         progress: (done, total) =>
           host.broadcast({ k: "ph-copy", done, total }),
       });

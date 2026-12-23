@@ -21,6 +21,18 @@ extern "C" {
     #[wasm_bindgen(js_namespace = console)]
     fn warn(message: &str);
 }
+/// An error with the answer of the server that caused it, if there was one.
+fn failure(e: &anyhow::Error) -> JsValue {
+    let value = error(format!("{e:#}"));
+    if let Some(refused) = e.downcast_ref::<ph_sync_graphql::Refused>() {
+        let set = |key: &str, to: JsValue| js_sys::Reflect::set(&value, &key.into(), &to).is_ok();
+        set("status", refused.status.into());
+        if let Some(code) = &refused.code {
+            set("code", code.into());
+        }
+    }
+    value
+}
 fn invoke(host: u32, request: Value) -> ph_model::Result<Value> {
     let reply =
         call_guest(host, &request.to_string()).map_err(|e| ModelError::Host(format!("{e:?}")))?;
@@ -387,9 +399,7 @@ impl WorkerReactor {
         if session != "network" && !method.starts_with("internal.") {
             self.service.processors.priority.request(start.elapsed());
         }
-        result
-            .map(|v| v.to_string())
-            .map_err(|e| error(format!("{e:#}")))
+        result.map(|v| v.to_string()).map_err(|e| failure(&e))
     }
     /// Only the owning worker sees the database adapter and network callback.
     pub async fn transfer(

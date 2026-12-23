@@ -168,6 +168,46 @@ try {
   await rename(hub, drive, "Harbor north");
   await page.getByText("Harbor north").first().waitFor();
   console.log("PASS a permitted second server sent its drive and a change");
+
+  // The hub starts to protect the drive while it is open.
+  await page.getByText("Harbor north").first().click();
+  await page.waitForURL("**/d/**");
+  await hub.stop();
+  hub = await serve("hub", {
+    port: hub.port,
+    variables: {
+      ...access,
+      AUTH_ENABLED: "true",
+      DOCUMENT_PERMISSIONS_ENABLED: "true",
+      DEFAULT_PROTECTION: "true",
+    },
+  });
+  const login = () =>
+    page.getByRole("heading", { name: "Log in to access this drive" });
+  await login().waitFor({ timeout: 60000 });
+  await close();
+  page = await open(host.url);
+  await home(page).waitFor();
+  // Discovery hides a protected drive, so an application adds it directly.
+  const refusal = await page.evaluate(
+    ([id, url]) => {
+      const { syncModule } = window.ph.reactorClientModule.reactorModule;
+      const driveId = { driveId: id, branch: "main", key: "drive.main." + id };
+      const config = { type: "gql", parameters: { url } };
+      return syncModule.syncManager.add("private", driveId, config).then(
+        () => "added",
+        (error) => error.message,
+      );
+    },
+    [drive, hub.url + "/graphql/r"],
+  );
+  assert.match(refusal, /^RemoteAccessError: .*Forbidden/);
+  await login().waitFor();
+  await close();
+  await hub.stop();
+  console.log(
+    "PASS a drive without access shows the sign-in page, for an open drive and for a new one",
+  );
 } finally {
   await close();
   for (const server of [...servers]) await server.stop();

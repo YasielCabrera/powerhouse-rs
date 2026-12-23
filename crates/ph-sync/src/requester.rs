@@ -146,6 +146,15 @@ impl SyncManager {
         Ok(requested)
     }
 
+    /// Announce this side to the peer, which refuses it here when it has no
+    /// access. Nothing is exchanged yet.
+    pub async fn greet(&self, remote: &Remote, transport: &dyn Transport) -> Result<()> {
+        let _guard = self.lock(&Role::Request.key(&remote.id)).await;
+        let mut ch = self.register_unlocked(remote, transport.source()).await?;
+        self.handshake(&mut ch, remote, transport, false).await?;
+        Ok(())
+    }
+
     async fn handshake(
         &self,
         ch: &mut Channel,

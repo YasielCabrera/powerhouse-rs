@@ -198,6 +198,10 @@ An origin has a scheme, a host and a port, and no path. `["*"]` permits all serv
 
 The default is strict to protect the account of the user. A token of Connect names no server that it is for, so a server that gets it can use it at another server until it expires. For the same reason the worker sends a token only to the [peers in `rustRenown`](#bind-an-account-and-trusted-peers), and a signed-in user can sync only with these peers. That list is fixed when the site is built, and `allowedOrigins` does not extend it. **The rule covers the worker, not the page.** Before the worker gets a new drive, Connect looks up its address and sends the token of a signed-in user with that request. Do not enter an address that you do not trust.
 
+### When a server refuses a drive
+
+When a server refuses a new drive, Connect asks a user without access to sign in, and shows the reason of any other refusal. The drive is then not added, so add it again after the sign-in. Connect does this itself for the drives in `defaultDrives`. A server that does not answer within 5 seconds does not hold up the user: the drive is added, and its documents arrive when the server is back. A drive that a server refuses later has the sync state `error`, and Connect shows its sign-in page for it.
+
 ## Bind an account and trusted peers
 
 A worker with a Renown session can use the same application signing key for the page and Reactor. In the project's public settings, merge the `renown` entry into `connect` and place `rustRenown` at the top level. Keep the placeholder literal. The authority and peers can also use explicit HTTPS origins.

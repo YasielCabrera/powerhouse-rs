@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Network } from "../js/network.mjs";
-import { ReactorHost } from "../js/host.mjs";
+import { Connection, ReactorHost } from "../js/host.mjs";
 import { remotePolicy } from "../js/origins.mjs";
 for (const fail of [false, true]) {
   test(
@@ -429,4 +429,125 @@ test("a site syncs with its own server and the ones of its settings", () => {
   assert.throws(() => may({}, "http://site.example/graphql/r"), /RemoteDenied/);
   const drives = { allowedOrigins: ["*"] };
   assert(may({ connect: { drives } }, "http://any.example/graphql/r"));
+});
+
+// The worker with a scripted server. `answer` gets the method of each request.
+function connected(t, answer, options = {}, saved = []) {
+  const host = new ReactorHost(options);
+  t.after(() => host.network.stop());
+  let remotes = JSON.stringify(saved);
+  const sent = [];
+  host.call = async (_, method, args) => {
+    if (!/^sync\.(greet|exchange)$/.test(method)) return {};
+    sent.push(method.slice(5));
+    return (await answer(method.slice(5), args[0])) ?? {};
+  };
+  host.journal = {
+    settings: async () => remotes,
+    db: { query: async (_, [body]) => (remotes = body) },
+  };
+  const add = (name, more) => {
+    const { url = "https://hub.example/graphql/r", options } = more ?? {};
+    const args = [name, "drive.main.shelf", { parameters: { url } }];
+    return new Promise((resolve, reject) => {
+      const port = Object.assign(new EventTarget(), {
+        postMessage({ k, value, error }) {
+          if (k === "res") resolve(value);
+          else if (k === "err") reject(Error(error.message));
+        },
+        start() {},
+      });
+      const connection = new Connection(host, port);
+      connection.ready = true;
+      const id = crypto.randomUUID();
+      args.push(null, options);
+      connection.message({ k: "sync-op", id, method: "add", args });
+    });
+  };
+  const { network } = host;
+  return { host, network, sent, add, stored: () => JSON.parse(remotes) };
+}
+const answered = (status, code, text = "no") =>
+  Object.assign(Error(code ? `${code}: ${text}` : text), { status, code });
+
+test("only a refused account asks the user to sign in", async (t) => {
+  for (const [error, state, requiresAuth] of [
+    [answered(200, "FORBIDDEN", "Forbidden: insufficient …"), "error", true],
+    [answered(200, "UNAUTHENTICATED"), "error", true],
+    [answered(401), "error", true],
+    [answered(403), "error", true],
+    [answered(401, "AuthTimestampNotMonotonic"), "error", true],
+    [answered(200, "AuthTimestampNotMonotonic"), "error", false],
+    [answered(404), "error", false],
+    [answered(502), "disconnected", false],
+    [answered(429), "disconnected", false],
+    [Error("browser peer request failed: authority"), "disconnected", false],
+  ]) {
+    const { network, host } = connected(t, () => Promise.reject(error), {
+      autoSync: false,
+    });
+    const id = "hub";
+    const collectionId = "drive.main.shelf";
+    const entry = { name: id, id, collectionId, url: "https://hub.example/" };
+    network.entries.set(id, { ...entry, state: { failureCount: 0 } });
+    await assert.rejects(network.op("triggerPull", [id]));
+    const [{ connectionState }] = network.list();
+    assert.equal(connectionState.state, state, error.message);
+    assert.equal(connectionState.requiresAuth, requiresAuth, error.message);
+    assert.equal(host.accepted.size, 0);
+  }
+});
+
+test("a new remote reports a refusal and leaves nothing behind", async (t) => {
+  let error = answered(200, "FORBIDDEN", "Forbidden: insufficient permissions");
+  const answer = () => (error ? Promise.reject(error) : {});
+  const { network, add, sent, stored } = connected(t, answer);
+  await assert.rejects(add("private"), {
+    message:
+      "RemoteAccessError: https://hub.example refused this drive (Forbidden: insufficient permissions)",
+  });
+  assert.deepEqual(network.list(), []);
+  assert.deepEqual(stored(), []);
+  error = answered(404, undefined, "GraphQL HTTP 404 Not Found");
+  const other = { url: "https://hub.example/other" };
+  await assert.rejects(
+    add("lost", other),
+    /^Error: RemoteRefusedError: https:\/\/hub\.example refused .*404/,
+  );
+  assert.deepEqual(stored(), []);
+
+  // The user signed in and adds the drive again.
+  error = undefined;
+  sent.length = 0;
+  await add("mine");
+  await Promise.all(network.active.values());
+  assert.deepEqual(sent, ["greet", "exchange"]);
+  assert.deepEqual(
+    stored().map(({ name }) => name),
+    ["mine"],
+  );
+});
+
+test("a server that is away holds up neither a new remote nor other calls", async (t) => {
+  const gate = Promise.withResolvers();
+  const { network, host, add, sent } = connected(t, (method) =>
+    method === "greet" ? gate.promise : {},
+  );
+  const setTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (run, ms, ...args) =>
+    setTimer(run, ms === 5000 ? 20 : ms, ...args),
+  );
+  network.schedule();
+  const adding = add("away");
+  while (!network.active.size) await new Promise((r) => setTimer(r, 1));
+  // A queued call does not wait for the answer.
+  await host.serial(async () => {});
+  assert.equal(network.active.size, 1);
+  await adding;
+  assert.equal(network.list().length, 1);
+  // The first exchange starts at once when the slow answer comes.
+  network.host.options.interval = 3_600_000;
+  gate.resolve();
+  while (sent.length < 2) await new Promise((r) => setTimer(r, 5));
+  assert.deepEqual(sent, ["greet", "exchange"]);
 });

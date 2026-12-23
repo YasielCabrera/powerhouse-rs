@@ -732,7 +732,16 @@ async fn refused_calls_tell_a_peer_that_access_is_missing() -> Result<()> {
     let text = "Forbidden: insufficient permissions to read this document";
     assert_eq!(fault.detail(), Some(text));
 
+    let error = a.greet(&remote, &server(false).peer(user())).await;
+    assert_eq!(
+        ph_sdk::Fault::of(&error.unwrap_err()).unwrap().name(),
+        "FORBIDDEN"
+    );
+
+    // The first call only announces the client.
     let open = server(true);
+    a.greet(&remote, &open.peer(user())).await?;
+    assert!(client.read().get(&hub.key()).await?.is_none());
     a.sync(&remote, &open.peer(user()), TIME).await?;
     let drive = client.drive(&hub.key());
     drive.create(ph_examples::SPRINT, "Mine", None).await?;

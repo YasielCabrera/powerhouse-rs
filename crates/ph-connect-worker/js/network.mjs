@@ -11,6 +11,18 @@ const empty = () => ({
   receivingPages: false,
   requiresAuth: false,
 });
+// How long a new remote waits for the first answer of its server.
+const WELCOME_MS = 5000;
+// Wasm adds the status and the GraphQL code of an answer to its error.
+const needsAccount = ({ status, code }) =>
+  [401, 403].includes(status) ||
+  ["FORBIDDEN", "UNAUTHENTICATED"].includes(code);
+// The server decided about this request. A server that is busy or behind a
+// failing proxy did not.
+const refuses = ({ status, code }) =>
+  status !== undefined &&
+  (code !== undefined ||
+    (status >= 400 && status < 500 && ![408, 429].includes(status)));
 // The event number and the shape are those of TypeScript.
 const statusEvent = (documentId, status) => ({
   k: "bus-event",
@@ -247,7 +259,37 @@ export class Network {
     check();
     return token;
   }
-  async exchange(entry, fresh = false) {
+  begin(entry) {
+    if (this.host.options.autoSync !== false)
+      this.exchange(entry).catch(() => {});
+  }
+  // Reports the refusal of a new remote to its caller, and drops the remote. A
+  // server that is away keeps it, and does not hold up the caller for long.
+  async welcome(entry) {
+    if (this.host.options.autoSync === false) return;
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, WELCOME_MS);
+    });
+    try {
+      await Promise.race([this.exchange(entry, false, true), late]);
+    } catch (error) {
+      if (!refuses(error) || this.entries.get(entry.name) !== entry) return;
+      await this.host.serial(async () => {
+        if (this.entries.get(entry.name) === entry)
+          await this.op("remove", [entry.name]);
+      });
+      const reason = error.message.replace(error.code + ": ", "");
+      throw Error(
+        `${needsAccount(error) ? "RemoteAccessError" : "RemoteRefusedError"}: ${new URL(entry.url).origin} refused this drive (${reason})`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    this.begin(entry);
+  }
+  // The first exchange only announces the remote, so its answer comes fast.
+  async exchange(entry, fresh = false, first = false) {
     this.host.authorize();
     if (entry.local) return this.ports.request(entry);
     const check = this.guard(entry);
@@ -264,14 +306,16 @@ export class Network {
       try {
         const token = await this.credential(entry, check);
         check();
-        const result = await this.host.call("network", "sync.exchange", [
-          entry,
-          token,
-          this.reopened.has(entry),
-        ]);
-        this.reopened.delete(entry);
+        const result = await this.host.call(
+          "network",
+          first ? "sync.greet" : "sync.exchange",
+          [entry, token, this.reopened.has(entry)],
+        );
         entry.peer = (await this.inspect(entry)).peer;
-        await this.files.exchange(entry, !!token);
+        if (!first) {
+          this.reopened.delete(entry);
+          await this.files.exchange(entry, !!token);
+        }
         Object.assign(state, {
           state: "connected",
           lastSuccessUtcMs: Date.now(),
@@ -281,10 +325,10 @@ export class Network {
         return result;
       } catch (error) {
         Object.assign(state, {
-          state: "disconnected",
+          state: refuses(error) ? "error" : "disconnected",
           lastFailureUtcMs: Date.now(),
           failureCount: state.failureCount + 1,
-          requiresAuth: /auth|401|identity/i.test(error.message),
+          requiresAuth: needsAccount(error),
         });
         throw error;
       } finally {
@@ -363,9 +407,7 @@ export class Network {
           this.entries.delete(name);
           throw error;
         }
-        if (this.host.options.autoSync !== false)
-          this.exchange(entry).catch(() => {});
-        return;
+        return entry;
       }
       case "remove": {
         const entry = this.lookup(args[0]);
