@@ -567,10 +567,9 @@ async fn execute(options: Options) -> Result<()> {
             connect_sha256,
         } => {
             if let Some(bundle) = connect {
-                settings.server.connect = Some(ph_switchboard::Connect {
-                    bundle: bundle.clone(),
-                    sha256: connect_sha256.clone(),
-                });
+                settings
+                    .server
+                    .select_site(bundle.clone(), connect_sha256.clone());
             }
             if let Some(port) = port {
                 settings.server.port = *port;

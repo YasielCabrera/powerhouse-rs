@@ -186,11 +186,19 @@ async function syncJourney() {
     readFileSync("examples/field-notes/powerhouse.config.json"),
   );
   const link = origin + "/d/" + drive;
-  config.connect.drives.defaultDrives = [{ url: "${origin}/d/" + drive }];
+  // The archive has the addresses of another deployment. This server replaces
+  // them, and the page and the worker use the new ones.
+  config.connect.drives.defaultDrives = [];
   config.connect.renown = {
-    url: "${origin}",
-    switchboardUrl: "${origin}/graphql/renown",
+    url: "https://build.invalid",
+    switchboardUrl: "https://build.invalid/graphql",
   };
+  env.PH_CONNECT_CONFIG_JSON = JSON.stringify({
+    connect: {
+      drives: { defaultDrives: [{ url: "${origin}/d/" + drive }] },
+      renown: { url: "${origin}", switchboardUrl: "${origin}/graphql/renown" },
+    },
+  });
   config.rustRenown = { offlineSeconds: 3600 };
   config.switchboard = { dataDir: "server-private" };
   writeFileSync(settings, JSON.stringify(config));

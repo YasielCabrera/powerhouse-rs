@@ -237,14 +237,29 @@ impl Run {
                 );
                 cfg.server.host = Ipv4Addr::LOCALHOST.into();
             }
-            cfg.server.connect = site.as_ref().map(|(path, bundle)| Connect {
-                bundle: path.clone(),
-                sha256: Some(bundle.inventory.sha256.clone()),
-            });
+            match &site {
+                Some((path, bundle)) => cfg
+                    .server
+                    .select_site(path.clone(), Some(bundle.inventory.sha256.clone())),
+                None => cfg.server.connect = None,
+            }
             options.override_config(&mut cfg)?;
             Some(Builder::new(cfg))
         } else {
             None
+        };
+        // A host with only a site serves it without Switchboard.
+        let alone = match &site {
+            Some((path, found)) if app.is_none() => {
+                let mut connect = Connect {
+                    bundle: path.clone(),
+                    sha256: Some(found.inventory.sha256.clone()),
+                    ..Default::default()
+                };
+                connect.environment(&ph_switchboard::dotenv::variable)?;
+                Some(connect.open()?)
+            }
+            _ => None,
         };
         let inventory = site.as_ref().map(|(_, site)| site.inventory.clone());
         let base = site.as_ref().map(|(_, site)| site.base().to_owned());
@@ -271,7 +286,7 @@ impl Run {
             let result = serve(lease, &export, base, &deployment, &server, window, signal).await;
             return result.and(server.stop().await);
         }
-        let (_, site) = site.context("empty host")?;
+        let site = alone.context("empty host")?;
         let port = self
             .port
             .or_else(|| {
@@ -281,14 +296,14 @@ impl Run {
             })
             .unwrap_or(3000);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let connect = site.base().to_owned();
+        let home = site.base().to_owned();
         let router = ph_connect::mount(Default::default(), site);
         let server = ph_api::serve_router(router, address).await?;
         let origin = format!("http://{}", server.address);
         let result=async {
-            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin,&connect)),window.is_some())?;
+            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin,&home)),window.is_some())?;
             ready(json!({"url":origin,"record":record,"connect":inventory,"notices":deployment.notices}))?;
-            wait(lease,&origin,window.as_ref(),None,shutdown_signal()).await
+            wait(lease,&format!("{origin}{home}"),window.as_ref(),None,shutdown_signal()).await
         }.await;
         result.and(server.stop().await)
     }
@@ -319,10 +334,11 @@ async fn serve(
         .as_ref()
         .context("missing Switchboard")?
         .live_outputs(&origin, &server.app.runtime.drives.ids)?;
+    let page = format!("{origin}{}", base.as_deref().unwrap_or("/"));
     let browser = base.map(|base| connect_outputs(&origin, &base));
     let record = lease.publish_host(export, Some(&outputs), browser.as_ref(), window.is_some())?;
     ready(
         json!({"url":origin,"record":record,"status":server.app.status(),"notices":deployment.notices}),
     )?;
-    wait(lease, &origin, window, Some(server.lost()), signal).await
+    wait(lease, &page, window, Some(server.lost()), signal).await
 }

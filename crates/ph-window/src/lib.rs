@@ -37,10 +37,7 @@ impl Service {
             );
             config.server.host = host;
             config.server.port = port;
-            config.server.connect = Some(ph_switchboard::Connect {
-                bundle: path,
-                sha256: digest,
-            });
+            config.server.select_site(path, digest);
             config.node.data_dir = node.data_dir.join("switchboard");
             config.node.examples &= node.examples;
             config.node.node_binary = node.node_binary.clone();

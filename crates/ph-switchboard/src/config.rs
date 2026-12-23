@@ -166,7 +166,9 @@ impl ConfigFile {
             .context("missing config parent")?
             .to_owned();
         config.node.resolve_paths(&base);
-        if let Some(site) = &mut config.server.connect {
+        if let Some(site) = &mut config.server.connect
+            && !site.bundle.as_os_str().is_empty()
+        {
             site.bundle = base.join(&site.bundle);
         }
         if let Some(oauth) = &mut config.workflow_oauth {
@@ -256,6 +258,25 @@ impl Default for ServerConfig {
     }
 }
 impl ServerConfig {
+    /// Choose the site. The settings of the deployment stay.
+    pub fn select_site(&mut self, bundle: PathBuf, sha256: Option<String>) {
+        let connect = self.connect.get_or_insert_default();
+        connect.bundle = bundle;
+        connect.sha256 = sha256;
+    }
+
+    /// The site to serve. An environment that this server shares with a
+    /// Connect container has settings for it and no site.
+    pub(crate) fn site(&self) -> Option<Connect> {
+        let site = self.connect.clone()?;
+        if site.bundle.as_os_str().is_empty() {
+            tracing::warn!(
+                "this server has settings for a Connect site and no site. Set server.connect.bundle, PH_CONNECT_BUNDLE or --connect to serve one"
+            );
+            return None;
+        }
+        Some(site)
+    }
     /// The time for a part of a request that has a better answer than the
     /// timeout of the whole request.
     pub(crate) fn answer_time(&self) -> Duration {
@@ -263,11 +284,43 @@ impl ServerConfig {
         (request * 9 / 10).max(request.saturating_sub(Duration::from_secs(1)))
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connect {
+    /// The ZIP of the site. The command line or the environment can name it
+    /// for the other settings.
     pub bundle: PathBuf,
     pub sha256: Option<String>,
+    /// Changes to the public `powerhouse.config.json` of the site for this
+    /// deployment, in the shape of the whole file.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub settings: Value,
+}
+impl Connect {
+    const SETTINGS: &str = "PH_CONNECT_CONFIG_JSON";
+    /// Add the settings of the environment to the ones of the file.
+    pub fn environment(&mut self, read: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(text) = read(Self::SETTINGS) {
+            let settings: Value = serde_json::from_str(&text)
+                .with_context(|| format!("{} is not valid JSON", Self::SETTINGS))?;
+            ensure!(
+                settings.is_object(),
+                "{} must be a JSON object",
+                Self::SETTINGS
+            );
+            ph_connect::merge(&mut self.settings, &settings);
+        }
+        Ok(())
+    }
+    /// Read the site and apply the settings of this deployment.
+    pub fn open(&self) -> Result<ph_connect::Bundle> {
+        let site = ph_connect::Bundle::open(&self.bundle, self.sha256.as_deref())?;
+        if self.settings.is_null() {
+            return Ok(site);
+        }
+        site.with_settings(&self.settings)
+            .with_context(|| format!("server.connect.settings or {}", Self::SETTINGS))
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -807,10 +860,14 @@ impl Config {
             self.node.postgres_env = Some(name.into());
         }
         if let Some(path) = read("PH_CONNECT_BUNDLE") {
-            self.server.connect = Some(Connect {
-                bundle: path.into(),
-                sha256: read("PH_CONNECT_SHA256"),
-            });
+            self.server
+                .select_site(path.into(), read("PH_CONNECT_SHA256"));
+        }
+        if read(Connect::SETTINGS).is_some() {
+            self.server
+                .connect
+                .get_or_insert_default()
+                .environment(read)?;
         }
         if let Some(value) = read("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS") {
             self.attachments.download_ttl_seconds = value.parse()?;
@@ -957,10 +1014,8 @@ impl Options {
             cfg.attachments.enabled = false;
         }
         if let Some(path) = &self.connect {
-            cfg.server.connect = Some(Connect {
-                bundle: path.clone(),
-                sha256: self.connect_sha256.clone(),
-            });
+            cfg.server
+                .select_site(path.clone(), self.connect_sha256.clone());
         }
         cfg.node.rebuild |= self.rebuild;
         cfg.authorization.confirm_open |= self.confirm_open;

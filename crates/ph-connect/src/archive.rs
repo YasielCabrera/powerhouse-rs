@@ -148,10 +148,31 @@ pub struct Inventory {
     pub files: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Asset {
     pub(crate) bytes: Bytes,
     pub(crate) mime: String,
     pub(crate) etag: ETag,
+}
+impl Asset {
+    fn new(name: &str, bytes: Vec<u8>) -> Result<Self> {
+        let etag = format!(r#"W/"{}""#, digest(&bytes))
+            .parse()
+            .context("invalid etag")?;
+        let mime = match name.rsplit('.').next() {
+            Some("mjs" | "js") => "text/javascript".into(),
+            Some("wasm") => "application/wasm".into(),
+            Some("webmanifest") => "application/manifest+json".into(),
+            _ => mime_guess::from_path(name)
+                .first_or_octet_stream()
+                .to_string(),
+        };
+        Ok(Self {
+            bytes: bytes.into(),
+            etag,
+            mime,
+        })
+    }
 }
 #[derive(Clone)]
 pub struct Bundle {
@@ -162,6 +183,28 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// The same site with the settings of one deployment. The archive and its
+    /// digest do not change.
+    pub fn with_settings(mut self, settings: &serde_json::Value) -> Result<Self> {
+        let packaged = self
+            .configuration()
+            .context("this site has no powerhouse.config.json to change")?;
+        let config = crate::settings::apply(&packaged, settings)?;
+        ensure!(
+            config.pointer("/connect/app/offline") != Some(&true.into())
+                || packaged.pointer("/connect/app/offline") == Some(&true.into())
+                || self.contains("service-worker.js"),
+            "connect.app.offline needs a site that was built with it"
+        );
+        let mut files = BTreeMap::clone(&self.files);
+        files.insert(
+            CONFIG.into(),
+            Asset::new(CONFIG, serde_json::to_vec_pretty(&config)?)?,
+        );
+        self.files = Arc::new(files);
+        Ok(self)
+    }
+
     /// Compile-time binding to a specific loopback origin and sign-in mode.
     pub fn desktop_policy(&self) -> Option<serde_json::Value> {
         serde_json::from_slice(&self.files.get("desktop-host.json")?.bytes).ok()
@@ -259,28 +302,9 @@ pub(crate) fn read(
         f.by_ref().take(size + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == size, "unexpected Connect asset size");
         public_bytes += size;
-        let etag = format!(r#"W/"{}""#, digest(&bytes))
-            .parse::<ETag>()
-            .context("invalid etag")?;
-        let mime = match name.rsplit('.').next() {
-            Some("mjs" | "js") => "text/javascript".into(),
-            Some("wasm") => "application/wasm".into(),
-            Some("webmanifest") => "application/manifest+json".into(),
-            _ => mime_guess::from_path(&name)
-                .first_or_octet_stream()
-                .to_string(),
-        };
+        let asset = Asset::new(&name, bytes)?;
         ensure!(
-            files
-                .insert(
-                    name,
-                    Asset {
-                        bytes: bytes.into(),
-                        etag,
-                        mime
-                    }
-                )
-                .is_none(),
+            files.insert(name, asset).is_none(),
             "duplicate Connect asset"
         );
     }

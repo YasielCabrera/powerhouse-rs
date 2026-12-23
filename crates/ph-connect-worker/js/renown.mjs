@@ -1,5 +1,6 @@
-// Authority and peer endpoints are sealed into the worker build. RPC can
-// select an account but cannot choose who issues or receives its tokens.
+// The authority comes from the public settings of the site and the peers are
+// sealed into the worker build. RPC can select an account but cannot choose
+// who issues or receives its tokens.
 import { SwitchboardClient } from "@renown/sdk";
 
 function endpoint(url) {
