@@ -175,7 +175,8 @@ A restricted policy protects documents. It does not hide which software runs, be
 | The document models with their definitions | Yes | Yes | Yes | No |
 | Installed packages: name, version, document types, registry and time | Yes | Yes | Yes | No |
 | Version and Git commit, storage engine, number of sync channels, and defaults for new documents | Yes | Yes | Yes | No |
-| Whether workflows run, and the address and key that sign for them | Yes | Yes | Yes | No |
+| Whether workflows run | Yes | Yes | Yes | No |
+| The address and key that sign for workflows | No | No | No | No |
 | Credentials and profiles in the graph of `node.renownDirectory` | Yes | Yes | Yes | No |
 | Documents, their files, history, names, slugs and relationships | All | None | Only documents that their protection or a grant opens to everybody | None |
 | `/metrics` and `/operations` | Only on loopback | No | No | No |
@@ -272,7 +273,8 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `restore`, `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
 | `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
 | `models`, `inspect`, `bindings`, `cases` | The settings file and the model options |
-| `identity` | The settings file and `--data-dir` |
+| `identity` | The settings file and `--data-dir`. `identity rotate` also takes `--postgres-env` and `--hypercore` |
+| `workflow secrets rotate` | The settings file, `--data-dir`, `--postgres-env` and `--hypercore` |
 | `import-desktop` | The settings file, `--package`, `--examples` and `--no-examples`. The command chooses the database. See [Replace a TypeScript desktop app](desktop.md#replace-a-typescript-desktop-app) |
 | `connect build`, `host import` | `--package` |
 | `build`, `bundle` | `--package` and `--no-examples` |
@@ -297,7 +299,7 @@ A server combines these layers. Each layer wins over the layers above it in the 
 | Shell | Environment variables |
 | Command-line options | See `ph-switchboard --help` |
 
-This applies to `ph-switchboard`, and to `ph-rs serve`, `run`, `dev` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the values that a host file sets itself, such as the protocol and the storage, it also wins over `.env`, as in TypeScript. `ph-switchboard` and `ph-rs serve` also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
+This applies to `ph-switchboard`, and to `ph-rs serve`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the values that a host file sets itself, such as the protocol and the storage, it also wins over `.env`, as in TypeScript. `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
 
 Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
 
@@ -885,7 +887,7 @@ The service issues a short-lived upload destination for a staging object. It che
 | MCP | Configure `mcp`. The `/mcp` endpoint authenticates each request and follows the [host and origin rules](#addresses-browsers-and-proxies) of the server. If `mcp.allowedHosts` is set, `/mcp` answers only to those names, not even to `localhost`. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
 
-Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections.
+Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections. To change it, read [Replace a leaked key](#replace-a-leaked-key).
 
 ### Run the first workflow
 
@@ -1115,6 +1117,83 @@ mutation { inspectionRerunProcessor(processorId: "PROCESSOR", fromOrdinal: 0, cl
 `clear: true` first calls the `clear()` of the processor. It is refused if a selected processor has no `clear()`.
 
 **Replay once after an upgrade.** In earlier builds, package processors on a server with the policy `ADMIN_ONLY`, or with `protectedByDefault`, did not receive the operations of protected documents. Positions stay as they were, so these operations are not delivered by themselves. Run `processors replay` for each package processor of such a server.
+
+## Replace a leaked key
+
+Use this guide if somebody else could have read the data directory, a backup of it, or the variables of a server. A package that was not trustworthy is one such case. A server has two keys, and each has its own command:
+
+| Key | What a thief can do with it | Command |
+| --- | --- | --- |
+| Signing key: `app-key.der` or `PH_RENOWN_PRIVATE_KEY` | Act as this server on every server that trusts it, and sign operations in its name | `ph-rs identity rotate` |
+| Secrets key: `secrets.key` or `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Decrypt the credentials of workflows and of the AI gateway in a copy of the database | `ph-rs workflow secrets rotate` |
+
+Both commands need a stopped server, and they refuse while a server has the store open. Give them the same settings file and storage options as the server, because they look for a running server and for protected documents only in the store that you name. They refuse a store that does not exist, but they cannot see that another one is in use. The examples use `team.json` from [above](#enroll-a-client-and-synchronize-a-private-drive).
+
+### 1. Keep access to protected documents
+
+The creator of a protected document is an app key, and nobody can change the creator later. A new key does not get those rights. So before you replace the key, give a wallet account full access to each protected document that this server created:
+
+```sh
+ph-rs --switchboard-config team.json access '<document ID>' set \
+  '{"id":"recovery","description":"New owner","effect":"allow","principal":{"address":"<wallet address>"},"capability":{"can":"execute","scope":"*"}}'
+```
+
+Use the address of a wallet. The address of a server without a wallet comes from its key and ends with it.
+
+`identity rotate` lists the documents that nobody else could manage, and changes nothing until each one has such a grant. To give them up, add `--abandon-documents`. No command can bring them back.
+
+Edits that this server has not synchronized yet carry the old signature. Synchronize them first, unless the thief could have changed the data on this server.
+
+### 2. Replace the keys
+
+```sh
+ph-rs --switchboard-config team.json identity rotate
+ph-rs --switchboard-config team.json workflow secrets rotate
+ph-rs --switchboard-config team.json identity login
+```
+
+- `identity rotate` writes a new `app-key.der`, signs the server out, and revokes the old key in `credentials.json`. It prints the old key as `previousAppKey`. You need it in step 3. The old wallet credential stays as `previousCredential`. It is a public proof of who signed the earlier operations, and no server starts with it. The history stays valid.
+- `workflow secrets rotate` encrypts every stored credential again. A server without `secrets.key` does not need it.
+- `identity login` signs the server in again with its wallet. A server that uses no wallet skips it. Its account address then changes too, because the address comes from the key.
+- If `revokedBindings` is not `0`, this server also accepted requests from its own key. Save the new credential with `identity credential` and approve it with `identity grant`.
+
+If a command stops in the middle, start the server or repeat the command. Either one finishes the change or drops it. The server then has the old key or the new key, never parts of both. A repeated command that only finished the change prints `"resumed": true`. After a crash, the store stays reserved for the stopped command for up to `node.leaseMs`, 30 seconds by default.
+
+**Keys in variables.** `identity rotate` cannot change `PH_RENOWN_PRIVATE_KEY`, and it does not list the protected documents in that case. Check them yourself. Then save the old credential as a proof for the history, create a key pair, put it into the variable, and remove the old identity:
+
+```sh
+ph-rs --switchboard-config team.json identity credential > old-credential.json
+node -e 'const c=crypto.subtle;c.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]).then(async k=>console.log(JSON.stringify({publicKey:await c.exportKey("jwk",k.publicKey),privateKey:await c.exportKey("jwk",k.privateKey)})))'
+ph-rs --switchboard-config team.json identity logout
+ph-rs --switchboard-config team.json identity revoke '<wallet address>' '<old app DID>'
+ph-rs --switchboard-config team.json identity login
+```
+
+For the secrets key, keep the current key in `PH_WORKFLOWS_SECRETS_MASTER_KEY` and put the new one into `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY`. `openssl rand -hex 32` creates one. Run `workflow secrets rotate`, then move the new key to `PH_WORKFLOWS_SECRETS_MASTER_KEY` and delete the second variable. If the command stopped in the middle and the server refuses its key, repeat the command with both variables. It tells you whether the store has the new key.
+
+### 3. End the old identity on other servers
+
+The new key does not stop the old one elsewhere. Do this on every server that trusted it, while that server runs:
+
+1. Revoke the old key with `ph-rs --data-dir <server> identity revoke '<wallet address>' '<old app DID>'`. If a Renown service manages the credentials, revoke the credential there.
+2. Trust the new key. Run `identity credential` on the server with the new key, and `identity grant` with that file on the other server.
+3. Remove the old credential file from `node.issuedCredentials`, add the new one, and restart the server. Do this on your own server too, if it lists its own credential. Operations that a server already stores stay valid. A new server that starts without a backup needs the old file for them. See [Add a replica after a credential ended](#add-a-replica-after-a-credential-ended).
+4. Replace the old key in `authorization.purgeAuthorities`.
+5. Remove the grants of the old key from the documents: `ph-rs access '<document ID>' revoke owner`, or the ID of the grant.
+6. On your server, give each connection that signs in a new ID: `id` in `peers`, or `--channel` of `ph-rs sync`. A channel belongs to the key that opened it, so the old ID now fails with `ChannelOwnerMismatchError` or `ChannelBindingMismatchError`. The new channel synchronizes everything again and stores nothing twice.
+
+**Two rights of the old key remain, as in TypeScript.** Revoking a key ends its sign-in, but operations carry their own signature, and only the signer states their time:
+
+- The old key stays the creator of its protected documents. It can still change their access rules.
+- A server that keeps revoked credentials as proof of the history still counts a new operation of the old key as one of its wallet account. That is a server with `node.renownDirectory` or `PH_RENOWN_SWITCHBOARD_URL`, or with the old file in `node.issuedCredentials`.
+
+The thief must still deliver such an operation, through a server that accepts it without a sign-in or from another trusted caller. So set `authorization.requireAuthenticatedCaller` on servers that others can reach. If the risk stays too high, move to a new wallet account, remove the grants of the old address, copy protected content to new documents, and delete the old ones.
+
+### 4. Replace what the keys protected
+
+A new secrets key does not help against somebody who already copied the database. Backups and old database files also still open with the old key. So replace the API keys, tokens and OAuth connections at their providers, and store the new values. Do the same with other secrets that the thief could read, such as the database password and `wallet.json` if its password is weak. A wallet account that leaked needs a new wallet.
+
+Then create a new backup, and delete the old ones when you no longer need them.
 
 ## Backup and recovery drill
 

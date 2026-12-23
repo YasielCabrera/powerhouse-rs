@@ -237,6 +237,18 @@ impl Credentials {
         })
     }
 
+    /// Revoke every account binding of an app key, for example after a leak.
+    pub fn invalidate_key(&self, app_key: &str) -> Result<usize> {
+        self.access(true, |registry| {
+            let before = registry.grants.len();
+            registry.grants.retain(|key, _| key.app_key != app_key);
+            before - registry.grants.len()
+                + registry
+                    .directory
+                    .invalidate(|entry| entry.app_key == app_key)
+        })
+    }
+
     /// Check both the current account grant and the original carrier expiry
     /// before delivering data to an established subscriber.
     pub fn is_authorized(&self, claims: &Claims, now_seconds: i64) -> Result<bool> {

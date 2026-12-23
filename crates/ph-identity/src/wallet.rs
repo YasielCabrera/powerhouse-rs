@@ -192,6 +192,21 @@ impl Profile {
     pub fn deactivate(&self) -> Result<()> {
         LockedFile::acquire(&self.0)?.write(b"null")
     }
+    /// Sign out if the credential belongs to this app key, and keep it at
+    /// `target` as a proof for the operations that the key signed.
+    pub fn retire(&self, app_did: &str, target: impl AsRef<Path>) -> Result<bool> {
+        let file = LockedFile::acquire(&self.0)?;
+        let Some(data) = file.read(LIMIT)? else {
+            return Ok(false);
+        };
+        let proof: Value = serde_json::from_slice(&data).map_err(|_| IdentityError::Proof)?;
+        if proof["credentialSubject"]["id"] != app_did {
+            return Ok(false);
+        }
+        LockedFile::acquire(target.as_ref())?.write(&data)?;
+        file.write(b"null")?;
+        Ok(true)
+    }
     /// Merge with the file used by the TypeScript desktop credential keep.
     pub fn share(&self, target: impl AsRef<Path>, now: i64) -> Result<Claims> {
         let proof = self.read()?.ok_or(IdentityError::NotAdmitted)?;

@@ -1,7 +1,9 @@
 //! Locally managed credentials for workflow execution and host settings.
 //! Only SecretStat metadata should leave an authorized server.
 mod key;
+mod rotation;
 pub use key::{MasterKey, Value};
+pub use rotation::{NEW_MASTER_ENV, Rotation};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -14,6 +16,12 @@ use std::sync::Arc;
 const RECORDS: &str = "host.secrets.v1.rows";
 const SETTINGS: &str = "host.secrets.v1.settings";
 const CHECK: &str = "host.secrets.v1.check";
+/// The records of an OAuth connection and of a sign-in that is not finished.
+pub const OAUTH_GRANTS: &str = "workflow.oauth.grant.v1";
+pub const OAUTH_ATTEMPTS: &str = "workflow.oauth.attempt.v1";
+/// Every namespace that `seal_record` accepts. A record holds the encrypted
+/// text as `sealed`, so that a new master key can encrypt it again.
+const SEALED: [&str; 2] = [OAUTH_GRANTS, OAUTH_ATTEMPTS];
 const PREFIX: &str = "secret://v1:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +125,10 @@ impl Row {
     }
 }
 
+fn record_context(namespace: &str, key: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&("host-record/1", namespace, key))?)
+}
+
 /// Server-only. The store sees metadata and ciphertext only. No secret is
 /// placed in a Reactor operation, event, package catalog or sync payload.
 #[derive(Clone)]
@@ -130,19 +142,13 @@ impl Vault {
     /// to the intended row. This is disjoint from owner-facing secret refs.
     pub fn seal_record(&self, namespace: &str, key: &str, text: &str) -> Result<String> {
         ensure!(
-            !namespace.is_empty() && !key.is_empty(),
-            "empty secret record identity"
+            SEALED.contains(&namespace) && !key.is_empty(),
+            "unknown secret record identity"
         );
-        self.key.seal(
-            text,
-            &serde_json::to_vec(&("host-record/1", namespace, key))?,
-        )
+        self.key.seal(text, &record_context(namespace, key)?)
     }
     pub fn open_record(&self, namespace: &str, key: &str, encoded: &str) -> Result<Value> {
-        self.key.open(
-            encoded,
-            &serde_json::to_vec(&("host-record/1", namespace, key))?,
-        )
+        self.key.open(encoded, &record_context(namespace, key)?)
     }
     pub async fn open(store: Arc<dyn Store>, key: MasterKey) -> Result<Self> {
         let check = store.get(CHECK, "master").await?;

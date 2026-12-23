@@ -312,12 +312,9 @@ const PUBLIC: &[&str] = &[
     "r.jobStatus.meta.batchId",
     "r.jobStatus.meta.batchJobIds",
     "r.jobStatus.status",
-    // Whether workflows run, and who signs for them.
-    "workflow-runtime.workflowRuntime.authConditions",
+    // Whether workflows run, and whether the server checks who uses them.
     "workflow-runtime.workflowRuntime.authEnforcement",
     "workflow-runtime.workflowRuntime.health",
-    "workflow-runtime.workflowRuntime.reactorIdentity.address",
-    "workflow-runtime.workflowRuntime.reactorIdentity.key",
 ];
 /// Queries that anybody can call, and that refuse the arguments of this test.
 /// The first two need a channel that the caller opened. The others answer

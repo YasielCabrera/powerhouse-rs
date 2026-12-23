@@ -80,6 +80,19 @@ impl Config {
         }
         format!("the store {}", self.sqlite().display())
     }
+    /// Refuse to create a store for a command that needs the one of a server.
+    pub(crate) fn existing_store(&self) -> Result<()> {
+        let local = match &self.hypercore {
+            Some(folder) => folder.clone(),
+            None => self.sqlite(),
+        };
+        ensure!(
+            self.postgres_env.is_some() || local.exists(),
+            "{} does not exist. Name the data directory and the storage of the server",
+            self.store_name()
+        );
+        Ok(())
+    }
     fn sqlite(&self) -> std::path::PathBuf {
         self.data_dir.join("reactor.sqlite3")
     }

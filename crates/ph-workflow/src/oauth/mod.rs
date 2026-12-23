@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const CALLBACK: &str = "/api/@powerhousedao/switchboard/oauth/callback";
-const TOKENS: &str = "workflow.oauth.grant.v1";
-const ATTEMPTS: &str = "workflow.oauth.attempt.v1";
+// A rotation of the master key encrypts the records of both again.
+use ph_secrets::{OAUTH_ATTEMPTS as ATTEMPTS, OAUTH_GRANTS as TOKENS};
 const ATTEMPT_LIFETIME: u64 = 600_000;
 const EXCHANGE_GRACE: u64 = 120_000;
 

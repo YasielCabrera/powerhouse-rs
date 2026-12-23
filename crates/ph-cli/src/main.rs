@@ -22,6 +22,7 @@ mod server_import;
 mod shared;
 mod typescript_store;
 mod worker;
+mod workflow;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use ph_runtime::{Config, Peer, Runtime};
@@ -101,8 +102,11 @@ enum Command {
     /// Add a model, editor, subgraph or processor to a Rust project.
     Generate(generate::Generate),
     /// Manage the app DID, local wallet and signed Renown credentials.
-    #[command(subcommand, args = uses(shared::IDENTITY))]
+    #[command(subcommand, args = shared::identity())]
     Identity(identity::Command),
+    /// Maintain the workflow data of a stopped server.
+    #[command(subcommand, args = uses(shared::STORE))]
+    Workflow(workflow::Command),
     /// List approved models, hosts, or installed module exports.
     #[command(subcommand)]
     Package(packages::Package),
@@ -320,6 +324,18 @@ enum Command {
         seconds: u64,
     },
 }
+impl Command {
+    /// These find the store of a server in the same places as the server.
+    fn acts_on_server(&self) -> bool {
+        matches!(
+            self,
+            Self::Serve { .. }
+                | Self::ImportServer(_)
+                | Self::Identity(identity::Command::Rotate { .. })
+                | Self::Workflow(_)
+        )
+    }
+}
 #[derive(Subcommand)]
 enum Drive {
     Create {
@@ -407,7 +423,7 @@ impl Options {
         match &self.command {
             Command::Run(run) => Some(run.project()),
             Command::Dev(dev) => Some(dev.project()),
-            Command::Serve { .. } | Command::ImportServer(_) => Some(Path::new(".")),
+            _ if self.command.acts_on_server() => Some(Path::new(".")),
             _ => self
                 .shared
                 .switchboard_config
@@ -419,10 +435,7 @@ impl Options {
         use ph_switchboard::ConfigFile;
         let mut settings = if let Some(folder) = self.server_folder() {
             // The variable names the same file for `ph-switchboard`.
-            let named = matches!(
-                self.command,
-                Command::Serve { .. } | Command::ImportServer(_)
-            ) && self.shared.config.is_none();
+            let named = self.command.acts_on_server() && self.shared.config.is_none();
             let named = named
                 .then(|| ph_switchboard::dotenv::variable("PH_SWITCHBOARD_CONFIG"))
                 .flatten()
@@ -557,7 +570,8 @@ async fn execute(options: Options) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             return print(&json!(results));
         }
-        Command::Identity(command) => return print(&command.run(&config)?),
+        Command::Identity(command) => return print(&command.run(&config).await?),
+        Command::Workflow(command) => return print(&command.run(&config).await?),
         Command::Token { seconds, audience } => {
             return print(&json!({"token":config.bearer(*seconds, audience.as_deref())?}));
         }
