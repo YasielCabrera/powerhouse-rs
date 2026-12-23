@@ -73,7 +73,9 @@ pub enum IdentityError {
     Permissions(std::path::PathBuf),
     #[error("credential store unavailable")]
     Unavailable,
-    #[error("invalid or unsupported Web3 V3 keystore")]
+    #[error(
+        "this file is no supported wallet keystore. These work: Web3 V3 files with the cipher aes-128-ctr and either scrypt (n up to 262144, r 8, p 1) or pbkdf2 (hmac-sha256, c up to 10000000). Open the wallet in another program and export it in one of these formats"
+    )]
     Keystore,
     #[error("unable to unlock the wallet")]
     Unlock,

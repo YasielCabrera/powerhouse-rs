@@ -168,6 +168,13 @@ ph-rs --data-dir server drive create Workspace
 
 `identity create` prompts for a new keystore password. Record `account.address` and `account.appKey` from the first command and `header.id` from the last one. Never send the wallet file or password to the server. To use an existing wallet, run `ph-rs --data-dir client identity login --wallet /private/path/wallet.json`. To accept a delegation signed elsewhere for this application DID, use `identity bind credential.json`.
 
+`identity login` opens keystores of the format Web3 V3 with the cipher `aes-128-ctr` and one of these key derivations. A file with another format is refused before the password is used. Open such a wallet in another program and export it again.
+
+| Key derivation | Accepted values |
+| --- | --- |
+| `scrypt` | `n` up to 262,144, `r` 8 and `p` 1. `identity create` writes this format with `n` 262,144 |
+| `pbkdf2` | `prf` `hmac-sha256` and `c` up to 10,000,000. The limit stops a file that would keep the computer busy for minutes |
+
 Save the following as `team.json`. Replace the placeholder address with the wallet address, including `0x`.
 
 ```json
