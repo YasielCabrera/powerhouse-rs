@@ -61,9 +61,10 @@ export function storage(namespace) {
     static async create() {
       const worker =
         globalThis.__phProfileWorker?.() ??
-        new Worker("/__reactor_worker__/key-worker.js", {
-          type: "module",
-        });
+        new Worker(
+          import.meta.env.BASE_URL + "__reactor_worker__/key-worker.js",
+          { type: "module" },
+        );
       const { port1, port2 } = new MessageChannel();
       const close = () => {
         port1.close();

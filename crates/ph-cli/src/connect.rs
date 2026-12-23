@@ -105,6 +105,11 @@ fn compiler(
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+    for line in String::from_utf8_lossy(&result.stderr).lines() {
+        if line.starts_with("warning: ") {
+            eprintln!("{line}");
+        }
+    }
     Ok(())
 }
 
@@ -269,6 +274,42 @@ impl Command {
     }
 }
 
+/// Refuse what a build would otherwise drop in silence.
+fn supported(public: &Value) -> Result<()> {
+    let on = |pointer: &str| public.pointer(pointer) == Some(&json!(true));
+    let workflows = "/connect/app/workflowsEnabled";
+    for (pointer, reason) in [
+        (
+            "/connect/app/studioMode",
+            "Studio is not part of a Rust site. Remove the setting, or build this site with TypeScript",
+        ),
+        (
+            workflows,
+            "a Rust site has no workflow screens. Remove the setting, or build this site with TypeScript",
+        ),
+        (
+            "/connect/packages/liveReload",
+            "the packages of a site are fixed when it is built. Remove the setting",
+        ),
+    ] {
+        let key = pointer.trim_start_matches('/').replace('/', ".");
+        ensure!(!on(pointer), "{key}: {reason}");
+    }
+    let plugins = public.pointer("/connect/composition");
+    for plugin in plugins.and_then(Value::as_array).into_iter().flatten() {
+        let name = plugin["module"].as_str().unwrap_or_default();
+        ensure!(
+            !name.contains("vetra-studio") && !name.ends_with("/plugins/workflows"),
+            "connect.composition: a Rust site does not have {name}. Remove it, or build this site with TypeScript"
+        );
+    }
+    ensure!(
+        !on("/workflows/enabled") || public.pointer(workflows).is_some_and(|v| v == false),
+        "workflows.enabled: it also turns on the workflow screens of Connect, which a Rust site does not have. Set connect.app.workflowsEnabled to false to run workflows only on the server"
+    );
+    Ok(())
+}
+
 /// Materialize all five booleans before the TS config builder can insert its
 /// own defaults. The UI, Wasm owner and inventory all consume this single
 /// normalization.
@@ -276,6 +317,11 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
     let data = std::fs::read(path)
         .with_context(|| format!("missing public Connect config {}", path.display()))?;
     let mut public: Value = serde_json::from_slice(&data)?;
+    supported(&public).with_context(|| {
+        let name = path.display();
+        format!("{name} has a setting that a Rust site does not support")
+    })?;
+    let base = ph_connect::base_path(&public)?;
     let connect = public
         .get_mut("connect")
         .and_then(Value::as_object_mut)
@@ -290,6 +336,10 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
     let replay = protocol.resolve().with_context(refused)?;
     protocol.feature_flags = Some(replay.into());
     connect.insert("reactor".into(), json!(protocol));
+    let app = connect.entry("app").or_insert_with(|| json!({}));
+    app.as_object_mut()
+        .context("expected settings in connect.app")?
+        .insert("basePath".into(), json!(base));
     Ok((public, replay))
 }
 
@@ -368,6 +418,62 @@ mod tests {
                 assert_eq!(public_settings(&path).is_ok(), accepted);
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn a_build_names_each_setting_that_it_cannot_apply() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("powerhouse.config.json");
+        for (key, config, accepted) in [
+            (
+                "connect.app.studioMode",
+                json!({"connect":{"app":{"studioMode":true}}}),
+                false,
+            ),
+            (
+                "connect.composition",
+                json!({"connect":{"composition":[{"module":"@powerhousedao/vetra-studio/connect"}]}}),
+                false,
+            ),
+            (
+                "connect.app.workflowsEnabled",
+                json!({"connect":{"app":{"workflowsEnabled":true}}}),
+                false,
+            ),
+            (
+                "workflows.enabled",
+                json!({"connect":{},"workflows":{"enabled":true}}),
+                false,
+            ),
+            (
+                "connect.packages.liveReload",
+                json!({"connect":{"packages":{"liveReload":true}}}),
+                false,
+            ),
+            (
+                "connect.app.basePath",
+                json!({"connect":{"app":{"basePath":"/graphql"}}}),
+                false,
+            ),
+            (
+                "defaults",
+                json!({"connect":{"app":{"studioMode":false,"workflowsEnabled":false},
+                    "packages":{"liveReload":false}},"workflows":{"enabled":true}}),
+                true,
+            ),
+        ] {
+            std::fs::write(&path, config.to_string())?;
+            match public_settings(&path) {
+                Ok(_) => assert!(accepted, "{key}"),
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    assert!(!accepted && text.contains(key), "{text}");
+                }
+            }
+        }
+        std::fs::write(&path, r#"{"connect":{"app":{"basePath":"connect"}}}"#)?;
+        let (public, _) = public_settings(&path)?;
+        assert_eq!(public["connect"]["app"]["basePath"], "/connect/");
         Ok(())
     }
     #[test]

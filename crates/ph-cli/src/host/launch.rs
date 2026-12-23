@@ -247,6 +247,7 @@ impl Run {
             None
         };
         let inventory = site.as_ref().map(|(_, site)| site.inventory.clone());
+        let base = site.as_ref().map(|(_, site)| site.base().to_owned());
         if self.check {
             let mut status = None;
             if let Some(builder) = app {
@@ -267,7 +268,7 @@ impl Run {
                 stop = &mut signal => return stop,
             };
             let window = window.as_ref();
-            let result = serve(lease, &export, &deployment, &server, window, signal).await;
+            let result = serve(lease, &export, base, &deployment, &server, window, signal).await;
             return result.and(server.stop().await);
         }
         let (_, site) = site.context("empty host")?;
@@ -280,11 +281,12 @@ impl Run {
             })
             .unwrap_or(3000);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let connect = site.base().to_owned();
         let router = ph_connect::mount(Default::default(), site);
         let server = ph_api::serve_router(router, address).await?;
         let origin = format!("http://{}", server.address);
         let result=async {
-            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin)),window.is_some())?;
+            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin,&connect)),window.is_some())?;
             ready(json!({"url":origin,"record":record,"connect":inventory,"notices":deployment.notices}))?;
             wait(lease,&origin,window.as_ref(),None,shutdown_signal()).await
         }.await;
@@ -292,8 +294,8 @@ impl Run {
     }
 }
 
-fn connect_outputs(origin: &str) -> Value {
-    json!({"origin":origin,"endpoints":{"connect":format!("{origin}/")}})
+fn connect_outputs(origin: &str, base: &str) -> Value {
+    json!({"origin":origin,"endpoints":{"connect":format!("{origin}{base}")}})
 }
 fn ready(data: Value) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
@@ -305,6 +307,7 @@ fn ready(data: Value) -> Result<()> {
 async fn serve(
     lease: &mut Lease,
     export: &Export,
+    base: Option<String>,
     deployment: &Deployment,
     server: &Switchboard,
     window: Option<&WindowLaunch>,
@@ -316,10 +319,7 @@ async fn serve(
         .as_ref()
         .context("missing Switchboard")?
         .live_outputs(&origin, &server.app.runtime.drives.ids)?;
-    let browser = deployment
-        .connect
-        .as_ref()
-        .map(|_| connect_outputs(&origin));
+    let browser = base.map(|base| connect_outputs(&origin, &base));
     let record = lease.publish_host(export, Some(&outputs), browser.as_ref(), window.is_some())?;
     ready(
         json!({"url":origin,"record":record,"status":server.app.status(),"notices":deployment.notices}),

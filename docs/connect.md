@@ -58,7 +58,8 @@ ph-rs connect build examples/field-notes -o target/notes.zip
 | `models.mjs` | TypeScript code-first model array and upgrade manifests, if provided. |
 | `app.tsx` | React editors and project metadata. Supply this, a Rust editor or both. |
 | `worker.mjs` | Optional trusted setup, including account resolution, endpoint approval and package selection. |
-| `manifest.webmanifest` and `icon.png` | Optional installed-site description and icon. |
+| `manifest.webmanifest` and `icon.png` | Optional installed-site description and icon. A key of this file replaces the same key of the [built manifest](#name-icons-and-installed-app). |
+| `public` | Images that `connect.pwa.manifest` names. |
 
 The [build command](../crates/ph-cli/src/connect.rs) compiles models and UI separately. The model is an import-free executable for deterministic replay. The UI can access browser APIs. Keep the wasm-bindgen CLI at the exact [locked version](../Cargo.lock). Use `--no-build` only to reuse the worker, platform guests, model and editor built from the same sources. Use a fresh ZIP path. `ph-rs connect pack PUBLIC_DIR -o site.zip` packages a separately compiled public directory. Inspect the files before packing.
 
@@ -94,6 +95,46 @@ In `worker.mjs` return `attachmentReplication: "auto"` for both directions, `"do
 For a trusted external project run `ph-rs package import PROJECT OUTPUT --discover --connect`. Build the destination with `ph-rs --package OUTPUT/powerhouse.json connect build APP -o site.zip`. Repeat `--package` for dependencies. Use a project with different model IDs from the added packages. Repeat `--wasm FILE` for additional Rust model families. See the [package guide](packages.md) for selecting exports and locking dependencies.
 
 The browser receives selected model and editor builds. Server-only resolvers, Node environments, credentials and database paths stay out of the public package. Anything in an approved browser module is public. Review transitive imports. The CLI inspects the modules at build time, checks family pins and writes `powerhouse.models.json`. Switchboard checks shared versions at startup and during package replacement. A server may host a site with a client-only model. To synchronize that model, register it on both peers and run its behavior cases.
+
+### Settings that a build refuses
+
+`ph-rs connect build` checks `powerhouse.config.json` with the schema of TypeScript and stops at these settings, because a Rust site has nothing for them. The message names the key.
+
+| Key | What to do |
+| --- | --- |
+| `connect.app.studioMode` | Remove it. Studio is not part of a Rust site. |
+| `connect.app.workflowsEnabled` | Remove it. A Rust site has no workflow screens. |
+| `connect.composition` | Remove the entries for Studio and the workflow screens. |
+| `workflows.enabled` | It also turns on the workflow screens of Connect. To run workflows only on the server, set `connect.app.workflowsEnabled` to `false`. |
+| `connect.packages.liveReload` | Remove it. [The packages of a site are fixed](#the-packages-of-a-site-are-fixed). |
+| `connect.instance.reactorClient` | Use `worker`, `router` or `remote`. See [Select a deployment](#select-a-deployment). |
+| `connect.reactor` | See [the legacy signature policy](#a-site-with-the-legacy-signature-policy). |
+
+A build also stops when a setting names a file that does not exist or has the wrong type. TypeScript prints a warning and continues without the image.
+
+### Name, icons and installed app
+
+The build applies these settings as TypeScript does, with the same file names.
+
+| Key | Effect |
+| --- | --- |
+| `connect.branding.appName` | The name of the installed app and of the page. |
+| `connect.branding.icon` | A PNG or SVG file. It is the logo and the icon of the installed app. For a PNG, the build also uses the files next to it that end in `_16x16.png`, `_32x32.png`, `_64x64.png`, `_192x192.png` and `_512x512.png`. The first three are the tab icon and the logo. |
+| `connect.branding.favicon` | An `.ico`, `.svg` or `.png` file for the tab icon. |
+| `connect.branding.loader`, `connect.home.background`, `connect.drives.icons` | Images of the page. |
+| `connect.pwa.manifest` | Keys of the web app manifest. Icons and file handlers are added to the ones of Connect. The build copies the images from the project or its `public` folder. |
+| `connect.pwa.runtimeCaching`, `navigateFallbackDenylist`, `globIgnores` | Rules for the offline cache. `globPatterns` and `maximumFileSizeToCacheInBytes` have no effect, because the cache already contains every public file. |
+
+An installed site opens `.phd` and `.phdm` files. A site works offline unless `connect.app.offline` is `false`, also when the key is missing.
+
+### Serve a site below a base path
+
+Set `connect.app.basePath`, for example to `/connect`, when the address of the site has a path. All files and pages are then below `/connect/`. The path is fixed when the site is built. In TypeScript, a container can also set it at the start with `PH_CONNECT_BASE_PATH`.
+
+- The API of Switchboard stays at the root, so `${origin}/d/DRIVE_ID` and `${origin}/graphql/r` do not change. The page `/` goes to the site, and GraphiQL is at `/explorer`.
+- With `server.prefix`, the base path must include the prefix, because it is the address that the browser sees. For the prefix `/team`, use `/team` or `/team/connect`.
+- The path cannot start with a name of the API, such as `/graphql` or `/d`.
+- Another web server must serve the content of the ZIP below the same path.
 
 ### The packages of a site are fixed
 
@@ -248,7 +289,7 @@ Tabs of two releases can be open during an update. The first tab of the new rele
 
 The Rust worker has its own browser database and never writes to the TypeScript one. Deploy the Rust site on the same origin, and set `connect.instance.namespace` to the namespace of the TypeScript site. A site without this setting uses `reactor` at the root path. With another namespace, the new site cannot find the earlier documents.
 
-At the first start, a user with earlier documents in this browser sees one screen with their names. **Copy documents** adds them to the new store, and **Start empty** continues without them. The page `/?copy-documents` of the site opens the screen again at any time. If a tab of the TypeScript site is still open, the page asks the user to close it, because two workers must not use one database.
+At the first start, a user with earlier documents in this browser sees one screen with their names. **Copy documents** adds them to the new store, and **Start empty** continues without them. The page `/?copy-documents` below the base path of the site opens the screen again at any time. If a tab of the TypeScript site is still open, the page asks the user to close it, because two workers must not use one database.
 
 | Part | What the copy does |
 | --- | --- |

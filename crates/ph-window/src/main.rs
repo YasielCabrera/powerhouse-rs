@@ -212,9 +212,13 @@ fn run(args: Options) -> Result<()> {
         url
     } else {
         let port = selected_port(&root, args.port)?;
+        let site = assets.site.take().context("missing site")?;
+        let base = ph_connect::Bundle::open(&site, assets.digest.as_deref())?
+            .base()
+            .to_owned();
         let server = runtime
             .block_on(Service::start(
-                assets.site.take().context("missing site")?,
+                site,
                 assets.digest.take(),
                 assets.services.take(),
                 &node,
@@ -236,7 +240,7 @@ fn run(args: Options) -> Result<()> {
             });
         }
         service = Some(server);
-        format!("http://{address}")
+        format!("http://{address}{base}")
     };
     eprintln!(
         "{} listening at {url}",

@@ -13,7 +13,8 @@ export function offerCopy(router) {
     const status = await call("status");
     if (!status.offered && !wanted) return;
     const { showCopy } = await import("./copy-screen.mjs");
-    const link = new URL("/?" + PARAMETER, location.href).href;
+    const page = import.meta.env.BASE_URL + "?" + PARAMETER;
+    const link = new URL(page, location.href).href;
     await showCopy({ call, status, wanted, link, router });
     if (!wanted) return;
     url.searchParams.delete(PARAMETER);

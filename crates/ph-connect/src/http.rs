@@ -3,19 +3,25 @@ use crate::{
     archive::{SHELL, reserved},
 };
 use axum::{
-    Router,
-    extract::{Request, State},
+    Extension, Router,
+    extract::{OriginalUri, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use headers::{HeaderMapExt, IfNoneMatch};
 use tower::ServiceExt;
 use tower_http::compression::CompressionLayer;
 
-fn asset_path(req: &Request) -> &str {
-    req.uri().path().strip_prefix('/').unwrap_or_default()
+/// What the site answers. Every other request belongs to the API.
+#[derive(Clone)]
+enum Answer {
+    File(String),
+    Page,
+    /// Go to the first page of the site.
+    Home,
 }
+
 fn accepts_html(req: &Request) -> bool {
     req.headers()
         .get_all(header::ACCEPT)
@@ -32,27 +38,53 @@ fn accepts_html(req: &Request) -> bool {
                     .any(|n| n.parse::<f32>().unwrap_or_default() <= 0.)
         })
 }
-fn selected(app: &Bundle, req: &Request) -> bool {
+fn answer(app: &Bundle, req: &Request) -> Option<Answer> {
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
-        return false;
+        return None;
     }
-    let path = asset_path(req);
-    if path.is_empty() || app.files.contains_key(path) {
-        return true;
+    let here = req.uri().path();
+    // `server.prefix` is no longer part of `here`, but a base path has it.
+    let full = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or(here, |uri| uri.path());
+    let base = &*app.base;
+    let Some(path) = [here, full].iter().find_map(|p| p.strip_prefix(base)) else {
+        let bare = [here, full].contains(&base.trim_end_matches('/'));
+        return (bare || here == "/" && accepts_html(req)).then_some(Answer::Home);
+    };
+    if path.is_empty() {
+        return Some(Answer::Page);
+    }
+    if app.files.contains_key(path) {
+        return Some(Answer::File(path.into()));
     }
     if reserved(path) || path.starts_with("__") || path.starts_with('.') || !accepts_html(req) {
-        return false;
+        return None;
     }
     // A JSON request for /d/{id} still reaches Switchboard discovery.
-    path.starts_with("d/")
+    let page = path.starts_with("d/")
         || !path
             .rsplit('/')
             .next()
-            .is_some_and(|segment| segment.contains('.'))
+            .is_some_and(|segment| segment.contains('.'));
+    page.then_some(Answer::Page)
 }
 
-async fn render(State(app): State<Bundle>, req: Request) -> Response {
-    let asset = app.files.get(asset_path(&req)).unwrap_or(&app.files[SHELL]);
+async fn render(
+    State(app): State<Bundle>,
+    Extension(answer): Extension<Answer>,
+    req: Request,
+) -> Response {
+    let asset = match &answer {
+        Answer::File(name) => &app.files[name],
+        Answer::Page => &app.files[SHELL],
+        Answer::Home => {
+            let query = req.uri().query().map(|q| format!("?{q}"));
+            let to = format!("{}{}", app.base, query.unwrap_or_default());
+            return Redirect::temporary(&to).into_response();
+        }
+    };
     let current = req
         .headers()
         .typed_get::<IfNoneMatch>()
@@ -70,7 +102,7 @@ async fn render(State(app): State<Bundle>, req: Request) -> Response {
     h.typed_insert(asset.etag.clone());
     // Only a navigation fallback varies with Accept. Workbox looks up the
     // fixed public assets by URL, without the tab's Accept header.
-    if !app.files.contains_key(asset_path(&req)) {
+    if matches!(answer, Answer::Page) {
         h.insert(header::VARY, HeaderValue::from_static("Accept"));
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -87,23 +119,28 @@ async fn render(State(app): State<Bundle>, req: Request) -> Response {
 
 /// Add a public browser client to the server. The API routes, including
 /// GraphiQL under /explorer, keep their original admission and cache rules.
+/// A site with a base path has all its files and pages below that path.
 pub fn mount(router: Router, app: Bundle) -> Router {
     let files = Router::new()
         .fallback(render)
         .with_state(app.clone())
         .layer(CompressionLayer::new().gzip(true));
-    router.layer(middleware::from_fn(move |req: Request, next: Next| {
-        let files = files.clone();
-        let hit = selected(&app, &req);
-        async move {
-            if hit {
-                files
-                    .oneshot(req)
-                    .await
-                    .unwrap_or_else(|never| match never {})
-            } else {
-                next.run(req).await
+    // A nested router drops its default fallback, and with it this layer.
+    Router::new().fallback_service(router.layer(middleware::from_fn(
+        move |mut req: Request, next: Next| {
+            let files = files.clone();
+            let hit = answer(&app, &req);
+            async move {
+                if let Some(answer) = hit {
+                    req.extensions_mut().insert(answer);
+                    files
+                        .oneshot(req)
+                        .await
+                        .unwrap_or_else(|never| match never {})
+                } else {
+                    next.run(req).await
+                }
             }
-        }
-    }))
+        },
+    )))
 }

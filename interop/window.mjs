@@ -224,7 +224,14 @@ try {
   mkdirSync(target, { recursive: true });
   if (packaged) await installer();
   else {
-    ph("connect", "build", app, "--no-build", "--output", site);
+    // The window finds the key worker of a site below a base path.
+    const config = readFileSync(join(app, "powerhouse.config.json"));
+    const settings = JSON.parse(config);
+    settings.connect.app = { ...settings.connect.app, basePath: "/notes" };
+    const file = join(root, "site.json");
+    writeFileSync(file, JSON.stringify(settings));
+    const from = ["--settings", file, "--no-build", "--output", site];
+    ph("connect", "build", app, ...from);
     await verifyProfile(bin("ph-window"), [
       "--connect",
       site,

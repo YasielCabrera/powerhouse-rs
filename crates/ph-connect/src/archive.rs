@@ -18,6 +18,7 @@ const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 pub(crate) const SHELL: &str = "index.html";
 const CONFIG: &str = "powerhouse.config.json";
+const BASE: &str = "connect.app.basePath";
 
 /// Reserved namespaces always belong to the API, including during SPA navigation.
 pub(crate) fn reserved(name: &str) -> bool {
@@ -41,6 +42,41 @@ pub(crate) fn reserved(name: &str) -> bool {
             | "oauth"
             | ".well-known"
     )
+}
+
+/// A path that starts and ends with `/`, as in TypeScript.
+pub(crate) fn normal(text: &str) -> Result<String> {
+    let mut path = String::from("/");
+    let text = text.strip_prefix('.').unwrap_or(text);
+    for part in text.split('/').filter(|part| !part.is_empty()) {
+        ensure!(
+            !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_~.".contains(&b)),
+            "{BASE} {text} can have only letters, digits, - _ ~ and . between slashes"
+        );
+        path.push_str(part);
+        path.push('/');
+    }
+    Ok(path)
+}
+
+/// The public path of a site from `connect.app.basePath`.
+pub fn base_path(config: &serde_json::Value) -> Result<String> {
+    let text = match config.pointer("/connect/app/basePath") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(value) => value
+            .as_str()
+            .with_context(|| format!("{BASE} is no text"))?,
+    };
+    let path = normal(text)?;
+    let first = path.trim_start_matches('/');
+    ensure!(
+        !reserved(first) && !first.starts_with("d/") && !first.starts_with("__"),
+        "{BASE} {text} is a path of the server"
+    );
+    Ok(path)
 }
 
 fn validate(name: &str) -> Result<()> {
@@ -120,6 +156,7 @@ pub(crate) struct Asset {
 #[derive(Clone)]
 pub struct Bundle {
     pub(crate) files: Arc<BTreeMap<String, Asset>>,
+    pub(crate) base: Arc<str>,
     pub inventory: Inventory,
     pub models: Option<Arc<crate::Catalog>>,
 }
@@ -133,6 +170,11 @@ impl Bundle {
     /// Configuration as served to the browser, before origin substitution.
     pub fn configuration(&self) -> Option<serde_json::Value> {
         serde_json::from_slice(&self.files.get(CONFIG)?.bytes).ok()
+    }
+
+    /// The path of the first page. It starts and ends with `/`.
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     /// Whether the site has a file with this name.
@@ -153,10 +195,19 @@ impl Bundle {
             !shell.bytes.is_empty() && std::str::from_utf8(&shell.bytes).is_ok(),
             "invalid Connect document"
         );
+        let mut base = String::from("/");
         if let Some(settings) = files.get(CONFIG) {
             let config: serde_json::Value = serde_json::from_slice(&settings.bytes)
                 .context("invalid Connect runtime config")?;
             ensure!(config.is_object(), "expected public Connect config");
+            // Earlier builds ignored this setting and its value. Their files
+            // stay at the root.
+            let text = config.pointer("/connect/app/basePath");
+            let path = text.and_then(|v| normal(v.as_str()?).ok());
+            let page = String::from_utf8_lossy(&shell.bytes);
+            if path.is_some_and(|path| page.contains(&format!("=\"{path}"))) {
+                base = base_path(&config)?;
+            }
         }
         let models = files
             .get(crate::CATALOG)
@@ -164,6 +215,7 @@ impl Bundle {
             .transpose()
             .context("invalid Connect model inventory")?;
         Ok(Self {
+            base: base.into(),
             models,
             inventory,
             files: Arc::new(files),

@@ -2,12 +2,22 @@
 // enter its precache. Switchboard and document responses are never assets.
 import { build, transform } from "esbuild";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { copyFiles } from "../../ph-connect-worker/js/package.mjs";
 import { record } from "../../ph-connect-worker/js/licenses.mjs";
 
-export async function offline({ root, out, manifest, shell, capture = false }) {
+export async function offline({
+  root,
+  out,
+  manifest,
+  shell,
+  capture = false,
+  base = "/",
+  // connect.pwa. All public files are stored, so more globs or a higher size
+  // limit have nothing to add.
+  pwa = {},
+}) {
   const paths = capture
     ? []
     : readdirSync(out, { recursive: true, withFileTypes: true })
@@ -27,20 +37,30 @@ export async function offline({ root, out, manifest, shell, capture = false }) {
     ...copyFiles.map((name) => "__reactor_worker__/" + name),
   ]);
   const assets = paths
-    .filter((name) => !excluded.has(name))
+    .filter(
+      (name) =>
+        !excluded.has(name) &&
+        !pwa.globIgnores?.some((glob) => posix.matchesGlob(name, glob)),
+    )
     .map((name) => ({
-      url: "/" + name,
+      url: base + name,
       revision: createHash("sha256")
         .update(readFileSync(join(out, name)))
         .digest("hex"),
     }));
   const settings = {
     EMBEDDED_BASE_MANIFEST: manifest,
-    EXTRA_RUNTIME_CACHING: [],
+    EXTRA_RUNTIME_CACHING: pwa.runtimeCaching ?? [],
     // Cache navigations only for the app shell. Explicitly exclude all other
     // namespaces, including future Switchboard routes, by default.
     NAVIGATE_FALLBACK_DENYLIST_EXTRA: [
-      { source: "^/(?!($|[?]|index[.]html|d(/|$)|settings(/|$)))" },
+      {
+        source:
+          "^" +
+          base.replaceAll(".", "[.]") +
+          "(?!($|[?]|index[.]html|d(/|$)|settings(/|$)))",
+      },
+      ...(pwa.navigateFallbackDenylist ?? []),
     ],
     STATIC_FILES: paths.filter((name) => name !== "index.html"),
   };
@@ -91,7 +111,8 @@ export async function offline({ root, out, manifest, shell, capture = false }) {
         import "./service-worker.ts";
         import {setCatchHandler,registerRoute} from "workbox-routing";
         import {matchPrecache} from "workbox-precaching";
-        registerRoute(({url})=>url.origin===self.location.origin&&url.pathname==="/dist/browser/document-models/index.js",
+        const scope=new URL(self.registration.scope).pathname;
+        registerRoute(({url})=>url.origin===self.location.origin&&url.pathname===scope+"dist/browser/document-models/index.js",
           async ({request})=>{
             const module=await matchPrecache(request.url);
             if(!module)return fetch(request);
@@ -100,9 +121,10 @@ export async function offline({ root, out, manifest, shell, capture = false }) {
         setCatchHandler(({request})=>{
           const {origin,pathname}=new URL(request.url);
           if(request.method!=="GET"||origin!==self.location.origin)return Response.error();
-          if(pathname==="/powerhouse.config.json")
+          const path=pathname.startsWith(scope)?pathname.slice(scope.length):undefined;
+          if(path==="powerhouse.config.json")
             return new Response(${literal("PH_SHELL_RUNTIME")},{headers:{"Content-Type":"application/json"}});
-          if(request.mode==="navigate"&&/^\\/(?:index\\.html|(?:d|settings)(?:\\/.*)?)?$/.test(pathname))
+          if(request.mode==="navigate"&&path!==undefined&&/^(?:index\\.html|(?:d|settings)(?:\\/.*)?)?$/.test(path))
             return new Response(${literal("PH_SHELL_HTML")},{headers:{"Content-Type":"text/html;charset=utf-8","X-Content-Type-Options":"nosniff","Referrer-Policy":"same-origin"}});
           return Response.error();
         });

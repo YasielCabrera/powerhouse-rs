@@ -145,7 +145,7 @@ impl Dev {
 
 pub(super) async fn wait(
     lease: &Lease,
-    origin: &str,
+    page: &str,
     window: Option<&WindowLaunch>,
     lost: Option<CancellationToken>,
     signal: impl Future<Output = Result<()>>,
@@ -163,7 +163,7 @@ pub(super) async fn wait(
     };
     let mut command = Command::new(&window.program);
     command
-        .args(["--url", origin, "--parent", "--window"])
+        .args(["--url", page, "--parent", "--window"])
         .arg(&window.settings)
         .arg("--data-dir")
         .arg(&window.profile)

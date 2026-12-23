@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     Router,
     body::Body,
@@ -96,6 +96,109 @@ async fn serve_exact_assets_and_html_routes_while_preserving_the_api() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn a_base_path_moves_the_site_and_not_the_api() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let site = |base: &str, link: &str| -> Result<Bundle> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("index.html"),
+            format!(r#"<script src="{link}main.js">"#),
+        )?;
+        fs::write(dir.path().join("main.js"), "main")?;
+        let config = serde_json::json!({"connect":{"app":{"basePath":base}}});
+        fs::write(
+            dir.path().join("powerhouse.config.json"),
+            config.to_string(),
+        )?;
+        let path = tempfile::NamedTempFile::new_in(&temp)?
+            .into_temp_path()
+            .to_path_buf();
+        pack(dir.path(), &path)?;
+        Bundle::open(&path, None)
+    };
+    let api = || {
+        Router::new()
+            .route("/", get(|| async { "Explorer" }))
+            .route("/d/{id}", get(|| async { "Discovery" }))
+            .route("/graphql", get(|| async { "GraphiQL" }))
+    };
+    let ask = async |app: &Router, path: &str, accept: &str| -> Result<(StatusCode, String)> {
+        let reply = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let to = reply.headers().get(header::LOCATION).cloned();
+        let status = reply.status();
+        let body = axum::body::to_bytes(reply.into_body(), 1000).await?;
+        Ok((
+            status,
+            match to {
+                Some(to) => to.to_str()?.into(),
+                None => String::from_utf8(body.to_vec())?,
+            },
+        ))
+    };
+    let page = r#"<script src="/connect/main.js">"#;
+    let bundle = site("connect", "/connect/")?;
+    assert_eq!(bundle.base(), "/connect/");
+    let app = mount(api(), bundle);
+    // A server prefix is part of the public path, so the base path has it too.
+    let nested = Router::new().nest(
+        "/team",
+        mount(api(), site("/team/connect/", "/team/connect/")?),
+    );
+    let whole = Router::new().nest("/team", mount(api(), site("/team", "/team/")?));
+    for (app, path, accept, status, text) in [
+        (&app, "/connect/", "text/html", 200, page),
+        (&app, "/connect/d/demo/file", "text/html", 200, page),
+        (&app, "/connect/main.js", "*/*", 200, "main"),
+        (
+            &app,
+            "/connect?theme=dark",
+            "*/*",
+            307,
+            "/connect/?theme=dark",
+        ),
+        (&app, "/", "text/html", 307, "/connect/"),
+        (&app, "/", "*/*", 200, "Explorer"),
+        (&app, "/main.js", "*/*", 404, ""),
+        (&app, "/settings", "text/html", 404, ""),
+        (&app, "/connect/graphql", "text/html", 404, ""),
+        (&app, "/d/demo", "text/html", 200, "Discovery"),
+        (&app, "/graphql", "text/html", 200, "GraphiQL"),
+        (&nested, "/team/connect/main.js", "*/*", 200, "main"),
+        (&nested, "/team/connect", "text/html", 307, "/team/connect/"),
+        (&nested, "/team/graphql", "*/*", 200, "GraphiQL"),
+        (&whole, "/team/main.js", "*/*", 200, "main"),
+        (&whole, "/team", "text/html", 307, "/team/"),
+        (&whole, "/team/d/demo", "*/*", 200, "Discovery"),
+    ] {
+        let reply = ask(app, path, accept).await?;
+        assert_eq!((reply.0.as_u16(), &*reply.1), (status, text), "{path}");
+    }
+    // An earlier build copied the setting and kept its files at the root.
+    for path in ["/connect", "/graphql", "/a b"] {
+        assert_eq!(site(path, "/")?.base(), "/");
+    }
+    let error = site("/graphql", "/graphql/").err().context("accepted")?;
+    assert!(
+        error.to_string().contains("connect.app.basePath"),
+        "{error}"
+    );
+    for path in ["/graphql", "/d", "/a b", "/../up", "/__x"] {
+        let config = serde_json::json!({"connect":{"app":{"basePath":path}}});
+        let error = ph_connect::base_path(&config).err().context("accepted")?;
+        let error = error.to_string();
+        assert!(error.contains("connect.app.basePath"), "{error}");
+    }
+    Ok(())
+}
+
 #[test]
 fn reject_nonpublic_input_before_publishing() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -142,6 +245,12 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
         "NOTICE.txt",
         "LICENSE.txt",
         "licenses.json",
+        "icon.ico",
+        "pwa-192x192.png",
+        "pwa-512x512.png",
+        "pwa-512x512-maskable.png",
+        "document-icon-192x192.png",
+        "document-icon-512x512.png",
     ] {
         fs::write(src.join(name), name)?;
     }

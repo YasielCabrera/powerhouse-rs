@@ -28,6 +28,12 @@ const REQUIRED: &[&str] = &[
     "NOTICE.txt",
     "LICENSE.txt",
     "licenses.json",
+    "icon.ico",
+    "pwa-192x192.png",
+    "pwa-512x512.png",
+    "pwa-512x512-maskable.png",
+    "document-icon-192x192.png",
+    "document-icon-512x512.png",
 ];
 
 fn valid_file(name: &str) -> bool {

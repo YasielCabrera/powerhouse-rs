@@ -474,6 +474,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " site settings",
+      node,
+      ["crates/ph-connect/tests/settings.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " site recovery",
       node,
       ["crates/ph-connect/tests/recovery.mjs"],
