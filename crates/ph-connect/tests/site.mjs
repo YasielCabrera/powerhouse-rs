@@ -113,12 +113,18 @@ async function stop() {
     server = null;
   }
 }
+// What the security policy of the site stopped. No journey needs any of it.
+const refused = [];
 async function open(profile = "profile") {
   context = await launch(browserName, join(temp, profile), {
     loopbackOnly: true,
   });
   // Tests never need external account metadata or analytics.
   await context.route("https://**", (route) => route.abort());
+  context.on("console", (message) => {
+    if (/content.security.policy/i.test(message.text()))
+      refused.push(message.text());
+  });
   page = await context.newPage();
   page.setDefaultTimeout(22000);
   page.on("pageerror", (e) =>
@@ -606,6 +612,7 @@ try {
   } else {
     await syncJourney();
   }
+  assert.deepEqual(refused, []);
 } catch (error) {
   if (page && !page.isClosed()) {
     // Diagnose a disconnected channel only after the acceptance check

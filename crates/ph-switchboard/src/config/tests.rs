@@ -530,6 +530,10 @@ fn settings_of_a_site_do_not_depend_on_who_names_the_archive() -> Result<()> {
             ("PH_CONNECT_CONFIG_JSON", &name(1)),
             ("PH_CONNECT_BUNDLE", "other.zip"),
             ("PH_CONNECT_BASE_PATH", "/team"),
+            (
+                "PH_CONNECT_CONTENT_SECURITY_POLICY",
+                r#"{"img-src":["data:"]}"#,
+            ),
         ],
     )?;
     let mut server = config.server;
@@ -537,6 +541,10 @@ fn settings_of_a_site_do_not_depend_on_who_names_the_archive() -> Result<()> {
     let connect = server.connect.unwrap();
     assert_eq!(connect.settings, merged);
     assert_eq!(connect.bundle, Path::new("last.zip"));
+    assert_eq!(
+        connect.content_security_policy,
+        json!({"img-src":["data:"]})
+    );
     assert!(notices[0].contains("PH_CONNECT_BASE_PATH"), "{notices:?}");
 
     // The environment of a Connect container does not stop a server.

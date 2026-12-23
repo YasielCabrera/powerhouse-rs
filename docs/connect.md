@@ -324,6 +324,43 @@ The server does not start when a setting is not in the first column or has the w
 - **Offline**, a tab sees the settings that it last loaded from the server. The service worker stores them when it installs and with each later visit.
 - `ph-rs host start` accepts the environment variable. A desktop app has no such settings.
 
+## Limit what the pages can load
+
+Each page of a site has a `Content-Security-Policy` header. It is on by default, also in a desktop window and with `ph-rs host start`:
+
+| Rule | Why |
+| --- | --- |
+| `script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' 'sha256-…'` | Only the scripts of the site run. Each digest permits one script inside the page. An editor can compile code, and the worker compiles WebAssembly |
+| `worker-src 'self' blob:` | The shared worker, the service worker and workers that an editor creates |
+| `object-src 'none'`, `base-uri 'self'` | No plugins, and no other base address |
+| `frame-ancestors 'self'` | No other site can show Connect in a frame |
+
+The rules are the ones of the TypeScript build, with these differences. A digest for each script takes the place of `'unsafe-inline'`. The registry is not a source of scripts, because the packages are part of the site. `'wasm-unsafe-eval'` keeps WebAssembly when a policy of your own drops `'unsafe-eval'`. The last rule is new. Images, frames and connections have no limit, because a user can add a remote drive at any address, and the hosts for sign-in and analytics come from the settings. The pages of the API keep their own rules.
+
+To add sources, set `server.connect.contentSecurityPolicy` to an object. This example lets another site embed Connect, for example with `?embed=1`:
+
+```json
+{
+  "server": {
+    "connect": {
+      "bundle": "site.zip",
+      "contentSecurityPolicy": {
+        "frame-ancestors": ["https://studio.example"]
+      }
+    }
+  }
+}
+```
+
+- A rule that the default does not have, such as `connect-src`, starts with only your sources and limits the site to them.
+- A text replaces the whole policy. It must permit the scripts inside the page, so copy the digests from the header that the server sends.
+- `false` turns the policy off. Use it only when a proxy adds a policy.
+- `PH_CONNECT_CONTENT_SECURITY_POLICY` takes the same three forms and replaces the value of the file.
+
+The server does not start with an invalid value. A page that a tab opens offline has the policy from its last visit.
+
+**On another web server**, the page of a built site has the same rules in a tag, without `frame-ancestors`, because a browser accepts that rule only as a header. Add `Content-Security-Policy: frame-ancestors 'self'` to the answers of that server. Switchboard removes the tag and sends the header instead.
+
 ## Replace a TypeScript site
 
 The Rust worker has its own browser database and never writes to the TypeScript one. Deploy the Rust site on the same origin, and set `connect.instance.namespace` to the namespace of the TypeScript site. A site without this setting uses `reactor` at the root path. With another namespace, the new site cannot find the earlier documents.

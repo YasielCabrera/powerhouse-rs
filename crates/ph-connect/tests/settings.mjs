@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import {
   existsSync,
   mkdirSync,
@@ -44,13 +45,17 @@ function build(config, output = archive) {
 }
 
 let server;
-async function start(settings, port = 0) {
+async function start(settings, port = 0, policy) {
   const args = ["--host", "127.0.0.1", "--port", String(port), "--examples"];
   args.push("--data-dir", join(temp, "store"), "--connect", archive);
   const child = spawn("target/debug/ph-switchboard", args, {
-    env: settings
-      ? { ...env, PH_CONNECT_CONFIG_JSON: JSON.stringify(settings) }
-      : env,
+    env: {
+      ...env,
+      ...(settings && { PH_CONNECT_CONFIG_JSON: JSON.stringify(settings) }),
+      ...(policy && {
+        PH_CONNECT_CONTENT_SECURITY_POLICY: JSON.stringify(policy),
+      }),
+    },
     stdio: ["ignore", "pipe", "inherit"],
   });
   server = { child, done: once(child, "close") };
@@ -91,6 +96,7 @@ function png(size) {
 }
 
 let context;
+let studio;
 async function open(profile) {
   context = await launch(browserName, join(temp, profile), {
     loopbackOnly: true,
@@ -308,6 +314,7 @@ try {
     }),
     ["Harbor desk", "Harbor desk"],
   );
+  await context.close();
   for (const [key, connect] of Object.entries({
     "connect.instance.namespace": { instance: { namespace: "other" } },
     "connect.reactor.featureFlags.authGroups": {
@@ -319,8 +326,58 @@ try {
   console.log(
     "PASS a deployment changed the settings of the same archive, also after a cold start without the server",
   );
+
+  // Another site that shows Connect in a frame, as Vetra Studio does.
+  studio = createServer((request, response) => {
+    response.setHeader("content-type", "text/html");
+    const to = new URL(request.url, "http://studio").searchParams.get("site");
+    response.end(`<iframe src="${to}"></iframe>`);
+  });
+  studio.listen(0, "127.0.0.1");
+  await once(studio, "listening");
+  const outside = `http://127.0.0.1:${studio.address().port}`;
+  for (const [profile, policy] of [
+    ["framed", undefined],
+    ["studio", { "frame-ancestors": [outside] }],
+  ]) {
+    const home = (await start(undefined, 0, policy)) + "/connect/";
+    page = await open(profile);
+    const reply = await page.goto(home + "?embed=1");
+    const [name] = await Promise.all([
+      reply.headerValue("content-security-policy"),
+      page.getByRole("heading", { name: "Create New Drive" }).waitFor(),
+    ]);
+    assert(name.includes("frame-ancestors 'self'"), name);
+    assert(!(await reply.text()).includes("data-ph-policy"));
+    // The page has inline scripts of its own. A foreign one does not run.
+    const ran = await page.evaluate(() => {
+      const script = document.createElement("script");
+      script.textContent = "window.foreign = true";
+      document.head.append(script);
+      return !!window.foreign;
+    });
+    assert.equal(ran, false);
+    await page.goto(outside + "/?site=" + encodeURIComponent(home));
+    const frame = page
+      .frameLocator("iframe")
+      .getByRole("heading", { name: "Create New Drive" });
+    if (policy) await frame.waitFor();
+    else {
+      // The browser shows its own error page instead of the site.
+      const inner = () => page.frames().find((f) => f.parentFrame());
+      await page.waitForFunction(() => document.readyState === "complete");
+      assert(!inner()?.url().startsWith(home), inner()?.url());
+      assert.equal(await frame.count(), 0);
+    }
+    await context.close();
+    await stop();
+  }
+  console.log(
+    "PASS the site refused foreign scripts and frames, and a deployment permitted one more site to frame it",
+  );
 } finally {
   await context?.close();
+  studio?.close();
   await stop();
   rmSync(temp, { recursive: true, force: true });
   rmSync(project, { recursive: true, force: true });

@@ -1,4 +1,6 @@
+use crate::policy;
 use anyhow::{Context, Result, ensure};
+use axum::http::HeaderValue;
 use bytes::Bytes;
 use headers::ETag;
 use serde::Serialize;
@@ -139,6 +141,12 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn etag(bytes: &[u8]) -> Result<ETag> {
+    format!(r#"W/"{}""#, digest(bytes))
+        .parse()
+        .context("invalid etag")
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
@@ -153,12 +161,12 @@ pub(crate) struct Asset {
     pub(crate) bytes: Bytes,
     pub(crate) mime: String,
     pub(crate) etag: ETag,
+    /// The Content-Security-Policy of a page.
+    pub(crate) policy: Option<HeaderValue>,
 }
 impl Asset {
     fn new(name: &str, bytes: Vec<u8>) -> Result<Self> {
-        let etag = format!(r#"W/"{}""#, digest(&bytes))
-            .parse()
-            .context("invalid etag")?;
+        let etag = etag(&bytes)?;
         let mime = match name.rsplit('.').next() {
             Some("mjs" | "js") => "text/javascript".into(),
             Some("wasm") => "application/wasm".into(),
@@ -171,6 +179,7 @@ impl Asset {
             bytes: bytes.into(),
             etag,
             mime,
+            policy: None,
         })
     }
 }
@@ -205,6 +214,16 @@ impl Bundle {
         Ok(self)
     }
 
+    /// The same site with another Content-Security-Policy. An object adds
+    /// sources to the rules of the default, a text replaces the policy and
+    /// `false` turns it off.
+    pub fn with_policy(mut self, change: &serde_json::Value) -> Result<Self> {
+        let mut files = BTreeMap::clone(&self.files);
+        protect(&mut files, change)?;
+        self.files = Arc::new(files);
+        Ok(self)
+    }
+
     /// Compile-time binding to a specific loopback origin and sign-in mode.
     pub fn desktop_policy(&self) -> Option<serde_json::Value> {
         serde_json::from_slice(&self.files.get("desktop-host.json")?.bytes).ok()
@@ -228,7 +247,7 @@ impl Bundle {
     /// Validate the complete site before making any byte public. No archive
     /// content is ever extracted onto the server filesystem.
     pub fn open(path: &Path, expected_sha256: Option<&str>) -> Result<Self> {
-        let (files, inventory) = read(path, expected_sha256)?;
+        let (mut files, inventory) = read(path, expected_sha256)?;
         ensure!(
             !files.contains_key(crate::shell::MANIFEST),
             "a compiler shell is not a public site"
@@ -257,6 +276,7 @@ impl Bundle {
             .map(|asset| crate::Catalog::read(&asset.bytes).map(Arc::new))
             .transpose()
             .context("invalid Connect model inventory")?;
+        protect(&mut files, &serde_json::Value::Null)?;
         Ok(Self {
             base: base.into(),
             models,
@@ -264,6 +284,20 @@ impl Bundle {
             files: Arc::new(files),
         })
     }
+}
+
+fn protect(files: &mut BTreeMap<String, Asset>, change: &serde_json::Value) -> Result<()> {
+    let pages = |asset: &&mut Asset| asset.mime.starts_with("text/html");
+    for page in files.values_mut().filter(pages) {
+        let html = policy::strip(&String::from_utf8_lossy(&page.bytes));
+        page.policy = policy::header(&html, change)?;
+        // A stored copy must not keep the previous policy.
+        let mut seen = html.clone().into_bytes();
+        seen.extend(page.policy.iter().flat_map(|policy| policy.as_bytes()));
+        page.etag = etag(&seen)?;
+        page.bytes = html.into();
+    }
+    Ok(())
 }
 
 pub(crate) fn read(
