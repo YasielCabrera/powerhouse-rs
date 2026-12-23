@@ -3,9 +3,10 @@
 //! step is INDETERMINATE until an administrator settles or repeats it.
 use crate::{
     Action, Effect, Engine, Result, Run, Step, StepRecord, StepStatus, Value, Workflow,
-    journal::RUNS, json,
+    journal::{RUNS, conflict},
+    json,
 };
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Who settled a step, and why its outcome was unknown.
@@ -92,6 +93,23 @@ impl Engine {
     /// Record what really happened in an INDETERMINATE step. The run stays
     /// failed, and a rerun goes on from there.
     pub async fn settle_step(
+        &self,
+        id: &str,
+        path: &str,
+        outcome: Settled,
+        by: Option<String>,
+    ) -> Result<Run> {
+        for _ in 0..32 {
+            let settled = self.settle(id, path, outcome.clone(), by.clone()).await;
+            match settled {
+                Err(e) if conflict(&e) => {}
+                settled => return settled,
+            }
+        }
+        bail!("workflow run busy")
+    }
+    /// One attempt. The caller reads the run again after a conflict.
+    async fn settle(
         &self,
         id: &str,
         path: &str,

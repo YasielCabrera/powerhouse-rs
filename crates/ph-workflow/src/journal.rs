@@ -539,13 +539,21 @@ impl Engine {
     }
     pub async fn unpark(&self, id: &str) -> Result<()> {
         ensure!(self.is_known(id), "workflow not registered");
-        let (rev, mut pool) = self.pool().await?;
-        pool.unpark(id);
-        let mut b = Commit::default();
-        b.guard(POOL, "slots", rev).put(POOL, "slots", json!(pool));
-        self.store.commit(b).await?;
-        self.wake.notify_one();
-        Ok(())
+        for _ in 0..32 {
+            let (rev, mut pool) = self.pool().await?;
+            pool.unpark(id);
+            let mut b = Commit::default();
+            b.guard(POOL, "slots", rev).put(POOL, "slots", json!(pool));
+            match self.store.commit(b).await {
+                Ok(_) => {
+                    self.wake.notify_one();
+                    return Ok(());
+                }
+                Err(e) if e.is_conflict() => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("workflow scheduler busy")
     }
     /// Go on with a run that waits. The answer does not have its steps.
     pub async fn resume(&self, id: &str, waitpoint: &str, payload: Value) -> Result<Run> {
@@ -674,16 +682,26 @@ impl Engine {
         Ok(run)
     }
     pub async fn cancel(&self, id: &str) -> Result<()> {
-        let job = self.head(id).await?;
-        if !job.entry.run.status.terminal() {
+        for _ in 0..32 {
+            let job = self.head(id).await?;
+            if job.entry.run.status.terminal() {
+                return Ok(());
+            }
             let mut batch = Commit::default();
             batch
                 .guard(RUNS, id, job.revision)
                 .put(CANCEL, id, json!(true));
-            self.store.commit(batch).await?;
-            self.wake.notify_one();
+            match self.store.commit(batch).await {
+                Ok(_) => {
+                    self.wake.notify_one();
+                    return Ok(());
+                }
+                // The run went on in the meantime.
+                Err(e) if e.is_conflict() => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(())
+        bail!("workflow cancellation busy")
     }
     pub(crate) async fn cancelled(&self, id: &str) -> Result<bool> {
         Ok(self.store.get(CANCEL, id).await?.value.is_some())
