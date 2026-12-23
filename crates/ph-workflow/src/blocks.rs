@@ -331,6 +331,8 @@ impl Action for Core {
         match self.0.as_str() {
             "branch" => conditions::branch(c.input),
             "router" => conditions::router(c.input),
+            "assert" => conditions::assert(c.input),
+            "loop" => conditions::loop_items(c.input),
             name => builtin(name, c).map_err(|e| Failure::new("CoreActionError", e.to_string())),
         }
     }
@@ -446,39 +448,6 @@ async fn wait_for_webhook(c: Call<'_>) -> Result<Outcome> {
 fn builtin(name: &str, c: Call<'_>) -> Result<Outcome> {
     let v = c.input;
     Ok(match name {
-        "assert" => {
-            let raw = &v["value"];
-            let text = if raw.is_null() {
-                String::new()
-            } else {
-                raw.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| raw.to_string())
-            };
-            let normalized = text.trim().to_lowercase();
-            let list = |name: &str| {
-                v[name]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_lowercase())
-                    .collect::<Vec<_>>()
-            };
-            let allow = list("allowValues");
-            ensure!(
-                (v["allowEmpty"] == true || !normalized.is_empty())
-                    && !list("rejectValues").contains(&normalized)
-                    && (allow.is_empty() || allow.contains(&normalized)),
-                "{}",
-                v["message"].as_str().unwrap_or("assertion failed")
-            );
-            Outcome::next(json!({"value":raw}))
-        }
-        "loop" => {
-            ensure!(v["items"].is_array(), "loop expects a list");
-            Outcome::Loop
-        }
         "stop" => match configured_response(v)? {
             Some(response) => Outcome::Respond {
                 value: json!({"response":response}),

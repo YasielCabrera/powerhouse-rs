@@ -1,6 +1,6 @@
-//! The core blocks that test a condition: `branch` and `router`. They give the
-//! answers and errors of the TypeScript blocks. A value of the wrong type fails
-//! the step.
+//! The core blocks that test values: `branch`, `router`, `assert` and the
+//! items of `loop`. They give the answers and errors of the TypeScript blocks.
+//! A value of the wrong type fails the step.
 use crate::{Failure, Outcome, Value, dates, ecma, json};
 use std::borrow::Cow;
 
@@ -194,4 +194,66 @@ pub(crate) fn router(input: &Value) -> Result<Outcome, Failure> {
     }
     let none = json!({"branch":null,"index":null});
     Ok(Outcome::port("otherwise", none))
+}
+
+pub(crate) fn assert(input: &Value) -> Result<Outcome, Failure> {
+    let value = input.get("value");
+    let text = match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => ecma::json(value),
+    };
+    let text = ecma::trim(&text);
+    let list = |name: &str| {
+        let entries = match &input[name] {
+            text @ Value::String(_) => std::slice::from_ref(text),
+            Value::Array(entries) => entries,
+            _ => &[],
+        };
+        let entries = entries
+            .iter()
+            .map(|entry| ecma::trim(&ecma::string(entry)).to_lowercase());
+        entries
+            .filter(|entry| !entry.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let (found, allowed) = (text.to_lowercase(), list("allowValues"));
+    let reason = if text.is_empty() && input["allowEmpty"] != true {
+        "value is empty".into()
+    } else if list("rejectValues").contains(&found) {
+        format!("value is a rejected value (\"{text}\")")
+    } else if !allowed.is_empty() && !allowed.contains(&found) {
+        let allowed = allowed.join(", ");
+        format!("value \"{text}\" is not one of the allowed values ({allowed})")
+    } else {
+        return Ok(Outcome::next(
+            value.map_or_else(|| json!({}), |value| json!({"value":value})),
+        ));
+    };
+    let message = input["message"].as_str().filter(|text| !text.is_empty());
+    let message = message.map_or_else(|| format!("Assert: {reason}"), str::to_owned);
+    Err(Failure::new("Error", message))
+}
+/// Only a list has items.
+pub(crate) fn loop_items(input: &Value) -> Result<Outcome, Failure> {
+    let items = &input["items"];
+    if items.is_array() {
+        return Ok(Outcome::Loop);
+    }
+    let kind = match items {
+        Value::Null => "",
+        Value::Bool(_) => "boolean ",
+        Value::Number(_) => "number ",
+        Value::String(_) => "string ",
+        _ => "object ",
+    };
+    let got = match items {
+        Value::Null => "nothing".into(),
+        items => {
+            let units: Vec<_> = ecma::json(items).encode_utf16().take(60).collect();
+            format!("{kind}{}", String::from_utf16_lossy(&units))
+        }
+    };
+    let message = format!("Loop: items must be a list, got {got}");
+    Err(Failure::new("LoopItemsError", message))
 }

@@ -1462,10 +1462,11 @@ An approver also needs `WRITE`. If the setting has a value but gives no address,
 
 ### Conditions and dates
 
-The `branch` and `router` steps give the results and errors of TypeScript:
+The `branch`, `router` and `assert` steps give the results and errors of TypeScript:
 
 - `EXISTS` and `DOES_NOT_EXIST` accept a value that is missing, for example `{{trigger.payload.reviewer}}` of a payload without a reviewer. With every other operator a missing value fails the step.
 - A value of the wrong type fails the step. The text `"7"` is a number for the `NUMBER` operators, and `"yes"` is not true or false.
+- `rejectValues` and `allowValues` of `assert` are lists, or one text. A number or `true` in the list matches the same text.
 
 A date with a time but without a time zone, such as `2026-03-29T09:00:00`, is a local time of the server. Set the `TZ` variable of the server, or write the zone into the date: `2026-03-29T09:00:00+02:00`. A date without a time, `2026-03-29`, starts at midnight UTC. These rules apply to the `DATE` operators and the `until` setting of `delay`.
 
