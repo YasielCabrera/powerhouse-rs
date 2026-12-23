@@ -98,7 +98,8 @@ function listen(url, id) {
 }
 
 async function exercise(manifest) {
-  const proc = spawn(server, command(manifest), {
+  // The documents of this test have the type of an example model.
+  const proc = spawn(server, [...command(manifest), "--examples"], {
     stdio: ["ignore", "pipe", "inherit"],
   });
   const closed = once(proc, "exit");
