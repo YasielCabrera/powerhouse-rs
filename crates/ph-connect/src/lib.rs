@@ -6,6 +6,6 @@ mod catalog;
 pub use catalog::{CATALOG, Catalog};
 mod http;
 mod shell;
-pub use archive::{Bundle, Inventory, pack};
+pub use archive::{Bundle, Inventory, base_path, pack};
 pub use http::mount;
 pub use shell::{Shell, ShellInfo};

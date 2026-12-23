@@ -9,8 +9,9 @@ import {
   readdirSync,
   realpathSync,
 } from "node:fs";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import { createRequire } from "node:module";
+import { defaultIcons } from "./brand.mjs";
 import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
 // The packages of a site are fixed when it is built. Connect's read-only list
@@ -34,6 +35,8 @@ const fixedPackages = {
     ["Open package manager", "Show packages"],
   ],
 };
+// The base path of a compiled shell. A site build replaces it with its own.
+const shellBase = "/ph-shell-base/";
 // All generated assets go into the chosen output directory. The TypeScript
 // checkout supplies the official shell, styles and generic drive explorer.
 export async function buildClient({
@@ -49,6 +52,8 @@ export async function buildClient({
   profileNamespace,
   capture = false,
   shell,
+  // The public path of the site, with a slash at both ends.
+  base = "/",
 }) {
   if (!root && !shell)
     throw Error("Set PH_TS_SOURCE to a prepared read-only Powerhouse checkout");
@@ -105,7 +110,7 @@ export async function buildClient({
         MODE: "production",
         PROD: true,
         DEV: false,
-        BASE_URL: "/",
+        BASE_URL: capture ? shellBase : base,
         PH_CONNECT_VERSION: version,
       }),
       CONNECT_VERSION: JSON.stringify(version),
@@ -230,6 +235,16 @@ export async function buildClient({
             );
           }
           if (shell) {
+            b.onLoad({ filter: /\.js$/, namespace: "file" }, ({ path }) =>
+              dirname(path) === app
+                ? {
+                    contents: readFileSync(path, "utf8").replaceAll(
+                      shellBase,
+                      base,
+                    ),
+                  }
+                : undefined,
+            );
             b.onResolve({ filter: /^ph-shell:(identity|rpc)$/ }, (args) => {
               const identity = args.path === "ph-shell:identity";
               if (identity && profileNamespace)
@@ -408,22 +423,28 @@ export async function buildClient({
     if (readdirSync(out).includes("main.css"))
       css.push(readFileSync(main, "utf8"));
     writeFileSync(main, css.join("\n"));
-    copyFileSync(join(shell, "template.html"), join(out, "index.html"));
+    const page = readFileSync(join(shell, "template.html"), "utf8");
+    writeFileSync(join(out, "index.html"), page.replaceAll(shellBase, base));
     return;
   }
   copyFileSync(join(app, "dist/style.css"), join(out, "style.css"));
   await recordStyles(join(app, "style.css"));
+  const start = capture ? shellBase : base;
   let html = readFileSync(join(app, "index.html"), "utf8")
-    .replace("%BASE_URL%icon.ico", "data:,")
-    .replace("/main.tsx", "/main.js")
-    .replace("</head>", '<link rel="stylesheet" href="/main.css"/></head>');
+    .replace("%BASE_URL%", start)
+    .replace('"/style.css"', `"${start}style.css"`)
+    .replace("/main.tsx", start + (production ? "bootstrap.js" : "main.js"))
+    .replace(
+      "</head>",
+      `<link rel="stylesheet" href="${start}main.css"/></head>`,
+    );
   if (production)
-    html = html
-      .replace("/main.js", "/bootstrap.js")
-      .replace(
-        "</head>",
-        '<link rel="manifest" href="/manifest.webmanifest"/></head>',
-      );
+    html = html.replace(
+      "</head>",
+      `<link rel="manifest" href="${start}manifest.webmanifest"/></head>`,
+    );
+  for (const name of capture ? defaultIcons : ["icon.ico"])
+    copyFileSync(join(app, "assets", name), join(out, name));
   writeFileSync(join(out, capture ? "template.html" : "index.html"), html);
   console.log(
     "Connect",

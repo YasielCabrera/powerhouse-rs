@@ -29,6 +29,7 @@ pub struct Probe {
 }
 
 pub struct WebWindow {
+    /// The first page. The files of the site are next to it.
     pub url: String,
     pub profile: PathBuf,
     pub settings: Window,
@@ -72,9 +73,11 @@ impl WebWindow {
                 bytes
             }
         };
+        let worker = Url::parse(&self.url)?.join("__reactor_worker__/key-worker.js")?;
         let literal = Zeroizing::new(serde_json::to_string(bytes.as_slice())?);
         Ok(include_str!("window/profile.js")
             .replace("__PH_ORIGIN__", &serde_json::to_string(&local)?)
+            .replace("__PH_WORKER__", &serde_json::to_string(&worker)?)
             .replace("__PH_PROFILE__", &literal))
     }
     /// Run on the main thread. Cancelling `stop` closes the window and

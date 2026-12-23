@@ -13,10 +13,12 @@ import { web } from "./web.mjs";
 import { buildClient } from "./client.mjs";
 import { packWorker } from "../../ph-connect-worker/js/package.mjs";
 import { offline } from "./offline.mjs";
+import { brand } from "./brand.mjs";
 import { save } from "../../ph-connect-worker/js/licenses.mjs";
 import {
   buildRuntimeConfig,
   connectRuntimeConfigSchema,
+  normalizeBasePath,
 } from "@powerhousedao/shared/connect";
 
 const quote = JSON.stringify;
@@ -43,6 +45,7 @@ const namespace = config.connect?.instance?.namespace;
 if (!/^[A-Za-z0-9._-]{1,128}$/.test(namespace ?? ""))
   throw Error("Set connect.instance.namespace in the public configuration");
 const instance = config.connect.instance;
+const base = normalizeBasePath(config.connect.app?.basePath ?? "/");
 const storeless = instance.reactorClient === "remote";
 // Only explicitly selected public fields go into a wallet-enabled owner.
 const identity = rawConfig.rustRenown;
@@ -101,9 +104,12 @@ if (
   (!storeless && instance.reactorWorker === false) ||
   !["worker", "router", "remote", undefined].includes(instance.reactorClient)
 )
-  throw Error("Select worker, router or remote mode for this deployment");
+  throw Error(
+    "connect.instance.reactorClient: select worker, router or remote, and set connect.instance.reactorWorker to false only for remote",
+  );
 instance.reactorWorker = !storeless;
-instance.reactorClient ??= "worker";
+// As in TypeScript, the older setting chooses the same mode.
+instance.reactorClient ??= instance.multiReactor ? "router" : "worker";
 const drives = config.connect.drives?.defaultDrives ?? [];
 // Local configured IDs name the seed. The Rust worker creates a signed
 // document and stores the one-time receipt. Only remote links go to the UI.
@@ -231,6 +237,13 @@ try {
   `,
   );
   mkdirSync(out, { recursive: true });
+  // A setting that cannot be applied stops the build before the slow part.
+  const { manifest, page, copy } = brand({
+    project,
+    config,
+    assets: shell ?? resolve(root, "apps/connect/assets"),
+    path: base,
+  });
   await buildClient({
     root,
     shell,
@@ -242,16 +255,20 @@ try {
     typescriptStore,
     profileNamespace: wallet ? namespace : undefined,
     production: true,
+    base,
   });
+  copy(out);
+  const index = file("index.html");
+  writeFileSync(index, page(readFileSync(index, "utf8")));
   if (!storeless) await packWorker(local("owner"), file("__reactor_worker__"));
   writeFileSync(
     file("bootstrap.js"),
     storeless || desktop
-      ? 'await import("/main.js");'
+      ? 'await import("./main.js");'
       : `
-    import {prepareConnect} from "/__reactor_worker__/prepare.js";
+    import {prepareConnect} from "./__reactor_worker__/prepare.js";
     await prepareConnect({namespace:${quote(namespace)}});
-    await import("/main.js");
+    await import("./main.js");
   `,
   );
   mkdirSync(file("__vendor__"));
@@ -268,21 +285,19 @@ try {
       file("desktop-host.json"),
       quote({ connectPort: desktop.connectPort, signIn: desktop.signIn }),
     );
-  const manifest = {
-    name: "Powerhouse Connect",
-    short_name: "Connect",
-    start_url: "/",
-    scope: "/",
-    display: "standalone",
-    ...(existsSync(input("manifest.webmanifest"))
-      ? JSON.parse(readFileSync(input("manifest.webmanifest"), "utf8"))
-      : {}),
-  };
   writeFileSync(file("manifest.webmanifest"), quote(manifest));
   if (existsSync(input("icon.png")))
     copyFileSync(input("icon.png"), file("icon.png"));
-  if (config.connect?.app?.offline)
-    await offline({ root, shell, out, manifest });
+  // As in TypeScript, a site works offline unless the setting is false.
+  if (config.connect.app?.offline ?? true)
+    await offline({
+      root,
+      shell,
+      out,
+      manifest,
+      base,
+      pwa: config.connect.pwa,
+    });
   save();
 } finally {
   rmSync(temp, { recursive: true, force: true });

@@ -62,15 +62,16 @@ try {
     digest,
   );
   for (const browser of (env.PH_BROWSER ?? "chromium").split(",")) {
-    execFileSync(
-      process.execPath,
-      ["crates/ph-connect/tests/site.mjs", "--shell", shell],
-      {
-        env: { ...env, PH_BROWSER: browser },
-        stdio: "inherit",
-        timeout: 240000,
-      },
-    );
+    for (const test of ["site.mjs", "settings.mjs"])
+      execFileSync(
+        process.execPath,
+        ["crates/ph-connect/tests/" + test, "--shell", shell],
+        {
+          env: { ...env, PH_BROWSER: browser },
+          stdio: "inherit",
+          timeout: 240000,
+        },
+      );
   }
 } catch (error) {
   // Let Node drain its worker threads after a child reports a failure.
