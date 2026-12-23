@@ -488,6 +488,10 @@ impl Builder {
         load_packages(&self.config, self.registry.clone(), &self.loader)
     }
     pub async fn open(self) -> Result<Runtime> {
+        // This future is too large for the stack of the caller.
+        Box::pin(self.open_now()).await
+    }
+    async fn open_now(self) -> Result<Runtime> {
         self.config.validate()?;
         let mut cfg = self.config;
         if self.backend.is_none() {
