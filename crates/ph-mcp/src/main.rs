@@ -37,8 +37,8 @@ async fn main() -> Result<()> {
     })
     .await?;
     let options = Options {
-        allow_writes: args.allow_writes,
-        allow_delete: args.allow_delete,
+        allow_writes: Some(args.allow_writes),
+        allow_delete: Some(args.allow_delete),
         allowed_action_types: (!args.allow_action.is_empty())
             .then(|| args.allow_action.into_iter().collect()),
         ..Options::default()

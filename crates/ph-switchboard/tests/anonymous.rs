@@ -48,7 +48,6 @@ async fn server(change: impl FnOnce(&mut Config)) -> Result<Server> {
     config.server.drive_nodes = true;
     config.server.inspection_admin = true;
     config.workflow_runtime = Some(true);
-    config.mcp = Some(Default::default());
     config.authorization.admins = vec![ADMIN.into()];
     change(&mut config);
     let server = Switchboard::start(config).await?;
@@ -427,7 +426,49 @@ async fn the_other_addresses_of_a_restricted_server() -> Result<()> {
         for path in ["/metrics", "/operations"] {
             assert_eq!(status(&server, path).await?, 403, "{path}");
         }
-        assert_eq!(status(&server, "/mcp").await?, 401);
+        // MCP answers GET with 405. Its tools show nothing more than GraphQL.
+        assert_eq!(
+            status(&server, "/mcp").await?,
+            if required { 401 } else { 405 }
+        );
+        let calls = [
+            ("getDrives", json!({})),
+            ("getDocument", json!({"documentId":server.document})),
+            ("getDocument", json!({"documentId":"unknown"})),
+            ("getDocuments", json!({"parentId":server.document})),
+            ("getDrive", json!({"driveId":server.document})),
+            ("createDocument", json!({"documentType":"lab/sprint"})),
+            (
+                "addActions",
+                json!({"documentId":server.document,"actions":[{"type":"SET_NAME","input":{"name":"x"}}]}),
+            ),
+            ("deleteDocument", json!({"documentId":server.document})),
+        ];
+        for (name, arguments) in calls {
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}});
+            let answer = Client::new()
+                .post(format!("{}/mcp", server.server.url()))
+                .header("accept", "application/json, text/event-stream")
+                .json(&body)
+                .send()
+                .await?;
+            assert_eq!(answer.status().as_u16(), if required { 401 } else { 200 });
+            let answer: Value = answer.json().await?;
+            assert!(!answer.to_string().contains("confidential"), "{answer}");
+            if required {
+                assert_eq!(answer["error"]["code"], -32000, "{answer}");
+                assert!(answer["id"].is_null() && answer["result"].is_null());
+            } else if name == "getDrives" {
+                assert_eq!(
+                    answer["result"]["structuredContent"],
+                    json!({"drives":[]}),
+                    "{answer}"
+                );
+            } else {
+                assert_eq!(answer["result"]["isError"], true, "{name}: {answer}");
+            }
+        }
         // A file of a private document, and one of an unknown document.
         for document in [server.document.as_str(), "unknown"] {
             let file = format!("/attachments/{}?documentId={document}", "0".repeat(64));

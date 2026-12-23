@@ -655,7 +655,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ),
         ("DOCUMENT_MODEL_SUBGRAPHS_ENABLED", "false"),
         ("INSPECTION_ENABLED", "false"),
-        ("MCP_ENABLED", "true"),
+        ("PH_MCP_ALLOW_WRITES", "false"),
         ("HEROKU_APP_DEFAULT_DOMAIN_NAME", "team.example.test"),
         ("RENOWN_URL", "https://renown.example.test"),
         ("CREDENTIAL_VERIFICATION_CACHE_TTL_MS", "1500"),
@@ -675,7 +675,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
     assert_eq!(cfg.node.job_retention_days, 30);
     assert_eq!(cfg.node.keyframes.rule("lab/sprint").interval, 25);
     assert!(!cfg.server.model_graphs && !cfg.server.inspection);
-    assert!(!cfg.mcp.context("MCP")?.allow_writes);
+    assert!(!cfg.tools().context("MCP")?.writes());
     assert_eq!(
         cfg.server.public_url.as_deref(),
         Some("https://team.example.test")

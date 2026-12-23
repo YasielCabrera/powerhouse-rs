@@ -278,6 +278,64 @@ fn trusted_pages_and_names_come_from_the_file_or_the_environment() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn mcp_is_on_and_writes_only_on_loopback() -> Result<()> {
+    let folder = Folder::new(json!({}));
+    let remote = [
+        ("PH_SWITCHBOARD_HOST", "0.0.0.0"),
+        ("AUTH_ENABLED", "true"),
+        ("PH_SWITCHBOARD_ADMINS", ADMIN),
+    ];
+    // None is off. Otherwise: whether tools write, and whether they delete.
+    let tools = |file: Value, pairs: &[(&str, &str)]| -> Result<_> {
+        let (config, notices) = folder.load(Some(file), pairs)?;
+        let saved: Config = serde_json::from_value(serde_json::to_value(&config)?)?;
+        let view = |c: &Config| c.tools().map(|t| (t.writes(), t.deletes()));
+        assert_eq!(view(&saved), view(&config));
+        Ok((view(&config), notices.join("\n")))
+    };
+    let on = ("PH_MCP_ALLOW_WRITES", "true");
+    let off = ("PH_MCP_ALLOW_WRITES", "false");
+    let with = |pair| [&remote[..], &[pair]].concat();
+    for (file, pairs, expected) in [
+        (json!({}), vec![], Some((true, true))),
+        (json!({}), vec![off], Some((false, false))),
+        (json!({}), remote.to_vec(), Some((false, false))),
+        (json!({}), with(on), Some((true, true))),
+        (json!({"mcp": true}), vec![], Some((true, true))),
+        (
+            json!({"mcp": {"allowWrites": false}}),
+            vec![],
+            Some((false, false)),
+        ),
+        (
+            json!({"mcp": {"allowWrites": true}}),
+            remote.to_vec(),
+            Some((true, true)),
+        ),
+        (
+            json!({"mcp": {"allowDelete": false}}),
+            with(on),
+            Some((true, false)),
+        ),
+        (json!({"mcp": false}), vec![], None),
+        (json!({"mcp": null}), vec![], None),
+        (json!({}), vec![("MCP_ENABLED", "false")], None),
+    ] {
+        let (found, notices) = tools(file.clone(), &pairs)?;
+        assert_eq!(found, expected, "{file} {pairs:?}");
+        assert!(!notices.contains("MCP"), "{notices}");
+    }
+    for pair in [("MCP_ENABLED", "true"), on] {
+        let (found, notices) = tools(json!({"mcp": false}), &[pair])?;
+        assert_eq!(found, None);
+        assert!(notices.contains(pair.0), "{notices}");
+    }
+    assert!(tools(json!({"mcp": {"allowWrite": true}}), &[]).is_err());
+    assert!(tools(json!({}), &[("PH_MCP_ALLOW_WRITES", "maybe")]).is_err());
+    Ok(())
+}
+
 /// A value for a variable, and the variables that it needs beside it.
 type Example = (&'static str, Vec<(&'static str, &'static str)>);
 
@@ -318,7 +376,7 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
         ("INSPECTION_ADMIN_ENABLED", "true", vec![auth]),
         ("INSPECTION_ENABLED", "false", vec![]),
         ("MAX_SKIP_THRESHOLD", "5", vec![]),
-        ("MCP_ENABLED", "true", vec![]),
+        ("MCP_ENABLED", "false", vec![]),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", otel.1, vec![]),
         ("OTEL_METRIC_EXPORT_INTERVAL", "500", vec![otel]),
         ("OTEL_SERVICE_NAME", "team", vec![otel]),

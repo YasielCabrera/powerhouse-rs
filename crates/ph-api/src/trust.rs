@@ -1,6 +1,6 @@
 //! Which addresses, browsers and proxies a server trusts. HTTP, WebSocket,
 //! event streams, MCP, package routes and attachment links all ask here.
-use crate::http::failure;
+use crate::http::{failure, rpc_failure};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -33,6 +33,8 @@ pub struct Trust {
     /// Whether the operator listed host names, apart from the origins.
     listed_hosts: bool,
     forwarded_headers: bool,
+    /// The path whose clients read JSON-RPC errors.
+    rpc_path: Option<String>,
 }
 
 /// Where a client reached this server.
@@ -85,6 +87,13 @@ impl Trust {
     /// Only for a server behind a proxy that overwrites these headers.
     pub fn forwarded_headers(mut self, trusted: bool) -> Self {
         self.forwarded_headers = trusted;
+        self
+    }
+
+    /// Answer a refused request to this path with a JSON-RPC error. Leave out
+    /// the prefix under which the protected router is nested.
+    pub fn rpc_path(mut self, path: impl Into<String>) -> Self {
+        self.rpc_path = Some(path.into());
         self
     }
 
@@ -197,10 +206,11 @@ impl Trust {
         let warned = Arc::new(Once::new());
         let check = move |request: Request, next: Next| {
             let refused = trust.foreign_host(&request);
+            let rpc = trust.rpc_path.as_deref() == Some(request.uri().path());
             let warned = warned.clone();
             async move {
                 match refused {
-                    Some(name) => refuse(&name, &warned),
+                    Some(name) => refuse(&name, &warned, rpc),
                     None => next.run(request).await,
                 }
             }
@@ -242,13 +252,14 @@ impl Trust {
     }
 }
 
-fn refuse(name: &str, warned: &Once) -> Response {
+fn refuse(name: &str, warned: &Once, rpc: bool) -> Response {
     let message = format!(
         "This server does not accept the host name {name:?}. Add a name that you trust to server.allowedHosts or PH_SWITCHBOARD_ALLOWED_HOSTS."
     );
     // Any page can cause this, so do not let it fill the log.
     warned.call_once(|| tracing::warn!("refused a request. {message}"));
-    failure(StatusCode::FORBIDDEN, "HOST_NOT_ALLOWED", &message)
+    let answer = if rpc { rpc_failure } else { failure };
+    answer(StatusCode::FORBIDDEN, "HOST_NOT_ALLOWED", &message)
 }
 
 /// The host in `name` or `name:port`, the way a browser writes it.

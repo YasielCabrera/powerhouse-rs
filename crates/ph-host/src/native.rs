@@ -216,7 +216,7 @@ impl Server {
             }
         }
         if mcp {
-            notices.push("MCP starts in read-only mode. Explicitly enable writes in the server configuration when needed.".into());
+            notices.push("The MCP tools can write, because this server listens on loopback. Set mcp.allowWrites to false for tools that only read.".into());
         }
         let resolved = node.resolve_drives()?;
         let declared: BTreeMap<_, _> = node

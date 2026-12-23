@@ -2,7 +2,7 @@
 //! The ephemeral bearer only travels over the test's private stdout pipe.
 use anyhow::Result;
 use ph_identity::AuthorizationPolicy;
-use ph_switchboard::{Config, Switchboard, mcp};
+use ph_switchboard::{Config, Switchboard};
 use serde_json::json;
 use std::io::{BufRead, Write};
 #[tokio::main]
@@ -19,11 +19,6 @@ async fn main() -> Result<()> {
     config.node.data_dir = dir.path().to_owned();
     config.authorization.policy = AuthorizationPolicy::AdminOnly;
     config.authorization.audience = Some("local-test".into());
-    config.mcp = Some(mcp::Options {
-        allow_writes: true,
-        allow_delete: true,
-        ..Default::default()
-    });
     let (_, account) = config.node.identity()?;
     config.authorization.admins = vec![account.address.clone()];
     config.node.credentials()?.grant(&account, None)?;

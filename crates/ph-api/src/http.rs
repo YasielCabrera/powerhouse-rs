@@ -321,7 +321,18 @@ pub fn failure(status: StatusCode, code: &str, message: &str) -> Response {
     )
         .into_response()
 }
-fn authorization(headers: &HeaderMap) -> Result<Option<&str>> {
+/// An HTTP failure in the shape of a JSON-RPC error without a request id, as
+/// the TypeScript MCP endpoint sends it. `code` says more than the number.
+pub fn rpc_failure(status: StatusCode, code: &str, message: &str) -> Response {
+    let error = json!({"code":-32000,"message":message,"data":{"code":code}});
+    (
+        status,
+        Json(json!({"jsonrpc":"2.0","error":error,"id":null})),
+    )
+        .into_response()
+}
+/// The one `Authorization` header of a request.
+pub fn authorization(headers: &HeaderMap) -> Result<Option<&str>> {
     anyhow::ensure!(
         headers.get_all(header::AUTHORIZATION).iter().count() <= 1,
         "duplicate authorization header"
