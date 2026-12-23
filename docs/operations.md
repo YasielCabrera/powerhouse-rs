@@ -1011,7 +1011,7 @@ If the workflow goes on from another port than `next`, name it with `port`. A se
 
 ### Retry and timeout of a step
 
-A failed step uses the first retry that is set: its own `retry`, then `policy.defaultRetry` of the workflow, then the `defaultRetry` of the action in the piece. A step with `"maxAttempts": 1` is not repeated. In `policy.defaultRetry`, one attempt counts as not set. The time for one attempt is `timeoutSeconds` of the step, then `defaultTimeoutSeconds` of the action, then `stepTimeoutMs` in `workflowLimits`. A test of one step uses only the retry of the step itself.
+A failed step uses the first retry that is set: its own `retry`, then `policy.defaultRetry` of the workflow, then the `defaultRetry` of the action in the piece. A step with `"maxAttempts": 1` is not repeated. In `policy.defaultRetry`, one attempt counts as not set. `retryOn` limits a retry to errors whose name is one of its entries or whose message contains one. An empty list allows every error, and an empty entry matches none. The time for one attempt is `timeoutSeconds` of the step, then `defaultTimeoutSeconds` of the action, then `stepTimeoutMs` in `workflowLimits`. A test of one step uses only the retry of the step itself.
 
 ### Act on failed workflow runs
 
