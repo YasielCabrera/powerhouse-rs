@@ -1,7 +1,10 @@
 //! The three Reactor triggers are fed from committed operations. A trigger
 //! only admits work to the durable journal. No piece runs in the feed reader.
 use crate::{
-    Engine, Result, Trigger, Value, Workflow, async_trait, digest, journal::EVERY_QUEUE_FULL, json,
+    Engine, Result, Trigger, Value, Workflow, async_trait, digest,
+    erasure::{Erasure, named},
+    journal::EVERY_QUEUE_FULL,
+    json,
     pieces::Access,
 };
 use anyhow::{Context, ensure};
@@ -52,7 +55,7 @@ struct Feed {
 }
 impl Engine {
     pub async fn document_triggers(&self) -> Result<Vec<Arc<dyn Processor>>> {
-        let mut list: Vec<Arc<dyn Processor>> = vec![];
+        let mut list: Vec<Arc<dyn Processor>> = vec![Arc::new(Erasure(self.clone()))];
         if self.documents.is_some() {
             // A store can have enabled workflows from before the setting.
             let installed = self.installed(DOCUMENT_FEED).await?;
@@ -133,11 +136,7 @@ impl Processor for DocumentFeed {
             if docs.covers(document) {
                 engine.forget_triggers(document).await?;
             }
-            engine
-                .forget_document(|flow| docs.covers(flow), document)
-                .await?;
             for entry in docs.entries().values() {
-                engine.discard_samples(&entry.id, document).await?;
                 let trigger = entry.flow.as_ref().and_then(|flow| {
                     let trigger = flow.definition.trigger.as_ref().filter(|t| kind(t))?;
                     engine.feed(flow, trigger).ok()
@@ -200,11 +199,16 @@ impl Feed {
             return Ok(());
         }
         let key = format!("reactor/{}/{}", self.trigger.trigger_name, id);
-        if self.engine.delivered(&self.flow, &key).await? {
+        let documents = named(&payload).map(str::to_owned).collect();
+        // A repetition of this delivery has to look for a purge as well.
+        if !self.engine.delivered(&self.flow, &key).await? {
+            self.engine.fire(&self.flow, &key, payload.clone()).await?;
+            if !self.engine.forget_erased(&documents).await? {
+                self.engine.previews.deliver(&self.flow, payload);
+            }
             return Ok(());
         }
-        self.engine.fire(&self.flow, &key, payload.clone()).await?;
-        self.engine.previews.deliver(&self.flow, payload);
+        self.engine.forget_erased(&documents).await?;
         Ok(())
     }
     async fn parent(
@@ -272,11 +276,6 @@ impl Processor for Feed {
         batch: &mut Commit,
     ) -> Result<()> {
         let Some(event) = &delivery.event else {
-            let document = &delivery.key.document_id;
-            self.engine
-                .forget_document(|flow| flow == self.flow, document)
-                .await?;
-            self.engine.discard_samples(&self.flow, document).await?;
             batch.delete(LIFECYCLE, digest(&(&self.name, &delivery.key.document_id))?);
             return Ok(());
         };
@@ -387,6 +386,44 @@ impl Processor for Feed {
         let payload = json!({"documentId":id,"documentType":document_type,"driveId":drive_id,"name":name,"parentId":parent,"operation":at});
         self.fire(&mark, payload).await?;
         batch.put(LIFECYCLE, mark, json!(event.ordinal));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Builder;
+    use ph_store::{MemoryStore, Store};
+    use std::collections::BTreeMap;
+
+    /// The cleanup of the purge can look for runs just before this.
+    #[tokio::test]
+    async fn an_event_of_an_erased_document_leaves_no_run() -> Result<()> {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+        let flow =
+            serde_json::from_value(json!({"id":"flow","definition":{"steps":[],"edges":[]}}))?;
+        let engine = Builder::new(store.clone()).workflow(flow)?.build()?;
+        let feed = Feed {
+            name: "feed".into(),
+            flow: "flow".into(),
+            trigger: serde_json::from_value(json!({"id":"start","pieceName":REACTOR,
+                "pieceVersion":"1","triggerName":"document-created"}))?,
+            access: Access::new(BTreeMap::new(), || Ok(String::new())),
+            engine: engine.clone(),
+            installed: 0,
+        };
+        let mut purge = Commit::default();
+        purge.purge("erased");
+        store.commit(purge).await?;
+        let payload = |document: &str| json!({"documentId":document,"driveId":"drive"});
+        for _ in 0..2 {
+            feed.fire("1", payload("erased")).await?;
+            feed.fire("2", payload("other")).await?;
+            let runs = engine.list(None, 10).await?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].trigger, payload("other"));
+        }
         Ok(())
     }
 }

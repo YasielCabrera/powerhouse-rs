@@ -1,7 +1,7 @@
 //! What a caller learns about documents through the runs of a workflow.
 use anyhow::{Context, Result, ensure};
 use ph_api::{Api, ApiBuilder, Host, Identity};
-use ph_extensions::{CancellationToken, NodeOptions, PackageEntry, Task};
+use ph_extensions::{CancellationToken, NodeOptions, PackageEntry, Runner, Task};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
@@ -13,7 +13,7 @@ use ph_workflow::{
     *,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -107,6 +107,8 @@ impl Setup {
             "config":{"value":"{{steps.get.output.goal}}"}});
         let fails = json!({"id":"fails","key":"fails","pieceName":CORE,"pieceVersion":"1","actionName":"assert",
             "config":{"value":""}});
+        let ask = json!({"id":"ask","key":"ask","pieceName":CORE,"pieceVersion":"1","actionName":"approval",
+            "config":{"title":"Go"}});
         let renews =
             json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":"renews"});
         let mut parks = flow("parks", callable.clone(), vec![fails])?;
@@ -125,6 +127,7 @@ impl Setup {
             )?,
             flow("owned", Value::Null, vec![])?,
             flow("plain", Value::Null, vec![])?,
+            flow("asks", Value::Null, vec![ask])?,
             flow(
                 "caller",
                 Value::Null,
@@ -481,5 +484,174 @@ async fn a_document_with_the_id_of_a_workflow_gives_its_owner_nothing() -> Resul
     let secret = r#"mutation{workflowRuntime{createSecret(value:"x",documentId:"owned"){ref}}}"#;
     assert!(s.call(&s.reader, secret).await.is_err());
     s.call(&s.admin, secret).await?;
+    s.stop().await
+}
+
+/// Purge the document, and hand that to the workflows as a server does.
+async fn purge(s: &Setup) -> Result<()> {
+    let owner = s.api.host.request(s.admin.clone());
+    owner.delete(vec![s.document.clone()], false).await?;
+    let reactor = s.api.host.reactor.clone();
+    reactor.purge(&s.document).await?;
+    feed(s).await
+}
+async fn feed(s: &Setup) -> Result<()> {
+    for processor in s.engine.document_triggers().await? {
+        let reactor = s.api.host.reactor.clone();
+        Runner::shared(reactor, processor)?.catch_up().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn a_purge_deletes_the_runs_with_data_of_the_document() -> Result<()> {
+    let s = Setup::start().await?;
+    let engine = &s.engine;
+    let other = s.api.host.request(s.admin.clone());
+    let other = other.create("lab/sprint", Creation::default()).await?;
+    let start = async |flow: &str, delivery: &str, payload: Value| -> Result<String> {
+        let run = engine.fire(flow, delivery, payload).await?;
+        Ok(ended(engine, &run.id).await?.id)
+    };
+    // No trigger names the document. A step reads it.
+    let read = start("read", "1", json!({"id":s.document})).await?;
+    let rerun = engine.rerun(&read, "2").await?.id;
+    let again = ended(engine, &rerun).await?.id;
+    let again = engine.rerun(&again, "3").await?.id;
+    let mut gone = vec![read, rerun, again];
+    for name in ["documentId", "driveId", "parentId"] {
+        gone.push(start("plain", name, json!({name:s.document})).await?);
+    }
+    let waiting = engine.fire("asks", "1", json!({"driveId":s.document}));
+    let waiting = until_waiting(engine, &waiting.await?.id).await?;
+    gone.push(waiting.id.clone());
+    // An earlier version did not record the documents of these two.
+    let named = start(
+        "plain",
+        "4",
+        json!({"note":format!("about {}", s.document)}),
+    )
+    .await?;
+    let longer = start("plain", "5", json!({"note":format!("{}0", s.document)})).await?;
+    for id in [&named, &longer] {
+        let row = s.store.get("workflow.runs", id).await?;
+        let mut old = row.value.context("run")?;
+        let run = old["run"].as_object_mut().context("run")?;
+        run.remove("documentsRecorded").context("mark")?;
+        let mut change = Commit::default();
+        change.put("workflow.runs", id, old);
+        s.store.commit(change).await?;
+    }
+    gone.push(named);
+    // The row of a version that stored a run as a whole.
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/earlier-runs.json"))?;
+    let mut rows = fixture["rows"].as_array().context("rows")?.iter();
+    let row = rows.find(|row| row[1] == fixture["ended"]).context("run")?;
+    let mut change = Commit::default();
+    for (id, note) in [("whole", s.document.as_str()), ("elsewhere", "")] {
+        let mut old = row[2].clone();
+        let run = &mut old["run"];
+        run["id"] = json!(id);
+        run["workflowId"] = json!("plain");
+        run["trigger"] = json!({"note":note});
+        // Where the workflow is says nothing about the data of the run.
+        run["driveId"] = json!(s.document);
+        run.as_object_mut()
+            .context("run")?
+            .remove("documentsRecorded");
+        change.put("workflow.runs", id, old);
+    }
+    // What a run that waits keeps for its next step.
+    let sealed = format!("{}/trigger", waiting.id);
+    change.put("workflow.run.values.v1", sealed, json!({}));
+    s.store.commit(change).await?;
+    gone.push("whole".into());
+    let stay = [
+        "elsewhere".into(),
+        longer,
+        start("read", "6", json!({"id":other.header.id})).await?,
+        start("plain", "7", json!({"note":s.document})).await?,
+    ];
+    for id in &gone {
+        ended_or_waiting(engine, id).await?;
+    }
+
+    purge(&s).await?;
+    let left = engine.list(None, 100).await?;
+    let left: BTreeSet<_> = left.into_iter().map(|run| run.id).collect();
+    assert_eq!(left, BTreeSet::from(stay));
+    let wait = waiting.waiting.context("wait")?.waitpoint_id;
+    let answer = engine.resume(&waiting.id, &wait, json!({"approved":true}));
+    assert!(answer.await.is_err());
+    for namespace in [
+        "runs",
+        "progress",
+        "steps",
+        "waits",
+        "links",
+        "run.documents",
+        "run.values.v1",
+    ] {
+        for row in s
+            .store
+            .scan(&format!("workflow.{namespace}"), "", None, 256)
+            .await?
+        {
+            let of = gone.iter().find(|id| row.key.starts_with(id.as_str()));
+            assert!(of.is_none(), "{namespace} {}", row.key);
+        }
+    }
+    s.stop().await
+}
+async fn ended_or_waiting(engine: &Engine, id: &str) -> Result<Run> {
+    until("the run", async || {
+        let run = engine.get(id).await?;
+        let rests = run.status.terminal() || run.status == Status::Waiting;
+        Ok(rests.then_some(run))
+    })
+    .await
+}
+async fn until_waiting(engine: &Engine, id: &str) -> Result<Run> {
+    let run = ended_or_waiting(engine, id).await?;
+    ensure!(run.status == Status::Waiting, "{run:?}");
+    Ok(run)
+}
+
+#[tokio::test]
+async fn a_purge_deletes_the_samples_with_data_of_the_document() -> Result<()> {
+    let s = Setup::start().await?;
+    let sample = format!(
+        r#"mutation{{workflowRuntime{{testTrigger(workflowId:"read",payload:{{id:"{}"}})}}}}"#,
+        s.document
+    );
+    s.call(&s.admin, &sample).await?;
+    let test =
+        r#"mutation{workflowRuntime{testStep(workflowId:"read",stepId:"get"){status output}}}"#;
+    let tested = s.call(&s.admin, test).await?;
+    assert!(tested.to_string().contains(GOAL), "{tested}");
+    let tree = r#"{workflowRuntime{stepOutputTree(workflowId:"read",stepId:"get")}}"#;
+    assert!(s.call(&s.admin, tree).await?.to_string().contains(GOAL));
+    purge(&s).await?;
+    let tree = s.call(&s.admin, tree).await?;
+    assert_eq!(tree["stepOutputTree"]["source"], "none", "{tree}");
+    assert!(s.engine.list(None, 100).await?.is_empty());
+    s.stop().await
+}
+
+/// Another caller must not have to wait for a run that nobody can start.
+#[tokio::test]
+async fn a_called_workflow_goes_on_after_its_caller_was_erased() -> Result<()> {
+    let s = Setup::start().await?;
+    let run = s.engine.fire("parent", "1", json!({})).await?;
+    assert_eq!(ended(&s.engine, &run.id).await?.status, Status::Succeeded);
+    let row = s.store.get("workflow.sources", "child").await?;
+    let mut source = row.value.context("source")?;
+    source["batch"] =
+        json!({"id":"owed","items":[{}],"parent":{"runId":"erased","waitpointId":null}});
+    let mut change = Commit::default();
+    change.put("workflow.sources", "child", source);
+    s.store.commit(change).await?;
+    let run = s.engine.fire("parent", "2", json!({})).await?;
+    let run = ended(&s.engine, &run.id).await?;
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
     s.stop().await
 }

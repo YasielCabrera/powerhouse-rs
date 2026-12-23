@@ -23,7 +23,7 @@ use uuid::Uuid;
 pub(crate) const POOL: &str = "workflow.scheduler";
 pub(crate) const RUNS: &str = "workflow.runs";
 const CLAIMS: &str = "workflow.claims";
-const CANCEL: &str = "workflow.cancel";
+pub(crate) const CANCEL: &str = "workflow.cancel";
 pub(crate) const EVERY_QUEUE_FULL: &str = "workflow queue full";
 pub(crate) const QUEUE_FULL: &str = "too many runs of this workflow are queued";
 pub(crate) const PARKED: &str = "Skipped: this workflow is PARKED";
@@ -116,6 +116,9 @@ pub(crate) struct Job {
     pub(crate) real: bool,
     /// The answer in `entry` is new, also if the rest is not real.
     pub(crate) answered: bool,
+    /// An earlier version started this run, so the record of its documents can
+    /// be incomplete.
+    pub(crate) earlier: bool,
     /// The payload as the history shows it.
     pub(crate) copy: Option<Value>,
     /// The real payload needs no further row.
@@ -130,6 +133,7 @@ impl Job {
             learned: given.known.values().next().is_some(),
             real: true,
             answered: false,
+            earlier: false,
             copy: given.partial.then(|| given.payload.clone()),
             trigger_kept: given.partial,
             revision: 0,
@@ -157,51 +161,8 @@ impl Engine {
             .value
             .is_some())
     }
-    /// Purge a source document's event and any dependent run, including
-    /// suspended runs. The pool update and claim release must be atomic.
-    /// Delete the runs that began with a document which was erased, and those
-    /// of an erased workflow.
-    pub(crate) async fn forget_document(
-        &self,
-        owns: impl Fn(&str) -> bool,
-        document: &str,
-    ) -> Result<()> {
-        self.clear_removed().await?;
-        // Not a workflow of the settings that has the same ID.
-        let erased = self.documents.as_ref().is_some_and(|d| d.covers(document));
-        let mut after = None;
-        loop {
-            let listed = self.listed(after.as_deref(), 128).await?;
-            let done = listed.len() < 128;
-            let mut batch = Commit::default();
-            let (revision, mut pool) = self.pool().await?;
-            for job in listed {
-                let run = &job.run;
-                after = Some(run.id.clone());
-                let own = erased && run.workflow_id == document;
-                let began = run.trigger["documentId"] == document;
-                if owns(&run.workflow_id) && (own || began) {
-                    pool.remove(&run.id);
-                    self.remove_links(&run.id, &mut batch).await?;
-                    self.release_claim(&job, &mut batch).await?;
-                    Self::remove_run(&mut batch, &run.id, job.revision);
-                    batch.delete(CANCEL, &run.id);
-                }
-            }
-            if !batch.changes.is_empty() {
-                batch
-                    .guard(POOL, "slots", revision)
-                    .put(POOL, "slots", json!(pool));
-                self.store.commit(batch).await?;
-                self.clear_removed().await?;
-            }
-            if done {
-                return Ok(());
-            }
-        }
-    }
     /// The claim goes with its run, unless a later run has it by now.
-    async fn release_claim(&self, job: &Listed, batch: &mut Commit) -> Result<()> {
+    pub(crate) async fn release_claim(&self, job: &Listed, batch: &mut Commit) -> Result<()> {
         let claim = self.store.get(CLAIMS, &job.claim).await?;
         if claim.value.is_some_and(|run| run == job.run.id.as_str()) {
             batch
@@ -328,8 +289,15 @@ impl Engine {
         let mut given = Given::from(payload);
         // The sample of the trigger is a copy, too.
         given.partial = was_marked(&given.payload);
-        self.admit(&id, &delivery, given, None, Some(test), None)
-            .await
+        let documents = test.documents.clone().unwrap_or_default();
+        let run = self
+            .admit(&id, &delivery, given, None, Some(test), None)
+            .await?;
+        ensure!(
+            !self.forget_erased(&documents).await?,
+            "a document of the samples was erased"
+        );
+        Ok(run)
     }
     pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
         self.start_again(prior, delivery, false).await
@@ -449,6 +417,14 @@ impl Engine {
                     }
                 }
             }
+            let source = match source {
+                Some(id) => {
+                    let row = self.store.get(RUNS, id).await?;
+                    ensure!(row.value.is_some(), "workflow run not found");
+                    Some((id, row.revision))
+                }
+                None => None,
+            };
             let (revision, mut pool) = self.pool().await?;
             let queued = pool.pending.iter().filter(|(_, w)| w == id).count();
             // The history shows a firing that was dropped.
@@ -522,6 +498,10 @@ impl Engine {
                 }
             }
             Self::note_documents(&mut b, &run_id, inherited.as_ref())?;
+            if let Some((id, revision)) = source {
+                // A purge that deletes it has to see this run as well.
+                b.guard(RUNS, id, revision);
+            }
             // A workflow that waits for a refused call has to go on.
             if let Some((key, callback)) = failure_callback(&run)? {
                 b.put(CALLBACKS, key, callback);
