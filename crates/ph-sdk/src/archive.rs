@@ -77,7 +77,7 @@ impl Archive {
         let mut files = BTreeMap::new();
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
-            let name = file.name().to_string();
+            let name = file.name()?.into_owned();
             if !matches!(
                 name.as_str(),
                 "header.json" | "state.json" | "current-state.json" | "operations.json"

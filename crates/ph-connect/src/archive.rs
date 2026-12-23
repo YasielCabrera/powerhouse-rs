@@ -386,7 +386,7 @@ pub(crate) fn read(
     let mut public_bytes = 0;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
-        let name = f.name().to_string();
+        let name = f.name()?.into_owned();
         validate(&name)?;
         ensure!(
             f.enclosed_name().is_some()

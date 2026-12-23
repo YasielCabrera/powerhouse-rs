@@ -176,10 +176,10 @@ fn extract(file: File, root: &Path) -> Result<BTreeSet<String>> {
     let mut remaining = MAX_EXPANDED;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name();
-        let path = root.join(normalized(name)?);
+        let name = entry.name()?.into_owned();
+        let path = root.join(normalized(&name)?);
         ensure!(
-            entry.name_raw() == name.as_bytes() && files.insert(name.to_owned()),
+            entry.name_raw() == name.as_bytes() && files.insert(name),
             "ambiguous package archive path"
         );
         ensure!(
