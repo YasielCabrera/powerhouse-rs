@@ -14,7 +14,9 @@ pub mod npm;
 pub use capture::Capture;
 pub use limits::{ModelLimits, PackageLimits};
 mod verify;
-pub use manifest::{Artifact, Binding, ExtensionEntry, ModelPin, PackageManifest, sha256};
+pub use manifest::{
+    Artifact, Binding, ExtensionEntry, MissingPart, ModelPin, PackageManifest, sha256,
+};
 pub use verify::{Extension, VerifiedPackage, verify};
 
 use ph_model::{Model, ModelError, Registry, Result};

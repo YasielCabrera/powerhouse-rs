@@ -31,6 +31,8 @@ RUST_LOG=debug ph-switchboard               # more details in the log
 | `active package pin changed` | The files of the package are not the approved ones | If you changed them, approve the package again. If not, find out who did |
 | `… has no approved manifest, so this server runs without it` | A host file names a package that is not approved | Run the command in the message |
 | A subgraph is missing, and the server runs | It failed to load, or it conflicts with another one | Read `omittedSubgraphs` in `/operations`. See [packages that fail at startup](operations.md#packages-that-fail-at-startup) |
+| `has document models of the earlier format only` | This port runs code-first models | The author converts the models with `ph migrate --document-models` of the TypeScript CLI and publishes a new version |
+| `the package … runs without its …` | A part of the package could not load when it was installed | Read [what the command leaves out](packages.md#when-a-part-of-the-package-does-not-load). Install a version in which the author repaired it |
 | A document is read-only, with `ModelUnavailable` | The server has no model for its type | [Install the model](operations.md#models-that-change-or-disappear) and start again |
 
 ## Requests are refused

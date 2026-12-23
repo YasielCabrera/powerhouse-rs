@@ -260,6 +260,7 @@ struct Approved {
     /// Only a package from a registry has one here.
     version: Option<String>,
     digest: String,
+    missing: Vec<ph_packages::MissingPart>,
 }
 /// The approved packages of a project by name.
 fn approved(folder: &Path) -> Result<BTreeMap<String, Approved>> {
@@ -281,6 +282,7 @@ fn approved(folder: &Path) -> Result<BTreeMap<String, Approved>> {
             manifest: path,
             version,
             digest,
+            missing: manifest.missing,
         };
         found.insert(manifest.name, package);
     }
@@ -300,13 +302,17 @@ pub fn packages(folder: &Path) -> Result<Value> {
     let mut list = Vec::new();
     let approved = approved(&folder)?;
     for (name, package) in &approved {
-        list.push(json!({
+        let mut entry = json!({
             "name": name,
             "version": package.version,
             "digest": package.digest,
             "approved": true,
             "manifest": package.manifest,
-        }));
+        });
+        if !package.missing.is_empty() {
+            entry["missing"] = json!(package.missing);
+        }
+        list.push(entry);
     }
     let path = folder.join("powerhouse.config.json");
     if path.is_file() {
@@ -339,6 +345,7 @@ pub fn package(name: &str, folder: &Path) -> Result<Value> {
             "documentModels": package.models().collect::<Vec<_>>(),
             "extensions": package.extensions.iter()
                 .map(|e| json!({"kind":e.kind,"export":e.export})).collect::<Vec<_>>(),
+            "missing": package.missing(),
         }));
     }
     let plain = Path::new(name).components();

@@ -25,6 +25,8 @@ use tokio::{
 };
 
 const BRIDGE: &str = include_str!("../bridge.mjs");
+// It is an argument, and a command line on Windows has at most 32,767 characters.
+const _: () = assert!(BRIDGE.len() <= 12 * 1024);
 const MAX_FRAME: u64 = 128 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(60);
 

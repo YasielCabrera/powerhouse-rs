@@ -12,6 +12,8 @@ import { devNull } from "node:os";
 function takeModules(from, to, lock) {
   // Code of the package can have changed a file, or still use one.
   if (!request.takeModules || packageCodeRan) return false;
+  // npm prune can remove peers that do not match.
+  if (request.peerConflicts) return false;
   // npm removes modules that an archive brings without saying so.
   for (const path of Object.keys(lock.packages)) {
     const folder = join(dirname(from), path, "node_modules");
@@ -36,6 +38,35 @@ function removeEmpty(folder) {
   for (const entry of readdirSync(folder, { withFileTypes: true }))
     if (entry.isDirectory()) removeEmpty(join(folder, entry.name));
   if (!readdirSync(folder).length) rmdirSync(folder);
+}
+
+// The lock already says which version each peer gets, also where none matches.
+// npm would search for another one, or remove a package that is only a peer.
+// Its versions differ in this, so here each peer is a normal dependency.
+function withoutPeers(lock) {
+  const packages = structuredClone(lock.packages);
+  // As Node does: in the folder of the package first, then in each outer one.
+  const find = (path, name) => {
+    const folders = path.split("/node_modules/");
+    for (; folders.length; folders.pop()) {
+      const found = [...folders, name].join("/node_modules/");
+      if (packages[found]) return packages[found];
+    }
+    return packages["node_modules/" + name];
+  };
+  for (const [path, entry] of Object.entries(packages)) {
+    for (const name of Object.keys(entry.peerDependencies ?? {})) {
+      const peer = find(path, name);
+      if (!peer?.version || entry.optionalDependencies?.[name]) continue;
+      const version = peer.name
+        ? "npm:" + peer.name + "@" + peer.version
+        : peer.version;
+      entry.dependencies = { ...entry.dependencies, [name]: version };
+    }
+    delete entry.peerDependencies;
+    delete entry.peerDependenciesMeta;
+  }
+  return { ...lock, packages };
 }
 
 function installOffline(result, candidates) {
@@ -82,8 +113,7 @@ function installOffline(result, candidates) {
   const external = new Set(request.dependencies);
   for (const spec of result.external) {
     if (isBuiltin(spec)) continue;
-    const parts = spec.split("/");
-    external.add(parts.slice(0, spec.startsWith("@") ? 2 : 1).join("/"));
+    external.add(packageOf(spec));
   }
   const roles = new Set(
     [...result.extensions, ...candidates].map((e) => e.kind),
@@ -136,7 +166,7 @@ function installOffline(result, candidates) {
   // npm prune writes the name of the project to its state, and without one the
   // name of this temporary folder.
   write("package.json", taken ? { name: source.name, ...pkg } : pkg);
-  write("package-lock.json", lock);
+  write("package-lock.json", request.peerConflicts ? withoutPeers(lock) : lock);
   const args = [
     taken ? "prune" : "ci",
     "--offline",
@@ -160,6 +190,9 @@ function installOffline(result, candidates) {
         ...process.env,
         NPM_CONFIG_USERCONFIG: devNull,
         NPM_CONFIG_OFFLINE: "true",
+        // npm 12 refuses the files of a registry that is not in its settings.
+        // The locations and hashes of the lock are checked above.
+        NPM_CONFIG_ALLOW_REMOTE: "all",
       },
       stdio: ["ignore", "ignore", "inherit"],
     });
@@ -168,8 +201,8 @@ function installOffline(result, candidates) {
       "Offline installation failed. Populate the local cache with npm ci --ignore-scripts in the runtime project and retry.",
     );
   }
-  if (taken) {
-    // It also changes the lock, and leaves the folders of the scopes.
+  if (taken || request.peerConflicts) {
+    // npm prune also changes the lock, and leaves the folders of the scopes.
     for (const name of ["package.json", "package-lock.json"])
       rmSync(join(dir, name));
     write("package.json", pkg);

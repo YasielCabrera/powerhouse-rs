@@ -314,4 +314,37 @@ pub fn node_command(program: &std::path::Path) -> std::process::Command {
 
 /// Launch Node with `--input-type=module --eval <bootstrap> <source.len()>`
 /// and write the embedded module to stdin before starting the RPC protocol.
-pub const NODE_BOOTSTRAP: &str = include_str!("../bootstrap.mjs");
+pub const NODE_BOOTSTRAP: &str = inline_script(include_str!("../bootstrap.mjs"));
+
+/// A script for `node --eval`. A command line on Windows has at most 32,767
+/// characters with all arguments. Use this for a constant, so that a script
+/// that is too long stops the build on each system. Node also reads a module
+/// from stdin, and that has no such limit.
+pub const fn inline_script(script: &str) -> &str {
+    let bytes = script.as_bytes();
+    let (mut length, mut at) = (0, 0);
+    while at < bytes.len() {
+        // Windows needs another character in front of these.
+        length += if matches!(bytes[at], b'"' | b'\\') {
+            2
+        } else {
+            1
+        };
+        at += 1;
+    }
+    assert!(
+        length <= 16 * 1024,
+        "this script is too long for a command line. Give it to Node on stdin"
+    );
+    script
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[should_panic(expected = "too long for a command line")]
+    fn a_long_script_is_no_argument() {
+        // Windows doubles the length of this one.
+        super::inline_script(&"\"".repeat(9 * 1024));
+    }
+}

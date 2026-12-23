@@ -39,6 +39,18 @@ Run the commands in a folder with a `powerhouse.config.json`, or name it with `-
 
 **A published version must not change.** If the registry has other files for a version that you approved before, `install` and `package add` refuse it and print both integrities. Ask the publisher. To accept the new files, uninstall the package and delete its folder in `ph-packages`.
 
+### When a part of the package does not load
+
+TypeScript loads the models, subgraphs, processors and pieces of a package separately, and logs each kind that fails. `install` and `package add` decide this once, before the approval:
+
+- **A subgraph, a processor or a piece that does not load** is left out, and the rest is installed. The command names the part with its reason, `ph-rs list` shows it under `missing`, and the server logs it at each start. A part that you select with `--piece`, `--plugin` or `--recipe` must load.
+- **Models that do not load** stop the installation.
+- **Models of the earlier format**, with a specification in JSON, are not supported. If a package has only such models, the command stops and lists them. If it also has code-first models, it installs these and names the others.
+- **An import that the package does not declare** in its `package.json` counts as a part that does not load. In a TypeScript project another dependency can bring that module by chance. The command does not guess a version.
+- **Peer dependencies that conflict** stop npm, but pnpm only warns about them. The command first installs as usual. If npm reports a conflict, it prints the conflict, and then installs with `--force`. npm still checks the integrity of every file.
+
+A package can import itself by its name. As in Node, its `exports` decide which file that is, and a bundle has each file once.
+
 ## Add a published package to a server
 
 For a project, use [`ph-rs install`](#install-a-package-in-a-project). `ph-rs package add` also works for a server without `powerhouse.config.json`, does not ask, and by default leaves the installation to an administrator.
@@ -101,6 +113,8 @@ ph-rs registry --token-env TEAM_REGISTRY_TOKEN lock @team/boards@1.2.0 -o board.
 ph-rs registry --token-env TEAM_REGISTRY_TOKEN fetch board.lock.json target/board-source
 ph-rs registry --token-env TEAM_REGISTRY_TOKEN outdated board.lock.json
 ```
+
+A plain npm registry such as `https://registry.npmjs.org` has no catalogue of Powerhouse packages. There, `info` answers with the versions and tags that npm knows, and with `manifest: null`. `search`, `lookup` and the commands for pieces need a Powerhouse registry.
 
 The registry client can also query `whoami`, `pieces`, `piece` and `piece-versions`. Add `--piece` to `lock` for a workflow piece release. Review the origin, version, tarball and integrity in the generated lock. An additional public asset prefix needs `--asset-base URL` and never receives the registry token. For a local tarball use `fetch LOCK DIRECTORY --offline CACHE.tgz`. The [registry test](../interop/registry.mjs) uses a local authenticated registry, a real npm archive, an offline installation and tamper controls.
 

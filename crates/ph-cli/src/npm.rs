@@ -122,7 +122,7 @@ pub struct Failure {
     pub text: String,
 }
 impl Failure {
-    fn read(output: &str, secret: Option<&str>) -> Self {
+    pub fn read(output: &str, secret: Option<&str>) -> Self {
         let lines = output.lines().filter_map(|line| {
             let line = line.strip_prefix("npm ")?;
             line.strip_prefix("error ")
@@ -150,6 +150,10 @@ impl Failure {
             code = "without a code".into();
         }
         Self { code, text }
+    }
+    /// Two packages want different versions of the same peer.
+    pub fn peers_conflict(&self) -> bool {
+        self.code == "ERESOLVE"
     }
     /// The registry does not know who asks.
     pub fn needs_login(&self) -> bool {

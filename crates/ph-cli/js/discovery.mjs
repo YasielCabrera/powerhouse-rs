@@ -6,7 +6,10 @@ async function discoverEntries() {
   const candidates = [];
   const dedicated = (role) => choose(role, undefined, { dedicated: true });
   const add = async (kind, path, required) => {
-    if (path) candidates.push({ kind, path: await nodeBundle(path), required });
+    if (!path) return;
+    await optional(kind + "s", async () => {
+      candidates.push({ kind, path: await nodeBundle(path), required });
+    });
   };
   const inventory = (key) => {
     if (manifest[key] != null && !Array.isArray(manifest[key]))
@@ -93,17 +96,17 @@ async function discoverEntries() {
     recipe.extensions.push({ kind: "web-tools", export: "aiTools" });
   if (!selected.has("piece")) {
     const path = dedicated("piece");
-    if (path) {
+    const list = async () => {
       // The Powerhouse ./pieces module is a list of {name,entry} records.
       // Bundle each declared entry independently and never guess from filenames.
       const index = await runPackageCode(join(dir, await nodeBundle(path)));
-      const list = index.pieces ?? index.default?.pieces ?? index.default;
-      if (!Array.isArray(list))
+      const pieces = index.pieces ?? index.default?.pieces ?? index.default;
+      if (!Array.isArray(pieces))
         throw Error(
           "Expected a pieces array at ./pieces. Select --piece for an individual export",
         );
       const names = new Set();
-      for (const item of list) {
+      for (const item of pieces) {
         if (
           !item ||
           typeof item.name !== "string" ||
@@ -119,10 +122,12 @@ async function discoverEntries() {
           kind: "piece",
           entry: item.entry,
           export: "default",
+          part: "piece " + item.name,
           options: { name: item.name, version: pkg.version },
         });
       }
-    }
+    };
+    if (path) await optional("pieces", list);
   }
   // A package can contain only server extensions, and then its main entry
   // has no model.
@@ -150,51 +155,142 @@ function exportedPath(namespace, target) {
   );
 }
 async function resolveCandidates(candidates) {
-  for (const { kind, path, required } of candidates) {
-    const namespace = await import(pathToFileURL(join(dir, path)).href);
-    if (kind === "processor") {
-      const key =
-        typeof namespace.processorFactory === "function"
-          ? "processorFactory"
-          : typeof namespace.default?.processorFactory === "function"
-            ? "default.processorFactory"
-            : undefined;
-      if (key)
-        extensions.push({
-          kind,
-          path,
-          export: key,
-          options: { factory: true },
-        });
-      else if (required)
-        throw Error(
-          "Missing processorFactory promised by powerhouse.manifest.json",
-        );
-      continue;
-    }
-    // Use the same predicate as the Vite, registry and filesystem loaders.
-    // This also handles aliases, duplicate reexports and abstract bases.
-    const { extractSubgraphs } = await import(
-      import.meta.resolve(
-        "@powerhousedao/reactor-api",
-        pathToFileURL(join(sdk, "package.json")).href,
+  // Use the same predicate as the Vite, registry and filesystem loaders.
+  // This also handles aliases, duplicate reexports and abstract bases.
+  // An SDK without it is not a defect of the package.
+  const { extractSubgraphs } = candidates.some((c) => c.kind !== "processor")
+    ? await import(
+        import.meta.resolve(
+          "@powerhousedao/reactor-api",
+          pathToFileURL(join(sdk, "package.json")).href,
+        )
       )
+    : {};
+  for (const candidate of candidates)
+    await optional(candidate.kind + "s", () =>
+      resolveCandidate(candidate, extractSubgraphs),
     );
-    const graphs = extractSubgraphs(namespace);
-    if (required && graphs.length < required)
-      throw Error(
-        "Found " +
-          graphs.length +
-          " of " +
-          required +
-          " subgraphs promised by powerhouse.manifest.json",
-      );
-    for (const graph of graphs)
+}
+async function resolveCandidate({ kind, path, required }, extractSubgraphs) {
+  const namespace = await import(pathToFileURL(join(dir, path)).href);
+  if (kind === "processor") {
+    const key =
+      typeof namespace.processorFactory === "function"
+        ? "processorFactory"
+        : typeof namespace.default?.processorFactory === "function"
+          ? "default.processorFactory"
+          : undefined;
+    if (key)
       extensions.push({
         kind,
         path,
-        export: exportedPath(namespace, graph),
-        options: {},
+        export: key,
+        options: { factory: true },
       });
+    else if (required)
+      throw Error(
+        "Missing processorFactory promised by powerhouse.manifest.json",
+      );
+    return;
+  }
+  const graphs = extractSubgraphs(namespace);
+  if (required && graphs.length < required) {
+    const error = Error(
+      "Found " +
+        graphs.length +
+        " of " +
+        required +
+        " subgraphs promised by powerhouse.manifest.json",
+    );
+    if (!request.partial) throw error;
+    leaveOut("subgraphs", error);
+  }
+  for (const graph of graphs) {
+    const extension = {
+      kind,
+      path,
+      export: exportedPath(namespace, graph),
+      options: {},
+    };
+    extensions.push(extension);
+    found.set(extension, "subgraph");
+  }
+}
+function packageOf(spec) {
+  return spec
+    .split("/")
+    .slice(0, spec.startsWith("@") ? 2 : 1)
+    .join("/");
+}
+// A server module can import a package that its own package.json does not name.
+// In a TypeScript project another dependency can bring it by chance.
+function leaveOutUndeclared(candidates) {
+  const lock = read(join(resolve(request.project ?? "."), "package-lock.json"));
+  const check = (path) => {
+    const lacks = (externals.get(path) ?? []).find(
+      (spec) =>
+        !isBuiltin(spec) &&
+        !lock?.packages?.["node_modules/" + packageOf(spec)]?.version,
+    );
+    if (lacks)
+      throw new SourceError(
+        `the code imports ${lacks}, but the package.json of ${pkg.name} does not declare ${packageOf(lacks)}`,
+      );
+  };
+  const keep = (list, part) => {
+    for (const item of [...list])
+      try {
+        check(item.path);
+      } catch (error) {
+        const name = part(item);
+        if (!name) throw error;
+        leaveOut(name, error);
+        list.splice(list.indexOf(item), 1);
+      }
+  };
+  keep(models, () => undefined);
+  keep(candidates, ({ kind }) => kind + "s");
+  keep(extensions, (item) => found.get(item));
+}
+async function keepIf(extension, part, load) {
+  const before = missing.length;
+  await optional(part, load);
+  if (missing.length > before)
+    extensions.splice(extensions.indexOf(extension), 1);
+}
+function isCodeFirst(value) {
+  return (
+    value?.definition?.kind === "powerhouse.document-model" ||
+    value?.kind === "powerhouse.document-model-version" ||
+    value?.kind === "powerhouse.document-model-family" ||
+    (Array.isArray(value?.modules) && value.modules.some(isCodeFirst))
+  );
+}
+// A model of the earlier format has a specification in JSON and a reducer.
+async function refuseEarlierModels() {
+  for (const { path } of models) {
+    const module = await import(pathToFileURL(join(dir, path)).href);
+    const all = Object.values(module).flat();
+    const earlier = all.filter(
+      (value) =>
+        typeof value?.reducer === "function" &&
+        value.documentModel &&
+        !isCodeFirst(value),
+    );
+    const ids = earlier.map(
+      ({ documentModel: model }) => model.global?.id ?? model.id ?? "unnamed",
+    );
+    const names = [...new Set(ids)].sort();
+    if (names.length && !all.some(isCodeFirst))
+      throw new SourceError(
+        `${pkg.name} has document models of the earlier format only: ${names.join(", ")}. ` +
+          "This server runs code-first models. The author of the package can " +
+          "convert them with `ph migrate --document-models` of the TypeScript CLI",
+      );
+    for (const name of names)
+      leaveOut(
+        "document model " + name,
+        "it has the earlier format, and this server runs code-first models",
+      );
   }
 }

@@ -232,13 +232,13 @@ The suites above use local stand-ins for hosted services. The scripts in [intero
 | Service and script | Date | Version | Result |
 | --- | --- | --- | --- |
 | [OpenTelemetry Collector](../interop/live/otel.mjs) | 2026-12-23 | Official image 0.167.0, on loopback | Passed: metrics and traces |
-| [Public npm registry](../interop/live/registry.mjs) | 2026-12-23 | `@powerhousedao/renown-package` 1.14.0 | **Failed.** The download with its integrity works. `ph-rs install` stops, because an editor imports `@powerhousedao/document-engineering`, which the package does not declare. |
+| [Public npm registry](../interop/live/registry.mjs) | 2026-12-23 | Four packages, see below | Passed: the download with its integrity, `registry info`, and a clear answer for each package. **No public package with code-first models was found**, so no installation up to a running server was checked here. |
 | [S3](../interop/live/s3.mjs) | Never | | **Not run with a hosted service.** Passed on 2026-12-23 with MinIO in a local container: 100 MB up and down, changed files, expired links |
 | [Renown](../interop/live/renown.mjs) | Never | | **Not run with the real service or wallet.** Passed on 2026-12-23 with a local stand-in: sign-in and a protected document |
 | [OAuth provider](../interop/live/oauth.mjs) | Never | | **Not run with a real provider.** Passed on 2026-12-23 with a local stand-in: sign-in, and a refresh after the token ended |
 | [AI provider, OpenRouter](../interop/live/ai.mjs) | Never | | **Not run with the real service.** Passed on 2026-12-23 with a local stand-in: wrong and correct key, model, answer and stream |
 
-All ran with `ph-rs` 0.1.0 on macOS arm64. Three other published packages do not install either. `@powerhousedao/todo-demo` 2.0.4 and `@powerhousedao/project-management` 1.0.6 import themselves by name, which the offline copy does not support. The dependencies of `@powerhousedao/vetra` 6.3.0-dev.30 conflict in npm.
+All ran with `ph-rs` 0.1.0 on macOS arm64. `@powerhousedao/renown-package` 1.14.0, `@powerhousedao/todo-demo` 2.0.4, `@powerhousedao/project-management` 1.0.6 and `@powerhousedao/vetra` 6.3.0-dev.30 have only models of the earlier format. `ph-rs install` refuses them and lists these models. It reaches that check in spite of an import of the own name, an import that is not declared, and peer dependencies that conflict. [Small packages of the same shapes](../crates/ph-cli/tests/package_shapes.rs) with code-first models install in the normal tests.
 
 | Script | Variables |
 | --- | --- |

@@ -9,7 +9,7 @@ use futures::StreamExt;
 pub use release::{Kind, Release, Request, integrity};
 use reqwest::{Url, header, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const DEFAULT_URL: &str = "https://registry.vetra.io";
@@ -125,6 +125,12 @@ impl Client {
         Ok(url)
     }
     async fn read(&self, url: Url, max: usize) -> Result<Vec<u8>> {
+        self.find(url, max)
+            .await?
+            .context("registry returned 404 Not Found")
+    }
+    /// The answer, or nothing if the registry has no such address.
+    async fn find(&self, url: Url, max: usize) -> Result<Option<Vec<u8>>> {
         let trusted = contains(&self.base, &url);
         ensure!(
             trusted || self.assets.iter().any(|base| contains(base, &url)),
@@ -135,6 +141,9 @@ impl Client {
             request = request.header(header::AUTHORIZATION, value);
         }
         let reply = request.send().await?;
+        if reply.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         ensure!(
             reply.status().is_success(),
             "registry returned {}",
@@ -154,7 +163,7 @@ impl Client {
             );
             bytes.extend_from_slice(&block);
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
     async fn json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
         serde_json::from_slice(&self.read(url, MAX_METADATA).await?)
@@ -202,7 +211,7 @@ impl Client {
                 params.append_pair("suggestionType", "ACTION_AND_TRIGGER");
             }
         }
-        let page: Page = self.json(url).await?;
+        let page: Page = self.catalog(url).await?;
         ensure!(
             page.items.len() <= limit as usize && page.offset == query.offset,
             "registry returned a different page"
@@ -212,10 +221,40 @@ impl Client {
     pub async fn by_document_type(&self, kind: &str) -> Result<Vec<String>> {
         let mut url = self.endpoint(&["packages", "by-document-type"]);
         url.query_pairs_mut().append_pair("type", kind);
-        self.json(url).await
+        self.catalog(url).await
     }
+    /// Only a Powerhouse registry can search by document type and the like.
+    async fn catalog<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
+        let found = self.find(url, MAX_METADATA).await?;
+        let bytes = found.with_context(|| {
+            format!(
+                "{} has no Powerhouse catalogue, so it cannot answer this",
+                self.base
+            )
+        })?;
+        serde_json::from_slice(&bytes).context("invalid registry response")
+    }
+    /// What the catalogue says about a package. A plain npm registry has no
+    /// catalogue, and then this is what npm knows, without the manifest.
     pub async fn package(&self, name: &str) -> Result<Value> {
-        self.json(self.named("packages", name)?).await
+        let listed = self.named("packages", name)?;
+        if let Some(bytes) = self.find(listed, MAX_METADATA).await? {
+            return serde_json::from_slice(&bytes).context("invalid registry response");
+        }
+        let bytes = self.find(self.endpoint(&[name]), MAX_METADATA).await?;
+        let bytes = bytes.with_context(|| format!("{} has no package {name}", self.base))?;
+        let npm: Value = serde_json::from_slice(&bytes).context("invalid registry response")?;
+        ensure!(npm["name"] == name, "inconsistent registry metadata");
+        let versions = npm["versions"].as_object();
+        let versions: Vec<_> = versions.into_iter().flat_map(|all| all.keys()).collect();
+        Ok(json!({
+            "name": name,
+            "description": npm["description"],
+            "version": npm["dist-tags"]["latest"],
+            "distTags": npm["dist-tags"],
+            "versions": versions,
+            "manifest": null,
+        }))
     }
     pub async fn piece(&self, name: &str, version: Option<&str>) -> Result<Value> {
         let mut url = self.named("pieces", name)?;

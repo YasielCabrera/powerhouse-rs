@@ -15,6 +15,7 @@ import {
   relative,
   isAbsolute,
   basename,
+  sep,
 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
@@ -22,10 +23,15 @@ import { createRequire } from "node:module";
 // The code of this script says nothing about a mistake in a package.
 class SourceError extends Error {}
 process.on("uncaughtException", (error) => {
+  for (const { part, reason } of missing) console.error(`${part}: ${reason}`);
   console.error(error instanceof SourceError ? error.message : error);
   process.exit(1);
 });
-const request = JSON.parse(readFileSync(0, "utf8"));
+// The parts of a published package that this host cannot load. TypeScript
+// loads each kind on its own and logs the one that fails. An installation does
+// the same, and names what is missing. A local build fails instead.
+const missing = [];
+// The Rust caller defines `request` in front of this script.
 const { source, dir, sdk, recipe } = request;
 const project = createRequire(join(process.cwd(), "package.json"));
 const fallback = createRequire(join(sdk, "package.json"));
@@ -197,11 +203,51 @@ function choose(
   }
   if (!dedicated) throw Error("Cannot find " + kind + " entrypoint in " + root);
 }
-// A package can import itself by its name. Its exports can name a build.
+function leaveOut(part, error) {
+  // The names of temporary folders would change the digest of the package.
+  const reason = String(error?.message ?? error)
+    .replaceAll(pathToFileURL(dir).href + "/", "")
+    .replaceAll(dir + sep, "")
+    .replaceAll(root + sep, "")
+    .slice(0, 500);
+  missing.push({ part, reason });
+}
+async function optional(part, load) {
+  if (!request.partial) return load();
+  try {
+    return await load();
+  } catch (error) {
+    leaveOut(part, error);
+  }
+}
+function isOwn(path) {
+  return pkg.name && (path === pkg.name || path.startsWith(pkg.name + "/"));
+}
+// Node resolves the own name through the exports of the package. The bundle
+// then has the file once, also if another import has its relative path.
+function ownExports(build) {
+  build.onResolve({ filter: /^[^./]/ }, ({ path, kind }) => {
+    if (!isOwn(path)) return;
+    if (pkg.exports == null) {
+      // Without exports Node finds the files in the installed package.
+      const inside = "./" + path.slice(pkg.name.length + 1);
+      return build.resolve(inside, { kind, resolveDir: root });
+    }
+    const from = join(root, "package.json");
+    try {
+      const found = kind.startsWith("require")
+        ? createRequire(from).resolve(path)
+        : fileURLToPath(import.meta.resolve(path, pathToFileURL(from).href));
+      return { path: file(found) ? realpathSync(found) : found };
+    } catch (error) {
+      return { errors: [{ text: error.message }] };
+    }
+  });
+}
+// During development the exports can name an old build.
 function ownSource(build) {
   build.onResolve({ filter: /^[^./]/ }, ({ path }) => {
-    if (!pkg.name || (path !== pkg.name && !path.startsWith(pkg.name + "/")))
-      return;
+    if (!isOwn(path)) return;
     const name = path.slice(pkg.name.length + 1);
     const names = name ? ["", "/index"].map((end) => name + end) : ["index"];
     for (const start of names)
@@ -212,7 +258,8 @@ function ownSource(build) {
   });
 }
 const modules = new Map();
-const externals = new Set();
+// The imports of each server module that its bundle leaves out.
+const externals = new Map();
 function bundleOnce(entry, name) {
   return esbuild
     .build({
@@ -232,11 +279,14 @@ function bundleOnce(entry, name) {
       jsx: "automatic",
       logLevel: "silent",
       legalComments: "inline",
-      ...(request.development && {
-        // Errors name the source file, and imports of the own name use it.
-        sourcemap: "inline",
-        plugins: [{ name: "own-source", setup: ownSource }],
-      }),
+      // Errors name the source file.
+      ...(request.development && { sourcemap: "inline" }),
+      plugins: [
+        ...(request.development
+          ? [{ name: "own-source", setup: ownSource }]
+          : []),
+        { name: "own-exports", setup: ownExports },
+      ],
     })
     .catch((error) => {
       const place = ({ location: at }) =>
@@ -289,9 +339,12 @@ async function nodeBundle(path) {
     throw Error(
       "A server module emitted browser assets. Select a server-only entry with --recipe.",
     );
-  for (const output of Object.values(result.metafile.outputs)) {
-    for (const imp of output.imports) if (imp.external) externals.add(imp.path);
-  }
+  const outputs = Object.values(result.metafile.outputs);
+  const imports = outputs.flatMap((output) => output.imports);
+  externals.set(
+    name,
+    imports.filter((item) => item.external).map((item) => item.path),
+  );
   writeFileSync(join(dir, name), result.outputFiles[0].contents, {
     flag: "wx",
   });
@@ -316,7 +369,18 @@ for (const item of recipe.models ?? [{ export: "" }]) {
     args: item.args ?? [],
   });
 }
+// The extensions that discovery found, with the name of the part.
+const found = new Map();
 for (const entry of recipe.extensions ?? []) {
+  if (!entry.part) {
+    await addExtension(entry);
+    continue;
+  }
+  const before = extensions.length;
+  await optional(entry.part, () => addExtension(entry));
+  for (const added of extensions.slice(before)) found.set(added, entry.part);
+}
+async function addExtension(entry) {
   const { kind, export: selected } = entry;
   if (
     !selected ||
@@ -347,18 +411,18 @@ for (const entry of recipe.extensions ?? []) {
     )
       throw Error("Expected a boolean allowDispatch");
     await browserEntry(path, "processor", selected, options);
-    continue;
+    return;
   }
   if (kind === "web-tools") {
     await browserEntry(path, "aiTools", selected, options);
-    continue;
+    return;
   }
   if (
     kind === "web-editor" ||
     (kind === "editor" && request.connect && !entry.separateBrowser)
   ) {
     await browserEntry(path, "editor", selected, options);
-    if (kind === "web-editor") continue;
+    if (kind === "web-editor") return;
   }
   if (kind === "piece") {
     options.name ??= pkg.name;
@@ -401,6 +465,7 @@ for (const entry of recipe.extensions ?? []) {
     });
   }
 }
+if (request.partial) leaveOutUndeclared(candidates);
 const result = {
   name:
     request.name ??
@@ -411,18 +476,39 @@ const result = {
   version: pkg.version ?? null,
   models,
   extensions,
-  external: [...externals].sort(),
+  external: [
+    ...new Set(
+      [...models, ...extensions, ...candidates].flatMap(
+        ({ path }) => externals.get(path) ?? [],
+      ),
+    ),
+  ].sort(),
+  missing,
 };
 if (request.standalone) installOffline(result, candidates);
+if (request.partial) {
+  await refuseEarlierModels();
+  // A piece that does not load must not stop the others.
+  for (const [piece, part] of [...found]) {
+    const load = () => import(pathToFileURL(join(dir, piece.path)).href);
+    if (extensions.includes(piece)) await keepIf(piece, part, load);
+  }
+}
 if (request.discover) await resolveCandidates(candidates);
 // The class describes itself, so its module has to run once.
-for (const { kind, path, export: name } of extensions) {
-  if (kind !== "subgraph") continue;
-  const module = await import(pathToFileURL(join(dir, path)).href);
-  refuseEntities(name.split(".").reduce((value, key) => value?.[key], module));
+for (const graph of extensions.filter((e) => e.kind === "subgraph")) {
+  const load = async () => {
+    const module = await import(pathToFileURL(join(dir, graph.path)).href);
+    refuseEntities(
+      graph.export.split(".").reduce((value, key) => value?.[key], module),
+    );
+  };
+  if (found.has(graph))
+    await keepIf(graph, `${found.get(graph)} ${graph.export}`, load);
+  else await load();
 }
 if (!models.length && !extensions.length)
-  throw Error("No usable models or extensions selected");
+  throw new SourceError("No usable models or extensions selected");
 writeFileSync(join(dir, "entrypoints.json"), JSON.stringify(result), {
   flag: "wx",
 });

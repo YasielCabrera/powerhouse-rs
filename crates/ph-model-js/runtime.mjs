@@ -201,7 +201,9 @@ export function codeFirstRuntime(runtime, modelPackageScalars) {
         }
       }
       if (!found.size)
-        throw invalid("Package has no code-first document-model exports");
+        throw invalid(
+          "Package has no code-first document-model exports. Models of the earlier format are not supported",
+        );
       for (const model of found) {
         if (
           !model.utils?.createDocument ||

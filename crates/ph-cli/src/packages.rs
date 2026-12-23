@@ -205,7 +205,7 @@ impl Package {
                         "--experimental-import-meta-resolve",
                         "--input-type=module",
                         "-e",
-                        include_str!("../js/run.mjs"),
+                        const { ph_model_js::inline_script(include_str!("../js/run.mjs")) },
                         "--",
                         env!("CARGO_MANIFEST_DIR"),
                         module,
