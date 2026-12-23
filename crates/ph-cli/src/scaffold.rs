@@ -1,3 +1,4 @@
+use crate::sdk::Source;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -165,7 +166,7 @@ pub fn format(source: String) -> String {
     run().unwrap_or(source)
 }
 
-pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Result<Value> {
+pub fn create(destination: &Path, sdk: &Source, template: Template) -> Result<Value> {
     let name = destination
         .file_name()
         .and_then(|p| p.to_str())
@@ -181,11 +182,6 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
         .map(capitalize)
         .collect::<Vec<_>>()
         .join(" ");
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let sdk = crate::sdk::crates(sdk.unwrap_or(&checkout));
-    let sdk = sdk.context("pass --sdk PATH to the Powerhouse Rust checkout")?;
-    let sdk = crate::sdk::spelling(&sdk)?;
-    let encoded = serde_json::to_string(&sdk)?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -223,7 +219,7 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
             if file == "web/Cargo.toml" {
                 source = source
                     .replace("ph-tracker", "@PROJECT@")
-                    .replace("../../ph-web", "@SDK@/ph-web");
+                    .replace("\"../../ph-web", "\"@SDK@/ph-web");
             }
             if file == "Cargo.toml" {
                 source = source
@@ -235,7 +231,7 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
                     )
                     .replace("= \"tracker\"", "= \"@PROJECT@\"")
                     .replace("= \"service\"", "= \"@PROJECT@-service\"")
-                    .replace("\"../ph-", "\"@SDK@/ph-");
+                    .replace("path=\"../ph-", "path = \"@SDK@/ph-");
                 source.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"web\"]\ndefault-members = [\".\"]\n\n[profile.dev]\ndebug = 0\nincremental = false\n\n# Unoptimized, these interpreters are slow and can use up their stack.\n[profile.dev.package.rquickjs-sys]\nopt-level = 2\n\n[profile.dev.package.wasmi]\nopt-level = 2\n\n[profile.release]\nopt-level = \"s\"\nlto = \"thin\"\nstrip = \"symbols\"\n\n[profile.release.package.\"@PROJECT@-web\"]\nstrip = \"debuginfo\"\n");
             }
         }
@@ -246,8 +242,8 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
             .replace("@SERVER@", &server)
             .replace("@PROJECT@", name)
             .replace("@TITLE@", &title)
-            .replace("@CRATE@", &crate_name)
-            .replace("@SDK@", &encoded[1..encoded.len() - 1]);
+            .replace("@CRATE@", &crate_name);
+        rendered = sdk.fill(&rendered)?;
         if file.ends_with(".rs") {
             rendered = format(rendered);
         }
@@ -257,12 +253,12 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
     }
     if matches!(template, Template::Tracker) {
         return Ok(
-            json!({"project":destination,"model":format!("{name}/project-board"),"start":["cargo test --all-features","ph-rs run desktop --demo","ph-rs run switchboard --starter","ph-rs run connect"]}),
+            json!({"project":destination,"sdk":sdk.report(),"model":format!("{name}/project-board"),"start":["cargo test --all-features","ph-rs run desktop --demo","ph-rs run switchboard --starter","ph-rs run connect"]}),
         );
     }
     crate::generate::initialize(destination)?;
     Ok(
-        json!({"project":destination,"model":format!("{name}/note"),"start":["cargo test --all-features","cargo run","ph-rs run desktop","ph-rs run switchboard","ph-rs run connect"]}),
+        json!({"project":destination,"sdk":sdk.report(),"model":format!("{name}/note"),"start":["cargo test --all-features","cargo run","ph-rs run desktop","ph-rs run switchboard","ph-rs run connect"]}),
     )
 }
 
@@ -273,14 +269,15 @@ mod tests {
     fn avoids_overwrites_and_reserved_names() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("team-notes");
-        create(&output, None, Template::Notes)?;
-        assert!(create(&output, None, Template::Notes).is_err());
-        assert!(create(&dir.path().join("self"), None, Template::Tracker).is_err());
+        let sdk = &Source::of_project(None)?;
+        create(&output, sdk, Template::Notes)?;
+        assert!(create(&output, sdk, Template::Notes).is_err());
+        assert!(create(&dir.path().join("self"), sdk, Template::Tracker).is_err());
         for &(path, _) in COMMON.iter().chain(TEMPLATES) {
             assert!(!fs::read_to_string(output.join(path))?.contains("@PROJECT@"));
         }
         let app = dir.path().join("team-tracker");
-        let response = create(&app, None, Template::Tracker)?;
+        let response = create(&app, sdk, Template::Tracker)?;
         assert_eq!(response["model"], "team-tracker/project-board");
         for &(file, _) in COMMON.iter().chain(TRACKER) {
             let text = fs::read_to_string(app.join(file))?;
@@ -289,6 +286,31 @@ mod tests {
                     && !text.contains("ph_tracker::")
                     && !text.contains("studio/project-board")
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_of_an_installed_program_has_no_path_of_this_computer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let revision = "97648049ebe0fe8669586f8d2ed9576b7ebd8660";
+        let sdk = Source::git("https://example.org/sdk", revision)?;
+        let own = format!("git = \"https://example.org/sdk\", rev = \"{revision}\"");
+        for (name, template) in [
+            ("team-notes", Template::Notes),
+            ("team-tracker", Template::Tracker),
+        ] {
+            let project = dir.path().join(name);
+            let report = create(&project, &sdk, template)?;
+            assert_eq!(report["sdk"]["rev"], revision);
+            for file in ["Cargo.toml", "web/Cargo.toml"] {
+                let text = fs::read_to_string(project.join(file))?;
+                text.parse::<toml_edit::DocumentMut>()?;
+                for line in text.lines().filter(|line| line.starts_with("ph-")) {
+                    assert!(line.contains(&own), "{line}");
+                }
+                assert!(text.contains(&own) && !text.contains("../../"), "{text}");
+            }
         }
         Ok(())
     }

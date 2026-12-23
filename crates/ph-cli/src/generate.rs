@@ -610,7 +610,11 @@ mod tests {
     fn indexes_follow_the_directory() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-notes");
-        scaffold::create(&project, None, Template::Notes)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Notes,
+        )?;
         run(&project, model("sprint-report"))?;
         let models = project.join("src/models");
         let index = || fs::read_to_string(models.join("mod.rs"));
@@ -637,7 +641,11 @@ mod tests {
     fn web_editors_share_one_export() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-notes");
-        scaffold::create(&project, None, Template::Notes)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Notes,
+        )?;
         run(&project, Kind::WebEditor(target("reader", None)))?;
         let web = project.join("web/src/editors");
         let index = fs::read_to_string(web.join("mod.rs"))?;
@@ -656,7 +664,11 @@ mod tests {
         assert!(fs::read_to_string(web.join("overview.rs"))?.contains("ph_web::DRIVE"));
         // The tracker exports its editor from lib.rs.
         let tracker = dir.path().join("team-board");
-        scaffold::create(&tracker, None, Template::Tracker)?;
+        scaffold::create(
+            &tracker,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Tracker,
+        )?;
         fs::create_dir_all(tracker.join("src/models"))?;
         fs::write(tracker.join("src/models/board.rs"), "")?;
         let refused = run(&tracker, Kind::WebEditor(target("reader", None)));
@@ -674,7 +686,11 @@ mod tests {
     fn a_piece_installs_its_blocks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-notes");
-        scaffold::create(&project, None, Template::Notes)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Notes,
+        )?;
         let read = |path: &str| fs::read_to_string(project.join("src/pieces").join(path));
         assert!(read("mod.rs")?.contains("    builder\n"));
         let part = |name: &str, piece: Option<&str>| Part {
@@ -728,7 +744,11 @@ mod tests {
     fn refuses_existing_files_and_foreign_indexes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-notes");
-        scaffold::create(&project, None, Template::Notes)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Notes,
+        )?;
         let note = project.join("src/models/note.rs");
         let before = fs::read_to_string(&note)?;
         assert!(run(&project, model("note")).is_err());
@@ -747,7 +767,11 @@ mod tests {
     fn reports_directories_the_library_does_not_declare() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-board");
-        scaffold::create(&project, None, Template::Tracker)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Tracker,
+        )?;
         let reply = run(&project, model("task"))?;
         assert!(
             reply["next"][0]

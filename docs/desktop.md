@@ -58,7 +58,7 @@ For a single local board use `cargo run --locked -p ph-tracker -- --demo` in an 
 | An independent application using its own UI toolkit | A Tokio runtime, client calls, subscriptions and orderly shutdown | [Application guide](applications.md#use-an-embedded-or-remote-reactor) |
 | The same application in a browser | A Yew or React editor and a Connect configuration | [Connect guide](connect.md) |
 
-Use `ph-rs init ../notes` to start a model and editor, or `ph-rs init --template tracker ../planner` for a full application. Both projects depend on the selected SDK checkout. Keep the checkout available to Cargo and pin the application and SDK revisions together.
+Use `ph-rs init ../notes` to start a model and editor, or `ph-rs init --template tracker ../planner` for a full application. Both projects depend on [one revision or checkout of the SDK](install.md#what-the-project-depends-on). Pin the application and SDK revisions together.
 
 `Desktop::model` registers a native code-first model. `Desktop::editor` accepts a factory. Implement `Editor::document_type` and `Editor::show`. Read `ctx.document` and submit edits through `ctx.dispatch_input`. Keep the revision that the user began editing so a remote change can trigger a choice to keep the draft or reload the document.
 

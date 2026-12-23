@@ -119,7 +119,7 @@ impl Site {
 
     /// The path and the digest of a site that has the current sources.
     fn build(&self, project: &Project) -> Result<(PathBuf, String)> {
-        let sdk = connect::sdk_root(&self.sdk)?;
+        let sdk = crate::sdk::root(self.sdk.as_deref())?;
         let folder = project.target.join("ph-connect");
         fs::create_dir_all(&folder)?;
         crate::project::lock(&project.root)?;
@@ -260,6 +260,7 @@ mod tests {
         write("app/Cargo.lock", "")?;
         write("app/web/src/lib.rs", "// one")?;
         write("sdk/crates/ph-web/lib.rs", "// sdk")?;
+        write("sdk/crates/ph-model/Cargo.toml", "")?;
         write("page/index.html", "<!doctype html>")?;
         let project = Project {
             root: root.path().join("app"),
@@ -280,7 +281,7 @@ mod tests {
         fs::create_dir_all(&folder)?;
         let bundle = ph_connect::pack(&root.path().join("page"), &folder.join("site.zip"))?;
         let save = |site: &Site| -> Result<()> {
-            let inputs = site.inputs(&project, &connect::sdk_root(&site.sdk)?)?;
+            let inputs = site.inputs(&project, &crate::sdk::root(site.sdk.as_deref())?)?;
             let record = json!({"inputs": inputs, "sha256": bundle.sha256});
             Ok(fs::write(folder.join("site.json"), record.to_string())?)
         };

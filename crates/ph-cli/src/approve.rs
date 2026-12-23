@@ -246,7 +246,7 @@ impl Task<'_> {
         release: &Release,
         token: Option<Zeroizing<String>>,
     ) -> Result<()> {
-        let sdk = crate::connect::sdk_root(&self.source.sdk)?;
+        let sdk = crate::sdk::root(self.source.sdk.as_deref())?;
         let read = |folder: &Path| -> Result<Value> {
             let bytes = fs::read(folder.join("package.json")).context("missing package.json")?;
             Ok(serde_json::from_slice(&bytes)?)

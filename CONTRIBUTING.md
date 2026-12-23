@@ -34,7 +34,7 @@ A pull request that changes the container image also starts the [container workf
 
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
-The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
+The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
 
 ## Update the toolchain
 
@@ -42,7 +42,7 @@ Change `channel` in `rust-toolchain.toml` in its own pull request, and fix the n
 
 ## Prepare a release
 
-Nothing is published yet, and no workflow publishes. To prepare a version:
+Users [install from the Git repository](docs/install.md). Nothing else is published, and no workflow publishes. To prepare a version:
 
 1. Start the nightly workflow on the release commit. Every job must pass.
 2. Run the [release rehearsals](docs/qualification.md#release-rehearsals) for each platform.

@@ -38,6 +38,15 @@ impl Driver {
         let root = std::env::var_os("PH_HYPERCORE_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        // Node also looks in the folders above.
+        let mut folders = root.ancestors();
+        ensure!(
+            folders.any(|f| f
+                .join("node_modules/@powerhousedao/reactor-hypercore")
+                .is_dir()),
+            "a Hypercore store needs the npm packages of the SDK, which {} does not have. Run `npm ci --ignore-scripts` in a checkout of the SDK, and set PH_HYPERCORE_ROOT to its folder",
+            root.display()
+        );
         let mut cmd = Command::new("node");
         cmd.env_clear().current_dir(root);
         for name in [

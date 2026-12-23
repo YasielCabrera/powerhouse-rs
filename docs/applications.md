@@ -4,7 +4,7 @@ A generated project is a normal Cargo workspace. You can build the model without
 
 ## Start with a running example
 
-From the SDK checkout, build the CLI once. Keep it on the current shell's path.
+[Install `ph-rs`](install.md). Or build it in a checkout of the SDK, and keep it on the path of the shell:
 
 ```sh
 cargo build --locked -p ph-cli
@@ -72,7 +72,7 @@ cargo test --all-features
 cargo run -- "Design review"
 ```
 
-Choose a new lowercase project name. Use `ph-rs init ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest has the paths of this checkout, so the project builds on this computer only. Select a [revision of the SDK](#change-the-version-of-the-sdk) before you move it to another one, push it or build an image.
+Choose a new lowercase project name. A project of an [installed `ph-rs`](install.md#what-the-project-depends-on) builds everywhere. After a build in a checkout, or with `--sdk PATH`, the Cargo manifest has the paths of that checkout, so the project builds on this computer only. Select a [revision of the SDK](#change-the-version-of-the-sdk) before you move it to another one, push it or build an image.
 
 The first command-line edit creates a note. Later runs edit the same note. The desktop opens the same SQLite profile in `.notes`, so quit the command-line app before launching it. Open the note, change the text, pin it, then undo and redo. The server has its own `.server` profile. To synchronize notes, create a drive and work inside it. An unlinked document stays outside the drive collection.
 
@@ -345,7 +345,7 @@ The command prints one result for each version of a model, and reports all probl
 
 ### Change the version of the SDK
 
-All `ph-*` crates of a project come from one place. A new project takes them from the checkout of `ph-rs`. Two commands change that in every `Cargo.toml` of the project:
+All `ph-*` crates of a project come from one place. A new project takes them from [the source of `ph-rs`](install.md#what-the-project-depends-on). Two commands change that in every `Cargo.toml` of the project:
 
 ```sh
 ph-rs use 09d9aec755afb5825afdec0236df35b031b63c87
@@ -357,20 +357,20 @@ ph-rs use-local ../powerhouse-rs
 
 The command then lets Cargo load the crates and update `Cargo.lock`. The versions of the other dependencies stay. If that fails or you press Ctrl+C, all files are as before. `--skip-install` only changes the manifests. The command also changes the compiler in `rust-toolchain.toml` to the one of the SDK. It finds the crates by the place of `ph-model`, so another crate can have a name that starts with `ph-`.
 
-Use the `ph-rs` of the same revision, because it builds the browser app with its own checkout. Then run the tests of the project, and read the [changelog](../CHANGELOG.md).
+Use the `ph-rs` of the same revision, because it builds the browser app with [its own files](install.md#commands-that-need-files-of-the-sdk). Then run the tests of the project, and read the [changelog](../CHANGELOG.md).
 
 ### Check each change on GitHub
 
 A new project has `.github/workflows/ci.yml`. It checks the format, runs Clippy and all tests, and builds the models and the web editors for WebAssembly, with the compiler in `rust-toolchain.toml`. Before you push:
 
-1. Select a revision of the SDK with `ph-rs use REVISION`. A path does not exist on another computer.
+1. If `Cargo.toml` has a path for the SDK, select a revision with `ph-rs use REVISION`. A path does not exist on another computer.
 2. Run `cargo test --all-features`, which also writes `Cargo.lock`, and commit that file.
 
 `[lints.clippy]` in `Cargo.toml` and `web/Cargo.toml` has the lint settings. `AGENTS.md` tells a coding agent how to check a change and which rules the models have.
 
 ### Build an image of the server
 
-The `Dockerfile` of a new project builds its server with the revision that `ph-rs use` selected. Commit or create `Cargo.lock` first.
+The `Dockerfile` of a new project builds its server with the revision of the SDK in `Cargo.toml`, which cannot be a path. Commit or create `Cargo.lock` first.
 
 ```sh
 docker build -t team-notes .

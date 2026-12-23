@@ -2,10 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{path::PathBuf, process::Command};
 
 #[derive(Args)]
 pub struct Options {
@@ -23,12 +20,7 @@ pub struct Options {
 }
 impl Options {
     pub fn build(&self) -> Result<Value> {
-        let root = dunce::canonicalize(
-            self.sdk
-                .clone()
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
-        )
-        .context("Resolve the SDK checkout with --sdk")?;
+        let root = crate::sdk::with_packages(self.sdk.as_deref())?;
         let tools = root.join("crates/ph-connect-worker/js");
         ensure!(
             tools.join("package.mjs").is_file(),

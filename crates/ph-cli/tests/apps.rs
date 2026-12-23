@@ -437,8 +437,10 @@ fn the_browser_app_names_what_a_build_needs() -> Result<()> {
     for name in ["PH_CONNECT_SHELL", "PH_TS_SOURCE"] {
         assert!(text.contains(name), "{text}");
     }
+    // A checkout of the SDK without its npm packages.
     let empty = tempfile::tempdir()?;
-    fs::create_dir(empty.path().join("crates"))?;
+    fs::create_dir_all(empty.path().join("crates/ph-model"))?;
+    fs::write(empty.path().join("crates/ph-model/Cargo.toml"), "")?;
     let mut command = project.command(".", "run connect build");
     command.arg("--source").arg(empty.path());
     fs::write(

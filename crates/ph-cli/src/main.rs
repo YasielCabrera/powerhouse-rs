@@ -112,6 +112,9 @@ enum Command {
     Init {
         #[command(flatten)]
         name: names::Name,
+        /// Take the SDK crates from this checkout. Without it, they come from
+        /// where this program comes from: the revision that `cargo install`
+        /// got, or the checkout that built it.
         #[arg(long)]
         sdk: Option<PathBuf>,
         /// Start from a small note editor or a multi-user project tracker.
@@ -618,7 +621,11 @@ async fn execute(options: Options) -> Result<()> {
             template,
         } => {
             let path = Path::new(name.get());
-            return print(&scaffold::create(path, sdk.as_deref(), *template)?);
+            return print(&scaffold::create(
+                path,
+                &sdk::Source::of_project(sdk.as_deref())?,
+                *template,
+            )?);
         }
         Command::Use(revision) => return print(&revision.run().await?),
         Command::UseLocal(checkout) => return print(&checkout.run().await?),

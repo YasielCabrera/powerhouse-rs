@@ -1,5 +1,8 @@
 use crate::notices::{Notices, RECORD, THIRD_PARTY, WASM};
-use crate::shared::{self, uses};
+use crate::{
+    sdk,
+    shared::{self, uses},
+};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use ph_connect::{Bundle, Shell, pack};
@@ -114,12 +117,6 @@ fn tools(sdk: &Path, project: &Path, compile: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn sdk_root(sdk: &Option<PathBuf>) -> Result<PathBuf> {
-    Ok(dunce::canonicalize(sdk.clone().unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-    }))?)
-}
-
 fn compiler(
     sdk: &Path,
     source: Option<&Path>,
@@ -178,7 +175,7 @@ impl Command {
                 let tmp = tempfile::tempdir()?;
                 let list = tempfile::NamedTempFile::new()?;
                 compiler(
-                    &sdk_root(sdk)?,
+                    &sdk::with_packages(sdk.as_deref())?,
                     Some(source),
                     None,
                     "crates/ph-connect/js/shell.mjs",
@@ -217,7 +214,6 @@ impl Command {
                 output,
             } => {
                 ensure!(!output.try_exists()?, "output file already exists");
-                let sdk = sdk_root(sdk)?;
                 let project = dunce::canonicalize(project).context("missing Connect project")?;
                 // Refuse a setting that this port lacks before the slow part.
                 let config = settings
@@ -225,6 +221,7 @@ impl Command {
                     .unwrap_or_else(|| project.join("powerhouse.config.json"));
                 let (public, replay) = public_settings(&config)?;
                 ensure!(shell.is_some() || source.is_some(), NO_SHELL);
+                let sdk = sdk::root(sdk.as_deref())?;
                 tools(&sdk, &project, !*no_build)?;
                 let kit = shell
                     .as_ref()
@@ -536,7 +533,11 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         for label in ["alpha", "beta"] {
             let project = tmp.path().join(label).join("tiny");
-            crate::scaffold::create(&project, None, crate::scaffold::Template::Notes)?;
+            crate::scaffold::create(
+                &project,
+                &crate::sdk::Source::of_project(None)?,
+                crate::scaffold::Template::Notes,
+            )?;
             for (folder, stem) in [("", "tiny"), ("web", "tiny_web")] {
                 let path = project
                     .join("target/wasm32-unknown-unknown/release")

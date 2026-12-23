@@ -134,6 +134,21 @@ jobs:
           name: macos-core
           path: target/verification
 
+  # A computer that has only what docs/install.md names. The commit must be in
+  # the public repository, which every commit of a workflow is.
+  install:
+    name: install from Git
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node scripts/install.mjs "$GITHUB_SHA"
+
   # The runner has the architecture of the image, so nothing is emulated.
   container:
     name: container for ${{ matrix.architecture }}

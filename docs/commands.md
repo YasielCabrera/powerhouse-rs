@@ -15,7 +15,7 @@ An option that Rust does not have is an error.
 
 | Command | Status | In Rust |
 | --- | --- | --- |
-| `init` | Different | `ph-rs init my-app` or `ph-rs init --name my-app` creates a Rust project in `./my-app`, with a CI workflow, a Dockerfile, a pinned compiler, lint settings and `AGENTS.md`. It writes no license, because the author chooses it. It needs a name, because it asks no questions. `--template` selects notes or the tracker, and `--sdk` the checkout of the SDK |
+| `init` | Different | `ph-rs init my-app` or `ph-rs init --name my-app` creates a Rust project in `./my-app`, with a CI workflow, a Dockerfile, a pinned compiler, lint settings and `AGENTS.md`. It writes no license, because the author chooses it. It needs a name, because it asks no questions. `--template` selects notes or the tracker, and `--sdk` a checkout of the SDK. Without it, the project depends on [the commit that `ph-rs` was installed from](install.md#what-the-project-depends-on) |
 | `generate` | Different | Each command below works on a Rust project, in the folder of `--project` |
 | `generate all` | Not applicable | Each command writes complete code. `ph-rs generate index` refreshes the indexes after you rename a module |
 | `generate document-model` | Different | Also `generate doc`. It writes the Rust source of a model and its cases. It reads no `.phdm` file. `--type` sets the document type |
@@ -60,7 +60,7 @@ An option that Rust does not have is an error.
 | `host export` | Different | It writes the file of `--out` or `--output`, and never prints the host |
 | `use` | Different | `ph-rs use REVISION` selects a tag or a commit of the Git repository of this SDK, because nothing is published. There are no `latest` and `dev`. See [Change the version of the SDK](applications.md#change-the-version-of-the-sdk) |
 | `update` | Not applicable | Name the new revision in `ph-rs use REVISION` |
-| `self-update` | Not applicable | Build `ph-rs` again from the checkout that you want |
+| `self-update` | Not applicable | Run `cargo install` [with another commit](install.md#upgrade) |
 | `setup-globals` | Not applicable | `ph-rs` works without a global project |
 | `use-local` | Different | `ph-rs use-local PATH` selects a checkout of the Rust SDK. `ph-rs init --sdk PATH` does it for a new project |
 
