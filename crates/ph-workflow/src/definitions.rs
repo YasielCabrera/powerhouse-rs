@@ -23,17 +23,17 @@ impl Engine {
     /// The definition that a run started with. None if it came from a version
     /// that stored no definitions, and the installed one is another by now.
     pub(crate) async fn pinned(&self, run: &Run) -> Result<Option<Workflow>> {
-        if let Some(flow) = self.flows.get(&run.workflow_id)
-            && digest(flow)? == run.revision
+        if let Some(flow) = self.definition(&run.workflow_id)
+            && digest(flow.as_ref())? == run.revision
         {
-            return Ok(Some(flow.clone()));
+            return Ok(Some(flow.as_ref().clone()));
         }
         let row = self.store.get(DEFINITIONS, &run.revision).await?;
         Ok(row.value.map(serde_json::from_value).transpose()?)
     }
     /// The definition to go on with. None while the workflow is not installed.
     pub(crate) async fn runnable(&self, run: &Run) -> Result<Option<Workflow>> {
-        if !self.flows.contains_key(&run.workflow_id) {
+        if !self.is_installed(&run.workflow_id).await? {
             return Ok(None);
         }
         self.pinned(run).await
@@ -75,6 +75,7 @@ impl Engine {
     /// Store the definitions that unfinished runs need, and delete the others.
     /// Also forget the parked state of workflows that changed.
     pub(crate) async fn tidy(&self) -> Result<()> {
+        self.follow().await?;
         for _ in 0..8 {
             // Every admission changes the pool, so no run can start to need a
             // definition between this read and the commit.
@@ -107,14 +108,14 @@ impl Engine {
                     break;
                 }
             }
-            for flow in self.flows.values() {
-                let key = digest(flow)?;
+            for flow in self.flows() {
+                let key = digest(flow.as_ref())?;
                 if missing.remove(key.as_str()) {
                     let row = self.store.get(DEFINITIONS, &key).await?;
                     batch.guard(DEFINITIONS, &key, row.revision).put(
                         DEFINITIONS,
                         &key,
-                        serde_json::to_value(flow)?,
+                        serde_json::to_value(flow.as_ref())?,
                     );
                 }
             }
@@ -130,7 +131,7 @@ impl Engine {
                 }
             }
             for run in &runs {
-                let reason = if !self.flows.contains_key(&run.workflow_id) {
+                let reason = if !self.is_installed(&run.workflow_id).await? {
                     "its workflow is not installed"
                 } else if missing.contains(run.revision.as_str()) {
                     "its workflow changed before this server stored definitions"

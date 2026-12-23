@@ -45,6 +45,17 @@ impl Secret {
             parts,
         })
     }
+    /// A credential of which only these parts are secret.
+    pub(crate) fn of(value: &Value, parts: Vec<String>) -> Result<Self> {
+        let mut secret = Self {
+            parts: vec![],
+            ..Self::new(value.to_string())?
+        };
+        let parts = parts.into_iter().filter(|part| !part.is_empty());
+        secret.parts = parts.map(Zeroizing::new).collect();
+        secret.parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        Ok(secret)
+    }
     pub fn expose(&self) -> &str {
         &self.value
     }

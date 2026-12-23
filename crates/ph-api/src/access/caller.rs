@@ -153,10 +153,12 @@ impl RequestContext {
                 self.valid()?;
                 return Ok(permitted);
             }
-            ensure!(
-                Instant::now() < deadline,
-                "authorization unavailable, the parents of a document are changing"
-            );
+            if Instant::now() >= deadline {
+                // Another try can succeed, as after a conflict in the store.
+                let busy = StoreError::Conflict("the parents of a document".into());
+                return Err(anyhow::Error::new(busy)
+                    .context("authorization unavailable, the parents of a document are changing"));
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
             ids = waiting;
         }

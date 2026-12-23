@@ -1,16 +1,20 @@
 //! The three Reactor triggers are fed from committed operations. A trigger
 //! only admits work to the durable journal. No piece runs in the feed reader.
-use crate::{Engine, Result, Trigger, Value, async_trait, digest, json, pieces::Access};
+use crate::{
+    Engine, Result, Trigger, Value, Workflow, async_trait, digest, journal::EVERY_QUEUE_FULL, json,
+    pieces::Access,
+};
 use anyhow::{Context, ensure};
 use ph_api::RequestContext;
 use ph_extensions::{Delivery, Processor};
 use ph_sdk::{DOCUMENT, DocumentKey, Filter, GLOBAL, reactor::event_row};
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use std::sync::Arc;
 
 pub(crate) const REACTOR: &str = "@powerhousedao/piece-reactor";
 const LIFECYCLE: &str = "workflow.document.lifecycle";
 const INSTALL: &str = "workflow.document.registration";
+const DOCUMENT_FEED: &str = "workflow-documents";
 
 pub(crate) fn kind(t: &Trigger) -> bool {
     t.piece_name == REACTOR
@@ -48,53 +52,149 @@ struct Feed {
 }
 impl Engine {
     pub async fn document_triggers(&self) -> Result<Vec<Arc<dyn Processor>>> {
-        let mut list = vec![];
+        let mut list: Vec<Arc<dyn Processor>> = vec![];
+        if self.documents.is_some() {
+            // A store can have enabled workflows from before the setting.
+            let installed = self.installed(DOCUMENT_FEED).await?;
+            list.push(Arc::new(DocumentFeed {
+                engine: self.clone(),
+                installed,
+            }));
+        }
         for flow in self.flows.values() {
             let Some(t) = flow.definition.trigger.as_ref().filter(|t| kind(t)) else {
                 continue;
             };
-            let block = self
-                .piece_triggers
-                .get(&(
-                    t.piece_name.clone(),
-                    t.piece_version.clone(),
-                    t.trigger_name.clone(),
-                ))
-                .context("install the Reactor piece before enabling document triggers")?;
-            ensure!(
-                block.descriptor["requireReactor"] == "read",
-                "invalid Reactor trigger declaration"
-            );
-            let name = format!("workflow:{}", digest(&(&flow.id, t))?);
-            let registered = self.store.get(INSTALL, &name).await?;
-            let installed = if let Some(old) = registered.value {
-                old.as_u64().context("invalid trigger registration")?
-            } else {
-                let start = self.store.head().await?;
-                let mut batch = Commit::default();
-                batch
-                    .guard(INSTALL, &name, registered.revision)
-                    .put(INSTALL, &name, json!(start));
-                self.store.commit(batch).await?;
-                start
-            };
-            let feed = Feed {
-                name,
-                flow: flow.id.clone(),
-                trigger: t.clone(),
-                access: block.access.clone(),
-                engine: self.clone(),
-                installed,
-            };
-            list.push(Arc::new(feed) as Arc<dyn Processor>);
+            let mut feed = self.feed(flow, t)?;
+            feed.installed = self.installed(&feed.name).await?;
+            list.push(Arc::new(feed));
         }
         Ok(list)
+    }
+    /// Where the log ended when this feed was first installed.
+    async fn installed(&self, name: &str) -> Result<u64> {
+        let registered = self.store.get(INSTALL, name).await?;
+        if let Some(old) = registered.value {
+            return old.as_u64().context("invalid trigger registration");
+        }
+        let start = self.store.head().await?;
+        let mut batch = Commit::default();
+        batch
+            .guard(INSTALL, name, registered.revision)
+            .put(INSTALL, name, json!(start));
+        self.store.commit(batch).await?;
+        Ok(start)
+    }
+    fn feed(&self, flow: &Workflow, t: &Trigger) -> Result<Feed> {
+        let block = self
+            .trigger_block(t)
+            .context("install the Reactor piece before enabling document triggers")?;
+        ensure!(
+            block.descriptor["requireReactor"] == "read",
+            "invalid Reactor trigger declaration"
+        );
+        Ok(Feed {
+            name: format!("workflow:{}", digest(&(&flow.id, t))?),
+            flow: flow.id.clone(),
+            trigger: t.clone(),
+            access: block.access.clone(),
+            engine: self.clone(),
+            installed: 0,
+        })
+    }
+}
+/// The document triggers of all workflow documents. These come and go while
+/// the server runs, so they share one place in the log.
+struct DocumentFeed {
+    engine: Engine,
+    installed: u64,
+}
+#[async_trait]
+impl Processor for DocumentFeed {
+    fn name(&self) -> &str {
+        DOCUMENT_FEED
+    }
+    fn accepts(&self, _ty: &str, scope: &str) -> bool {
+        matches!(scope, DOCUMENT | GLOBAL)
+    }
+    async fn process(
+        &self,
+        delivery: &Delivery,
+        state: &mut Value,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let engine = &self.engine;
+        let Some(docs) = &engine.documents else {
+            return Ok(());
+        };
+        let Some(event) = &delivery.event else {
+            let document = &delivery.key.document_id;
+            docs.forget(document);
+            if docs.covers(document) {
+                engine.forget_triggers(document).await?;
+            }
+            engine
+                .forget_document(|flow| docs.covers(flow), document)
+                .await?;
+            for entry in docs.entries().values() {
+                engine.discard_samples(&entry.id, document).await?;
+                let trigger = entry.flow.as_ref().and_then(|flow| {
+                    let trigger = flow.definition.trigger.as_ref().filter(|t| kind(t))?;
+                    engine.feed(flow, trigger).ok()
+                });
+                if let Some(feed) = trigger {
+                    batch.delete(LIFECYCLE, digest(&(&feed.name, document))?);
+                }
+            }
+            return Ok(());
+        };
+        if event.ordinal <= self.installed {
+            return Ok(());
+        }
+        if docs.through() < Some(event.ordinal) {
+            engine.follow().await?;
+        }
+        for flow in engine.flows() {
+            let Some(trigger) = flow.definition.trigger.as_ref().filter(|t| kind(t)) else {
+                continue;
+            };
+            let entry = docs.entry(&flow.id);
+            // What happened before somebody enabled the workflow starts no run.
+            let Some((_, enabled)) = entry.as_ref().and_then(|e| e.enabled.as_ref()) else {
+                continue;
+            };
+            if event.ordinal <= *enabled {
+                continue;
+            }
+            let mut feed = engine.feed(&flow, trigger)?;
+            feed.installed = *enabled;
+            if !feed.accepts("", &event.stream.scope) {
+                continue;
+            }
+            if let Err(error) = feed.process(delivery, state, batch).await {
+                // Trying again helps only in these cases, and holds up the
+                // other workflows.
+                if error.is::<StoreError>() || error.to_string() == EVERY_QUEUE_FULL {
+                    return Err(error);
+                }
+                tracing::warn!(workflow = flow.id, %error, "a document trigger did not start a run");
+            }
+        }
+        Ok(())
     }
 }
 
 const DOCUMENT_DRIVE: &str = ph_sdk::system_models::document_drive::ID;
 
 impl Feed {
+    async fn context(&self) -> Result<RequestContext> {
+        let connection = self.trigger.reactor_connection_id.as_deref();
+        Ok(self
+            .access
+            .authorize(&self.flow, None, false, connection)
+            .await?
+            .0)
+    }
     async fn fire(&self, id: &str, payload: Value) -> Result<()> {
         if self.engine.parked().await?.contains(&self.flow) {
             return Ok(());
@@ -172,9 +272,11 @@ impl Processor for Feed {
         batch: &mut Commit,
     ) -> Result<()> {
         let Some(event) = &delivery.event else {
+            let document = &delivery.key.document_id;
             self.engine
-                .forget_document(&self.flow, &delivery.key.document_id)
+                .forget_document(|flow| flow == self.flow, document)
                 .await?;
+            self.engine.discard_samples(&self.flow, document).await?;
             batch.delete(LIFECYCLE, digest(&(&self.name, &delivery.key.document_id))?);
             return Ok(());
         };
@@ -200,7 +302,7 @@ impl Processor for Feed {
             {
                 return Ok(());
             }
-            let ctx = self.access.authorize(&self.flow, false).await?;
+            let ctx = self.context().await?;
             if !ctx.may_deliver(&row).await? {
                 return Ok(());
             }
@@ -233,7 +335,7 @@ impl Processor for Feed {
         if !on_document && !on_node && !on_edge {
             return Ok(());
         }
-        let ctx = self.access.authorize(&self.flow, false).await?;
+        let ctx = self.context().await?;
         if !ctx.may_deliver(&row).await? {
             return Ok(());
         }

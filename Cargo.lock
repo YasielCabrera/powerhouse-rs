@@ -6619,6 +6619,7 @@ dependencies = [
  "ph-identity",
  "ph-sdk",
  "ph-secrets",
+ "ph-signing",
  "ph-store",
  "ph-store-sqlite",
  "reqwest",

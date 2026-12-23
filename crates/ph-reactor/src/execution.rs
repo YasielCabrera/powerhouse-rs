@@ -152,6 +152,17 @@ impl Reactor {
         log.accounts.extend(self.earlier_accounts(key, head).await?);
         Ok(log)
     }
+    /// Who signed the operations of a document: their keys, and the accounts
+    /// that this server verified. An account that only the operation claims is
+    /// not in it. This is for trusted host code.
+    pub async fn signers(&self, key: &DocumentKey) -> Result<Evidence> {
+        let (_, head) = self.head(key).await?;
+        let log = self.log(key, head.as_ref()).await?;
+        Ok(Evidence {
+            bindings: log.accounts,
+            ..Default::default()
+        })
+    }
     /// Accounts that an earlier version stored outside the log.
     pub(crate) async fn earlier_accounts(
         &self,

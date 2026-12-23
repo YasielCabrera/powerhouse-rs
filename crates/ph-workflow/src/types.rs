@@ -400,6 +400,11 @@ pub struct Run {
     /// earlier versions.
     #[serde(default)]
     pub documents_recorded: bool,
+    /// Who published the workflow document that this run executes. The run has
+    /// the access of this person until it ends, also if somebody else publishes
+    /// the next version. None for a workflow of the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<ph_sdk::Subject>,
 }
 pub(crate) fn automatic(trigger_kind: &str) -> bool {
     !matches!(trigger_kind, "manual" | "rerun" | "test")

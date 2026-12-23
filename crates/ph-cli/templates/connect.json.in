@@ -16,5 +16,6 @@
     "drives": { "defaultDrives": [] },
     "packages": { "externalEnabled": false, "liveReload": false },
     "ai": { "assistantEnabled": false }
-  }
+  },
+  "workflows": { "documents": true }
 }

@@ -619,7 +619,7 @@ impl Installation {
         );
         let managed = settings.policy != ph_identity::AuthorizationPolicy::Open
             && !settings.admins.is_empty();
-        let mut has_flows = configured || (config.workflow_runtime == Some(true) && managed);
+        let mut has_flows = configured || (config.wants_workflows() && managed);
         let node = &config.node;
         let local = node.local_keys();
         if !has_flows
@@ -634,8 +634,15 @@ impl Installation {
                 );
             }
         }
-        if !has_flows && config.workflow_runtime == Some(true) {
-            tracing::warn!("{}", config.workflow_setup());
+        if !has_flows && config.wants_workflows() {
+            if config.workflow_runtime == Some(true) {
+                tracing::warn!("{}", config.workflow_setup());
+            } else {
+                // A new project starts like this.
+                tracing::info!(
+                    "workflow documents are stored and do not run. That needs an administrator and a policy other than OPEN"
+                );
+            }
         }
         ensure!(
             has_flows || config.workflow_oauth.is_none(),
@@ -679,6 +686,9 @@ impl Installation {
                     },
                     max_bytes,
                 });
+            }
+            if config.workflow_documents {
+                setup = setup.documents(host.clone());
             }
             for (entry, options) in pieces {
                 setup = setup.piece(entry, options, piece_access.clone()).await?;

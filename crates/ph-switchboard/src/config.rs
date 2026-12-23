@@ -71,6 +71,10 @@ pub struct Config {
     /// An explicit host plugin can mount the runtime before any definitions
     /// are installed. Serving workflows always requires an administrator.
     pub workflow_runtime: Option<bool>,
+    /// Also run the published version of each `powerhouse/workflow` document.
+    /// Otherwise a server only stores and syncs these documents.
+    /// `workflowRuntime: false` wins.
+    pub workflow_documents: bool,
     pub workflow_oauth: Option<ph_workflow::oauth::Settings>,
     pub workflow_access: std::collections::BTreeMap<String, ph_workflow::pieces::Grant>,
     pub workflow_limits: ph_workflow::Limits,
@@ -104,6 +108,7 @@ impl Default for Config {
             extension_limits: Default::default(),
             workflows: vec![],
             workflow_runtime: None,
+            workflow_documents: false,
             workflow_oauth: None,
             workflow_access: Default::default(),
             workflow_limits: Default::default(),
@@ -655,6 +660,10 @@ impl Config {
     }
     pub fn drain(&self) -> Duration {
         Duration::from_secs(self.server.drain_seconds)
+    }
+    /// Whether the settings ask for the workflow runtime without a workflow.
+    pub(crate) fn wants_workflows(&self) -> bool {
+        self.workflow_runtime.unwrap_or(self.workflow_documents)
     }
     /// Why workflows are refused, and each step until the first one runs.
     pub(crate) fn workflow_setup(&self) -> String {

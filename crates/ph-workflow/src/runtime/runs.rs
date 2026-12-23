@@ -138,15 +138,23 @@ impl RuntimeGraph {
         };
         let run = self.engine.live(run);
         let visible =
-            ctx.granted(&run.workflow_id, Right::Read) && self.sees_data(ctx, &run, known).await?;
+            self.reads(ctx, &run.workflow_id).await? && self.sees_data(ctx, &run, known).await?;
         Ok(visible.then_some(run))
     }
     /// The answer for a run that the caller must not see is the same as for one
     /// that does not exist.
-    pub(super) async fn run_to_change(&self, ctx: &RequestContext, id: &str) -> Result<Run> {
+    pub(super) async fn run_to_change(
+        &self,
+        ctx: &RequestContext,
+        id: &str,
+        what: Change,
+    ) -> Result<Run> {
         let run = self.visible(ctx, id, &mut Known::new()).await?;
         let run = run.context("workflow run not found")?;
-        ensure!(executes(ctx, &run.workflow_id), Fault::FORBIDDEN);
+        ensure!(
+            self.may(ctx, &run.workflow_id, what).await?,
+            Fault::FORBIDDEN
+        );
         Ok(run)
     }
     pub(super) async fn result(&self, ctx: &RequestContext, id: &str) -> Result<Value> {
@@ -165,6 +173,19 @@ impl RuntimeGraph {
         }
         run.runtime_record()
     }
+    /// Whether the caller can read the workflow of a run, and it is in the
+    /// requested drive. A document can have moved since the run.
+    async fn wants(&self, ctx: &RequestContext, run: &Run, drive: Option<&str>) -> Result<bool> {
+        if !self.reads(ctx, &run.workflow_id).await? {
+            return Ok(false);
+        }
+        let Some(drive) = drive else { return Ok(true) };
+        if self.engine.entry(&run.workflow_id).is_none() {
+            return Ok(run.drive_id.as_deref() == Some(drive));
+        }
+        Ok(ctx.can_open(drive).await?
+            && self.engine.drives(&run.workflow_id).await?.contains(drive))
+    }
     /// Only the keys of the matching runs and one page of runs are in memory.
     /// The cursor uses the same timestamp and id pair as the TypeScript runtime.
     pub(super) async fn runs(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
@@ -175,7 +196,7 @@ impl RuntimeGraph {
             return run.map_or(Ok(Value::Null), |run| run.runtime_record());
         }
         if let Some(id) = a["workflowId"].as_str() {
-            ensure!(ctx.granted(id, Right::Read), "workflow not available");
+            ensure!(self.reads(ctx, id).await?, "workflow not available");
         }
         let paging = field == "runsPage";
         let size = match field {
@@ -195,11 +216,11 @@ impl RuntimeGraph {
             .map(decode)
             .transpose()
             .context("Invalid runs cursor")?;
-        let mut granted = BTreeMap::new();
+        // For each workflow, whether its runs are in the answer.
+        let mut wanted = BTreeMap::new();
         let mut keys = vec![];
         let mut after = None;
-        // Do not read all runs for somebody who can see none.
-        while ctx.granted_anything() {
+        while self.sees_anything(ctx) {
             let chunk = self.engine.list(after.as_deref(), 128).await?;
             let done = chunk.len() < 128;
             for run in chunk {
@@ -209,9 +230,6 @@ impl RuntimeGraph {
                     || a["workflowId"]
                         .as_str()
                         .is_some_and(|id| id != run.workflow_id)
-                    || a["driveId"]
-                        .as_str()
-                        .is_some_and(|id| Some(id) != run.drive_id.as_deref())
                     || a["excludeTriggerKinds"]
                         .as_array()
                         .is_some_and(|kinds| kinds.iter().any(|v| v == &run.trigger_kind))
@@ -219,10 +237,13 @@ impl RuntimeGraph {
                 {
                     continue;
                 }
-                let read = granted
-                    .entry(run.workflow_id)
-                    .or_insert_with_key(|id| ctx.granted(id, Right::Read));
-                if *read {
+                let scope = (run.workflow_id.clone(), run.drive_id.clone());
+                let want = match wanted.get(&scope) {
+                    Some(want) => *want,
+                    None => self.wants(ctx, &run, a["driveId"].as_str()).await?,
+                };
+                wanted.insert(scope, want);
+                if want {
                     keys.push(key);
                 }
             }
@@ -263,20 +284,25 @@ impl RuntimeGraph {
     }
     pub(super) async fn resolve_waitpoint(&self, ctx: &RequestContext, a: &Value) -> Result<Value> {
         let id = text(a, "waitpointId")?;
-        let run = if ctx.granted_anything() {
+        let run = if self.sees_anything(ctx) {
             self.engine.waiting_for(id).await?
         } else {
             None
         };
-        let run = run.filter(|run| ctx.granted(&run.workflow_id, Right::Read));
         let visible = match &run {
-            Some(run) => self.sees_data(ctx, run, &mut Known::new()).await?,
+            Some(run) => {
+                self.reads(ctx, &run.workflow_id).await?
+                    && self.sees_data(ctx, run, &mut Known::new()).await?
+            }
             None => false,
         };
         let run = run
             .filter(|_| visible)
             .context("pending waitpoint not found")?;
-        ensure!(executes(ctx, &run.workflow_id), Fault::FORBIDDEN);
+        ensure!(
+            self.may(ctx, &run.workflow_id, Change::Decide).await?,
+            Fault::FORBIDDEN
+        );
         let approved = a["approved"].as_bool().context("missing decision")?;
         let payload = json!({"body":{"approved":approved,"reason":a["reason"],"decidedBy":ctx.subject.address},
             "queryParams":{"action":if approved{"approve"}else{"disapprove"}},"headers":{}});
