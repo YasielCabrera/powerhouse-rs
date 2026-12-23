@@ -1,6 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 mod common;
 use common::{fixture, payload, statement};
+use p256::ecdsa::{Signature, signature::Signer};
 use ph_identity::{
     AppKey, Claims, Credentials, IdentityError, IssuedCredentials, TokenRules, delegation_binding,
     verify_bearer, verify_credential, verify_delegated_action, verify_delegation,
@@ -312,7 +313,7 @@ fn jwt_dates_audience_and_shape_are_enforced() {
     for (time, rules) in [
         (NOW, TokenRules::default()),
         (NOW, TokenRules::audience("other")),
-        (NOW - 1, TokenRules::audience("host")),
+        (NOW - 400, TokenRules::audience("host")),
         (NOW + 30, TokenRules::audience("host")),
     ] {
         assert!(verify_bearer(&header, time, &rules).is_err());
@@ -348,6 +349,46 @@ fn jwt_dates_audience_and_shape_are_enforced() {
     ] {
         assert!(verify_bearer(&invalid, NOW, &TokenRules::audience("host")).is_err());
     }
+}
+
+#[test]
+fn a_token_from_a_clock_that_is_ahead_is_accepted_and_ends_on_time() {
+    let key = AppKey::generate();
+    let rules = TokenRules::default();
+    // The time of issue is `ahead` seconds after the time of the server.
+    let check = |ahead: i64, lifetime: u64| {
+        let header = key
+            .bearer(WALLET, "eip155", 1, NOW + ahead, lifetime, None)
+            .unwrap();
+        verify_bearer(&header, NOW, &rules)
+    };
+    for ahead in [0, 5, 290, 300] {
+        assert!(check(ahead, 60).is_ok(), "{ahead}");
+    }
+    for ahead in [301, 400] {
+        assert!(matches!(check(ahead, 60), Err(IdentityError::Time)));
+    }
+    assert!(matches!(check(-61, 60), Err(IdentityError::Time)));
+    let starts = |ahead: i64| {
+        let header = key.bearer(WALLET, "eip155", 1, NOW, 600, None).unwrap();
+        let token = header.trim_start_matches("Bearer ");
+        let mut claims = payload(token);
+        claims["nbf"] = json!(NOW + ahead);
+        let (head, _) = token.split_once('.').unwrap();
+        let signed = format!("{head}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let signature: Signature = key.signing_key().sign(signed.as_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        verify_bearer(&format!("Bearer {signed}.{signature}"), NOW, &rules)
+    };
+    assert!(starts(300).is_ok());
+    assert!(matches!(starts(301), Err(IdentityError::Time)));
+    // The allowance adds nothing to the longest time.
+    let week = u64::from(TokenRules::DEFAULT_MAX_SECONDS);
+    assert!(check(290, week).is_ok());
+    assert!(matches!(
+        check(290, week + 60),
+        Err(IdentityError::TooLong(_))
+    ));
 }
 
 #[test]

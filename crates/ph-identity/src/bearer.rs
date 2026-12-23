@@ -217,8 +217,8 @@ impl AppKey {
     }
 }
 
-/// The clock of a client can be this far ahead of the clock of the server
-/// without making the longest allowed token too long.
+/// The clock of a client can be this far ahead of the clock of the server. It
+/// never moves the end of a token.
 const CLOCK_SKEW_SECONDS: i64 = 300;
 /// The routes below the address of a server that clients name as the audience.
 const ROUTES: [&str; 4] = ["graphql", "attachments", "mcp", "d"];
@@ -289,14 +289,11 @@ pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) 
         .expiration
         .ok_or(IdentityError::Unlimited)?
         .timestamp();
-    if now_seconds >= end
-        || claims
-            .issued_at
-            .is_some_and(|start| now_seconds < start.timestamp())
-        || claims
-            .not_before
-            .is_some_and(|start| now_seconds < start.timestamp())
-    {
+    let started = [claims.issued_at, claims.not_before]
+        .into_iter()
+        .flatten()
+        .all(|start| start.timestamp() <= now_seconds.saturating_add(CLOCK_SKEW_SECONDS));
+    if now_seconds >= end || !started {
         return Err(IdentityError::Time);
     }
     // The pinned SDK leaves out the time of issue, so count from now.
