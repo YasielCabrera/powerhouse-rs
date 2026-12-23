@@ -333,7 +333,7 @@ try {
     assert.equal(target.searchParams.get("X-Amz-Expires"), "900");
     assert.match(
       target.searchParams.get("X-Amz-SignedHeaders"),
-      /content-type;host;x-amz-checksum-sha256/,
+      /^content-length;content-type;host;x-amz-checksum-sha256$/,
     );
     assert.equal(
       handle.uploadTarget.headers["x-amz-checksum-sha256"],
