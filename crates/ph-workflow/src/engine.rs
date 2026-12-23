@@ -431,7 +431,8 @@ impl Engine {
             Err(e) if e.is_conflict() => return self.get(id).await,
             Err(e) => return Err(e.into()),
         };
-        let result = self.execute(id, &mut lease, stop).await;
+        // The whole work of a run is large, and a caller can start several.
+        let result = Box::pin(self.execute(id, &mut lease, stop)).await;
         if result.is_err() && !self.contains_run(id).await? {
             // Its last step still stored something after a purge.
             self.clear_run(id).await?;
