@@ -1,22 +1,29 @@
 # @PROJECT@
 
-Run `cargo run -- --demo` for an offline board. It uses a local SQLite database
+With the SDK's `ph-rs` executable on your path, run `ph-rs run desktop --demo`
+for an offline board. It works in every folder of this project. It uses a local SQLite database
 and a signing key in `.tracker`. Drag cards between columns, click to edit,
 and use the cloud menu to work offline. Use a different `--data-dir` per device.
+
+`ph-rs run` builds an app and starts it in the project folder. Add `--release`
+for an optimized build. The words after the name go to the app. `ph-rs ps` lists
+the running apps and `ph-rs stop NAME` stops one. `Cargo.toml` declares the apps
+in `[package.metadata.powerhouse]`.
 
 ## Share a board
 
 From the project root, open two terminals. Start the server in the first.
 
 ```sh
-cargo run --bin service -- --data-dir .server --starter
+ph-rs run switchboard --data-dir .server --starter
 ```
 
 Run the printed desktop command in the second. The example binds to loopback
 with open access. Use a private development machine and test data. The server
 and the desktop hold separate databases. Use the printed URL and drive ID on
-first launch, then `cargo run` to reopen and resume. To test another client on
-the same computer, add `--data-dir .second` to the end of the join command.
+first launch, then `ph-rs run desktop` to reopen and resume. To test another
+client on the same computer, run the options of the join command with
+`ph-rs run desktop --user-data .second --data-dir .second`.
 
 Open the printed GraphiQL URL and try the following query.
 
@@ -40,8 +47,11 @@ Stop the previous server before opening the same data directory.
 
 ```sh
 ph-rs connect build . -o target/site.zip
-cargo run --bin service -- --data-dir .server --starter --connect target/site.zip
+ph-rs run switchboard --data-dir .server --starter --connect target/site.zip
 ```
+
+For the browser app alone, `ph-rs run connect` builds it when a file of the
+project changed, serves it and prints its address. Its drives are local.
 
 Open the root URL and add the remote drive from the printed join command
 using `http://127.0.0.1:4001/d/DRIVE_ID` with your own drive ID and port.

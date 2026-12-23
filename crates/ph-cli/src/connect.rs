@@ -67,6 +67,48 @@ pub enum Command {
     },
 }
 
+pub(crate) const NO_SHELL: &str = "the browser app needs the Connect UI. Set PH_CONNECT_SHELL or --shell to an archive of `ph-rs connect shell`, or PH_TS_SOURCE or --source to a prepared Powerhouse TypeScript checkout";
+
+/// Name each missing tool before the slow part of a build.
+fn tools(sdk: &Path, project: &Path, compile: bool) -> Result<()> {
+    let node = |script: &str| {
+        let mut command = Process::new("node");
+        command.args(["--input-type=module", "--eval", script]);
+        let output = command.current_dir(sdk).output();
+        output.context("the browser app needs Node 24. Install it, and add `node` to the PATH")
+    };
+    node("")?;
+    ensure!(
+        sdk.join("node_modules/esbuild").is_dir(),
+        "the browser app needs the npm packages of the SDK. Run `npm ci --ignore-scripts` in {}",
+        sdk.display()
+    );
+    if compile {
+        const TARGET: &str = "wasm32-unknown-unknown";
+        for folder in [sdk, project] {
+            let mut command = Process::new("rustc");
+            command.args(["--print", "target-libdir", "--target", TARGET]);
+            let output = command.current_dir(folder).output()?;
+            let library = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            ensure!(
+                Path::new(&library).is_dir(),
+                "the browser app needs the Rust target {TARGET}. Run `rustup target add {TARGET}` in {}",
+                folder.display()
+            );
+        }
+    }
+    let found = node(
+        "import { program } from './crates/ph-connect-worker/js/bindgen.mjs';
+         try { program(); } catch (error) { console.error(error.message); process.exit(1); }",
+    )?;
+    ensure!(
+        found.status.success(),
+        "the browser app needs wasm-bindgen. {}",
+        String::from_utf8_lossy(&found.stderr).trim()
+    );
+    Ok(())
+}
+
 pub(crate) fn sdk_root(sdk: &Option<PathBuf>) -> Result<PathBuf> {
     Ok(dunce::canonicalize(sdk.clone().unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -92,7 +134,7 @@ fn compiler(
     if let Some(dir) = shell {
         command.env("PH_CONNECT_SHELL_DIRECTORY", dir);
     } else {
-        let root = dunce::canonicalize(source.context("set --shell or --source")?)
+        let root = dunce::canonicalize(source.context(NO_SHELL)?)
             .context("missing Powerhouse source checkout")?;
         command.env("PH_TS_SOURCE", root);
     }
@@ -177,6 +219,8 @@ impl Command {
                     .clone()
                     .unwrap_or_else(|| project.join("powerhouse.config.json"));
                 let (public, replay) = public_settings(&config)?;
+                ensure!(shell.is_some() || source.is_some(), NO_SHELL);
+                tools(&sdk, &project, !*no_build)?;
                 let kit = shell
                     .as_ref()
                     .map(|p| Shell::open(p, shell_sha256.as_deref())?.materialize())

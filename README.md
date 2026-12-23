@@ -43,10 +43,10 @@ ph-rs new ../team-notes
 cd ../team-notes
 cargo test --all-features
 cargo run -- "First draft"
-cargo run --features desktop --bin desktop
+ph-rs run desktop
 ```
 
-Add to the project later with `ph-rs generate model`, `editor`, `subgraph` or `processor`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `cargo run --features server --bin switchboard` in that project to serve the same model. For a full board editor, search index and server, start with `ph-rs new --template tracker ../team-planner` instead.
+Add to the project later with `ph-rs generate model`, `editor`, `subgraph` or `processor`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `ph-rs run switchboard` in that project to serve the same model, or `ph-rs run connect` for the browser app. For a full board editor, search index and server, start with `ph-rs new --template tracker ../team-planner` instead.
 
 ## Choose an integration
 

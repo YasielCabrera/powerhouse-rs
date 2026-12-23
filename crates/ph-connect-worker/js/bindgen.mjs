@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 
-export function bindings(wasm, target, name) {
+/** The installed program, if it has the version of the lockfile. */
+export function program() {
   const bin = resolve("target/verification/tools/bin/wasm-bindgen");
   const cli =
     process.env.WASM_BINDGEN ?? (existsSync(bin) ? bin : "wasm-bindgen");
@@ -19,8 +20,12 @@ export function bindings(wasm, target, name) {
         version,
     );
   }
+  return cli;
+}
+
+export function bindings(wasm, target, name) {
   execFileSync(
-    cli,
+    program(),
     [
       "--remove-name-section",
       "--target",

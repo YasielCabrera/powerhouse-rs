@@ -11,9 +11,46 @@ cargo build --locked -p ph-cli
 export PATH="$PWD/target/debug:$PATH"
 ph-rs new ../team-notes
 cd ../team-notes
+ph-rs run desktop
+```
+
+### Run the apps of a project
+
+`ph-rs run NAME` builds an app of the project and starts it. It works in every folder of the project, and with `--project PATH` from elsewhere.
+
+| Command | App |
+| --- | --- |
+| `ph-rs run desktop` | The native window |
+| `ph-rs run switchboard` | The server of the project |
+| `ph-rs run connect` | The browser app. It is built when a file of the project or the SDK changed, and served on this computer. The command prints its address |
+
+- The words after the name go to the app, such as `ph-rs run switchboard --port 4010`. The app runs in the project folder, so a relative path starts there. `--release` makes an optimized build. `--project`, `--project-name`, `--user-data` and `--release` belong to `ph-rs`. After `--`, everything goes to the app.
+- Ctrl+C stops the app, and `ph-rs run` returns its exit code. `ph-rs ps` lists the running apps and `ph-rs stop NAME` stops one. An app that does not stop in 30 seconds is ended. For a second copy, `--user-data PATH` keeps its record apart. The apps of a notes project also keep their data there, unless `PH_DATA_DIR` is set. A tracker needs `--data-dir` too.
+- If `ph-rs run` itself is killed, the app continues and `ph-rs stop` reports a stale record. End the app yourself then.
+- The verb `build` only builds: `ph-rs run switchboard build`. `ph-rs run desktop build` makes an installer, like `ph-rs bundle`.
+- `ph-rs run connect` needs the [tools of a browser build](connect.md) and names the missing one. Set `PH_CONNECT_SHELL` or `PH_TS_SOURCE`.
+- `ph-rs run` without a name lists the apps. The headless example is not one of them. Start it with `cargo run`.
+
+`Cargo.toml` declares the apps. Add a table to give a name to another program of the project.
+
+```toml
+[package.metadata.powerhouse.switchboard]
+binary = "switchboard"
+features = ["server"]
+
+[package.metadata.powerhouse.connect]
+port = 3000
+```
+
+A project from an earlier version has only the table `desktop`. `ph-rs run switchboard` prints the lines to add. The server of an older notes project reads the port from `PORT` and not from `--port`. Copy the new [`switchboard.rs`](../crates/ph-cli/templates/switchboard.rs.in) to get the options.
+
+A name that ends in `.json`, or a folder in `hosts/` of a TypeScript project, starts a [host](operations.md#run-a-host). The app wins when both have the same name.
+
+### Change the example
+
+```sh
 cargo test --all-features
 cargo run -- "Design review"
-cargo run --features desktop --bin desktop
 ```
 
 Choose a new lowercase project name. Use `ph-rs new ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest pins paths to the SDK. Keep the SDK revision alongside your application's lockfile and adjust the paths when moving machines.
@@ -133,7 +170,7 @@ Use `writer.new_document(&model, creation, parent)` to make a draft, then `write
 
 ## Register a subgraph
 
-Run `cargo run --features server --bin switchboard` in the notes project. In [GraphiQL](http://127.0.0.1:4001/graphql), try this query.
+Run `ph-rs run switchboard` in the notes project. In [GraphiQL](http://127.0.0.1:4001/graphql), try this query.
 
 ```graphql
 query Notes { noteStats { count pinned } }
@@ -155,10 +192,10 @@ For a custom window, create a tracker project from the SDK checkout.
 ph-rs new --template tracker ../team-planner
 cd ../team-planner
 cargo test --all-features
-cargo run --bin team-planner-service -- --data-dir .server --starter
+ph-rs run switchboard --starter
 ```
 
-Run the service's printed join command in the project directory. Use `cargo run` to reopen later. The example uses a native [window and session](../crates/ph-tracker/src/desktop/mod.rs), [board widgets](../crates/ph-tracker/src/desktop/board.rs) and [dialogs](../crates/ph-tracker/src/desktop/dialogs.rs). Test moving a card between columns while offline, closing the app, reopening it, and reconnecting. A second device should see the new stage. The [desktop integration test](../interop/tracker.mjs) repeats this with a TypeScript host.
+Run the printed join command in the project directory. Use `ph-rs run desktop` to reopen later. The example uses a native [window and session](../crates/ph-tracker/src/desktop/mod.rs), [board widgets](../crates/ph-tracker/src/desktop/board.rs) and [dialogs](../crates/ph-tracker/src/desktop/dialogs.rs). Test moving a card between columns while offline, closing the app, reopening it, and reconnecting. A second device should see the new stage. The [desktop integration test](../interop/tracker.mjs) repeats this with a TypeScript host.
 
 The [Rust service](../crates/ph-tracker/src/service.rs) registers both a `Projection` processor and the [search graph](../crates/ph-tracker/src/search.graphql). It builds the search index from committed documents. Its resolver first finds documents visible to the caller and uses cached entries only when revisions match. A just-edited document still appears correctly while the index catches up.
 

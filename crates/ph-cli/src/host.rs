@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 mod launch;
 mod missing;
 pub use launch::{Control, Dev, Launch, PACKAGING};
+pub(crate) use launch::{connect_outputs, ready, wait};
 use missing::{Supplied, missing};
 use std::{
     fs,

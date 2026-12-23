@@ -14,6 +14,8 @@ mod owner;
 pub use owner::StoreInUse;
 mod registry;
 mod rotation;
+mod shutdown;
+pub use shutdown::shutdown_signal;
 mod storage;
 use anyhow::{Context, Result, ensure};
 pub use management::{

@@ -1,6 +1,7 @@
 //! JSON-first application and administration commands. All mutation commands
 //! use the same client and admission path as the graphical application.
 mod access;
+mod app;
 mod approve;
 mod assemble;
 mod backup;
@@ -59,10 +60,14 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Start or package a host: a .json export, or a folder in hosts/ of a
-    /// TypeScript project.
+    /// Start or package an app of a Rust project, or a host: a .json export,
+    /// or a folder in hosts/ of a TypeScript project. The words after the name
+    /// of an app go to the app.
     #[command(args = uses(shared::HOST))]
     Run(Box<host::Launch>),
+    /// `run` with the name of an app.
+    #[command(skip)]
+    App(Box<app::Launch>),
     /// Open a host's Connect interface in a native window, or reload a package
     /// that you edit with --watch.
     #[command(args = uses(shared::HOST), mut_arg("host", |host| host.required(false).required_unless_present("watch")))]
@@ -575,6 +580,7 @@ async fn execute(options: Options) -> Result<()> {
         Command::Worker(worker) => return print(&worker.build()?),
         Command::Connect(command) => return print(&command.run(&options.shared.package)?),
         Command::Run(run) => return run.start(&options).await,
+        Command::App(app) => return app.start().await,
         Command::Dev(dev) => return dev.start(&options).await,
         Command::Ps(control) => return print(&json!(control.records()?.list()?)),
         Command::Stop { name, control } => {

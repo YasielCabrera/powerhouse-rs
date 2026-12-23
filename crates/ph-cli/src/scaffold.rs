@@ -206,10 +206,11 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
         if matches!(template, Template::Tracker) {
             source = source
                 .replace("studio/project-board", "@PROJECT@/project-board")
-                .replace("cargo run -p ph-tracker --bin", "cargo run --bin")
-                .replace("--bin tracker", "--bin @PROJECT@")
-                .replace("--bin service", "--bin @PROJECT@-service")
                 .replace("use ph_tracker::", "use @CRATE@::")
+                .replace(
+                    "cargo run -p ph-tracker --bin tracker --",
+                    "ph-rs run desktop",
+                )
                 // The author of the project decides about its license.
                 .replace("license = \"AGPL-3.0-only\"\n", "");
             if file == "powerhouse.config.json" || file == "web/src/lib.rs" {
@@ -248,12 +249,12 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
     }
     if matches!(template, Template::Tracker) {
         return Ok(
-            json!({"project":destination,"model":format!("{name}/project-board"),"start":["cargo test --all-features","cargo run -- --demo",format!("cargo run --bin {name}-service -- --data-dir .server --starter")]}),
+            json!({"project":destination,"model":format!("{name}/project-board"),"start":["cargo test --all-features","ph-rs run desktop --demo","ph-rs run switchboard --starter","ph-rs run connect"]}),
         );
     }
     crate::generate::initialize(destination)?;
     Ok(
-        json!({"project":destination,"model":format!("{name}/note"),"start":["cargo test --all-features","cargo run","cargo run --features desktop --bin desktop","cargo run --features server --bin switchboard","ph-rs connect build . -o site.zip"]}),
+        json!({"project":destination,"model":format!("{name}/note"),"start":["cargo test --all-features","cargo run","ph-rs run desktop","ph-rs run switchboard","ph-rs run connect"]}),
     )
 }
 

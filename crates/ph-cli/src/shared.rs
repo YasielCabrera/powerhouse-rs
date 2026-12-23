@@ -110,6 +110,10 @@ impl Options {
     pub fn read(
         line: impl IntoIterator<Item = impl Into<OsString> + Clone>,
     ) -> Result<Self, clap::Error> {
+        let line: Vec<OsString> = line.into_iter().map(Into::into).collect();
+        if let Some(app) = crate::app::read(&line)? {
+            return Ok(app);
+        }
         let mut root = Self::command();
         let matches = root.try_get_matches_from_mut(line)?;
         let shared = Shared::augment_args(Command::new("shared"));
@@ -223,9 +227,9 @@ mod tests {
             ("----p-------", "host import x.json -o out"),
             ("----p-------", "connect build app -o x.zip"),
             ("----p---n---", "bundle"),
-            ("----p---n---", "run host build"),
-            ("--dmpgheno--", "run host"),
-            ("--dmpgheno--", "run host serve"),
+            ("----p---n---", "run host.json build"),
+            ("--dmpgheno--", "run host.json"),
+            ("--dmpgheno--", "run host.json serve"),
             ("--dmpgheno--", "dev host"),
             ("csdmpgheno--", "serve"),
             ("csd---------", "identity status"),

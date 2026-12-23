@@ -134,6 +134,36 @@ try {
     { module: "@lab/sample-plugin" },
   ];
   writeFileSync(file, JSON.stringify(settings));
+  // The app of the project has its own site, and builds it only once.
+  for (const builds of [true, false]) {
+    const child = spawn(
+      join(target, "debug/ph-rs"),
+      ["run", "connect", "--project", project, "--port", "0"],
+      { env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const ended = once(child, "exit");
+    let log = "";
+    child.stderr.on("data", (text) => (log += text));
+    try {
+      const output = createInterface({ input: child.stdout });
+      const [line] = await Promise.race([
+        once(output, "line", { signal: AbortSignal.timeout(600000) }),
+        ended.then(() => {
+          throw Error("the browser app did not start: " + log);
+        }),
+      ]);
+      const address = JSON.parse(line).url;
+      const page = await fetch(address);
+      assert.equal(page.status, 200);
+      assert.match(await page.text(), /<script/);
+      assert.equal(log.includes("Building the browser app"), builds, log);
+    } finally {
+      if (child.exitCode === null) ph("stop", "connect", "--project", project);
+      await ended;
+    }
+    assert.equal(child.exitCode, 0);
+  }
+  console.log("PASS ph-rs run connect built the site once and served it");
   const { sha256 } = ph("connect", "build", project, "-o", site);
   server = spawn(join(target, "debug/switchboard"), [], {
     cwd: project,

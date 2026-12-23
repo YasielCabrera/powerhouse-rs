@@ -204,6 +204,28 @@ impl Records {
         }
     }
 }
+/// Ask a program that this process started to end, like Ctrl+C. False when it
+/// does not listen for that yet.
+pub fn interrupt(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let pipe = format!(r"\\.\pipe\ph-stop-{pid}");
+        File::options().write(true).open(pipe).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let process = system.process(pid);
+        process.and_then(|p| p.kill_with(sysinfo::Signal::Interrupt)) == Some(true)
+    }
+}
+
 pub struct Lease {
     records: Records,
     name: String,
@@ -270,12 +292,31 @@ impl Lease {
                 None,
             )
         };
+        let verb = if desktop { "dev" } else { verb.name() };
+        self.write(kind, verb, outputs, members)
+    }
+
+    /// An app of a Rust project. It has no exported host, and only a site tells
+    /// where it listens.
+    pub fn publish_app(&mut self, verb: Verb, outputs: Option<&Value>) -> Result<Record> {
+        ensure!(!self.published, "run record owner mismatch");
+        let outputs = outputs.and_then(Value::as_object).cloned();
+        self.write(Kind::Reactor, verb.name(), outputs, None)
+    }
+
+    fn write(
+        &mut self,
+        kind: Kind,
+        verb: &str,
+        outputs: Option<serde_json::Map<String, Value>>,
+        members: Option<BTreeMap<String, Member>>,
+    ) -> Result<Record> {
         let record = Record {
             version: 2,
             host: self.name.clone(),
             project_name: self.records.project.clone(),
             kind,
-            verb: if desktop { "dev" } else { verb.name() }.into(),
+            verb: verb.into(),
             pid: std::process::id(),
             started_at: ph_wire::timestamp(),
             outputs,
