@@ -2,7 +2,7 @@ use anyhow::Result;
 use ph_attachment_core::{Options, hash, reference};
 use ph_connect_worker::{Service, attachments::MAX_BYTES};
 use ph_sdk::{Action, Client, GLOBAL, Reactor, Registry};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn binary_requests_observe_port_ownership_checksums_and_retractions() -> Result<()> {
@@ -75,5 +75,106 @@ async fn binary_requests_observe_port_ownership_checksums_and_retractions() -> R
     let r = service.attachment("a", "reserve", &opts, &[]).await?;
     service.forget("a");
     assert!(service.attachment("a", "send", &r, data).await.is_err());
+    Ok(())
+}
+
+/// Opens a port on both sides and carries messages until neither has any more.
+async fn link(left: &Service, right: &Service, config: &Value) -> Result<()> {
+    let id = &config["id"];
+    let open = json!([config]);
+    let mut hello = left.call("ports", "sync.port.open", open.clone()).await?;
+    // An earlier version sees one more field in this message.
+    hello[0]["attachments"] = json!("ph-files/v1");
+    right.call("ports", "sync.port.open", open).await?;
+    let sides = [left, right];
+    let mut queues = [hello.as_array().cloned().unwrap_or_default(), Vec::new()];
+    while let Some(from) = queues.iter().position(|queue| !queue.is_empty()) {
+        let message = queues[from].remove(0);
+        let sent = sides[1 - from]
+            .call("ports", "sync.port.receive", json!([id, message]))
+            .await?;
+        queues[1 - from].extend(sent.as_array().cloned().unwrap_or_default());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_local_peer_reads_the_files_of_the_documents_that_its_port_carries() -> Result<()> {
+    let open = || -> Result<_> {
+        let mut registry = Registry::new();
+        registry.register(ph_examples::files::model()?)?;
+        registry.register(ph_sdk::system_models::drive()?)?;
+        let client = Client::new(Reactor::memory(registry)?);
+        Ok((client.clone(), Service::new(client)))
+    };
+    let (owner, left) = open()?;
+    let (guest, right) = open()?;
+    let digest = hash(b"film");
+    let mut drives = Vec::new();
+    let mut files = Vec::new();
+    for name in ["Shared", "Other"] {
+        let drive = owner.create_named(ph_drive::DRIVE, name).await?.key();
+        let file = owner
+            .drive(&drive)
+            .create(ph_examples::files::ID, "Files", None)
+            .await?
+            .key();
+        let input = json!({"name":"film","attachment":reference(&digest)?});
+        owner.apply(&file, Action::new("ADD_FILE", input)).await?;
+        drives.push(drive.document_id);
+        files.push(file);
+    }
+    let port = |id: &str, scope: &[&str]| {
+        json!({"id":id,"name":id,"collectionId":format!("drive.main.{}", drives[0]),
+            "filter":{"branch":"","documentId":[],"scope":scope},
+            "local":{"peerId":"peer","channelName":id}})
+    };
+    link(&left, &right, &port("files", &[])).await?;
+    guest.read().require(&files[0]).await?;
+
+    let ask = async |service: &Service, channel: &str, document: &str, hash: &str| {
+        let file = json!({"channel":channel,"documentId":document,"hash":hash});
+        service.attachment("network", "grant", &file, &[]).await
+    };
+    let [shared, other] = [&files[0].document_id, &files[1].document_id];
+    ask(&left, "files", shared, &digest).await?;
+    ask(&right, "files", shared, &digest).await?;
+    let absent = hash(b"another film");
+    assert!(ask(&left, "files", other, &digest).await.is_err());
+    assert!(ask(&left, "files", shared, &absent).await.is_err());
+    let query = json!({"channel":"files","documentId":shared,"hash":digest,"url":""});
+    let server = left.attachment("network", "grant", &query, &[]).await;
+    assert!(server.is_err(), "a local port has no address");
+
+    // A port that leaves out the scope with the reference has no file either.
+    link(&left, &right, &port("narrow", &["document", "local"])).await?;
+    assert!(ask(&left, "narrow", shared, &digest).await.is_err());
+
+    // The hash of what arrives decides, not what the peer says about it.
+    let header = json!({"hash":digest,"fileName":"film.mp4","mimeType":"video/mp4",
+        "sizeBytes":4,"extension":null,"source":"local","status":"available",
+        "createdAtUtc":"2026-01-01T00:00:00.000Z",
+        "lastAccessedAtUtc":"2026-01-01T00:00:00.000Z"});
+    let file = json!({"hash":digest,"header":header});
+    right
+        .attachment("network", "receive", &file, b"film")
+        .await?;
+    let fake = right.attachment("network", "receive", &file, b"fake").await;
+    assert!(fake.is_err());
+
+    // The right to read ends, then also the port.
+    let reader = json!({"id":"read","effect":"allow","description":"",
+        "capability":{"can":"read"},
+        "principal":{"address":"0x0000000000000000000000000000000000000001"}});
+    let protect = json!({"version":1,"grants":[reader]});
+    let protect = Action::scoped(ph_sdk::AUTH, "INITIALIZE_AUTH", protect);
+    let job = owner.reactor().execute(&files[0], vec![protect]).await?;
+    job.ensure_applied()?;
+    assert!(ask(&left, "files", shared, &digest).await.is_err());
+    ask(&right, "files", shared, &digest).await?;
+    right
+        .call("ports", "sync.port.close", json!(["files"]))
+        .await?;
+    assert!(ask(&right, "files", shared, &digest).await.is_err());
     Ok(())
 }

@@ -85,6 +85,17 @@ impl Service {
                 .collect(),
         ))
     }
+    /// A server has a URL. A local peer has none, only an open port.
+    pub(crate) fn reaches(&self, channel: &ph_sync::Channel, url: Option<&str>) -> Result<bool> {
+        if let Some(url) = url {
+            return Ok(channel.matches_source(url) && !channel.is_local_port());
+        }
+        let ports = self
+            .ports
+            .lock()
+            .map_err(|_| anyhow::anyhow!("port registry unavailable"))?;
+        Ok(channel.is_local_port() && ports.contains_key(&channel.id))
+    }
     pub(crate) async fn network(&self, name: &str, args: &Value) -> Result<Value> {
         if let Some(op) = name.strip_prefix("port.") {
             return self.port(op, args).await;

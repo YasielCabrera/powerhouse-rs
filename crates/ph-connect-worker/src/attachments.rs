@@ -64,7 +64,7 @@ impl Service {
                     .load(ph_sync::Role::Request, text(&args["channel"])?)
                     .await?;
                 ensure!(
-                    channel.matches_source(text(&args["url"])?) && !channel.is_local_port(),
+                    self.reaches(&channel, args["url"].as_str())?,
                     "AttachmentNotFound"
                 );
                 ph_attachment_sync::grant(

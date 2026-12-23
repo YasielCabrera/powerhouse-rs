@@ -732,6 +732,20 @@ try {
   console.log(
     "PASS removed model leaves its documents read only · edited description and optional field keep the profile",
   );
+  const neighbours = await tab();
+  const files = await deadline(
+    neighbours.evaluate((ns) => shareFiles(ns), "broker-" + randomUUID()),
+    "files over a local port",
+    60000,
+  );
+  assert.equal(files.received.header.sizeBytes, files.size);
+  assert.equal(files.received.header.fileName, "shared.mp4");
+  assert.equal(files.received.hash, files.shared.hash);
+  assert.deepEqual(files.refused, ["not-found", "not-found", "not-found"]);
+  await neighbours.close();
+  console.log(
+    "PASS two workers without a server open the same file · other files refused",
+  );
   if (browserName === "chromium") {
     const full = await tab();
     await deadline(

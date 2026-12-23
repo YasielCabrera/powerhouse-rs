@@ -1,3 +1,5 @@
+import { PORT_FILES, PortFiles } from "./port-files.mjs";
+
 // Session-owned message ports. Runtime restarts resume an existing channel,
 // but the next browser session must obtain a fresh port from the broker.
 export class LocalPorts {
@@ -5,6 +7,7 @@ export class LocalPorts {
     this.network = network;
     this.host = network.host;
     this.links = new Map();
+    this.files = new PortFiles(network);
   }
   call(op, ...args) {
     return this.host.call("ports", "sync.port." + op, args);
@@ -65,6 +68,11 @@ export class LocalPorts {
       this.network.entries.set(name, entry);
       link.instance = this.host.instance;
       port.onmessage = ({ data }) => {
+        link.silent = false;
+        if (data?.protocol === PORT_FILES) {
+          this.files.receive(link, data);
+          return;
+        }
         if (link.waiting >= 128) {
           this.disconnect(link);
           return;
@@ -84,7 +92,39 @@ export class LocalPorts {
     }
   }
   send(link, messages) {
-    for (const m of messages) link.port.postMessage(m);
+    // An earlier version ignores the announcement, and gets no other message
+    // about files.
+    for (const m of messages)
+      link.port.postMessage(
+        m.kind === "hello" && this.files.served
+          ? { ...m, attachments: PORT_FILES }
+          : m,
+      );
+  }
+  // The open link of a peer that sends its files.
+  source(entry) {
+    const link = this.links.get(entry.name);
+    return link?.serves && !link.closed ? link : undefined;
+  }
+  // A port does not always tell when the other side is gone. A page does not
+  // wait for a peer that did not answer, until that peer sends something.
+  answers(entry) {
+    return Boolean(this.source(entry)) && !this.links.get(entry.name).silent;
+  }
+  guard(entry) {
+    const link = this.links.get(entry.name);
+    const { user } = this.host;
+    return () => {
+      this.host.authorize();
+      if (
+        !link ||
+        link.closed ||
+        link.entry !== entry ||
+        this.links.get(entry.name) !== link ||
+        this.host.user !== user
+      )
+        throw Error("LocalPortClosed");
+    };
   }
   run(link, op, arg) {
     link.waiting++;
@@ -111,8 +151,10 @@ export class LocalPorts {
             entry.state.state = "connected";
             entry.state.lastSuccessUtcMs = Date.now();
             entry.state.failureCount = 0;
-            if (arg.kind === "hello")
+            if (arg.kind === "hello") {
               entry.peer = (await this.network.inspect(entry)).peer;
+              link.serves = arg.attachments === PORT_FILES;
+            }
             if (changed) this.network.changed();
           }
         } catch {
@@ -129,15 +171,26 @@ export class LocalPorts {
     link.timer = setInterval(() => {
       if (link.waiting || link.closed) return;
       this.run(link, "flush");
+      const now = performance.now();
+      const interval = this.host.options.interval ?? 3000;
+      if (
+        !this.source(link.entry) ||
+        now - (link.pulled ?? -Infinity) < interval
+      )
+        return;
+      link.pulled = now;
+      this.network.files.exchange(link.entry, false);
     }, this.host.options.portInterval ?? 750);
   }
   suspend() {
+    this.files.stop();
     for (const link of this.links.values()) {
       clearInterval(link.timer);
       link.timer = null;
     }
   }
   resume() {
+    this.files.resume();
     for (const link of this.links.values()) this.schedule(link);
   }
   async request(entry) {
@@ -151,6 +204,8 @@ export class LocalPorts {
     link.closed = true;
     link.port.onmessage = null;
     link.port.close();
+    this.files.forget(link);
+    this.network.files.cancel(link.entry);
     link.entry.state.state = "disconnected";
     this.network.changed();
   }

@@ -1,6 +1,8 @@
 import { clearStorage, connect } from "../js/client.mjs";
 import { attachProfile } from "../js/profile.mjs";
 import { send } from "../js/transfer.mjs";
+import { localAttachmentService } from "../js/attachments.mjs";
+import { Album } from "./files-model.ts";
 import { Sprint } from "../../../interop/sprint.ts";
 // A page has the same request functions as a worker.
 globalThis.upload = async (path, size) => {
@@ -70,4 +72,108 @@ globalThis.boot = async (
     sql,
   });
   return session.info;
+};
+
+const until = async (ready) => {
+  for (const end = performance.now() + 15000; ;) {
+    const value = await ready().catch(() => undefined);
+    if (value) return value;
+    if (performance.now() > end) throw Error("the state did not occur");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+};
+// Two workers of one page share a drive over a port. There is no server.
+globalThis.shareFiles = async (namespace) => {
+  const open = async (name) => {
+    await boot(namespace + name, true, 4, "album");
+    return { ...session, files: localAttachmentService(session.router) };
+  };
+  const [left, right] = [await open("-left"), await open("-right")];
+  const content = crypto.getRandomValues(new Uint8Array(65536));
+  const film = new Blob(Array(40).fill(content));
+  const share = async (name) => {
+    const drive = await (
+      await left.client.write.drives.create({ global: { name } })
+    ).document();
+    const draft = await left.client.read.newDocument("lab/album");
+    const file = await left.client.write.drives.addFile(drive.header.id, draft);
+    await file.readable;
+    const upload = await left.files.reserve({
+      mimeType: "video/mp4",
+      fileName: name + ".mp4",
+    });
+    const { ref, hash } = await upload.send(new Blob([film, name]));
+    const { id } = draft.header;
+    const add = Album.actions.addFile({ file: ref });
+    await (
+      await left.client.write.execute(id, "main", [add])
+    ).readable;
+    return { drive: drive.header.id, documentId: id, ref, hash };
+  };
+  const [shared, other] = [await share("shared"), await share("other")];
+  const adopt = (to, port, channelName = "local") =>
+    to.router.request(
+      (id) => ({
+        k: "adopt-sync-peer",
+        id,
+        peerId: "reference",
+        channelName,
+        remoteName: channelName,
+        collectionIdKey: "drive.main." + shared.drive,
+        filter: { branch: "", documentId: [], scope: [] },
+        port,
+      }),
+      { transfer: [port] },
+    );
+  const { port1, port2 } = new MessageChannel();
+  await adopt(left, port1);
+  await adopt(right, port2);
+  const received = await until(async () => {
+    const { header, body } = await right.files.get(shared.ref, shared);
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      await new Response(body).arrayBuffer(),
+    );
+    const hex = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    );
+    return { header, hash: hex.join("") };
+  });
+  // The next file arrives before anybody opens it.
+  const held = async () =>
+    right.request({ k: "inspector-op", method: "attachments.info", args: [] });
+  const before = await held();
+  const { ref } = await (
+    await left.files.reserve({ mimeType: "text/plain", fileName: "next.txt" })
+  ).send(new Blob(["next"]));
+  const add = Album.actions.addFile({ file: ref });
+  await (
+    await left.client.write.execute(shared.documentId, "main", [add])
+  ).readable;
+  await until(async () => (await held()).held === before.held + 1);
+
+  // This page is the next peer, and asks for files itself.
+  const raw = new MessageChannel();
+  const answers = [];
+  raw.port1.onmessage = ({ data }) => {
+    if (data.kind === "hello" && !data.reply)
+      raw.port1.postMessage({ ...data, channelId: "raw", reply: true });
+    if (data.id) answers.push(data);
+  };
+  await adopt(left, raw.port2, "raw");
+  const ask = async ({ documentId, hash }) => {
+    const id = crypto.randomUUID();
+    const file = { protocol: "ph-files/v1", kind: "fetch", documentId, hash };
+    raw.port1.postMessage({ ...file, id });
+    const answer = await until(async () => answers.find((a) => a.id === id));
+    raw.port1.postMessage({ ...file, kind: "cancel", id });
+    return answer.kind;
+  };
+  await until(async () => (await ask(shared)) === "begin");
+  const refused = [
+    await ask(other),
+    await ask({ ...shared, hash: other.hash }),
+    await ask({ ...shared, hash: "0".repeat(64) }),
+  ];
+  return { shared, received, refused, size: film.size + "shared".length };
 };

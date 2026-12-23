@@ -91,6 +91,7 @@ export class Transfers {
   // Waits until no transfer uses the worker session anymore.
   async settled() {
     await Promise.all([...this.running.values()].map(({ done }) => done));
+    await this.network.ports.files.settled();
   }
   async cancel(entry) {
     const run = this.running.get(entry);
@@ -105,7 +106,9 @@ export class Transfers {
       failed = sum("failed");
     const active =
       this.enabled &&
-      Array.from(this.network.entries.values()).some((e) => !e.local);
+      Array.from(this.network.entries.values()).some(
+        (e) => !e.local || this.network.ports.source(e),
+      );
     return {
       hasReplicator: active,
       replicatorRunning: active && !this.network.host.locked,
@@ -124,7 +127,8 @@ export class Transfers {
   // content between databases, even on the last await of a request.
   bind(entry, extra) {
     const owner = this.network.host;
-    const current = this.network.guard(entry);
+    const { network } = this;
+    const current = (entry.local ? network.ports : network).guard(entry);
     const { instance, journal, info } = owner;
     const { maxBytes, stallMs } = owner.fileLimits;
     const ended = [this.controller.signal, ...(extra ? [extra] : [])];
@@ -180,14 +184,6 @@ export class Transfers {
       );
     };
     if (method === "cached") return (await binary("stat", hash)) ? "yes" : "no";
-    const { remote, validate } = peer(
-      this.network,
-      entry,
-      signal,
-      check,
-      moved,
-    );
-    const ref = "attachment://v1:" + hash;
     const grant = () =>
       verify("grant", {
         hash,
@@ -197,6 +193,46 @@ export class Transfers {
         url: entry.url,
       });
     await grant();
+    const inspect = (header) => {
+      if (
+        header?.hash !== hash ||
+        header.status !== "available" ||
+        !Number.isSafeInteger(header.sizeBytes) ||
+        header.sizeBytes < 0
+      )
+        throw Error("InvalidAttachmentHeader");
+      if (header.sizeBytes > maxBytes) throw tooLarge(maxBytes);
+    };
+    const receive = async (header, content) => {
+      const stored = await verify("receive", { hash, header }, content);
+      await grant();
+      await binary("store", hash, { header: stored, content });
+      return "ok";
+    };
+    if (entry.local) {
+      const link = this.network.ports.source(entry);
+      if (method !== "pull" || !link) return "missing";
+      ++this.fetching;
+      try {
+        const file = await this.network.ports.files.fetch(
+          link,
+          { hash, documentId },
+          { signal, moved, inspect },
+        );
+        if (typeof file === "string") return file;
+        return await receive(file.header, file.content);
+      } finally {
+        --this.fetching;
+      }
+    }
+    const { remote, validate } = peer(
+      this.network,
+      entry,
+      signal,
+      check,
+      moved,
+    );
+    const ref = "attachment://v1:" + hash;
     if (method === "target") {
       const value = await remote.getDownloadTarget(ref, {
         documentId,
@@ -239,24 +275,14 @@ export class Transfers {
       }
       const header = await remote.stat(ref, { documentId });
       if (header.status === "pending") return "pending";
-      if (
-        header.hash !== hash ||
-        header.status !== "available" ||
-        !Number.isSafeInteger(header.sizeBytes) ||
-        header.sizeBytes < 0
-      )
-        throw Error("InvalidAttachmentHeader");
-      if (header.sizeBytes > maxBytes) throw tooLarge(maxBytes);
+      inspect(header);
       const { body } = await remote.get(ref, { documentId, signal });
       const content = await readAttachment(
         body,
         { signal, onProgress: moved, maxBytes },
         header.sizeBytes,
       );
-      const stored = await verify("receive", { hash, header }, content);
-      await grant();
-      await binary("store", hash, { header: stored, content });
-      return "ok";
+      return await receive(header, content);
     } catch (e) {
       if (method === "push" && e instanceof AttachmentAlreadyExists)
         return "ok";
@@ -271,7 +297,7 @@ export class Transfers {
   // A large file can take longer than one exchange of operations. The
   // operations wait for it once, and then it continues beside them.
   async exchange(entry, authenticated) {
-    if (!this.enabled || entry.local || this.running.has(entry)) return;
+    if (!this.enabled || this.running.has(entry)) return;
     if (this.controller.signal.aborted) return;
     const controller = new AbortController();
     const done = this.reconcile(entry, authenticated, controller.signal);
@@ -293,7 +319,8 @@ export class Transfers {
         entry.id,
         entry.url,
         authenticated,
-        this.mode,
+        // A local peer asks for the files that it needs.
+        entry.local ? "download" : this.mode,
         this.bind(entry, signal),
       );
       this.reports.set(entry.id, JSON.parse(report));
@@ -326,9 +353,14 @@ export class Transfers {
   }
   async request(method, options, hash, signal) {
     let reason;
+    const { entries, ports } = this.network;
+    const servers = [...entries.values()].filter((e) => !e.local);
+    // A download target is a URL, which only a server has.
+    const local = [...entries.values()].filter(
+      (e) => method !== "target" && ports.answers(e),
+    );
     if (this.enabled)
-      for (const entry of this.network.entries.values()) {
-        if (entry.local) continue;
+      for (const entry of [...local, ...servers]) {
         try {
           const result = await this.bind(entry, signal)(
             method,

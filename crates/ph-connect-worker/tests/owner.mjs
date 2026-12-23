@@ -6,6 +6,7 @@ import { ProfilePorts } from "../js/profile.mjs";
 import { Sprint } from "../../../interop/sprint.ts";
 import { Reducers } from "../../../interop/reducers.ts";
 import { Sprint as EditedSprint } from "./edited-sprint.ts";
+import { Album } from "./files-model.ts";
 import { labDrive } from "../../../interop/drive.ts";
 import {
   processorFactory,
@@ -24,14 +25,16 @@ const host = new ReactorHost({
   allowLocalPeer: ({ peerId, channelName }) =>
     namespace.startsWith("broker-") &&
     peerId === "reference" &&
-    channelName === "local",
+    ["local", "raw"].includes(channelName),
   portInterval: 100,
+  localAttachments: namespace.startsWith("broker-"),
   packages: (searchParams.get("packages") ?? "sprint")
     .split(",")
     .filter(Boolean),
   catalog: {
     sprint: { load: async () => ({ Sprint, labDrive, Reducers }) },
     edited: { load: async () => ({ Sprint: EditedSprint, labDrive }) },
+    album: { load: async () => ({ Album }) },
     guest: {
       load: async () => ({
         guest: loadRustModels(
