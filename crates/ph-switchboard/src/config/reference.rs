@@ -605,7 +605,7 @@ fn without_tests(text: &str) -> &str {
 
 /// Names that the parts of this repository give to each other, and names in
 /// checks. A user does not set them.
-const INTERNAL: [&str; 22] = [
+const INTERNAL: [&str; 24] = [
     // Set by Cargo, or while Cargo builds.
     "CARGO_MANIFEST_DIR",
     "PH_DESKTOP_BUNDLE",
@@ -624,6 +624,8 @@ const INTERNAL: [&str; 22] = [
     "PH_EXTENSION_DATABASE_URL",
     "PH_LICENSE_INPUTS",
     "PH_NPM_TOKEN",
+    "PH_SIGN_APP",
+    "PH_SIGN_PROGRAM",
     "PH_STOP_ON_STDIN",
     "PH_TAURI_TARGET_DIR",
     "PH_WIN_CONNECT_PORT",
@@ -659,8 +661,9 @@ const WORDS: [&str; 20] = [
     "UNAUTHENTICATED",
 ];
 /// Folders and names that the system or Cargo sets.
-const SYSTEM: [&str; 12] = [
+const SYSTEM: [&str; 14] = [
     "APPDATA",
+    "CARGO_HOME",
     "CARGO_PROFILE_DEV_DEBUG",
     "CARGO_TARGET_DIR",
     "COMPUTERNAME",
@@ -668,6 +671,7 @@ const SYSTEM: [&str; 12] = [
     "HOSTNAME",
     "LOCALAPPDATA",
     "PATH",
+    "RUSTUP_HOME",
     "TEMP",
     "TMP",
     "TMPDIR",

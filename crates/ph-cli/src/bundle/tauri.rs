@@ -1,5 +1,5 @@
 //! Build the official desktop shell around a digest-pinned Rust service.
-use super::{Application, Options};
+use super::{Application, Options, Signer, sign};
 use anyhow::{Context, Result, ensure};
 use ph_host::Export;
 use serde_json::{Value, json};
@@ -100,6 +100,7 @@ impl Shell {
         output: &Path,
         app: &Application,
         binary: &Path,
+        signer: Option<&Signer>,
     ) -> Result<Value> {
         let sdk = dunce::canonicalize(&options.project)?
             .parent()
@@ -129,11 +130,13 @@ impl Shell {
             "version":self.version,"debug":options.debug,"icon":icon,"runtime":runtime,
             "license":license,"binary":binary,"shellLock":self.lock,
             "signUpdates":self.sign_updates,"cli":std::env::current_exe()?,
+            "signing":signer.map(|s|s.tauri(work)).transpose()?,
             "packages":app.packages.iter().map(|p|p.filename()).collect::<Vec<_>>(),
         });
         fs::write(&request, serde_json::to_vec(&input)?)?;
         let mut cmd = Command::new("node");
         cmd.arg(script).arg(&request).current_dir(sdk);
+        sign::environment(signer, &mut cmd)?;
         if !self.sign_updates {
             cmd.env_remove("TAURI_SIGNING_PRIVATE_KEY");
             cmd.env_remove("TAURI_SIGNING_PRIVATE_KEY_PASSWORD");
@@ -150,6 +153,11 @@ impl Shell {
         for file in fs::read_dir(&dest)? {
             let name = file?.file_name();
             if name != "release.json" && name != "Cargo.lock" {
+                if let Some(signer) = signer
+                    && name != "updates"
+                {
+                    signer.check(&dest.join(&name))?;
+                }
                 artifacts.push(output.join(name));
             }
         }
@@ -158,7 +166,7 @@ impl Shell {
         ensure!(!output.try_exists()?, "output already exists");
         fs::rename(dest, output)?;
         Ok(
-            json!({"directory":output,"artifacts":artifacts,"application":app,"version":receipt["version"],"debug":options.debug,"shell":receipt["shell"]}),
+            json!({"directory":output,"artifacts":artifacts,"application":app,"version":receipt["version"],"debug":options.debug,"shell":receipt["shell"],"signature":signer.map(Signer::describe)}),
         )
     }
 }

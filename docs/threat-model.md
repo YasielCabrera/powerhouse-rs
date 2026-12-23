@@ -172,7 +172,7 @@ A package route decides itself whether it accepts a request.
 | Change the installed files | `ph-window` checks the digests of its files at each start. This finds mistakes. It does not stop somebody who can also change the program |
 | Give the app a false update | The Tauri app accepts only an archive with the signature of the key that its build named. `ph-window` and `ph-desktop` have no updates |
 
-A bundle has an ad hoc signature unless you [sign it](desktop.md#package-an-application). macOS and Windows then warn the user, and nothing shows who made the app.
+A bundle has an ad hoc signature unless you [sign it](desktop.md#sign-an-installer). macOS and Windows then warn the user, and nothing shows who made the app.
 
 ## The router
 

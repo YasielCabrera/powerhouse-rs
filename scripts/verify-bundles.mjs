@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   copyFileSync,
+  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,6 +27,9 @@ assert(
 const verify = resolve("target/verification");
 const root = mkdtempSync(join(tmpdir(), "ph-bundle-"));
 const env = { ...process.env, CARGO_TARGET_DIR: resolve("target") };
+// A certificate of this computer must not become a part of the test.
+for (const key of Object.keys(env))
+  if (/^APPLE_|^PH_WINDOWS_SIGN/.test(key)) delete env[key];
 if (!env.PH_CARGO_PACKAGER) {
   const local = join(verify, "packaging/bin/cargo-packager");
   if (statSync(local, { throwIfNoEntry: false })) env.PH_CARGO_PACKAGER = local;
@@ -200,10 +204,7 @@ try {
     "--recipe",
     recipe,
   );
-  const studio = bundle(
-    "crates/ph-desktop",
-    "product",
-    "ph-desktop",
+  const options = [
     "--name",
     "Planning Studio",
     "--identifier",
@@ -215,7 +216,37 @@ try {
     ...(process.env.PH_NODE_LICENSE
       ? ["--node-license", process.env.PH_NODE_LICENSE]
       : []),
+  ];
+  const studio = bundle(
+    "crates/ph-desktop",
+    "product",
+    "ph-desktop",
+    ...options,
   );
+  let hardened;
+  if (!debian) {
+    // A certificate that does not work leaves nothing behind.
+    env.APPLE_SIGNING_IDENTITY = "Certificate that nobody has";
+    assert.throws(() => bundle("crates/ph-desktop", "refused", "ph-desktop"));
+    assert(!existsSync(join(root, "refused")));
+    // Without a certificate, but with the steps and options of a real one.
+    env.APPLE_SIGNING_IDENTITY = "-";
+    hardened = bundle(
+      "crates/ph-desktop",
+      "hardened",
+      "ph-desktop",
+      ...options,
+    );
+    delete env.APPLE_SIGNING_IDENTITY;
+    const shown = (...args) =>
+      invoke("/bin/sh", ["-c", 'codesign "$@" 2>&1', "sh", "-d", ...args]);
+    const node = join(hardened, "../../Resources/powerhouse-node");
+    for (const name of [hardened, node])
+      assert.match(shown("-v", name), /flags=.*runtime/);
+    const rights = ["--entitlements", "-", "--xml"];
+    assert.match(shown(...rights, node), /cs\.allow-jit/);
+    assert.doesNotMatch(shown(...rights, hardened), /com\.apple\.security/);
+  }
   rmSync(project, { recursive: true, force: true });
   rmSync(join(root, "studio"), { recursive: true, force: true });
   const data = join(root, "workspace");
@@ -224,6 +255,11 @@ try {
   launch();
   assert(statSync(capture).size > 10000);
   launch();
+  if (hardened) {
+    const other = join(root, "hardened-workspace");
+    run(hardened, "--smoke-test", capture, "--data-dir", other);
+    console.log("PASS  Hardened runtime for the app and for embedded Node");
+  }
   const receipt = JSON.parse(
     readFileSync(join(root, "product/release.json"), "utf8"),
   );
