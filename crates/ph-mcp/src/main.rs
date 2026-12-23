@@ -35,7 +35,13 @@ async fn main() -> Result<()> {
         packages: args.package,
         ..Config::at(args.data_dir)
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        if !error.is::<ph_runtime::StoreInUse>() {
+            return error;
+        }
+        error.context("another process uses this store. If it is a server, connect this client to it with `ph-rs mcp --url`, such as `ph-rs mcp --url http://localhost:4001`")
+    })?;
     let options = Options {
         allow_writes: Some(args.allow_writes),
         allow_delete: Some(args.allow_delete),

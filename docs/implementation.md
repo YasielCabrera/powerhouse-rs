@@ -150,7 +150,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 
 | Crates | Responsibilities |
 | --- | --- |
-| [ph-cli](../crates/ph-cli) · [ph-conformance](../crates/ph-conformance) | Developer and operator CLI, project scaffolding, package assembly, host commands, installers and the independent Rust contract driver. |
+| [ph-cli](../crates/ph-cli) · [ph-conformance](../crates/ph-conformance) | Developer and operator CLI, document commands for a store or a running server, a stdio bridge for MCP clients, project scaffolding, package assembly, host commands, installers and the independent Rust contract driver. |
 | [ph-desktop](../crates/ph-desktop) · [ph-window](../crates/ph-window) | Native egui workspace, embedded Switchboard, scoped React editor child and standalone Connect application window. |
 | [ph-connect](../crates/ph-connect) · [ph-connect-worker](../crates/ph-connect-worker) · [ph-web](../crates/ph-web) | Connect site compiler and server, Rust worker and existing browser RPC, identity and file adapters, Yew editor bindings. |
 | [ph-tracker](../crates/ph-tracker) · [ph-tracker-web](../crates/ph-tracker/web) | Project board, native app, server, search index and Rust browser editor. |

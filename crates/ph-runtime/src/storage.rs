@@ -1,8 +1,8 @@
 //! Find out what a data directory or a database holds before this port writes
 //! to it. A TypeScript server uses the same settings and other formats, so a
 //! moved server would otherwise start empty beside its own documents.
-use crate::Config;
-use anyhow::{Context, Result, ensure};
+use crate::{Config, StoreInUse};
+use anyhow::{Context, Result, bail, ensure};
 use ph_store::Store;
 use std::{path::Path, sync::Arc};
 
@@ -113,7 +113,15 @@ impl Config {
             return Ok(Arc::new(ph_store::MemoryStore::default()));
         }
         if let Some(path) = &self.hypercore {
-            return Ok(Arc::new(ph_store_hypercore::open(path).await?));
+            return match ph_store_hypercore::open(path).await {
+                Ok(store) => Ok(Arc::new(store)),
+                // The files have a lock of their own, before any lease.
+                Err(error) if error.to_string().contains("ELOCKED") => {
+                    let name = self.store_name();
+                    bail!(StoreInUse(format!("another process has {name} open")))
+                }
+                Err(error) => Err(error),
+            };
         }
         #[cfg(feature = "postgres")]
         if let Some((source, limits)) = self.postgres()? {
@@ -121,7 +129,7 @@ impl Config {
         }
         #[cfg(not(feature = "postgres"))]
         if let Some(name) = &self.postgres_env {
-            anyhow::bail!("rebuild with the postgres feature to use {name}");
+            bail!("rebuild with the postgres feature to use {name}");
         }
         Ok(Arc::new(self.open_sqlite().await?))
     }

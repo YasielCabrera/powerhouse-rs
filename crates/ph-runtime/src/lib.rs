@@ -11,6 +11,7 @@ mod management;
 pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credential};
 mod network;
 mod owner;
+pub use owner::StoreInUse;
 mod registry;
 mod rotation;
 mod storage;
