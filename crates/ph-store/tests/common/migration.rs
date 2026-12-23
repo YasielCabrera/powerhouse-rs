@@ -1,4 +1,4 @@
-use ph_store::sql::{Backend, Dialect};
+use ph_store::sql::{Backend, Dialect, Migration};
 
 /// Inject an invalid follow-up migration after valid DDL. Each adapter runs
 /// this against its own isolated database and checks for a complete rollback.
@@ -7,13 +7,16 @@ pub struct BrokenUpgrade<'a, B>(pub &'a B);
 impl<B: Backend> Backend for BrokenUpgrade<'_, B> {
     type Db = B::Db;
     const DIALECT: Dialect = B::DIALECT;
-    const MIGRATIONS: &'static [&'static str] = &[
+    const MIGRATIONS: &'static [Migration] = &[
         B::MIGRATIONS[0],
         B::MIGRATIONS[1],
         B::MIGRATIONS[2],
         B::MIGRATIONS[3],
-        "CREATE TABLE ph_upgrade_probe (id BIGINT);
-         INSERT INTO ph_no_such_table(id) VALUES(0);",
+        Migration::new(
+            "0005_broken",
+            "CREATE TABLE ph_upgrade_probe (id BIGINT);
+             INSERT INTO ph_no_such_table(id) VALUES(0);",
+        ),
     ];
 
     fn pool(&self) -> &sqlx::Pool<Self::Db> {

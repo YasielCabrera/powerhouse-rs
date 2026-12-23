@@ -148,3 +148,23 @@ async fn failed_upgrade_rolls_back_ddl_and_version() -> Result<()> {
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn the_schema_of_an_earlier_version_is_read_and_kept() -> Result<()> {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.sqlite3");
+    let db = SqliteStore::open(&path).await?;
+    let names: Vec<_> = SqliteStore::MIGRATIONS.iter().map(|m| m.name).collect();
+    let newest = names.len() as i64;
+    let found = SqliteStore::schema(&path).await?;
+    assert_eq!((found.version, found.pending), (newest, vec![]));
+    sqlx::query("UPDATE ph_store_clock SET version=2")
+        .execute(db.pool())
+        .await?;
+    db.close().await;
+    for _ in 0..2 {
+        let found = SqliteStore::schema(&path).await?;
+        assert_eq!((found.version, &found.pending[..]), (2, &names[2..]));
+    }
+    Ok(())
+}

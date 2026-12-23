@@ -91,11 +91,32 @@ impl Dialect {
     }
 }
 
+/// One step of the storage schema.
+#[derive(Clone, Copy, Debug)]
+pub struct Migration {
+    pub name: &'static str,
+    script: &'static str,
+}
+impl Migration {
+    pub const fn new(name: &'static str, script: &'static str) -> Self {
+        Self { name, script }
+    }
+}
+
+/// The schema of a database, and what the next start would change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Schema {
+    /// 0 for a database without tables of a store.
+    pub version: i64,
+    /// The names of the migrations that have not run.
+    pub pending: Vec<&'static str>,
+}
+
 pub trait Backend: Send + Sync {
     type Db: Database;
     const DIALECT: Dialect;
     /// Append-only, one script per schema revision starting with version 1.
-    const MIGRATIONS: &'static [&'static str];
+    const MIGRATIONS: &'static [Migration];
     fn pool(&self) -> &Pool<Self::Db>;
     fn monitor(&self) -> Option<&Arc<PoolMonitor>> {
         None
@@ -195,8 +216,8 @@ where
     if !(0..=B::MIGRATIONS.len() as i64).contains(&version) {
         return Err(StoreError::Schema(version));
     }
-    for (index, script) in B::MIGRATIONS.iter().enumerate().skip(version as usize) {
-        sqlx::raw_sql(*script).execute(&mut *tx).await?;
+    for (index, migration) in B::MIGRATIONS.iter().enumerate().skip(version as usize) {
+        sqlx::raw_sql(migration.script).execute(&mut *tx).await?;
         query("UPDATE ph_store_clock SET version=$1 WHERE singleton=1")
             .bind(index as i64 + 1)
             .execute(&mut *tx)
@@ -223,6 +244,35 @@ where
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Read the version of the schema. This changes nothing.
+pub async fn schema<B: Backend<Db = DB>, DB: Database>(db: &mut DB::Connection) -> Result<Schema>
+where
+    DB::Arguments: IntoArguments<DB>,
+    usize: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    let tables = match B::DIALECT {
+        Dialect::Sqlite => "SELECT COUNT(*) FROM sqlite_master WHERE name='ph_store_clock'",
+        Dialect::Postgres => "SELECT COUNT(to_regclass('ph_store_clock'))",
+    };
+    let tables: i64 = query(tables).fetch_one(&mut *db).await?.try_get(0)?;
+    let version = if tables == 0 {
+        None
+    } else {
+        query("SELECT version FROM ph_store_clock WHERE singleton=1")
+            .fetch_optional(&mut *db)
+            .await?
+    };
+    let version = version.map_or(Ok(0), |row| row.try_get(0))?;
+    let done = usize::try_from(version).map_err(|_| StoreError::Schema(version))?;
+    let pending = B::MIGRATIONS.iter().skip(done).map(|step| step.name);
+    Ok(Schema {
+        version,
+        pending: pending.collect(),
+    })
 }
 
 struct Sql<DB>(PhantomData<DB>);

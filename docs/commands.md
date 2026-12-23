@@ -42,7 +42,7 @@ An option that Rust does not have is an error.
 | `access-token` | Different | It prints the token on stdout and its details on stderr. The app key is in the data folder and not in `.ph`. A token cannot last longer than the [limit of a server](operations.md#which-tokens-a-server-accepts), which is 7 days |
 | `registry-login` | Not yet available | Use `npm login`, or `ph-rs registry --token-env` |
 | `inspect` | Different | Also `is`. It reads an approved package of the project, or its manifest in `node_modules`, and prints JSON |
-| `keyframes` | Not yet available | `node.keyframes` configures them for a server |
+| `keyframes` | Different | `--url` and `--token-env` select the server and the token, as for the other commands. A token on the command line works with `--token`, but other users of the computer can read it there. See [Clean up keyframes](operations.md#clean-up-keyframes) |
 | `list` | Different | Also `l`. It prints JSON with the approved packages in `ph-packages/catalog.json` and the packages of `powerhouse.config.json`. `approved` tells which ones a Rust server loads |
 | `mcp` | Different | It connects to the running server of `--url` and starts none. See [MCP tools](operations.md#mcp-tools) |
 | `migrate` | Not applicable | The SDK crates in `Cargo.toml` decide the version of a project |
@@ -84,7 +84,7 @@ An option that Rust does not have is an error.
 | `outline` | Print the modules of a Rust project with their files, as JSON. See [the example](applications.md#list-the-modules-of-a-project) |
 | `cases` | Run portable model cases |
 | `bindings` | Write typed Rust access to a model |
-| `doctor` | Replay and check a store |
+| `doctor` | Print the schema version of a store, and check its documents. It runs no migration. See [Check a store](operations.md#check-a-store) |
 | `rebuild` | Replay the projections |
 | `compact` | Make a store smaller |
 | `backup` | Save a store |
@@ -94,6 +94,8 @@ An option that Rust does not have is an error.
 | `import-desktop` | Move the documents of a TypeScript desktop app |
 | `import-server` | Move the documents of a TypeScript server |
 | `hypercore` | Move a Hypercore log |
+
+There is no command that empties a store. See [Empty a store](operations.md#empty-a-store).
 
 ## Earlier names of Rust commands
 

@@ -531,3 +531,79 @@ fn an_agent_gets_the_refusal_of_the_server_as_an_answer() {
     let text = error(&command(folder, &["mcp"]).output().unwrap());
     assert!(text.contains("--url") && text.contains("ph-mcp"), "{text}");
 }
+
+#[test]
+fn an_administrator_cleans_up_the_keyframes_of_a_running_server() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let mut settings = private(folder);
+    settings["authorization"]["policy"] = json!("DOCUMENT_PERMISSIONS");
+    settings["server"] = json!({"inspectionAdmin": true});
+    settings["node"]["keyframes"] = json!({"default":{"interval":1,"keep":1}});
+    // Another account that the server knows, and that is no administrator.
+    let member = tempfile::tempdir().unwrap();
+    let member = member.path();
+    private(member);
+    let args = ["--data-dir", "data", "identity", "credential"];
+    let credential = json(&mut command(member, &args)).to_string();
+    fs::write(folder.join("member.json"), credential).unwrap();
+    let args = ["--data-dir", "data", "identity", "grant", "member.json"];
+    assert!(command(folder, &args).output().unwrap().status.success());
+    let server = Server::start(folder, settings);
+    let token = Server::token(folder);
+    let named = ["--url", &server.url, "--token-env", TOKEN];
+    let create = [
+        &["document", "create", "lab/sprint", "Plan"][..],
+        &named[..],
+    ]
+    .concat();
+    let plan = json(command(folder, &create).env(TOKEN, &token));
+    let id = plan["header"]["id"].as_str().unwrap();
+    for goal in ["a", "b", "c"] {
+        let input = json!({ "goal": goal }).to_string();
+        let args = ["document", "apply", id, "SET_GOAL", &input];
+        json(command(folder, &[&args[..], &named[..]].concat()).env(TOKEN, &token));
+    }
+    let keyframes = |args: &[&str], token: &str| {
+        let args = [&["keyframes"], args, &named].concat();
+        command(folder, &args).env(TOKEN, token).output().unwrap()
+    };
+
+    // The command and the API give the same answer.
+    let preview: Value =
+        serde_json::from_slice(&keyframes(&["preview", "--json"], &token).stdout).unwrap();
+    assert_eq!(
+        (&preview["state"], &preview["dryRun"]),
+        (&json!("done"), &json!(true))
+    );
+    let status = keyframes(&["status", "--json"], &token).stdout;
+    let status: Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(status, json!({"run":preview,"reclaim":null}));
+    let shown = String::from_utf8(keyframes(&["status"], &token).stdout).unwrap();
+    let totals = &preview["totals"];
+    for line in [
+        "Preview: done, 1 of 1 documents".to_owned(),
+        format!("Would remove: {} (", totals["removableRows"]),
+        "  lab/sprint (interval 1, keep 1): ".to_owned(),
+    ] {
+        assert!(shown.contains(&line), "{line}: {shown}");
+    }
+
+    for action in ["clean", "reclaim"] {
+        let text = error(&keyframes(&[action], &token));
+        assert!(text.contains("--yes"), "{text}");
+    }
+    let cleaned = keyframes(&["clean", "--yes", "--json"], &token);
+    let cleaned: Value = serde_json::from_slice(&cleaned.stdout).unwrap();
+    assert_eq!(cleaned["dryRun"], false);
+    assert_eq!(cleaned["totals"]["removedRows"], totals["removableRows"]);
+    let stopped = keyframes(&["cancel"], &token);
+    assert!(stopped.status.success());
+
+    let text = error(&keyframes(&["status"], &Server::token(member)));
+    assert!(text.contains("one of the administrators"), "{text}");
+    let guest = tempfile::tempdir().unwrap();
+    let args = ["keyframes", "status", "--url", &server.url];
+    let text = error(&command(guest.path(), &args).output().unwrap());
+    assert!(text.contains("not signed in"), "{text}");
+}

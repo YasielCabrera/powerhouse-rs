@@ -338,6 +338,28 @@ pub fn logout(cfg: &Config) -> Result<Value> {
     status(cfg)
 }
 
+/// A token of the account of this data folder, with the word Bearer.
+pub fn bearer(
+    settings: &ph_switchboard::Config,
+    signed_in: bool,
+    seconds: u64,
+    audience: Option<&str>,
+) -> Result<String> {
+    let config = &settings.node;
+    persistent(config)?;
+    let (_, account) = config.identity()?;
+    ensure!(
+        !signed_in || account.expires_at.is_some() || config.actor.is_some(),
+        "not signed in. Run `ph-rs login` first. `ph-rs identity token` prints a token of the account of the app key"
+    );
+    let limit = settings.authorization.max_token_seconds;
+    ensure!(
+        seconds <= u64::from(limit),
+        "a token can last {limit} seconds at most, and servers refuse a longer one. If your server accepts more, set authorization.maxTokenSeconds or PH_TOKEN_MAX_SECONDS here too"
+    );
+    config.bearer(seconds, audience)
+}
+
 /// The options of `ph access-token`.
 #[derive(clap::Args)]
 pub struct Token {
@@ -352,20 +374,10 @@ pub struct Token {
 impl Token {
     /// Only the token goes to stdout, so that a script can take it.
     pub fn print(&self, settings: &ph_switchboard::Config, signed_in: bool) -> Result<()> {
-        let config = &settings.node;
-        persistent(config)?;
-        let (key, account) = config.identity()?;
-        ensure!(
-            !signed_in || account.expires_at.is_some() || config.actor.is_some(),
-            "not signed in. Run `ph-rs login` first. `ph-rs identity token` prints a token of the account of the app key"
-        );
         let limit = u64::from(settings.authorization.max_token_seconds);
         let seconds = self.expiry.unwrap_or(limit.min(7 * DAY));
-        ensure!(
-            seconds <= limit,
-            "a token can last {limit} seconds at most, and servers refuse a longer one. If your server accepts more, set authorization.maxTokenSeconds or PH_TOKEN_MAX_SECONDS here too"
-        );
-        let token = config.bearer(seconds, self.audience.as_deref())?;
+        let token = bearer(settings, signed_in, seconds, self.audience.as_deref())?;
+        let (key, account) = settings.node.identity()?;
         // It ends with the sign-in, if that is earlier.
         let left = account.expires_at.map(|end| end.saturating_sub(now()));
         let seconds = left.map_or(seconds, |left| seconds.min(left.max(0) as u64));

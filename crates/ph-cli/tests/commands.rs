@@ -441,10 +441,13 @@ async fn doctor_names_every_damaged_document() -> anyhow::Result<()> {
         "held",
         "key",
         "models",
+        "pendingMigrations",
         "replayFingerprint",
+        "schemaVersion",
         "verifiedDocuments",
     ];
     assert_eq!(fields, expected);
+    assert_eq!(report["pendingMigrations"], serde_json::json!([]));
     assert_eq!(report["verifiedDocuments"], 3);
 
     let store = ph_runtime::Config::at(&source).database().await?;
@@ -472,6 +475,36 @@ async fn doctor_names_every_damaged_document() -> anyhow::Result<()> {
     assert!(error.contains("found 2 problems"), "{error}");
     assert!(!error.contains(&sound), "{error}");
     Ok(())
+}
+
+#[test]
+fn doctor_reports_pending_migrations_and_runs_none() {
+    let root = tempfile::tempdir().unwrap();
+    let absent = root.path().join("absent");
+    let out = invoke(&absent, &["doctor"]);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(error.contains("does not exist"), "{error}");
+    assert!(!absent.exists());
+
+    // SQLite reads an empty file as a database without tables.
+    let database = root.path().join("reactor.sqlite3");
+    fs::write(&database, "").unwrap();
+    let out = invoke(root.path(), &["doctor"]);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schemaVersion"], 0);
+    let pending = report["pendingMigrations"].as_array().unwrap();
+    assert_eq!(pending[0], "0001_store");
+    let count = format!("needs {} migrations", pending.len());
+    assert!(error.contains(&count), "{error}");
+    assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+
+    ph(root.path(), &["document", "list"]);
+    let report = ph(root.path(), &["doctor"]);
+    assert_eq!(report["schemaVersion"], pending.len());
+    assert_eq!(report["pendingMigrations"], serde_json::json!([]));
 }
 
 #[tokio::test]

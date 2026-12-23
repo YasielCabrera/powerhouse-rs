@@ -1,7 +1,7 @@
 //! PostgreSQL storage for server Reactors.
 use ph_store::{
     Result, StoreError,
-    sql::{self, Backend, Dialect},
+    sql::{self, Backend, Dialect, Migration},
 };
 use sqlx::{PgPool, Postgres, postgres::PgPoolOptions};
 mod source;
@@ -74,11 +74,20 @@ impl PgStore {
 impl Backend for PgStore {
     type Db = Postgres;
     const DIALECT: Dialect = Dialect::Postgres;
-    const MIGRATIONS: &'static [&'static str] = &[
-        include_str!("../migrations/0001_store.sql"),
-        include_str!("../migrations/0002_operation_lookup.sql"),
-        include_str!("../migrations/0003_links_apart.sql"),
-        include_str!("../migrations/0004_analytics_rows.sql"),
+    const MIGRATIONS: &'static [Migration] = &[
+        Migration::new("0001_store", include_str!("../migrations/0001_store.sql")),
+        Migration::new(
+            "0002_operation_lookup",
+            include_str!("../migrations/0002_operation_lookup.sql"),
+        ),
+        Migration::new(
+            "0003_links_apart",
+            include_str!("../migrations/0003_links_apart.sql"),
+        ),
+        Migration::new(
+            "0004_analytics_rows",
+            include_str!("../migrations/0004_analytics_rows.sql"),
+        ),
     ];
     fn pool(&self) -> &PgPool {
         &self.pool

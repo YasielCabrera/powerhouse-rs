@@ -93,6 +93,30 @@ impl Config {
         );
         Ok(())
     }
+    /// The version of the SQL schema and the migrations that the next start
+    /// runs. This changes nothing. A store in memory or Hypercore has none.
+    pub async fn schema(&self) -> Result<Option<ph_store::sql::Schema>> {
+        self.check_storage().await?;
+        if self.memory {
+            return Ok(None);
+        }
+        self.existing_store()?;
+        if self.hypercore.is_some() {
+            return Ok(None);
+        }
+        #[cfg(feature = "postgres")]
+        if let Some((source, limits)) = self.postgres()? {
+            return Ok(Some(source.schema(limits).await?));
+        }
+        #[cfg(not(feature = "postgres"))]
+        if let Some(name) = &self.postgres_env {
+            bail!("rebuild with the postgres feature to use {name}");
+        }
+        let schema = ph_store_sqlite::SqliteStore::schema(self.sqlite()).await;
+        Ok(Some(schema.with_context(|| {
+            format!("could not read {}", self.store_name())
+        })?))
+    }
     fn sqlite(&self) -> std::path::PathBuf {
         self.data_dir.join("reactor.sqlite3")
     }

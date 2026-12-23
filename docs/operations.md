@@ -342,7 +342,7 @@ These clients work with the defaults:
 | Connect, for GraphQL queries | 10 minutes | None |
 | Connect, for a link to a document on a server | 10 minutes | The sync address, such as `https://docs.example.org/graphql/r`. The link needs a public address in the settings |
 | `ph access-token` of TypeScript | 7 days, or `--expiry` | None, or `--audience` |
-| `ph keyframes` of TypeScript | 1 hour | None |
+| `ph keyframes` and `ph-rs keyframes` | 1 hour | None |
 | `ph-rs access-token` and `ph-rs identity token` | 7 days, or `--expiry` | None, or `--audience` |
 
 If you set less than 600 seconds, Connect can sync but its queries fail. `ph keyframes` needs at least 3600 seconds. `ph access-token --expiry 30d` needs a higher limit. An application that calls `signIn` of the Renown SDK with a `username` or a `userImage` can sign in, but the SDK then saves the profile with a token that has no end time. A server with `node.renownDirectory` refuses that, so the profile stays empty. Call `upsertUserProfile` with a token from `getBearerToken({ expiresIn: 600 })` instead.
@@ -459,6 +459,7 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `restore`, `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
 | `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
 | `models`, `model inspect`, `bindings`, `cases` | The settings file and the model options |
+| `keyframes` | The settings file, `--data-dir`, `--url` and `--token-env` |
 | `login`, `logout`, `access-token`, `identity` | The settings file and `--data-dir`. `identity rotate` and `identity import-key` also take `--postgres-env` and `--hypercore` |
 | `workflow secrets rotate` | The settings file, `--data-dir`, `--postgres-env` and `--hypercore` |
 | `import-desktop` | The settings file, `--package`, `--examples` and `--no-examples`. The command chooses the database. See [Replace a TypeScript desktop app](desktop.md#replace-a-typescript-desktop-app) |
@@ -1744,7 +1745,18 @@ Logical snapshots currently serialize the complete store in memory. Budget for t
 
 ### Check a store
 
-Stop the server and run `ph-rs doctor` with its settings. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing. A sound store gives a JSON report and exit code 0.
+Stop the server and run `ph-rs doctor` with its settings. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing, and it does not create a store that is missing. A sound store gives a JSON report and exit code 0.
+
+The report has the version of the tables in `schemaVersion`. A store of an earlier version of `ph-rs` can need migrations. The command does not run them. It prints their names, checks no document and exits with code 1:
+
+```json
+{
+  "pendingMigrations": ["0004_analytics_rows"],
+  "schemaVersion": 3
+}
+```
+
+[Back up the database](#backup-and-recovery-drill) with its own tools, because `ph-rs backup` opens the store and migrates it. Then start the server, which runs the migrations, stop it and run `ph-rs doctor` again. A store in Hypercore or in memory has no such version, and its report has neither field.
 
 If something is wrong, the command checks the rest of the store too, prints one line for each problem and exits with code 1. A line names the document and its branch. If one operation is the cause, the line also names the scope and the index of that operation:
 
@@ -1761,6 +1773,37 @@ Error: found 2 problems:
 The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation.
 
 A line that starts with `Warning:` is not a failure. The saved hash differs, but an earlier version of the reducer could have written it, for example before a `rebuild`, or in a document-drive of an early build.
+
+### Clean up keyframes
+
+`ph-rs keyframes` removes the keyframes that the retention of `node.keyframes` does not keep. It works on a running server, which needs `server.inspectionAdmin` and a policy with administrators. Sign in as one of the administrators with `ph-rs login`, or set `PH_ACCESS_TOKEN`.
+
+```sh
+ph-rs keyframes preview --url https://docs.example.org
+ph-rs keyframes clean --yes --url https://docs.example.org
+ph-rs keyframes reclaim --yes --url https://docs.example.org
+```
+
+| Action | Effect |
+| --- | --- |
+| `preview` | Counts what `clean` would remove, and removes nothing |
+| `clean` | Removes the keyframes. It needs `--yes` |
+| `status` | Prints the last run |
+| `cancel` | Stops the run |
+| `reclaim` | Gives the free space back to the disk. It needs `--yes`, and it blocks writes for a time |
+
+`--json` prints the answer of the API. The command exits with code 1 if a run fails or stops early. Without `--url` it uses the port of the settings file, then the one of `powerhouse.config.json`, on this computer.
+
+### Empty a store
+
+No command empties a store, so that nobody deletes documents by mistake. **This deletes every document. [Create a backup](#backup-and-recovery-drill) first if you can need them again.** Stop the server, and then:
+
+- **SQLite**: delete the data folder of the server, which is `node.dataDir`. This also deletes the app key, so the server gets a new identity. To keep the identity, keep `app-key.der` and delete the rest.
+- **PostgreSQL**: drop the whole database and create it again. If other programs use the database, drop only the schema of the store, for example `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`, and the schemas of [packages](#store-the-tables-of-packages), whose names start with `package_`. This also deletes every other table in these schemas. Then delete `attachments` in the data folder, which has the uploaded files. The app key stays there.
+
+Files in S3 or in another configured folder stay. Delete them in that place.
+
+The next start of the server creates an empty store. Other servers and browsers keep their copies of the documents, and a peer sends its copy again when it syncs.
 
 ### Back up the tables of packages
 

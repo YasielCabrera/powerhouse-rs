@@ -1,10 +1,10 @@
 //! Durable local storage for a Reactor on a native device.
 use ph_store::{
     Result, StoreError,
-    sql::{self, Backend, Dialect},
+    sql::{self, Backend, Dialect, Migration, Schema},
 };
 use sqlx::{
-    Sqlite, SqlitePool,
+    ConnectOptions, Connection, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{path::Path, time::Duration};
@@ -71,6 +71,18 @@ impl SqliteStore {
         Self::initialize(pool).await
     }
 
+    /// The schema of a database file. This opens it only to read.
+    pub async fn schema(path: impl AsRef<Path>) -> Result<Schema> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(15));
+        let mut db = options.connect().await?;
+        let schema = sql::schema::<Self, _>(&mut db).await;
+        db.close().await?;
+        schema
+    }
+
     /// Single-connection SQLite store for isolated, ephemeral sessions.
     pub async fn memory() -> Result<Self> {
         let pool = SqlitePoolOptions::new()
@@ -109,11 +121,20 @@ impl SqliteStore {
 impl Backend for SqliteStore {
     type Db = Sqlite;
     const DIALECT: Dialect = Dialect::Sqlite;
-    const MIGRATIONS: &'static [&'static str] = &[
-        include_str!("../migrations/0001_store.sql"),
-        include_str!("../migrations/0002_operation_lookup.sql"),
-        include_str!("../migrations/0003_links_apart.sql"),
-        include_str!("../migrations/0004_analytics_rows.sql"),
+    const MIGRATIONS: &'static [Migration] = &[
+        Migration::new("0001_store", include_str!("../migrations/0001_store.sql")),
+        Migration::new(
+            "0002_operation_lookup",
+            include_str!("../migrations/0002_operation_lookup.sql"),
+        ),
+        Migration::new(
+            "0003_links_apart",
+            include_str!("../migrations/0003_links_apart.sql"),
+        ),
+        Migration::new(
+            "0004_analytics_rows",
+            include_str!("../migrations/0004_analytics_rows.sql"),
+        ),
     ];
     fn pool(&self) -> &SqlitePool {
         &self.pool
