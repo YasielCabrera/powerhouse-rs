@@ -10,7 +10,7 @@ use ph_api::{FieldRequest, RequestContext, Right, Subgraph};
 use ph_extensions::CancellationToken;
 use ph_sdk::Fault;
 use ph_secrets::{SecretStat, Vault};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
@@ -32,6 +32,7 @@ pub struct RuntimeGraph {
     engine: Engine,
     vault: Vault,
     options: RuntimeOptions,
+    pieces: Arc<catalog::Pieces>,
     hostname: String,
     started: String,
 }
@@ -48,6 +49,7 @@ impl RuntimeGraph {
             .and_then(|s| s.into_string().ok())
             .unwrap_or_else(|| "localhost".into());
         Self {
+            pieces: Arc::new(catalog::installed(&engine)),
             engine,
             vault,
             options,

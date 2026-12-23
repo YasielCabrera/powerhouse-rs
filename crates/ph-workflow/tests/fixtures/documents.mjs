@@ -84,5 +84,13 @@ export const piece = {
   displayName: "Documents",
   logoUrl: "",
   actions: () => actions,
-  triggers: () => ({ callableFlow: trigger }),
+  triggers: () => ({
+    callableFlow: trigger,
+    app: { ...trigger, name: "app", type: "APP_WEBHOOK" },
+    renews: {
+      ...trigger,
+      name: "renews",
+      renewConfiguration: { strategy: "CRON", cronExpression: "bad" },
+    },
+  }),
 };

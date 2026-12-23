@@ -114,7 +114,7 @@ fn poll_every(trigger: &Trigger) -> Option<u64> {
     let seconds = raw.as_f64().or_else(|| raw.as_str()?.parse().ok())?;
     (seconds.is_finite() && seconds > 0.).then_some((seconds * 1000.) as u64)
 }
-fn cron(expression: &str, timezone: &str) -> Result<Schedule> {
+pub(crate) fn cron(expression: &str, timezone: &str) -> Result<Schedule> {
     Schedule::parse(&json!({"mode":"cron","cron":expression.trim(),"timezone":timezone}))
 }
 fn backoff(interval: u64, failures: u32) -> u64 {
@@ -129,6 +129,7 @@ fn permanent(failure: &Failure) -> bool {
         "PropsValidationError"
             | "DynamicPropertiesError"
             | "UnsupportedContextMemberError"
+            | "UnsupportedPieceFeatureError"
             | "Configuration"
     ) || failure.message.ends_with("is not supported by this host")
 }
@@ -543,7 +544,10 @@ impl Engine {
             batch: None,
             release: true,
         };
-        let result = if webhook && self.public_url.is_none() {
+        let result = if let Some(reason) = block.unsupported() {
+            source.release = false;
+            Err(Failure::new("UnsupportedPieceFeatureError", reason))
+        } else if webhook && self.public_url.is_none() {
             source.release = false;
             Err(config("Webhook triggers need the server's public URL"))
         } else {
@@ -578,7 +582,7 @@ impl Engine {
                 source.failures = 0;
                 if webhook {
                     source.interval = self.limits.webhook_reconcile.as_millis() as u64;
-                    if let Some(expression) = block.descriptor["renew"].as_str() {
+                    if let Some(expression) = block.renewal() {
                         source.renew_at = Some(cron(expression, "UTC")?.next(now)?);
                     }
                 } else if poll_every(t).is_none()
@@ -636,8 +640,8 @@ impl Engine {
             .await?
             .unwrap_or_else(|| Err(Failure::new("TimeoutError", "onRenew took too long")));
         let now = self.store.now_ms().await?;
-        let slot = block.descriptor["renew"]
-            .as_str()
+        let slot = block
+            .renewal()
             .map(|expression| cron(expression, "UTC")?.next(now))
             .transpose()?;
         match result {

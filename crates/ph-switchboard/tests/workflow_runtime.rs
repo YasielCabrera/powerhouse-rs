@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_identity::AuthorizationPolicy;
 use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::{Config, Switchboard, workflow::CORE};
@@ -73,6 +73,8 @@ fn configuration(directory: &std::path::Path) -> Result<Config> {
     }))?);
     Ok(cfg)
 }
+const DESCRIPTOR: &str =
+    "query($block:BlockInput!){workflowRuntime{blockDescriptor(block:$block)}}";
 #[tokio::test]
 async fn editor_contract_gates_secrets_samples_waitpoints_and_run_history() -> Result<()> {
     let base = tempfile::tempdir()?;
@@ -120,6 +122,30 @@ async fn editor_contract_gates_secrets_samples_waitpoints_and_run_history() -> R
     );
     assert_eq!(catalog["triggerStates"][0]["triggerName"], "manual");
     assert_eq!(catalog["blockResolutions"].as_array().unwrap().len(), 4);
+    let core: Value =
+        serde_json::from_str(include_str!("../../ph-workflow/schema/core-blocks.json"))?;
+    let listed = &catalog["pieceCatalog"][0];
+    assert_eq!(listed["name"], CORE);
+    assert_eq!(listed["version"], core["source"]["version"]);
+    for (kind, list, count) in [
+        ("action", "actions", "actionCount"),
+        ("trigger", "triggers", "triggerCount"),
+    ] {
+        let blocks = core[list].as_array().context("core blocks")?;
+        assert_eq!(listed[count], blocks.len());
+        for block in blocks {
+            // Settings name any version of the core piece.
+            for version in [&json!("1"), &core["source"]["version"]] {
+                let reference = json!({"pieceName":CORE,"pieceVersion":version,"kind":kind,"name":block["name"]});
+                let found = b.call(DESCRIPTOR, json!({"block":reference})).await?;
+                assert_eq!(found["blockDescriptor"]["displayName"], core["displayName"]);
+                assert_eq!(&found["blockDescriptor"][kind], block);
+            }
+        }
+        let missing = json!({"pieceName":CORE,"pieceVersion":"1","kind":kind,"name":"missing"});
+        let found = b.call(DESCRIPTOR, json!({"block":missing})).await?;
+        assert_eq!(found["blockDescriptor"], Value::Null);
+    }
     let created=a.call(r#"mutation($value:String!){workflowRuntime{createSecret(value:$value,documentId:"qa",label:"Token"){ref ownerId manageable version}}}"#,json!({"value":"fixture-1"})).await?;
     let vars = json!({"ref":created["createSecret"]["ref"]});
     let rotate = r#"mutation($ref:String!){workflowRuntime{rotateSecret(ref:$ref,value:"fixture-2"){version}}}"#;

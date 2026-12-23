@@ -200,7 +200,7 @@ impl Connection {
             "invalid resource limit"
         );
         let module = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             ph_model_js::SOURCE_LOADER,
             include_str!("../http.mjs"),
             include_str!("../../ph-model-wasm/js/materialize.mjs"),
@@ -213,6 +213,7 @@ impl Connection {
             include_str!("../processor.mjs"),
             include_str!("../piece-props.mjs"),
             include_str!("../piece-context.mjs"),
+            include_str!("../piece-descriptor.mjs"),
             include_str!("../piece.mjs"),
             include_str!("../plugin.mjs"),
             include_str!("../extension.mjs")

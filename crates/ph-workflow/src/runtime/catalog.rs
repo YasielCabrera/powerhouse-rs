@@ -1,6 +1,6 @@
 use super::*;
 use crate::CORE;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 fn nodes(v: &Value, depth: usize) -> Vec<Value> {
     if depth > 8 {
@@ -28,159 +28,251 @@ fn nodes(v: &Value, depth: usize) -> Vec<Value> {
         _ => vec![],
     }
 }
-fn builtin(name: &str) -> Value {
-    let (display, props, shape) = match name {
-        "branch" => (
-            "Branch",
-            json!({"left":"SHORT_TEXT","operator":"STATIC_DROPDOWN","right":"SHORT_TEXT"}),
-            json!({"result":true}),
-        ),
-        "assert" => (
-            "Assert",
-            json!({"value":"SHORT_TEXT","allowValues":"ARRAY","rejectValues":"ARRAY"}),
-            json!({"value":""}),
-        ),
-        "router" => (
-            "Router",
-            json!({"branches":"ARRAY"}),
-            json!({"branch":"","index":0}),
-        ),
-        "loop" => (
-            "Loop",
-            json!({"items":"ARRAY"}),
-            json!({"iterations":[],"item":null}),
-        ),
-        "approval" => (
-            "Request approval",
-            json!({"title":"SHORT_TEXT","body":"LONG_TEXT","approvers":"ARRAY","reasonRequiredOn":"STATIC_DROPDOWN"}),
-            json!({"approved":false,"reason":"","decidedBy":"","decidedAt":""}),
-        ),
-        "delay" => (
-            "Delay",
-            json!({"mode":"STATIC_DROPDOWN","amount":"NUMBER","unit":"STATIC_DROPDOWN","until":"DATE_TIME"}),
-            json!({"resumedAt":""}),
-        ),
-        "manual" => ("Manual trigger", json!({"inputs":"ARRAY"}), json!({})),
-        "schedule" => (
-            "Schedule",
-            json!({"mode":"STATIC_DROPDOWN","timezone":"SHORT_TEXT","cron":"SHORT_TEXT"}),
-            json!({"scheduledFor":"","firedAt":"","timezone":""}),
-        ),
-        "webhook" => (
-            "Webhook",
-            json!({}),
-            json!({"body":{},"headers":{},"queryParams":{},"method":""}),
-        ),
-        "waitForWebhook" => (
-            "Wait for webhook",
-            json!({}),
-            json!({"body":{},"headers":{},"queryParams":{}}),
-        ),
-        _ => ("Stop", json!({}), Value::Null),
-    };
-    let mut fields = json!({});
-    for (key, ty) in props.as_object().unwrap() {
-        fields[key] = json!({"type":ty,"displayName":key,"required":matches!(key.as_str(),"value"|"items"|"title"|"branches")});
+/// Examples of what the core blocks give to later steps.
+fn core_output(name: &str) -> Value {
+    match name {
+        "branch" => json!({"result":true}),
+        "assert" => json!({"value":""}),
+        "router" => json!({"branch":"","index":0}),
+        "loop" => json!({"iterations":[],"item":null}),
+        "approval" => json!({"approved":false,"reason":"","decidedBy":"","decidedAt":""}),
+        "delay" => json!({"resumedAt":""}),
+        "schedule" => json!({"scheduledFor":"","firedAt":"","timezone":""}),
+        "webhook" => json!({"body":{},"headers":{},"queryParams":{},"method":""}),
+        "waitForWebhook" => json!({"body":{},"headers":{},"queryParams":{}}),
+        _ => Value::Null,
     }
-    json!({"displayName":display,"props":fields,"sampleData":shape,"requireAuth":false})
 }
-const ACTIONS: &[&str] = &[
-    "branch",
-    "router",
-    "loop",
-    "assert",
-    "delay",
-    "approval",
-    "stop",
-    "waitForWebhook",
-];
-const TRIGGERS: &[&str] = &["manual", "schedule", "webhook"];
-type Entries = BTreeMap<(String, String), Vec<Value>>;
-fn entry(piece: &str, version: &str, kind: &str, name: &str, mut meta: Value) -> Value {
-    if !meta.is_object() {
-        meta = json!({});
+
+/// The descriptor of each installed piece by its name and version, in the shape
+/// of TypeScript.
+pub(super) type Pieces = BTreeMap<(String, String), Value>;
+/// `interop/block-forms.mjs` takes it from TypeScript.
+static CORE_PIECE: LazyLock<Value> = LazyLock::new(|| {
+    let text = include_str!("../../schema/core-blocks.json");
+    serde_json::from_str(text).expect("valid core blocks")
+});
+const LISTS: [(&str, &str); 2] = [("action", "actions"), ("trigger", "triggers")];
+
+pub(super) fn installed(engine: &Engine) -> Pieces {
+    let mut pieces = Pieces::new();
+    for (name, version, block) in engine.piece_blocks() {
+        pieces.insert((name.into(), version.into()), block.piece().clone());
     }
-    let title = if piece == CORE {
-        "Core"
-    } else {
-        piece.rsplit('/').next().unwrap_or(piece)
-    };
-    let strategy = if kind == "trigger" {
-        Some(match name {
-            "manual" => "MANUAL",
-            "schedule" => "POLLING",
-            _ => "WEBHOOK",
-        })
-    } else {
-        None
-    };
-    let mut out = json!({"pieceName":piece,"pieceVersion":version,"pieceDisplayName":title,"logoUrl":"","displayName":name,
-        "description":"","audience":null,"kind":kind,"strategy":strategy,"name":name,"props":{}});
-    out.as_object_mut()
-        .unwrap()
-        .append(meta.as_object_mut().unwrap());
-    out
+    // The host can register actions in Rust, and add blocks to a piece.
+    let actions = engine.blocks.iter();
+    let actions = actions.map(|(key, action)| (key, "actions", action.descriptor()));
+    let triggers = engine.piece_triggers.iter();
+    let triggers = triggers.map(|(key, trigger)| (key, "triggers", trigger.descriptor.clone()));
+    for ((piece, version, name), key, own) in actions.chain(triggers) {
+        let title = piece.rsplit('/').next().unwrap_or(piece);
+        let known = pieces
+            .entry((piece.clone(), version.clone()))
+            .or_insert_with(|| json!({"displayName":title,"actions":[],"triggers":[]}));
+        if named(&known[key], name).is_some() {
+            continue;
+        }
+        let mut entry = json!({"name":name,"displayName":name,"requireAuth":false,
+            "ports":["next","error"],"props":[]});
+        if let (Some(entry), Value::Object(mut own)) = (entry.as_object_mut(), own) {
+            entry.append(&mut own);
+        }
+        known[key].as_array_mut().unwrap().push(entry);
+    }
+    let version = CORE_PIECE["source"]["version"].as_str().unwrap();
+    pieces.insert((CORE.into(), version.into()), CORE_PIECE.clone());
+    pieces
+}
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+fn named<'a>(entries: &'a Value, name: &str) -> Option<&'a Value> {
+    list(entries).iter().find(|entry| entry["name"] == name)
+}
+/// The text of a field, or else this one.
+fn or<'a>(value: &'a Value, other: &'a str) -> &'a str {
+    value.as_str().filter(|s| !s.is_empty()).unwrap_or(other)
+}
+/// As in JavaScript, a field without a value is left out.
+fn put(target: &mut Value, key: &str, value: &Value) {
+    if !value.is_null() {
+        target[key] = value.clone();
+    }
+}
+/// The sign-in of a piece, with the reason why a method cannot be used.
+fn client_auth(auth: &Value) -> Value {
+    if let Value::Array(methods) = auth {
+        return methods.iter().map(client_auth).collect();
+    }
+    let mut auth = auth.clone();
+    if !auth["unsupported"].is_null() {
+        auth["unsupported"] = auth["unsupported"]["reason"].clone();
+    }
+    auth
+}
+/// The fields of a block in `pieceDetail`, which has some of the names of a
+/// published listing.
+const DETAILS: &[(&str, &str)] = &[
+    ("name", "name"),
+    ("displayName", "displayName"),
+    ("props", "props"),
+    ("requireAuth", "requireAuth"),
+    ("requireReactor", "requireReactor"),
+    ("outputSchema", "outputSchema"),
+    ("defaultTimeoutSeconds", "defaultTimeoutSeconds"),
+    ("defaultRetry", "defaultRetry"),
+    ("audience", "audience"),
+    ("strategy", "type"),
+    ("sampleData", "sampleData"),
+    ("testStrategy", "testStrategy"),
+    ("handshake", "handshakeConfiguration"),
+    ("renew", "renewConfiguration"),
+];
+/// An installed piece as the editor lists it.
+struct Listed<'a> {
+    name: &'a str,
+    version: &'a str,
+    piece: &'a Value,
+}
+impl Listed<'_> {
+    fn title(&self) -> &str {
+        or(&self.piece["displayName"], self.name)
+    }
+    /// Why this block, or this piece, cannot run here.
+    fn refusal<'a>(&'a self, entry: &'a Value) -> &'a Value {
+        let whole = &self.piece["unsupported"]["reason"];
+        if whole.is_null() {
+            &entry["unsupported"]["reason"]
+        } else {
+            whole
+        }
+    }
+    /// What the catalog, the search and the details have in common.
+    fn summary(&self) -> Value {
+        let text = |key: &str| or(&self.piece[key], "");
+        json!({"displayName":self.title(),"description":text("description"),
+            "logoUrl":text("logoUrl"),"categories":list(&self.piece["categories"])})
+    }
+    fn catalog(&self) -> Value {
+        let mut out = self.summary();
+        out["name"] = json!(self.name);
+        out["version"] = json!(self.version);
+        out["source"] = json!("local");
+        out["auth"] = client_auth(&self.piece["auth"]);
+        out["actionCount"] = json!(list(&self.piece["actions"]).len());
+        out["triggerCount"] = json!(list(&self.piece["triggers"]).len());
+        put(&mut out, "unsupported", self.refusal(&Value::Null));
+        out
+    }
+    /// The answer of `pieceActions` or `pieceTriggers`.
+    fn blocks(&self, key: &str) -> Value {
+        let mut entries = list(&self.piece[key]).iter().collect::<Vec<_>>();
+        // The blocks that are only for agents come last.
+        entries.sort_by_key(|entry| entry["audience"] == "ai");
+        let entries = entries.into_iter().map(|entry| {
+            let mut out = json!({"name":entry["name"],"displayName":entry["displayName"],
+                "description":or(&entry["description"],"")});
+            if key == "actions" {
+                out["audience"] = entry["audience"].clone();
+            } else {
+                out["strategy"] = entry["strategy"].clone();
+            }
+            put(&mut out, "unsupported", self.refusal(entry));
+            out
+        });
+        json!({"name":self.name,"displayName":self.title(),"version":self.version,
+            key:entries.collect::<Vec<_>>(),"auth":client_auth(&self.piece["auth"])})
+    }
+    fn detail(&self) -> Value {
+        let mut out = self.summary();
+        out["name"] = json!(self.name);
+        out["version"] = json!(self.version);
+        out["auth"] = client_auth(&self.piece["auth"]);
+        for (_, key) in LISTS {
+            let mut entries = json!({});
+            for entry in list(&self.piece[key]) {
+                let mut block = json!({"description":or(&entry["description"],"")});
+                for (own, published) in DETAILS {
+                    put(&mut block, published, &entry[*own]);
+                }
+                entries[or(&entry["name"], "")] = block;
+            }
+            out[key] = entries;
+        }
+        out
+    }
+    /// The blocks of this kind that have the words, or all if the piece has them.
+    fn matching(&self, kind: &str, search: &str) -> Option<Value> {
+        let key = LISTS.iter().find(|(name, _)| *name == kind)?.1;
+        let has = |text: String| text.to_lowercase().contains(search);
+        let whole = !search.is_empty() && has(format!("{} {}", self.name, self.title()));
+        let mut hits = vec![];
+        for entry in list(&self.piece[key]) {
+            let text = |key: &str| or(&entry[key], "");
+            let (name, title) = (text("name"), text("displayName"));
+            let description = text("description");
+            if !whole && !has(format!("{name} {title} {description}")) {
+                continue;
+            }
+            hits.push(
+                json!({"pieceName":self.name,"pieceVersion":self.version,"name":name,
+                "pieceDisplayName":self.title(),"logoUrl":or(&self.piece["logoUrl"],""),
+                "displayName":title,"description":description,"kind":kind,
+                "strategy":entry["strategy"],"unsupported":self.refusal(entry)}),
+            );
+        }
+        let mut out = self.summary();
+        out["pieceName"] = json!(self.name);
+        out["pieceVersion"] = json!(self.version);
+        out["source"] = json!("local");
+        out["unsupported"] = self.refusal(&Value::Null).clone();
+        out["namedPiece"] = json!(whole);
+        out["blocks"] = json!(hits);
+        (!hits.is_empty()).then_some(out)
+    }
 }
 impl RuntimeGraph {
-    fn entries(&self) -> Entries {
-        let mut map = Entries::new();
-        let core = map.entry((CORE.into(), "1".into())).or_default();
-        for (kind, list) in [("action", ACTIONS), ("trigger", TRIGGERS)] {
-            for name in list {
-                core.push(entry(CORE, "1", kind, name, builtin(name)));
-            }
-        }
-        for ((piece, version, name), action) in &self.engine.blocks {
-            map.entry((piece.clone(), version.clone()))
-                .or_default()
-                .push(entry(piece, version, "action", name, action.descriptor()));
-        }
-        for ((piece, version, name), trigger) in &self.engine.piece_triggers {
-            map.entry((piece.clone(), version.clone()))
-                .or_default()
-                .push(entry(
-                    piece,
-                    version,
-                    "trigger",
-                    name,
-                    trigger.descriptor.clone(),
-                ));
-        }
-        map
+    /// By title, and the versions of a piece from the last to the first.
+    fn listed(&self) -> Vec<Listed<'_>> {
+        let pieces = self.pieces.iter().rev();
+        let mut pieces = pieces
+            .map(|((name, version), piece)| Listed {
+                name,
+                version,
+                piece,
+            })
+            .collect::<Vec<_>>();
+        pieces.sort_by_key(|piece| piece.title().to_lowercase());
+        pieces
+    }
+    /// A block and its piece. Every version of the core piece is the one here.
+    fn block(&self, b: &Value) -> Result<Option<(Listed<'_>, &Value)>> {
+        let (piece, version) = (text(b, "pieceName")?, text(b, "pieceVersion")?);
+        let (name, kind) = (text(b, "name")?, text(b, "kind")?);
+        let found = self
+            .listed()
+            .into_iter()
+            .find(|p| p.name == piece && (piece == CORE || p.version == version));
+        let key = LISTS.iter().find(|(name, _)| *name == kind);
+        Ok(found
+            .zip(key)
+            .and_then(|(piece, (_, key))| Some((named(&piece.piece[*key], name)?, piece)))
+            .map(|(entry, piece)| (piece, entry)))
     }
     fn descriptor(&self, b: &Value) -> Result<Value> {
-        let (piece, version, name, kind) = (
-            text(b, "pieceName")?,
-            text(b, "pieceVersion")?,
-            text(b, "name")?,
-            text(b, "kind")?,
-        );
-        if piece == CORE {
-            ensure!(
-                if kind == "trigger" {
-                    TRIGGERS.contains(&name)
-                } else {
-                    kind == "action" && ACTIONS.contains(&name)
-                },
-                "unknown core block"
-            );
-            return Ok(entry(CORE, version, kind, name, builtin(name)));
+        let Some((piece, entry)) = self.block(b)? else {
+            return Ok(Value::Null);
+        };
+        // No form for a block that cannot run.
+        if let Some(reason) = piece.refusal(entry).as_str() {
+            let (name, kind) = (text(b, "name")?, text(b, "kind")?);
+            bail!("The {kind} \"{name}\" of \"{}\": {reason}", piece.name);
         }
-        if kind == "trigger" {
-            let t = self
-                .engine
-                .piece_triggers
-                .get(&(piece.into(), version.into(), name.into()))
-                .context("trigger not available")?;
-            return Ok(entry(piece, version, kind, name, t.descriptor.clone()));
-        }
-        let action = self
-            .engine
-            .blocks
-            .get(&(piece.into(), version.into(), name.into()))
-            .filter(|_| kind == "action")
-            .context("block not available")?;
-        Ok(entry(piece, version, kind, name, action.descriptor()))
+        let mut out = json!({"auth":client_auth(&piece.piece["auth"])});
+        put(&mut out, "displayName", &piece.piece["displayName"]);
+        put(&mut out, "logoUrl", &piece.piece["logoUrl"]);
+        put(&mut out, text(b, "kind")?, entry);
+        Ok(out)
     }
     /// The options of a piece come from its code, which can use a credential.
     /// Options that it reads from the Reactor have the access of this host.
@@ -201,8 +293,8 @@ impl RuntimeGraph {
         Ok(match field {
             "blockDescriptor" => self.descriptor(block)?,
             "blockOptions" => {
-                let desc = self.descriptor(block)?;
-                self.may_run_options(ctx, &desc, a)?;
+                let (_, desc) = self.block(block)?.context("block not available")?;
+                self.may_run_options(ctx, desc, a)?;
                 let prop = text(a, "propName")?;
                 let reference = (
                     text(block, "pieceName")?.to_owned(),
@@ -255,22 +347,25 @@ impl RuntimeGraph {
                 {
                     return Ok(out);
                 }
-                let values = match prop {
-                    "unit" => vec!["seconds", "minutes", "hours", "days"],
-                    "reasonRequiredOn" => vec!["none", "reject", "both"],
-                    "mode" if block["name"] == "schedule" => vec!["interval", "cron"],
-                    "mode" if block["name"] == "delay" => vec!["for", "until"],
-                    _ => return Ok(desc["props"][prop]["options"].clone()),
-                };
-                json!({"options":values.into_iter().map(|v|json!({"label":v,"value":v})).collect::<Vec<_>>()})
+                let options = named(&desc["props"], prop).map(|p| &p["staticOptions"]);
+                match options {
+                    Some(options) if !options.is_null() => json!({"options":options}),
+                    _ => Value::Null,
+                }
             }
             "blockOutputTree" => {
-                let desc = self.descriptor(block)?;
+                let core = block["pieceName"] == CORE;
+                let desc = self.block(block)?.map_or(&Value::Null, |(_, entry)| entry);
                 if !desc["outputTree"].is_null() {
                     desc["outputTree"].clone()
                 } else {
-                    let fields = nodes(&desc["sampleData"], 0);
-                    json!({"source":if fields.is_empty(){"none"}else if block["pieceName"]==CORE{"static"}else{"sample"},"nodes":fields})
+                    let sample = if core {
+                        core_output(or(&desc["name"], ""))
+                    } else {
+                        desc["sampleData"].clone()
+                    };
+                    let fields = nodes(&sample, 0);
+                    json!({"source":if fields.is_empty(){"none"}else if core{"static"}else{"sample"},"nodes":fields})
                 }
             }
             "stepOutputTree" => {
@@ -299,10 +394,24 @@ impl RuntimeGraph {
                 let row = |id: &str, piece: &str, version: &str, name: &str, kind: &str| {
                     let b =
                         json!({"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind});
-                    let known = self.descriptor(&b).is_ok();
-                    json!({"stepId":id,"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,
-                        "resolvedVersion":known.then_some(version),"source":known.then_some("local"),
-                        "match":if known{"exact"}else{"missing"}})
+                    let found = self
+                        .block(&b)
+                        .ok()
+                        .flatten()
+                        .map(|(piece, _)| piece.version);
+                    let mut row = json!({"stepId":id,"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,
+                        "resolvedVersion":found,"source":found.map(|_|"local"),
+                        "match":if found.is_some(){"exact"}else{"missing"}});
+                    if let Some(own) = found.filter(|_| piece == CORE) {
+                        row["match"] = json!("installed");
+                        row["latestVersion"] = json!(own);
+                        if own != version {
+                            row["note"] = json!(format!(
+                                "Runs the installed {own}; the block pins {version}"
+                            ));
+                        }
+                    }
+                    row
                 };
                 let mut result = vec![];
                 if let Some(t) = &flow.definition.trigger {
@@ -332,81 +441,39 @@ impl RuntimeGraph {
 
 impl RuntimeGraph {
     fn pieces(&self, field: &str, a: &Value) -> Result<Value> {
-        let catalog = self.entries();
-        let mut list = vec![];
-        let count = catalog.len();
-        let search = a["query"].as_str().unwrap_or("").trim().to_lowercase();
-        let limit = a["limit"].as_u64().unwrap_or(25).min(250) as usize;
-        let mut matches = vec![];
-        let local = a["sources"]
-            .as_array()
-            .is_none_or(|s| s.is_empty() || s.iter().any(|v| v == "local"));
-        for ((name, version), blocks) in catalog.into_iter().rev() {
-            let display = blocks[0]["pieceDisplayName"].as_str().unwrap_or(&name);
-            let categories = if name == CORE {
-                vec!["Core"]
-            } else {
-                vec!["Local"]
-            };
-            let actions = blocks
-                .iter()
-                .filter(|v| v["kind"] == "action")
-                .collect::<Vec<_>>();
-            let triggers = blocks
-                .iter()
-                .filter(|v| v["kind"] == "trigger")
-                .collect::<Vec<_>>();
-            let mut meta = json!({"name":name,"pieceName":name,"displayName":display,"version":version,"pieceVersion":version,
-            "description":"","logoUrl":"","source":"local","categories":categories,"auth":null});
-            if field == "pieceCatalog" {
-                meta["actions"] = json!(actions.len());
-                meta["triggers"] = json!(triggers.len());
-                list.push(meta);
-            } else if field == "searchPieces" && local && matches.len() < limit {
-                let category = a["categories"]
-                    .as_array()
-                    .is_none_or(|c| c.is_empty() || c.iter().any(|v| v == categories[0]));
-                if !category {
-                    continue;
-                }
-                let named = (!search.is_empty())
-                    && format!("{name} {display}").to_lowercase().contains(&search);
-                let hits = blocks
-                    .iter()
-                    .filter(|b| {
-                        b["kind"] == a["kind"]
-                            && (named
-                                || format!(
-                                    "{} {} {}",
-                                    b["name"], b["displayName"], b["description"]
-                                )
-                                .to_lowercase()
-                                .contains(&search))
-                    })
-                    .collect::<Vec<_>>();
-                if !hits.is_empty() {
-                    meta["namedPiece"] = json!(named);
-                    meta["blocks"] = json!(hits);
-                    matches.push(meta);
-                }
-            } else if a["packageName"] == name
-                && a["version"]
-                    .as_str()
-                    .is_none_or(|v| name == CORE || v == version)
-            {
-                if field != "pieceTriggers" {
-                    meta["actions"] = json!(actions);
-                }
-                if field != "pieceActions" {
-                    meta["triggers"] = json!(triggers);
-                }
-                return Ok(meta);
-            }
+        let pieces = self.listed();
+        if field == "pieceCatalog" {
+            return Ok(pieces.iter().map(Listed::catalog).collect());
         }
-        Ok(match field {
-            "pieceCatalog" => json!(list),
-            "searchPieces" => json!({"status":"ready","pieces":matches,"indexedPieces":count}),
-            _ => Value::Null,
-        })
+        if field == "searchPieces" {
+            let search = a["query"].as_str().unwrap_or("").trim().to_lowercase();
+            let limit = a["limit"].as_u64().unwrap_or(25).min(250) as usize;
+            // An empty filter permits everything.
+            let permits = |filter: &str, own: &[Value]| {
+                let wanted = list(&a[filter]);
+                wanted.is_empty() || own.iter().any(|v| wanted.contains(v))
+            };
+            let kind = a["kind"].as_str().unwrap_or_default();
+            let matches = pieces
+                .iter()
+                .filter(|p| {
+                    permits("sources", &[json!("local")])
+                        && permits("categories", list(&p.piece["categories"]))
+                })
+                .filter_map(|p| p.matching(kind, &search))
+                .take(limit)
+                .collect::<Vec<_>>();
+            return Ok(json!({"status":"ready","pieces":matches,"indexedPieces":pieces.len()}));
+        }
+        let version = a["version"].as_str();
+        let found = pieces.iter().find(|p| {
+            a["packageName"] == p.name
+                && (p.name == CORE || version.is_none_or(|version| version == p.version))
+        });
+        Ok(found.map_or(Value::Null, |piece| match field {
+            "pieceActions" => piece.blocks("actions"),
+            "pieceTriggers" => piece.blocks("triggers"),
+            _ => piece.detail(),
+        }))
     }
 }

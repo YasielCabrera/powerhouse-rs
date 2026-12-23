@@ -85,7 +85,10 @@ impl Access {
 #[derive(Clone)]
 pub(crate) struct Block {
     pub(crate) node: Node,
+    piece: Arc<Value>,
     pub(crate) descriptor: Value,
+    /// The hooks that the author of the trigger wrote.
+    hooks: Vec<String>,
     pub(crate) access: Access,
     version: String,
     name: String,
@@ -98,7 +101,30 @@ pub(crate) struct Block {
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The published piece for HTTP requests, and its action that sends one.
 const REQUEST: (&str, &str) = ("@activepieces/piece-http", "send_request");
+/// As in TypeScript, a trigger cannot run when nobody can tell the time of its
+/// renewal. Its provider would drop the registration at some point.
+fn refuse_renewal(trigger: &mut Value) {
+    let Some(expression) = trigger["renew"]["cronExpression"].as_str() else {
+        return;
+    };
+    if crate::sources::cron(expression, "UTC").is_ok() {
+        return;
+    }
+    let cron = json!(expression);
+    let reason = format!(
+        "renewConfiguration cron {cron} is invalid (https://github.com/powerhouse-inc/powerhouse/issues/3090)"
+    );
+    trigger.as_object_mut().unwrap().remove("renew");
+    if trigger["unsupported"].is_null() {
+        trigger["unsupported"] =
+            json!({"feature":"renewConfiguration","issue":3090,"reason":reason});
+    }
+}
 impl Block {
+    /// Why this block cannot run here.
+    pub(crate) fn unsupported(&self) -> Option<&str> {
+        self.descriptor["unsupported"]["reason"].as_str()
+    }
     fn allows(&self, effect: Effect) -> bool {
         self.declaration() != Some("write")
             || matches!(effect, Effect::Idempotent | Effect::External)
@@ -122,9 +148,15 @@ impl Block {
         Ok(())
     }
     pub(crate) fn hook(&self, name: &str) -> bool {
-        self.descriptor["hooks"]
-            .as_array()
-            .is_some_and(|hooks| hooks.iter().any(|hook| hook == name))
+        self.hooks.iter().any(|hook| hook == name)
+    }
+    /// The whole piece, as its worker described it to the editor.
+    pub(crate) fn piece(&self) -> &Value {
+        &self.piece
+    }
+    /// When the registration of the trigger with its provider has to be renewed.
+    pub(crate) fn renewal(&self) -> Option<&str> {
+        self.descriptor["renew"]["cronExpression"].as_str()
     }
     pub(crate) fn webhook(&self) -> bool {
         self.descriptor["strategy"] == "WEBHOOK"
@@ -382,8 +414,13 @@ impl Builder {
         allowed.extend(self.0.limits.allow_addresses.iter().cloned());
         let entry = entry.option("allowAddresses", json!(allowed));
         let node = Node::open(entry, options).await?;
+        let mut piece = node.description()["descriptor"].clone();
+        for trigger in piece["triggers"].as_array_mut().into_iter().flatten() {
+            refuse_renewal(trigger);
+        }
+        let piece = Arc::new(piece);
         for (kind, list) in [("action", "actions"), ("trigger", "triggers")] {
-            for item in node.description()[list]
+            for item in piece[list]
                 .as_array()
                 .context("invalid piece description")?
             {
@@ -398,7 +435,10 @@ impl Builder {
                     });
                 let block = Block {
                     node: node.clone(),
+                    piece: piece.clone(),
                     descriptor: item.clone(),
+                    hooks: serde_json::from_value(node.description()["hooks"][name].clone())
+                        .unwrap_or_default(),
                     access: access.clone(),
                     kind,
                     name: name.into(),
