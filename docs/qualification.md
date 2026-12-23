@@ -59,6 +59,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
 - Rust refuses web pages of another origin until `server.origins` lists them, and a loopback or `OPEN` server refuses host names that it does not know. TypeScript accepts both, and it always trusts forwarded headers, which Rust does only with `server.trustForwardedHeaders`. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies).
 - Rust refuses a token without an end time, a token with more than 7 days left, and a token for the address of another server. TypeScript accepts the first two, and refuses every token that names an audience. See [which tokens a server accepts](operations.md#which-tokens-a-server-accepts).
 - The answers of GraphQL differ in a few cases. See [GraphQL answers that differ](#graphql-answers-that-differ).
+- Some queries for analytics have another result. See [analytics that differ](#analytics-that-differ).
 - Rust protects a document without permissions of its own by default. TypeScript opens it to every caller. A server that takes its policy from the TypeScript variables warns until `DEFAULT_PROTECTION` is set. Rust also refuses to start when `.env` or `powerhouse.config.json` cannot be read, where TypeScript continues without the file. See [server settings](operations.md#where-a-server-reads-its-settings).
 - Rust passes a JavaScript reducer the stored JSON state for every row. TypeScript keeps the live state until it reads a stored copy, so a later reducer can still see a value that JSON changes: `NaN`, an `undefined` list item, a `Date` or a `Map`. Such a reducer, for example one that adds to a `NaN` count or calls a method of a stored `Date`, can compute another state or fail in Rust. A state with an unpaired surrogate fails the job in Rust. JavaScript engines word their own errors differently, so a QuickJS or non-Chromium browser host can store another text than Node for the same engine error, as TypeScript does in those browsers.
 - Rust never repeats the call of a workflow step that may have worked, unless the step, the piece or a person allows it. After a timeout or a lost worker, such a step is `INDETERMINATE`. Its retry and `error` branch do not apply, and a rerun needs a confirmation. TypeScript uses this state only for unconfirmed writes to the reactor or the store of a piece, follows the retry and the `error` branch after any other timeout, and reruns without a confirmation. The `effect` of a step, `settleWorkflowStep` and `repeatIndeterminate` do not exist in TypeScript. See [unknown outcomes](operations.md#settle-a-step-whose-outcome-is-unknown).
@@ -131,6 +132,27 @@ For invalid requests, reads of missing documents and errors that a model declare
 | A request with the hash of a persisted query instead of its text | `PERSISTED_QUERY_NOT_FOUND`, and the client sends the text once | `BAD_REQUEST` with status 400 | Rust does not store queries. Turn persisted queries off in the client. |
 
 The text of a syntax or validation error comes from the GraphQL library, so its words differ. Other texts can differ in their words too, and a Rust text has no prefix such as `Failed to fetch document:`, except in `execute`, `executeAsync` and `findDocuments`.
+
+### Analytics that differ
+
+For the same rows, Rust and TypeScript return the same periods, values and labels, except in the cases below. The [analytics comparison](../interop/analytics-contract.mjs) uses the browser store of TypeScript. The store of its server is another class with the same rules. The comparison stores the same rows in both, runs the same queries, and checks the result of each side for the cases of this table.
+
+| Query | TypeScript | Rust | Reason |
+| --- | --- | --- | --- |
+| No `start`, and the first row that was stored is not the earliest | Begins at the first stored row. The sum still includes the earlier rows | Begins at the earliest row | The order of the writes must not decide which periods the answer has. |
+| No `start`, and a value that is spread over a time, which ends after the `end` of the query | Goes on until the value ends | Stops at `end` | The caller asked for this end. |
+| `*` or a list such as `web,mobile` in the `select` of a dimension | Finds no rows | Finds the rows of each path that matches | The path syntax of TypeScript has both forms, but its store compares them as plain text. |
+| Two dimensions whose paths have labels | Both have the label of the last one | Each path has its own label | One label would be wrong. |
+| One path in two dimensions, such as `team` and `area` | Counts a row once for each of these dimensions, so the values are too large | Counts each row once | A value must not depend on the dimensions of other rows. |
+| A `start` or `end` that is not a date | Ignores it | `BAD_USER_INPUT` | The answer would have other periods than the caller asked for. |
+| A currency conversion without a `start` and without a price for a period | `value` is `null`, with a GraphQL error for each such value | `value` is `null` | The other periods are complete, and many clients drop an answer with errors. |
+
+The `analyticsStore` of a package differs too:
+
+- In a resolver, Rust gives it the rights of the caller, and it can write only in a mutation. TypeScript checks neither. `onSetup` of a subgraph cannot write either.
+- `getMatchingSeries` sorts the rows by their start and has no row numbers in `id`. TypeScript sorts them in the order of the writes. In both, the answer has every row before the `end` of the query. In Rust, it must also fit in one message to the package, 16 MiB by default.
+- A listener for a source in another process runs after the write has returned, and its error does not reach the writer. See [watch an analytics source](packages.md#watch-an-analytics-source).
+- With the setting `analytics: true`, a Rust server also has [rows for its documents](operations.md#analytics).
 
 ## Reproduce the checks
 
