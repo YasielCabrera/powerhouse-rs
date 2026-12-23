@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use futures::stream::BoxStream;
 use ph_identity::{
     Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel, TokenRules,
 };
@@ -29,6 +30,21 @@ pub trait PackageService: Send + Sync + 'static {
         input: serde_json::Value,
         write: bool,
     ) -> Result<serde_json::Value>;
+    /// Its changes from now on, if packages can watch them.
+    fn changes(&self) -> Option<BoxStream<'static, Change>> {
+        None
+    }
+}
+/// A change that a package service reports to the packages.
+#[derive(Clone, Debug)]
+pub enum Change {
+    At {
+        path: String,
+        /// Names the process that made the change and already knows it.
+        origin: Option<String>,
+    },
+    /// There were more changes than the reader could take.
+    Missed,
 }
 fn seconds() -> i64 {
     SystemTime::now()
@@ -254,6 +270,10 @@ impl Host {
         );
         self.services.insert(name.into(), Arc::new(service));
         Ok(())
+    }
+    /// The changes of a package service from now on.
+    pub fn changes(&self, service: &str) -> Option<BoxStream<'static, Change>> {
+        self.services.get(service)?.changes()
     }
     /// Whether this server stores the drive, also when no caller may read it.
     /// Only a decision about the right server may use this.

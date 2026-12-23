@@ -1,7 +1,7 @@
 //! One reader and one writer per process. Route replies by request id.
 //! A cancelled resolver cannot leave a partial line on the pipe or consume
 //! somebody else's service response. The worker owns no Rust service handles.
-use super::*;
+use super::{changes::Watched, *};
 use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, Secrets};
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
@@ -28,7 +28,16 @@ const CALLER_METHODS: [&str; 8] = [
 
 /// The requests of open subscriptions. The server limits the subscriptions,
 /// and they must not take the places of other calls while they wait.
-const STREAM_METHODS: [&str; 6] = ["subscribe", "live", "next", "notify", "unsubscribe", "ping"];
+const STREAM_METHODS: [&str; 7] = [
+    "subscribe",
+    "live",
+    "next",
+    "notify",
+    "unsubscribe",
+    "ping",
+    // One at a time, and nobody would send it again.
+    "changed",
+];
 /// Other calls that one process runs at once.
 const MAX_CALLS: usize = 128;
 /// The least memory that a waiting service call counts for.
@@ -36,9 +45,18 @@ const CALL_BYTES: usize = 2048;
 
 enum Packet {
     Call(Value, OwnedSemaphorePermit),
-    /// A service call that found no memory to wait in.
-    Overflow,
+    /// The number of a service call that found no memory to wait in.
+    Overflow(u64),
     Answer(Value),
+}
+/// What answers the service calls of one request.
+#[derive(Clone, Copy, Default)]
+struct Services<'a> {
+    context: Option<&'a RequestContext>,
+    caller: Option<&'a RequestContext>,
+    write: bool,
+    listeners: Option<&'a super::streams::Listeners>,
+    piece: Option<&'a dyn PieceHost>,
 }
 struct Route {
     packets: mpsc::UnboundedSender<Packet>,
@@ -56,6 +74,7 @@ pub(super) struct Connection {
     writer: mpsc::Sender<Vec<u8>>,
     stop: CancellationToken,
     ended: CancellationToken,
+    watched: Arc<Watched>,
     closing: AtomicBool,
     /// How long a cancelled request may take to stop.
     grace: Duration,
@@ -139,7 +158,6 @@ fn answer_process(
     writer: &mpsc::Sender<Vec<u8>>,
     running: &Arc<Semaphore>,
 ) -> Result<()> {
-    ensure!(packet["method"] == "database", "unknown process call");
     let call = packet["call"].as_u64().context("missing call id")?;
     let database = database.context("this process has no database")?.clone();
     let permit = running.clone().try_acquire_owned();
@@ -162,6 +180,7 @@ async fn read(
     limit: usize,
     routes: Routes,
     database: Option<Arc<Database>>,
+    watched: Arc<Watched>,
     writer: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     let running = Arc::new(Semaphore::new(4));
@@ -179,14 +198,18 @@ async fn read(
         );
         let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
         let id = packet["id"].as_u64().context("missing response id")?;
-        if id == 0 {
+        if id == 0 && packet["method"] == "watch" {
+            watched.update(&packet)?;
+            continue;
+        }
+        if id == 0 && packet["method"] == "database" {
             answer_process(&packet, database.as_ref(), &writer, &running)?;
             continue;
         }
-        let call = packet["call"].is_u64();
+        let call = packet["call"].as_u64();
         let tx = {
             let mut table = lock(&routes);
-            if call {
+            if call.is_some() {
                 table.get(&id).map(|route| route.packets.clone())
             } else {
                 table.remove(&id).map(|route| route.packets)
@@ -195,11 +218,11 @@ async fn read(
         .context("unexpected extension response id")?;
         // A request has one answer. It may have any number of calls at once,
         // so only these share a limit, and only the request over it fails.
-        let packet = if call {
+        let packet = if let Some(call) = call {
             let size = length.max(CALL_BYTES) as u32;
             match queued.clone().try_acquire_many_owned(size) {
                 Ok(permit) => Packet::Call(packet, permit),
-                Err(_) => Packet::Overflow,
+                Err(_) => Packet::Overflow(call),
             }
         } else {
             Packet::Answer(packet)
@@ -259,6 +282,7 @@ impl Connection {
         let routes = Routes::default();
         let stop = CancellationToken::new();
         let ended = CancellationToken::new();
+        let watched = Arc::new(Watched::default());
         let reason = Arc::new(OnceLock::new());
         let data = Arc::new(Self {
             owner,
@@ -269,6 +293,7 @@ impl Connection {
             writer,
             stop: stop.clone(),
             ended: ended.clone(),
+            watched: watched.clone(),
             closing: AtomicBool::new(false),
             // These kinds answer a cancelled request themselves, unless their
             // code blocks. The end of the process would end all their streams.
@@ -286,7 +311,7 @@ impl Connection {
             let failure = tokio::select! {
                 _=stop.cancelled()=>None,
                 status=child.wait()=>status.ok().map(|s|describe(s,heap)),
-                result=read(stdout,limit,routes.clone(),database,process_writer)=>result.err().map(|e|e.to_string()),
+                result=read(stdout,limit,routes.clone(),database,watched,process_writer)=>result.err().map(|e|e.to_string()),
                 result=write(stdin,rx)=>result.err().map(|e|e.to_string()),
             };
             stop.cancel();
@@ -321,6 +346,15 @@ impl Connection {
 
     pub(super) fn alive(&self) -> bool {
         !self.stop.is_cancelled() && !self.writer.is_closed()
+    }
+    pub(super) fn ended(&self) -> CancellationToken {
+        self.ended.clone()
+    }
+    pub(super) fn watched(&self) -> Arc<Watched> {
+        self.watched.clone()
+    }
+    pub(super) fn package(&self) -> Option<&str> {
+        self.owner.as_deref()
     }
     /// Whether it runs and works on nothing.
     pub(super) fn idle(&self) -> bool {
@@ -449,6 +483,99 @@ impl Connection {
             _ => {}
         }
     }
+    /// Run a service call with the rights of the request that it belongs to.
+    async fn serve(&self, method: &str, args: &mut Value, scope: Services<'_>) -> Result<Value> {
+        if method == "resource" && args["name"] == "webhooks" {
+            args["input"]["owner"] = json!(self.owner.as_deref().context("unbound route owner")?);
+        }
+        if let Some(method) = method.strip_prefix("piece.") {
+            let host = scope.piece.context("no workflow step is active")?;
+            return host.call(method, args.take()).await;
+        }
+        if let Some(method) = method.strip_prefix("access.") {
+            let caller = scope.caller.context(crate::access::NO_CALLER)?;
+            return crate::access::service(caller, method, args, scope.write).await;
+        }
+        let ctx = scope.context.context("no caller is active")?;
+        if method.starts_with("events.") {
+            let feeds = scope
+                .listeners
+                .context("a live document listener needs a subscription resolver")?;
+            return feeds.update(ctx, method, args);
+        }
+        let value = crate::clients::service(ctx, &json!(method), args, scope.write).await;
+        let Some(host) = scope.piece else {
+            return value;
+        };
+        // An error can quote the document too.
+        let found = value.as_ref().unwrap_or(&Value::Null);
+        let documents = crate::clients::documents(ctx, args, found).await?;
+        host.handed(documents).await?;
+        value
+    }
+    /// Send the result of a service call. Returns whether it did fit.
+    async fn respond(
+        &self,
+        id: u64,
+        call: u64,
+        method: &str,
+        value: Result<Value>,
+    ) -> Result<bool> {
+        let error = match value {
+            Ok(value) => return self.answer(id, call, value).await,
+            Err(error) => error,
+        };
+        let mut answer = json!({"id":id,"call":call});
+        if method.starts_with("piece.") {
+            // For the author of the workflow. No client reads it.
+            answer["error"] = json!(error.to_string());
+        } else {
+            let refusal = ph_api::Refusal::of(&error);
+            answer["error"] = json!(refusal.to_string());
+            answer["code"] = json!(refusal.code());
+        }
+        self.send(answer).await?;
+        Ok(true)
+    }
+    /// Answer the calls of listeners, which belong to no request, one after
+    /// another until the process ends. Their id is 0.
+    pub(super) fn serve_background(self: &Arc<Self>, context: RequestContext, write: bool) {
+        let (packets, mut calls) = mpsc::unbounded_channel();
+        // A process that has listeners is not busy.
+        let route = Route {
+            packets,
+            stream: true,
+        };
+        lock(&self.routes).insert(0, route);
+        let connection = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(packet) = calls.recv().await {
+                let Some(connection) = connection.upgrade() else {
+                    return;
+                };
+                let (mut packet, _budget) = match packet {
+                    Packet::Call(packet, budget) => (packet, budget),
+                    Packet::Overflow(call) => {
+                        let error = anyhow::anyhow!("too many service calls wait at once");
+                        let _ = connection.respond(0, call, "", Err(error)).await;
+                        continue;
+                    }
+                    Packet::Answer(_) => return,
+                };
+                let call = packet["call"].as_u64().unwrap_or_default();
+                let method = packet["method"].as_str().unwrap_or_default().to_owned();
+                let services = Services {
+                    context: Some(&context),
+                    write,
+                    ..Default::default()
+                };
+                let value = connection.serve(&method, &mut packet["args"], services);
+                let value = value.await;
+                // The process may have ended in the meantime.
+                let _ = connection.respond(0, call, &method, value).await;
+            }
+        });
+    }
     pub(super) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
         // The other answers are data that the package returns on purpose.
         let method = request["method"].as_str().unwrap_or_default();
@@ -484,6 +611,13 @@ impl Connection {
             let method = request["method"].as_str().unwrap_or_default();
             CALLER_METHODS.contains(&method)
         });
+        let services = Services {
+            context,
+            caller,
+            write,
+            listeners,
+            piece,
+        };
         let access = match context {
             Some(ctx) => json!({"settings":ctx.access_settings()?,
                 "caller":caller.map(RequestContext::caller_access).transpose()?}),
@@ -532,7 +666,7 @@ impl Connection {
             let (mut result, _budget) = match packet {
                 Some(Packet::Call(call, budget)) => (call, Some(budget)),
                 Some(Packet::Answer(answer)) => (answer, None),
-                Some(Packet::Overflow) => {
+                Some(Packet::Overflow(_)) => {
                     let message = "too many service calls of this package wait at once";
                     return Err(HandlerFailed(message.into()).into());
                 }
@@ -564,74 +698,9 @@ impl Connection {
                         let message = "too many service calls from one resolver";
                         return Err(HandlerFailed(message.into()).into());
                     }
-                    if method == "resource" && result["args"]["name"] == "webhooks" {
-                        result["args"]["input"]["owner"] =
-                            json!(self.owner.as_deref().context("unbound route owner")?);
-                    }
-                    let value = match context {
-                        _ if method.starts_with("piece.") => match piece {
-                            Some(host) => {
-                                host.call(&method["piece.".len()..], result["args"].take())
-                                    .await
-                            }
-                            None => Err(anyhow::anyhow!("no workflow step is active")),
-                        },
-                        _ if method.starts_with("access.") => match caller {
-                            Some(ctx) => {
-                                crate::access::service(
-                                    ctx,
-                                    &method["access.".len()..],
-                                    &result["args"],
-                                    write,
-                                )
-                                .await
-                            }
-                            None => Err(anyhow::anyhow!(crate::access::NO_CALLER)),
-                        },
-                        Some(ctx) if method.starts_with("events.") => {
-                            if let Some(feeds) = listeners {
-                                feeds.update(ctx, &method, &result["args"])
-                            } else {
-                                Err(anyhow::anyhow!(
-                                    "a live document listener needs a subscription resolver"
-                                ))
-                            }
-                        }
-                        Some(ctx) => {
-                            let (method, args) = (&result["method"], &result["args"]);
-                            let value = crate::clients::service(ctx, method, args, write).await;
-                            match piece {
-                                Some(host) => {
-                                    // An error can quote the document too.
-                                    let found = value.as_ref().unwrap_or(&Value::Null);
-                                    let documents = crate::clients::documents(ctx, args, found);
-                                    let noted = match documents.await {
-                                        Ok(documents) => host.handed(documents).await,
-                                        Err(error) => Err(error),
-                                    };
-                                    noted.and(value)
-                                }
-                                None => value,
-                            }
-                        }
-                        None => Err(anyhow::anyhow!("no caller is active")),
-                    };
-                    match value {
-                        Ok(value) => value,
-                        Err(error) => {
-                            let mut answer = json!({"id":id,"call":call});
-                            if method.starts_with("piece.") {
-                                // For the author of the workflow. No client reads it.
-                                answer["error"] = json!(error.to_string());
-                            } else {
-                                let refusal = ph_api::Refusal::of(&error);
-                                answer["error"] = json!(refusal.to_string());
-                                answer["code"] = json!(refusal.code());
-                            }
-                            self.send(answer).await?;
-                            continue;
-                        }
-                    }
+                    let value = self.serve(&method, &mut result["args"], services).await;
+                    oversized |= !self.respond(id, call, &method, value).await?;
+                    continue;
                 };
                 oversized |= !self.answer(id, call, value).await?;
             } else {

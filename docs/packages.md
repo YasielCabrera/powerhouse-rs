@@ -245,7 +245,7 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | `readableDocuments` | `filterFor`, and with it `readableFilter`, `applyReadableFilter`, `isDocumentListed` and `defineIndexSubgraph` |
 | `documentPermissionService` | Permissions, protection and operation permissions of documents, by the rules of the `auth` subgraph. As in TypeScript, only with the policy `DOCUMENT_PERMISSIONS`. Other members are not supported |
 | `relationalDb` | [Tables of this package only](#store-tables), which all its subgraphs, processors and plugins share |
-| `analyticsStore` | The [analytics store of the host](operations.md#analytics). Writes need a mutation. Unless the policy is `OPEN`, the caller must be a supreme administrator |
+| `analyticsStore` | The [analytics store of the host](operations.md#analytics). Writes need a mutation. Unless the policy is `OPEN`, the caller must be a supreme administrator. It can [watch a source](#watch-an-analytics-source) |
 | `attachments` | The attachment service, if the host has one |
 | `http` | Routes below the prefix of the package |
 | `path` | The `path` option of the package, or an empty string |
@@ -282,6 +282,16 @@ The host decides every check for the caller of the request that asks, with the p
 - If the host cannot answer, the check throws. It never returns an empty list instead.
 
 The host computes the readable documents again for each query that uses a filter, so the cost grows with the number of documents. If the list is larger than a message to the package can be, the query fails. The [access tests](../crates/ph-switchboard/tests/package_access.rs) show these rules.
+
+#### Watch an analytics source
+
+`analyticsStore.subscribeToSource(path, listener)` calls the listener after each change of the source or of a source below it, whichever package made the change. A segment `*` stands for any other. The host tells a package only about the paths that it watches. As in TypeScript, the listener gets the path that changed, and the function that `subscribeToSource` returns ends it. The [server test](../crates/ph-switchboard/tests/package_analytics.rs) uses two packages.
+
+- **In the process of the writer**, the listeners start before the write returns, as in TypeScript. If one throws at once, the write rejects with a `NotificationError`, although the rows are stored.
+- **In every other process**, they start a moment later. An error in one goes to the log of its package, and not to the writer. A processor and a subgraph of one package have a process each.
+- **Nobody waits** for a listener that returns a promise or starts other work. It can use the services for as long as its process runs. An error there goes to the log.
+- **The rights** of a listener are the ones of the setup, not of the writer. A processor can read every document and all analytics. A subgraph or a plugin has the rights of a caller who is not signed in. With a policy other than `OPEN`, it cannot read the analytics there, so let it read them in the next request.
+- **If more than 256 changes wait** for a busy process, its listeners get the paths that they watch instead of the changes that they missed. A process that ended has no listeners until the package subscribes again.
 
 #### Read the headers of a request
 
@@ -375,7 +385,7 @@ The factory receives this host object:
 | `processorApp` | `switchboard` on a server, `connect` in the browser |
 | `config` | The `config` object of the package options, as a `Map` |
 | `relationalDb` | [Tables of this package](#store-tables) |
-| `analyticsStore` | The [analytics store of the host](operations.md#analytics), for reads and writes with every policy |
+| `analyticsStore` | The [analytics store of the host](operations.md#analytics), for reads and writes with every policy. It can [watch a source](#watch-an-analytics-source) |
 | `attachments` | The attachment service, if the host has one |
 | `http` | Routes of the package, on a server only |
 | `getReadModel` | `document-view` only. Instead of `document-indexer`, call `read.getOutgoingRelationshipEdges` and `read.getIncomingRelationshipEdges`. Give other read models their own table in `relationalDb` |

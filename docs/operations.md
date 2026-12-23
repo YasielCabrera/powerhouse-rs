@@ -953,6 +953,7 @@ A server has the `analytics` query and the `analyticsStore` of packages, as in T
 - A metric gets the Pascal case of the name that a package writes, by the rule of TypeScript. A query for `OpenTasks` finds the rows of `open_tasks`, and a query for `open_tasks` finds nothing. The conversion below gives existing rows these names, too. So change a query that uses another spelling.
 - `start` and `end` of a query take the short ISO forms of TypeScript, such as `2024-02`, `20240201`, `2024-W05` and `2024-02-01T00:00`, in UTC. A text that is not a date is an error with the code `BAD_USER_INPUT`. TypeScript ignores it and returns another period. A time without a date, and the name of a time zone, are such errors in Rust only.
 - When a currency conversion has no price for a period, `value` is `null` there. The other periods keep their values. TypeScript also returns `null`, with a GraphQL error for each such value.
+- `dimensions` lists each path with a slash at the end, as TypeScript does. Its `label`, `description` and `icon` are `null` until a package sets one of them. A label belongs to its path in all dimensions and sources, and the last one replaces the one before it.
 - The store of a server that had analytics before is [converted at the first start](#storage-growth-and-cleanup).
 
 ### Additional services

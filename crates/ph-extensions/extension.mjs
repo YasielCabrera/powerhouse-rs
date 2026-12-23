@@ -74,6 +74,24 @@ function bound(services, run) {
 }
 /** The most text that the extensions of one error may have. */
 const MAX_EXTENSIONS = 16384;
+/**
+ * The scope of listeners that belong to no request. It has the rights of the
+ * setup for as long as the process runs. The server answers its calls apart
+ * from those of the requests.
+ */
+const background = {
+  id: 0,
+  active: true,
+  write: false,
+  access: null,
+  controller: new AbortController(),
+};
+/** Errors that a listener got. They do not end the process, if it ignores them. */
+const inBackground = new WeakSet();
+process.on("unhandledRejection", (error) => {
+  if (!inBackground.has(Object(error))) throw error;
+  console.error("A listener failed:", error);
+});
 /** The errors of the services of the server, with their text and code. */
 const fromServer = new WeakMap();
 function serverError(text, code, error = new Error(text)) {
@@ -154,7 +172,7 @@ function call(method, args = {}) {
   if (!request?.active || request.controller.signal.aborted)
     throw new RequestEnded();
   const call = ++sequence;
-  const entry = { id: request.id, method };
+  const entry = { id: request.id, method, background: request === background };
   const reply = new Promise((resolve, reject) =>
     Object.assign(entry, { resolve, reject }),
   );
@@ -498,6 +516,9 @@ async function initialize(req) {
   const module = await import(entry);
   component = select(module, req.export);
   kind = req.kind;
+  // A processor writes documents with `dispatch` only.
+  background.write = kind !== "processor";
+  background.access = local.getStore().access;
   config = req.options ?? {};
   if (req.kind === "piece") {
     if (config.guardNetwork !== false)
@@ -565,6 +586,8 @@ async function dispatch({ request: q, user, write }) {
         await settled(listener.callback(q.event));
       return true;
     }
+    case "changed":
+      return analyticsChanged(q.sources);
     case "piece":
       return q.task === "connection"
         ? checkPieceAuth(component, q.context)
@@ -745,8 +768,11 @@ input.on(parentPort ? "message" : "line", (packet) => {
       return;
     if (!pc || pc.id !== id) throw new Error("Unexpected service response");
     pending.delete(call);
-    if (envelope.error) pc.reject(serverError(envelope.error, envelope.code));
-    else pc.resolve(envelope.value);
+    if (envelope.error) {
+      const error = serverError(envelope.error, envelope.code);
+      if (pc.background) inBackground.add(error);
+      pc.reject(error);
+    } else pc.resolve(envelope.value);
     return;
   }
   const scope = {
