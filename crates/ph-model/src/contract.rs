@@ -91,6 +91,14 @@ fn list<'a>(value: &'a Value, key: &str) -> Result<&'a [Value]> {
         .ok_or_else(|| invalid(format!("expected {key} array")))
 }
 
+pub(crate) fn date_time(s: &str) -> bool {
+    s.len() >= 20
+        && s.as_bytes()[10] == b'T'
+        && s.as_bytes()[17] < b'6'
+        && s.ends_with('Z')
+        && chrono::DateTime::parse_from_rfc3339(s).is_ok()
+}
+
 pub fn definition_id(document_type: &str, kind: &str, parts: &[&str]) -> Result<String> {
     if document_type.is_empty()
         || !is_nfc(document_type)
@@ -723,7 +731,14 @@ impl Contract {
             let key = field(f, "key")?;
             let default = f.get("defaultValue");
             let default = default.filter(|v| runs(f["type"]["kind"] == "list", v));
-            let data = obj.get(key).or(default).unwrap_or(&Value::Null);
+            let given = obj.get(key).or(default);
+            // Any value will do, but there has to be one.
+            let unknown = matches!(f["type"]["name"].as_str(), Some("Unknown" | "Upload"));
+            if given.is_none() && unknown && ty["kind"] == "input" && f["type"]["required"] == true
+            {
+                return Err(invalid(format!("{path}.{key}: expected a value")));
+            }
+            let data = given.unwrap_or(&Value::Null);
             self.validate_value(
                 &f["type"],
                 data,
@@ -852,13 +867,7 @@ impl Contract {
             "Amount_Fiat" => v["unit"].is_string() && v["value"].is_number(),
             "Amount_Crypto" | "Amount_Currency" => v["unit"].is_string() && v["value"].is_string(),
             "Unknown" | "Upload" => true,
-            "Date" | "DateTime" => {
-                s.len() >= 20
-                    && s.as_bytes()[10] == b'T'
-                    && s.as_bytes()[17] < b'6'
-                    && s.ends_with('Z')
-                    && chrono::DateTime::parse_from_rfc3339(s).is_ok()
-            }
+            "Date" | "DateTime" => date_time(s),
             "EmailAddress" => s.split_once('@').is_some_and(|(local, domain)| {
                 !local.is_empty()
                     && !local.ends_with('\'')

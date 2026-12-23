@@ -5,13 +5,25 @@ use crate::{Value, types::runs};
 use serde::Serialize;
 use std::{cmp::Ordering, collections::BTreeMap};
 
-#[derive(Serialize)]
+/// The pattern that Zod reports with a value that is not a date and time.
+const DATE_TIME: &str = r"/^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$/";
+
+/// The fields are in the order in which Zod writes them.
+#[derive(Serialize, Default)]
 struct Issue {
     #[serde(skip_serializing_if = "Option::is_none")]
     expected: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'static str>,
     code: &'static str,
+    #[serde(rename = "expected", skip_serializing_if = "Option::is_none")]
+    missing: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     values: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pattern: Option<&'static str>,
     path: Vec<Value>,
     message: String,
 }
@@ -66,9 +78,9 @@ impl Issues<'_> {
             self.issues.push(Issue {
                 expected: Some(expected),
                 code: "invalid_type",
-                values: None,
                 path: self.path.clone(),
                 message: format!("Invalid input: expected {expected}, received {received}"),
+                ..Issue::default()
             });
         }
     }
@@ -132,7 +144,27 @@ impl Issues<'_> {
                 "String" | "ID" | "PHID" | "OID" | "OLabel" | "Currency" => {
                     self.expected("string", value)
                 }
+                "Unknown" | "Upload" if value.is_none() => self.issues.push(Issue {
+                    code: "invalid_type",
+                    missing: Some("nonoptional"),
+                    path: self.path.clone(),
+                    message: "Invalid input: expected nonoptional, received undefined".into(),
+                    ..Issue::default()
+                }),
                 "Unknown" | "Upload" => {}
+                "Date" | "DateTime" => match value {
+                    Some(Value::String(text)) if crate::contract::date_time(text) => {}
+                    Some(Value::String(_)) => self.issues.push(Issue {
+                        origin: Some("string"),
+                        code: "invalid_format",
+                        format: Some("datetime"),
+                        pattern: Some(DATE_TIME),
+                        path: self.path.clone(),
+                        message: "Invalid ISO datetime".into(),
+                        ..Issue::default()
+                    }),
+                    _ => self.expected("string", value),
+                },
                 _ => return None,
             }
             return Some(());
@@ -167,11 +199,11 @@ impl Issues<'_> {
             format!("Invalid option: expected one of {allowable}")
         };
         self.issues.push(Issue {
-            expected: None,
             code: "invalid_value",
             values: Some(values),
             path: self.path.clone(),
             message,
+            ..Issue::default()
         });
         Some(())
     }

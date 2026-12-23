@@ -1,6 +1,6 @@
 use super::Config;
 use anyhow::{Context, Result, ensure};
-use ph_model::Registry;
+use ph_model::{Model, Registry};
 use ph_packages::{PackageLoader, VerifiedPackage, verify};
 use ph_sdk::{ModelReport, reactor::ReadOnlyModel};
 use std::{
@@ -88,6 +88,21 @@ pub fn load_packages(
         let package = remaining.remove(&key).unwrap();
         loader.install_verified(&mut registry, &package)?;
         packages.push(Arc::new(package));
+    }
+    if config.system_models {
+        // Last, so that a package keeps a name which it had before.
+        for model in ph_system_models::workflows()? {
+            let name = |model: &Model| model.definition()["model"]["graphQLName"].clone();
+            let taken = registry.iter().find(|other| name(other) == name(&model));
+            match taken.map(|other| other.id().to_owned()) {
+                None => registry.register(model)?,
+                Some(other) if other == model.id() => {}
+                Some(other) => tracing::warn!(
+                    "{} is not available, because {other} has its GraphQL name",
+                    model.id()
+                ),
+            }
+        }
     }
     Ok(Catalog { registry, packages })
 }

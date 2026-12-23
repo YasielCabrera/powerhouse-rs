@@ -13,6 +13,11 @@ use std::{
 };
 use tokio::time::timeout;
 
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize, ph_model::ModelType)]
+struct Own {
+    url: String,
+}
+
 const WRITER: &str = "runtime/writer";
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -118,5 +123,21 @@ async fn a_waiting_start_continues_when_the_other_writer_stops() -> Result<()> {
     timeout(LIMIT, waiting).await??;
     first.close().await?;
     timeout(LIMIT, second).await???.close().await?;
+    Ok(())
+}
+
+#[test]
+fn an_application_keeps_the_graphql_name_of_its_own_model() -> Result<()> {
+    let named = |id: &str| -> Result<Vec<String>> {
+        let own = ph_model::ModelBuilder::new(id, "Connection", 1, Own::default()).build()?;
+        let catalog = Builder::new(Config::in_memory()).model(own)?.catalog()?;
+        Ok(catalog.registry.iter().map(|m| m.id().into()).collect())
+    };
+    let has = |ids: &[String], id: &str| ids.iter().any(|other| other == id);
+    let ids = named("app/connection")?;
+    assert!(has(&ids, "app/connection") && has(&ids, "powerhouse/workflow"));
+    assert!(!has(&ids, "powerhouse/connection"), "{ids:?}");
+    // One with the same ID replaces the bundled model.
+    assert_eq!(named("powerhouse/connection")?.len(), ids.len());
     Ok(())
 }

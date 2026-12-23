@@ -250,6 +250,7 @@ async fn read(server: &Server, auth: Option<&str>) -> Result<Answers> {
 /// What the graphs of a restricted server tell everybody.
 const PUBLIC: &[&str] = &[
     // The SDL of each graph with models.
+    "connection._service.sdl",
     "document-drive._service.sdl",
     "files._service.sdl",
     "points-ledger._service.sdl",
@@ -257,6 +258,7 @@ const PUBLIC: &[&str] = &[
     "reactor-drive._service.sdl",
     "reactor-group._service.sdl",
     "sprint._service.sdl",
+    "workflow._service.sdl",
     // The installed models and packages.
     "inspection.inspection.documentModels.documentType",
     "inspection.inspection.documentModels.name",
@@ -268,15 +270,19 @@ const PUBLIC: &[&str] = &[
     "r.documentModels.items.id",
     "r.documentModels.items.name",
     "r.documentModels.items.namespace",
+    "r.documentModels.items.specification.modules.description",
     "r.documentModels.items.specification.modules.id",
     "r.documentModels.items.specification.modules.name",
+    "r.documentModels.items.specification.modules.operations.description",
     "r.documentModels.items.specification.modules.operations.errors.code",
+    "r.documentModels.items.specification.modules.operations.errors.description",
     "r.documentModels.items.specification.modules.operations.errors.id",
     "r.documentModels.items.specification.modules.operations.errors.name",
     "r.documentModels.items.specification.modules.operations.id",
     "r.documentModels.items.specification.modules.operations.name",
     "r.documentModels.items.specification.modules.operations.schema",
     "r.documentModels.items.specification.modules.operations.scope",
+    "r.documentModels.items.specification.modules.operations.template",
     "r.documentModels.items.specification.state.global.initialValue",
     "r.documentModels.items.specification.state.global.schema",
     "r.documentModels.items.specification.state.local.initialValue",
@@ -327,6 +333,7 @@ const OTHER_ERRORS: &[&str] = &[
 /// administrator. They return drives, documents of other types, held
 /// operations and one package.
 const UNUSED: &[&str] = &[
+    "connection.Connection.documents",
     "document-drive.DocumentDrive.documents",
     "files.Files.documents",
     "inspection.inspection.drives",
@@ -341,6 +348,7 @@ const UNUSED: &[&str] = &[
     "reactor-drive-nodes.reactorDriveNode",
     "reactor-drive.ReactorDrive.documents",
     "reactor-group.ReactorGroup.documents",
+    "workflow.Workflow.documents",
 ];
 
 fn list<T: AsRef<str>>(items: impl IntoIterator<Item = T>) -> Vec<String> {

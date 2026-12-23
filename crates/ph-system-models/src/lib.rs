@@ -1,6 +1,9 @@
 //! Native code-first platform documents. Folder records are projections of
 //! document operations, separate from the Drive model's scoped state.
+pub mod connection;
 pub mod document_drive;
+mod legacy;
+pub mod workflow;
 pub const DRIVE: &str = "powerhouse/reactor-drive";
 use ph_model::{Model, ModelBuilder, ModelType, Registry, Result, Transition, Value};
 pub use ph_policy::GROUP_DOCUMENT_TYPE as GROUP;
@@ -118,6 +121,11 @@ pub fn group() -> Result<Model> {
             Ok(())
         })
         .build()
+}
+/// The documents of workflows. They are stored and synchronized as others. A
+/// server runs them only when its settings say so.
+pub fn workflows() -> Result<[Model; 2]> {
+    Ok([workflow::model()?, connection::model()?])
 }
 pub fn register(registry: &mut Registry) -> Result<()> {
     registry.register_all([drive()?, group()?])
