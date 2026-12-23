@@ -950,6 +950,7 @@ A server has the `analytics` query and the `analyticsStore` of packages, as in T
 | `false` | Neither of them. The start logs a warning for each package whose code uses `analyticsStore`. A call of the store fails with a message that says what to enable |
 
 - With the policy `OPEN`, everybody can read and change the rows. With every other policy, the query needs a supreme administrator, as in TypeScript, and so does a package that calls the store in a resolver. The processors of packages can always use it.
+- A metric gets the Pascal case of the name that a package writes, by the rule of TypeScript. A query for `OpenTasks` finds the rows of `open_tasks`, and a query for `open_tasks` finds nothing. The conversion below gives existing rows these names, too. So change a query that uses another spelling.
 - The store of a server that had analytics before is [converted at the first start](#storage-growth-and-cleanup).
 
 ### Additional services

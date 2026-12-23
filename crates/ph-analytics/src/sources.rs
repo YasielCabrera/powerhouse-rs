@@ -192,7 +192,8 @@ impl Analytics {
         while let Some((entries, next)) = page {
             for entry in entries {
                 let mut wanted = vec![];
-                for row in serde_json::from_value::<Vec<Series>>(entry.data.clone())? {
+                for mut row in serde_json::from_value::<Vec<Series>>(entry.data.clone())? {
+                    row.name_metric();
                     if need.wants(&row)? {
                         wanted.push(row);
                     }

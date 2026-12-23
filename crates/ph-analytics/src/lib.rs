@@ -86,6 +86,14 @@ impl Series {
         self.unit = Some(unit.into());
         self
     }
+    /// The name under which a query finds a metric. TypeScript stores the
+    /// Pascal case of the name that a package writes, and queries by that.
+    pub(crate) fn name_metric(&mut self) {
+        let name = ph_sdk::model::pascal_case(&self.metric);
+        if !name.is_empty() {
+            self.metric = name;
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.source.is_empty() && self.source.len() <= 1024,
