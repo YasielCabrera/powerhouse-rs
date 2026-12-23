@@ -1,8 +1,11 @@
 //! Compares the rules of the engine with TypeScript. The record comes from
 //! `interop/workflow-rules.mjs`.
 use crate::{
-    Failure, Outcome, Result, Step, Value, conditions, json, manual, template::step_input,
+    Builder, Failure, Outcome, Result, Step, StepStatus, Value, Workflow, conditions, json, manual,
+    template::step_input,
 };
+use ph_store::MemoryStore;
+use std::sync::Arc;
 
 fn record() -> Value {
     serde_json::from_str(include_str!("../../../interop/workflow-rules.json")).unwrap()
@@ -100,4 +103,53 @@ fn a_manual_trigger_takes_the_payloads_of_typescript() {
         };
         assert!(same(&found, &case[2]), "{case}\nfound {found}");
     }
+}
+
+fn workflow(definition: &Value) -> Workflow {
+    serde_json::from_value(json!({"id":"flow","definition":definition})).unwrap()
+}
+
+#[tokio::test]
+async fn a_workflow_runs_as_in_typescript() -> Result<()> {
+    for case in record()["flows"].as_array().unwrap() {
+        let engine = Builder::new(Arc::new(MemoryStore::default()))
+            .workflow(workflow(&case["definition"]))?
+            .build()?;
+        let run = engine.run("flow", "one", case["payload"].clone()).await?;
+        let mut steps = json!({});
+        for step in &run.steps {
+            // TypeScript does not report a step on a branch that was not taken.
+            if step.status == StepStatus::Skipped && step.port.is_none() {
+                continue;
+            }
+            let mut shown = json!({"status":step.status});
+            // TypeScript leaves out that a step that failed takes "error".
+            let port = step.port.as_deref().filter(|port| *port != "error");
+            for (name, value) in [
+                ("port", json!(port)),
+                ("input", step.input.clone()),
+                ("output", step.output.clone()),
+                ("error", json!(step.error)),
+                ("errorName", json!(step.error_name)),
+            ] {
+                if !value.is_null() {
+                    shown[name] = value;
+                }
+            }
+            steps[&step.path] = shown;
+        }
+        let found = json!({"status":run.status,"steps":steps});
+        let mut expected = case["result"].clone();
+        for step in expected["steps"].as_object_mut().unwrap().values_mut() {
+            step.as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+        }
+        assert!(
+            same(&found, &expected),
+            "{}\nfound    {found}\nexpected {expected}",
+            case["name"]
+        );
+    }
+    Ok(())
 }

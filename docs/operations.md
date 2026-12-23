@@ -1472,7 +1472,18 @@ A date with a time but without a time zone, such as `2026-03-29T09:00:00`, is a 
 
 A manual trigger can declare the inputs of its payload in `config.inputs`, in a document and in the settings. The server then checks each payload of `fire` and `fireWorkflow`. It changes a value to the declared type, for example the text `"5"` to the number 5, and adds the defaults. If a required input is missing or a value does not fit, it answers with an error that names every wrong input, and stores no run. A rerun takes the stored payload as it is.
 
-A run that started before the upgrade goes on with these rules. A condition can therefore have another result than before.
+A step can read the steps that ran before it:
+
+| The other step | `{{steps.other.output}}` | `{{steps.other.error}}` |
+| --- | --- | --- |
+| Succeeded | Its output | Fails with `UnresolvedReferenceError` |
+| Failed | Fails with `UnresolvedReferenceError` | The error text |
+| Is on a branch that was not taken | Fails with `UnresolvedReferenceError` | Fails with `UnresolvedReferenceError` |
+| Has `skip` | `null` | Fails with `UnresolvedReferenceError` |
+
+To accept a missing value, give another one with `{{steps.other.output || "none"}}`, or write `{{steps.other.output?}}` for `null`.
+
+A run that started before the upgrade goes on with these rules. A condition or a missing value can therefore have another result than before.
 
 ### Workflow limits and addresses
 
