@@ -47,3 +47,26 @@ fn number(n: &serde_json::Number) -> String {
     let double = n.as_f64().unwrap_or(f64::NAN);
     serde_json_canonicalizer::to_string(&double).unwrap_or_else(|_| n.to_string())
 }
+/// `Number(text)` for a text that is not blank, or `None` for `NaN`.
+pub(crate) fn to_number(text: &str) -> Option<f64> {
+    let text = trim(text);
+    let radix = |digits: &str, radix| {
+        let digit = |c: char| Some(f64::from(c.to_digit(radix)?));
+        let mut digits = digits.chars();
+        let first = digit(digits.next()?)?;
+        digits.try_fold(first, |n, c| Some(n * f64::from(radix) + digit(c)?))
+    };
+    match text.get(..2) {
+        Some("0x" | "0X") => return radix(&text[2..], 16),
+        Some("0o" | "0O") => return radix(&text[2..], 8),
+        Some("0b" | "0B") => return radix(&text[2..], 2),
+        _ => {}
+    }
+    if text.trim_start_matches(['+', '-']) == "Infinity" && text.len() <= 9 {
+        let sign = if text.starts_with('-') { -1. } else { 1. };
+        return Some(sign * f64::INFINITY);
+    }
+    // Rust also reads names such as `inf`.
+    let digits = |c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E');
+    text.parse().ok().filter(|_| text.chars().all(digits))
+}
