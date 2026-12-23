@@ -45,6 +45,13 @@ fn message(panic: &(dyn std::any::Any + Send)) -> String {
     ph_wire::redact(text.unwrap_or("no message"))
 }
 
+/// A delay between half of `millis` and all of it, as in TypeScript. Peers that
+/// lost the same server do not come back to it together.
+fn spread(millis: u64, random: u128) -> Duration {
+    let half = millis / 2;
+    Duration::from_millis(half + (random % u128::from(millis - half + 1)) as u64)
+}
+
 /// Jobs are independently restartable. A worker panic is isolated from
 /// HTTP and sibling processors. Draining cancels work before the DB closes.
 #[derive(Default)]
@@ -100,7 +107,7 @@ impl Supervisor {
                 if started.elapsed() > Duration::from_secs(60) {
                     failures = 0;
                 }
-                let backoff = Duration::from_millis(100_u64 << failures.min(8));
+                let backoff = spread(100 << failures.min(8), uuid::Uuid::new_v4().as_u128());
                 failures = failures.saturating_add(1);
                 tracing::warn!(
                     task = task.name(),
@@ -172,5 +179,19 @@ impl Drop for Supervisor {
             worker.stop.cancel();
             worker.handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_waits_between_half_of_the_delay_and_all_of_it() {
+        let waits: std::collections::BTreeSet<_> =
+            (0..1000).map(|random| spread(400, random)).collect();
+        assert_eq!(waits.first(), Some(&Duration::from_millis(200)));
+        assert_eq!(waits.last(), Some(&Duration::from_millis(400)));
+        assert_eq!(waits.len(), 201);
     }
 }

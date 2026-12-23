@@ -3,6 +3,9 @@ use ph_sync::{Remote, Role, Transport};
 use ph_sync_graphql::Graphql;
 use std::time::Duration;
 
+/// The longest time for one exchange, unless one request can take longer.
+const EXCHANGE: Duration = Duration::from_secs(20);
+
 pub(crate) fn remote(config: &Value) -> Result<Remote> {
     let id = text(&config["id"])?;
     let collection = config["collectionId"]
@@ -108,7 +111,13 @@ impl Service {
             }
             "register" | "greet" | "exchange" => {
                 let target = remote(config)?;
-                let mut peer = Graphql::new(text(&config["url"])?)?;
+                let url = text(&config["url"])?;
+                let wait = config["parameters"]["requestTimeoutMs"].as_u64();
+                let wait = wait.map(Duration::from_millis);
+                let mut peer = match wait {
+                    Some(wait) => Graphql::with_timeout(url, wait)?,
+                    None => Graphql::new(url)?,
+                };
                 if let Some(auth) = args[1].as_str() {
                     let auth = auth.to_owned();
                     peer = peer.authenticated(move || Ok(auth.clone()));
@@ -119,7 +128,7 @@ impl Service {
                     self.sync.greet(&target, &peer).await?;
                     Value::Null
                 } else {
-                    let limit = Duration::from_secs(20);
+                    let limit = EXCHANGE.max(wait.unwrap_or_default());
                     if args[2] == true {
                         json!(self.sync.sync_after_restore(&target, &peer, limit).await?)
                     } else {

@@ -1,6 +1,11 @@
 import { LocalPorts } from "./ports.mjs";
 import { Transfers } from "./replication.mjs";
 import { requireAdmin } from "./access.mjs";
+import {
+  remoteOptions,
+  remoteParameters,
+  retryDelay,
+} from "./remote-options.mjs";
 const empty = () => ({
   state: "connecting",
   failureCount: 0,
@@ -29,6 +34,8 @@ const statusEvent = (documentId, status) => ({
   eventType: 90001,
   event: { documentId, status },
 });
+const ANY = Symbol("any document");
+const manual = (entry) => entry.options?.pollBehavior === "manual";
 const parseCollection = (key) => {
   const match = /^drive\.(.+)\.([^.]+)$/.exec(key);
   if (!match) throw new Error("Invalid collection");
@@ -41,9 +48,12 @@ export class Network {
     this.entries = new Map();
     this.active = new Map();
     this.queued = new Set();
+    // When the next exchange of a remote starts, and why.
+    this.plans = new WeakMap();
     this.retiring = new WeakSet();
     this.reopened = new WeakSet();
     this.statuses = new Map();
+    this.touched = new Set();
     this.ports = new LocalPorts(this);
     this.files = new Transfers(this);
   }
@@ -65,34 +75,95 @@ export class Network {
     this.ports.resume();
     this.opened = true;
     this.track();
-    if (this.timer || this.host.locked || this.host.options.autoSync === false)
+    if (
+      this.running ||
+      this.host.locked ||
+      this.host.options.autoSync === false
+    )
       return;
-    this.timer = setInterval(
-      () => this.refresh(),
-      this.host.options.interval ?? 3000,
-    );
+    this.running = true;
     // A newly opened profile may have gone offline before the previous
     // poll. Resume immediately, even if the browser throttles its timers.
     this.refresh();
   }
+  get interval() {
+    return this.host.options.interval ?? 3000;
+  }
+  // A manual remote has no next poll.
+  pause(entry) {
+    if (!manual(entry))
+      return entry.parameters?.pollIntervalMs ?? this.interval;
+  }
+  // How long an edit waits for the ones that follow it.
+  soon(entry) {
+    return Math.min(this.interval, this.pause(entry) ?? Infinity);
+  }
+  plan(entry) {
+    let plan = this.plans.get(entry);
+    if (!plan) {
+      plan = { failures: 0, due: Infinity };
+      this.plans.set(entry, plan);
+    }
+    return plan;
+  }
+  // Starts the next exchange after this time, or never without one.
+  later(entry, delay) {
+    const plan = this.plan(entry);
+    clearTimeout(plan.timer);
+    plan.due = Infinity;
+    if (!this.running || delay === undefined) return;
+    const wait = Math.max(50, delay);
+    plan.due = performance.now() + wait;
+    plan.timer = setTimeout(() => this.poll(entry), wait);
+  }
+  poll(entry) {
+    if (this.entries.get(entry.name) !== entry) return;
+    // The exchange plans again when it ends. It can also fail to start.
+    this.later(entry, this.pause(entry));
+    if (this.host.locked || this.host.closed || this.host.updating) return;
+    if (!this.retiring.has(entry)) this.exchange(entry).catch(() => {});
+  }
+  // The browser is online again, or the network just started.
   refresh() {
-    if (
-      !this.timer ||
-      this.host.locked ||
-      this.host.closed ||
-      this.host.updating
-    )
-      return;
+    if (!this.running) return;
     for (const entry of this.entries.values()) {
-      if (entry.local || this.retiring.has(entry)) continue;
-      this.exchange(entry).catch(() => {});
+      if (entry.local) continue;
+      this.plan(entry).failures = 0;
+      if (!manual(entry)) this.poll(entry);
+    }
+    this.edited();
+  }
+  // This document changed, maybe through an edit that a remote must get. Without
+  // an ID, any document can have such an edit.
+  edited(documentId = ANY) {
+    this.touched.add(documentId);
+    this.track();
+  }
+  // An edit does not wait for the next poll of a manual or slow remote, nor for
+  // the end of a retry delay. An old edit is no reason to start a delay again.
+  async hasten(touched) {
+    const waits = ([id, status]) =>
+      touched.has(ANY)
+        ? status.startsWith("OUTGOING")
+        : touched.has(id) && !["SYNCED", "INCOMING"].includes(status);
+    for (const entry of this.entries.values()) {
+      const plan = this.plan(entry);
+      const soon = performance.now() + this.interval;
+      if (!this.running || entry.local || plan.due <= soon) continue;
+      const found = await this.host.call("network", "sync.statuses", [
+        [entry.id],
+      ]);
+      if (!Object.entries(found).some(waits)) continue;
+      Object.assign(plan, { failures: 0, waiting: true });
+      if (this.entries.get(entry.name) === entry)
+        this.later(entry, this.soon(entry));
     }
   }
   async stop() {
     this.ports.suspend();
     this.files.stop();
-    clearInterval(this.timer);
-    this.timer = null;
+    this.running = false;
+    for (const entry of this.entries.values()) this.later(entry);
     await Promise.allSettled(this.active.values());
     await this.files.settled();
   }
@@ -145,6 +216,11 @@ export class Network {
           this.statuses.delete(documentId);
           host.broadcast(statusEvent(documentId, "SYNCED"));
         }
+        if (this.touched.size) {
+          const { touched } = this;
+          this.touched = new Set();
+          await this.hasten(touched);
+        }
       } catch (error) {
         // The next exchange checks again.
         if (!host.updating && !host.closed)
@@ -164,13 +240,13 @@ export class Network {
   list() {
     return Array.from(
       this.entries.values(),
-      ({ state, collectionId, url, local, ...meta }) => ({
+      ({ state, collectionId, url, local, parameters, ...meta }) => ({
         meta: {
           ...meta,
           collectionId: parseCollection(collectionId),
           channelConfig: local
             ? { type: "local", parameters: { ...local } }
-            : { type: "gql", parameters: { url } },
+            : { type: "gql", parameters: { url, ...parameters } },
         },
         connectionState: state,
       }),
@@ -260,8 +336,9 @@ export class Network {
     return token;
   }
   begin(entry) {
-    if (this.host.options.autoSync !== false)
-      this.exchange(entry).catch(() => {});
+    if (this.host.options.autoSync === false) return;
+    if (manual(entry)) this.edited();
+    else this.exchange(entry).catch(() => {});
   }
   // Reports the refusal of a new remote to its caller, and drops the remote. A
   // server that is away keeps it, and does not hold up the caller for long.
@@ -302,6 +379,9 @@ export class Network {
     const run = async () => {
       this.queued.delete(operation);
       const state = entry.state;
+      const plan = this.plan(entry);
+      const { waiting } = plan;
+      plan.waiting = false;
       state.receivingPages = true;
       try {
         const token = await this.credential(entry, check);
@@ -322,6 +402,11 @@ export class Network {
           failureCount: 0,
           requiresAuth: false,
         });
+        plan.failures = 0;
+        plan.waiting ||= first && waiting;
+        // The greeting of a slow server can end after `welcome`.
+        const next = first && !manual(entry) ? 0 : this.pause(entry);
+        this.later(entry, plan.waiting ? this.soon(entry) : next);
         return result;
       } catch (error) {
         Object.assign(state, {
@@ -330,6 +415,14 @@ export class Network {
           failureCount: state.failureCount + 1,
           requiresAuth: needsAccount(error),
         });
+        plan.failures++;
+        plan.waiting ||= waiting;
+        this.later(
+          entry,
+          manual(entry) && !plan.waiting
+            ? undefined
+            : retryDelay(plan.failures, entry.parameters),
+        );
         throw error;
       } finally {
         state.receivingPages = false;
@@ -380,7 +473,9 @@ export class Network {
           )
         )
           throw new Error("Duplicate remote");
-        const url = new URL(config.parameters.url);
+        const { url: address, ...settings } = config.parameters;
+        const parameters = remoteParameters(settings);
+        const url = new URL(address);
         if (url.username || url.password || url.search || url.hash)
           throw new Error("Remote URLs cannot carry secrets");
         await this.permit(url);
@@ -393,7 +488,8 @@ export class Network {
           collectionId,
           url: url.href,
           filter: filter ?? { branch, scope: [], documentId: [] },
-          options: options ?? {},
+          options: remoteOptions(options),
+          parameters,
           state: empty(),
           ...(this.host.wallet && this.host.user
             ? { boundAddress: this.host.user.address }
@@ -420,6 +516,7 @@ export class Network {
           await this.files.cancel(entry);
           await call("remove", [entry.id]);
           this.entries.delete(entry.name);
+          this.later(entry);
           return await this.save();
         } finally {
           this.retiring.delete(entry);

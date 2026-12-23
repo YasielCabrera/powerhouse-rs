@@ -495,7 +495,8 @@ export class ReactorHost {
       this.processors.update(event);
       for (const client of this.clients) client.update(event);
       if (event.type === "CREATED") this.arrived(event.key);
-      if (event.type !== "JOB") this.network.track();
+      if (event.type !== "JOB")
+        this.network.edited(event.key?.documentId ?? event.id);
     });
   }
   // The list of a drive leaves out a file until its document is here, and a page
