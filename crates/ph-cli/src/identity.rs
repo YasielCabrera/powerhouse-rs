@@ -23,8 +23,11 @@ pub enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Unlock a desktop keystore and issue an app-specific delegation.
+    /// Unlock a wallet keystore and issue an app-specific delegation.
     Login {
+        /// A Web3 V3 keystore with the cipher aes-128-ctr. Its key derivation
+        /// is scrypt (n up to 262144, r 8, p 1) or pbkdf2 (hmac-sha256, c up
+        /// to 10000000). The default is the wallet of `identity create`.
         #[arg(long)]
         wallet: Option<PathBuf>,
         #[arg(long, default_value_t = 365)]
