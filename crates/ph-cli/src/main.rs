@@ -439,6 +439,7 @@ impl Options {
         match &self.command {
             Command::Run(run) => Some(run.project()),
             Command::Dev(dev) => Some(dev.project()),
+            Command::Host(host) => host.folder(),
             _ if self.command.acts_on_server() => Some(Path::new(".")),
             _ => self
                 .shared

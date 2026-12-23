@@ -83,8 +83,11 @@ fn anonymous(command: Command) -> u16 {
 }
 
 fn export(folder: &Path) -> String {
+    export_with(folder, |_| {})
+}
+fn export_with(folder: &Path, change: impl FnOnce(&mut Value)) -> String {
     let path = folder.join("host.json");
-    let host = json!({
+    let mut export = json!({
         "format": "ph-host-export",
         "version": 1,
         "project": {"name": "team", "root": "/project"},
@@ -103,8 +106,23 @@ fn export(folder: &Path) -> String {
         },
         "members": {}
     });
-    fs::write(&path, host.to_string()).unwrap();
+    change(&mut export["host"]);
+    fs::write(&path, export.to_string()).unwrap();
     path.to_str().unwrap().to_owned()
+}
+/// What a command prints and its messages. The first is empty after an error.
+fn outcome(mut command: Command) -> (String, String) {
+    let output = command.output().unwrap();
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.success(),
+        !output.stdout.is_empty(),
+        "{message}"
+    );
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        message,
+    )
 }
 
 #[test]
@@ -190,6 +208,177 @@ fn an_imported_host_leaves_the_access_policy_to_the_project() {
     .unwrap();
     let args = ["--memory", "serve", "--port", "0"];
     assert_eq!(anonymous(command(folder.path(), &args)), 401);
+}
+
+const CREATE: &str =
+    r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;
+const ADMIN: &str = "0x1111111111111111111111111111111111111111";
+
+#[test]
+fn a_host_file_decides_who_can_write() {
+    let folder = tempfile::tempdir().unwrap();
+    let open = export(folder.path());
+    let run = |host: &str| {
+        let args = ["--memory", "run", host, "--port", "0"];
+        command(folder.path(), &args)
+    };
+    let answer = Server::start(run(&open)).ask(None, CREATE);
+    assert!(!answer.contains("errors"), "{answer}");
+    let host = export_with(folder.path(), |host| {
+        let auth = json!({"enabled": true, "admins": [ADMIN]});
+        host["config"]["switchboard"]["auth"] = auth;
+    });
+    let answer = Server::start(run(&host)).ask(None, CREATE);
+    assert!(answer.contains("errors"), "{answer}");
+
+    // The settings of an import protect the server without the host file.
+    let args = ["host", "import", &host, "-o", "deployment"];
+    outcome(command(folder.path(), &args));
+    let path = "deployment/switchboard.json";
+    let settings = fs::read(folder.path().join(path)).unwrap();
+    let settings: Value = serde_json::from_slice(&settings).unwrap();
+    assert_eq!(
+        settings["authorization"],
+        json!({"policy": "ADMIN_ONLY", "admins": [ADMIN]})
+    );
+    let mut serve = vec!["--memory", "--switchboard-config", path];
+    serve.extend(["serve", "--port", "0"]);
+    let answer = Server::start(command(folder.path(), &serve)).ask(None, CREATE);
+    assert!(answer.contains("errors"), "{answer}");
+}
+
+#[test]
+fn a_host_needs_a_sign_in_for_a_network_address() {
+    let folder = tempfile::tempdir().unwrap();
+    let check = |auth: Value, variables: &[(&str, &str)]| {
+        let host = export_with(folder.path(), |host| {
+            host["runner"]["host"] = "0.0.0.0".into();
+            host["config"]["switchboard"]["auth"] = auth;
+        });
+        let args = ["--memory", "run", &host, "--check"];
+        let mut command = command(folder.path(), &args);
+        command.envs(variables.iter().copied());
+        let inspected = outcome(self::command(folder.path(), &["host", "inspect", &host]));
+        (outcome(command), inspected)
+    };
+    let ((checked, error), (inspected, message)) = check(json!({}), &[]);
+    assert!(
+        checked.is_empty() && error.contains("AUTH_ENABLED"),
+        "{error}"
+    );
+    let setting = "config.switchboard.auth.enabled";
+    assert!(
+        inspected.is_empty() && message.contains(setting),
+        "{message}"
+    );
+    assert!(error.contains(setting) && !error.contains("PH_ALLOW_PUBLIC_OPEN"));
+    // This variable is for the server of an operator, not for a host file.
+    let allowed = [("PH_ALLOW_PUBLIC_OPEN", "true")];
+    let ((checked, error), _) = check(json!({}), &allowed);
+    assert!(
+        checked.is_empty() && error.contains("auth.enabled"),
+        "{error}"
+    );
+    let auth = json!({"enabled": true, "admins": [ADMIN]});
+    let ((checked, error), (inspected, _)) = check(auth, &[]);
+    assert!(!checked.is_empty(), "{error}");
+    assert!(inspected.contains("0.0.0.0"));
+    let ((checked, error), _) = check(json!({}), &[("AUTH_ENABLED", "true"), ("ADMINS", ADMIN)]);
+    assert!(!checked.is_empty(), "{error}");
+}
+
+#[test]
+fn a_host_reads_variables_and_never_prints_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let host = export_with(folder.path(), |host| {
+        host["profile"]["name"] = json!({"$env": "TEAM_NAME"});
+        host["reactor"]["drives"][0]["name"] = json!({"$env": "TEAM_NAME"});
+        host["config"]["switchboard"]["auth"]["admins"] = json!([{"$env": "TEAM_ADMIN"}]);
+    });
+    let host = host.as_str();
+    let inspect = || command(folder.path(), &["host", "inspect", host]);
+    let check = || command(folder.path(), &["--memory", "run", host, "--check"]);
+    for command in [inspect(), check()] {
+        let (_, error) = outcome(command);
+        assert!(
+            error.contains("missing declared host variable TEAM_"),
+            "{error}"
+        );
+        assert!(error.contains("--variables"), "{error}");
+    }
+    let listed = folder.path().join("variables.json");
+    fs::write(&listed, json!({"TEAM_ADMIN": "not-an-address"}).to_string()).unwrap();
+    for (mut command, named) in [(inspect(), true), (check(), false)] {
+        command
+            .env("TEAM_NAME", "hunter2-shell")
+            .env("TEAM_ADMIN", ADMIN);
+        let (text, error) = outcome(command);
+        assert!(!text.is_empty(), "{error}");
+        assert_eq!(text.contains("${TEAM_NAME}"), named, "{text}");
+        for value in ["hunter2-shell", ADMIN] {
+            assert!(
+                !text.contains(value) && !error.contains(value),
+                "{text}{error}"
+            );
+        }
+    }
+    // The project's `.env` is part of the environment, and the list wins.
+    let text = format!("TEAM_NAME=hunter2-file\nTEAM_ADMIN={ADMIN}\n");
+    fs::write(folder.path().join(".env"), text).unwrap();
+    for command in [inspect(), check()] {
+        let (text, error) = outcome(command);
+        assert!(!text.is_empty() && !text.contains("hunter2"), "{error}");
+    }
+    let mut command = check();
+    let (text, error) = outcome({
+        command.arg("--variables").arg(&listed);
+        command
+    });
+    assert!(
+        text.is_empty() && error.contains("administrator"),
+        "{error}"
+    );
+    assert!(!error.contains("not-an-address"), "{error}");
+    for (wrong, named) in [
+        (json!({"TEAM_NAME": 123_456}), "TEAM_NAME"),
+        (json!("hunter2"), "object"),
+    ] {
+        fs::write(&listed, wrong.to_string()).unwrap();
+        let mut command = inspect();
+        command.arg("--variables").arg(&listed);
+        let (_, error) = outcome(command);
+        assert!(error.contains(named), "{error}");
+        assert!(!error.contains("123456") && !error.contains("hunter2"));
+    }
+    // An address has the slug in another form, and the start prints it too.
+    let host = export_with(folder.path(), |host| {
+        host["reactor"]["drives"][0]["slug"] = json!({"$env": "SLUG"});
+    });
+    let run = ["--memory", "run", &host, "--port", "0"];
+    for slug in ["hunter2 team", "hunter2"] {
+        let (text, error) = outcome({
+            let mut inspect = self::command(folder.path(), &["host", "inspect", &host]);
+            inspect.env("SLUG", slug);
+            inspect
+        });
+        assert!(text.contains("${SLUG}"), "{error}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    let mut start = self::command(folder.path(), &run);
+    let mut start = start
+        .env("SLUG", "hunter2")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut output = BufReader::new(start.stdout.take().unwrap());
+    output.read_line(&mut line).unwrap();
+    let _ = start.kill();
+    let _ = start.wait();
+    assert!(
+        line.contains("${SLUG}") && !line.contains("hunter2"),
+        "{line}"
+    );
 }
 
 #[test]

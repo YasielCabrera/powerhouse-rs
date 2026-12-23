@@ -25,6 +25,7 @@ pub use ph_attachments::{self as attachments, TransferMode};
 use ph_identity::IssuedCredentials;
 pub use ph_identity::{AppKey, Claims, Credentials};
 pub use ph_packages::{ModelLimits, PackageLimits};
+pub use ph_reactor::keyframes::Settings as KeyframeSettings;
 pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
 pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
 pub use ph_store::{Snapshot, Store};

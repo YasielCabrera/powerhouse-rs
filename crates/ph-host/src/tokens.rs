@@ -2,16 +2,90 @@
 //! an export cannot copy arbitrary environment variables into a public app.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 #[derive(Default)]
 pub struct Sources {
     pub project_root: String,
     pub user_data: String,
-    /// Only values explicitly supplied by the embedding host are available.
+    /// Values that the operator lists. They win over the environment.
     pub env: BTreeMap<String, String>,
+    /// The environment. Without it only the listed values are available.
+    pub shell: Option<fn(&str) -> Option<String>>,
+    /// The values that the tokens of this host used.
+    pub hidden: Hidden,
     /// Producer folder and member key → actual output document.
     pub outputs: BTreeMap<(String, String), Value>,
+}
+
+/// Values of variables, to keep them out of messages. A value can be a secret,
+/// so an output shows the name of its variable instead.
+#[derive(Clone, Default)]
+pub struct Hidden(Arc<Mutex<BTreeMap<String, String>>>);
+impl Hidden {
+    /// Shorter values, such as `1`, also occur by accident inside other text.
+    const SHORT: usize = 4;
+
+    fn add(&self, value: &str, shown: String) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if value.is_empty() {
+            return;
+        }
+        // The slug of a drive has this form in an address.
+        let mut link = url::Url::parse("http://localhost/").expect("a constant address");
+        if let Ok(mut path) = link.path_segments_mut() {
+            path.pop_if_empty().push(value);
+        }
+        all.insert(
+            link.path().trim_start_matches('/').to_owned(),
+            shown.clone(),
+        );
+        all.insert(value.to_owned(), shown);
+    }
+    /// The variables behind the values.
+    pub(crate) fn names(&self) -> BTreeSet<String> {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let names = all.values().filter_map(|shown| {
+            let name = shown.strip_prefix("${")?.strip_suffix('}')?;
+            (!name.contains(['$', '{', '}'])).then(|| name.to_owned())
+        });
+        names.collect()
+    }
+    pub fn text(&self, text: &str) -> String {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shown) = all.get(text) {
+            return shown.clone();
+        }
+        let mut values: Vec<_> = all.iter().filter(|(v, _)| v.len() >= Self::SHORT).collect();
+        // A value can be a part of another one.
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        values.iter().fold(text.to_owned(), |text, (value, shown)| {
+            text.replace(*value, shown)
+        })
+    }
+    pub fn json(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => self.text(text).into(),
+            Value::Array(items) => items.iter().map(|item| self.json(item)).collect(),
+            Value::Object(object) => object
+                .iter()
+                .map(|(key, value)| (self.text(key), self.json(value)))
+                .collect(),
+            _ => value.clone(),
+        }
+    }
+    pub fn error(&self, error: anyhow::Error) -> anyhow::Error {
+        let text = format!("{error:#}");
+        let shown = self.text(&text);
+        if shown == text {
+            error
+        } else {
+            anyhow::anyhow!(shown)
+        }
+    }
 }
 
 struct Frame {
@@ -49,6 +123,13 @@ impl Sources {
             remaining: 100_000,
         };
         resolver.render(input, 0)?.context("empty host expression")
+    }
+
+    fn variable(&self, name: &str) -> Option<String> {
+        let listed = self.env.get(name).cloned();
+        let value = listed.or_else(|| self.shell?(name))?;
+        self.hidden.add(&value, format!("${{{name}}}"));
+        Some(value)
     }
 
     /// A copy of a host without tokens.
@@ -112,14 +193,21 @@ impl Resolver<'_> {
                             (field(value, "name")?, true)
                         };
                         let v = match name {
-                            "projectRoot" => Some(&sources.project_root),
-                            "userData" => Some(&sources.user_data),
-                            _ => sources.env.get(name),
+                            "projectRoot" => Some(sources.project_root.clone()),
+                            "userData" => Some(sources.user_data.clone()),
+                            _ => sources.variable(name),
                         };
                         if optional && v.is_none() {
                             return Ok(None);
                         }
-                        json!(v.with_context(|| format!("missing declared host variable {name}"))?)
+                        json!(v.with_context(|| {
+                            let shell = if sources.shell.is_some() {
+                                "Set it in the environment, or add"
+                            } else {
+                                "Add"
+                            };
+                            format!("missing declared host variable {name}. {shell} it to the JSON file of --variables")
+                        })?)
                     }
                     "$output" => {
                         let host = field(value, "host")?;
@@ -142,16 +230,26 @@ impl Resolver<'_> {
                     }
                     "$concat" => {
                         let mut text = String::new();
+                        let mut shown = String::new();
                         for item in value.as_array().context("expected $concat list")? {
                             match self
                                 .render(item, next)?
                                 .context("absent $concat component")?
                             {
-                                Value::String(s) => text.push_str(&s),
-                                Value::Number(n) => text.push_str(&n.to_string()),
+                                Value::String(s) => {
+                                    text.push_str(&s);
+                                    shown.push_str(&sources.hidden.text(&s));
+                                }
+                                Value::Number(n) => {
+                                    text.push_str(&n.to_string());
+                                    shown.push_str(&n.to_string());
+                                }
                                 _ => bail!("$concat components must be strings or numbers"),
                             }
                             ensure!(text.len() <= 1_048_576, "host expression too long");
+                        }
+                        if shown != text {
+                            sources.hidden.add(&text, shown);
                         }
                         Value::String(text)
                     }

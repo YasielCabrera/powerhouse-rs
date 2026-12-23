@@ -270,7 +270,16 @@ impl Build {
             !self.run.check && (self.run.port.is_none() || self.tauri),
             "--port needs --tauri for packaging. Use ph-rs dev --check for launch checks"
         );
-        let (export, deployment) = self.run.load()?;
+        let (export, deployment, hidden) = self.run.load()?;
+        let built = self.package(options, export, deployment);
+        built.map_err(|error| hidden.error(error))
+    }
+    fn package(
+        &self,
+        options: &crate::Options,
+        export: Export,
+        mut deployment: Deployment,
+    ) -> Result<Value> {
         let mut platform = self.platform.clone();
         let root = self.run.control.root()?;
         let meta = Metadata::read(&root, &export, self.app_json.as_deref(), self.tauri)?;
@@ -323,7 +332,9 @@ impl Build {
             .switchboard
             .as_ref()
             .map(|server| -> Result<_> {
-                let settings = super::super::config(server, &[])?.desktop_distribution()?;
+                let (settings, notices) = super::super::settled(server, &[])?;
+                deployment.notices.extend(notices);
+                let settings = settings.desktop_distribution()?;
                 let path = work.path().join("services.json");
                 save(&path, &serde_json::to_value(&settings)?)?;
                 Ok(path)

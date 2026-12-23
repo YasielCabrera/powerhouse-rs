@@ -3,6 +3,8 @@ use ph_runtime::{Renown, RenownSource};
 use settings::{Kind, Reactor, StorageKind, SwitchboardConfig, SwitchboardRunner};
 use std::net::{IpAddr, Ipv4Addr};
 
+const MCP: &str = "@powerhousedao/switchboard/plugins/mcp";
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Server {
@@ -15,6 +17,11 @@ pub struct Server {
     /// file sets them. A variable of the shell still wins.
     #[serde(skip)]
     pub own_variables: Vec<&'static str>,
+    /// The settings of `config.switchboard`, by the variables that set the
+    /// same things. Read them with [`Server::variable`].
+    pub environment: layer::Variables,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<Value>,
     pub port: u16,
     pub host: IpAddr,
     pub mcp: bool,
@@ -60,16 +67,26 @@ impl Server {
                 node.network_id = network.clone();
             }
         }
+        // The host names a place for its documents.
+        let mut stored = false;
         if let Some(backends) = &reactor.backends {
             ensure!(
                 backends.len() <= 1,
-                "a native Switchboard uses one writer backend per process"
+                "{}: reactor.backends has {} backends, and a Rust server has one. Keep one, and run another server for the documents of the other",
+                host.label,
+                backends.len()
             );
             for (name, backend) in backends {
-                ensure!(
-                    backend.kind == Some(Kind::InProcess),
-                    "Switchboard requires an in-process backend"
-                );
+                let at = format!("{}: reactor.backends.{name}", host.label);
+                match backend.kind {
+                    Some(Kind::Worker) => bail!(
+                        "{at}.kind must be in-process. A Rust server runs its workers in one process. Set their number with REACTOR_WORKERS or config.switchboard.workers.executor.count"
+                    ),
+                    Some(Kind::Remote) => bail!(
+                        "{at}.kind must be in-process. To follow another server, declare its drive in reactor.drives with remote.url"
+                    ),
+                    _ => {}
+                }
                 if let Some(storage) = &backend.storage {
                     match storage.kind {
                         Some(StorageKind::Memory) => {
@@ -82,20 +99,28 @@ impl Server {
                             }
                         }
                         Some(StorageKind::Path) => {
+                            stored = true;
                             if let Some(path) = &storage.data_dir {
                                 node.data_dir = Path::new(&sources.project_root).join(path);
                             }
                         }
                         Some(StorageKind::Postgres) => {
+                            ensure!(
+                                storage.url.is_none(),
+                                "{at}.storage.url can hold a password, so a Rust server does not read it. Remove it and set PH_REACTOR_DATABASE_URL in the environment"
+                            );
+                            stored = true;
                             node.postgres_env = Some("PH_REACTOR_DATABASE_URL".into());
                             notices.push("Set PH_REACTOR_DATABASE_URL before starting the server. No inline database credentials were exported.".into());
                         }
-                        _ => bail!("unsupported native storage"),
+                        _ => bail!(
+                            "{at}.storage.kind must be path, postgres or memory. Only a browser has idb"
+                        ),
                     }
                 }
                 ensure!(
                     backend.read_model.as_ref().is_none_or(|m| m.url.is_none()),
-                    "separate read-model databases require a custom projection"
+                    "{at}.readModel.url names a second database. A Rust server keeps the read model in the store of the backend, so remove this setting"
                 );
                 if let Some(packages) = &backend.packages
                     && (packages.dynamic == Some(true) || packages.specs.is_some())
@@ -137,7 +162,7 @@ impl Server {
             (
                 "runner.strictPort",
                 runner.strict_port == Some(false),
-                "A Rust server never moves to another port. Choose a free one with --port.",
+                STRICT,
             ),
             (
                 "runner.dev",
@@ -163,31 +188,60 @@ impl Server {
             }
         }
         let port = runner.port.unwrap_or(4001);
-        let address = match runner.host.as_deref() {
+        let layer = host.config.switchboard.clone().unwrap_or_default();
+        let binds = layer.server.as_ref().and_then(|s| s.host.as_ref());
+        let (key, binds) = match (&runner.host, binds) {
+            (Some(host), _) => ("runner.host", Some(host)),
+            (None, host) => ("config.switchboard.server.host", host),
+        };
+        // TypeScript listens on every interface by default. Here the author
+        // of the host asks for a network address.
+        let address = match binds.map(String::as_str) {
             None | Some("localhost") => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Some(ip) => ip.parse().ok().with_context(|| {
-                format!(
-                    "{}: runner.host must be an IP address or localhost",
-                    host.label
-                )
+                format!("{}: {key} must be an IP address or localhost", host.label)
             })?,
         };
-        // This projection includes only recognized settings. A foreign access
-        // policy must never accidentally become an open public service.
+        let environment = host.variables(notices)?;
+        if let Some(memory) = layer.storage.as_ref().and_then(|s| s.in_memory) {
+            ensure!(
+                if memory { !stored } else { !node.memory },
+                "{}: config.switchboard.storage.inMemory and the storage in reactor.backends disagree. Keep one of them",
+                host.label
+            );
+            node.memory |= memory;
+        }
+        let packages = layer.packages.unwrap_or_default();
+        if [packages.list, packages.registry_packages]
+            .iter()
+            .flatten()
+            .any(|list| !list.is_empty())
+        {
+            notices.push("Supply executable packages with approved local manifests. The host import does not fetch or activate packages.".into());
+        }
+        let features = layer.features.unwrap_or_default();
         ensure!(
-            address.is_loopback(),
-            "imported hosts require a loopback listener. Configure public access in Switchboard explicitly"
+            features.workflows.is_none() || reactor.workflows.is_none(),
+            "{}: config.switchboard.features.workflows is also set by reactor.workflows. Set it in one place",
+            host.label
         );
-        ensure!(
-            host.config
-                .switchboard
-                .as_ref()
-                .is_none_or(|layer| layer.is_empty()),
-            "custom Switchboard config requires an explicit native mapping"
-        );
-        let mut mcp = false;
+        let choice = reactor.workflows.or(features.workflows);
+        // With a plugin list, the presence of a plugin is the switch.
+        if features.mcp == Some(true)
+            && runner.plugins.is_some()
+            && !host
+                .plugins(runner.plugins.as_ref())?
+                .iter()
+                .any(|entry| entry.module == MCP)
+        {
+            notices.push(host.unused(
+                "config.switchboard.features.mcp",
+                "Add @powerhousedao/switchboard/plugins/mcp to runner.plugins.",
+            ));
+        }
+        let mut mcp = features.mcp == Some(true) && runner.plugins.is_none();
         let mut attachments = false;
-        let mut workflows = reactor.workflows == Some(true);
+        let mut workflows = choice == Some(true);
         let mut analytics = false;
         let mut ai = None;
         let mut external = vec![];
@@ -208,13 +262,13 @@ impl Server {
                     only(&[])?;
                     attachments = true;
                 }
-                "@powerhousedao/switchboard/plugins/mcp" => {
+                MCP => {
                     only(&[])?;
-                    mcp = true;
+                    mcp = features.mcp != Some(false);
                 }
                 "@powerhousedao/switchboard/plugins/privacy" => {
                     only(&[])?;
-                    notices.push("Privacy requires PH_PRIVACY_ENABLED, an authenticated administrator and a deployment secret in the server environment.".into());
+                    notices.push("Privacy requires PH_PRIVACY_ENABLED or config.switchboard.features.privacy.enabled, an authenticated administrator and PH_PRIVACY_DEPLOYMENT_SECRET in the server environment.".into());
                 }
                 "@powerhousedao/switchboard/plugins/ai" => {
                     only(&[
@@ -235,7 +289,7 @@ impl Server {
                 }
                 "@powerhousedao/switchboard/plugins/workflows" => {
                     only(&["drive"])?;
-                    workflows = reactor.workflows != Some(false);
+                    workflows = choice != Some(false);
                     let settings = &config["drive"];
                     if settings == false {
                         continue;
@@ -284,7 +338,13 @@ impl Server {
                 }
             }
         }
-        if mcp {
+        if !attachments && environment.contains_key("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS") {
+            notices.push(host.unused(
+                "config.switchboard.attachments.downloadTargetMaxTtlSeconds",
+                "Add @powerhousedao/switchboard/plugins/attachments to runner.plugins.",
+            ));
+        }
+        if mcp && address.is_loopback() {
             notices.push("The MCP tools can write, because this server listens on loopback. Set mcp.allowWrites to false for tools that only read.".into());
         }
         let resolved = node.resolve_drives()?;
@@ -301,6 +361,8 @@ impl Server {
             node,
             declared,
             own_variables: own_variables(reactor),
+            environment,
+            privacy: host.privacy(notices),
             port,
             host: address,
             mcp,
@@ -309,6 +371,32 @@ impl Server {
             ai,
             analytics,
             host_plugins: runner.plugins.as_ref().map(|_| external),
+        })
+    }
+
+    /// One variable of the server. The environment wins over the host file,
+    /// as in TypeScript, also when it uses another name for the same setting.
+    pub fn variable(
+        &self,
+        name: &str,
+        environment: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let others: &[&str] = match name {
+            "PUBLIC_URL" => &[
+                "PH_SWITCHBOARD_PUBLIC_URL",
+                "RENDER_EXTERNAL_URL",
+                "HEROKU_APP_DEFAULT_DOMAIN_NAME",
+            ],
+            "ADMINS" => &["PH_SWITCHBOARD_ADMINS"],
+            "AUTH_ENABLED" | "DOCUMENT_PERMISSIONS_ENABLED" => &["PH_SWITCHBOARD_AUTH_POLICY"],
+            "RENOWN_URL" | "SWITCHBOARD_URL" => &["PH_RENOWN_URL", "PH_RENOWN_SWITCHBOARD_URL"],
+            "CREDENTIAL_VERIFICATION_CACHE_TTL_MS" => &["PH_RENOWN_CACHE_TTL_MS"],
+            _ => &[],
+        };
+        environment(name).or_else(|| {
+            let replaced = others.iter().any(|name| environment(name).is_some());
+            let value = self.environment.get(name).filter(|_| !replaced);
+            value.cloned()
         })
     }
 
@@ -322,9 +410,13 @@ impl Server {
     /// server knows the final ID of a drive minted from signed genesis.
     pub fn outputs(&self) -> Value {
         let mut drives = json!({});
-        let mut endpoints = json!({"graphql":"${origin}/graphql"});
+        let prefix = self.environment.get("BASE_PATH");
+        let prefix = prefix.map_or("", |path| path.trim_end_matches('/'));
+        let base = format!("${{origin}}{prefix}");
+        let graphql = format!("{base}/graphql");
+        let mut endpoints = json!({"graphql": graphql});
         if self.mcp {
-            endpoints["mcp"] = json!("${origin}/mcp");
+            endpoints["mcp"] = json!(format!("{base}/mcp"));
         }
         for (alias, slug) in &self.declared {
             let Some(d) = self.node.drives.iter().find(|d| &d.slug == slug) else {
@@ -334,10 +426,10 @@ impl Server {
                 .remote
                 .as_ref()
                 .map(|r| r.url.clone())
-                .unwrap_or_else(|| format!("${{origin}}{}", Self::path(slug)));
+                .unwrap_or_else(|| format!("{base}{}", Self::path(slug)));
             drives[alias] = json!({"name":d.name,"slug":slug,"url":url});
         }
-        json!({"drives":drives,"port":self.port,"url":"${origin}","origin":"${origin}","endpoints":endpoints,"graphqlUrl":"${origin}/graphql"})
+        json!({"drives":drives,"port":self.port,"url":"${origin}","origin":"${origin}","endpoints":endpoints,"graphqlUrl":graphql})
     }
 
     /// Output compatible with the Switchboard runner's strict schema.

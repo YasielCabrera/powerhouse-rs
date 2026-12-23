@@ -21,6 +21,17 @@ pub(crate) fn protocol(host: &Connect) -> Result<Protocol> {
     .protocol()
 }
 
+/// A drive with a project hash is served as `<slug>-<8 hex digits>`.
+fn serves(declared: &str, served: &str) -> bool {
+    let hash = served
+        .strip_prefix(declared)
+        .map(|rest| rest.strip_prefix('-'));
+    served == declared
+        || hash.flatten().is_some_and(|hash| {
+            hash.len() == 8 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 /// Settings that this host leaves out of the site.
 fn unused(host: &Connect, compound: bool, mode: &str, notices: &mut Vec<String>) {
     let runner = &host.runner;
@@ -37,7 +48,52 @@ fn unused(host: &Connect, compound: bool, mode: &str, notices: &mut Vec<String>)
         .is_some_and(|proxy| !compound || proxy.target.as_deref() != Some("${origin}"));
     let site = "The site has only the packages that its build includes.";
     let shared = "The server of this host also serves its Connect. Use --port, or the port of the Switchboard member.";
+    for (name, backend) in host.reactor.backends.iter().flatten() {
+        if !matches!(backend.kind, Some(Kind::Worker | Kind::InProcess)) {
+            continue;
+        }
+        let storage = backend.storage.as_ref();
+        let found = backend.packages.as_ref();
+        let browser = "The browser keeps the documents of this backend in its own store.";
+        for (key, set, why) in [
+            (
+                "storage.dataDir",
+                storage.is_some_and(|s| s.data_dir.is_some()),
+                browser,
+            ),
+            (
+                "storage.url",
+                storage.is_some_and(|s| s.url.is_some()),
+                browser,
+            ),
+            ("readModel", backend.read_model.is_some(), browser),
+            (
+                "packages.specs",
+                found.is_some_and(|p| p.specs.is_some()),
+                site,
+            ),
+            (
+                "packages.dynamic",
+                found.is_some_and(|p| p.dynamic == Some(true)),
+                site,
+            ),
+            (
+                "packages.cdnUrl",
+                found.is_some_and(|p| p.cdn_url.is_some()),
+                site,
+            ),
+        ] {
+            if set {
+                notices.push(host.unused(&format!("reactor.backends.{name}.{key}"), why));
+            }
+        }
+    }
     for (key, set, why) in [
+        (
+            "reactor.workflows",
+            host.reactor.workflows == Some(true),
+            "A Rust site has no workflow screens. The Switchboard has a setting of its own.",
+        ),
         (
             "reactor.router",
             host.reactor.router.is_some() && mode == "worker",
@@ -128,6 +184,11 @@ pub(crate) fn project(
     let mut protocol = protocol(host)?;
     protocol.feature_flags = Some(protocol.resolve()?.into());
     connect["reactor"] = json!(protocol);
+    if let Some(shared) = reactor["renown"].as_object() {
+        let mut renown = shared.clone();
+        renown.extend(connect["renown"].as_object().cloned().unwrap_or_default());
+        connect["renown"] = json!(renown);
+    }
     let instance = host.config.instance.as_ref();
     let namespace = r
         .namespace
@@ -291,8 +352,10 @@ pub(crate) fn project(
         {
             let backend = &remote["name"];
             let slug = slug.to_owned();
-            known.insert(slug.clone());
-            if let Some(name) = placed.get(&slug)
+            let place = placed.iter().find(|(declared, _)| serves(declared, &slug));
+            known.extend(place.map(|(declared, _)| declared.clone()));
+            let place = place.map(|(_, name)| name);
+            if let Some(name) = place
                 && backend != name
                 && remotes.iter().any(|other| other["name"] == *name)
             {
@@ -303,7 +366,7 @@ pub(crate) fn project(
                 );
             }
             drive["backend"] = backend.clone();
-            if mode == "remote" || placed.get(&slug).is_some_and(|name| backend == name) {
+            if mode == "remote" || place.is_some_and(|name| backend == name) {
                 drive["sync"] = json!(false);
             }
         }
@@ -314,7 +377,10 @@ pub(crate) fn project(
         }
     }
     connect["drives"]["defaultDrives"] = json!(defaults);
-    connect["drives"]["preserveStrategy"] = json!("preserve-all");
+    let strategy = &mut connect["drives"]["preserveStrategy"];
+    if strategy.is_null() {
+        *strategy = json!("preserve-all");
+    }
     // The generated archive is self-contained. Any package additions go
     // through operator approval before they are included in this build.
     connect["packages"]["externalEnabled"] = json!(false);
