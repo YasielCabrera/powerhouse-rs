@@ -8,18 +8,6 @@ use sha2::{Digest, Sha256};
 const ENDPOINTS: &str = "switchboard.webhooks";
 const TOKENS: &str = "switchboard.webhook-tokens";
 const DELIVERIES: &str = "switchboard.webhook-deliveries";
-const REDACT: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-    "x-webhook-token",
-    "x-signature",
-    "x-hub-signature",
-    "x-hub-signature-256",
-    "stripe-signature",
-];
 
 fn required<'a>(input: &'a Value, k: &str) -> Result<&'a str> {
     input[k]
@@ -342,14 +330,13 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
     let Ok(raw) = to_bytes(stream, max_body).await else {
         return Ok(too_large());
     };
-    let mut extra = String::new();
+    let mut proof = None;
     let headers = &parts.headers;
     if let Some(v) = policy.get("verify")
         && v["scheme"] != "none"
     {
         let verifier: WebhookVerification = serde_json::from_value(v.clone())?;
-        extra = verifier.header().to_ascii_lowercase();
-        let mut credentials = headers.get_all(&extra).iter();
+        let mut credentials = headers.get_all(verifier.header()).iter();
         let candidate = credentials
             .next()
             .and_then(|v| v.to_str().ok())
@@ -363,11 +350,13 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
         {
             return Ok(StatusCode::UNAUTHORIZED.into_response());
         }
+        proof = Some(verifier.header().to_owned());
     }
     let query = params(uri.query().unwrap_or_default().as_bytes());
-    let mut sent = json!(*ph_api::Headers::with_credentials(headers));
+    let mut sent = (*ph_api::Headers::with_credentials(headers)).clone();
+    let given = json!(sent);
     let body = parse_body(&raw, headers);
-    let read = |spec: &Value| field(spec, &query, &sent, body.as_ref().unwrap_or(&Value::Null));
+    let read = |spec: &Value| field(spec, &query, &given, body.as_ref().unwrap_or(&Value::Null));
     if let Some(challenge) = read(&policy["challengeField"]) {
         return Ok(challenge.into_response());
     }
@@ -379,13 +368,7 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
             return Ok(StatusCode::OK.into_response());
         }
     }
-    if let Some(values) = sent.as_object_mut() {
-        for (k, v) in values {
-            if REDACT.contains(&k.as_str()) || *k == extra {
-                *v = json!("[redacted]")
-            }
-        }
-    }
+    ph_workflow::redact_headers(&mut sent, proof.as_deref());
     let mut input = json!({"key":key,"method":verb,"path":uri.path(),"queryParams":query,"headers":sent,"raw":STANDARD.encode(&raw)});
     if let Some(v) = body {
         input["body"] = v;

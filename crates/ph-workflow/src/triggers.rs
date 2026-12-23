@@ -1,4 +1,4 @@
-use crate::{CORE, Engine, Result, Trigger, Value, digest, json};
+use crate::{CORE, Engine, Result, Run, Trigger, Value, digest, json};
 use anyhow::{Context, bail, ensure};
 use axum::{
     Json, Router,
@@ -13,7 +13,7 @@ use chrono_tz::Tz;
 use croner::Cron;
 use ph_store::Commit;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 pub(crate) const SCHEDULES: &str = "workflow.schedules";
 
@@ -319,8 +319,10 @@ struct Webhook {
 
     response_status: Option<u16>,
     response_mode: Option<String>,
-    dedupe_field: Option<Value>,
-    challenge_field: Option<Value>,
+    #[serde(default)]
+    dedupe_field: Value,
+    #[serde(default)]
+    challenge_field: Value,
     dedupe_ttl_seconds: Option<u64>,
 }
 impl Webhook {
@@ -332,6 +334,8 @@ impl Webhook {
             h.verification.validate()?;
         }
         ensure!(h.dedupe_ttl_seconds != Some(0), "invalid webhook interval");
+        h.dedupe()?;
+        h.challenge()?;
         ensure!(
             h.response_mode
                 .as_deref()
@@ -340,6 +344,13 @@ impl Webhook {
             "invalid webhook response"
         );
         Ok(h)
+    }
+    /// Which event a delivery reports.
+    fn dedupe(&self) -> Result<Option<Field>> {
+        Field::parse(&self.dedupe_field)
+    }
+    fn challenge(&self) -> Result<Option<Field>> {
+        Field::parse(&self.challenge_field)
     }
     /// Nothing is signed. Knowing the address is the only proof.
     fn open(&self) -> bool {
@@ -355,6 +366,23 @@ impl Webhook {
 
 const ADDRESSES: &str = "workflow.webhooks";
 impl Engine {
+    /// Start a run for a delivery. None if the same event came within `ttl`.
+    async fn receive(
+        &self,
+        flow: &str,
+        event: Option<String>,
+        ttl: Duration,
+        payload: Value,
+    ) -> Result<Option<Run>> {
+        // Equal deliveries can be two events. Only the author knows the field
+        // that tells them apart.
+        let Some(event) = event else {
+            let delivery = format!("webhook/{}", uuid::Uuid::new_v4());
+            return self.fire(flow, &delivery, payload).await.map(Some);
+        };
+        let delivery = format!("webhook/{}", digest(&event)?);
+        self.fire_once(flow, &delivery, ttl, payload).await
+    }
     /// The path of a workflow's own webhook. A webhook that checks no
     /// signature gets a random part, which stays the same across restarts.
     pub(crate) async fn webhook_path(&self, flow: &str) -> Result<Option<String>> {
@@ -479,43 +507,29 @@ async fn receive(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let invalid = |_| StatusCode::SERVICE_UNAVAILABLE;
+    let mut sent = (*ph_api::Headers::with_credentials(&headers)).clone();
+    let read = |field: Field| field.read(&sent, &value, &query);
     // The sender is checking that this address is ours, not reporting an event.
-    if let Some(field) = &hook.challenge_field
-        && let Some(challenge) = field_value(field, &headers, &value, &query)
-    {
+    if let Some(challenge) = hook.challenge().map_err(invalid)?.and_then(read) {
         return Ok((StatusCode::OK, challenge).into_response());
     }
-    let event_id = if let Some(field) = &hook.dedupe_field {
-        field_value(field, &headers, &value, &BTreeMap::new())
-            .filter(|_| {
-                !field_name(field)
-                    .is_some_and(|(_, name)| name.eq_ignore_ascii_case(hook.verification.header()))
-            })
-            .ok_or(StatusCode::BAD_REQUEST)?
-    } else {
-        // Equal deliveries can be two events. Only the author knows the field
-        // that tells them apart.
-        uuid::Uuid::new_v4().to_string()
-    };
-    let delivery = format!(
-        "webhook/{}",
-        digest(&event_id).map_err(|_| StatusCode::BAD_REQUEST)?
-    );
-    let mut safe_headers = BTreeMap::new();
-    for name in ["content-type", "content-language", "user-agent"] {
-        if !name.eq_ignore_ascii_case(hook.verification.header())
-            && let Some(v) = headers.get(name).and_then(|v| v.to_str().ok())
-        {
-            safe_headers.insert(name, v);
-        }
-    }
-    let mut payload = json!({"method":method.as_str(),"path":format!("/workflows/{id}/webhook"),"body":value,"headers":safe_headers,"queryParams":query});
+    let event = hook.dedupe().map_err(invalid)?.and_then(read);
+    let proof = (!hook.open()).then(|| hook.verification.header());
+    redact_headers(&mut sent, proof);
+    let mut payload = json!({"method":method.as_str(),"path":format!("/workflows/{id}/webhook"),"body":value,"headers":sent,"queryParams":query});
     if let Some(secret) = secret {
         secret.scrub(&mut payload);
     }
-    engine.previews.deliver(&id, payload.clone());
-    let run = match engine.fire(&id, &delivery, payload).await {
-        Ok(run) => run,
+    let ttl = Duration::from_secs(hook.dedupe_ttl_seconds.unwrap_or(300));
+    let fired = engine.receive(&id, event, ttl, payload.clone()).await;
+    if !matches!(fired, Ok(None)) {
+        engine.previews.deliver(&id, payload);
+    }
+    let run = match fired {
+        Ok(Some(run)) => run,
+        // The sender did its part, so it must not try again.
+        Ok(None) => return Ok(StatusCode::OK.into_response()),
         // Refused on purpose. A sender should not treat it as an outage.
         Err(_) if engine.parked().await.is_ok_and(|p| p.contains(&id)) => {
             return Err(StatusCode::CONFLICT);
@@ -535,36 +549,93 @@ async fn receive(
     let body = Json(json!({"runId":run.id,"status":run.status}));
     Ok((status, body).into_response())
 }
-/// Where a sender puts a value: `header:x`, `body:x`, or a name that is a
-/// query parameter or a field of the body.
-fn field_name(field: &Value) -> Option<(&str, &str)> {
-    if let Some(name) = field.as_str() {
-        return Some(match name.split_once(':') {
-            Some((source, name)) if matches!(source.trim(), "header" | "body") => {
-                (source.trim(), name.trim())
-            }
-            _ => ("", name),
-        });
-    }
-    let named = |source: &'static str| Some((source, field[source].as_str()?));
-    named("header").or_else(|| named("body"))
+/// Where a sender puts a value.
+enum Field {
+    Header(String),
+    /// A path with dots into the body.
+    Body(String),
+    /// A query parameter, or else a field at the top of the body.
+    Name(String),
 }
-fn field_value(
-    field: &Value,
-    headers: &HeaderMap,
-    body: &Value,
-    query: &BTreeMap<String, String>,
-) -> Option<String> {
-    let (source, name) = field_name(field)?;
-    let in_body = || match &body[name] {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    };
-    match source {
-        "header" => headers.get(name)?.to_str().ok().map(str::to_owned),
-        "body" => in_body(),
-        _ => query.get(name).cloned().or_else(in_body),
+impl Field {
+    /// `header:x`, `body:x.y`, a plain name, or an object with `header` or
+    /// `body`. Any other colon belongs to the name.
+    fn parse(value: &Value) -> Result<Option<Self>> {
+        let text = |value: &Value| {
+            let text = value.as_str().unwrap_or_default().trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        };
+        if value.is_object() {
+            return match (text(&value["header"]), text(&value["body"])) {
+                (Some(name), _) => Ok(Some(Self::Header(name))),
+                (None, Some(path)) => Ok(Some(Self::Body(path))),
+                _ => bail!("a field of a webhook must name either \"header\" or \"body\""),
+            };
+        }
+        let Some(name) = text(value) else {
+            return Ok(None);
+        };
+        let source = name.split_once(':').and_then(|(source, rest)| {
+            let source = source.trim_end().to_ascii_lowercase();
+            Some((source, text(&json!(rest))?))
+        });
+        Ok(Some(match source {
+            Some((source, name)) if source == "header" => Self::Header(name),
+            Some((source, path)) if source == "body" => Self::Body(path),
+            _ => Self::Name(name),
+        }))
     }
-    .filter(|value| !value.is_empty())
+    fn read(
+        &self,
+        headers: &BTreeMap<String, String>,
+        body: &Value,
+        query: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        let given = |text: &String| (!text.is_empty()).then(|| text.clone());
+        let scalar = |value: &Value| match value {
+            Value::String(text) => given(text),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        match self {
+            Self::Header(name) => given(headers.get(&name.to_ascii_lowercase())?),
+            Self::Body(path) => {
+                let mut value = body;
+                for part in path.split('.') {
+                    value = match value {
+                        Value::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+                        value => value.get(part)?,
+                    };
+                }
+                scalar(value)
+            }
+            Self::Name(name) => query
+                .get(name)
+                .and_then(given)
+                .or_else(|| scalar(body.get(name)?)),
+        }
+    }
+}
+/// Headers with a credential, which has no place in a run history or a log.
+const CREDENTIALS: [&str; 10] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-webhook-token",
+    "x-signature",
+    "x-hub-signature",
+    "x-hub-signature-256",
+    "stripe-signature",
+];
+/// Replace the credentials in the headers of a delivery, as TypeScript does.
+/// `proof` is the header that the sender was verified with.
+pub fn redact_headers(headers: &mut BTreeMap<String, String>, proof: Option<&str>) {
+    for (name, value) in headers {
+        let proves = proof.is_some_and(|proof| proof.eq_ignore_ascii_case(name));
+        if proves || CREDENTIALS.contains(&name.as_str()) {
+            *value = "[redacted]".into();
+        }
+    }
 }
