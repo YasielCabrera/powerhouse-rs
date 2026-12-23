@@ -122,7 +122,7 @@ Run `ph-rs --data-dir client token --audience team-server` for a short-lived Gra
 
 ### Choose the trust boundary
 
-* `OPEN` is for development. `ADMIN_ONLY` gates requests to the configured addresses. `DOCUMENT_PERMISSIONS` applies host-level permissions alongside the document's own scope grants. Set `protectedByDefault` and `requireAuthenticatedCaller` explicitly for a deployment. Scope any exemptions to exact absolute paths. Verify anonymous access fails before admitting real data.
+* `OPEN` is for development. `ADMIN_ONLY` gates requests to the configured addresses. `DOCUMENT_PERMISSIONS` applies host-level permissions alongside the document's own scope grants. Set `protectedByDefault` and `requireAuthenticatedCaller` explicitly for a deployment. Scope any exemptions to exact absolute paths. Verify anonymous access fails before admitting real data. [What anonymous callers can read](#what-anonymous-callers-can-read) lists what stays public.
 * A device key can sign an operation without a wallet delegation. The `actor` setting alone supplies no proof of account ownership. Separate **live caller authorization** from **historical signer evidence**. `issuedCredentials` lists signed proofs for replay. For strict attribution set `node.requireCredentials` and supply evidence for every historical signer, including the server. Test a recovery first.
 * A Renown deployment can set `PH_RENOWN_URL` for REST or `PH_RENOWN_SWITCHBOARD_URL` for GraphQL. Choose one. `PH_RENOWN_CACHE_TTL_MS` controls the lookup cache. A managed authority owns enrollment and revocation.
 * For licensed access configure `authorization.access.mode` as `licensed`, set `VETRA_GATE_URL` and provide `VETRA_GATE_TOKEN` through the configured environment. Choose the outage grace interval and test denial after expiry.
@@ -162,6 +162,27 @@ These clients work with the defaults:
 | `ph-rs token` | 60 seconds, or `--seconds` | None, or `--audience` |
 
 If you set less than 600 seconds, Connect can sync but its queries fail. `ph keyframes` needs at least 3600 seconds. `ph access-token --expiry 30d` needs a higher limit. An application that calls `signIn` of the Renown SDK with a `username` or a `userImage` can sign in, but the SDK then saves the profile with a token that has no end time. A server with `node.renownDirectory` refuses that, so the profile stays empty. Call `upsertUserProfile` with a token from `getBearerToken({ expiresIn: 600 })` instead.
+
+### What anonymous callers can read
+
+A restricted policy protects documents. It does not hide which software runs, because a client can open a server before its user signs in, and tools such as GraphiQL read the schema first. TypeScript does the same. To refuse every query without a token, set `authorization.requireAuthenticatedCaller` or `REQUIRE_AUTHENTICATED_CALLER=true`. It is off by default.
+
+| A caller without a token can read | `OPEN` | `ADMIN_ONLY` | `DOCUMENT_PERMISSIONS` | Any policy with `requireAuthenticatedCaller` |
+| --- | --- | --- | --- | --- |
+| Pages without data: GraphiQL at `/` and `/explorer`, the console at `/admin`, a Connect site | Yes | Yes | Yes | Yes |
+| `/health` and `/ready`, which name missing models and omitted subgraphs | Yes | Yes | Yes | Yes |
+| The GraphQL schema of every graph | Yes | Yes | Yes | No |
+| The document models with their definitions | Yes | Yes | Yes | No |
+| Installed packages: name, version, document types, registry and time | Yes | Yes | Yes | No |
+| Version and Git commit, storage engine, number of sync channels, and defaults for new documents | Yes | Yes | Yes | No |
+| Whether workflows run, and the address and key that sign for them | Yes | Yes | Yes | No |
+| Credentials and profiles in the graph of `node.renownDirectory` | Yes | Yes | Yes | No |
+| Documents, their files, history, names, slugs and relationships | All | None | Only documents that their protection or a grant opens to everybody | None |
+| `/metrics` and `/operations` | Only on loopback | No | No | No |
+
+A document that the caller cannot read looks like one that does not exist. The paths in `requireAuthenticatedCallerExemptPaths` stay open. A package decides itself what its own subgraphs and routes return. See [who can read your data](packages.md#decide-who-can-read-your-data).
+
+[A test](../crates/ph-switchboard/tests/anonymous.rs) sends every query of every graph without a token and compares the answers with this list. When you add a public field, change both.
 
 ### Refused signatures
 
