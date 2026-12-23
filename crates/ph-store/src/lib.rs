@@ -237,6 +237,16 @@ pub enum Reclaim {
     },
 }
 
+/// The keys of one namespace from `start` up to `end`, which is not included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keys<'a> {
+    pub namespace: &'a str,
+    pub start: String,
+    pub end: String,
+}
+/// Receives the entries of [`Store::visit`].
+pub type Visitor<'a> = &'a mut (dyn FnMut(usize, Entry) + Send);
+
 #[async_trait]
 pub trait Store: Send + Sync {
     fn pool_stats(&self) -> Option<PoolStats> {
@@ -281,6 +291,11 @@ pub trait Store: Send + Sync {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Entry>>;
+    /// Give `each` the live entries of these key ranges, range by range and in
+    /// UTF-8 byte order. It also gets the position of the range. All ranges
+    /// show the same commit, also while somebody else writes. `each` must not
+    /// wait for this store, because a store can have only one connection.
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()>;
     /// Inclusive stream index.
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>>;
     /// Exclusive database ordinal.

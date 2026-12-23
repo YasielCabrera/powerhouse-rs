@@ -55,6 +55,13 @@ impl Store for Slow {
     ) -> Answer<Vec<Entry>> {
         self.inner.scan(namespace, prefix, after, limit).await
     }
+    async fn visit(
+        &self,
+        ranges: &[ph_store::Keys<'_>],
+        each: ph_store::Visitor<'_>,
+    ) -> Answer<()> {
+        self.inner.visit(ranges, each).await
+    }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Answer<Vec<Event>> {
         self.inner.stream(stream, from, limit).await
     }

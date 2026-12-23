@@ -1,7 +1,7 @@
 //! Request-scoped IAnalyticsStore adapter. Source writes go through the same
 //! compare-and-swap updates as native processors. Dimensions live with series.
 use crate::sources::Access;
-use crate::{Analytics, Dimension, Series, parse, path};
+use crate::{Analytics, Series, parse, path, rows::Need};
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(not(target_arch = "wasm32"))]
 use async_trait::async_trait;
@@ -25,33 +25,28 @@ impl Analytics {
         self.dimensions_for(Access::Request(ctx)).await
     }
     async fn dimensions_for(&self, ctx: Access<'_>) -> Result<Value> {
-        let mut groups = BTreeMap::<String, BTreeMap<String, Dimension>>::new();
-        for row in self.load(ctx).await? {
-            for (name, value) in row.dimensions {
-                if !matches!(value.path.as_str(), "" | "/") {
-                    groups
-                        .entry(name)
-                        .or_default()
-                        .insert(value.path.clone(), value);
-                }
+        let mut groups = BTreeMap::<String, Vec<Value>>::new();
+        for (name, value) in self.paths(ctx).await? {
+            if !matches!(value.path.as_str(), "" | "/") {
+                groups.entry(name).or_default().push(json!(value));
             }
         }
-        Ok(Value::Array(groups.into_iter().map(|(name,values)|json!({"name":name,"values":values.into_values().collect::<Vec<_>>() })).collect()))
+        let groups = groups.into_iter();
+        Ok(groups
+            .map(|(name, values)| json!({"name":name,"values":values}))
+            .collect())
     }
     async fn matching(&self, ctx: Access<'_>, q: Query) -> Result<Value> {
-        let end = q.end.as_deref().map(parse).transpose()?;
+        let need = Need {
+            metrics: q.metrics.iter().cloned().collect(),
+            start: None,
+            end: q.end.as_deref().map(parse).transpose()?,
+            select: q.select.clone().into_iter().collect(),
+        };
         let mut rows = vec![];
         // The lower bound is intentionally applied later by the time-series
         // engine. Earlier values can still contribute to a period's balance.
-        for mut s in self.load(ctx).await? {
-            if !q.metrics.contains(&s.metric) {
-                continue;
-            }
-            if let Some(until) = end
-                && parse(&s.start)? >= until
-            {
-                continue;
-            }
+        for mut s in self.load(ctx, &need).await? {
             if let Some(currency) = q.currency.as_deref().filter(|v| !v.is_empty() && *v != "*")
                 && !s
                     .unit
@@ -114,24 +109,9 @@ impl Analytics {
             "clear" if write => {
                 let source = input.as_str().context("missing source path")?;
                 ensure!(!source.is_empty(), "missing source");
-                let names = self
-                    .load(ctx)
-                    .await?
-                    .into_iter()
-                    .filter(|s| {
-                        s.source == source
-                            || s.source
-                                .strip_prefix(source)
-                                .is_some_and(|v| v.starts_with('/'))
-                    })
-                    .map(|s| (s.source, Vec::new()))
-                    .collect::<BTreeMap<_, _>>();
-                if names.is_empty() {
-                    return Ok(json!(0));
-                }
-                Ok(json!(self.change(names, true).await?))
+                Ok(json!(self.clear_below(source).await?))
             }
-            "clearEmpty" if write => Ok(json!(0)),
+            "clearEmpty" if write => Ok(json!(self.rows().forget_unused().await?)),
             "dimensions" => self.dimensions_for(ctx).await,
             "matching" => self.matching(ctx, serde_json::from_value(input)?).await,
             _ => bail!(Fault::FORBIDDEN.because("unavailable analytics method")),

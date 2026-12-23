@@ -148,6 +148,38 @@ impl Store for MemoryStore {
             .collect())
     }
 
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        validation::ranges(ranges)?;
+        let mut found = Vec::new();
+        {
+            let data = self.read()?;
+            for (index, range) in ranges.iter().enumerate() {
+                let Some(keys) = data.records.get(range.namespace) else {
+                    continue;
+                };
+                if range.start < range.end {
+                    let rows = keys.range(range.start.clone()..range.end.clone());
+                    let live = rows.filter(|(_, record)| record.value.is_some());
+                    found.extend(live.map(|(key, record)| (index, key.clone(), record.clone())));
+                }
+            }
+        }
+        for (index, key, record) in found {
+            if let Some(value) = record.value.clone() {
+                let revision = record.revision;
+                each(
+                    index,
+                    Entry {
+                        key,
+                        revision,
+                        value,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>> {
         validation::page(from_index, limit)?;
         stream.validate()?;

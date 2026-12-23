@@ -105,6 +105,17 @@ impl Store for Watched {
         let rows = self.inner.scan(namespace, prefix, after, limit).await?;
         Ok(self.rows(rows))
     }
+    async fn visit(
+        &self,
+        ranges: &[ph_store::Keys<'_>],
+        each: ph_store::Visitor<'_>,
+    ) -> Result<()> {
+        let mut counted = |index, entry| {
+            self.read.fetch_add(1, SeqCst);
+            each(index, entry);
+        };
+        self.inner.visit(ranges, &mut counted).await
+    }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.events(self.inner.stream(stream, from, limit).await?)
     }

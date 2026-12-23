@@ -181,7 +181,7 @@ cargo run --release -p ph-switchboard --example scale
 cargo run --release -p ph-switchboard --example scale -- children 5000
 ```
 
-Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac. Compare the two sizes, not the times with those of another machine.
+Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac, except those of `analytics`, which are from a Linux x64 machine. Compare the two sizes, not the times with those of another machine.
 
 | Case | Smaller | Larger |
 | --- | --- | --- |
@@ -191,6 +191,10 @@ Without arguments, every case runs with the sizes of this table. The times are f
 | `processors`: one event | 14 ms, 1,000 documents in 20 drives | 16 ms, 10,000 documents in 200 drives |
 | `poll`: nothing new | 9.8 ms, 100 documents in the drive | 8.2 ms, 1,000 documents |
 | `accounts`: list 200 documents with 2,000 accounts | 8.8 ms, anonymous | 9.2 ms, signed in |
+| `analytics`: add one row to a source | 0.7 ms, 100 rows in the source | 0.4 ms, 100,000 rows |
+| `analytics`: a query for the last day | 0.8 ms, 100 rows | 47 ms, 100,000 rows in 4,167 days |
+
+The query for one day also needs the balance of everything before that day. It reads one sum for each earlier day and set of paths, 12,500 here, and not the 100,000 rows.
 
 ### Hosted checks
 

@@ -1,6 +1,6 @@
 use crate::{
     Calendar, Dimension, Filter, Function, Instant, Period, Row, SelectedDimension, Selection,
-    Series, calendar::iso, parse, path,
+    Series, calendar::iso, parse, path, rows::Need,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,17 +42,41 @@ fn key(row: &Row) -> Key {
     )
 }
 
+impl Filter {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.dimensions.is_empty(), "No dimensions provided");
+        let mut names = BTreeSet::new();
+        ensure!(
+            self.dimensions.len() <= 64
+                && self
+                    .dimensions
+                    .iter()
+                    .all(|d| d.lod <= 64 && names.insert(&d.name)),
+            "duplicate dimension or excessive level of detail"
+        );
+        ensure!(
+            self.conversions.len() <= 64,
+            "too many currency conversions"
+        );
+        Ok(())
+    }
+    pub(crate) fn need(&self) -> Result<Need> {
+        self.check()?;
+        let rates = self.conversions.iter().map(|rate| &rate.metric);
+        let paths = self.dimensions.iter();
+        Ok(Need {
+            metrics: self.metrics.iter().chain(rates).cloned().collect(),
+            start: self.start.as_deref().map(parse).transpose()?,
+            end: self.end.as_deref().map(parse).transpose()?,
+            select: paths
+                .map(|d| (d.name.clone(), vec![d.select.clone()]))
+                .collect(),
+        })
+    }
+}
+
 pub fn query(series: &[Series], filter: &Filter, calendar: Calendar) -> Result<Vec<Period>> {
-    ensure!(!filter.dimensions.is_empty(), "No dimensions provided");
-    let mut names = BTreeSet::new();
-    ensure!(
-        filter.dimensions.len() <= 64
-            && filter
-                .dimensions
-                .iter()
-                .all(|d| d.lod <= 64 && names.insert(&d.name)),
-        "duplicate dimension or excessive level of detail"
-    );
+    filter.check()?;
     let start = filter.start.as_deref().map(parse).transpose()?;
     let end = filter.end.as_deref().map(parse).transpose()?;
     let metrics: BTreeSet<_> = filter.metrics.iter().collect();
@@ -83,7 +107,7 @@ pub fn query(series: &[Series], filter: &Filter, calendar: Calendar) -> Result<V
         }) {
             continue;
         }
-        s.validate()?;
+        s.check()?;
         let time = parse(&s.start)?;
         if end.is_some_and(|t| time >= t) {
             continue;
@@ -259,10 +283,6 @@ pub fn combine(
 /// native vector arithmetic. Never fabricate a rate for a missing period.
 pub fn multi_currency(series: &[Series], filter: &Filter) -> Result<Vec<Period>> {
     let mut result = query(series, filter, Calendar::Powerhouse)?;
-    ensure!(
-        filter.conversions.len() <= 64,
-        "too many currency conversions"
-    );
     for conversion in &filter.conversions {
         let source = Filter {
             currency: Some(conversion.source_currency.clone()),

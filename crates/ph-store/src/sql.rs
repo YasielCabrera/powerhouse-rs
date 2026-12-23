@@ -4,8 +4,8 @@
 //! connection pool and a dialect. There is no process-wide driver registry.
 
 use crate::{
-    Commit, Entry, Event, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot, Store, StoreError,
-    StoredRecord, Stream, validation,
+    Commit, Entry, Event, Keys, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot, Store,
+    StoreError, StoredRecord, Stream, Visitor, validation,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -61,6 +61,8 @@ const CLOCK: &str = "CREATE TABLE IF NOT EXISTS ph_store_clock (
 const HEAD: &str = "SELECT head,version FROM ph_store_clock WHERE singleton=1";
 // Eight bindings per event fit even the older SQLite limit of 999.
 const CHUNK: usize = 100;
+/// Entries that a visit holds in memory at once.
+const VISIT: i64 = 1000;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Dialect {
@@ -519,6 +521,48 @@ where
                 })
             })
             .collect()
+    }
+
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        validation::ranges(ranges)?;
+        let snapshot = B::DIALECT.snapshot().into_sql_str();
+        let mut tx = Transaction::begin(acquire(self).await?, Some(snapshot)).await?;
+        for (index, range) in ranges.iter().enumerate() {
+            let mut start = range.start.clone();
+            let mut from = " AND entry_key >= ";
+            loop {
+                let mut page = QueryBuilder::<DB>::new(
+                    "SELECT entry_key,revision,payload FROM ph_store_kv WHERE namespace=",
+                );
+                page.push_bind(range.namespace)
+                    .push(" AND payload IS NOT NULL")
+                    .push(from)
+                    .push_bind(start.as_str())
+                    .push(" AND entry_key < ")
+                    .push_bind(range.end.as_str())
+                    .push(" ORDER BY entry_key LIMIT ")
+                    .push_bind(VISIT);
+                let rows = page.build().fetch_all(&mut *tx).await?;
+                let done = rows.len() < VISIT as usize;
+                let mut last = None;
+                for row in rows {
+                    let key: String = row.try_get(0)?;
+                    last = Some(key.clone());
+                    let entry = Entry {
+                        key,
+                        revision: nonnegative(row.try_get(1)?)?,
+                        value: decode(row.try_get(2)?)?,
+                    };
+                    each(index, entry);
+                }
+                match last {
+                    Some(key) if !done => (start, from) = (key, " AND entry_key > "),
+                    _ => break,
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>> {

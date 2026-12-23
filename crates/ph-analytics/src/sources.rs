@@ -1,13 +1,15 @@
-use crate::{Calendar, Filter, Period, Series, query};
-use anyhow::{Result, bail, ensure};
+use crate::{
+    Calendar, Dimension, Filter, Period, Series, query,
+    rows::{Additions, Need, Rows, bare, has_text},
+};
+use anyhow::{Result, ensure};
 #[cfg(not(target_arch = "wasm32"))]
 use ph_api::RequestContext;
-use ph_processors::Projection;
+use ph_processors::{Projection, ProjectionRecord};
+#[cfg(not(target_arch = "wasm32"))]
 use ph_sdk::Fault;
 use ph_sdk::{DOCUMENT, DocumentKey, GLOBAL, Reactor, reactor::Header};
-use ph_store::Commit;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tokio::sync::broadcast;
 
@@ -37,17 +39,22 @@ impl Access<'_> {
             Self::Owner(reactor) => reactor.local().get(key).await,
         }
     }
-}
-
-const SOURCES: &str = "analytics.sources";
-const REV: &str = "analytics.snapshot";
-fn slot(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
+    /// Whether the caller can read the document in the state of this entry.
+    async fn shows(self, entry: &ProjectionRecord) -> Result<bool> {
+        Ok(self.get(&entry.key).await?.is_some_and(|doc| {
+            doc.key() == entry.key
+                && doc.state.get(GLOBAL).is_some()
+                && [GLOBAL, DOCUMENT]
+                    .iter()
+                    .all(|&scope| doc.revisions.get(scope) == entry.revisions.get(scope))
+        }))
+    }
 }
 
 #[derive(Clone)]
 pub struct Analytics {
     reactor: Reactor,
+    rows: Rows,
     projection: Option<Projection>,
     updates: broadcast::Sender<String>,
 }
@@ -55,6 +62,7 @@ pub struct Analytics {
 impl Analytics {
     pub fn new(reactor: Reactor) -> Self {
         Self {
+            rows: Rows::new(reactor.store().clone()),
             reactor,
             projection: None,
             updates: broadcast::channel(256).0,
@@ -102,81 +110,66 @@ impl Analytics {
     }
     /// Host-owned sources are visible to policy-wide readers. Store document
     /// data through `from_documents` to retain its independent access control.
+    /// The labels of the dimensions belong to their paths, in every source.
     pub async fn add_series_values(&self, values: &[Series]) -> Result<()> {
-        let mut grouped = BTreeMap::<String, Vec<Series>>::new();
-        for row in values {
+        self.add(values.iter().map(|row| (row.clone(), None))).await
+    }
+    /// Add rows, each with the label of any path that has rows.
+    pub(crate) async fn add(
+        &self,
+        values: impl IntoIterator<Item = (Series, Option<Dimension>)>,
+    ) -> Result<()> {
+        let mut additions = Additions::default();
+        for (row, label) in values {
             row.validate()?;
-            grouped
-                .entry(row.source.clone())
-                .or_default()
-                .push(row.clone());
+            additions.push(row, label);
         }
-        if !grouped.is_empty() {
-            self.change(grouped, false).await?;
-        }
+        self.change(additions, false).await?;
         Ok(())
     }
     pub async fn replace_source(&self, source: &str, values: Vec<Series>) -> Result<usize> {
         ensure!(!source.is_empty() && source.len() <= 1024, "invalid source");
-        for row in &values {
+        let mut additions = Additions::default();
+        additions.touch(source);
+        for row in values {
             ensure!(row.source == source, "source mismatch");
             row.validate()?;
+            additions.push(row, None);
         }
-        self.change(BTreeMap::from([(source.to_string(), values)]), true)
-            .await
+        self.change(additions, true).await
     }
     pub async fn clear_source(&self, source: &str) -> Result<usize> {
         self.replace_source(source, vec![]).await
     }
-    pub(crate) async fn change(
-        &self,
-        values: BTreeMap<String, Vec<Series>>,
-        replace: bool,
-    ) -> Result<usize> {
-        let store = self.reactor.store();
-        for _ in 0..32 {
-            let mut b = Commit::default();
-            let mut removed = 0;
-            for (source, add) in &values {
-                let k = slot(source);
-                let current = store.get(SOURCES, &k).await?;
-                b.guard(SOURCES, &k, current.revision);
-                let mut rows: Vec<Series> = current
-                    .value
-                    .map(serde_json::from_value)
-                    .transpose()?
-                    .unwrap_or_default();
-                if replace {
-                    removed += rows.len();
-                    rows.clear();
-                }
-                rows.extend_from_slice(add);
-                if rows.is_empty() {
-                    b.delete(SOURCES, &k);
-                } else {
-                    b.put(SOURCES, &k, serde_json::to_value(rows)?);
-                }
-            }
-            b.put(REV, "sources", Value::Bool(true));
-            match store.commit(b).await {
-                Err(e) if e.is_conflict() => continue,
-                Err(e) => return Err(e.into()),
-                Ok(_) => {
-                    for source in values.keys() {
-                        let _ = self.updates.send(source.clone());
-                    }
-                    return Ok(removed);
-                }
-            }
+    /// Remove the rows of this source and of all sources below it.
+    pub(crate) async fn clear_below(&self, source: &str) -> Result<usize> {
+        let mut additions = Additions::default();
+        for source in self.rows.sources(source).await? {
+            additions.touch(&source);
         }
-        bail!("analytics source contention")
+        self.change(additions, true).await
+    }
+    async fn change(&self, additions: Additions, replace: bool) -> Result<usize> {
+        let removed = self.rows.change(&additions, replace).await?;
+        for source in additions.sources() {
+            let _ = self.updates.send(source.clone());
+        }
+        Ok(removed)
+    }
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+    /// Convert the rows of an earlier version now, instead of before the first
+    /// use. Without such rows it does nothing.
+    pub async fn prepare(&self) -> Result<()> {
+        self.rows.convert().await
     }
     pub(crate) fn owner(&self) -> Access<'_> {
         Access::Owner(&self.reactor)
     }
     pub async fn local_series(&self, filter: &Filter) -> Result<Vec<Period>> {
         query(
-            &self.load(self.owner()).await?,
+            &self.load(self.owner(), &filter.need()?).await?,
             filter,
             Calendar::Powerhouse,
         )
@@ -184,58 +177,76 @@ impl Analytics {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn series(&self, ctx: &RequestContext, filter: &Filter) -> Result<Vec<Period>> {
         query(
-            &self.load(Access::Request(ctx)).await?,
+            &self.load(Access::Request(ctx), &filter.need()?).await?,
             filter,
             Calendar::Powerhouse,
         )
     }
-    pub(crate) async fn load(&self, ctx: Access<'_>) -> Result<Vec<Series>> {
+    /// The rows for a query. The rows of the sources all show one commit. Each
+    /// document counts only while its entry matches what the caller can read.
+    pub(crate) async fn load(&self, ctx: Access<'_>, need: &Need) -> Result<Vec<Series>> {
         ctx.check()?;
-        let store = self.reactor.store();
-        for _ in 0..4 {
-            let rev = store.get(REV, "sources").await?.revision;
-            let mut rows = vec![];
-            let mut after = None;
-            loop {
-                let entries = store.scan(SOURCES, "", after.as_deref(), 256).await?;
-                let done = entries.len() < 256;
-                for e in entries {
-                    let additions: Vec<Series> = serde_json::from_value(e.value)?;
-                    rows.extend(additions);
-                    after = Some(e.key);
-                }
-                if done {
-                    break;
-                }
-            }
-            if store.get(REV, "sources").await?.revision != rev {
-                continue;
-            }
-            if let Some(table) = &self.projection {
-                let mut after = None;
-                loop {
-                    let (entries, next) = table.page(after.as_deref(), 256).await?;
-                    for e in entries {
-                        let key: DocumentKey = e.key;
-                        if let Some(doc) = ctx.get(&key).await?
-                            && doc.key() == key
-                            && doc.state.get(GLOBAL).is_some()
-                            && [GLOBAL, DOCUMENT]
-                                .iter()
-                                .all(|&scope| doc.revisions.get(scope) == e.revisions.get(scope))
-                        {
-                            rows.extend(serde_json::from_value::<Vec<Series>>(e.data)?);
-                        }
-                    }
-                    after = next;
-                    if after.is_none() {
-                        break;
+        let mut rows = self.rows.select(need).await?;
+        let mut page = self.documents(None).await?;
+        while let Some((entries, next)) = page {
+            for entry in entries {
+                let mut wanted = vec![];
+                for row in serde_json::from_value::<Vec<Series>>(entry.data.clone())? {
+                    if need.wants(&row)? {
+                        wanted.push(row);
                     }
                 }
+                if !wanted.is_empty() && ctx.shows(&entry).await? {
+                    rows.extend(wanted);
+                }
             }
-            ctx.check()?;
-            return Ok(rows);
+            page = match next {
+                Some(after) => self.documents(Some(&after)).await?,
+                None => None,
+            };
         }
-        bail!("analytics sources changed during query")
+        ctx.check()?;
+        Ok(rows)
+    }
+    /// Every path of a dimension. A path has no texts until it gets a label.
+    pub(crate) async fn paths(&self, ctx: Access<'_>) -> Result<Vec<(String, Dimension)>> {
+        ctx.check()?;
+        let mut found = BTreeMap::new();
+        for known in self.rows.paths().await? {
+            found.insert((known.dimension, known.value.path.clone()), known.value);
+        }
+        let mut page = self.documents(None).await?;
+        while let Some((entries, next)) = page {
+            for entry in entries {
+                let mut new = vec![];
+                let rows: Vec<Series> = serde_json::from_value(entry.data.clone())?;
+                for (name, mut value) in rows.into_iter().flat_map(|row| row.dimensions) {
+                    value.path = bare(&value.path).to_owned();
+                    let key = (name, value.path.clone());
+                    let known = found.get(&key);
+                    if known.is_none_or(|known| has_text(&value) && !has_text(known)) {
+                        new.push((key, value));
+                    }
+                }
+                // A document that adds nothing needs no check.
+                if !new.is_empty() && ctx.shows(&entry).await? {
+                    found.extend(new);
+                }
+            }
+            page = match next {
+                Some(after) => self.documents(Some(&after)).await?,
+                None => None,
+            };
+        }
+        ctx.check()?;
+        let found = found.into_iter();
+        Ok(found.map(|((name, _), value)| (name, value)).collect())
+    }
+    async fn documents(&self, after: Option<&str>) -> Result<Option<Page>> {
+        match &self.projection {
+            Some(table) => Ok(Some(table.page(after, 256).await?)),
+            None => Ok(None),
+        }
     }
 }
+type Page = (Vec<ProjectionRecord>, Option<String>);

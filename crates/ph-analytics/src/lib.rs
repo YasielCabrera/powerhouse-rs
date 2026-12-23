@@ -6,6 +6,7 @@ mod calendar;
 mod graph;
 mod path;
 mod query;
+mod rows;
 mod service;
 mod sources;
 
@@ -87,10 +88,15 @@ impl Series {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.source.is_empty()
-                && self.source.len() <= 1024
-                && !self.metric.is_empty()
-                && self.value.is_finite(),
+            !self.source.is_empty() && self.source.len() <= 1024,
+            "invalid analytics series"
+        );
+        self.check()
+    }
+    /// Everything that a query depends on, which is all except the source.
+    pub(crate) fn check(&self) -> Result<()> {
+        ensure!(
+            !self.metric.is_empty() && self.value.is_finite(),
             "invalid analytics series"
         );
         let start = parse(&self.start)?;

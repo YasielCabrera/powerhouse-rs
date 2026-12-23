@@ -6,8 +6,8 @@
 //! Every read gives the last durable state, and no commit returns before its
 //! write. Only `Store::ahead` shows the state with the waiting commits.
 use crate::{
-    Commit, Entry, Event, MemoryStore, Receipt, Record, Result, Snapshot, Store, StoreError,
-    StoredRecord, Stream, memory::Change,
+    Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Result, Snapshot, Store, StoreError,
+    StoredRecord, Stream, Visitor, memory::Change,
 };
 use async_trait::async_trait;
 use futures::lock::Mutex;
@@ -317,6 +317,9 @@ impl Store for JournalStore {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         self.state()?.scan(namespace, prefix, after, limit).await
+    }
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        self.state()?.visit(ranges, each).await
     }
     async fn stream(&self, s: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.state()?.stream(s, from, limit).await

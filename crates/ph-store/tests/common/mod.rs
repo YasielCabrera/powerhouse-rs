@@ -1,5 +1,5 @@
 use ph_store::{
-    Append, Commit, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Record, Result, Snapshot, Store,
+    Append, Commit, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Record, Result, Snapshot, Store,
     StoreError, Stream,
 };
 use serde_json::{Value, json};
@@ -197,6 +197,32 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     assert_eq!(b.scan("order", "\u{10FFFF}", None, 100).await?.len(), 2);
     assert_eq!(b.scan("order", "\u{d7ff}", None, 100).await?.len(), 1);
     assert!(b.scan("order", "", None, 0).await.is_err());
+    let keys = |namespace, start: &str, end: &str| Keys {
+        namespace,
+        start: start.into(),
+        end: end.into(),
+    };
+    let mut seen = Vec::new();
+    let ranges = [
+        keys("order", "a/É", "a/𐀀"),
+        keys("order", "z", "a"),
+        keys("missing", "", "z"),
+        keys("order", "", "a/1"),
+    ];
+    b.visit(&ranges, &mut |range, entry| seen.push((range, entry.key)))
+        .await?;
+    let text = seen.iter().map(|(n, key)| (*n, key.as_str()));
+    let expected = [(0, "a/É"), (0, "a/Ξ"), (0, "a/α")];
+    let (first, rest) = seen.split_at(3.min(seen.len()));
+    assert!(text.take(3).eq(expected), "{first:?}");
+    assert!(rest.iter().all(|(n, key)| *n == 3 && key.as_str() < "a/1"));
+    assert!(rest.iter().any(|(_, key)| key == "a/"));
+    assert!(
+        b.visit(&[keys("order", "", "")], &mut |_, _| {})
+            .await
+            .is_err()
+    );
+    visit_shows_one_commit(a.clone(), b.clone()).await?;
     assert!(b.feed(0, MAX_PAGE + 1).await.is_err());
     assert!(a.feed(u64::MAX, 1).await.is_err());
     assert!(b.get("jobs", "bad\0key").await.is_err());
@@ -549,4 +575,43 @@ async fn large_batch(a: &dyn Store, b: &dyn Store) -> Result<()> {
     image.validate()?;
     assert_eq!(a.export().await?, image);
     Ok(())
+}
+
+/// A value moves between two ranges, and a third one is longer than a page.
+/// No visit may see the value twice, or not at all.
+async fn visit_shows_one_commit(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
+    let mut many = Commit::default();
+    for n in 0..1500 {
+        many.put("moves", format!("b/{n:04}"), json!(n));
+    }
+    a.commit(many.put("moves", "a/value", json!(0)).clone())
+        .await?;
+    let range = |start: &str| Keys {
+        namespace: "moves",
+        start: format!("{start}/"),
+        end: format!("{start}0"),
+    };
+    let ranges = [range("a"), range("b"), range("c")];
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let writer = tokio::spawn(async move {
+        let mut sides = ["a/value", "c/value"];
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut change = Commit::default();
+            change
+                .delete("moves", sides[0])
+                .put("moves", sides[1], json!(1));
+            a.commit(change).await?;
+            sides.reverse();
+            tokio::task::yield_now().await;
+        }
+        Result::Ok(())
+    });
+    for _ in 0..20 {
+        let mut counts = [0; 3];
+        b.visit(&ranges, &mut |range, _| counts[range] += 1).await?;
+        assert_eq!((counts[0] + counts[2], counts[1]), (1, 1500));
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    writer.await.expect("the writer")
 }

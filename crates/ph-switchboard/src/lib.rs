@@ -528,6 +528,7 @@ impl Installation {
             .analytics
             .then(|| ph_analytics::Analytics::document_counts(reactor.clone()));
         if let Some(service) = &counts {
+            Box::pin(service.prepare()).await?;
             host.provide("analytics", service.clone())?;
         }
         let cache = if !config.attachments.enabled {
