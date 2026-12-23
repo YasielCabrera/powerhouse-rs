@@ -45,6 +45,7 @@ pub struct Privacy {
     index: Runner,
     lock: Arc<Mutex<()>>,
     options: Options,
+    lease_ms: u64,
 }
 
 async fn scan(reactor: &Reactor, ns: &str, prefix: &str) -> Result<Vec<Entry>> {
@@ -85,7 +86,14 @@ impl Privacy {
             options,
             index,
             lock: Arc::default(),
+            lease_ms: 60_000,
         })
+    }
+    /// How long another host waits after this one stops without a release.
+    /// The lease is renewed three times in that period.
+    pub fn with_lease(mut self, period: Duration) -> Self {
+        self.lease_ms = period.as_millis().max(3) as u64;
+        self
     }
 }
 

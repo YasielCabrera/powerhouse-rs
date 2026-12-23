@@ -702,6 +702,23 @@ The inspector does not show a failed transfer of an attachment. Look at the task
 
 The server replaces passwords, tokens, the query of a URL and the values that a parser or a reducer refused with `…`. It recognizes them by their usual forms. A package that puts a secret into the text of its own error can still expose it. A reason has at most about 500 characters.
 
+### An erasure that does not finish
+
+Each document of an erasure request moves on its own. When a step fails, the reason is in `lastError` of that document and in the log, and the other documents and requests continue.
+
+```graphql
+query { erasureRequest(requestId: "<id>") { status items { documentId status lastError updatedAt } } }
+```
+
+- **The server tries again by itself.** The first delay is two times `privacy.intervalMs`, so 2 minutes by default. It doubles with each failure, up to 6 hours. It is counted from the end of the attempt.
+- **A document is `purging` with an error** after a timeout or an unknown error. A purge that needs more than `privacy.purgeTimeoutMs` cannot succeed until you raise this setting.
+- **A document is `failed`** when its purge is not possible now. Its request is `failed` too. Remove the cause, and the next attempt succeeds and opens the request again. To erase a document with `PurgeTooLargeError`, raise `privacy.maxPurgeOperations`, or send a new request with `allowLarge`. The earlier request then finishes too.
+- **A drive waits for the documents in it, and a group for the documents that use it.** This includes a document that failed. Peers learn through the channels of the drive that its documents are gone, and an erased drive has no channels.
+
+Requests that failed before this version are also tried again after the upgrade. To keep such a document, do not delete it, because only deleted documents are erased.
+
+One host at a time does this work. It renews its lease during a long purge, and the others wait.
+
 ### Repair one document of a channel
 
 A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation.
@@ -917,7 +934,7 @@ The service issues a short-lived upload destination for a staging object. It che
 | --- | --- |
 | Analytics and inspection | `analytics: true` enables the analytics graph. Administrative inspection requires an administrator and a restricted policy. See [graph tests](../crates/ph-switchboard/tests). |
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
-| Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. |
+| Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. See [an erasure that does not finish](#an-erasure-that-does-not-finish). |
 | Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [run the first workflow](#run-the-first-workflow) and [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
 | MCP | Configure `mcp`. The `/mcp` endpoint authenticates each request and follows the [host and origin rules](#addresses-browsers-and-proxies) of the server. If `mcp.allowedHosts` is set, `/mcp` answers only to those names, not even to `localhost`. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |

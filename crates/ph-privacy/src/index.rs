@@ -29,6 +29,39 @@ impl Secret {
         mac.update(id.to_lowercase().as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
+    /// The text with a keyed hash for each address and key of a user.
+    pub(crate) fn hide_identifiers(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(next) = rest.chars().next() {
+            let length = identifier(rest);
+            if length > 0 {
+                out.push_str("hmac:");
+                out.push_str(&self.subject_hash(&rest[..length]));
+                rest = &rest[length..];
+            } else {
+                out.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+        out
+    }
+}
+/// The length of the address or the key at the start of the text.
+fn identifier(text: &str) -> usize {
+    if let Some(address) = text.strip_prefix("0x") {
+        let digits = address.bytes().take(40).filter(u8::is_ascii_hexdigit);
+        return if digits.count() == 40 { 42 } else { 0 };
+    }
+    let Some(key) = text.strip_prefix("did:key:z") else {
+        return 0;
+    };
+    let length = key.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    if length > 0 {
+        text.len() - key.len() + length
+    } else {
+        0
+    }
 }
 
 pub fn header_did(key: &Value) -> Option<String> {
