@@ -3,7 +3,7 @@
 // first show an empty workspace. The screen is a separate file.
 const PARAMETER = "copy-documents";
 
-export function offerCopy(router) {
+export function offerCopy(router, reload) {
   const request = router.request.bind(router);
   const url = new URL(location.href);
   const wanted = url.searchParams.has(PARAMETER);
@@ -15,10 +15,27 @@ export function offerCopy(router) {
     const { showCopy } = await import("./copy-screen.mjs");
     const page = import.meta.env.BASE_URL + "?" + PARAMETER;
     const link = new URL(page, location.href).href;
-    await showCopy({ call, status, wanted, link, router });
-    if (!wanted) return;
-    url.searchParams.delete(PARAMETER);
-    history.replaceState(history.state, "", url);
+    // WebKit can end the worker together with another tab. This page then gets
+    // no more answers, but it gets the lock of that worker.
+    const shown = new AbortController();
+    let ended = false;
+    let reported = false;
+    const next = () => reload("The worker of the copy ended.");
+    navigator.locks
+      .request(status.alive, { signal: shown.signal }, () => {
+        ended = true;
+        // Only this page has the report, so the user reads it first.
+        if (!reported) next();
+      })
+      .catch(() => {});
+    const onReport = () => (reported = true);
+    await showCopy({ call, status, wanted, link, router, onReport });
+    shown.abort();
+    if (wanted) {
+      url.searchParams.delete(PARAMETER);
+      history.replaceState(history.state, "", url);
+    }
+    if (ended) next();
   };
   // A worker that did not start reports that itself.
   const answered = ask()

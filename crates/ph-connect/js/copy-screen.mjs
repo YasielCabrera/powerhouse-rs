@@ -29,7 +29,7 @@ function filesText(files) {
 }
 
 // Resolves when the user made a choice, in this tab or in another one.
-export function showCopy({ call, status, wanted, link, router }) {
+export function showCopy({ call, status, wanted, link, router, onReport }) {
   const dialog = document.createElement("dialog");
   dialog.id = "ph-copy-documents";
   dialog.style.cssText = `${surface};margin:auto;padding:24px;width:min(92vw,560px);max-height:86vh;overflow:auto`;
@@ -114,6 +114,7 @@ export function showCopy({ call, status, wanted, link, router }) {
         const report = await call("start");
         if (report.busy) return inUse();
         done = true;
+        onReport();
         show(
           [
             `This version now has ${count(report.documents.length)} of the earlier version.`,
