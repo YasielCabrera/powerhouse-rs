@@ -585,7 +585,7 @@ impl Config {
         let mut notices = self.environment(&read)?;
         if let Some(project) = &project {
             project.apply(self);
-            notices.extend(project.unused(self));
+            notices.extend(project.unused(self, set));
             notices.extend(project.opened(self));
         }
         let typescript = ["AUTH_ENABLED", "DOCUMENT_PERMISSIONS_ENABLED"]

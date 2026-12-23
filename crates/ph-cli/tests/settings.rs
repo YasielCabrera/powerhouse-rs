@@ -428,6 +428,111 @@ fn no_command_opens_a_pglite_folder() {
     }
 }
 
+/// The source of a model that has only a name.
+fn model(id: &str) -> String {
+    let name = id.rsplit('/').next().unwrap();
+    format!(
+        r#"import {{ defineDocumentModel, materialize, ph }} from "document-model";
+        const model = defineDocumentModel({{
+          id: "{id}", name: "{name}", version: 1, description: "", extension: "note",
+          author: {{ name: "Team" }},
+          scopes: {{
+            global: {{
+              schema: ph.object("{name}State", {{ fields: {{ name: ph.String({{ required: true }}) }} }}),
+              initialValue: {{ name: "" }},
+            }},
+            local: {{ schema: null, initialValue: {{}} }},
+          }},
+        }});
+        const naming = model.module("naming", {{
+          operations: ({{ global }}) => ({{
+            renameNote: global({{
+              input: ph.input({{ fields: {{ name: ph.String({{ required: true }}) }} }}),
+              reduce(state, input) {{ state.name = input.name; }},
+            }}),
+          }}),
+        }});
+        export const Note = materialize(model.version({{ modules: [naming] }}));"#
+    )
+}
+
+/// A server without the models of its project looks healthy. So a host names
+/// each one with the commands that supply it. Follow them literally.
+#[test]
+fn a_host_names_the_models_and_packages_that_it_does_not_have() {
+    // The package needs the npm modules of the checkout.
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let project = tempfile::tempdir_in(dunce::canonicalize(target).unwrap()).unwrap();
+    let project = project.path();
+    let write = |file: &str, text: &str| {
+        let path = project.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("package.json", r#"{"name": "@team/app", "type": "module"}"#);
+    write("document-models/todo/index.ts", &model("team/Todo"));
+    write("document-models/notes.md", "No model");
+    write("document-models/assets/logo.svg", "No model");
+    let config = json!({"packages": [{"packageName": "@team/board", "version": "1.0.0"}]});
+    write("powerhouse.config.json", &config.to_string());
+    let board = json!({"name": "@team/board", "version": "1.0.0", "type": "module", "exports": "./index.js"});
+    write("node_modules/@team/board/package.json", &board.to_string());
+    write("node_modules/@team/board/index.js", &model("team/Board"));
+    let host = export(project);
+    let found = |text: &str| {
+        let data: Value = serde_json::from_str(text).unwrap();
+        let notices = data["notices"].as_array().unwrap().iter();
+        let notices = notices.map(|notice| notice.as_str().unwrap().to_owned());
+        notices
+            .filter(|notice| notice.contains("approved manifest"))
+            .collect::<Vec<_>>()
+    };
+
+    let check = ["--memory", "run", &host, "--check"];
+    let (output, _) = outcome(command(project, &check));
+    let missing = found(&output);
+    assert_eq!(missing.len(), 2, "{missing:?}");
+    assert!(missing[0].contains("model todo"), "{missing:?}");
+    assert!(missing[1].contains("@team/board@1.0.0"), "{missing:?}");
+    let inspected = outcome(command(project, &["host", "inspect", "host.json"])).0;
+    assert_eq!(found(&inspected), missing);
+
+    let start = ["--memory", "run", &host, "--port", "0"];
+    let (_, error) = outcome(command(project, &start));
+    for notice in &missing {
+        assert!(error.contains(notice), "{error}");
+    }
+    assert!(error.contains("--allow-missing-packages"), "{error}");
+
+    let mut supplied = vec![];
+    for notice in &missing {
+        let commands: Vec<_> = notice.split('`').skip(1).step_by(2).collect();
+        let [.., import, package] = commands[..] else {
+            panic!("{notice}")
+        };
+        let import: Vec<_> = import.split(' ').skip(1).collect();
+        let (imported, error) = outcome(command(project, &import));
+        assert!(!imported.is_empty(), "{import:?}: {error}");
+        supplied.extend(package.split(' '));
+        // One is not enough, unless the operator says so.
+        let mut some = start.to_vec();
+        some.extend(&supplied);
+        if supplied.len() < 4 {
+            assert!(outcome(command(project, &some)).0.is_empty());
+            some.push("--allow-missing-packages");
+        }
+        Server::start(command(project, &some));
+    }
+    let mut check = check.to_vec();
+    check.extend(supplied);
+    let (output, message) = outcome(command(project, &check));
+    assert_eq!(found(&output), [""; 0]);
+    assert!(!message.contains("no effect"), "{message}");
+    let status: Value = serde_json::from_str(&output).unwrap();
+    let status = status["switchboard"].to_string();
+    assert!(status.contains("team/Todo") && status.contains("team/Board"));
+}
+
 /// The error about workflows without an administrator is a set of instructions.
 /// Follow them literally, in an empty folder.
 #[test]

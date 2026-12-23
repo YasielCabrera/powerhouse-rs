@@ -44,7 +44,7 @@ ph-rs host import desktop.json --project-root "$PROJECT" \
   --user-data "$PWD/profiles" -o deployment
 ```
 
-Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--outputs producers.json` for consumer inputs. `ph-rs host resolve expression.json` resolves a token template independently. Imported declarations do not install packages. Bind approved code-first versions with `--package`.
+Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--outputs producers.json` for consumer inputs. `ph-rs host resolve expression.json` resolves a token template independently. Neither command installs packages. [Supply the models and packages](#models-and-packages-of-a-host) of the project with `--package`.
 
 To start the host directly, provide the JSON export or substitute the host name in its trusted project. Use `--connect site.zip --connect-sha256 HEX` for a prebuilt site or `--app PATH` to compile the host's Connect member. The [reusable shell](connect.md#reuse-the-connect-shell) also works here. Leave both options off for a server without a site. A compound host shares one HTTP origin.
 
@@ -68,6 +68,25 @@ The launch command publishes a host-core v2 record only after the service starts
 
 `ph-rs` never prints the value of such a variable. The output of `host inspect` and `run`, a notice or an error shows `${NAME}` instead. The files of `host import` contain the values, because a server and a site need them. Treat every value in the configuration of Connect as public. A notice lists the variables whose values it contains. `ph-rs host resolve` is a tool for templates. It reads only the names in `--variables`, and it prints the result.
 
+### Models and packages of a host
+
+A TypeScript host loads the models in the `documentModelsDir` of its project and the `packages` of `powerhouse.config.json` by itself. A Rust server runs only code that you approved. So `host inspect`, `host import` and `run --check` have a notice for each model folder and each package without an approved manifest, and the notice has the command that makes one. In a project with the model folder `todo` and the package `@team/board`:
+
+```sh
+ph-rs package add @team/board@1.0.0 --at-start
+ph-rs package import . ph-packages/team-app --discover
+ph-rs --package ph-packages/team-app/powerhouse.json run desktop.json --check
+```
+
+`ph-rs package add` approves a package for every server of the project folder, so it needs no option. Import your own models again after you change them, or serve them from the source with [`ph-rs dev HOST --watch .`](packages.md#reload-a-package-while-you-edit-it).
+
+`run`, `dev` and `build` stop with the same messages, because a server without its models does not know the documents of the project. `--allow-missing-packages` starts it anyway. An installer has only the packages of `--package`.
+
+- A model counts as supplied if an approved package provides its type. If only the code of the model tells the type, the name of the project's package or of the model's folder decides.
+- The packages in `config.switchboard.packages` and in the backend of the host count too. `config.switchboard.packages.disableLocal` leaves out the models of the project.
+- Versions are not compared, because a manifest has none.
+- A project folder without models and packages, and a host with only a Connect, start as before.
+
 ### Settings of a host file
 
 A host file is a complete source for the settings that a Rust server has. You need no second `--config` file for it. `ph-rs` checks the file with the strict schemas of TypeScript. An unknown key stops every command that reads the file, and the error names the member and the key, such as `the member api (team-switchboard): unknown setting runner.prot`. An error never repeats the value.
@@ -79,7 +98,7 @@ A valid setting that Rust does not have becomes a notice of `host inspect`, `hos
 | `profile` | `name` names the app. `appId`, `icon` and `description` are for the installer |
 | `reactor.protocol`, `reactor.drives`, `reactor.renown` | Supported |
 | `reactor.workflows` | Supported on a server. A notice for Connect, which has no workflow screens |
-| `reactor.backends` of a Switchboard | One `in-process` backend with `memory`, `path` or `postgres` storage. PostgreSQL needs `PH_REACTOR_DATABASE_URL`. `packages` has no effect |
+| `reactor.backends` of a Switchboard | One `in-process` backend with `memory`, `path` or `postgres` storage. PostgreSQL needs `PH_REACTOR_DATABASE_URL`. [Approve](#models-and-packages-of-a-host) the packages in `packages.specs`. `dynamic` and `cdnUrl` give a notice |
 | `kind: "worker"` of a Switchboard | An error. Use `in-process`, and set the number of workers with `config.switchboard.workers.executor.count` or `REACTOR_WORKERS` |
 | `kind: "remote"` of a Switchboard | An error. Declare the drive in `reactor.drives` with `remote.url` |
 | A second backend of a Switchboard | An error. Run another server for it |
@@ -121,7 +140,7 @@ A valid setting that Rust does not have becomes a notice of `host inspect`, `hos
 | `inspection`, `features.documentModelSubgraphs`, `features.workflows` | Supported |
 | `features.mcp`, `features.privacy` | Supported. With a `runner.plugins` list, the plugin must be in the list too. `privacy.deploymentSecret` is an error. Set `PH_PRIVACY_DEPLOYMENT_SECRET` |
 | `workers` | Supported without `poolSize`, because one pool serves every worker. Size it with `hostPoolSize` |
-| `packages` | A notice. See [packages](packages.md) |
+| `packages` | `disableLocal` is supported. [Approve](#models-and-packages-of-a-host) the packages in `list` and `registryPackages`. The other keys give a notice |
 | `attachments` | `downloadTargetMaxTtlSeconds` and `serviceUrl`. `urlSigningSecret` and S3 storage are errors, because they hold secrets. Set `PH_ATTACHMENT_URL_SIGNING_SECRET`, or `PH_ATTACHMENT_STORAGE=s3` and the `PH_ATTACHMENT_S3_` variables |
 | `identity` | `keypairPath` and `requireExisting` are errors. Set `PH_RENOWN_PRIVATE_KEY` to use another key. `baseUrl` gives a notice |
 | `configFile` | An error. The server reads `powerhouse.config.json` of `--project` |
@@ -347,7 +366,7 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `identity` | The settings file and `--data-dir`. `identity rotate` also takes `--postgres-env` and `--hypercore` |
 | `workflow secrets rotate` | The settings file, `--data-dir`, `--postgres-env` and `--hypercore` |
 | `import-desktop` | The settings file, `--package`, `--examples` and `--no-examples`. The command chooses the database. See [Replace a TypeScript desktop app](desktop.md#replace-a-typescript-desktop-app) |
-| `connect build`, `host import` | `--package` |
+| `connect build`, `host inspect`, `host import` | `--package` |
 | `build`, `bundle` | `--package` and `--no-examples` |
 | `new`, `generate`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |
 

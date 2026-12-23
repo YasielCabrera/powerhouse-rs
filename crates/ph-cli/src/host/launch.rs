@@ -88,6 +88,10 @@ pub struct Run {
     /// Prepare services and validate package schemas without listening.
     #[arg(long)]
     check: bool,
+    /// Start without the local models and the configured packages that have no
+    /// approved manifest.
+    #[arg(long)]
+    allow_missing_packages: bool,
 }
 
 impl Run {
@@ -120,6 +124,22 @@ impl Run {
         };
         let (deployment, hidden) = input.deploy(&export)?;
         Ok((export, deployment, hidden))
+    }
+
+    /// A server without the models of its project looks healthy, and then does
+    /// not know the documents. Only a check goes on without them.
+    fn supplied(&self, deployment: &mut Deployment, supplied: &Supplied) -> Result<()> {
+        let Some(server) = &deployment.switchboard else {
+            return Ok(());
+        };
+        let found = missing(server, &self.control.project, supplied)?;
+        ensure!(
+            found.is_empty() || self.check || self.allow_missing_packages,
+            "{}\nUse --allow-missing-packages to go on without them",
+            found.join("\n")
+        );
+        deployment.notices.extend(found);
+        Ok(())
     }
 
     fn site(
@@ -185,9 +205,14 @@ impl Run {
         options: &crate::Options,
         dev: Option<&Dev>,
         export: Export,
-        deployment: Deployment,
+        mut deployment: Deployment,
         hidden: &Hidden,
     ) -> Result<()> {
+        let mut supplied = Supplied::with_project(&self.control.project, &options.shared.package)?;
+        if let Some(source) = dev.and_then(|dev| dev.watch.as_ref()) {
+            supplied.edited(source)?;
+        }
+        self.supplied(&mut deployment, &supplied)?;
         let root = self.control.base()?;
         let records = Records::new(&root, &export.project.name);
         let mut lease = if self.check {
@@ -239,6 +264,8 @@ impl Run {
                 "/server/port" => true,
                 "/node/renown" => renown,
                 "/workflowRuntime" => workflows,
+                // The notices of the host name the missing ones.
+                "/packages" => true,
                 _ => false,
             };
             cfg.apply_layers(&self.control.root()?, &set, &environment)?;
@@ -302,7 +329,7 @@ impl Run {
                 app.close().await?;
             }
             return crate::print(
-                &json!({"project":export.project.name,"host":export.host.name,"switchboard":status.map(|v| hidden.json(&v)),"connect":inventory,"notices":deployment.notices}),
+                &json!({"project":export.project.name,"host":export.host.name,"switchboard":status.map(|v| hidden.json(&v)),"connect":inventory,"notices":hidden.json(&json!(deployment.notices))}),
             );
         }
         let lease = lease.as_mut().context("missing launch reservation")?;

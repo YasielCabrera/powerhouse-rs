@@ -5,7 +5,9 @@ use ph_host::{Deployment, Export, Hidden, Sources};
 use ph_identity::AuthorizationPolicy;
 use serde_json::{Value, json};
 mod launch;
+mod missing;
 pub use launch::{Build, Control, Dev, Run};
+use missing::{Supplied, missing};
 use std::{
     fs,
     io::Write,
@@ -27,6 +29,7 @@ pub enum Command {
         output: PathBuf,
     },
     /// Inspect one data-only ph-host-export file without loading a project module.
+    #[command(args = uses(shared::PACKAGES))]
     Inspect(Input),
     /// Write standalone JSON configurations into a fresh directory.
     #[command(args = uses(shared::PACKAGES))]
@@ -130,8 +133,18 @@ impl Input {
         let deployment = export.deploy(sources).map_err(|e| hidden.error(e))?;
         Ok((deployment, hidden))
     }
-    fn deployment(&self) -> Result<(Deployment, Hidden)> {
-        self.deploy(&Export::read(&fs::read(&self.file)?)?)
+    /// The host and what a server of its project would not have.
+    fn deployment(&self, packages: &[PathBuf]) -> Result<(Deployment, Hidden)> {
+        let (mut deployment, hidden) = self.deploy(&Export::read(&fs::read(&self.file)?)?)?;
+        if let Some(server) = &deployment.switchboard {
+            let project = self.folder();
+            let found = Supplied::with_project(project, packages)
+                .and_then(|supplied| missing(server, project, &supplied));
+            deployment
+                .notices
+                .extend(found.map_err(|e| hidden.error(e))?);
+        }
+        Ok((deployment, hidden))
     }
 }
 
@@ -344,7 +357,7 @@ impl Command {
                 )
             }
             Self::Inspect(input) => {
-                let (mut deployment, hidden) = input.deployment()?;
+                let (mut deployment, hidden) = input.deployment(packages)?;
                 if let Some(server) = &deployment.switchboard {
                     let found = settings(server, &[], &mut deployment.notices);
                     found.map_err(|e| hidden.error(e))?;
@@ -352,7 +365,7 @@ impl Command {
                 Ok(hidden.json(&json!(deployment)))
             }
             Self::Import { input, output } => {
-                let (deployment, hidden) = input.deployment()?;
+                let (deployment, hidden) = input.deployment(packages)?;
                 let summary = configs(deployment, output, packages);
                 summary
                     .map_err(|e| hidden.error(e))

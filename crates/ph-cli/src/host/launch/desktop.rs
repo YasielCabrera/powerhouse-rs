@@ -280,6 +280,9 @@ impl Build {
         export: Export,
         mut deployment: Deployment,
     ) -> Result<Value> {
+        // An installer has only the packages of its options.
+        let supplied = Supplied::read(options.shared.package.iter().cloned())?;
+        self.run.supplied(&mut deployment, &supplied)?;
         let mut platform = self.platform.clone();
         let root = self.run.control.root()?;
         let meta = Metadata::read(&root, &export, self.app_json.as_deref(), self.tauri)?;
