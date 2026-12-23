@@ -590,6 +590,7 @@ fn readable(path: &Path) -> Result<()> {
 /// Write the whole file or nothing, and keep who can read it.
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let folder = path.parent().context("missing folder")?;
+    #[cfg_attr(not(unix), expect(unused_mut))]
     let mut file = tempfile::Builder::new();
     let before = match fs::metadata(path) {
         Ok(existing) => Some(existing),
