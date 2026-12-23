@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode, header},
     routing::get,
 };
-use ph_connect::{Bundle, mount, pack};
+use ph_connect::{Bundle, Live, mount, pack};
 use std::fs;
 use tower::ServiceExt;
 
@@ -556,5 +556,56 @@ fn a_site_names_the_drives_of_its_server() -> Result<()> {
     assert_eq!(served.configuration(), Some(expected));
     let error = site(&[("one", "id-1")]).err().context("accepted")?;
     assert!(error.to_string().contains("the drive two"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_page_of_a_live_site_learns_about_the_next_build() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let site = |name: &str| -> Result<Bundle> {
+        let dir = temp.path().join(name);
+        fs::create_dir(&dir)?;
+        let page = format!("<html><head><title>{name}</title></head></html>");
+        fs::write(dir.join("index.html"), page)?;
+        let config = r#"{"connect":{"app":{"offline":true}}}"#;
+        fs::write(dir.join("powerhouse.config.json"), config)?;
+        fs::write(dir.join("service-worker.js"), "")?;
+        let path = temp.path().join(format!("{name}.zip"));
+        let inventory = pack(&dir, &path)?;
+        Bundle::open(&path, Some(&inventory.sha256))
+    };
+    let (one, two) = (site("one")?, site("two")?);
+    let versions = [&one, &two].map(|site| site.inventory.sha256.clone());
+    let live = Live::new(one.clone())?;
+    let get = async |router: &Router, path: &str| -> Result<(StatusCode, String, String)> {
+        let request = Request::get(path).header(header::ACCEPT, "text/html");
+        let reply = router.clone().oneshot(request.body(Body::empty())?).await?;
+        let status = reply.status();
+        let etag = reply.headers().get(header::ETAG);
+        let etag = etag.map_or("", |tag| tag.to_str().unwrap()).to_owned();
+        let body = axum::body::to_bytes(reply.into_body(), 10_000).await?;
+        Ok((status, etag, String::from_utf8(body.to_vec())?))
+    };
+    let router = live.router();
+    let (_, tag, page) = get(&router, "/").await?;
+    assert!(page.contains(r#"<head><script async src="/__ph-reload.js"></script><title>one"#));
+    let (_, _, script) = get(&router, "/__ph-reload.js").await?;
+    assert!(script.contains(&versions[0]) && !script.contains("PH_VERSION"));
+    let (_, _, config) = get(&router, "/powerhouse.config.json").await?;
+    assert!(config.contains(r#""offline": false"#), "{config}");
+    assert_eq!(get(&router, "/__ph-reload.txt").await?.2, versions[0]);
+
+    assert!(!live.replace(one.clone())?);
+    assert!(live.replace(two)?);
+    assert_eq!(get(&router, "/__ph-reload.txt").await?.2, versions[1]);
+    assert!(get(&router, "/").await?.2.contains("<title>two"));
+
+    // Without the watch mode, a page has none of this, and a browser does not
+    // take its stored copy with the script for the page.
+    let normal = mount(Router::new(), one);
+    let (status, _, _) = get(&normal, "/__ph-reload.txt").await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, other, page) = get(&normal, "/").await?;
+    assert!(!page.contains("__ph-reload") && other != tag);
     Ok(())
 }

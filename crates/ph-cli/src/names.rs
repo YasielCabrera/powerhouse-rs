@@ -90,19 +90,19 @@ const TYPESCRIPT: [Missing; 26] = [
         "vetra",
         &[],
         NotYet,
-        "`ph-rs run switchboard` and `ph-rs run connect` start the apps of a project, and `ph-rs dev --watch SOURCE` reloads a package that you edit",
+        "`ph-rs run switchboard --watch` and `ph-rs run connect --watch` run the apps of a Rust project and follow its source. `ph-rs dev --watch SOURCE` does the same for a TypeScript package",
     ),
     Missing(
         "connect studio",
         &[],
         NotYet,
-        "`ph-rs run connect` builds the browser app of a project and serves it",
+        "`ph-rs run connect --watch` serves the browser app of a project, and loads open pages again after a change",
     ),
     Missing(
         "connect preview",
         &[],
         NotYet,
-        "`ph-rs run connect` builds the browser app of a project and serves it",
+        "`ph-rs run connect` builds the browser app of a project and serves it. `--watch` also follows the source",
     ),
     Missing(
         "connect config",

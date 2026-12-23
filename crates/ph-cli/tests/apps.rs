@@ -2,7 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    net::{Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -30,6 +32,45 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+"#;
+/// Answers with a text of its source and the number of its starts.
+const SERVER: &str = r#"
+use std::io::Write;
+fn main() {
+    let answer: &str = "one";
+    stop();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let server = std::net::TcpListener::bind(format!("127.0.0.1:{}", args[1])).unwrap();
+    let mut starts = std::fs::read_to_string(".starts").unwrap_or_default();
+    starts.push('x');
+    std::fs::write(".starts", &starts).unwrap();
+    println!("port={}", server.local_addr().unwrap().port());
+    for client in server.incoming() {
+        let _ = write!(client.unwrap(), "{answer} {}", starts.len());
+    }
+}
+#[cfg(unix)]
+fn stop() {}
+/// Windows has no signal. `ph-rs` opens this pipe instead.
+#[cfg(windows)]
+fn stop() {
+    use std::{ffi::c_void, ptr::null};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16, open: u32, mode: u32, instances: u32,
+            output: u32, input: u32, timeout: u32, security: *const c_void,
+        ) -> *mut c_void;
+        fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *const c_void) -> i32;
+    }
+    let name = format!(r"\\.\pipe\ph-stop-{}", std::process::id());
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let pipe = unsafe { CreateNamedPipeW(name.as_ptr(), 3, 0, 1, 64, 64, 0, null()) } as usize;
+    std::thread::spawn(move || {
+        unsafe { ConnectNamedPipe(pipe as *mut c_void, null()) };
+        std::process::exit(0);
+    });
 }
 "#;
 const APPS: &str = r#"
@@ -197,6 +238,143 @@ fn a_running_app_is_listed_and_can_be_stopped() -> Result<()> {
 }
 
 #[test]
+fn a_change_starts_a_watched_app_again_and_an_error_does_not_stop_it() -> Result<()> {
+    let project = Project::new(APPS)?;
+    let source = project.root().join("src/main.rs");
+    let save = |answer: &str| fs::write(&source, SERVER.replace("\"one\"", answer));
+    save("\"one\"")?;
+    let log = project.root().join(".log");
+    let mut command = project.command(
+        "src",
+        "run switchboard --watch --port 0 --config server.json",
+    );
+    command.stdout(Stdio::piped()).stderr(File::create(&log)?);
+    let mut app = Running(command.spawn()?);
+    let mut lines = BufReader::new(app.0.stdout.take().context("output")?).lines();
+    let line = lines.next().context("the app ended")??;
+    let port: u16 = line.strip_prefix("port=").context("port")?.parse()?;
+    let answer = || {
+        let mut text = String::new();
+        let server = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+        let read = server.and_then(|mut server| server.read_to_string(&mut text));
+        read.map(|_| text).unwrap_or_default()
+    };
+    let until = |what: &str, check: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !check() {
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            ensure!(started.elapsed() < Duration::from_secs(90), "{what}: {log}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    };
+    let logged = |text: &str| fs::read_to_string(&log).is_ok_and(|log| log.contains(text));
+    assert_eq!(answer(), "one 1");
+    // The record appears after the start.
+    until("record", &|| logged("watching "))?;
+
+    save("missing")?;
+    until("error", &|| logged("the previous version keeps running"))?;
+    assert!(logged("cannot find value `missing`"));
+    assert_eq!(answer(), "one 1");
+
+    // The same port, and the data of the first start.
+    save("\"two\"")?;
+    until("second version", &|| answer() == "two 2")?;
+
+    // Another file does not change the program.
+    let same = || {
+        let log = fs::read_to_string(&log).unwrap_or_default();
+        log.matches("the change is not in switchboard").count()
+    };
+    let before = same();
+    fs::write(project.root().join("src/notes.md"), "x")?;
+    until("no change", &|| same() > before)?;
+    assert_eq!(answer(), "two 2");
+    fs::write(project.root().join("powerhouse.config.json"), "{}")?;
+    until("settings", &|| answer() == "two 3")?;
+    fs::write(project.root().join("server.json"), "{}")?;
+    until("settings of --config", &|| answer() == "two 4")?;
+
+    // A version that fails at its start gets another chance.
+    save("panic!()")?;
+    until("panic", &|| logged("switchboard ended with the code 101"))?;
+    save("\"three\"")?;
+    until("third version", &|| answer().starts_with("three"))?;
+
+    let stopped = project.run(".", "stop switchboard")?;
+    let text = String::from_utf8(stopped.stderr)?;
+    assert!(stopped.status.success(), "{text}");
+    app.0.wait()?;
+    assert_eq!(answer(), "");
+    // The copies of the program are gone.
+    let copies = fs::read_dir(project.root().join("target/debug"))?.flatten();
+    let copies = copies.filter(|e| e.file_name().to_string_lossy().starts_with("ph-watch-"));
+    assert_eq!(copies.count(), 0);
+    Ok(())
+}
+
+/// Runs until somebody closes it.
+const WINDOW: &str = r#"
+fn main() {
+    println!("one");
+    while !std::path::Path::new(".close").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+/// A build that takes as long as the test wants.
+const SLOW: &str = r#"
+fn main() {
+    println!("cargo:rerun-if-changed=src/main.rs");
+    std::fs::write(".building", "").unwrap();
+    while std::path::Path::new(".wait").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+
+#[test]
+fn an_app_that_is_closed_during_a_build_stays_closed() -> Result<()> {
+    let project = Project::new(APPS)?;
+    let file = |name: &str| project.root().join(name);
+    fs::write(file("build.rs"), SLOW)?;
+    fs::write(file("src/main.rs"), WINDOW)?;
+    // A watcher that somebody killed left this.
+    let left = file("target/debug/ph-watch-switchboard-left");
+    fs::create_dir_all(&left)?;
+    let log = file(".log");
+    let mut command = project.command(".", "run switchboard --watch");
+    command.stdout(Stdio::piped()).stderr(File::create(&log)?);
+    let mut app = Running(command.spawn()?);
+    let mut lines = BufReader::new(app.0.stdout.take().context("output")?).lines();
+    assert_eq!(lines.next().context("the app ended")??, "one");
+    let until = |what: &str, check: &mut dyn FnMut() -> bool| {
+        let started = Instant::now();
+        while !check() {
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            ensure!(started.elapsed() < Duration::from_secs(60), "{what}: {log}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    };
+    let watching = || fs::read_to_string(&log).is_ok_and(|log| log.contains("watching "));
+    until("start", &mut || watching())?;
+    assert!(!left.exists());
+
+    fs::remove_file(file(".building"))?;
+    fs::write(file(".wait"), "")?;
+    fs::write(file("src/main.rs"), WINDOW.replace("one", "two"))?;
+    until("build", &mut || file(".building").exists())?;
+    fs::write(file(".close"), "")?;
+    until("end", &mut || matches!(app.0.try_wait(), Ok(Some(_))))?;
+    fs::remove_file(file(".wait"))?;
+    assert_eq!(app.0.wait()?.code(), Some(0));
+    assert!(lines.next().is_none(), "the app opened again");
+    Ok(())
+}
+
+#[test]
 fn a_name_or_a_verb_that_the_project_does_not_have_is_explained() -> Result<()> {
     let project = Project::new(APPS)?;
     for (line, expected) in [
@@ -207,6 +385,7 @@ fn a_name_or_a_verb_that_the_project_does_not_have_is_explained() -> Result<()> 
         ("run switchboard sever", "after `--`"),
         ("run desktop serve", "switchboard"),
         ("run switchboard build --port 1", "--release"),
+        ("run switchboard build --watch", "without '--watch'"),
         ("run desktop build --format nope", "nope"),
         ("--memory run switchboard", "after its name"),
         ("run --port 1 switchboard", "after its name"),

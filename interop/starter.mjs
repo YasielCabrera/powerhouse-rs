@@ -154,7 +154,7 @@ try {
     () => stateReducerOf(model.reducer),
   );
   assert.equal(doc.state.global.text, "A cross-language note");
-  server = spawn(exe("ph-rs"), ["run", ...app, "--port", "0"], {
+  server = spawn(exe("ph-rs"), ["run", ...app, "--watch", "--port", "0"], {
     stdio: ["ignore", "pipe", "inherit"],
     env,
     detached: process.platform !== "win32",
@@ -207,6 +207,31 @@ try {
     console.log(
       "PASS ph-rs generate document-model, native and web editor, subgraph and processor in an existing project",
     );
+    // Somebody edits the reducer of the running server.
+    const source = join(project, "src/models/note.rs");
+    const old = readFileSync(source, "utf8");
+    const edited = old.replace(
+      "state.text = input.text;",
+      "state.text = input.text.to_uppercase();",
+    );
+    assert.notEqual(edited, old);
+    writeFileSync(source, edited);
+    const deadline = Date.now() + 240000;
+    for (;;) {
+      assert(Date.now() < deadline, "the server has the old reducer");
+      // It does not answer while it starts again.
+      const answer = await query(
+        `mutation { Note { setText(docId:"${note.id}",input:{text:"loud"}) {state{global{text pinned}}} } }`,
+      ).catch(() => {});
+      const state = answer?.Note.setText.state.global;
+      if (state?.text === "LOUD") {
+        assert.equal(state.pinned, true);
+        break;
+      }
+      await new Promise((done) => setTimeout(done, 500));
+    }
+    assert.deepEqual((await query("{reports{count}}")).reports, { count: 1 });
+    console.log("PASS ph-rs run switchboard --watch served the edited reducer");
   }
   if (process.platform === "win32")
     execFileSync(exe("ph-rs"), ["stop", ...app], { stdio: "ignore" });

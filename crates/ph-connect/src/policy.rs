@@ -67,7 +67,7 @@ pub(crate) fn strip(html: &str) -> String {
     html
 }
 
-fn after(html: &str, tag: &str) -> Option<usize> {
+pub(crate) fn after(html: &str, tag: &str) -> Option<usize> {
     let start = html.to_ascii_lowercase().find(tag)?;
     Some(start + html[start..].find('>')? + 1)
 }
