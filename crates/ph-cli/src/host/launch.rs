@@ -94,7 +94,7 @@ impl Run {
     pub fn project(&self) -> &Path {
         &self.control.project
     }
-    fn load(&self) -> Result<(Export, Deployment)> {
+    fn load(&self) -> Result<(Export, Deployment, Hidden)> {
         let root = self.control.root()?;
         let host = self.host.as_deref().context("missing host")?;
         let export = if host.ends_with(".json") {
@@ -118,8 +118,8 @@ impl Run {
             variables: self.variables.clone(),
             outputs: self.outputs.clone(),
         };
-        let deployment = export.deploy(input.sources()?)?;
-        Ok((export, deployment))
+        let (deployment, hidden) = input.deploy(&export)?;
+        Ok((export, deployment, hidden))
     }
 
     fn site(
@@ -176,7 +176,18 @@ impl Run {
         self.start_mode(options, None).await
     }
     async fn start_mode(&self, options: &crate::Options, dev: Option<&Dev>) -> Result<()> {
-        let (export, deployment) = self.load()?;
+        let (export, deployment, hidden) = self.load()?;
+        let launch = Box::pin(self.launch(options, dev, export, deployment, &hidden));
+        launch.await.map_err(|error| hidden.error(error))
+    }
+    async fn launch(
+        &self,
+        options: &crate::Options,
+        dev: Option<&Dev>,
+        export: Export,
+        deployment: Deployment,
+        hidden: &Hidden,
+    ) -> Result<()> {
         let root = self.control.base()?;
         let records = Records::new(&root, &export.project.name);
         let mut lease = if self.check {
@@ -203,22 +214,24 @@ impl Run {
             // The launch record owns the listening address, site and data root.
             // Apply the same policy and service settings as a standalone server.
             // The host file wins over `.env`, and both win over the project file.
-            let environment = |key: &str| match key {
-                "PORT"
-                | "PH_SWITCHBOARD_PORT"
-                | "PH_USER_DATA_DIR"
-                | "PH_SWITCHBOARD_HOST"
-                | "PH_CONNECT_BUNDLE"
-                | "PH_CONNECT_SHA256" => None,
-                // As in TypeScript, only PH_REACTOR_DATABASE_URL replaces the
-                // storage that a host file names.
-                "PH_SWITCHBOARD_DATABASE_URL" if server.own_variables.contains(&key) => None,
-                _ if server.own_variables.contains(&key)
-                    && options.dotenv.iter().any(|name| name == key) =>
-                {
-                    None
-                }
-                _ => ph_switchboard::dotenv::variable(key),
+            let environment = |key: &str| {
+                server.variable(key, &|key: &str| match key {
+                    "PORT"
+                    | "PH_SWITCHBOARD_PORT"
+                    | "PH_USER_DATA_DIR"
+                    | "PH_SWITCHBOARD_HOST"
+                    | "PH_CONNECT_BUNDLE"
+                    | "PH_CONNECT_SHA256" => None,
+                    // As in TypeScript, only PH_REACTOR_DATABASE_URL replaces the
+                    // storage that a host file names.
+                    "PH_SWITCHBOARD_DATABASE_URL" if server.own_variables.contains(&key) => None,
+                    _ if server.own_variables.contains(&key)
+                        && options.dotenv.iter().any(|name| name == key) =>
+                    {
+                        None
+                    }
+                    _ => ph_switchboard::dotenv::variable(key),
+                })
             };
             let renown = cfg.node.renown.is_some();
             let workflows = cfg.workflow_runtime.is_some() || cfg.host_plugins.is_some();
@@ -247,7 +260,21 @@ impl Run {
                     .select_site(path.clone(), Some(bundle.inventory.sha256.clone())),
                 None => cfg.server.connect = None,
             }
+            // Before the check of a standalone server, which offers a variable
+            // that does not change this.
+            signed_in(&cfg, " or AUTH_ENABLED=true")?;
             options.override_config(&mut cfg)?;
+            let open = cfg.authorization.policy == AuthorizationPolicy::Open;
+            if open
+                && server
+                    .environment
+                    .get("AUTH_ENABLED")
+                    .is_some_and(|v| v == "true")
+            {
+                eprintln!(
+                    "Warning: every caller can read and write on this server. The host file sets config.switchboard.auth.enabled, but the environment selects the OPEN policy"
+                );
+            }
             Some(cfg)
         } else {
             None
@@ -275,7 +302,7 @@ impl Run {
                 app.close().await?;
             }
             return crate::print(
-                &json!({"project":export.project.name,"host":export.host.name,"switchboard":status,"connect":inventory,"notices":deployment.notices}),
+                &json!({"project":export.project.name,"host":export.host.name,"switchboard":status.map(|v| hidden.json(&v)),"connect":inventory,"notices":deployment.notices}),
             );
         }
         let lease = lease.as_mut().context("missing launch reservation")?;
@@ -292,6 +319,7 @@ impl Run {
                 base,
                 deployment: &deployment,
                 window: window.as_ref(),
+                hidden,
             };
             let prepared = session.publish(lease, &server);
             return attend(server, watch, |lost| async {
@@ -320,7 +348,7 @@ impl Run {
         let origin = format!("http://{}", server.address);
         let result=async {
             let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin,&home)),window.is_some())?;
-            ready(json!({"url":origin,"record":record,"connect":inventory,"notices":deployment.notices}))?;
+            ready(json!({"url":origin,"record":hidden.json(&json!(record)),"connect":inventory,"notices":hidden.json(&json!(deployment.notices))}))?;
             wait(lease,&format!("{origin}{home}"),window.as_ref(),None,shutdown_signal()).await
         }.await;
         result.and(server.stop().await)
@@ -342,6 +370,7 @@ struct Session<'a> {
     base: Option<String>,
     deployment: &'a Deployment,
     window: Option<&'a WindowLaunch>,
+    hidden: &'a Hidden,
 }
 impl Session<'_> {
     /// Tell other programs where the server is. Returns the page to open.
@@ -358,7 +387,7 @@ impl Session<'_> {
         let window = self.window.is_some();
         let record = lease.publish_host(self.export, Some(&outputs), browser.as_ref(), window)?;
         ready(
-            json!({"url":origin,"record":record,"status":server.app.status(),"notices":self.deployment.notices}),
+            json!({"url":origin,"record":self.hidden.json(&json!(record)),"status":self.hidden.json(&server.app.status()),"notices":self.hidden.json(&json!(self.deployment.notices))}),
         )?;
         Ok(format!("{origin}{}", base.unwrap_or("/")))
     }

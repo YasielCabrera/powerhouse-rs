@@ -61,7 +61,9 @@ fn explain(member: &str, at: &str, error: &str) -> anyhow::Error {
 }
 
 /// An absent key is no setting. `null` is a value, which most keys refuse.
-fn set<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn set<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(input).map(Some)
 }
 
@@ -74,17 +76,19 @@ macro_rules! settings {
         #[derive(Clone, Debug, Default, Deserialize)]
         #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
         pub(crate) struct $name {
-            $($(#[$at])* #[serde(deserialize_with = "set")] pub $field: Option<$type>,)*
+            $($(#[$at])* #[serde(deserialize_with = "crate::settings::set")] pub $field: Option<$type>,)*
         }
     )*};
 }
 macro_rules! choices {
-    ($($name:ident { $($value:ident)* })*) => {$(
+    ($($name:ident { $($(#[$at:meta])* $value:ident)* })*) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
         #[serde(rename_all = "kebab-case")]
-        pub(crate) enum $name { $($value),* }
+        pub(crate) enum $name { $($(#[$at])* $value),* }
     )*};
 }
+
+pub(crate) use {choices, settings};
 
 /// A key that takes a plain value or an object.
 #[derive(Clone, Debug)]
@@ -237,7 +241,7 @@ settings! {
     Shell { project: String, window: ShellWindow, tray: bool, file_associations: Vec<String>, }
     ShellWindow { title: String, width: u32, height: u32, }
     Wiring { start_order: Vec<String>, runtime_record: bool, csp_registry_sync: bool, }
-    SwitchboardConfig { switchboard: serde_json::Map<String, Value>, }
+    SwitchboardConfig { switchboard: layer::Layer, }
 
     ConnectConfig {
         branding: Branding,

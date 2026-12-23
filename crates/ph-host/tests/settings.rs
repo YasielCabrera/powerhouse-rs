@@ -253,6 +253,12 @@ fn a_valid_setting_without_an_effect_is_reported() {
         (CONNECT, "runner.devPlugins", json!(["./plugin.js"])),
         (CONNECT, "runner.cspRegistrySync", json!(true)),
         (CONNECT, "config.packages.externalEnabled", json!(true)),
+        (CONNECT, "reactor.workflows", json!(true)),
+        (
+            SWITCHBOARD,
+            "config.switchboard.attachments.downloadTargetMaxTtlSeconds",
+            json!(60),
+        ),
     ] {
         let deployment = single(module, &[(key, value)]).unwrap();
         let expected = format!("the host team: {key} has no effect here. ");
@@ -261,6 +267,24 @@ fn a_valid_setting_without_an_effect_is_reported() {
             "{key}: {:?}",
             deployment.notices
         );
+    }
+    let local = json!({"main": {"kind": "worker", "storage": {"kind": "idb", "dataDir": "x", "url": "y"},
+        "readModel": {"url": "z"},
+        "packages": {"specs": ["a"], "dynamic": true, "cdnUrl": "https://a.example"}}});
+    let notices = single(CONNECT, &[("reactor.backends", local)])
+        .unwrap()
+        .notices;
+    let notices = notices.join("\n");
+    for key in [
+        "storage.dataDir",
+        "storage.url",
+        "readModel",
+        "packages.specs",
+        "packages.dynamic",
+        "packages.cdnUrl",
+    ] {
+        let key = format!("reactor.backends.main.{key} has no effect");
+        assert!(notices.contains(&key), "{key}: {notices}");
     }
     let backends = json!({"main": {"kind": "in-process"}});
     let placed = [
@@ -315,4 +339,76 @@ fn connect_keeps_the_settings_that_it_has() {
         connect["reactor"]["featureFlags"]["documentDecisions"],
         true
     );
+}
+
+#[test]
+fn connect_shares_the_reactor_block_of_typescript() {
+    let connect = |settings: &[(&str, Value)]| {
+        let connect = single(CONNECT, settings).unwrap().connect.unwrap();
+        connect["connect"].clone()
+    };
+    let shared = json!({"url": "https://one.example", "chainId": 5});
+    let config = connect(&[
+        ("reactor.renown", shared),
+        ("config.renown.url", json!("https://two.example")),
+        (
+            "config.drives.preserveStrategy",
+            json!("preserve-by-url-and-detach"),
+        ),
+    ]);
+    let renown = json!({"url": "https://two.example", "chainId": 5});
+    assert_eq!(config["renown"], renown);
+    let strategy = &config["drives"]["preserveStrategy"];
+    assert_eq!(strategy, "preserve-by-url-and-detach");
+    let config = connect(&[]);
+    assert_eq!(config["drives"]["preserveStrategy"], "preserve-all");
+
+    // The address of a drive with a project hash has more than its slug.
+    let link = |slug: &str| format!("https://a.example/d/{slug}");
+    let config = connect(&[
+        (
+            "reactor.backends",
+            json!({"browser": {"kind": "worker"},
+                "main": {"kind": "remote", "remote": {"url": link("x")}}}),
+        ),
+        (
+            "reactor.placement.drives",
+            json!({"vetra": "main", "team": "main"}),
+        ),
+        (
+            "config.drives.defaultDrives",
+            json!([{"url": link("vetra-0123abcd")}, {"url": link("team-board")}]),
+        ),
+    ]);
+    let drives = &config["drives"]["defaultDrives"];
+    assert_eq!(drives[0]["sync"], false);
+    assert!(drives[1]["sync"].is_null());
+    let collections = json!({"team": {"backend": "main", "sync": false}});
+    assert_eq!(config["instance"]["collections"], collections);
+}
+
+#[test]
+fn the_outputs_of_a_server_have_its_base_path() {
+    let export = json!({
+        "format": "ph-host-export", "version": 1, "name": "both",
+        "project": {"name": "team", "root": "/project"},
+        "host": {"name": "both", "runner": {"module": COMPOUND},
+            "children": {"api": {"host": "api"}, "web": {"host": "web"}}},
+        "members": {
+            "api": {"name": "api", "runner": {"module": SWITCHBOARD},
+                "config": {"switchboard": {"server": {"basePath": "/team/"}}}},
+            "web": {"name": "web", "runner": {"module": CONNECT}, "config": {
+                "drives": {"defaultDrives": [
+                    {"url": {"$output": {"host": "api", "path": ["drives", "powerhouse", "url"]}}}]},
+                "renown": {"switchboardUrl":
+                    {"$output": {"host": "api", "path": ["endpoints", "graphql"]}}}}},
+        },
+    });
+    let export = Export::read(export.to_string().as_bytes()).unwrap();
+    let connect = export.deploy(Default::default()).unwrap().connect.unwrap();
+    let connect = &connect["connect"];
+    let url = &connect["drives"]["defaultDrives"][0]["url"];
+    assert_eq!(url, "${origin}/team/d/powerhouse");
+    let url = &connect["renown"]["switchboardUrl"];
+    assert_eq!(url, "${origin}/team/graphql");
 }

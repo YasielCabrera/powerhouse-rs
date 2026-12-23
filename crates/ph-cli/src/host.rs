@@ -1,7 +1,8 @@
 use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use ph_host::{Deployment, Export, Sources};
+use ph_host::{Deployment, Export, Hidden, Sources};
+use ph_identity::AuthorizationPolicy;
 use serde_json::{Value, json};
 mod launch;
 pub use launch::{Build, Control, Dev, Run};
@@ -51,7 +52,8 @@ pub struct Input {
     /// Base for host data paths. Defaults to .powerhouse within the project.
     #[arg(long)]
     user_data: Option<PathBuf>,
-    /// JSON name-to-string map of explicit settings. Public values only.
+    /// JSON name-to-string map for the $env values of the host. It wins over
+    /// the environment.
     #[arg(long)]
     variables: Option<PathBuf>,
     /// JSON producer name to outputs map for standalone consumers.
@@ -75,16 +77,14 @@ fn project_path(path: &Path) -> Result<PathBuf> {
 }
 
 impl Input {
+    /// The folder with the `.env` file of the host.
+    fn folder(&self) -> &Path {
+        let parent = self.file.parent().filter(|p| !p.as_os_str().is_empty());
+        let root = self.project_root.as_deref().or(parent);
+        root.unwrap_or(Path::new("."))
+    }
     fn sources(&self) -> Result<Sources> {
-        let root = match &self.project_root {
-            Some(root) => project_path(root)?,
-            None => project_path(
-                self.file
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new(".")),
-            )?,
-        };
+        let root = project_path(self.folder())?;
         let data = match &self.user_data {
             Some(path) => std::path::absolute(path)?,
             None => root.join(".powerhouse"),
@@ -101,7 +101,17 @@ impl Input {
             ..Default::default()
         };
         if let Some(file) = &self.variables {
-            sources.env = serde_json::from_slice(&fs::read(file)?)?;
+            // An error of the parser would repeat the value.
+            let entries: Value = serde_json::from_slice(&fs::read(file)?)
+                .ok()
+                .context("the file of --variables is not valid JSON")?;
+            let entries = entries.as_object();
+            for (name, value) in entries.context("the file of --variables must be an object")? {
+                let value = value.as_str();
+                let value =
+                    value.with_context(|| format!("{name} in --variables must be a string"))?;
+                sources.env.insert(name.clone(), value.to_owned());
+            }
         }
         if let Some(file) = &self.outputs {
             let entries: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(file)?)?;
@@ -111,8 +121,17 @@ impl Input {
         }
         Ok(sources)
     }
-    fn deployment(&self) -> Result<Deployment> {
-        Export::read(&fs::read(&self.file)?)?.deploy(self.sources()?)
+    /// Resolve a host. The names of its variables take the place of their
+    /// values in every message.
+    fn deploy(&self, export: &Export) -> Result<(Deployment, Hidden)> {
+        let mut sources = self.sources()?;
+        sources.shell = Some(|name| std::env::var(name).ok());
+        let hidden = sources.hidden.clone();
+        let deployment = export.deploy(sources).map_err(|e| hidden.error(e))?;
+        Ok((deployment, hidden))
+    }
+    fn deployment(&self) -> Result<(Deployment, Hidden)> {
+        self.deploy(&Export::read(&fs::read(&self.file)?)?)
     }
 }
 
@@ -137,11 +156,106 @@ fn config(s: &ph_host::Server, manifests: &[PathBuf]) -> Result<ph_switchboard::
     server.workflow_runtime = s.workflows.then_some(true);
     server.ai = s.ai.clone().map(serde_json::from_value).transpose()?;
     server.analytics = s.analytics.then_some(true);
-    server.validate()?;
+    server.privacy = s.privacy.clone().map(serde_json::from_value).transpose()?;
     Ok(server)
 }
 
-fn configs(deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Result<Value> {
+/// The same with `config.switchboard`, for a server that starts without the
+/// host file.
+fn settled(
+    s: &ph_host::Server,
+    manifests: &[PathBuf],
+) -> Result<(ph_switchboard::Config, Vec<String>)> {
+    let mut server = config(s, manifests)?;
+    let notices = server.environment_notices(|name| s.variable(name, &|_| None))?;
+    Ok((server, notices))
+}
+
+/// A host file is code of a project. It cannot open this computer to the
+/// network without a sign-in, and neither can a variable that somebody set for
+/// another server.
+fn signed_in(server: &ph_switchboard::Config, also: &str) -> Result<()> {
+    let access = &server.authorization;
+    ensure!(
+        server.server.host.is_loopback()
+            || access.policy != AuthorizationPolicy::Open
+            || access.access.mode == ph_switchboard::AccessMode::Licensed,
+        "this host listens on a network address, so it needs a sign-in. Set config.switchboard.auth.enabled in the host file{also}"
+    );
+    Ok(())
+}
+
+/// The settings file of a server for this host. It has only the access
+/// settings that the host names, so that the project file and the environment
+/// still decide the others. The host must be safe without them.
+fn settings(
+    s: &ph_host::Server,
+    manifests: &[PathBuf],
+    notices: &mut Vec<String>,
+) -> Result<Value> {
+    let (mut server, found) = settled(s, manifests)?;
+    notices.extend(found);
+    let mut value = json!(server);
+    let named = |names: &[&str]| names.iter().any(|name| s.environment.contains_key(*name));
+    let access = value["authorization"].as_object_mut().context("access")?;
+    for (key, names) in [
+        (
+            "policy",
+            &["AUTH_ENABLED", "DOCUMENT_PERMISSIONS_ENABLED"][..],
+        ),
+        ("admins", &["ADMINS"]),
+        ("protectedByDefault", &["DEFAULT_PROTECTION"]),
+        (
+            "requireAuthenticatedCaller",
+            &["REQUIRE_AUTHENTICATED_CALLER"],
+        ),
+        (
+            "requireAuthenticatedCallerExemptPaths",
+            &["REQUIRE_AUTHENTICATED_CALLER_EXEMPT_PATHS"],
+        ),
+        (
+            "access",
+            &[
+                "ACCESS",
+                "VETRA_GATE_URL",
+                "VETRA_APP_ID",
+                "ACCESS_GATE_GRACE_MS",
+            ],
+        ),
+    ] {
+        if !named(names) {
+            access.remove(key);
+        }
+    }
+    access.retain(|key, _| {
+        !matches!(
+            key.as_str(),
+            "purgeAuthorities" | "audience" | "maxTokenSeconds"
+        )
+    });
+    if access.is_empty() {
+        value
+            .as_object_mut()
+            .context("settings")?
+            .remove("authorization");
+    }
+    if !named(&["PH_KEYFRAMES"]) {
+        value["node"]
+            .as_object_mut()
+            .context("node")?
+            .remove("keyframes");
+    }
+    signed_in(&server, ". This command does not read AUTH_ENABLED")?;
+    let auth = &mut server.authorization;
+    if auth.admins.is_empty() && auth.policy == AuthorizationPolicy::AdminOnly {
+        notices.push("This host has a sign-in and names no administrator. Set ADMINS before the start, or auth.admins in powerhouse.config.json.".into());
+        auth.admins.push(format!("0x{:040}", 0));
+    }
+    server.validate()?;
+    Ok(value)
+}
+
+fn configs(mut deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Result<Value> {
     ensure!(!root.try_exists()?, "host output already exists");
     let parent = root
         .parent()
@@ -159,17 +273,11 @@ fn configs(deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Result<
         .iter()
         .map(dunce::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()?;
-    if let Some(s) = deployment.switchboard {
-        let server = config(&s, &manifests)?;
-        // An export carries no access policy and no keyframe rules. Leave both
-        // out, so that the project file and the environment still decide them.
-        let mut settings = json!(server);
-        settings.as_object_mut().unwrap().remove("authorization");
-        settings["node"]
-            .as_object_mut()
-            .unwrap()
-            .remove("keyframes");
-        put("switchboard.json", settings)?;
+    if let Some(s) = &deployment.switchboard {
+        put(
+            "switchboard.json",
+            settings(s, &manifests, &mut deployment.notices)?,
+        )?;
     }
     if let Some(mut desktop) = deployment.desktop {
         desktop.packages = manifests;
@@ -213,6 +321,13 @@ fn export_host(name: &str, project: &Path, source: &Path) -> Result<Export> {
 }
 
 impl Command {
+    /// The project of a command that reads the variables of a host.
+    pub fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::Inspect(input) | Self::Import { input, .. } => Some(input.folder()),
+            _ => None,
+        }
+    }
     pub fn run(&self, packages: &[PathBuf]) -> Result<Value> {
         match self {
             Self::Export {
@@ -228,8 +343,21 @@ impl Command {
                     json!({"host":name,"output":output,"members":export.members.keys().collect::<Vec<_>>()}),
                 )
             }
-            Self::Inspect(input) => Ok(json!(input.deployment()?)),
-            Self::Import { input, output } => configs(input.deployment()?, output, packages),
+            Self::Inspect(input) => {
+                let (mut deployment, hidden) = input.deployment()?;
+                if let Some(server) = &deployment.switchboard {
+                    let found = settings(server, &[], &mut deployment.notices);
+                    found.map_err(|e| hidden.error(e))?;
+                }
+                Ok(hidden.json(&json!(deployment)))
+            }
+            Self::Import { input, output } => {
+                let (deployment, hidden) = input.deployment()?;
+                let summary = configs(deployment, output, packages);
+                summary
+                    .map_err(|e| hidden.error(e))
+                    .map(|v| hidden.json(&v))
+            }
             Self::Resolve(input) => input
                 .sources()?
                 .resolve(&serde_json::from_slice(&fs::read(&input.file)?)?),

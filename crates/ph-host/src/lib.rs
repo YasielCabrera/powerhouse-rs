@@ -2,6 +2,7 @@
 //! and a co-hosted Connect site. Consumption of ph-host-export is data-only.
 //! Only a separate, explicit TS export step executes a project's host.js.
 mod browser;
+mod layer;
 mod native;
 pub mod plugins;
 pub mod runs;
@@ -18,7 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-pub use tokens::Sources;
+pub use tokens::{Hidden, Sources};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,7 +218,7 @@ impl Export {
                 SWITCHBOARD => {
                     ensure!(
                         server.is_none(),
-                        "select a single Switchboard per deployment"
+                        "{label}: a deployment has one Switchboard, and this host has several. Export and run each one as its own host with ph-rs run"
                     );
                     let member = Member::read(label, &sources.host(&host)?)?;
                     let settings = Server::project(&member, &sources, &mut notices)?;
@@ -225,9 +226,15 @@ impl Export {
                     server = Some(settings);
                 }
                 CONNECT => {
-                    ensure!(client.is_none(), "select a single Connect per deployment");
+                    ensure!(
+                        client.is_none(),
+                        "{label}: a deployment has one Connect, and this host has several. Export and run each one as its own host with ph-rs run"
+                    );
                     client = Some((label, host));
                 }
+                COMPOUND | DESKTOP => bail!(
+                    "{label} is a compound host of its own. List its members directly in this host, or run it alone with ph-rs run"
+                ),
                 name => bail!("{label}: no Rust host adapter for {name}"),
             }
         }
@@ -248,6 +255,19 @@ impl Export {
                 compound,
                 &mut notices,
             )?);
+        }
+        if let Some(site) = &browser {
+            let shown = sources.hidden.json(site).to_string();
+            let names = sources.hidden.names().into_iter();
+            let names: Vec<_> = names
+                .filter(|name| shown.contains(&format!("${{{name}}}")))
+                .collect();
+            if !names.is_empty() {
+                notices.push(format!(
+                    "Everybody who opens Connect can read the values of these variables: {}.",
+                    names.join(", ")
+                ));
+            }
         }
         if let Some(s) = &server {
             let mut node = s.node.clone();
@@ -270,7 +290,7 @@ impl Export {
             desktop,
             switchboard: server,
             connect: browser,
-            notices,
+            notices: notices.iter().map(|n| sources.hidden.text(n)).collect(),
         })
     }
 
@@ -343,6 +363,7 @@ const COMPOUND: &str = "@powerhousedao/host-core/runners/compound";
 const DESKTOP: &str = "@powerhousedao/desktop/runner";
 /// Why settings of the TypeScript package registry do nothing.
 const REGISTRY: &str = "A Rust host never loads packages from a registry while it runs.";
+const STRICT: &str = "A Rust server never moves to another port. Choose a free one with --port.";
 const VERB: &str = "ph-rs run starts the host, and ph-rs dev opens it in a window. Both activate the plugins of the verb run.";
 
 #[cfg(test)]

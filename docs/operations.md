@@ -44,7 +44,7 @@ ph-rs host import desktop.json --project-root "$PROJECT" \
   --user-data "$PWD/profiles" -o deployment
 ```
 
-Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--variables settings.json` for explicit token values and `--outputs producers.json` for consumer inputs. Treat values included in a browser configuration as public. `ph-rs host resolve expression.json` resolves a token template independently. Imported declarations do not install packages. Bind approved code-first versions with `--package`.
+Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--outputs producers.json` for consumer inputs. `ph-rs host resolve expression.json` resolves a token template independently. Imported declarations do not install packages. Bind approved code-first versions with `--package`.
 
 To start the host directly, provide the JSON export or substitute the host name in its trusted project. Use `--connect site.zip --connect-sha256 HEX` for a prebuilt site or `--app PATH` to compile the host's Connect member. The [reusable shell](connect.md#reuse-the-connect-shell) also works here. Leave both options off for a server without a site. A compound host shares one HTTP origin.
 
@@ -62,31 +62,71 @@ ph-rs stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
 
 The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph-rs ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. It sends a signal on macOS and Linux and uses the pipe `\\.\pipe\ph-stop-PID` on Windows. The [stop check](../interop/host-stop.mjs) runs it. Use [`ph-rs dev` and `ph-rs build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
 
+### Variables of a host file
+
+`{ $env: "NAME" }` in a host reads `NAME` from the shell or from the `.env` file of the project, as in TypeScript. `--variables settings.json` is a JSON object of names and values, and it wins over both. A missing variable is an error that names it. Rust accepts `$env` for every value of a host. The types of TypeScript refuse it in some places, such as `runner.host`.
+
+`ph-rs` never prints the value of such a variable. The output of `host inspect` and `run`, a notice or an error shows `${NAME}` instead. The files of `host import` contain the values, because a server and a site need them. Treat every value in the configuration of Connect as public. A notice lists the variables whose values it contains. `ph-rs host resolve` is a tool for templates. It reads only the names in `--variables`, and it prints the result.
+
 ### Settings of a host file
 
-`ph-rs` checks a host file with the strict schemas of TypeScript. An unknown key stops every command that reads the file, and the error names the member and the key, such as `the member api (team-switchboard): unknown setting runner.prot`. An error never repeats the value.
+A host file is a complete source for the settings that a Rust server has. You need no second `--config` file for it. `ph-rs` checks the file with the strict schemas of TypeScript. An unknown key stops every command that reads the file, and the error names the member and the key, such as `the member api (team-switchboard): unknown setting runner.prot`. An error never repeats the value.
 
-A valid setting that Rust does not have becomes a notice of `host inspect`, `host import` and `run`, or an error when the server would otherwise be less safe or lose data.
+A valid setting that Rust does not have becomes a notice of `host inspect`, `host import` and `run`. It is an error when the server would otherwise be less safe or lose data, and the error names the Rust setting or command to use.
 
 | Setting | On a Rust host |
 | --- | --- |
 | `profile` | `name` names the app. `appId`, `icon` and `description` are for the installer |
-| `reactor.protocol`, `reactor.drives`, `reactor.workflows`, `reactor.renown` | Supported |
-| `reactor.backends` of a Switchboard | One `in-process` backend with `memory`, `path` or `postgres` storage. `packages` has no effect. Other kinds, a second backend and `readModel.url` are errors |
-| `reactor.backends` of Connect | One browser backend with `idb` or `memory` storage, and any number of `remote` backends on different servers |
-| `reactor.placement` | Supported by Connect without `primary`, which TypeScript refuses too. A server has one backend, so `drives` and `newDrives` give a notice there. A name that is not in `backends` is an error |
+| `reactor.protocol`, `reactor.drives`, `reactor.renown` | Supported |
+| `reactor.workflows` | Supported on a server. A notice for Connect, which has no workflow screens |
+| `reactor.backends` of a Switchboard | One `in-process` backend with `memory`, `path` or `postgres` storage. PostgreSQL needs `PH_REACTOR_DATABASE_URL`. `packages` has no effect |
+| `kind: "worker"` of a Switchboard | An error. Use `in-process`, and set the number of workers with `config.switchboard.workers.executor.count` or `REACTOR_WORKERS` |
+| `kind: "remote"` of a Switchboard | An error. Declare the drive in `reactor.drives` with `remote.url` |
+| A second backend of a Switchboard | An error. Run another server for it |
+| `storage.url` of a backend | An error, because it can hold a password. Set `PH_REACTOR_DATABASE_URL` |
+| `readModel.url` of a backend | An error. The read model is in the store of the backend |
+| `reactor.backends` of Connect | One browser backend with `idb` or `memory` storage, and any number of `remote` backends on different servers. Other storage settings, `readModel` and `packages` of the browser backend give a notice |
+| `reactor.placement` | Supported by Connect without `primary`, which TypeScript refuses too. A server has one backend, so `drives` and `newDrives` give a notice there, and `primary` can only name that backend. A name that is not in `backends` is an error |
 | `reactor.router`, `reactor.namespace` | Supported by Connect. A notice on a server |
 | `runner.port` | Supported on a server and on a host with only a Connect. The server of a compound host serves its Connect too, so the port of that member gives a notice |
-| `runner.host` | A loopback address |
-| `runner.plugins` | The plugins of TypeScript that Rust has. Others need an approved [package](packages.md) |
+| `runner.host`, `config.switchboard.server.host` | An IP address or `localhost`. The default is `127.0.0.1`, where TypeScript listens on every interface. A network address needs a sign-in, such as `config.switchboard.auth.enabled`. `PH_ALLOW_PUBLIC_OPEN` does not change this for a host file. Only a server with `auth.access.mode: "licensed"` and no other sign-in needs that variable too |
+| `runner.plugins` | The plugins of TypeScript that Rust has. Others need an approved [package](packages.md). Without the list, a Rust server has neither MCP nor attachments, where TypeScript has both. `config.switchboard.features.mcp` turns on MCP |
 | `runner.strictPort` | A Rust server is [always strict](#a-port-that-is-in-use). `false` gives a notice |
 | `runner.dev`, `runner.defaultVerb: "dev"` | A notice. Use [`ph-rs dev`](packages.md#reload-a-package-while-you-edit-it) |
 | `runner.outDir`, `runner.openBrowser`, `runner.routes`, `runner.proxy`, `runner.devPlugins`, `cspRegistrySync` | A notice |
 | `config` of Connect | Supported, without packages from a registry |
+| `config.switchboard` | See the next table |
 | `config.startOrder` of a compound host | Checked. The Switchboard always starts before Connect |
 | `config.runtimeRecord` | `false` gives a notice, because `ps` and `stop` need the record |
 | `runner.shell` of a desktop host | `window`, `tray` and `fileAssociations`. `shell.project` and the options for the TypeScript backend give a notice |
+| Two Switchboards or two Connects in one host | An error. Export and run each one as its own host |
+| A compound host as a member | An error. List its members directly |
 | `https` | An error. See [Serve HTTPS](deployment.md#serve-https) |
+
+`config.switchboard` has the settings of a TypeScript server. Each supported key acts as the environment variable with the same meaning. It wins over `powerhouse.config.json`, and a variable from `.env` or the shell wins over it, key by key, as in TypeScript.
+
+| Key in `config.switchboard` | On a Rust host |
+| --- | --- |
+| `auth.enabled`, `auth.admins`, `auth.documentPermissions.enabled`, `auth.defaultProtection` | Supported. Without `defaultProtection` a Rust server [protects documents by default](qualification.md#boundaries-to-preserve) |
+| `auth.requireAuthenticatedCaller`, `auth.requireAuthenticatedCallerExemptPaths`, `auth.resolveIdentity`, `auth.credentialCacheTtlMs` | Supported |
+| `auth.access` | `mode`, `gateUrl`, `appId` and `graceMs`. `gateToken` is an error. Set `VETRA_GATE_TOKEN` |
+| `auth.renown` | `url`, `switchboardUrl` and the source `remote`. Other sources are an error. Set `node.renownDirectory` in a `--config` file |
+| `auth.skipCredentialVerification` | `true` is an error |
+| `auth.ownerClaim`, `auth.offlineCredentials`, `auth.wsRecheckMs`, `auth.documentPermissions.cacheTtlMs`, `auth.attachmentReadsFollowDocumentPolicy: false` | A notice |
+| `server.basePath`, `server.publicUrl`, `server.host` | Supported |
+| `server.strictPort: false`, `server.gatewayAdapter` | A notice |
+| `storage.inMemory`, `storage.keyframes` | Supported. `inMemory` cannot contradict the storage of the backend |
+| `storage.userDataDir` | An error. Use `--user-data` |
+| `storage.pglite`, `storage.migratePglite`, `storage.forcePgVersion` | A notice |
+| `inspection`, `features.documentModelSubgraphs`, `features.workflows` | Supported |
+| `features.mcp`, `features.privacy` | Supported. With a `runner.plugins` list, the plugin must be in the list too. `privacy.deploymentSecret` is an error. Set `PH_PRIVACY_DEPLOYMENT_SECRET` |
+| `workers` | Supported without `poolSize`, because one pool serves every worker. Size it with `hostPoolSize` |
+| `packages` | A notice. See [packages](packages.md) |
+| `attachments` | `downloadTargetMaxTtlSeconds` and `serviceUrl`. `urlSigningSecret` and S3 storage are errors, because they hold secrets. Set `PH_ATTACHMENT_URL_SIGNING_SECRET`, or `PH_ATTACHMENT_STORAGE=s3` and the `PH_ATTACHMENT_S3_` variables |
+| `identity` | `keypairPath` and `requireExisting` are errors. Set `PH_RENOWN_PRIVATE_KEY` to use another key. `baseUrl` gives a notice |
+| `configFile` | An error. The server reads `powerhouse.config.json` of `--project` |
+
+`host import` writes the access settings that the file names to `switchboard.json`. The project file and the environment decide the others.
 
 ## Enroll a client and synchronize a private drive
 
@@ -330,7 +370,7 @@ A server combines these layers. Each layer wins over the layers above it in the 
 | Shell | Environment variables |
 | Command-line options | See `ph-switchboard --help` |
 
-This applies to `ph-switchboard`, and to `ph-rs serve`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the values that a host file sets itself, such as the protocol and the storage, it also wins over `.env`, as in TypeScript. `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
+This applies to `ph-switchboard`, and to `ph-rs serve`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the protocol, the storage and `reactor.workflows`, a host file also wins over `.env`, as in TypeScript. The variables of `.env` win over its [`config.switchboard`](#settings-of-a-host-file). `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
 
 Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
 
