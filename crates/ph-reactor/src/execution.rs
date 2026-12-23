@@ -114,13 +114,8 @@ pub fn event_row(event: &Stored) -> Result<Row> {
 impl Reactor {
     pub async fn resolve(&self, key: &DocumentKey) -> Result<DocumentKey> {
         key.validate()?;
-        if self
-            .store()
-            .get(HEAD, &key.storage_key())
-            .await?
-            .value
-            .is_some()
-        {
+        let head = self.latest(HEAD, &key.storage_key()).await?;
+        if head.value.is_some() {
             return Ok(key.clone());
         }
         let (_, id) = self.record::<String>(SLUG, &key.storage_key()).await?;
@@ -130,7 +125,9 @@ impl Reactor {
     }
     pub(crate) async fn head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {
         self.verify_profile().await?;
-        self.record(HEAD, &key.storage_key()).await
+        let head = self.latest(HEAD, &key.storage_key()).await?;
+        let document = head.value.map(serde_json::from_value).transpose()?;
+        Ok((head.revision, document))
     }
     /// Internal, unfiltered physical history for trusted projection and sync
     /// adapters. Public application reads must go through `View`.

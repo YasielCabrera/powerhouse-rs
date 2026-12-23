@@ -10,6 +10,7 @@ async-trait.workspace=true
 ph-drive = { path = "../ph-drive" }
 ph-identity = { path = "../ph-identity" }
 anyhow.workspace = true
+futures.workspace = true
 ph-wire = { path = "../ph-wire" }
 ph-store = { path = "../ph-store" }
 ph-signing = { path = "../ph-signing" }

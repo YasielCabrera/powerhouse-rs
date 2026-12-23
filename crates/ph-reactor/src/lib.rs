@@ -36,6 +36,7 @@ pub use paging::OperationPage;
 pub use protocol::{FeatureFlags, Protocol};
 mod purge;
 mod readonly;
+mod reads;
 pub use readonly::ReadOnlyModel;
 mod telemetry;
 pub use telemetry::{Failure, Observation, Observer, notify};
@@ -213,6 +214,7 @@ struct Inner {
     records_checked: AtomicBool,
     upgrading: tokio::sync::Mutex<()>,
     structure: tokio::sync::Mutex<structure::Structure>,
+    reads: reads::Reads,
     parents: std::sync::OnceLock<ParentIndex>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
@@ -261,6 +263,7 @@ impl Builder {
                 ahead: self.store.ahead(),
                 unsettled: Default::default(),
                 structure: Default::default(),
+                reads: Default::default(),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),
@@ -410,6 +413,16 @@ impl Reactor {
         let document = head.map(|head| head.document);
         let live = document.filter(|doc| doc.ready() && !doc.deleted());
         Ok(live.map(|doc| doc.header.document_type))
+    }
+    /// A document as it is now, for `HEAD` and `VIEW`. Many callers can ask for
+    /// the same one at once.
+    async fn latest(&self, ns: &'static str, key: &str) -> Result<ph_store::Record> {
+        if self.2 == State::Ahead {
+            return Ok(self.store().get(ns, key).await?);
+        }
+        let (store, id) = (self.store().clone(), key.to_owned());
+        let read = async move { store.get(ns, &id).await };
+        Ok(self.0.reads.get(ns, key, read).await?)
     }
     async fn record<T: DeserializeOwned>(&self, ns: &str, key: &str) -> Result<(u64, Option<T>)> {
         let r = self.store().get(ns, key).await?;

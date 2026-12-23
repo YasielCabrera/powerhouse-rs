@@ -266,7 +266,7 @@ impl Reactor {
     }
     pub(crate) async fn published(&self, key: &str) -> Result<(u64, Option<Published>)> {
         self.verify_profile().await?;
-        let record = self.store().get(VIEW, key).await?;
+        let record = self.latest(VIEW, key).await?;
         let view = record.value.map(Published::parse).transpose()?;
         Ok((record.revision, view))
     }
