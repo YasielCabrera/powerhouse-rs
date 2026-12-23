@@ -16,9 +16,9 @@ There are three ways to ship a desktop app. Choose one by what the app contains:
 | Tray icon, and an app that continues without its window | Yes | No | No |
 | Signed updates | Yes | No | No |
 | `settings.json` for the person who uses the app | [If the app has a sign-in page](#settings-of-the-person-who-uses-the-app) | No | No |
-| One window for each profile, also after a second start | Yes | No | No |
-| Log file | Yes | No | No |
-| Message when the app cannot start | On its page if the app has a sign-in page. Otherwise only in the log | Only on a terminal | Only on a terminal |
+| One window for each profile, also after a second start | Yes | [Yes](#start-log-and-error-message) | [Yes](#start-log-and-error-message) |
+| Log file | Yes | [`logs` in the profile](#start-log-and-error-message) | [`logs` in the profile](#start-log-and-error-message) |
+| Message when the app cannot start | On its page if the app has a sign-in page. Otherwise only in the log | A dialog of the system | A dialog of the system |
 | Documents that open from the file manager | On Windows and Linux. [Not on macOS](#limits-of-the-published-shell) | No | No |
 | Exports and other downloads | [Not on macOS](#limits-of-the-published-shell). Not tested on Windows and Linux | A save dialog | A save dialog |
 | Node in the installer | Always | Only with `--node-runtime` | Only with `--node-runtime` |
@@ -122,7 +122,7 @@ ph-rs connect build examples/field-notes -o target/field-site.zip
 ph-window --connect target/field-site.zip --data-dir target/field-profile
 ```
 
-Create a local drive, choose **Add new**, add a **Sprint**, then reopen the same profile. The Rust launcher chooses a free port on first launch, records it under the profile and reuses it. A busy port, a competing instance or a changed installed asset stops startup. Keep the profile, its window data and the webview's application data together. The worker and the optional Switchboard have separate stores. Connect a drive to replicate between them. The embedded-service API above is the option for sharing one database.
+Create a local drive, choose **Add new**, add a **Sprint**, then reopen the same profile. The Rust launcher chooses a free port on first launch, records it under the profile and reuses it. A busy port or a changed installed asset stops the start with [a message](#start-log-and-error-message). A second start of the same profile shows the open window. Keep the profile, its window data and the webview's application data together. The worker and the optional Switchboard have separate stores. Connect a drive to replicate between them. The embedded-service API above is the option for sharing one database.
 
 The window shows only its own `http://127.0.0.1:PORT` origin. A link to another site opens in the [system browser](#open-a-page-in-the-system-browser). Treat every bundled script and dependency as trusted. On macOS 14 and later the launcher selects a WebKit data store by profile directory. A private per-origin key file in the profile lets the dedicated identity worker wrap its signing key without persisting a structured clone of a `CryptoKey`. The native bootstrap passes the wrapping material to the fixed worker before the UI starts. No HTTP endpoint exports it. The origin's IndexedDB holds the sealed identity. Back up the profile securely. Moving or deleting either part can leave a profile inaccessible.
 
@@ -250,6 +250,17 @@ A TypeScript host gives a configured drive an earlier document format, which Rus
 The import does not copy attached files, the application key or processor data. The report names the documents with attached files. After the change, only the earlier app and the backup of its folder have these files. Processors build their data again.
 
 The documents of the browser side of the app are in a second store. The app offers to copy them in its window, as [a site does](connect.md#replace-a-typescript-site).
+
+## Start, log and error message
+
+`ph-window`, `ph-desktop`, the tracker and a project from `ph-rs new` start through one helper, [`ph_desktop::start`](../crates/ph-desktop/src/start.rs). An app that calls `start::run` and `Desktop::run_window` gets the same behavior:
+
+- **One window for each profile.** A second start brings the open window to the front, also when it is minimized, and ends with success. A system can refuse the focus: Wayland always does, and macOS does it for a program that the person did not start from the Finder or the Dock. The app then restores the window and asks for attention in the dock or the taskbar. If the first window closes at that moment, the second start waits until its documents are written, and opens the profile. A window that does not answer for 20 seconds is an error. An app with `--memory` has no profile, so it can run many times.
+- **A log file** in the profile, `logs/desktop.log`. A file of 1 MiB becomes `desktop.1.log`, and the app keeps three earlier files. The log has the start and the warnings of the app and its local services.
+- **A message for a start error.** The dialog has the reason and the path of the log. The program ends with status 1. It prints the error to stderr too. A program in a terminal opens no dialog. On Linux the dialog needs `zenity`.
+- **No console window** next to a release build for Windows. The program still prints to the terminal that started it, for example for `--help`. The attribute `windows_subsystem` in the binary does this, as in [the application entry](../crates/ph-desktop/src/main.rs).
+
+A person can send the log to the publisher. It contains no console output of packages. A warning that can quote a document or an answer of a package has only its first part, with the note `(details left out)`. The app hides text that looks like a token or a key, and the user, password and query of each address. A start error has its full text, which can include paths on the computer. `RUST_LOG` and `LOG_LEVEL` do not change this log.
 
 ## Platform requirements
 

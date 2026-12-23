@@ -1,18 +1,22 @@
 //! Desktop Connect host. The OS event loop lives on the main thread while
 //! the HTTP service, including any local Reactor, runs on Tokio workers.
+// Windows opens a console next to a program without this.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use ph_desktop::{
     Config,
+    start::{self, Instance, Report, Shown},
     window::{Probe, WebWindow, Window},
 };
 use ph_packages::archive::{Application, file_digest};
 use ph_switchboard::runtime::CancellationToken;
 use ph_window::{EarlierStore, Service};
 use std::{
-    fs::{self, File},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
 };
 
 const INSTALLED: Option<&str> = option_env!("PH_DESKTOP_BUNDLE");
@@ -188,14 +192,9 @@ fn run(args: Options) -> Result<()> {
     }
     node.directory()?;
     let root = dunce::canonicalize(&node.data_dir)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .create(true)
-        .open(root.join("window.lock"))?;
-    lock.try_lock()
-        .context("this application profile is already open")?;
+    let Some(mut instance) = Instance::claim(&root)? else {
+        return Ok(());
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(3)
@@ -225,14 +224,14 @@ fn run(args: Options) -> Result<()> {
             .base()
             .to_owned();
         let server = runtime
-            .block_on(Service::start(
+            .block_on(Box::pin(Service::start(
                 site,
                 assets.digest.take(),
                 assets.services.take(),
                 &node,
                 port,
                 None,
-            ))
+            )))
             .with_context(|| format!("open Connect on 127.0.0.1:{port}"))?;
         let address = server.address();
         if let Err(error) = remember(&root, address.port()) {
@@ -266,7 +265,8 @@ fn run(args: Options) -> Result<()> {
             save: args.probe_save,
         }),
     }
-    .run(stop);
+    .run(stop, Some(&instance));
+    instance.close();
     if let Some(server) = service {
         let lost = matches!(&server,Service::Node(s) if s.lost().is_cancelled());
         runtime.block_on(server.stop())?;
@@ -291,13 +291,22 @@ fn refuse(earlier: &EarlierStore, settings: Window) -> Result<()> {
         settings,
         probe: None,
     }
-    .run(CancellationToken::new());
+    .run(CancellationToken::new(), None);
     runtime.block_on(page.stop())?;
     result?;
-    bail!("documents of an earlier version need an import")
+    Err(Shown("documents of an earlier version need an import".into()).into())
 }
-fn main() -> Result<()> {
-    run(Options::parse())
+fn main() -> ExitCode {
+    start::console();
+    let args = Options::parse();
+    let report = if args.probe {
+        Report::Probe
+    } else if args.parent {
+        Report::Print
+    } else {
+        Report::Dialog
+    };
+    start::run("Powerhouse Connect", report, || run(args))
 }
 
 #[cfg(test)]

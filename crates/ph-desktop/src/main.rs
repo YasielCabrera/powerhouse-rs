@@ -1,7 +1,12 @@
+// Windows opens a console next to a program without this.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use anyhow::Result;
 use clap::Parser;
-use ph_desktop::{Config, Desktop};
-use std::path::PathBuf;
+use ph_desktop::{
+    Config, Desktop,
+    start::{self, Report},
+};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(version, about = "Powerhouse desktop • local-first document workspace")]
@@ -50,8 +55,17 @@ struct Options {
     #[arg(long, default_value_t = 780)]
     height: u16,
 }
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    start::console();
     let args = Options::parse();
+    let report = if args.smoke_test.is_some() || args.memory {
+        Report::Print
+    } else {
+        Report::Dialog
+    };
+    start::run("Powerhouse", report, || run(args))
+}
+fn run(args: Options) -> Result<()> {
     #[cfg(feature = "embedded")]
     let services = args
         .services

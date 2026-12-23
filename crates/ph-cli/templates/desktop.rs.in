@@ -1,7 +1,16 @@
+// Windows opens a console next to a program without this.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use @CRATE@::{editors, models, processors, subgraphs};
-use ph_desktop::{Config, Desktop, switchboard};
+use ph_desktop::{
+    Config, Desktop,
+    start::{self, Report},
+    switchboard,
+};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    start::run("Notes", Report::Dialog, run)
+}
+fn run() -> anyhow::Result<()> {
     let config = Config {
         examples: false,
         document_drive: true,

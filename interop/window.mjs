@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { createServer as createSite } from "node:http";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   mkdtempSync,
   readFileSync,
@@ -20,6 +20,7 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 import { SwitchboardClient, buildAndSignCredential } from "@renown/sdk";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { list, runWindow, script } from "./window-run.mjs";
@@ -105,7 +106,23 @@ async function verifyProfile(program, args) {
   const occupied = createServer().listen(Number(port), "127.0.0.1");
   await once(occupied, "listening");
   try {
-    assert.throws(() => run("--probe-read", first.id), /127\.0\.0\.1:/);
+    assert.throws(
+      () => run("--probe-read", first.id),
+      ({ status, stdout, stderr }) => {
+        const address = "127.0.0.1:" + port;
+        assert.equal(status, 1);
+        assert(stderr.includes(address), stderr);
+        // The text of the dialog that a person would see.
+        const { dialog } = JSON.parse(stdout);
+        const log = join(profile, "logs/desktop.log");
+        assert(dialog.includes(address) && dialog.includes("desktop.log"));
+        assert.match(
+          readFileSync(log, "utf8"),
+          new RegExp("ERROR start: .*127\\.0\\.0\\.1:" + port),
+        );
+        return true;
+      },
+    );
   } finally {
     await new Promise((done) => occupied.close(done));
   }
@@ -114,6 +131,48 @@ async function verifyProfile(program, args) {
     assert.equal(next[key], first[key], key);
   console.log(
     "PASS  Desktop Connect, signed code-first document, occupied port refusal, persistent origin and identity",
+  );
+}
+
+// A second start shows the window of the first one, also when it is minimized.
+async function verifySecondStart() {
+  const file = join(root, "second-start.js");
+  writeFileSync(
+    file,
+    script(async ({ until, count, pause }) => {
+      await pause(1000);
+      const allowed = document.hasFocus();
+      window.ipc.postMessage('{"minimize":true}');
+      await until(() => count("raised"), "second start");
+      return allowed;
+    }),
+  );
+  const args = ["--connect", site, "--data-dir", join(root, "one-window")];
+  const first = await runWindow(
+    bin("ph-window"),
+    [...args, "--window", windowConfig, "--probe", "--probe-script", file],
+    {
+      cwd: root,
+      env,
+      onEvent: async ({ minimized }) => {
+        if (!minimized) return;
+        const second = await promisify(execFile)(
+          bin("ph-window"),
+          [...args, "--probe"],
+          { cwd: root, env, timeout: 60000 },
+        );
+        assert.deepEqual(second, { stdout: "", stderr: "" });
+      },
+    },
+  );
+  const [raised, ...more] = list(first.events, "raised");
+  assert.deepEqual(more, []);
+  assert.equal(raised.minimized, false);
+  // macOS gives the focus only to a program that the person started, and a
+  // display without a window manager gives it to none.
+  if (!mac && first.report.result) assert.equal(raised.focused, true);
+  console.log(
+    `PASS  A second start restores the minimized window (${raised.focused ? "with" : "the system refused"} the focus) and ends without an error`,
   );
 }
 
@@ -348,6 +407,10 @@ async function verifyConnect(renown, settings) {
       data: readFileSync(join(files, name)).toString("base64"),
     })),
   );
+  const log = readFileSync(join(root, "account/logs/desktop.log"), "utf8");
+  assert.match(log, /Switchboard listening/);
+  for (const secret of ["Rainfall", "first sample", "Blue Hill", "eyJ"])
+    assert(!log.includes(secret), secret);
   assert.deepEqual(imported.report.result.sort(), [
     ["Desktop beta", "Verify the release build"],
     ["Rainfall log", "Record first sample"],
@@ -495,6 +558,7 @@ try {
         "--window",
         windowConfig,
       ]);
+      await verifySecondStart();
       await verifyConnect(renown, {
         node: {
           renownDirectory: { chainId: 1, accounts: [renown.wallet.address] },

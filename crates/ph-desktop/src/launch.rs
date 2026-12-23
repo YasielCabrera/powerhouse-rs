@@ -18,6 +18,7 @@ pub fn launch(
         if let Some(path) = path {
             config.data_dir = path;
         }
+        crate::start::describe(title, &config);
         return Ok((config, title.into()));
     };
     let bundle: Application =
@@ -31,6 +32,7 @@ pub fn launch(
     };
     config.app_name = bundle.product_name.clone();
     config.examples &= !bundle.no_examples;
+    crate::start::describe(&bundle.product_name, &config);
     if !bundle.packages.is_empty() || bundle.node_sha256.is_some() {
         let resources = resource_directory(&bundle)?;
         if let Some(digest) = &bundle.node_sha256 {

@@ -295,6 +295,23 @@ pub fn load(specifier: &str, export: &str) -> Result<Vec<Model>> {
 /// Common ES module loader used by trusted model and extension workers.
 pub const SOURCE_LOADER: &str = include_str!("../loader.mjs");
 
+/// A command for Node. An installed desktop app for Windows has no console,
+/// and the system would open a visible one for each of its Node processes.
+pub fn node_command(program: &std::path::Path) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::{Console::GetConsoleWindow, Threading::CREATE_NO_WINDOW};
+        // SAFETY: the function has no arguments and only reads.
+        if unsafe { GetConsoleWindow() }.is_null() {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    command
+}
+
 /// Launch Node with `--input-type=module --eval <bootstrap> <source.len()>`
 /// and write the embedded module to stdin before starting the RPC protocol.
 pub const NODE_BOOTSTRAP: &str = include_str!("../bootstrap.mjs");

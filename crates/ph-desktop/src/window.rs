@@ -3,7 +3,11 @@
 //! The page gets the same network, storage, worker and credential interfaces
 //! that it uses in a browser. The only native command is
 //! `phDesktop.openExternal`, which opens a web page in the system browser.
-use crate::{egui, theme};
+use crate::{
+    egui,
+    start::{Instance, Raised},
+    theme,
+};
 use anyhow::{Context, Result, bail, ensure};
 use ph_sdk::CancellationToken;
 use serde::Deserialize;
@@ -52,6 +56,8 @@ enum Event {
     Cancelled(String),
     /// A message for the user.
     Failed(String),
+    /// Another start asked for this window.
+    Raised(Raised),
 }
 impl Event {
     fn to_json(&self) -> Value {
@@ -60,6 +66,9 @@ impl Event {
             Self::Saved(path) => json!({"saved":path}),
             Self::Cancelled(name) => json!({"cancelled":name}),
             Self::Failed(message) => json!({"message":message}),
+            Self::Raised(Raised { focused, minimized }) => {
+                json!({"raised":{"focused":focused,"minimized":minimized}})
+            }
         }
     }
 }
@@ -167,12 +176,17 @@ impl WebWindow {
         let literal = Zeroizing::new(serde_json::to_string(bytes.as_slice())?);
         Ok(include_str!("window/profile.js")
             .replace("__PH_ORIGIN__", &serde_json::to_string(&local)?)
-            .replace("__PH_WORKER__", &serde_json::to_string(&worker)?)
+            .replace("__PH_WORKER__", &serde_json::to_string(worker.as_str())?)
             .replace("__PH_PROFILE__", &literal))
     }
     /// Run on the main thread. Cancelling `stop` closes the window and
-    /// returns control to the caller so the embedded services can drain.
-    pub fn run(mut self, stop: CancellationToken) -> Result<Option<Value>> {
+    /// returns control to the caller so the embedded services can drain. A
+    /// later start of the same `instance` brings the window to the front.
+    pub fn run(
+        mut self,
+        stop: CancellationToken,
+        instance: Option<&Instance>,
+    ) -> Result<Option<Value>> {
         self.settings.validate()?;
         origin(&self.url)?;
         if let Some(probe) = &self.probe {
@@ -210,6 +224,12 @@ impl WebWindow {
             options,
             Box::new(move |cc| {
                 let (events, received) = Events::new(cc.egui_ctx.clone());
+                if let Some(instance) = instance {
+                    let events = events.clone();
+                    instance.show(cc.egui_ctx.clone(), move |raised| {
+                        events.send(Event::Raised(raised));
+                    });
+                }
                 Ok(Box::new(Shell {
                     downloads: Rc::new(RefCell::new(Downloads::new(events.clone())?)),
                     events,
@@ -290,7 +310,8 @@ impl Shell {
                 .with_data_store_identifier(uuid::Uuid::parse_str(&key[..32])?.into_bytes())
                 .with_initialization_script_for_main_only(self.config.native_worker()?, true)
                 .with_on_web_content_process_terminate_handler(|| {
-                    eprintln!("WebKit content process stopped")
+                    eprintln!("WebKit content process stopped");
+                    tracing::error!("the WebKit content process stopped");
                 })
         };
         // Some systems report the address of the window for a message from a
@@ -319,8 +340,16 @@ impl Shell {
                 let call = serde_json::from_str::<Call>(message.body());
                 let Some(call) = call.ok().filter(|call| call.token == token) else {
                     let report = serde_json::from_str::<Value>(message.body());
-                    if probe && report.is_ok_and(|r| r["ready"].is_boolean()) {
+                    let Some(report) = report.ok().filter(|_| probe) else {
+                        return;
+                    };
+                    if report["ready"].is_boolean() {
                         let _ = tx.try_send(message.into_body());
+                    } else if report["minimize"] == true {
+                        let minimize = egui::ViewportCommand::Minimized(true);
+                        events.context.send_viewport_cmd(minimize);
+                        // A minimized window draws no frame that prints events.
+                        println!("{}", json!({"minimized":true}));
                     }
                     return;
                 };
@@ -440,6 +469,8 @@ impl Shell {
             }
             if let Event::Failed(message) = event {
                 eprintln!("{message}");
+                // The message can have the name of a document.
+                tracing::warn!("the window shows a message about a page or a file");
                 self.notice = Some(message);
                 ctx.request_repaint();
             }

@@ -16,6 +16,7 @@ use ph_desktop::{
     icons as icon,
     runtime::Peer,
     sdk::{Action, DocumentKey, Filter, system_models},
+    start::Report,
     workspace::Snapshot,
 };
 use serde_json::json;
@@ -52,6 +53,16 @@ pub struct Options {
     exercise: bool,
     #[arg(long, hide = true, requires = "capture", conflicts_with = "exercise")]
     reconnect: bool,
+}
+impl Options {
+    /// A captured window is a test, so it opens no dialog.
+    pub fn report(&self) -> Report {
+        if self.capture.is_some() {
+            Report::Print
+        } else {
+            Report::Dialog
+        }
+    }
 }
 async fn prepare(ws: &mut Workspace, opts: &Options) -> Result<()> {
     ws.include_history(opts.capture.is_some());
