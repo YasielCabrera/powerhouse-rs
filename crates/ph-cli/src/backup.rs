@@ -79,12 +79,14 @@ fn check_file(root: &Path, header: &ph_attachments::Header) -> Result<()> {
 }
 pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Result<Value> {
     ensure!(!path.try_exists()?, "backup destination already exists");
-    let mut folder = tempfile::Builder::new();
+    let folder = tempfile::Builder::new();
     #[cfg(unix)]
-    {
+    let folder = {
         use std::os::unix::fs::PermissionsExt;
+        let mut folder = folder;
         folder.permissions(fs::Permissions::from_mode(0o700));
-    }
+        folder
+    };
     let temp = folder.tempdir_in(parent(path))?;
     if settings.s3.is_some() {
         settings.service(runtime)?.sweep().await?;
