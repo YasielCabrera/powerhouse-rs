@@ -153,6 +153,13 @@ pub struct Channel {
     pub(crate) rejected: BTreeMap<String, Rejection>,
     #[serde(default)]
     pub(crate) catch_up: BTreeMap<String, u64>,
+    /// See `Remote::since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) since: Option<i64>,
+    /// Documents that the peer could not take before. Their earlier operations
+    /// go to it in spite of `since`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) was_held: BTreeSet<String>,
     #[serde(default)]
     pub(crate) created: BTreeSet<String>,
     #[serde(default)]
@@ -287,6 +294,8 @@ impl Channel {
             marker_acks: BTreeMap::new(),
             marker_refusals: BTreeSet::new(),
             catch_up: BTreeMap::new(),
+            since: None,
+            was_held: BTreeSet::new(),
             created: BTreeSet::new(),
             source: None,
             revision: 0,

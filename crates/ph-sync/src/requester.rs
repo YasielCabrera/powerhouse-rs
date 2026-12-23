@@ -31,6 +31,10 @@ pub struct Remote {
     pub name: String,
     pub collection_id: String,
     pub filter: Filter,
+    /// Do not send operations from before this time, in milliseconds since
+    /// 1970. As in TypeScript, the peer still sends all of its operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 impl Remote {
     pub fn drive(id: &str, drive: &str) -> Self {
@@ -42,6 +46,7 @@ impl Remote {
             name: id.into(),
             collection_id: ph_drive::collection(drive, branch),
             filter: Filter::all(branch),
+            since: None,
         }
     }
     pub fn only(mut self, ids: Vec<String>) -> Self {
@@ -52,12 +57,18 @@ impl Remote {
         self.filter.scope = scopes;
         self
     }
+    pub fn since(mut self, millis: i64) -> Self {
+        self.since = Some(millis);
+        self
+    }
     fn touch(&self, manager: &SyncManager) -> Touch {
         Touch {
             id: self.id.clone(),
             name: self.name.clone(),
             collection_id: self.collection_id.clone(),
             filter: self.filter.clone(),
+            // Only the operations that the peer sends depend on this value. A
+            // document without its first operations cannot be read.
             since_timestamp_utc_ms: "0".into(),
             manifest: Some(manager.manifest().clone()),
         }
@@ -131,16 +142,21 @@ impl SyncManager {
         let input = remote.touch(self);
         let mut requested = Channel::new(Role::Request, &input, self.reactor.subject())?;
         let (rev, stored) = self.maybe(Role::Request, &remote.id).await?;
-        if let Some(ch) = stored {
+        if let Some(mut ch) = stored {
             ensure!(
                 ch.collection_id == remote.collection_id
                     && ch.filter == requested.filter
                     && ch.source == source,
                 "ChannelBindingMismatchError"
             );
+            if ch.since != remote.since {
+                ch.since = remote.since;
+                self.save(&mut ch, Commit::default()).await?;
+            }
             return Ok(ch);
         }
         requested.source = source;
+        requested.since = remote.since;
         requested.revision = rev;
         self.save(&mut requested, Commit::default()).await?;
         Ok(requested)

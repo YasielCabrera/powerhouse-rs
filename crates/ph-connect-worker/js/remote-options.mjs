@@ -8,14 +8,28 @@ const durations = [
 // The longest time that a timer can wait.
 const LONGEST = 2 ** 31 - 1;
 
-function known(settings, names) {
-  const entries = Object.entries(settings ?? {});
+// What the Rust worker does in any case. TypeScript can change these too.
+const fixed = {
+  maxQueueDepth: 100,
+  backpressureCheckIntervalMs: 500,
+  persistence: "durable",
+};
+
+function supported(settings, names) {
+  const given = Object.entries(settings ?? {}).filter(([, v]) => v != null);
   return Object.fromEntries(
-    entries.filter(([name, value]) => value != null && names.includes(name)),
+    given.filter(([name, value]) => {
+      if (names.includes(name)) return true;
+      if (Object.hasOwn(fixed, name) && value === fixed[name]) return false;
+      const only = fixed[name] ? `. It is always ${fixed[name]}` : "";
+      throw Error(
+        `UnsupportedRemoteOption: this worker does not support "${name}"${only}`,
+      );
+    }),
   );
 }
 export function remoteParameters(settings) {
-  const parameters = known(settings, durations);
+  const parameters = supported(settings, durations);
   for (const [name, value] of Object.entries(parameters)) {
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
       throw Error(`"${name}" parameter must be a number of milliseconds`);
@@ -27,10 +41,22 @@ export function remoteParameters(settings) {
   return parameters;
 }
 export function remoteOptions(settings) {
-  const { pollBehavior } = settings ?? {};
-  if (![undefined, null, "auto", "manual"].includes(pollBehavior))
+  const options = supported(settings, ["pollBehavior", "sinceTimestampUtcMs"]);
+  const { pollBehavior = "auto", sinceTimestampUtcMs: since = "0" } = options;
+  if (!["auto", "manual"].includes(pollBehavior))
     throw Error('"pollBehavior" option must be "auto" or "manual"');
-  return settings ?? {};
+  if (
+    typeof since !== "string" ||
+    !(/^\d{1,15}$/.test(since) || /^\d{4}-.*T.*Z$/.test(since)) ||
+    (since.endsWith("Z") && Number.isNaN(Date.parse(since)))
+  )
+    throw Error(
+      '"sinceTimestampUtcMs" option must be a time such as "2026-01-31T00:00:00.000Z"',
+    );
+  // One form for the many that a browser accepts.
+  if (since.endsWith("Z"))
+    options.sinceTimestampUtcMs = new Date(since).toISOString();
+  return options;
 }
 
 // The delay after a number of failures in a row, as in TypeScript. The random
