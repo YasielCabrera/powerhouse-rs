@@ -1,0 +1,2767 @@
+[
+  {
+    "model": "workflow",
+    "declaration": {
+      "id": "powerhouse/workflow",
+      "name": "Workflow",
+      "extension": ".flow",
+      "description": "Workflow definition: trigger, steps, edges, variables and execution policy for the Powerhouse workflow automation runtime.",
+      "version": 1,
+      "operations": [
+        {
+          "module": "workflow",
+          "type": "SET_WORKFLOW_NAME",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "workflow",
+          "type": "SET_WORKFLOW_DESCRIPTION",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "workflow",
+          "type": "SET_WORKFLOW_STATUS",
+          "scope": "global",
+          "errors": [["WorkflowNotPublishedError", "WORKFLOW_NOT_PUBLISHED"]]
+        },
+        {
+          "module": "workflow",
+          "type": "SET_MANAGED_BY",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "trigger",
+          "type": "SET_TRIGGER",
+          "scope": "global",
+          "errors": [
+            ["InvalidTriggerBlockError", "INVALID_TRIGGER_BLOCK"],
+            ["TriggerConfigNotObjectError", "TRIGGER_CONFIG_NOT_OBJECT"]
+          ]
+        },
+        {
+          "module": "trigger",
+          "type": "CLEAR_TRIGGER",
+          "scope": "global",
+          "errors": [["TriggerNotSetError", "TRIGGER_NOT_SET"]]
+        },
+        {
+          "module": "trigger",
+          "type": "SET_TRIGGER_CONFIG",
+          "scope": "global",
+          "errors": [
+            ["ConfigTriggerNotSetError", "CONFIG_TRIGGER_NOT_SET"],
+            ["SetTriggerConfigNotObjectError", "SET_TRIGGER_CONFIG_NOT_OBJECT"]
+          ]
+        },
+        {
+          "module": "trigger",
+          "type": "SET_TRIGGER_CONNECTION",
+          "scope": "global",
+          "errors": [
+            ["ConnectionTriggerNotSetError", "CONNECTION_TRIGGER_NOT_SET"]
+          ]
+        },
+        {
+          "module": "trigger",
+          "type": "SET_TRIGGER_PIECE_VERSION",
+          "scope": "global",
+          "errors": [
+            ["VersionTriggerNotSetError", "VERSION_TRIGGER_NOT_SET"],
+            ["InvalidTriggerPieceVersionError", "INVALID_TRIGGER_PIECE_VERSION"]
+          ]
+        },
+        {
+          "module": "steps",
+          "type": "ADD_STEP",
+          "scope": "global",
+          "errors": [
+            ["DuplicateStepIdError", "DUPLICATE_STEP_ID"],
+            ["DuplicateStepKeyError", "DUPLICATE_STEP_KEY"],
+            ["InvalidStepBlockError", "INVALID_STEP_BLOCK"],
+            ["StepConfigNotObjectError", "STEP_CONFIG_NOT_OBJECT"]
+          ]
+        },
+        {
+          "module": "steps",
+          "type": "UPDATE_STEP",
+          "scope": "global",
+          "errors": [
+            ["StepNotFoundError", "STEP_NOT_FOUND"],
+            ["StepKeyConflictError", "STEP_KEY_CONFLICT"],
+            ["InvalidUpdateBlockError", "INVALID_UPDATE_BLOCK"],
+            ["UpdateConfigNotObjectError", "UPDATE_CONFIG_NOT_OBJECT"]
+          ]
+        },
+        {
+          "module": "steps",
+          "type": "REMOVE_STEP",
+          "scope": "global",
+          "errors": [["RemoveStepNotFoundError", "REMOVE_STEP_NOT_FOUND"]]
+        },
+        {
+          "module": "steps",
+          "type": "SET_STEP_CONFIG",
+          "scope": "global",
+          "errors": [
+            ["ConfigStepNotFoundError", "CONFIG_STEP_NOT_FOUND"],
+            ["SetConfigNotObjectError", "SET_CONFIG_NOT_OBJECT"]
+          ]
+        },
+        {
+          "module": "edges",
+          "type": "ADD_EDGE",
+          "scope": "global",
+          "errors": [
+            ["DuplicateEdgeIdError", "DUPLICATE_EDGE_ID"],
+            ["EdgeSourceNotFoundError", "EDGE_SOURCE_NOT_FOUND"],
+            ["EdgeTargetNotFoundError", "EDGE_TARGET_NOT_FOUND"],
+            ["EdgeCycleError", "EDGE_CYCLE"]
+          ]
+        },
+        {
+          "module": "edges",
+          "type": "REMOVE_EDGE",
+          "scope": "global",
+          "errors": [["EdgeNotFoundError", "EDGE_NOT_FOUND"]]
+        },
+        {
+          "module": "variables",
+          "type": "SET_VARIABLE",
+          "scope": "global",
+          "errors": [
+            ["SecretVariableValueError", "SECRET_VARIABLE_VALUE"],
+            ["DuplicateVariableKeyError", "DUPLICATE_VARIABLE_KEY"]
+          ]
+        },
+        {
+          "module": "variables",
+          "type": "REMOVE_VARIABLE",
+          "scope": "global",
+          "errors": [["VariableNotFoundError", "VARIABLE_NOT_FOUND"]]
+        },
+        {
+          "module": "policy",
+          "type": "SET_POLICY",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "runtime",
+          "type": "SET_LAST_RUN",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "runtime",
+          "type": "SET_LAST_TEST",
+          "scope": "global",
+          "errors": [
+            ["LastTestTargetNotFoundError", "LAST_TEST_TARGET_NOT_FOUND"]
+          ]
+        },
+        {
+          "module": "publishing",
+          "type": "PUBLISH_WORKFLOW",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "publishing",
+          "type": "REVERT_TO_PUBLISHED",
+          "scope": "global",
+          "errors": [["NothingPublishedError", "NOTHING_PUBLISHED"]]
+        }
+      ]
+    },
+    "initial": {
+      "global": {
+        "name": "",
+        "description": null,
+        "status": "DRAFT",
+        "version": 0,
+        "trigger": null,
+        "steps": [],
+        "edges": [],
+        "variables": [],
+        "policy": {
+          "concurrency": "QUEUE",
+          "maxParallelRuns": null,
+          "runTimeoutSeconds": 3600,
+          "maxSuspensionDays": 30,
+          "defaultRetry": {
+            "maxAttempts": 1,
+            "backoff": "FIXED",
+            "initialDelaySeconds": 5,
+            "maxDelaySeconds": 300,
+            "retryOn": []
+          },
+          "onFailure": "PARK",
+          "retainRunsDays": 30,
+          "journalAsDocument": false
+        },
+        "published": null,
+        "lastRunAt": null,
+        "lastRunStatus": null,
+        "managedBy": null
+      },
+      "local": {}
+    },
+    "documents": [
+      {
+        "name": "identity and status",
+        "rows": [
+          {
+            "type": "SET_WORKFLOW_NAME",
+            "input": { "name": "Mail" },
+            "expect": { "error": null, "hash": "yN8QJGT5HO/sU98e47Df/q/nyEA=" }
+          },
+          {
+            "type": "SET_WORKFLOW_NAME",
+            "input": { "name": "" },
+            "expect": { "error": null, "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo=" }
+          },
+          {
+            "type": "SET_WORKFLOW_NAME",
+            "input": {},
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_WORKFLOW_NAME",
+            "input": { "name": 1 },
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_WORKFLOW_DESCRIPTION",
+            "input": { "description": "Sends mail" },
+            "expect": { "error": null, "hash": "WnWqq9b/YGd9HBTp0FllJtyEm6U=" }
+          },
+          {
+            "type": "SET_WORKFLOW_DESCRIPTION",
+            "input": { "description": "" },
+            "expect": { "error": null, "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo=" }
+          },
+          {
+            "type": "SET_WORKFLOW_DESCRIPTION",
+            "input": { "description": null },
+            "expect": { "error": null, "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo=" }
+          },
+          {
+            "type": "SET_WORKFLOW_DESCRIPTION",
+            "input": {},
+            "expect": { "error": null, "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo=" }
+          },
+          {
+            "type": "SET_WORKFLOW_STATUS",
+            "input": { "status": "ENABLED" },
+            "expect": {
+              "error": "Publish the workflow before enabling it",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_WORKFLOW_STATUS",
+            "input": { "status": "DISABLED" },
+            "expect": { "error": null, "hash": "RVr6XBG2Fng81IiZ1PR2JUIb4CQ=" }
+          },
+          {
+            "type": "SET_WORKFLOW_STATUS",
+            "input": { "status": "PAUSED" },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"ARCHIVED\",\n      \"DISABLED\",\n      \"DRAFT\",\n      \"ENABLED\"\n    ],\n    \"path\": [\n      \"status\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"ARCHIVED\\\"|\\\"DISABLED\\\"|\\\"DRAFT\\\"|\\\"ENABLED\\\"\"\n  }\n]",
+              "hash": "RVr6XBG2Fng81IiZ1PR2JUIb4CQ="
+            }
+          },
+          {
+            "type": "SET_WORKFLOW_STATUS",
+            "input": { "status": "ARCHIVED" },
+            "expect": { "error": null, "hash": "TEE6LRabhHJW6Nv8CBsqkRk3eb4=" }
+          },
+          {
+            "type": "PUBLISH_WORKFLOW",
+            "input": { "publishedAt": "2026-02-03T04:05:06.000Z" },
+            "expect": { "error": null, "hash": "g6y5/6V8IrfP345Fnbzc5G0cF3Y=" }
+          },
+          {
+            "type": "SET_WORKFLOW_STATUS",
+            "input": { "status": "ENABLED" },
+            "expect": { "error": null, "hash": "fOQECRrCBW/KnEihDhHworyZoEQ=" }
+          },
+          {
+            "type": "SET_WORKFLOW_STATUS",
+            "input": { "status": "DRAFT" },
+            "expect": { "error": null, "hash": "ZNBh34EGRn0H/122UBRY2uxlo+c=" }
+          },
+          {
+            "type": "SET_MANAGED_BY",
+            "input": { "documentId": "app" },
+            "expect": { "error": null, "hash": "WUyK4CYIxxj8oAiaqIK8DQBcdJo=" }
+          },
+          {
+            "type": "SET_MANAGED_BY",
+            "input": {
+              "documentId": "app",
+              "documentType": "sektar/integration",
+              "label": "Calendar"
+            },
+            "expect": { "error": null, "hash": "u8b0TzBye89i/gLjipxj+gZASaQ=" }
+          },
+          {
+            "type": "SET_MANAGED_BY",
+            "input": { "documentId": "", "label": "x" },
+            "expect": { "error": null, "hash": "ZNBh34EGRn0H/122UBRY2uxlo+c=" }
+          },
+          {
+            "type": "SET_MANAGED_BY",
+            "input": {
+              "documentId": "app",
+              "documentType": null,
+              "label": null
+            },
+            "expect": { "error": null, "hash": "WUyK4CYIxxj8oAiaqIK8DQBcdJo=" }
+          },
+          {
+            "type": "SET_MANAGED_BY",
+            "input": {},
+            "expect": { "error": null, "hash": "ZNBh34EGRn0H/122UBRY2uxlo+c=" }
+          },
+          {
+            "type": "RENAME_WORKFLOW",
+            "input": { "name": "unknown" },
+            "expect": { "error": null, "hash": "ZNBh34EGRn0H/122UBRY2uxlo+c=" }
+          },
+          {
+            "type": "SET_WORKFLOW_NAME",
+            "input": { "name": "other scope" },
+            "scope": "local",
+            "expect": { "error": null, "hash": "tJYwUPyMz9kdb0C6WBkMz6FLbps=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "scope": "local",
+            "expect": {
+              "error": "Cannot read properties of undefined (reading 'some')",
+              "hash": "tJYwUPyMz9kdb0C6WBkMz6FLbps="
+            }
+          },
+          {
+            "type": "SET_POLICY",
+            "input": { "retainRunsDays": 3 },
+            "scope": "local",
+            "expect": {
+              "error": "Cannot set properties of undefined (setting 'retainRunsDays')",
+              "hash": "tJYwUPyMz9kdb0C6WBkMz6FLbps="
+            }
+          }
+        ],
+        "state": {
+          "name": "",
+          "description": null,
+          "status": "DRAFT",
+          "version": 0,
+          "trigger": null,
+          "steps": [],
+          "edges": [],
+          "variables": [],
+          "policy": {
+            "concurrency": "QUEUE",
+            "maxParallelRuns": null,
+            "runTimeoutSeconds": 3600,
+            "maxSuspensionDays": 30,
+            "defaultRetry": {
+              "maxAttempts": 1,
+              "backoff": "FIXED",
+              "initialDelaySeconds": 5,
+              "maxDelaySeconds": 300,
+              "retryOn": []
+            },
+            "onFailure": "PARK",
+            "retainRunsDays": 30,
+            "journalAsDocument": false
+          },
+          "published": {
+            "version": 0,
+            "publishedAt": "2026-02-03T04:05:06.000Z",
+            "trigger": null,
+            "steps": [],
+            "edges": [],
+            "variables": [],
+            "policy": {
+              "concurrency": "QUEUE",
+              "maxParallelRuns": null,
+              "runTimeoutSeconds": 3600,
+              "maxSuspensionDays": 30,
+              "defaultRetry": {
+                "maxAttempts": 1,
+                "backoff": "FIXED",
+                "initialDelaySeconds": 5,
+                "maxDelaySeconds": 300,
+                "retryOn": []
+              },
+              "onFailure": "PARK",
+              "retainRunsDays": 30,
+              "journalAsDocument": false
+            }
+          },
+          "lastRunAt": null,
+          "lastRunStatus": null,
+          "managedBy": null
+        }
+      },
+      {
+        "name": "trigger",
+        "rows": [
+          {
+            "type": "CLEAR_TRIGGER",
+            "input": {},
+            "expect": {
+              "error": "Workflow has no trigger to clear",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER_CONFIG",
+            "input": { "config": {} },
+            "expect": {
+              "error": "Workflow has no trigger to configure",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER_CONNECTION",
+            "input": { "connectionId": "c" },
+            "expect": {
+              "error": "Workflow has no trigger to connect",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER_PIECE_VERSION",
+            "input": { "pieceVersion": "1.0.0" },
+            "expect": {
+              "error": "Workflow has no trigger to update",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "The trigger names no piece",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "",
+              "config": {}
+            },
+            "expect": {
+              "error": "The trigger names no trigger of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "^1.0.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"^1.0.0\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "v1.0.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"v1.0.0\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"1.0\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "01.0.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"01.0.0\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0-01",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"1.0.0-01\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": []
+            },
+            "expect": {
+              "error": "The trigger config must be an object",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": null
+            },
+            "expect": {
+              "error": "The trigger config must be an object",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": "x"
+            },
+            "expect": {
+              "error": "The trigger config must be an object",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual"
+            },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"nonoptional\",\n    \"path\": [\n      \"config\"\n    ],\n    \"message\": \"Invalid input: expected nonoptional, received undefined\"\n  }\n]",
+              "hash": "MLQPHEolGP1ygKshq7/Kp92jWNo="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {},
+              "propertySettings": [
+                { "prop": "p", "mode": "EXPRESSION", "extra": 1 },
+                { "prop": "q", "mode": "MANUAL", "schema": { "a": 1 } }
+              ],
+              "connectionId": "",
+              "reactorConnectionId": "r"
+            },
+            "expect": { "error": null, "hash": "qrQWCWPgHllTJtkwPauEJRu3AJ0=" }
+          },
+          {
+            "type": "SET_LAST_TEST",
+            "input": {
+              "id": "t",
+              "runId": "run",
+              "testedAt": "2026-02-03T04:05:06.000Z"
+            },
+            "expect": { "error": null, "hash": "B49vyEnoH6JrBjp4RDaTwV0PyKw=" }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": { "a": 1 }
+            },
+            "expect": { "error": null, "hash": "FGoS1isKAnYqcVde1smHjeu+nQA=" }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {},
+              "propertySettings": []
+            },
+            "expect": { "error": null, "hash": "1yKljeVsT0YHJPxf4II3P+3bd+Q=" }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {},
+              "propertySettings": null
+            },
+            "expect": { "error": null, "hash": "s+zCT8mxpBHuPdfvFUIM1N9Byfw=" }
+          },
+          {
+            "type": "SET_LAST_TEST",
+            "input": {
+              "id": "t",
+              "runId": "run",
+              "testedAt": "2026-02-03T04:05:06.000Z"
+            },
+            "expect": { "error": null, "hash": "s+zCT8mxpBHuPdfvFUIM1N9Byfw=" }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0-beta.1+build.01",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "T/CMDpgVDfh5Ytdcv9tm8nASyTA=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONFIG",
+            "input": { "config": { "a": 1 } },
+            "expect": { "error": null, "hash": "Z3hjH/m0r7W2kIMGhtwCBzkZQ0A=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONFIG",
+            "input": {
+              "config": { "a": 1 },
+              "propertySettings": [
+                { "prop": "p", "mode": "MANUAL", "schema": null }
+              ]
+            },
+            "expect": { "error": null, "hash": "QESlEuAvY14e4zDTffp7UKbS6FA=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONFIG",
+            "input": { "config": { "a": 2 } },
+            "expect": { "error": null, "hash": "sI0xQZowkKMbmFADtmzbDKFC3JY=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONFIG",
+            "input": { "config": { "a": 2 }, "propertySettings": null },
+            "expect": { "error": null, "hash": "wtEZNPEX/Gj0UQcDFzEg+jeJYMs=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONFIG",
+            "input": { "config": 7 },
+            "expect": {
+              "error": "The trigger config must be an object",
+              "hash": "wtEZNPEX/Gj0UQcDFzEg+jeJYMs="
+            }
+          },
+          {
+            "type": "SET_TRIGGER_CONNECTION",
+            "input": { "connectionId": "c", "reactorConnectionId": "r" },
+            "expect": { "error": null, "hash": "6N3PcSuKwslqNYL+x/Ay/imvghU=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONNECTION",
+            "input": {},
+            "expect": { "error": null, "hash": "QuwcTd0Q5j5JQZrbuzntrOGkgqE=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONNECTION",
+            "input": { "connectionId": null },
+            "expect": { "error": null, "hash": "2hDQ8c+pqLX0eUu8vp0gp40iqwg=" }
+          },
+          {
+            "type": "SET_TRIGGER_CONNECTION",
+            "input": { "reactorConnectionId": "" },
+            "expect": { "error": null, "hash": "q0O4RMK2/s2lO7XFVpARknecZMU=" }
+          },
+          {
+            "type": "SET_LAST_TEST",
+            "input": {
+              "id": "t",
+              "runId": "run",
+              "testedAt": "2026-02-03T04:05:06.000Z"
+            },
+            "expect": { "error": null, "hash": "eRLW0PCiA2kcKiE1LYQREEZ6V2E=" }
+          },
+          {
+            "type": "SET_TRIGGER_PIECE_VERSION",
+            "input": { "pieceVersion": "1.0.0-beta.1+build.01" },
+            "expect": { "error": null, "hash": "eRLW0PCiA2kcKiE1LYQREEZ6V2E=" }
+          },
+          {
+            "type": "SET_TRIGGER_PIECE_VERSION",
+            "input": { "pieceVersion": "latest" },
+            "expect": {
+              "error": "\"latest\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "eRLW0PCiA2kcKiE1LYQREEZ6V2E="
+            }
+          },
+          {
+            "type": "SET_TRIGGER_PIECE_VERSION",
+            "input": { "pieceVersion": "2.0.0" },
+            "expect": { "error": null, "hash": "5PPHMn0bqBm4Jo5Dhfu6ADz6jGU=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "Mz9eosqXixD/ZkrrloEg9W1iz8I=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "Jdh7jsn5O9aFJU3wjILAOmBdr9c=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e1", "from": "t", "to": "a", "port": "next" },
+            "expect": { "error": null, "hash": "PpAbW+lVT9A1R95VFSQP9G4p6HQ=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e2", "from": "a", "to": "b", "port": "next" },
+            "expect": { "error": null, "hash": "m9T/7s6esYiPDcJ6lvroxpmimd0=" }
+          },
+          {
+            "type": "CLEAR_TRIGGER",
+            "input": { "_": true },
+            "expect": { "error": null, "hash": "vK4JLfH7tgNHoCFiXf4iiVUdobs=" }
+          },
+          {
+            "type": "CLEAR_TRIGGER",
+            "input": {},
+            "expect": {
+              "error": "Workflow has no trigger to clear",
+              "hash": "vK4JLfH7tgNHoCFiXf4iiVUdobs="
+            }
+          },
+          {
+            "type": "CLEAR_TRIGGER",
+            "input": { "_": 1 },
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"_\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received number\"\n  }\n]",
+              "hash": "vK4JLfH7tgNHoCFiXf4iiVUdobs="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {},
+              "propertySettings": [{ "prop": 1, "mode": "OTHER" }]
+            },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"EXPRESSION\",\n      \"MANUAL\"\n    ],\n    \"path\": [\n      \"propertySettings\",\n      0,\n      \"mode\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"EXPRESSION\\\"|\\\"MANUAL\\\"\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"propertySettings\",\n      0,\n      \"prop\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+              "hash": "vK4JLfH7tgNHoCFiXf4iiVUdobs="
+            }
+          }
+        ],
+        "state": {
+          "name": "",
+          "description": null,
+          "status": "DRAFT",
+          "version": 19,
+          "trigger": null,
+          "steps": [
+            {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:36.000Z"
+            },
+            {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:37.000Z"
+            }
+          ],
+          "edges": [
+            {
+              "id": "e2",
+              "from": "a",
+              "to": "b",
+              "port": "next",
+              "condition": null
+            }
+          ],
+          "variables": [],
+          "policy": {
+            "concurrency": "QUEUE",
+            "maxParallelRuns": null,
+            "runTimeoutSeconds": 3600,
+            "maxSuspensionDays": 30,
+            "defaultRetry": {
+              "maxAttempts": 1,
+              "backoff": "FIXED",
+              "initialDelaySeconds": 5,
+              "maxDelaySeconds": 300,
+              "retryOn": []
+            },
+            "onFailure": "PARK",
+            "retainRunsDays": 30,
+            "journalAsDocument": false
+          },
+          "published": null,
+          "lastRunAt": null,
+          "lastRunStatus": null,
+          "managedBy": null
+        }
+      },
+      {
+        "name": "steps",
+        "rows": [
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "a",
+              "key": "z",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": {
+              "error": "A step with this id already exists",
+              "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "z",
+              "key": "a",
+              "name": "Step z",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": {
+              "error": "A step with this key already exists",
+              "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": {
+              "error": "The action names no piece",
+              "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "",
+              "config": {}
+            },
+            "expect": {
+              "error": "The action names no action of @powerhousedao/piece-core",
+              "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.x",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": {
+              "error": "\"1.x\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": [1]
+            },
+            "expect": {
+              "error": "A step config must be an object",
+              "hash": "ckN1gSZ4+KaGoAAy5JAiCSZV6zo="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {},
+              "connectionId": "c",
+              "reactorConnectionId": "",
+              "retry": {
+                "maxAttempts": 3,
+                "backoff": "EXPONENTIAL",
+                "initialDelaySeconds": 1,
+                "maxDelaySeconds": 60,
+                "retryOn": ["Timeout"]
+              },
+              "timeoutSeconds": 30,
+              "idempotencyKeyExpression": "{{x}}",
+              "position": { "x": 1.5, "y": -2 },
+              "skip": false,
+              "propertySettings": [{ "prop": "p", "mode": "MANUAL" }],
+              "more": 1
+            },
+            "expect": { "error": null, "hash": "A2lEq8uj8CVQ4E2z4L2B2Lr5bFw=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "c",
+              "key": "c",
+              "name": "Step c",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": 0,
+              "idempotencyKeyExpression": "",
+              "position": null,
+              "skip": null,
+              "propertySettings": null
+            },
+            "expect": { "error": null, "hash": "DpGjdWZY/LCasNUxRzqgMmqecaM=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "d",
+              "key": "d",
+              "name": "Step d",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {},
+              "timeoutSeconds": 1.5
+            },
+            "expect": { "error": null, "hash": "OA4hm+Uch9Rm8zTF84M5LCk7gDc=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "e",
+              "key": "e",
+              "name": "Step e",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {},
+              "timeoutSeconds": "1"
+            },
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"timeoutSeconds\"\n    ],\n    \"message\": \"Invalid input: expected number, received string\"\n  }\n]",
+              "hash": "OA4hm+Uch9Rm8zTF84M5LCk7gDc="
+            }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "e",
+              "key": "e",
+              "name": "Step e",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {},
+              "retry": { "maxAttempts": 1 }
+            },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"EXPONENTIAL\",\n      \"FIXED\"\n    ],\n    \"path\": [\n      \"retry\",\n      \"backoff\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"EXPONENTIAL\\\"|\\\"FIXED\\\"\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"retry\",\n      \"initialDelaySeconds\"\n    ],\n    \"message\": \"Invalid input: expected number, received undefined\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"retry\",\n      \"maxDelaySeconds\"\n    ],\n    \"message\": \"Invalid input: expected number, received undefined\"\n  },\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"retry\",\n      \"retryOn\"\n    ],\n    \"message\": \"Invalid input: expected array, received undefined\"\n  }\n]",
+              "hash": "OA4hm+Uch9Rm8zTF84M5LCk7gDc="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "x" },
+            "expect": {
+              "error": "Step not found",
+              "hash": "OA4hm+Uch9Rm8zTF84M5LCk7gDc="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "a" },
+            "expect": { "error": null, "hash": "lJPjzoh3sSojPdV3LlL946iSluQ=" }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": {
+              "id": "a",
+              "key": null,
+              "name": null,
+              "pieceName": null,
+              "pieceVersion": null,
+              "actionName": null,
+              "config": null
+            },
+            "expect": { "error": null, "hash": "ujD4UcBlxvY8zwjSkq0jGJ6zv04=" }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "a", "key": "", "name": "", "pieceName": "" },
+            "expect": {
+              "error": "The action names no piece",
+              "hash": "ujD4UcBlxvY8zwjSkq0jGJ6zv04="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "a", "pieceVersion": "2" },
+            "expect": {
+              "error": "\"2\" is not an exact semver version of @powerhousedao/piece-core",
+              "hash": "ujD4UcBlxvY8zwjSkq0jGJ6zv04="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "a", "actionName": "" },
+            "expect": {
+              "error": "The action names no action of @powerhousedao/piece-core",
+              "hash": "ujD4UcBlxvY8zwjSkq0jGJ6zv04="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "a", "config": "x" },
+            "expect": {
+              "error": "A step config must be an object",
+              "hash": "ujD4UcBlxvY8zwjSkq0jGJ6zv04="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": { "id": "a", "key": "b" },
+            "expect": {
+              "error": "Another step already uses this key",
+              "hash": "ujD4UcBlxvY8zwjSkq0jGJ6zv04="
+            }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": {
+              "id": "a",
+              "key": "a",
+              "name": "First",
+              "pieceVersion": "1.1.0",
+              "actionName": "delay",
+              "config": { "seconds": 1 }
+            },
+            "expect": { "error": null, "hash": "sT+91GgCna+9tlsJuEu2aQ0Smhc=" }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": {
+              "id": "b",
+              "connectionId": null,
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "skip": null
+            },
+            "expect": { "error": null, "hash": "Rik5LsFbNmHNMV2Sg2cuzF1kmGk=" }
+          },
+          {
+            "type": "UPDATE_STEP",
+            "input": {
+              "id": "b",
+              "connectionId": "c",
+              "reactorConnectionId": "r",
+              "retry": {
+                "maxAttempts": 3,
+                "backoff": "EXPONENTIAL",
+                "initialDelaySeconds": 1,
+                "maxDelaySeconds": 60,
+                "retryOn": ["Timeout"]
+              },
+              "timeoutSeconds": 9,
+              "idempotencyKeyExpression": "k",
+              "position": { "x": 0, "y": 0 },
+              "skip": true
+            },
+            "expect": { "error": null, "hash": "yUadw4z2eqRXhE6LU6dPLoqhABo=" }
+          },
+          {
+            "type": "SET_STEP_CONFIG",
+            "input": { "id": "x", "config": {} },
+            "expect": {
+              "error": "Step not found",
+              "hash": "yUadw4z2eqRXhE6LU6dPLoqhABo="
+            }
+          },
+          {
+            "type": "SET_STEP_CONFIG",
+            "input": { "id": "a", "config": [] },
+            "expect": {
+              "error": "A step config must be an object",
+              "hash": "yUadw4z2eqRXhE6LU6dPLoqhABo="
+            }
+          },
+          {
+            "type": "SET_STEP_CONFIG",
+            "input": { "id": "a", "config": { "seconds": 1 } },
+            "expect": { "error": null, "hash": "pEojntVAy98Lw/iexM2jQ6tbE4g=" }
+          },
+          {
+            "type": "SET_STEP_CONFIG",
+            "input": {
+              "id": "a",
+              "config": { "seconds": 2 },
+              "propertySettings": [
+                { "prop": "seconds", "mode": "EXPRESSION", "schema": [1] }
+              ]
+            },
+            "expect": { "error": null, "hash": "gLLdGiQ601JjWt6cnoISKiULdGo=" }
+          },
+          {
+            "type": "SET_STEP_CONFIG",
+            "input": { "id": "a", "config": { "seconds": 2 } },
+            "expect": { "error": null, "hash": "W6Rra2d6DSWW55HT6sI6cm6MgZM=" }
+          },
+          {
+            "type": "SET_STEP_CONFIG",
+            "input": {
+              "id": "a",
+              "config": { "seconds": 2 },
+              "propertySettings": null
+            },
+            "expect": { "error": null, "hash": "hS9NBqBF/lvbuweN3X4bf+MQnEM=" }
+          },
+          {
+            "type": "SET_LAST_TEST",
+            "input": {
+              "id": "b",
+              "runId": "run",
+              "testedAt": "2026-02-03T04:05:06.000Z"
+            },
+            "expect": { "error": null, "hash": "95WwGr+ribxj2EsmlbGHUf9Gn9g=" }
+          },
+          {
+            "type": "SET_LAST_TEST",
+            "input": {
+              "id": "none",
+              "runId": "run",
+              "testedAt": "2026-02-03T04:05:06.000Z"
+            },
+            "expect": {
+              "error": "Step or trigger not found",
+              "hash": "95WwGr+ribxj2EsmlbGHUf9Gn9g="
+            }
+          },
+          {
+            "type": "SET_LAST_TEST",
+            "input": { "id": "b", "runId": "run", "testedAt": "yesterday" },
+            "expect": {
+              "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"datetime\",\n    \"pattern\": \"/^(?:(?:\\\\d\\\\d[2468][048]|\\\\d\\\\d[13579][26]|\\\\d\\\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\\\d|30)|(?:02)-(?:0[1-9]|1\\\\d|2[0-8])))T(?:(?:[01]\\\\d|2[0-3]):[0-5]\\\\d:[0-5]\\\\d(?:\\\\.\\\\d+)?(?:Z))$/\",\n    \"path\": [\n      \"testedAt\"\n    ],\n    \"message\": \"Invalid ISO datetime\"\n  }\n]",
+              "hash": "95WwGr+ribxj2EsmlbGHUf9Gn9g="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e1", "from": "a", "to": "b", "port": "next" },
+            "expect": { "error": null, "hash": "GMcjzpiW8Xif+Rr0PR9KjhHQX6s=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e2", "from": "b", "to": "c", "port": "next" },
+            "expect": { "error": null, "hash": "nxJU9wz1yeeI2nTFKMVQodvxIzg=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e3", "from": "a", "to": "c", "port": "next" },
+            "expect": { "error": null, "hash": "sfYI+IZIXc76bRDQHoLrUvQG9oE=" }
+          },
+          {
+            "type": "REMOVE_STEP",
+            "input": { "id": "x" },
+            "expect": {
+              "error": "Step not found",
+              "hash": "sfYI+IZIXc76bRDQHoLrUvQG9oE="
+            }
+          },
+          {
+            "type": "REMOVE_STEP",
+            "input": { "id": "b" },
+            "expect": { "error": null, "hash": "BBHW/zZvG5aXsvJXOhgZlmA/mn0=" }
+          }
+        ],
+        "state": {
+          "name": "",
+          "description": null,
+          "status": "DRAFT",
+          "version": 17,
+          "trigger": null,
+          "steps": [
+            {
+              "id": "a",
+              "key": "a",
+              "name": "First",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.1.0",
+              "actionName": "delay",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": { "seconds": 2 },
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:26.000Z"
+            },
+            {
+              "id": "c",
+              "key": "c",
+              "name": "Step c",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": 0,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:08.000Z"
+            },
+            {
+              "id": "d",
+              "key": "d",
+              "name": "Step d",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": 1.5,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:09.000Z"
+            }
+          ],
+          "edges": [
+            {
+              "id": "e3",
+              "from": "a",
+              "to": "c",
+              "port": "next",
+              "condition": null
+            }
+          ],
+          "variables": [],
+          "policy": {
+            "concurrency": "QUEUE",
+            "maxParallelRuns": null,
+            "runTimeoutSeconds": 3600,
+            "maxSuspensionDays": 30,
+            "defaultRetry": {
+              "maxAttempts": 1,
+              "backoff": "FIXED",
+              "initialDelaySeconds": 5,
+              "maxDelaySeconds": 300,
+              "retryOn": []
+            },
+            "onFailure": "PARK",
+            "retainRunsDays": 30,
+            "journalAsDocument": false
+          },
+          "published": null,
+          "lastRunAt": null,
+          "lastRunStatus": null,
+          "managedBy": null
+        }
+      },
+      {
+        "name": "edges",
+        "rows": [
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "mpD0S6NivIXY9LNThNuypKQsLGs=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "MhiWpAbOlNNV79YgFxbJWglck7E=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "i9ykJQrQ8IDHnYQahO1WbNQUJnY=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "c",
+              "key": "c",
+              "name": "Step c",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "QH/RVRJ8cBHuzO+CrGynmLmwLMU=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e1", "from": "t", "to": "a", "port": "next" },
+            "expect": { "error": null, "hash": "yXiuJ+sf5FWUxTZIRncEmbHGLNg=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e1", "from": "a", "to": "b", "port": "next" },
+            "expect": {
+              "error": "An edge with this id already exists",
+              "hash": "yXiuJ+sf5FWUxTZIRncEmbHGLNg="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e2", "from": "x", "to": "a", "port": "next" },
+            "expect": {
+              "error": "Edge source step or trigger not found",
+              "hash": "yXiuJ+sf5FWUxTZIRncEmbHGLNg="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e2", "from": "a", "to": "x", "port": "next" },
+            "expect": {
+              "error": "Edge target step not found",
+              "hash": "yXiuJ+sf5FWUxTZIRncEmbHGLNg="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e2", "from": "a", "to": "t", "port": "next" },
+            "expect": {
+              "error": "Edge target step not found",
+              "hash": "yXiuJ+sf5FWUxTZIRncEmbHGLNg="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e2", "from": "a", "to": "a", "port": "next" },
+            "expect": {
+              "error": "Edge would create a cycle in the workflow graph",
+              "hash": "yXiuJ+sf5FWUxTZIRncEmbHGLNg="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": {
+              "id": "e2",
+              "from": "a",
+              "to": "b",
+              "port": "next",
+              "condition": "{{x}}"
+            },
+            "expect": { "error": null, "hash": "Js1/ay/FeaA3ZlD9224bicOwbU0=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": {
+              "id": "e3",
+              "from": "b",
+              "to": "c",
+              "port": "true",
+              "condition": ""
+            },
+            "expect": { "error": null, "hash": "C0/exxfV9Fj6TtApHcRT8Pmt9+8=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e4", "from": "c", "to": "a", "port": "next" },
+            "expect": {
+              "error": "Edge would create a cycle in the workflow graph",
+              "hash": "C0/exxfV9Fj6TtApHcRT8Pmt9+8="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e4", "from": "b", "to": "a", "port": "next" },
+            "expect": {
+              "error": "Edge would create a cycle in the workflow graph",
+              "hash": "C0/exxfV9Fj6TtApHcRT8Pmt9+8="
+            }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e4", "from": "a", "to": "c", "port": "" },
+            "expect": { "error": null, "hash": "ZKvcjO0sYarc4KlILEGJsSDRc50=" }
+          },
+          {
+            "type": "REMOVE_EDGE",
+            "input": { "id": "x" },
+            "expect": {
+              "error": "Edge not found",
+              "hash": "ZKvcjO0sYarc4KlILEGJsSDRc50="
+            }
+          },
+          {
+            "type": "REMOVE_EDGE",
+            "input": { "id": "e2" },
+            "expect": { "error": null, "hash": "t51kENkY1ltqf1a/tEnjyEEuqzg=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e5", "from": "b", "to": "a", "port": "next" },
+            "expect": { "error": null, "hash": "V5PvgytulfjHmLw6i+E06fWI9JM=" }
+          }
+        ],
+        "state": {
+          "name": "",
+          "description": null,
+          "status": "DRAFT",
+          "version": 10,
+          "trigger": {
+            "id": "t",
+            "pieceName": "@powerhousedao/piece-core",
+            "pieceVersion": "1.0.0",
+            "triggerName": "manual",
+            "connectionId": null,
+            "reactorConnectionId": null,
+            "config": {},
+            "propertySettings": null,
+            "lastTest": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "steps": [
+            {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:01.000Z"
+            },
+            {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:02.000Z"
+            },
+            {
+              "id": "c",
+              "key": "c",
+              "name": "Step c",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:03.000Z"
+            }
+          ],
+          "edges": [
+            {
+              "id": "e1",
+              "from": "t",
+              "to": "a",
+              "port": "next",
+              "condition": null
+            },
+            {
+              "id": "e3",
+              "from": "b",
+              "to": "c",
+              "port": "true",
+              "condition": null
+            },
+            {
+              "id": "e4",
+              "from": "a",
+              "to": "c",
+              "port": "",
+              "condition": null
+            },
+            {
+              "id": "e5",
+              "from": "b",
+              "to": "a",
+              "port": "next",
+              "condition": null
+            }
+          ],
+          "variables": [],
+          "policy": {
+            "concurrency": "QUEUE",
+            "maxParallelRuns": null,
+            "runTimeoutSeconds": 3600,
+            "maxSuspensionDays": 30,
+            "defaultRetry": {
+              "maxAttempts": 1,
+              "backoff": "FIXED",
+              "initialDelaySeconds": 5,
+              "maxDelaySeconds": 300,
+              "retryOn": []
+            },
+            "onFailure": "PARK",
+            "retainRunsDays": 30,
+            "journalAsDocument": false
+          },
+          "published": null,
+          "lastRunAt": null,
+          "lastRunStatus": null,
+          "managedBy": null
+        }
+      },
+      {
+        "name": "variables",
+        "rows": [
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "v", "key": "k" },
+            "expect": { "error": null, "hash": "IpcIkH24ZO83Sg9/EFzmIi7pKZQ=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": {
+              "id": "v",
+              "key": "k",
+              "value": { "a": [1] },
+              "description": "d",
+              "type": "JSON"
+            },
+            "expect": { "error": null, "hash": "7fMHRDo9CGLSFafiAA+vRnyZrPo=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "w", "key": "k" },
+            "expect": {
+              "error": "Another variable already uses the key \"k\"",
+              "hash": "7fMHRDo9CGLSFafiAA+vRnyZrPo="
+            }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "v", "key": "renamed" },
+            "expect": { "error": null, "hash": "SYxYcZEdjU8Pd0zrE8t0P1cOpLg=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": {
+              "id": "v",
+              "key": "renamed",
+              "description": "",
+              "type": null
+            },
+            "expect": { "error": null, "hash": "ZxjvPeZLpABlN/WMmFawqRpBVt8=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": {
+              "id": "s",
+              "key": "s",
+              "value": "ref",
+              "type": "SECRET"
+            },
+            "expect": { "error": null, "hash": "0UA8RqrJVh9pwNdBhHRLcZdaHdo=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "s", "key": "s", "value": 1 },
+            "expect": {
+              "error": "A SECRET variable's value must be a secret reference string",
+              "hash": "0UA8RqrJVh9pwNdBhHRLcZdaHdo="
+            }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "s", "key": "s", "value": null },
+            "expect": { "error": null, "hash": "Mu9FPx6yM0i8XaNJPV23FFajtzE=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "n", "key": "n", "value": 1, "type": "SECRET" },
+            "expect": {
+              "error": "A SECRET variable's value must be a secret reference string",
+              "hash": "Mu9FPx6yM0i8XaNJPV23FFajtzE="
+            }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": {
+              "id": "s",
+              "key": "s",
+              "value": false,
+              "type": "BOOLEAN"
+            },
+            "expect": { "error": null, "hash": "qAfqR8BcrLFJl5xDssK7hUIos4Y=" }
+          },
+          {
+            "type": "REMOVE_VARIABLE",
+            "input": { "id": "x" },
+            "expect": {
+              "error": "Variable not found",
+              "hash": "qAfqR8BcrLFJl5xDssK7hUIos4Y="
+            }
+          },
+          {
+            "type": "REMOVE_VARIABLE",
+            "input": { "id": "v" },
+            "expect": { "error": null, "hash": "582ofDnY7lShkuEu9wGuFAAM/84=" }
+          }
+        ],
+        "state": {
+          "name": "",
+          "description": null,
+          "status": "DRAFT",
+          "version": 8,
+          "trigger": null,
+          "steps": [],
+          "edges": [],
+          "variables": [
+            {
+              "id": "s",
+              "key": "s",
+              "value": false,
+              "description": null,
+              "type": "BOOLEAN"
+            }
+          ],
+          "policy": {
+            "concurrency": "QUEUE",
+            "maxParallelRuns": null,
+            "runTimeoutSeconds": 3600,
+            "maxSuspensionDays": 30,
+            "defaultRetry": {
+              "maxAttempts": 1,
+              "backoff": "FIXED",
+              "initialDelaySeconds": 5,
+              "maxDelaySeconds": 300,
+              "retryOn": []
+            },
+            "onFailure": "PARK",
+            "retainRunsDays": 30,
+            "journalAsDocument": false
+          },
+          "published": null,
+          "lastRunAt": null,
+          "lastRunStatus": null,
+          "managedBy": null
+        }
+      },
+      {
+        "name": "policy, publishing and runs",
+        "rows": [
+          {
+            "type": "SET_POLICY",
+            "input": {},
+            "expect": { "error": null, "hash": "B/kjNpnLnlAjJquxfv9SzfSSePc=" }
+          },
+          {
+            "type": "SET_POLICY",
+            "input": {
+              "concurrency": "PARALLEL",
+              "maxParallelRuns": 4,
+              "runTimeoutSeconds": 0,
+              "maxSuspensionDays": 1,
+              "defaultRetry": {
+                "maxAttempts": 3,
+                "backoff": "EXPONENTIAL",
+                "initialDelaySeconds": 1,
+                "maxDelaySeconds": 60,
+                "retryOn": ["Timeout"]
+              },
+              "onFailure": "IGNORE",
+              "retainRunsDays": 7,
+              "journalAsDocument": true
+            },
+            "expect": { "error": null, "hash": "fxiNeB2/QYQh7xVS86m+qDL67Dw=" }
+          },
+          {
+            "type": "SET_POLICY",
+            "input": {
+              "concurrency": null,
+              "maxParallelRuns": null,
+              "defaultRetry": null,
+              "journalAsDocument": null
+            },
+            "expect": { "error": null, "hash": "L1SDiVvBNZk4EFI/54FnglSb1VA=" }
+          },
+          {
+            "type": "SET_POLICY",
+            "input": { "journalAsDocument": false },
+            "expect": { "error": null, "hash": "9VK4KHCP0XOEJvRGdf4tT9Ni9zA=" }
+          },
+          {
+            "type": "SET_POLICY",
+            "input": { "concurrency": "ALL", "maxParallelRuns": "2" },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"PARALLEL\",\n      \"QUEUE\",\n      \"SINGLETON\"\n    ],\n    \"path\": [\n      \"concurrency\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"PARALLEL\\\"|\\\"QUEUE\\\"|\\\"SINGLETON\\\"\"\n  },\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"maxParallelRuns\"\n    ],\n    \"message\": \"Invalid input: expected number, received string\"\n  }\n]",
+              "hash": "9VK4KHCP0XOEJvRGdf4tT9Ni9zA="
+            }
+          },
+          {
+            "type": "REVERT_TO_PUBLISHED",
+            "input": {},
+            "expect": {
+              "error": "Workflow has never been published",
+              "hash": "9VK4KHCP0XOEJvRGdf4tT9Ni9zA="
+            }
+          },
+          {
+            "type": "PUBLISH_WORKFLOW",
+            "input": {},
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"publishedAt\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "9VK4KHCP0XOEJvRGdf4tT9Ni9zA="
+            }
+          },
+          {
+            "type": "PUBLISH_WORKFLOW",
+            "input": { "publishedAt": "2026-01-01" },
+            "expect": {
+              "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"datetime\",\n    \"pattern\": \"/^(?:(?:\\\\d\\\\d[2468][048]|\\\\d\\\\d[13579][26]|\\\\d\\\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\\\d|30)|(?:02)-(?:0[1-9]|1\\\\d|2[0-8])))T(?:(?:[01]\\\\d|2[0-3]):[0-5]\\\\d:[0-5]\\\\d(?:\\\\.\\\\d+)?(?:Z))$/\",\n    \"path\": [\n      \"publishedAt\"\n    ],\n    \"message\": \"Invalid ISO datetime\"\n  }\n]",
+              "hash": "9VK4KHCP0XOEJvRGdf4tT9Ni9zA="
+            }
+          },
+          {
+            "type": "SET_TRIGGER",
+            "input": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "roRz/mqSS9efw+D58eDmw9AV+gM=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "/lJ6FR4zzqcBGB4qjh5Eoz8MvVI=" }
+          },
+          {
+            "type": "ADD_EDGE",
+            "input": { "id": "e", "from": "t", "to": "a", "port": "next" },
+            "expect": { "error": null, "hash": "r5VUVG+7+EhO1yqMlcHXp2+BnXs=" }
+          },
+          {
+            "type": "SET_VARIABLE",
+            "input": { "id": "v", "key": "k", "value": 1 },
+            "expect": { "error": null, "hash": "d7ebg3ShlEmomfUSj8H9dQDeBn4=" }
+          },
+          {
+            "type": "PUBLISH_WORKFLOW",
+            "input": { "publishedAt": "2026-02-03T04:05:06.000Z" },
+            "expect": { "error": null, "hash": "DkLAmmf74RSb1qSNPCwT+zPdwxg=" }
+          },
+          {
+            "type": "SET_WORKFLOW_NAME",
+            "input": { "name": "New" },
+            "expect": { "error": null, "hash": "1lo8N1Bci3OPIRhyARTM67cF8/0=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "GBLk4xU1A9+hfOyjLUuzodP3WiA=" }
+          },
+          {
+            "type": "REMOVE_STEP",
+            "input": { "id": "a" },
+            "expect": { "error": null, "hash": "9ORHooZsOHt1KWsqOPN0nOHauR4=" }
+          },
+          {
+            "type": "SET_POLICY",
+            "input": { "onFailure": "PARK" },
+            "expect": { "error": null, "hash": "Am0ZzRmpZGBMjVUcQk3DAjS7CiY=" }
+          },
+          {
+            "type": "CLEAR_TRIGGER",
+            "input": {},
+            "expect": { "error": null, "hash": "9RRLzmTP9mER676i0uKlW4O9XCw=" }
+          },
+          {
+            "type": "REVERT_TO_PUBLISHED",
+            "input": {},
+            "expect": { "error": null, "hash": "1lo8N1Bci3OPIRhyARTM67cF8/0=" }
+          },
+          {
+            "type": "REVERT_TO_PUBLISHED",
+            "input": { "_": null },
+            "expect": { "error": null, "hash": "1lo8N1Bci3OPIRhyARTM67cF8/0=" }
+          },
+          {
+            "type": "ADD_STEP",
+            "input": {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "config": {}
+            },
+            "expect": { "error": null, "hash": "Cy8zET+qUE804O/uthMjF7tkrPM=" }
+          },
+          {
+            "type": "PUBLISH_WORKFLOW",
+            "input": { "publishedAt": "2026-02-04T00:00:00Z" },
+            "expect": { "error": null, "hash": "E5qgAMA63YN37YHvtkP+8Yv95nM=" }
+          },
+          {
+            "type": "SET_LAST_RUN",
+            "input": {
+              "lastRunAt": "2026-02-03T04:05:06.000Z",
+              "lastRunStatus": "SUCCEEDED"
+            },
+            "expect": { "error": null, "hash": "N/VsFkRUUfl/ytb7vexuP127Pwk=" }
+          },
+          {
+            "type": "SET_LAST_RUN",
+            "input": {
+              "lastRunAt": "2026-02-03T04:05:06.000Z",
+              "lastRunStatus": "DONE"
+            },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"CANCELLED\",\n      \"FAILED\",\n      \"PARKED\",\n      \"PENDING\",\n      \"RUNNING\",\n      \"SUCCEEDED\",\n      \"WAITING\"\n    ],\n    \"path\": [\n      \"lastRunStatus\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"CANCELLED\\\"|\\\"FAILED\\\"|\\\"PARKED\\\"|\\\"PENDING\\\"|\\\"RUNNING\\\"|\\\"SUCCEEDED\\\"|\\\"WAITING\\\"\"\n  }\n]",
+              "hash": "N/VsFkRUUfl/ytb7vexuP127Pwk="
+            }
+          },
+          {
+            "type": "SET_LAST_RUN",
+            "input": {
+              "lastRunAt": "2026-02-04T00:00:00+01:00",
+              "lastRunStatus": "FAILED"
+            },
+            "expect": {
+              "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"datetime\",\n    \"pattern\": \"/^(?:(?:\\\\d\\\\d[2468][048]|\\\\d\\\\d[13579][26]|\\\\d\\\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\\\d|30)|(?:02)-(?:0[1-9]|1\\\\d|2[0-8])))T(?:(?:[01]\\\\d|2[0-3]):[0-5]\\\\d:[0-5]\\\\d(?:\\\\.\\\\d+)?(?:Z))$/\",\n    \"path\": [\n      \"lastRunAt\"\n    ],\n    \"message\": \"Invalid ISO datetime\"\n  }\n]",
+              "hash": "N/VsFkRUUfl/ytb7vexuP127Pwk="
+            }
+          }
+        ],
+        "state": {
+          "name": "New",
+          "description": null,
+          "status": "DRAFT",
+          "version": 9,
+          "trigger": {
+            "id": "t",
+            "pieceName": "@powerhousedao/piece-core",
+            "pieceVersion": "1.0.0",
+            "triggerName": "manual",
+            "connectionId": null,
+            "reactorConnectionId": null,
+            "config": {},
+            "propertySettings": null,
+            "lastTest": null,
+            "updatedAt": "2026-01-01T00:00:08.000Z"
+          },
+          "steps": [
+            {
+              "id": "a",
+              "key": "a",
+              "name": "Step a",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:09.000Z"
+            },
+            {
+              "id": "b",
+              "key": "b",
+              "name": "Step b",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "actionName": "branch",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "retry": null,
+              "timeoutSeconds": null,
+              "idempotencyKeyExpression": null,
+              "position": null,
+              "propertySettings": null,
+              "lastTest": null,
+              "skip": null,
+              "updatedAt": "2026-01-01T00:00:20.000Z"
+            }
+          ],
+          "edges": [
+            {
+              "id": "e",
+              "from": "t",
+              "to": "a",
+              "port": "next",
+              "condition": null
+            }
+          ],
+          "variables": [
+            {
+              "id": "v",
+              "key": "k",
+              "value": 1,
+              "description": null,
+              "type": null
+            }
+          ],
+          "policy": {
+            "concurrency": "PARALLEL",
+            "maxParallelRuns": 4,
+            "runTimeoutSeconds": 0,
+            "maxSuspensionDays": 1,
+            "defaultRetry": {
+              "maxAttempts": 3,
+              "backoff": "EXPONENTIAL",
+              "initialDelaySeconds": 1,
+              "maxDelaySeconds": 60,
+              "retryOn": ["Timeout"]
+            },
+            "onFailure": "IGNORE",
+            "retainRunsDays": 7,
+            "journalAsDocument": false
+          },
+          "published": {
+            "version": 9,
+            "publishedAt": "2026-02-04T00:00:00Z",
+            "trigger": {
+              "id": "t",
+              "pieceName": "@powerhousedao/piece-core",
+              "pieceVersion": "1.0.0",
+              "triggerName": "manual",
+              "connectionId": null,
+              "reactorConnectionId": null,
+              "config": {},
+              "propertySettings": null,
+              "lastTest": null,
+              "updatedAt": "2026-01-01T00:00:08.000Z"
+            },
+            "steps": [
+              {
+                "id": "a",
+                "key": "a",
+                "name": "Step a",
+                "pieceName": "@powerhousedao/piece-core",
+                "pieceVersion": "1.0.0",
+                "actionName": "branch",
+                "connectionId": null,
+                "reactorConnectionId": null,
+                "config": {},
+                "retry": null,
+                "timeoutSeconds": null,
+                "idempotencyKeyExpression": null,
+                "position": null,
+                "propertySettings": null,
+                "lastTest": null,
+                "skip": null,
+                "updatedAt": "2026-01-01T00:00:09.000Z"
+              },
+              {
+                "id": "b",
+                "key": "b",
+                "name": "Step b",
+                "pieceName": "@powerhousedao/piece-core",
+                "pieceVersion": "1.0.0",
+                "actionName": "branch",
+                "connectionId": null,
+                "reactorConnectionId": null,
+                "config": {},
+                "retry": null,
+                "timeoutSeconds": null,
+                "idempotencyKeyExpression": null,
+                "position": null,
+                "propertySettings": null,
+                "lastTest": null,
+                "skip": null,
+                "updatedAt": "2026-01-01T00:00:20.000Z"
+              }
+            ],
+            "edges": [
+              {
+                "id": "e",
+                "from": "t",
+                "to": "a",
+                "port": "next",
+                "condition": null
+              }
+            ],
+            "variables": [
+              {
+                "id": "v",
+                "key": "k",
+                "value": 1,
+                "description": null,
+                "type": null
+              }
+            ],
+            "policy": {
+              "concurrency": "PARALLEL",
+              "maxParallelRuns": 4,
+              "runTimeoutSeconds": 0,
+              "maxSuspensionDays": 1,
+              "defaultRetry": {
+                "maxAttempts": 3,
+                "backoff": "EXPONENTIAL",
+                "initialDelaySeconds": 1,
+                "maxDelaySeconds": 60,
+                "retryOn": ["Timeout"]
+              },
+              "onFailure": "IGNORE",
+              "retainRunsDays": 7,
+              "journalAsDocument": false
+            }
+          },
+          "lastRunAt": "2026-02-03T04:05:06.000Z",
+          "lastRunStatus": "SUCCEEDED",
+          "managedBy": null
+        }
+      }
+    ]
+  },
+  {
+    "model": "connection",
+    "declaration": {
+      "id": "powerhouse/connection",
+      "name": "Connection",
+      "extension": ".conn",
+      "description": "A configured connector instance: auth kind, non-secret config and secret handles, shared by many workflows.",
+      "version": 1,
+      "operations": [
+        {
+          "module": "connection",
+          "type": "SET_CONNECTION_NAME",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "connection",
+          "type": "SET_CONNECTOR",
+          "scope": "global",
+          "errors": [["ReservedConnectorError", "RESERVED_CONNECTOR"]]
+        },
+        {
+          "module": "connection",
+          "type": "SET_ACCOUNT_LABEL",
+          "scope": "global",
+          "errors": []
+        },
+        {
+          "module": "config",
+          "type": "SET_CONFIG",
+          "scope": "global",
+          "errors": [["InvalidReactorConfigError", "INVALID_REACTOR_CONFIG"]]
+        },
+        {
+          "module": "config",
+          "type": "SET_CONFIG_VALUE",
+          "scope": "global",
+          "errors": [
+            ["InvalidReactorConfigValueError", "INVALID_REACTOR_CONFIG_VALUE"]
+          ]
+        },
+        {
+          "module": "config",
+          "type": "REMOVE_CONFIG_VALUE",
+          "scope": "global",
+          "errors": [
+            [
+              "InvalidReactorConfigRemovalError",
+              "INVALID_REACTOR_CONFIG_REMOVAL"
+            ]
+          ]
+        },
+        {
+          "module": "config",
+          "type": "SET_SECRET_REF",
+          "scope": "global",
+          "errors": [["ReactorSecretRefError", "REACTOR_SECRET_REF"]]
+        },
+        {
+          "module": "config",
+          "type": "REMOVE_SECRET_REF",
+          "scope": "global",
+          "errors": [["SecretRefNotFoundError", "SECRET_REF_NOT_FOUND"]]
+        },
+        {
+          "module": "health",
+          "type": "RECORD_CHECK_RESULT",
+          "scope": "global",
+          "errors": []
+        }
+      ]
+    },
+    "initial": {
+      "global": {
+        "name": "",
+        "connectorId": "",
+        "authType": "NONE",
+        "config": {},
+        "secretRefs": [],
+        "status": "UNCONFIGURED",
+        "lastCheckedAt": null,
+        "lastError": null,
+        "accountLabel": null
+      },
+      "local": {}
+    },
+    "documents": [
+      {
+        "name": "identity and connector",
+        "rows": [
+          {
+            "type": "SET_CONNECTION_NAME",
+            "input": { "name": "Mail" },
+            "expect": { "error": null, "hash": "qHKFmjLaS2HHeqvMP8WLuC5Z/rc=" }
+          },
+          {
+            "type": "SET_CONNECTION_NAME",
+            "input": {},
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "qHKFmjLaS2HHeqvMP8WLuC5Z/rc="
+            }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": {
+              "connectorId": "@acme/imap#imap",
+              "authType": "SECRET_TEXT"
+            },
+            "expect": { "error": null, "hash": "ARFppGuelofTxA32U/9rrewPGG8=" }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "host": "h" } },
+            "expect": { "error": null, "hash": "MzatoGCTSr2q/s3R1ImmlzKHvKs=" }
+          },
+          {
+            "type": "SET_SECRET_REF",
+            "input": { "id": "1", "name": "secret", "ref": "a" },
+            "expect": { "error": null, "hash": "asQHSBN1Mjbw0eR5jrkR9qz+Krg=" }
+          },
+          {
+            "type": "SET_ACCOUNT_LABEL",
+            "input": { "accountLabel": "me" },
+            "expect": { "error": null, "hash": "6HjLGLO5ROjlLiVPGz9zXSh8+3E=" }
+          },
+          {
+            "type": "RECORD_CHECK_RESULT",
+            "input": {
+              "status": "OK",
+              "checkedAt": "2026-02-03T04:05:06.000Z"
+            },
+            "expect": { "error": null, "hash": "AG0YgW6pzZ/AmFYGxGPcaZ3zkyQ=" }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": {
+              "connectorId": "@acme/imap#imap",
+              "authType": "BASIC_AUTH"
+            },
+            "expect": { "error": null, "hash": "zeYdt+pWTMuQxvqDAkpoHWe8/jo=" }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": {
+              "connectorId": "@powerhousedao/reactor#reactor",
+              "authType": "BASIC_AUTH"
+            },
+            "expect": {
+              "error": "The reactor connector id goes only with authType REACTOR",
+              "hash": "zeYdt+pWTMuQxvqDAkpoHWe8/jo="
+            }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": {
+              "connectorId": "@acme/imap#imap",
+              "authType": "REACTOR"
+            },
+            "expect": {
+              "error": "The reactor connector id goes only with authType REACTOR",
+              "hash": "zeYdt+pWTMuQxvqDAkpoHWe8/jo="
+            }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": { "connectorId": "x", "authType": "TOKEN" },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"BASIC_AUTH\",\n      \"CUSTOM_AUTH\",\n      \"NONE\",\n      \"OAUTH2\",\n      \"OIDC\",\n      \"REACTOR\",\n      \"SECRET_TEXT\"\n    ],\n    \"path\": [\n      \"authType\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"BASIC_AUTH\\\"|\\\"CUSTOM_AUTH\\\"|\\\"NONE\\\"|\\\"OAUTH2\\\"|\\\"OIDC\\\"|\\\"REACTOR\\\"|\\\"SECRET_TEXT\\\"\"\n  }\n]",
+              "hash": "zeYdt+pWTMuQxvqDAkpoHWe8/jo="
+            }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": { "connectorId": "@acme/http#http", "authType": "OAUTH2" },
+            "expect": { "error": null, "hash": "+yH5J11Aa56Z8Wn8nN2UPs9a3Mw=" }
+          },
+          {
+            "type": "SET_ACCOUNT_LABEL",
+            "input": { "accountLabel": "" },
+            "expect": { "error": null, "hash": "+yH5J11Aa56Z8Wn8nN2UPs9a3Mw=" }
+          },
+          {
+            "type": "SET_ACCOUNT_LABEL",
+            "input": {},
+            "expect": { "error": null, "hash": "+yH5J11Aa56Z8Wn8nN2UPs9a3Mw=" }
+          },
+          {
+            "type": "RECORD_CHECK_RESULT",
+            "input": {
+              "status": "ERROR",
+              "checkedAt": "2026-02-03T04:05:06.000Z",
+              "error": "no"
+            },
+            "expect": { "error": null, "hash": "qtDZMPN+9q+PEcdAle2kTwTFVfM=" }
+          },
+          {
+            "type": "RECORD_CHECK_RESULT",
+            "input": {
+              "status": "REVOKED",
+              "checkedAt": "2026-02-03T04:05:06.000Z",
+              "error": ""
+            },
+            "expect": { "error": null, "hash": "YBbnPpDoFce13v5tNovfC3U4lqE=" }
+          },
+          {
+            "type": "RECORD_CHECK_RESULT",
+            "input": { "status": "OK", "checkedAt": "now" },
+            "expect": {
+              "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"datetime\",\n    \"pattern\": \"/^(?:(?:\\\\d\\\\d[2468][048]|\\\\d\\\\d[13579][26]|\\\\d\\\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\\\d|30)|(?:02)-(?:0[1-9]|1\\\\d|2[0-8])))T(?:(?:[01]\\\\d|2[0-3]):[0-5]\\\\d:[0-5]\\\\d(?:\\\\.\\\\d+)?(?:Z))$/\",\n    \"path\": [\n      \"checkedAt\"\n    ],\n    \"message\": \"Invalid ISO datetime\"\n  }\n]",
+              "hash": "YBbnPpDoFce13v5tNovfC3U4lqE="
+            }
+          },
+          {
+            "type": "SET_CONNECTOR",
+            "input": {
+              "connectorId": "@powerhousedao/reactor#reactor",
+              "authType": "REACTOR"
+            },
+            "expect": { "error": null, "hash": "U1hx5u8ZucqNjatqY0R1OjJ+wmw=" }
+          }
+        ],
+        "state": {
+          "name": "Mail",
+          "connectorId": "@powerhousedao/reactor#reactor",
+          "authType": "REACTOR",
+          "config": { "endpoint": "local" },
+          "secretRefs": [],
+          "status": "UNCONFIGURED",
+          "lastCheckedAt": null,
+          "lastError": null,
+          "accountLabel": null
+        }
+      },
+      {
+        "name": "config and secrets",
+        "rows": [
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": [1] },
+            "expect": { "error": null, "hash": "eL2yrPmGRmKtMJfX49/HDOCI854=" }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "name": "a", "value": 1 },
+            "expect": { "error": null, "hash": "RRlTe38n46aS+/s9vDho2sV/jmE=" }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "name": "b", "value": null },
+            "expect": { "error": null, "hash": "qjS/vFb/a1X2LjiaDNl5In4eN9E=" }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "name": "a" },
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"nonoptional\",\n    \"path\": [\n      \"value\"\n    ],\n    \"message\": \"Invalid input: expected nonoptional, received undefined\"\n  }\n]",
+              "hash": "qjS/vFb/a1X2LjiaDNl5In4eN9E="
+            }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "value": 1 },
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "qjS/vFb/a1X2LjiaDNl5In4eN9E="
+            }
+          },
+          {
+            "type": "REMOVE_CONFIG_VALUE",
+            "input": { "name": "none" },
+            "expect": { "error": null, "hash": "qjS/vFb/a1X2LjiaDNl5In4eN9E=" }
+          },
+          {
+            "type": "REMOVE_CONFIG_VALUE",
+            "input": { "name": "b" },
+            "expect": { "error": null, "hash": "RRlTe38n46aS+/s9vDho2sV/jmE=" }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": null },
+            "expect": { "error": null, "hash": "va4PhNzgGBXfltvYeYb1Z+iwj4w=" }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": {},
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"nonoptional\",\n    \"path\": [\n      \"config\"\n    ],\n    \"message\": \"Invalid input: expected nonoptional, received undefined\"\n  }\n]",
+              "hash": "va4PhNzgGBXfltvYeYb1Z+iwj4w="
+            }
+          },
+          {
+            "type": "SET_SECRET_REF",
+            "input": { "id": "1", "name": "secret", "ref": "a" },
+            "expect": { "error": null, "hash": "WQSrYlZOnpt6ThT8e/BH+76NnuQ=" }
+          },
+          {
+            "type": "SET_SECRET_REF",
+            "input": { "id": "2", "name": "secret", "ref": "b" },
+            "expect": { "error": null, "hash": "gHTeAN2MgEI87KPgY0CSqWPlp1U=" }
+          },
+          {
+            "type": "SET_SECRET_REF",
+            "input": { "id": "2", "name": "token", "ref": "c" },
+            "expect": { "error": null, "hash": "bl5el6faoLHItFnjSWqyIrFzar0=" }
+          },
+          {
+            "type": "SET_SECRET_REF",
+            "input": { "id": "3", "name": "x" },
+            "expect": {
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"ref\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "bl5el6faoLHItFnjSWqyIrFzar0="
+            }
+          },
+          {
+            "type": "REMOVE_SECRET_REF",
+            "input": { "id": "9" },
+            "expect": {
+              "error": "Secret ref not found",
+              "hash": "bl5el6faoLHItFnjSWqyIrFzar0="
+            }
+          },
+          {
+            "type": "REMOVE_SECRET_REF",
+            "input": { "id": "1" },
+            "expect": { "error": null, "hash": "NdhV8h4Zd9lY9d5PpSEc3q3V+AE=" }
+          }
+        ],
+        "state": {
+          "name": "",
+          "connectorId": "",
+          "authType": "NONE",
+          "config": null,
+          "secretRefs": [{ "id": "2", "name": "token", "ref": "c" }],
+          "status": "UNCONFIGURED",
+          "lastCheckedAt": null,
+          "lastError": null,
+          "accountLabel": null
+        }
+      },
+      {
+        "name": "reactor connection",
+        "rows": [
+          {
+            "type": "SET_CONNECTOR",
+            "input": {
+              "connectorId": "@powerhousedao/reactor#reactor",
+              "authType": "REACTOR"
+            },
+            "expect": { "error": null, "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw=" }
+          },
+          {
+            "type": "SET_SECRET_REF",
+            "input": { "id": "1", "name": "secret", "ref": "a" },
+            "expect": {
+              "error": "A reactor connection holds no secrets",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "endpoint": "local", "access": "read" } },
+            "expect": { "error": null, "hash": "rB6eDZOiaQTuX6Ol99d5WpYDMHM=" }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "endpoint": "local", "access": null } },
+            "expect": { "error": null, "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw=" }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "endpoint": "remote" } },
+            "expect": {
+              "error": "Reactor endpoint must be \"local\"",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": {} },
+            "expect": {
+              "error": "Invalid input: expected string, received undefined",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "endpoint": 1 } },
+            "expect": {
+              "error": "Invalid input: expected string, received number",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "access": 1 } },
+            "expect": {
+              "error": "Invalid input: expected string, received number",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "endpoint": "local", "access": "write" } },
+            "expect": {
+              "error": "Reactor access must be \"read\" or absent",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": { "endpoint": "local", "acces": "read" } },
+            "expect": {
+              "error": "Unknown reactor connection field \"acces\"",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": { "config": [] },
+            "expect": {
+              "error": "A reactor connection config must be an object",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG",
+            "input": {},
+            "expect": {
+              "error": "[\n  {\n    \"code\": \"invalid_type\",\n    \"expected\": \"nonoptional\",\n    \"path\": [\n      \"config\"\n    ],\n    \"message\": \"Invalid input: expected nonoptional, received undefined\"\n  }\n]",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "name": "access", "value": "read" },
+            "expect": { "error": null, "hash": "rB6eDZOiaQTuX6Ol99d5WpYDMHM=" }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "name": "access", "value": "admin" },
+            "expect": {
+              "error": "Reactor access must be \"read\" or absent",
+              "hash": "rB6eDZOiaQTuX6Ol99d5WpYDMHM="
+            }
+          },
+          {
+            "type": "SET_CONFIG_VALUE",
+            "input": { "name": "other", "value": 1 },
+            "expect": {
+              "error": "Unknown reactor connection field \"other\"",
+              "hash": "rB6eDZOiaQTuX6Ol99d5WpYDMHM="
+            }
+          },
+          {
+            "type": "REMOVE_CONFIG_VALUE",
+            "input": { "name": "access" },
+            "expect": { "error": null, "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw=" }
+          },
+          {
+            "type": "REMOVE_CONFIG_VALUE",
+            "input": { "name": "endpoint" },
+            "expect": {
+              "error": "Invalid input: expected string, received undefined",
+              "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw="
+            }
+          },
+          {
+            "type": "REMOVE_CONFIG_VALUE",
+            "input": { "name": "none" },
+            "expect": { "error": null, "hash": "Of9ycw0+WzIb4I/NsILKqt7t7Jw=" }
+          }
+        ],
+        "state": {
+          "name": "",
+          "connectorId": "@powerhousedao/reactor#reactor",
+          "authType": "REACTOR",
+          "config": { "endpoint": "local" },
+          "secretRefs": [],
+          "status": "UNCONFIGURED",
+          "lastCheckedAt": null,
+          "lastError": null,
+          "accountLabel": null
+        }
+      }
+    ]
+  }
+]
