@@ -75,9 +75,22 @@ struct Delivery {
 struct Hook<'a> {
     task: &'a str,
     payload: Value,
-    /// The run that starts, and the definition it keeps to.
-    run: Option<(&'a str, &'a Definition)>,
+    /// The run that starts.
+    run: Option<&'a str>,
+    /// None is the installed one.
+    definition: Option<&'a Definition>,
     token: Option<&'a str>,
+}
+impl Hook<'_> {
+    fn new(task: &str) -> Hook<'_> {
+        Hook {
+            task,
+            payload: Value::Null,
+            run: None,
+            definition: None,
+            token: None,
+        }
+    }
 }
 /// Pieces such as Catch Webhook hand on the whole request. What proved the
 /// sender's identity has no place in the journal.
@@ -146,18 +159,28 @@ impl Engine {
         ))
     }
     /// The trigger of a workflow that a piece hook serves.
-    pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(&Trigger, &Block)> {
-        self.piece_trigger_of(&self.flows.get(flow)?.definition)
+    pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(Trigger, &Block)> {
+        let flow = self.flow(flow)?;
+        let trigger = self.piece_trigger_of(&flow.definition)?.0.clone();
+        let block = self.trigger_block(&trigger)?;
+        Some((trigger, block))
     }
-    fn piece_trigger_of<'a>(&'a self, d: &'a Definition) -> Option<(&'a Trigger, &'a Block)> {
+    pub(crate) fn piece_trigger_of<'a>(
+        &'a self,
+        d: &'a Definition,
+    ) -> Option<(&'a Trigger, &'a Block)> {
         let t = d.trigger.as_ref()?;
         if t.piece_name == CORE || crate::events::kind(t) {
             return None;
         }
         Some((t, self.trigger_block(t)?))
     }
-    fn source_version(&self, t: &Trigger, block: &Block) -> Result<String> {
+    fn source_version(&self, flow: &str, t: &Trigger, block: &Block) -> Result<String> {
         let base = block.webhook().then_some(self.public_url.as_ref());
+        // Somebody can disable a document and enable it again between two looks.
+        if let Some(entry) = self.entry(flow) {
+            return digest(&(t, base, entry.enabled.as_ref().map(|(id, _)| id)));
+        }
         digest(&(t, base))
     }
     pub(crate) async fn source(&self, flow: &str) -> Result<Option<Source>> {
@@ -200,12 +223,11 @@ impl Engine {
             .check(flow, t.reactor_connection_id.as_deref())
             .map_err(|e| config(e.to_string()))?;
         let secret = match &t.connection_id {
-            Some(id) => Some(
-                self.secrets
-                    .resolve(flow, &t.piece_name, id)
-                    .await
-                    .map_err(|_| Failure::new("ConnectionUnavailable", "connection unavailable"))?,
-            ),
+            Some(id) => {
+                let publisher = self.publisher(flow).unwrap_or_default();
+                let publisher = (hook.task != "onDisable").then_some(&publisher);
+                self.credential(flow, &t.piece_name, id, publisher).await?
+            }
             None => None,
         };
         let services = Services {
@@ -217,14 +239,15 @@ impl Engine {
             pending: (hook.task == "run").then(Default::default),
             secret: secret.as_ref(),
             access: None,
+            connection: t.reactor_connection_id.as_deref(),
             handed: Default::default(),
         };
         let mut variables = json!({});
-        let installed = || self.flows.get(flow).map(|flow| &flow.definition);
+        let installed = self.definition(flow);
+        let installed = installed.as_ref().map(|flow| &flow.definition);
         for v in hook
-            .run
-            .map(|(_, definition)| definition)
-            .or_else(installed)
+            .definition
+            .or(installed)
             .into_iter()
             .flat_map(|definition| &definition.variables)
         {
@@ -240,7 +263,7 @@ impl Engine {
         if hook.task != "onDisable" {
             crate::dynamic::check(&props, settings)?;
         }
-        let context = json!({"workflowId":flow,"runId":hook.run.map(|(id, _)| id),"stepPath":t.id,"propsValue":props,
+        let context = json!({"workflowId":flow,"runId":hook.run,"stepPath":t.id,"propsValue":props,
             "schemas":crate::dynamic::schemas(settings),
             "credential":secret.as_ref().map(Secret::expose),"payload":hook.payload,
             "webhookUrl":hook.token.and_then(|token|self.hook_url(token)),"isRepublish":false,
@@ -291,10 +314,10 @@ impl Engine {
             return Ok(Ok(()));
         }
         let hook = Hook {
-            task: "onStart",
             payload: run.trigger.clone(),
-            run: Some((&run.id, &flow.definition)),
-            token: None,
+            run: Some(&run.id),
+            definition: Some(&flow.definition),
+            ..Hook::new("onStart")
         };
         let work = self.call_hook(&run.workflow_id, t, hook, None);
         let timeout = self.limits.step_timeout + Duration::from_secs(5);
@@ -333,11 +356,13 @@ impl Engine {
     /// One pass over every source that has something to do.
     pub(crate) async fn sources(&self) -> Result<()> {
         use futures::{StreamExt, stream};
+        // Before the rows are read: a source without a workflow is released.
+        self.follow().await?;
         let mut flows = self
-            .flows
-            .keys()
-            .filter(|id| self.piece_trigger(id).is_some())
-            .cloned()
+            .flows()
+            .into_iter()
+            .filter(|flow| self.piece_trigger_of(&flow.definition).is_some())
+            .map(|flow| flow.id.clone())
             .collect::<std::collections::BTreeSet<_>>();
         let mut after = None;
         loop {
@@ -403,7 +428,7 @@ impl Engine {
         };
         let Some(row) = row else { return Ok(true) };
         let now = self.store.now_ms().await?;
-        Ok(row.version != self.source_version(t, block)?
+        Ok(row.version != self.source_version(flow, &t, block)?
             || row.batch.is_some()
             || row.next.is_some_and(|at| at <= now)
             || row.renew_at.is_some_and(|at| at <= now)
@@ -425,7 +450,7 @@ impl Engine {
         // Items a former configuration found are still owed their runs.
         if let Some(source) = &mut row
             && source.batch.is_some()
-            && self.flows.contains_key(flow)
+            && self.flow(flow).is_some()
         {
             if parked {
                 return Ok(());
@@ -446,7 +471,8 @@ impl Engine {
             }
             return Ok(());
         };
-        let version = self.source_version(t, block)?;
+        let t = &t;
+        let version = self.source_version(flow, t, block)?;
         let now = self.store.now_ms().await?;
         let current = row.filter(|row| {
             row.version == version
@@ -483,10 +509,8 @@ impl Engine {
             return Ok(());
         }
         let hook = Hook {
-            task: "onDisable",
-            payload: Value::Null,
-            run: None,
             token: source.token.as_deref(),
+            ..Hook::new("onDisable")
         };
         let work = self.call_hook(flow, &source.trigger, hook, None);
         let result = self
@@ -523,7 +547,14 @@ impl Engine {
         let now = self.store.now_ms().await?;
         // The address survives an edit, so a provider that only knows the URL
         // keeps working.
-        let token = webhook.then(|| previous.and_then(|p| p.token).unwrap_or_else(random_token));
+        let known = previous.and_then(|p| p.token);
+        let token = match (webhook, known) {
+            (false, _) => None,
+            (true, Some(token)) => Some(token),
+            // Also while the document was disabled.
+            (true, None) if self.entry(flow).is_some() => Some(self.address(flow).await?),
+            (true, None) => Some(random_token()),
+        };
         let mut source = Source {
             version,
             trigger: t.clone(),
@@ -561,10 +592,8 @@ impl Engine {
             self.store.commit(batch).await?;
             source.next = None;
             let hook = Hook {
-                task: "onEnable",
-                payload: Value::Null,
-                run: None,
                 token: source.token.as_deref(),
+                ..Hook::new("onEnable")
             };
             let work = self.call_hook(flow, t, hook, None);
             self.holding(
@@ -597,6 +626,10 @@ impl Engine {
                 source.failures += 1;
                 source.next =
                     (!permanent(&failure)).then(|| now + backoff(source.interval, source.failures));
+                if failure.name == "ConnectionUnavailable" {
+                    // Nothing was registered with it.
+                    source.release = false;
+                }
                 tracing::warn!(workflow = flow, error = %failure, "workflow trigger could not be enabled");
                 source.error = Some(failure.message);
             }
@@ -628,10 +661,8 @@ impl Engine {
         lease: &mut Lease,
     ) -> Result<()> {
         let hook = Hook {
-            task: "onRenew",
-            payload: Value::Null,
-            run: None,
             token: source.token.as_deref(),
+            ..Hook::new("onRenew")
         };
         let work = self.call_hook(flow, t, hook, None);
         let limit = self.limits.step_timeout + Duration::from_secs(5);
@@ -705,10 +736,9 @@ impl Engine {
         lease: &mut Lease,
     ) -> Result<std::result::Result<(Batch, Values), Failure>> {
         let hook = Hook {
-            task: "run",
             payload,
-            run: None,
             token: source.token.as_deref(),
+            ..Hook::new("run")
         };
         let work = self.call_hook(flow, t, hook, None);
         let limit = self.limits.step_timeout + Duration::from_secs(5);
@@ -860,12 +890,10 @@ impl Engine {
             return Ok(None);
         }
         let hook = Hook {
-            task: "onHandshake",
             payload: request.clone(),
-            run: None,
-            token: None,
+            ..Hook::new("onHandshake")
         };
-        match self.call_hook(flow, t, hook, None).await {
+        match self.call_hook(flow, &t, hook, None).await {
             Ok((reply, _)) => Ok(Some(reply.value)),
             Err(failure) => bail!("the trigger could not answer a probe: {failure}"),
         }
@@ -966,7 +994,7 @@ impl Engine {
                 .context("the called workflow is not enabled")?;
             self.fire_batch(flow, &mut source, &mut lease).await?;
             let (batch, values) = self
-                .run_hook(flow, t, &source, payload, parent, &mut lease)
+                .run_hook(flow, &t, &source, payload, parent, &mut lease)
                 .await?
                 .map_err(|failure| anyhow::anyhow!("{failure}"))?;
             source.batch = Some(batch);
@@ -990,7 +1018,7 @@ impl Engine {
             let mut source = self.source(flow).await?.context("trigger not enabled")?;
             if source.status == SourceStatus::Enabled {
                 ensure!(!self.parked().await?.contains(flow), "workflow parked");
-                self.poll(flow, t, &mut source, &mut lease).await?;
+                self.poll(flow, &t, &mut source, &mut lease).await?;
             }
             match source.error {
                 Some(error) => bail!("{error}"),
@@ -1005,13 +1033,9 @@ impl Engine {
     pub(crate) async fn test_hook(&self, flow: &str) -> Result<Value> {
         let (t, _) = self.piece_trigger(flow).context("no piece trigger")?;
         let sandbox = Uuid::new_v4().to_string();
-        let hook = Hook {
-            task: "test",
-            payload: Value::Null,
-            run: None,
-            token: None,
-        };
-        let result = self.call_hook(flow, t, hook, Some(&sandbox)).await;
+        let result = self
+            .call_hook(flow, &t, Hook::new("test"), Some(&sandbox))
+            .await;
         self.clear_values(flow, Some(&sandbox)).await?;
         match result {
             Ok((reply, _)) => Ok(reply.value),

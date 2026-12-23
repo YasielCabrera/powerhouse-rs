@@ -3,6 +3,7 @@ use crate::{
     Secrets, Services, Status, Step, StepRecord, StepStatus, Value, WaitKind, Waitpoint, Workflow,
     blocks::{Core, TIMEOUT},
     digest,
+    documents::Documents,
     journal::{Job, PARKED, PARKED_NAME, Slot},
     observe::Leg,
     resolve,
@@ -23,6 +24,7 @@ use uuid::Uuid;
 /// The names that TypeScript gives to runs that were stopped.
 const DEADLINE: &str = "RunDeadlineExceeded";
 const EXPIRED: &str = "WaitpointExpired";
+const DISABLED: &str = "WorkflowDisabled";
 const OVERDUE: &str = "Run exceeded its runTimeoutSeconds and was cancelled";
 /// Why an outcome is unknown after a crash or a lost lease.
 const LOST: &str = "the server stopped before the call was answered";
@@ -132,7 +134,10 @@ impl Default for Limits {
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) store: Arc<dyn Store>,
-    pub(crate) flows: BTreeMap<String, Workflow>,
+    /// The workflows of the settings.
+    pub(crate) flows: BTreeMap<String, Arc<Workflow>>,
+    /// The workflows that are documents, if this server runs them.
+    pub(crate) documents: Option<Documents>,
     pub(crate) blocks: Blocks,
     pub(crate) piece_triggers: BTreeMap<(String, String, String), crate::pieces::Block>,
     pub(crate) pieces: BTreeMap<(String, String), crate::pieces::Block>,
@@ -149,12 +154,13 @@ pub struct Engine {
     pub(crate) previews: crate::runtime::Previews,
     pub(crate) observer: Option<Arc<dyn Observer>>,
 }
-pub struct Builder(pub(crate) Engine);
+pub struct Builder(pub(crate) Engine, Option<ph_api::Host>);
 impl Builder {
     pub fn new(store: Arc<dyn Store>) -> Self {
-        Self(Engine {
+        let engine = Engine {
             store,
             flows: BTreeMap::new(),
+            documents: None,
             blocks: BTreeMap::new(),
             piece_triggers: BTreeMap::new(),
             pieces: BTreeMap::new(),
@@ -169,7 +175,14 @@ impl Builder {
             progress: Default::default(),
             previews: Default::default(),
             observer: None,
-        })
+        };
+        Self(engine, None)
+    }
+    /// Also run the published versions of `powerhouse/workflow` documents. A
+    /// workflow of the settings wins over a document with the same ID.
+    pub fn documents(mut self, host: ph_api::Host) -> Self {
+        self.1 = Some(host);
+        self
     }
     pub fn limits(mut self, limits: Limits) -> Self {
         self.0.limits = limits;
@@ -183,7 +196,10 @@ impl Builder {
     pub fn workflow(mut self, flow: Workflow) -> Result<Self> {
         flow.validate()?;
         ensure!(
-            self.0.flows.insert(flow.id.clone(), flow).is_none(),
+            self.0
+                .flows
+                .insert(flow.id.clone(), Arc::new(flow))
+                .is_none(),
             "duplicate workflow id"
         );
         Ok(self)
@@ -241,32 +257,63 @@ impl Builder {
         }
         self.0.limits.validate()?;
         for f in self.0.flows.values() {
-            crate::triggers::validate(&f.definition.trigger)?;
-            if let Some(t) = &f.definition.trigger {
-                if let Some(block) = self.0.piece_triggers.get(&(
-                    t.piece_name.clone(),
-                    t.piece_version.clone(),
-                    t.trigger_name.clone(),
-                )) {
-                    block.check(&f.id, t.reactor_connection_id.as_deref())?;
-                } else {
-                    ensure!(
-                        t.reactor_connection_id.is_none(),
-                        "unregistered Reactor trigger connection"
-                    );
-                }
-            }
-            for s in &f.definition.steps {
-                if s.skip != Some(true) {
-                    self.0.block(s)?.validate(&f.id, s)?;
-                }
-            }
+            self.0.check(f)?;
             self.0.warn_unconfirmed(f)?;
+        }
+        if let Some(host) = self.1 {
+            let documents = Documents::new(host, self.0.flows.keys().cloned().collect());
+            for (_, _, block) in self.0.piece_blocks() {
+                block.access.run_documents(&documents);
+            }
+            self.0.documents = Some(documents);
         }
         Ok(self.0)
     }
 }
 impl Engine {
+    /// Whether this server has every block of a workflow.
+    fn check(&self, f: &Workflow) -> Result<()> {
+        crate::triggers::validate(&f.definition.trigger)?;
+        if let Some(t) = &f.definition.trigger {
+            if let Some(block) = self.trigger_block(t) {
+                block.check(&f.id, t.reactor_connection_id.as_deref())?;
+            } else {
+                ensure!(
+                    t.reactor_connection_id.is_none(),
+                    "unregistered Reactor trigger connection"
+                );
+            }
+        }
+        for s in &f.definition.steps {
+            if s.skip != Some(true) {
+                self.block(s)?.validate(&f.id, s)?;
+            }
+        }
+        Ok(())
+    }
+    /// The same for a document. Its editor needs the names of what is missing.
+    pub(crate) fn check_flow(&self, flow: &Workflow) -> Result<()> {
+        flow.validate()?;
+        let trigger = flow.definition.trigger.as_ref();
+        let trigger = trigger.context("Workflow has no trigger binding")?;
+        ensure!(
+            trigger.piece_name == CORE || self.trigger_block(trigger).is_some(),
+            "this server does not have the trigger {} of {} {}",
+            trigger.trigger_name,
+            trigger.piece_name,
+            trigger.piece_version
+        );
+        for step in &flow.definition.steps {
+            ensure!(
+                step.skip == Some(true) || step.piece_name == CORE || self.block(step).is_ok(),
+                "this server does not have the action {} of {} {}",
+                step.action_name,
+                step.piece_name,
+                step.piece_version
+            );
+        }
+        self.check(flow)
+    }
     pub(crate) fn block(&self, s: &Step) -> Result<Arc<dyn Action>> {
         if s.piece_name == CORE {
             ensure!(
@@ -416,7 +463,18 @@ impl Engine {
             self.resume_due(id).await?;
             job = self.read(id).await?;
         }
-        match self.reserve(&job, lease).await? {
+        if job.begins()
+            && job.entry.run.test_step.is_none()
+            && let Some(reason) = self.stopped(&job.entry.run, job.entry.started).await?
+        {
+            if job.entry.started {
+                return self.stop_run(job, lease, DISABLED, reason).await;
+            }
+            return self
+                .finish(job, lease, Status::Cancelled, Some(reason))
+                .await;
+        }
+        match self.reserve(&job, &flow, lease).await? {
             Slot::Taken => {}
             Slot::Busy => return Ok(job.entry.run),
             Slot::Parked => {
@@ -868,19 +926,9 @@ impl Engine {
         });
         let invoke = async {
             let secret = if let Some(id) = &step.connection_id {
-                match self
-                    .secrets
-                    .resolve(&run.workflow_id, &step.piece_name, id)
-                    .await
-                {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        return Err(Failure::new(
-                            "ConnectionUnavailable",
-                            "connection unavailable",
-                        ));
-                    }
-                }
+                let publisher = run.publisher.clone().unwrap_or_default();
+                self.credential(&run.workflow_id, &step.piece_name, id, Some(&publisher))
+                    .await?
             } else {
                 None
             };
@@ -892,6 +940,7 @@ impl Engine {
                 pending: None,
                 secret: secret.as_ref(),
                 access: action.reactor_access(),
+                connection: step.reactor_connection_id.as_deref(),
                 handed: Default::default(),
             };
             let call = Call {
@@ -973,6 +1022,7 @@ impl Engine {
     }
     pub async fn tick(&self) -> Result<usize> {
         use futures::{StreamExt, stream};
+        self.follow().await?;
         let mut results = self.schedules(|_| false).await?;
         self.sources().await?;
         results.extend(self.callbacks(|_| false).await?);
@@ -1081,6 +1131,7 @@ impl Engine {
         jobs: &mut JoinSet<(String, Result<Run>)>,
         stop: &CancellationToken,
     ) -> Result<()> {
+        self.follow().await?;
         // A run that can't start, for example because the queue is full, must
         // not hold up the others or a cancellation that would make room.
         let schedules = self.schedules(|name| active.rests(name)).await;

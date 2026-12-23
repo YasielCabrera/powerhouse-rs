@@ -44,13 +44,14 @@ fn the_project_file_is_the_lowest_layer() -> Result<()> {
                  "renown": {"url": "https://renown.example.test"}},
         "reactor": {"keyframes": {"default": {"interval": 7}}},
         "switchboard": {"port": 5001},
-        "workflows": {"enabled": true},
+        "workflows": {"enabled": true, "documents": true},
     }));
     let (config, notices) = folder.load(None, &[])?;
     assert_eq!(config.authorization.policy, AuthorizationPolicy::AdminOnly);
     assert_eq!(config.authorization.admins, [ADMIN]);
     assert_eq!(config.server.port, 5001);
     assert_eq!(config.workflow_runtime, Some(true));
+    assert!(config.workflow_documents);
     assert_eq!(config.node.keyframes.rule("any/type").interval, 7);
     assert_eq!(
         config.node.renown.unwrap().url,
@@ -66,17 +67,22 @@ fn the_project_file_is_the_lowest_layer() -> Result<()> {
         "node": {"keyframes": {"default": {"interval": 8}},
                  "renown": {"source": "rest", "url": "https://team.example.test", "cacheTtlMs": 1}},
         "workflowRuntime": false,
+        "workflowDocuments": false,
     });
     let (config, _) = folder.load(Some(team.clone()), &[])?;
     assert_eq!(config.authorization.policy, AuthorizationPolicy::AdminOnly);
     assert_eq!(config.authorization.admins, [other]);
     assert_eq!(config.server.port, 5002);
     assert_eq!(config.workflow_runtime, Some(false));
+    assert!(!config.workflow_documents);
     assert_eq!(config.node.keyframes.rule("any/type").interval, 8);
     assert_eq!(config.node.renown.unwrap().url, "https://team.example.test");
     let (config, _) = folder.load(Some(team), &[("ADMINS", ADMIN), ("PORT", "5003")])?;
     assert_eq!(config.authorization.admins, [ADMIN]);
     assert_eq!(config.server.port, 5003);
+    let on = ("PH_WORKFLOWS_DOCUMENTS", "true");
+    let (config, _) = folder.load(Some(json!({"workflowDocuments": false})), &[on])?;
+    assert!(config.workflow_documents);
 
     // TypeScript merges the Renown keys with their variables one by one.
     let hub = ("SWITCHBOARD_URL", "https://hub.example.test/graphql");
@@ -105,6 +111,10 @@ fn a_project_policy_that_cannot_apply_stops_the_server() {
         (json!({"auth": {"enabled": "true"}}), "auth.enabled"),
         (json!({"auth": {"admins": ADMIN}}), "auth.admins"),
         (json!({"auth": []}), "auth"),
+        (
+            json!({"workflows": {"documents": "yes"}}),
+            "workflows.documents",
+        ),
         (
             json!({"auth": {"enabled": true, "admins": admins, "renown": {"source": "self"}}}),
             "auth.renown.source",

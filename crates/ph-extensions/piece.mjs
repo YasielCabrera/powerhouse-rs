@@ -56,6 +56,9 @@ function pieceAuth(piece, credential, props) {
     methods.find((m) => isRecord(fields) && m?.type === fields.type) ??
     methods[0];
   const type = auth?.type;
+  // A connection document already gives the whole value.
+  const whole = isRecord(fields) && fields.type === type;
+  if (whole && (type === "OAUTH2" || type === "SECRET_TEXT")) return fields;
   if (type === "OAUTH2")
     return {
       type,

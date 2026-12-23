@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CORE, Schedule, Step, Workflow, blocks::iso};
+use crate::{CORE, Schedule, Step, Workflow, blocks::iso, journal::Test};
 use ph_store::Commit;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -88,7 +88,8 @@ impl Engine {
             .resolve(flow, piece, id)
             .await
             .map_err(|_| anyhow::anyhow!("Credential unavailable"))?;
-        let versions = self.workflow(flow)?.definition.versions_of(piece);
+        let flow = self.workflow(flow)?;
+        let versions = flow.definition.versions_of(piece);
         let node = self
             .piece_blocks()
             .find(|(name, version, _)| *name == piece && versions.contains(version))
@@ -133,8 +134,9 @@ impl Engine {
         let trigger = self.sample(flow, None).await?;
         if trigger.is_some_and(|sample| sample.output["documentId"] == document) {
             let mut batch = Commit::default();
-            let steps = &self.workflow(flow)?.definition.steps;
-            for step in [None].into_iter().chain(steps.iter().map(|s| Some(&s.id))) {
+            let definition = self.definition(flow);
+            let steps = definition.iter().flat_map(|flow| &flow.definition.steps);
+            for step in [None].into_iter().chain(steps.map(|s| Some(&s.id))) {
                 let key = crate::digest(&(flow, step))?;
                 batch.delete(SAMPLES, &key).delete(OLD_SAMPLES, key);
             }
@@ -171,7 +173,8 @@ impl Engine {
     /// Start a run of one step, with the latest samples as its input. Use
     /// [`Self::wait`] for the result.
     pub async fn test_step(&self, flow: &str, step: &str) -> Result<Run> {
-        let samples = self.samples(self.workflow(flow)?).await?;
+        let definition = self.workflow(flow)?;
+        let samples = self.samples(&definition).await?;
         self.test_step_with(flow, step, samples).await
     }
     async fn test_step_with(
@@ -196,7 +199,13 @@ impl Engine {
                 .zip(sample.documents)
                 .map(|(known, more)| &known | &more);
         }
-        self.preview(flow, step, trigger, outputs, documents).await
+        let test = Test {
+            flow: definition,
+            step: step.to_owned(),
+            outputs,
+            documents,
+        };
+        self.preview(trigger, test).await
     }
     /// The output of a finished test is the sample for the tests of later
     /// steps. The values that it stored were its own.
@@ -215,7 +224,10 @@ impl Engine {
     }
 }
 impl RuntimeGraph {
-    pub(super) fn access_denial(&self, id: &str) -> Result<Value> {
+    pub(super) async fn access_denial(&self, id: &str) -> Result<Value> {
+        if let (Some(docs), true) = (&self.engine.documents, self.engine.is_document(id)) {
+            return Ok(json!(docs.denial_of(id).await?));
+        }
         let flow = self.engine.workflow(id)?;
         let requires = flow
             .definition
@@ -235,7 +247,7 @@ impl RuntimeGraph {
     }
     /// The workflows whose credentials the caller may use.
     fn executable<'a>(&'a self, ctx: &'a RequestContext) -> impl Iterator<Item = &'a Workflow> {
-        let flows = self.engine.flows.values();
+        let flows = self.engine.flows.values().map(Arc::as_ref);
         flows.filter(|flow| executes(ctx, &flow.id))
     }
     pub(super) async fn connections(&self, ctx: &RequestContext) -> Result<Value> {
@@ -304,10 +316,13 @@ impl RuntimeGraph {
         if field == "triggerStates" {
             let mut states = vec![];
             let parked = e.parked().await?;
-            for flow in e.flows.values().filter(|f| self.read(ctx, &f.id)) {
+            for flow in e.flows() {
                 let Some(t) = &flow.definition.trigger else {
                     continue;
                 };
+                if !self.reads(ctx, &flow.id).await? {
+                    continue;
+                }
                 if e.piece_trigger(&flow.id).is_some() {
                     let row = e.source(&flow.id).await?;
                     let row = row.as_ref();
@@ -345,14 +360,36 @@ impl RuntimeGraph {
                     "pieceVersion":t.piece_version,"pieceSource":"local","versionMatch":"exact",
                     "status":if parked.contains(&flow.id){"PARKED"}else{"ENABLED"}}));
             }
+            for (flow, reason) in e.refused() {
+                let Some(t) = &flow.definition.trigger else {
+                    continue;
+                };
+                if self.reads(ctx, &flow.id).await? {
+                    states.push(json!({"workflowId":flow.id,"pieceName":t.piece_name,"triggerName":t.trigger_name,
+                        "pieceVersion":t.piece_version,"pieceSource":"local","versionMatch":"exact","status":"ERROR",
+                        "intervalMs":0,"lastError":reason,"consecutiveFailures":0,"renewFailures":0}));
+                }
+            }
             return Ok(json!(states));
         }
         let id = text(a, "workflowId")?;
+        // The address of a webhook is all that somebody needs to start a run.
+        self.starts(ctx, id).await?;
+        if e.is_document(id) {
+            match field {
+                "cancelTriggerTest" => return Ok(json!(e.previews.cancel(id))),
+                // Nothing runs, so there is no address and nothing to poll.
+                "webhookEndpoint" if e.flow(id).is_none() => return Ok(Value::Null),
+                "pollNow" if e.flow(id).is_none() => return Ok(json!(false)),
+                "testStep" | "testTrigger" => {
+                    bail!("tests of workflow documents are not available")
+                }
+                _ => {}
+            }
+        }
         let flow = e.workflow(id)?;
         let trigger = flow.definition.trigger.as_ref();
         let kind = trigger.map_or("manual", |t| t.trigger_name.as_str());
-        // The address of a webhook is all that somebody needs to start a run.
-        self.write(ctx, id)?;
         if field == "webhookEndpoint" {
             if let Some((_, block)) = e.piece_trigger(id) {
                 let row = e.source(id).await?;
@@ -387,7 +424,7 @@ impl RuntimeGraph {
             "testStep" => {
                 let mut known = runs::Known::new();
                 let mut samples = vec![];
-                for (step, sample) in e.samples(flow).await? {
+                for (step, sample) in e.samples(&flow).await? {
                     if self
                         .sees_documents(ctx, sample.documents.as_ref(), &mut known)
                         .await?

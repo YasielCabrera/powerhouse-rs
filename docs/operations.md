@@ -482,6 +482,7 @@ A server reads these keys of `powerhouse.config.json`. Each key acts as the vari
 | `auth.admins` | `ADMINS` |
 | `auth.renown.source`, `auth.renown.url`, `auth.renown.switchboardUrl` | `RENOWN_SOURCE`, `RENOWN_URL`, `SWITCHBOARD_URL` |
 | `workflows.enabled` | `PH_WORKFLOWS_ENABLED` |
+| `workflows.documents` | `PH_WORKFLOWS_DOCUMENTS` |
 | `reactor.keyframes` | `PH_KEYFRAMES` |
 | `switchboard.port` | `PORT` |
 | `ai.demoKeyFile` | `ai.demoKeyFile` of the `--config` file. It applies when that file configures `ai` |
@@ -1024,7 +1025,8 @@ More TypeScript names map onto a Rust option:
 | `PH_CONNECT_BUNDLE`, `PH_CONNECT_SHA256` | `server.connect.bundle` and `server.connect.sha256`, only in this port |
 | `PH_KEYFRAMES` | `node.keyframes`, as JSON |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
-| `PH_WORKFLOWS_*` | [`workflowLimits`](#workflow-limits-and-addresses) |
+| `PH_WORKFLOWS_DOCUMENTS` | `workflowDocuments`, only in this port. See [workflow documents](#run-workflow-documents) |
+| Other `PH_WORKFLOWS_*` names | [`workflowLimits`](#workflow-limits-and-addresses) |
 | `PH_ANALYTICS_ENABLED` | `analytics`, only in this port. See [analytics](#analytics) |
 | `MCP_ENABLED` | `false` turns `mcp` off. MCP is on without it, as in TypeScript. See [MCP tools](#mcp-tools) |
 | `PH_MCP_ALLOW_WRITES` | `mcp.allowWrites`, only in this port. See [MCP tools](#mcp-tools) |
@@ -1333,7 +1335,53 @@ A server with the `OPEN` policy checks nobody, so every local page and program c
 
 A server with `--memory` does not know the identity of the data directory. To let the identity of another machine administer the server, follow [the enrollment](#enroll-a-client-and-synchronize-a-private-drive).
 
+### Run workflow documents
+
+Every server stores and synchronizes documents of the types `powerhouse/workflow` and `powerhouse/connection`. A server runs the workflows in these documents only after you turn it on with one of these settings:
+
+| Where | Setting |
+| --- | --- |
+| The `--config` file | `"workflowDocuments": true` |
+| The environment | `PH_WORKFLOWS_DOCUMENTS=true` |
+| `powerhouse.config.json` | `"workflows": { "documents": true }` |
+
+A project from `ph-rs new` has the setting. The server also needs an administrator and a policy other than `OPEN`, as for [the first workflow](#run-the-first-workflow). Without them it starts, logs a message and only stores the documents. `workflowRuntime: false` or `PH_WORKFLOWS_ENABLED=false` turns off the whole runtime.
+
+The document decides what runs, and no change needs a restart:
+
+- **Publish** (`PUBLISH_WORKFLOW`) takes a copy of the draft. Only this copy runs. Later edits change the draft until you publish again.
+- **Enable** (`SET_WORKFLOW_STATUS` with `ENABLED`) lets the published version start. The runs of a workflow that is disabled, archived or deleted do not go on after a wait. They end as `CANCELLED` with the error `WorkflowDisabled`.
+- A run keeps the version that it started with, and the access of the person who published that version. A run that did not begin yet when you publish a changed version is `CANCELLED`. The next start uses the new version.
+- A trigger starts runs only for what happens after you enable the workflow and turn on the setting.
+- The address of a webhook stays the same when you publish or disable the workflow. A deleted document loses it.
+
+**Permissions.** The normal permissions of the document apply:
+
+| Access to the document | What it allows |
+| --- | --- |
+| `READ` | See the runs and triggers, start and rerun the workflow, and read the address of its webhook. A payload that starts a manual workflow must fit the inputs that its trigger declares |
+| `WRITE` | Also cancel a run and decide its approvals. The right to publish and enable is the right to execute these operations |
+
+**A workflow acts for the person who published it.** The server takes this person from the signature of the last `PUBLISH_WORKFLOW` operation, and only if it verified the key of the account. Steps read and change documents through a connection of the type `REACTOR`, with the access that this person has at that moment. A connection with the access `read` never writes. If nobody signed the publication, or only the server did, the workflow cannot use such a connection.
+
+The publisher must also be able to read every connection document that the workflow uses. Otherwise it does not start, and `reactorAccessDenial(workflowId)` and the log say why. The server checks this again before each run and at least once a minute. A connection document contains only references to secrets. The values stay in the encrypted store of the server, and a synchronized document does not carry them to another server.
+
+A document does not start in these cases, and the log names the reason:
+
+- A workflow of the settings has the same ID. The one of the settings runs.
+- The server does not have a piece or block that the published version uses.
+- The published version has a loop without an end, a missing connection or another mistake that no run could finish. A variable with a value that does not fit its type is one such case.
+- The published version has a variable of the type `SECRET`. Use a connection for it.
+
+In the last three cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
+
+**These functions of the graph do not cover the documents yet:** `testStep`, `testTrigger`, `stepOutputTree` and `blockResolutions` do not read a draft. `connections`, `checkConnection` and `startOAuth` know only the connections of the settings, and `blockOptions` cannot use a connection document. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
+
+If several servers share a PostgreSQL database, the server that writes also runs the workflows. The next one takes over with the same workflows and waiting runs. If a drive synchronizes between servers with separate databases, each of them that has the setting runs the workflow. Turn the setting on for only one of them.
+
 ### Who may use a workflow
+
+This section is about the workflows of the settings. For the others, read [workflow documents](#run-workflow-documents).
 
 An administrator can use every workflow. Give other people access to one workflow with its ID, in `/graphql/auth`. This needs the policy `DOCUMENT_PERMISSIONS`.
 

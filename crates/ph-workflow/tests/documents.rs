@@ -1,0 +1,709 @@
+//! Workflows that are documents. Their published version runs with the access
+//! of the person who signed the publication.
+use anyhow::{Context, Result, ensure};
+use ph_api::{Api, ApiBuilder, Host, Identity, RequestContext};
+use ph_extensions::{CancellationToken, NodeOptions, PackageEntry, Runner, Task};
+use ph_identity::{
+    AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
+};
+use ph_sdk::{Action as Edit, Creation, DocumentKey, Reactor, system_models};
+use ph_secrets::{MasterKey, Vault};
+use ph_store::{MemoryStore, Store};
+use ph_workflow::{pieces::Access, *};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[allow(dead_code)]
+mod support;
+use support::{ended, flow, until};
+
+const PIECE: &str = "@activepieces/piece-subflows";
+const REACTOR: &str = "@powerhousedao/piece-reactor";
+const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
+const EDITOR: &str = "0x000000000000000000000000000000000000bbbb";
+const READER: &str = "0x000000000000000000000000000000000000cccc";
+const WORKFLOW: &str = system_models::workflow::ID;
+const CONNECTION: &str = system_models::connection::ID;
+
+/// A person with the key that signs what they do.
+struct Person {
+    signer: ph_signing::Identity,
+    bearer: String,
+}
+impl Person {
+    fn new(address: &str) -> Result<Self> {
+        let key = AppKey::generate();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let user = ph_signing::User {
+            address: address.into(),
+            network_id: "eip155".into(),
+            chain_id: 1,
+        };
+        Ok(Self {
+            bearer: key.bearer(address, "eip155", 1, now, 3600, None)?,
+            signer: ph_signing::Identity::from_key(key.signing_key(), "test", user),
+        })
+    }
+    fn claims(&self) -> Claims {
+        Claims {
+            address: self.signer.user().address.clone(),
+            app_key: self.signer.did().into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            expires_at: None,
+        }
+    }
+}
+/// What stays when a server stops.
+struct World {
+    store: Arc<dyn Store>,
+    host_key: ph_signing::Identity,
+    vault: Vault,
+    admin: Person,
+    editor: Person,
+    reader: Person,
+}
+struct Server {
+    api: Api,
+    engine: Engine,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+impl World {
+    async fn new() -> Result<Self> {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+        Ok(Self {
+            vault: Vault::open(store.clone(), MasterKey::generate()).await?,
+            store,
+            host_key: ph_signing::Identity::ephemeral(),
+            admin: Person::new(ADMIN)?,
+            editor: Person::new(EDITOR)?,
+            reader: Person::new(READER)?,
+        })
+    }
+    /// A server that takes over this store, with these workflows in its
+    /// settings.
+    async fn serve(&self, configured: Vec<Workflow>, documents: bool) -> Result<Server> {
+        let mut registry = ph_examples::registry()?;
+        registry.register_all(system_models::workflows()?)?;
+        let reactor = Reactor::builder(registry)
+            .store(self.store.clone())
+            .identity(self.host_key.clone())
+            .build()?;
+        let policy = AuthorizationPolicy::DocumentPermissions;
+        let permissions = Authorization::new(policy, [ADMIN.into()], true);
+        let credentials = Credentials::default();
+        for person in [&self.admin, &self.editor, &self.reader] {
+            credentials.grant(&person.claims(), None)?;
+        }
+        let host = Host::new(reactor, permissions, credentials);
+        host.recover().await?;
+        let access = Access::new(Default::default(), || anyhow::bail!("no identity"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let options = NodeOptions {
+            project_root: root.join("../..").canonicalize()?,
+            ..Default::default()
+        };
+        let mut builder = Builder::new(self.store.clone())
+            .secrets(self.vault.clone())
+            .public_url("https://flows.example.test")?;
+        for (file, name) in [
+            ("documents.mjs", PIECE),
+            ("reactor.mjs", REACTOR),
+            ("piece.mjs", "piece-test"),
+        ] {
+            let path = root.join("tests/fixtures").join(file);
+            let package = json!({"name":name,"version":"1.0.0"});
+            let entry =
+                PackageEntry::trusted(path.to_str().context("path")?, "piece", "piece", package);
+            builder = builder
+                .piece(entry, options.clone(), access.clone())
+                .await?;
+        }
+        for flow in configured {
+            builder = builder.workflow(flow)?;
+        }
+        if documents {
+            builder = builder.documents(host.clone());
+        }
+        let engine = builder.build()?;
+        let stop = CancellationToken::new();
+        let task = tokio::spawn({
+            let (engine, stop) = (engine.clone(), stop.clone());
+            async move { Task::run(&engine, stop).await }
+        });
+        let options = RuntimeOptions::default();
+        let graph = RuntimeGraph::new(engine.clone(), self.vault.clone(), options);
+        let api = ApiBuilder::new(host).graph(graph)?.build()?;
+        access.attach(&api)?;
+        Ok(Server {
+            api,
+            engine,
+            stop,
+            task,
+        })
+    }
+}
+impl Server {
+    async fn stop(self) -> Result<()> {
+        self.stop.cancel();
+        self.task.await?
+    }
+    fn login(&self, person: &Person) -> Result<Identity> {
+        self.api.host.authenticate(Some(&person.bearer))
+    }
+    fn acts(&self, person: &Person) -> Result<RequestContext> {
+        Ok(self.api.host.request(self.login(person)?))
+    }
+    /// A new document that a person owns. Its slug comes from the name.
+    async fn create(&self, person: &Person, model: &str, name: &str) -> Result<DocumentKey> {
+        let options = Creation {
+            name: name.into(),
+            slug: name.to_ascii_lowercase().replace(' ', "-"),
+            ..Default::default()
+        };
+        Ok(self.acts(person)?.create(model, options).await?.key())
+    }
+    /// Actions that the person signs.
+    async fn edit(&self, person: &Person, key: &DocumentKey, edits: Vec<Edit>) -> Result<()> {
+        for mut edit in edits {
+            person.signer.sign(&key.document_id, &mut edit, "")?;
+            self.acts(person)?.execute(key, vec![edit]).await?;
+        }
+        Ok(())
+    }
+    /// Only the state of the workflow decides whether it starts.
+    async fn fire(&self, person: &Person, key: &DocumentKey) -> Result<Value> {
+        let id = &key.document_id;
+        let query = format!(
+            r#"mutation{{workflowRuntime{{fire(workflowId:"{id}"){{runId status error errorName steps{{status output error}}}}}}}}"#
+        );
+        Ok(self.call(person, &query).await?["fire"].take())
+    }
+    async fn refused(&self, person: &Person, key: &DocumentKey, reason: &str) -> Result<()> {
+        match self.fire(person, key).await {
+            Ok(run) => anyhow::bail!("this run started: {run}"),
+            Err(error) => ensure!(error.to_string().contains(reason), "{error}"),
+        }
+        Ok(())
+    }
+    /// Hand the log to the triggers of the documents, as a server does.
+    async fn feed(&self) -> Result<()> {
+        for processor in self.engine.document_triggers().await? {
+            let reactor = self.api.host.reactor.clone();
+            Runner::shared(reactor, processor)?.catch_up().await?;
+        }
+        Ok(())
+    }
+    async fn approve(&self, run: &str) -> Result<Run> {
+        let waiting = self.engine.get(run).await?.waiting;
+        let waiting = waiting.context("no question")?;
+        let answer = json!({"body":{"approved":true}});
+        self.engine
+            .resume(run, &waiting.waitpoint_id, answer)
+            .await?;
+        ended(&self.engine, run).await
+    }
+    async fn call(&self, person: &Person, query: &str) -> Result<Value> {
+        let login = self.login(person)?;
+        let reply = self.api.execute("workflow-runtime", login, query).await?;
+        if let Some(error) = reply.errors.first() {
+            anyhow::bail!("{}", error.message);
+        }
+        Ok(reply.data.into_json()?["workflowRuntime"].take())
+    }
+}
+
+fn trigger(piece: &str, name: &str, config: Value) -> Edit {
+    let input = json!({"id":"start","pieceName":piece,"pieceVersion":"1.0.0","triggerName":name,
+        "config":config});
+    Edit::new("SET_TRIGGER", input)
+}
+fn step(key: &str, piece: &str, action: &str, config: Value) -> Value {
+    json!({"id":key,"key":key,"name":key,"pieceName":piece,"pieceVersion":"1.0.0",
+        "actionName":action,"config":config})
+}
+fn add(step: Value) -> [Edit; 2] {
+    let id = step["id"].clone();
+    let edge = json!({"id":format!("to-{id}"),"from":"start","to":id,"port":"next"});
+    [Edit::new("ADD_STEP", step), Edit::new("ADD_EDGE", edge)]
+}
+fn says(value: &str) -> Edit {
+    let input = json!({"id":"say","config":{"value":value}});
+    Edit::new("SET_STEP_CONFIG", input)
+}
+fn publish() -> Edit {
+    Edit::new(
+        "PUBLISH_WORKFLOW",
+        json!({"publishedAt":"2026-01-01T00:00:00.000Z"}),
+    )
+}
+fn status(status: &str) -> Edit {
+    Edit::new("SET_WORKFLOW_STATUS", json!({"status":status}))
+}
+/// A workflow with one step that says `first`. It is a draft.
+fn draft() -> Vec<Edit> {
+    let mut edits = vec![
+        Edit::new("SET_WORKFLOW_NAME", json!({"name":"Greeting"})),
+        trigger(CORE, "manual", json!({})),
+    ];
+    edits.extend(add(step("say", CORE, "assert", json!({"value":"first"}))));
+    edits
+}
+fn output(run: &Value) -> &Value {
+    &run["steps"][0]["output"]["value"]
+}
+
+#[tokio::test]
+async fn a_server_follows_the_published_version_of_a_document() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let (me, key) = (&w.editor, s.create(&w.editor, WORKFLOW, "Document").await?);
+    s.edit(me, &key, draft()).await?;
+    s.refused(me, &key, "DRAFT").await?;
+
+    s.edit(me, &key, vec![publish()]).await?;
+    s.refused(me, &key, "only ENABLED workflows can fire")
+        .await?;
+    s.edit(me, &key, vec![status("ENABLED")]).await?;
+    let run = s.fire(me, &key).await?;
+    assert_eq!(
+        (output(&run), &run["status"]),
+        (&json!("first"), &json!("SUCCEEDED"))
+    );
+
+    // Edits change only the draft.
+    s.edit(me, &key, vec![says("second")]).await?;
+    assert_eq!(output(&s.fire(me, &key).await?), "first");
+    s.edit(me, &key, vec![publish()]).await?;
+    assert_eq!(output(&s.fire(me, &key).await?), "second");
+    s.edit(
+        me,
+        &key,
+        vec![
+            says("third"),
+            Edit::new("REVERT_TO_PUBLISHED", json!({})),
+            publish(),
+        ],
+    )
+    .await?;
+    assert_eq!(output(&s.fire(me, &key).await?), "second");
+
+    for off in ["DISABLED", "ARCHIVED"] {
+        s.edit(me, &key, vec![status(off)]).await?;
+        s.refused(me, &key, off).await?;
+        s.edit(me, &key, vec![status("ENABLED")]).await?;
+        assert_eq!(s.fire(me, &key).await?["status"], "SUCCEEDED");
+    }
+    let runs = s
+        .call(me, "{workflowRuntime{runs{workflowName workflowId}}}")
+        .await?;
+    let shown = json!({"workflowName":"Greeting","workflowId":key.document_id});
+    assert_eq!(runs["runs"][0], shown);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_server_that_takes_over_goes_on_with_the_same_workflows() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let waits = s.create(me, WORKFLOW, "Waits").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(step("ask", CORE, "approval", json!({}))));
+    edits.push(Edit::new(
+        "ADD_STEP",
+        step("say", CORE, "assert", json!({"value":"first"})),
+    ));
+    let edge = json!({"id":"then","from":"ask","to":"say","port":"next"});
+    edits.extend([Edit::new("ADD_EDGE", edge), publish(), status("ENABLED")]);
+    s.edit(me, &waits, edits).await?;
+    let hook = s.create(me, WORKFLOW, "Hook").await?;
+    let open = trigger(
+        CORE,
+        "webhook",
+        json!({"verification":{"scheme":"none"},"scheme":"none"}),
+    );
+    s.edit(me, &hook, vec![open, publish(), status("ENABLED")])
+        .await?;
+    let address = format!(
+        r#"{{workflowRuntime{{webhookEndpoint(workflowId:"{}"){{url}}}}}}"#,
+        hook.document_id
+    );
+    let url = s.call(me, &address).await?;
+    assert!(url["webhookEndpoint"]["url"].is_string(), "{url}");
+    let mut runs = vec![];
+    for _ in 0..2 {
+        let run = s.fire(me, &waits).await?;
+        assert_eq!(run["status"], "WAITING", "{run}");
+        runs.push(run["runId"].as_str().context("run")?.to_owned());
+    }
+    let off = s.create(me, WORKFLOW, "Off").await?;
+    s.edit(me, &off, draft()).await?;
+    s.edit(me, &off, vec![publish(), status("DISABLED")])
+        .await?;
+    s.stop().await?;
+
+    let s = w.serve(vec![], true).await?;
+    assert_eq!(s.call(me, &address).await?, url);
+    s.refused(me, &off, "DISABLED").await?;
+    // The waiting run finishes the version that it started with.
+    s.edit(me, &waits, vec![says("second"), publish()]).await?;
+    let run = s.approve(&runs[0]).await?;
+    assert_eq!(run.step("say").context("say")?.output["value"], "first");
+    // One of a disabled workflow does not go on.
+    s.edit(me, &waits, vec![status("DISABLED")]).await?;
+    let run = s.approve(&runs[1]).await?;
+    assert_eq!(run.status, Status::Cancelled);
+    assert_eq!(run.error_name.as_deref(), Some("WorkflowDisabled"));
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_configured_workflow_wins_over_a_document_with_its_id() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let (me, key) = (&w.admin, s.create(&w.admin, WORKFLOW, "Same").await?);
+    s.edit(me, &key, draft()).await?;
+    s.edit(me, &key, vec![publish(), status("ENABLED")]).await?;
+    assert_eq!(output(&s.fire(me, &key).await?), "first");
+    s.stop().await?;
+
+    let own = step("say", CORE, "assert", json!({"value":"configured"}));
+    let own = flow(&key.document_id, Value::Null, vec![own])?;
+    let s = w.serve(vec![own], true).await?;
+    assert_eq!(output(&s.fire(me, &key).await?), "configured");
+    // The document changes nothing now.
+    s.edit(me, &key, vec![status("DISABLED")]).await?;
+    assert_eq!(output(&s.fire(me, &key).await?), "configured");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn documents_only_run_if_the_host_asks_for_it() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], false).await?;
+    let key = s.create(&w.admin, WORKFLOW, "Stored").await?;
+    s.edit(&w.admin, &key, draft()).await?;
+    s.edit(&w.admin, &key, vec![publish(), status("ENABLED")])
+        .await?;
+    s.refused(&w.admin, &key, "not available").await?;
+    s.stop().await
+}
+
+async fn local(s: &Server, me: &Person) -> Result<DocumentKey> {
+    let connection = s.create(me, CONNECTION, "Local").await?;
+    let input = json!({"connectorId":system_models::connection::REACTOR_CONNECTOR,
+        "authType":"REACTOR"});
+    let config = Edit::new("SET_CONFIG", json!({"config":{"endpoint":"local"}}));
+    let edits = vec![Edit::new("SET_CONNECTOR", input), config];
+    s.edit(me, &connection, edits).await?;
+    Ok(connection)
+}
+/// A workflow that reads `target` through a new Reactor connection.
+async fn reads(s: &Server, me: &Person, target: &DocumentKey) -> Result<[DocumentKey; 2]> {
+    let connection = local(s, me).await?;
+    let mut read = step("get", PIECE, "read", json!({"id":target.document_id}));
+    read["reactorConnectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Reads").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(read));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    Ok([key, connection])
+}
+
+#[tokio::test]
+async fn a_run_has_the_access_of_the_publisher_and_no_more() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let (admin, me) = (s.acts(&w.admin)?, &w.editor);
+    let secret = s.create(&w.admin, "lab/sprint", "Private").await?;
+    let goal = Edit::new("SET_GOAL", json!({"goal":"only for some"}));
+    s.edit(&w.admin, &secret, vec![goal]).await?;
+    let [key, connection] = reads(&s, me, &secret).await?;
+
+    // An administrator starts it, and it still cannot read the document.
+    let run = s.fire(&w.admin, &key).await?;
+    assert_eq!(run["status"], "FAILED", "{run}");
+    assert!(!run.to_string().contains("only for some"), "{run}");
+    let level = PermissionLevel::Read;
+    admin.grant(&secret.document_id, EDITOR, level).await?;
+    let run = s.fire(&w.admin, &key).await?;
+    assert_eq!(run["steps"][0]["output"]["goal"], "only for some", "{run}");
+
+    // Somebody else publishes it, who cannot read the connection.
+    admin
+        .grant(&key.document_id, READER, PermissionLevel::Write)
+        .await?;
+    s.edit(&w.reader, &key, vec![publish()]).await?;
+    let reason = format!(
+        "{READER} cannot read reactor connection \"{}\"",
+        connection.document_id
+    );
+    s.refused(&w.admin, &key, &reason).await?;
+    let denial = format!(
+        r#"{{workflowRuntime{{reactorAccessDenial(workflowId:"{}")}}}}"#,
+        key.document_id
+    );
+    assert_eq!(s.call(me, &denial).await?["reactorAccessDenial"], reason);
+    let states = "{workflowRuntime{triggerStates{status lastError}}}";
+    let shown = json!([{"status":"ERROR","lastError":reason}]);
+    assert_eq!(s.call(me, states).await?["triggerStates"], shown);
+
+    // The server signs what comes unsigned, and it vouches for nobody.
+    s.acts(me)?.execute(&key, vec![publish()]).await?;
+    s.refused(&w.admin, &key, "published unsigned").await?;
+    s.edit(me, &key, vec![publish()]).await?;
+    assert_eq!(s.fire(&w.admin, &key).await?["status"], "SUCCEEDED");
+    // A connection can also be taken away.
+    let input = json!({"status":"REVOKED","checkedAt":"2026-01-01T00:00:00.000Z"});
+    let revoke = Edit::new("RECORD_CHECK_RESULT", input);
+    s.edit(me, &connection, vec![revoke]).await?;
+    let run = s.fire(&w.admin, &key).await?;
+    assert!(run.to_string().contains("is revoked"), "{run}");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_run_keeps_the_access_of_the_publisher_of_its_version() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let secret = s.create(&w.admin, "lab/sprint", "Private").await?;
+    let goal = Edit::new("SET_GOAL", json!({"goal":"only for some"}));
+    s.edit(&w.admin, &secret, vec![goal]).await?;
+    let connection = local(&s, me).await?;
+    let mut read = step("get", PIECE, "read", json!({"id":secret.document_id}));
+    read["reactorConnectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Asks first").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(step("ask", CORE, "approval", json!({}))));
+    let edge = json!({"id":"then","from":"ask","to":"get","port":"next"});
+    edits.extend([Edit::new("ADD_STEP", read), Edit::new("ADD_EDGE", edge)]);
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    let run = s.fire(me, &key).await?;
+    let first = run["runId"].as_str().context("run")?;
+
+    // The administrator can read the document, but did not publish this version.
+    s.edit(&w.admin, &key, vec![publish()]).await?;
+    let run = s.approve(first).await?;
+    assert_eq!(run.status, Status::Failed);
+    assert!(!json!(run.steps).to_string().contains("only for some"));
+    let run = s.fire(me, &key).await?;
+    let run = s.approve(run["runId"].as_str().context("run")?).await?;
+    let read = run.step("get").context("get")?;
+    assert_eq!(read.output["goal"], "only for some", "{read:?}");
+
+    // One that did not begin yet is not started with a former version.
+    s.stop.cancel();
+    until("the scheduler", async || {
+        Ok(s.task.is_finished().then_some(()))
+    })
+    .await?;
+    let late = s.engine.fire(&key.document_id, "late", json!({})).await?;
+    let asks = Edit::new(
+        "SET_STEP_CONFIG",
+        json!({"id":"ask","config":{"title":"Go?"}}),
+    );
+    s.edit(me, &key, vec![asks, publish()]).await?;
+    s.stop().await?;
+    let s = w.serve(vec![], true).await?;
+    let late = ended(&s.engine, &late.id).await?;
+    assert_eq!(late.status, Status::Cancelled);
+    let reason = late.error.unwrap_or_default();
+    assert!(reason.contains("was re-published"), "{reason}");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], false).await?;
+    let me = &w.editor;
+    let sprint = s.create(me, "lab/sprint", "Sprint").await?;
+    let connection = local(&s, me).await?;
+    let mut on = trigger(REACTOR, "document-event", json!({"actionType":"SET_GOAL"}));
+    on.input["reactorConnectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Follows").await?;
+    s.edit(me, &key, vec![on, publish(), status("ENABLED")])
+        .await?;
+    let goal = |goal: &str| vec![Edit::new("SET_GOAL", json!({"goal":goal}))];
+    s.edit(me, &sprint, goal("before the setting")).await?;
+    s.stop().await?;
+
+    let s = w.serve(vec![], true).await?;
+    let list = "{workflowRuntime{runs{id}}}";
+    s.feed().await?;
+    assert_eq!(s.call(me, list).await?["runs"], json!([]));
+    // To enable a workflow once more skips nothing.
+    s.edit(me, &sprint, goal("after")).await?;
+    s.edit(me, &key, vec![status("ENABLED")]).await?;
+    s.feed().await?;
+    let runs = s.call(me, list).await?["runs"].take();
+    assert_eq!(runs.as_array().map(Vec::len), Some(1), "{runs}");
+    let run = runs[0]["id"].as_str().context("run")?;
+    assert_eq!(ended(&s.engine, run).await?.status, Status::Succeeded);
+
+    // Nothing of an erased workflow stays.
+    let gone = vec![key.document_id.clone()];
+    s.acts(me)?.delete(gone, false).await?;
+    s.api.host.reactor.purge(&key.document_id).await?;
+    s.feed().await?;
+    assert!(s.engine.get(run).await.is_err());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn who_reads_a_workflow_starts_it_and_who_edits_it_decides() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let (admin, me) = (s.acts(&w.admin)?, &w.editor);
+    let key = s.create(me, WORKFLOW, "Asks").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(step("ask", CORE, "approval", json!({}))));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    let list = "{workflowRuntime{runs{id}}}";
+    assert!(s.fire(&w.reader, &key).await.is_err());
+    admin
+        .grant(&key.document_id, READER, PermissionLevel::Read)
+        .await?;
+    let run = s.fire(&w.reader, &key).await?;
+    let id = run["runId"].as_str().context("run")?;
+    let cancel = format!(r#"mutation{{workflowRuntime{{cancelRun(runId:"{id}"){{status}}}}}}"#);
+    assert!(s.call(&w.reader, &cancel).await.is_err());
+    assert_eq!(s.call(&w.reader, list).await?["runs"][0]["id"], id);
+    admin.revoke(&key.document_id, READER).await?;
+    assert_eq!(s.call(&w.reader, list).await?["runs"], json!([]));
+    assert_eq!(
+        s.call(me, &cancel).await?["cancelRun"]["status"],
+        "CANCELLED"
+    );
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_connection_gives_its_credential_only_to_its_piece() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let connection = s.create(me, CONNECTION, "Account").await?;
+    let id = &connection.document_id;
+    let create = format!(
+        r#"mutation{{workflowRuntime{{createSecret(documentId:"{id}",value:"hunter2-secret"){{ref}}}}}}"#
+    );
+    // Only who can change the connection stores its password.
+    assert!(s.call(&w.reader, &create).await.is_err());
+    let reference = s.call(me, &create).await?["createSecret"]["ref"].take();
+    let connector = |piece: &str| {
+        let input = json!({"connectorId":format!("{piece}#test"),"authType":"CUSTOM_AUTH"});
+        let config = Edit::new("SET_CONFIG", json!({"config":{"user":"me"}}));
+        let secret = json!({"id":"s1","name":"password","ref":reference});
+        let connector = Edit::new("SET_CONNECTOR", input);
+        vec![connector, config, Edit::new("SET_SECRET_REF", secret)]
+    };
+    s.edit(me, &connection, connector("piece-test")).await?;
+    let mut login = step("login", "piece-test", "leak", json!({}));
+    login["connectionId"] = json!(id);
+    let key = s.create(me, WORKFLOW, "Login").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(login));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    // This action fails with the password that it got.
+    let run = s.fire(me, &key).await?;
+    let error = run["steps"][0]["error"].as_str().context("error")?;
+    assert_eq!(error, "login failed for [REDACTED]");
+    s.edit(me, &connection, connector("piece-other")).await?;
+    let run = s.fire(me, &key).await?;
+    let error = run["steps"][0]["error"].as_str().context("error")?;
+    assert_eq!(error, "Connection is not available to this block");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_connection_uses_only_secrets_of_its_own() -> Result<()> {
+    let w = World::new().await?;
+    let daily = flow("daily", Value::Null, vec![])?;
+    let s = w.serve(vec![daily], true).await?;
+    let me = &w.editor;
+    let connection = s.create(me, CONNECTION, "Daily").await?;
+    let level = PermissionLevel::Read;
+    s.acts(&w.admin)?.grant("daily", EDITOR, level).await?;
+    let own = w
+        .vault
+        .create(Some(&connection.document_id), None, None, "own-secret");
+    let other = w
+        .vault
+        .create(Some("daily"), None, None, "configured-secret");
+    let input = json!({"connectorId":"piece-test#test","authType":"CUSTOM_AUTH"});
+    let uses = |reference: &str| {
+        let input = json!({"id":"s1","name":"password","ref":reference});
+        Edit::new("SET_SECRET_REF", input)
+    };
+    let edits = vec![
+        Edit::new("SET_CONNECTOR", input),
+        uses(&own.await?.reference),
+    ];
+    s.edit(me, &connection, edits).await?;
+    // The slug of the document is the ID of a workflow of the settings.
+    let mut login = step("login", "piece-test", "leak", json!({}));
+    login["connectionId"] = json!("daily");
+    let key = s.create(me, WORKFLOW, "Login").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(login));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    let run = s.fire(me, &key).await?;
+    assert_eq!(run["steps"][0]["error"], "login failed for [REDACTED]");
+    s.edit(me, &connection, vec![uses(&other.await?.reference)])
+        .await?;
+    let run = s.fire(me, &key).await?;
+    let error = "The secret \"password\" of this connection is unavailable";
+    assert_eq!(run["steps"][0]["error"], error);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_piece_trigger_is_released_with_its_connection() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let folder = tempfile::tempdir()?;
+    let log = folder.path().join("log");
+    let connection = s.create(me, CONNECTION, "Account").await?;
+    let connector = json!({"connectorId":"piece-test#test","authType":"CUSTOM_AUTH"});
+    let config = json!({"config":{"user":"me"}});
+    let edits = vec![
+        Edit::new("SET_CONNECTOR", connector),
+        Edit::new("SET_CONFIG", config),
+    ];
+    s.edit(me, &connection, edits).await?;
+    let mut on = trigger("piece-test", "registers", json!({"log":log}));
+    on.input["connectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Registers").await?;
+    let edits = vec![on, publish(), status("ENABLED")];
+    s.edit(me, &key, edits).await?;
+    let says = async |wanted: &str| {
+        until("the trigger", async || {
+            s.engine.follow().await?;
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            Ok((text == wanted).then_some(()))
+        })
+        .await
+    };
+    says("on me\n").await?;
+    s.edit(me, &key, vec![status("DISABLED")]).await?;
+    says("on me\noff me\n").await?;
+    s.edit(me, &key, vec![status("ENABLED")]).await?;
+    says("on me\noff me\non me\n").await?;
+    // Nobody published a deleted document, and its provider still has to know.
+    let gone = vec![key.document_id.clone()];
+    s.acts(me)?.delete(gone, false).await?;
+    says("on me\noff me\non me\noff me\n").await?;
+    s.stop().await
+}

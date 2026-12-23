@@ -3,7 +3,7 @@ mod catalog;
 mod conceal;
 mod editor;
 mod runs;
-use crate::{Engine, Result, Run, Status, Value, async_trait, json};
+use crate::{CORE, Engine, Result, Run, Status, Trigger, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;
 use ph_api::{FieldRequest, RequestContext, Right, Subgraph};
@@ -73,15 +73,40 @@ impl RuntimeGraph {
     async fn wait(&self, id: &str) -> Result<Run> {
         self.engine.wait(id, self.limit()).await
     }
-    fn read(&self, ctx: &RequestContext, id: &str) -> bool {
-        self.engine.flows.contains_key(id) && ctx.granted(id, Right::Read)
+    /// Whether this workflow is a document, also a deleted one. Then the
+    /// permissions of the document decide, and else a grant.
+    async fn is_document(&self, ctx: &RequestContext, id: &str) -> Result<bool> {
+        let Some(docs) = &self.engine.documents else {
+            return Ok(false);
+        };
+        Ok(docs.covers(id) && (docs.entry(id).is_some() || ctx.is_document(id).await?))
     }
-    fn write(&self, ctx: &RequestContext, id: &str) -> Result<()> {
+    async fn reads(&self, ctx: &RequestContext, id: &str) -> Result<bool> {
+        if self.is_document(ctx, id).await? {
+            return ctx.can_open(id).await;
+        }
+        Ok(ctx.granted(id, Right::Read))
+    }
+    /// Whether the caller may do this with the runs of a workflow. The workflow
+    /// can be one that the settings no longer have.
+    async fn may(&self, ctx: &RequestContext, id: &str, what: Change) -> Result<bool> {
+        if !self.is_document(ctx, id).await? {
+            return Ok(executes(ctx, id));
+        }
+        Ok(ctx.can_open(id).await?
+            && (what == Change::Start || ctx.authorize(id, Right::Write).await?))
+    }
+    async fn starts(&self, ctx: &RequestContext, id: &str) -> Result<()> {
         ensure!(
-            self.engine.flows.contains_key(id) && executes(ctx, id),
+            self.engine.is_known(id) && self.may(ctx, id, Change::Start).await?,
             Fault::FORBIDDEN
         );
         Ok(())
+    }
+    /// Whether the caller can see any run. Do not read all of them for somebody
+    /// who can see none.
+    fn sees_anything(&self, ctx: &RequestContext) -> bool {
+        self.engine.documents.is_some() || ctx.granted_anything()
     }
     /// Whether the caller may see and may change the secrets of this owner. A
     /// workflow of the settings is no document, also after its removal. So
@@ -191,14 +216,22 @@ impl RuntimeGraph {
         ) {
             return self.secrets(ctx, field, a).await;
         }
+        // Somebody can have changed a workflow document a moment ago.
+        self.engine.follow().await?;
         if matches!(field, "runs" | "runsPage" | "run" | "waitingRuns") {
             return self.runs(ctx, field, a).await;
         }
         if let Some(id) = a["workflowId"].as_str() {
-            ensure!(self.read(ctx, id), "workflow not available");
-            if let Some(drive) = a["driveId"].as_str() {
+            ensure!(
+                self.engine.is_known(id) && self.reads(ctx, id).await?,
+                "workflow not available"
+            );
+            // As in TypeScript, who can read a document needs no drive for it.
+            if let Some(drive) = a["driveId"].as_str()
+                && !self.engine.is_document(id)
+            {
                 ensure!(
-                    self.engine.workflow(id)?.drive_id.as_deref() == Some(drive),
+                    self.engine.drives(id).await?.contains(drive),
                     "workflow not registered in drive"
                 );
             }
@@ -206,25 +239,34 @@ impl RuntimeGraph {
         let workflow = || text(a, "workflowId");
         Ok(match field {
             "host" => json!({"label":self.hostname,"id":format!("switchboard@{}",self.hostname)}),
-            "reactorAccessDenial" => self.access_denial(workflow()?)?,
+            "reactorAccessDenial" => self.access_denial(workflow()?).await?,
             "fire" => {
                 let id = workflow()?;
-                self.write(ctx, id)?;
-                let result = self
-                    .engine
-                    .fire(id, &Uuid::new_v4().to_string(), a["payload"].clone())
-                    .await?;
+                self.starts(ctx, id).await?;
+                let mut payload = a["payload"].clone();
+                if self.engine.is_document(id) {
+                    let flow = self.engine.workflow(id)?;
+                    let trigger = flow.definition.trigger.as_ref();
+                    let manual = |t: &&Trigger| t.piece_name == CORE && t.trigger_name == "manual";
+                    if let Some(trigger) = trigger.filter(manual) {
+                        payload = crate::manual::payload(&trigger.config, payload)?;
+                    }
+                }
+                let delivery = Uuid::new_v4().to_string();
+                let result = self.engine.fire(id, &delivery, payload).await?;
                 self.result(ctx, &result.id).await?
             }
             "rerun" => {
-                let prior = self.run_to_change(ctx, text(a, "runId")?).await?;
+                let id = text(a, "runId")?;
+                let prior = self.run_to_change(ctx, id, Change::Start).await?;
                 let delivery = Uuid::new_v4().to_string();
                 let result = self.engine.rerun(&prior.id, &delivery).await?;
                 self.result(ctx, &result.id).await?
             }
             "resolveWaitpoint" => self.resolve_waitpoint(ctx, a).await?,
             "cancelRun" => {
-                let run = self.run_to_change(ctx, text(a, "runId")?).await?;
+                let id = text(a, "runId")?;
+                let run = self.run_to_change(ctx, id, Change::Decide).await?;
                 if run.status.terminal() {
                     return Ok(Value::Null);
                 }
@@ -266,11 +308,18 @@ impl RuntimeGraph {
                 let c = o
                     .connection(text(a, "connectionId")?)
                     .context("no OAuth connection with this identifier")?;
-                self.write(ctx, &c.workflow_id)?;
+                self.starts(ctx, &c.workflow_id).await?;
                 o.start(c, user, ctx.origin(), a).await?
             }
         })
     }
+}
+/// What a caller does with a run. As in TypeScript, whoever can read a workflow
+/// document can start it. Only an editor can cancel its runs and approve.
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Start,
+    Decide,
 }
 /// The caller may see the workflow and also start it. It can be one that the
 /// settings no longer have.

@@ -18,13 +18,14 @@ const RENOWN: [(&str, &str); 3] = [
     ("RENOWN_URL", "/auth/renown/url"),
     ("SWITCHBOARD_URL", "/auth/renown/switchboardUrl"),
 ];
-const READ: [&str; 7] = [
+const READ: [&str; 8] = [
     "ai.demoKeyFile",
     "auth.admins",
     "auth.enabled",
     "auth.renown",
     "reactor.keyframes",
     "switchboard.port",
+    "workflows.documents",
     "workflows.enabled",
 ];
 
@@ -74,7 +75,11 @@ impl Project {
             Ok(())
         };
         check("/auth", Value::is_object, "an object")?;
-        for flag in ["/auth/enabled", "/workflows/enabled"] {
+        for flag in [
+            "/auth/enabled",
+            "/workflows/enabled",
+            "/workflows/documents",
+        ] {
             check(flag, Value::is_boolean, "true or false")?;
         }
         let addresses = |v: &Value| {
@@ -125,6 +130,9 @@ impl Project {
                 Some(list.join(","))
             }
             "PH_WORKFLOWS_ENABLED" if !set("/workflowRuntime") => enabled("/workflows/enabled"),
+            "PH_WORKFLOWS_DOCUMENTS" if !set("/workflowDocuments") => {
+                enabled("/workflows/documents")
+            }
             "PH_KEYFRAMES" if !set("/node/keyframes") => {
                 Some(self.get("/reactor/keyframes")?.to_string())
             }

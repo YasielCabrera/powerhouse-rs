@@ -128,7 +128,7 @@ impl Manager {
         let text = zeroize::Zeroizing::new(serde_json::to_string(row)?);
         Ok(json!({"sealed":self.0.vault.seal_record(collection,key,&text)?}))
     }
-    pub(crate) fn validate(&self, flows: &BTreeMap<String, crate::Workflow>) -> Result<()> {
+    pub(crate) fn validate(&self, flows: &BTreeMap<String, Arc<crate::Workflow>>) -> Result<()> {
         for c in self.0.connections.values() {
             let flow = flows
                 .get(&c.workflow_id)

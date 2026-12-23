@@ -39,3 +39,4 @@ tempfile.workspace=true
 ph-store-sqlite = {path="../ph-store-sqlite"}
 ph-examples = {path="../ph-examples"}
 ph-identity = {path="../ph-identity"}
+ph-signing = {path="../ph-signing"}

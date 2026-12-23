@@ -121,12 +121,19 @@ pub(crate) fn validate(trigger: &Option<Trigger>) -> Result<()> {
     Ok(())
 }
 impl Engine {
+    /// The document of this workflow was deleted.
+    pub(crate) async fn forget_triggers(&self, flow: &str) -> Result<()> {
+        let mut batch = Commit::default();
+        batch.delete(SCHEDULES, flow).delete(ADDRESSES, flow);
+        self.store.commit(batch).await?;
+        Ok(())
+    }
     /// Start the runs that are due. One schedule that fails must not hold up
     /// the others, so each has its own result. `rests` names those to skip.
     pub(crate) async fn schedules(&self, rests: impl Fn(&str) -> bool) -> Result<Results> {
         let parked = self.parked().await?;
         let mut results = vec![];
-        for flow in self.flows.values() {
+        for flow in self.flows() {
             let Some(t) = flow
                 .definition
                 .trigger
@@ -145,7 +152,11 @@ impl Engine {
     }
     async fn schedule(&self, flow: &str, t: &Trigger) -> Result<()> {
         let s = Schedule::parse(&t.config)?;
-        let version = digest(t)?;
+        // A document that was enabled again starts its schedule again.
+        let version = match self.entry(flow) {
+            Some(entry) => digest(&(t, entry.enabled.as_ref().map(|(id, _)| id)))?,
+            None => digest(t)?,
+        };
         // Persist the exact payload time before delivery. Recovery can
         // always reconstruct the same request for an already claimed slot.
         for _ in 0..4 {
@@ -410,7 +421,8 @@ impl Engine {
     /// The path of a workflow's own webhook. A webhook that checks no
     /// signature gets a random part, which stays the same across restarts.
     pub(crate) async fn webhook_path(&self, flow: &str) -> Result<Option<String>> {
-        let trigger = self.workflow(flow)?.definition.trigger.as_ref();
+        let workflow = self.workflow(flow)?;
+        let trigger = workflow.definition.trigger.as_ref();
         let Some(t) = trigger.filter(|t| t.piece_name == CORE && t.trigger_name == "webhook")
         else {
             return Ok(None);
@@ -419,10 +431,14 @@ impl Engine {
         if !Webhook::parse(&t.config)?.open() {
             return Ok(Some(path));
         }
+        Ok(Some(format!("{path}/{}", self.address(flow).await?)))
+    }
+    /// The random part of the addresses of a workflow.
+    pub(crate) async fn address(&self, flow: &str) -> Result<String> {
         loop {
             let row = self.store.get(ADDRESSES, flow).await?;
             if let Some(token) = row.value.as_ref().and_then(Value::as_str) {
-                return Ok(Some(format!("{path}/{token}")));
+                return Ok(token.to_owned());
             }
             let mut commit = ph_store::Commit::default();
             commit.guard(ADDRESSES, flow, row.revision).put(
@@ -506,10 +522,14 @@ async fn receive(
     body: Bytes,
 ) -> std::result::Result<Response, StatusCode> {
     let id = address.id.clone();
-    let t = engine
-        .workflow(&id)
-        .ok()
-        .and_then(|f| f.definition.trigger.as_ref())
+    // Somebody can have disabled the workflow a moment ago.
+    engine
+        .follow()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let flow = engine.flow(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let trigger = flow.definition.trigger.as_ref();
+    let t = trigger
         .filter(|t| t.piece_name == CORE && t.trigger_name == "webhook")
         .ok_or(StatusCode::NOT_FOUND)?;
     let hook = Webhook::parse(&t.config).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

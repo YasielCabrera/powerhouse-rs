@@ -4,7 +4,7 @@ use ph_identity::{
     Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel, TokenRules,
 };
 use ph_reactor::{Action, Admission, Document, DocumentKey, Reactor, Subject, View, WriteHandle};
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use ph_sync::{Access, SyncManager};
 use ph_wire::Fault;
 use serde_json::json;
@@ -438,6 +438,9 @@ impl Host {
     }
     pub fn request(&self, identity: Identity) -> RequestContext {
         let subject = identity.subject();
+        self.context(identity, subject)
+    }
+    fn context(&self, identity: Identity, subject: Subject) -> RequestContext {
         let permissions = self.permissions.clone();
         let view = self
             .reactor
@@ -453,7 +456,25 @@ impl Host {
             subject,
             view,
             server: false,
+            acting: false,
         }
+    }
+    /// The access of a person who is not here, such as the publisher of a
+    /// workflow. It reads and writes what this person may, and the server
+    /// signs the writes. A document that decides about signers must also allow
+    /// the server. The person has no session: it administers nothing and has
+    /// no grants for the workflows of the settings.
+    /// Only a verified signature may name the person. Never hand the context
+    /// to a request.
+    pub fn acting_for(&self, person: Subject) -> RequestContext {
+        let mut ctx = self.context(Identity::default(), person);
+        ctx.acting = true;
+        ctx
+    }
+    /// Moves with each change of the grants, the policy or the drives that
+    /// decide who can read a document.
+    pub fn permission_version(&self) -> Option<u64> {
+        self.permissions.version()
     }
     /// The server's own reads for an approved package processor. Package code
     /// already runs with the server's trust, so a processor sees every
@@ -625,6 +646,8 @@ pub struct RequestContext {
     pub(crate) view: View,
     /// Reads as the server. Only `Host::processor_context` sets it.
     server: bool,
+    /// The server writes for the subject. Only `Host::acting_for` sets it.
+    acting: bool,
 }
 
 impl RequestContext {
@@ -949,6 +972,9 @@ impl RequestContext {
                 );
             }
         }
+        if self.acting {
+            return self.admit_acting(key, actions).await;
+        }
         if signed {
             return Ok(Admission::Client(self.subject.clone()));
         }
@@ -968,6 +994,25 @@ impl RequestContext {
         } else {
             anyhow::bail!(Fault::DOCUMENT_NOT_FOUND)
         }
+        Ok(Admission::Local)
+    }
+    /// The server signs. So the rules of the document apply to the person
+    /// here, and to the server when the action runs.
+    async fn admit_acting(&self, key: &DocumentKey, actions: &[Action]) -> Result<Admission> {
+        ensure!(
+            actions
+                .iter()
+                .all(|a| a.signer_key().is_none() && a.scope != "auth" && a.write_key(key) == *key),
+            Fault::SIGNED_ACTION_REQUIRED
+        );
+        let doc = self.get_bare(key).await?;
+        doc.context(Fault::DOCUMENT_NOT_FOUND)?;
+        let candidates: Vec<_> = actions
+            .iter()
+            .map(|a| ph_sdk::ActionCandidate::new(&a.scope, &a.kind, Some(a.input.clone())))
+            .collect();
+        let decisions = self.view.evaluate_actions(key, &candidates).await?;
+        ensure!(decisions.all_allowed, Fault::FORBIDDEN);
         Ok(Admission::Local)
     }
     pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {

@@ -6,6 +6,7 @@ use crate::{
     sources::{SourceStatus, callable},
 };
 use anyhow::Context;
+use std::sync::Arc;
 
 const PARENT_RUN: &str = "ap-parent-run-id";
 const FAIL_PARENT: &str = "ap-fail-parent-on-failure";
@@ -18,23 +19,48 @@ fn message(status: u16, text: impl Into<String>) -> Value {
 }
 impl Engine {
     /// Workflows in the caller's drive that start with a Callable Flow trigger.
-    fn callable_from<'a>(&'a self, caller: &str) -> Result<impl Iterator<Item = &'a Workflow>> {
-        let drive = self.workflow(caller)?.drive_id.as_deref();
-        Ok(self.flows.values().filter(move |flow| {
-            flow.drive_id.as_deref() == drive
-                && flow.definition.trigger.as_ref().is_some_and(callable)
-        }))
+    async fn callable_from(&self, from: &Services<'_>) -> Result<Vec<Arc<Workflow>>> {
+        let caller = from.flow;
+        let own = self.definition(caller).context("workflow not registered")?;
+        let callable = |flow: &Workflow| flow.definition.trigger.as_ref().is_some_and(callable);
+        let Some(docs) = self.documents.as_ref().filter(|docs| docs.covers(caller)) else {
+            let flows = self
+                .flows
+                .values()
+                .filter(|flow| flow.drive_id == own.drive_id);
+            return Ok(flows.filter(|flow| callable(flow)).cloned().collect());
+        };
+        self.follow().await?;
+        let mut found = vec![];
+        let drives = docs.drives(caller).await?;
+        let publisher = match from.step {
+            Some((run, _)) => run.publisher.clone(),
+            None => self.publisher(caller),
+        };
+        let reader = docs.acting_for(&publisher.unwrap_or_default());
+        for flow in self.flows() {
+            if docs.covers(&flow.id)
+                && callable(&flow)
+                && !docs.drives(&flow.id).await?.is_disjoint(&drives)
+                && reader.can_open(&flow.id).await?
+            {
+                found.push(flow);
+            }
+        }
+        Ok(found)
     }
-    pub(crate) fn callable_flows(&self, caller: &str, a: &Value) -> Result<Value> {
+    pub(crate) async fn callable_flows(&self, from: &Services<'_>, a: &Value) -> Result<Value> {
         let wanted = a["externalIds"].as_array();
         let data = self
-            .callable_from(caller)?
+            .callable_from(from)
+            .await?
+            .iter()
             .filter(|flow| wanted.is_none_or(|ids| ids.iter().any(|id| id == &flow.id)))
             .map(|flow| {
                 let t = flow.definition.trigger.as_ref();
                 json!({"id":flow.id,"externalId":flow.id,"status":"ENABLED","version":{
                     "id":format!("{}@{}",flow.id,flow.version.unwrap_or(1)),
-                    "displayName":flow.definition.name.as_deref().unwrap_or(&flow.id),
+                    "displayName":self.title(flow),
                     "trigger":{"type":"PIECE_TRIGGER","settings":{
                         "pieceName":t.map(|t|&t.piece_name),"pieceVersion":t.map(|t|&t.piece_version),
                         "triggerName":t.map(|t|&t.trigger_name),
@@ -91,7 +117,9 @@ impl Engine {
     ) -> Result<Value> {
         let target = percent(target);
         let Some(flow) = self
-            .callable_from(from.flow)?
+            .callable_from(from)
+            .await?
+            .into_iter()
             .find(|flow| flow.id == target)
             .filter(|_| from.sandbox.is_none())
         else {

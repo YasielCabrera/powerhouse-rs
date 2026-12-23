@@ -509,6 +509,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
             }
         }
     }
+    if let Some(enabled) = boolean(read, "PH_WORKFLOWS_DOCUMENTS")? {
+        config.workflow_documents = enabled;
+    }
     workflow_limits(&mut config.workflow_limits, read)?;
     extension_limits(&mut config.extension_limits, read)?;
     model_limits(&mut config.node.model_limits, read)?;

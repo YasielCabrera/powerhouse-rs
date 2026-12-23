@@ -44,7 +44,10 @@ impl Subgraph for Engine {
         let a = &r.arguments;
         let arg = |k: &str| a[k].as_str().context("missing argument");
         Ok(match r.field.as_str() {
-            "workflows" => json!(self.flows.keys().collect::<Vec<_>>()),
+            "workflows" => {
+                self.follow().await?;
+                self.flows().iter().map(|flow| json!(flow.id)).collect()
+            }
             "workflowRun" => json!(self.get(arg("id")?).await?),
             "workflowRuns" => json!(
                 self.list(

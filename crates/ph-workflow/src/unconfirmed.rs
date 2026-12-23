@@ -117,7 +117,7 @@ impl Engine {
         match outcome {
             Settled::Succeeded { port, output } => {
                 // A rerun would skip what follows a port without an edge.
-                let known = self.flows.get(&run.workflow_id).is_none_or(|flow| {
+                let known = self.definition(&run.workflow_id).is_none_or(|flow| {
                     let mut edges = flow.definition.edges.iter();
                     edges.any(|edge| edge.from == step.step_id && edge.port == port)
                 });

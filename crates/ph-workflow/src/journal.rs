@@ -12,6 +12,7 @@ use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -19,6 +20,7 @@ pub(crate) const POOL: &str = "workflow.scheduler";
 pub(crate) const RUNS: &str = "workflow.runs";
 const CLAIMS: &str = "workflow.claims";
 const CANCEL: &str = "workflow.cancel";
+pub(crate) const EVERY_QUEUE_FULL: &str = "workflow queue full";
 pub(crate) const QUEUE_FULL: &str = "too many runs of this workflow are queued";
 pub(crate) const PARKED: &str = "Skipped: this workflow is PARKED";
 pub(crate) const PARKED_NAME: &str = "WorkflowParked";
@@ -73,9 +75,23 @@ impl Pool {
     }
 }
 
+/// The run of one step, with the outputs of others.
+pub(crate) struct Test {
+    pub flow: Arc<Workflow>,
+    pub step: String,
+    pub outputs: Value,
+    /// Those that the outputs have data of. None if they are unknown.
+    pub documents: Option<BTreeSet<String>>,
+}
 pub(crate) struct Job {
     pub entry: Journal,
     pub(crate) revision: u64,
+}
+impl Job {
+    /// Not the next attempt at a step, which belongs to work that began.
+    pub fn begins(&self) -> bool {
+        !self.entry.started || self.entry.resume.is_some()
+    }
 }
 impl Engine {
     pub(crate) async fn delivered(&self, flow: &str, delivery: &str) -> Result<bool> {
@@ -88,7 +104,15 @@ impl Engine {
     }
     /// Purge a source document's event and any dependent run, including
     /// suspended runs. The pool update and claim release must be atomic.
-    pub(crate) async fn forget_document(&self, flow: &str, document: &str) -> Result<()> {
+    /// Delete the runs that began with a document which was erased, and those
+    /// of an erased workflow.
+    pub(crate) async fn forget_document(
+        &self,
+        owns: impl Fn(&str) -> bool,
+        document: &str,
+    ) -> Result<()> {
+        // Not a workflow of the settings that has the same ID.
+        let erased = self.documents.as_ref().is_some_and(|d| d.covers(document));
         let mut after = None;
         loop {
             let rows = self.store.scan(RUNS, "", after.as_deref(), 128).await?;
@@ -98,7 +122,9 @@ impl Engine {
             for row in rows {
                 after = Some(row.key.clone());
                 let job: Journal = serde_json::from_value(row.value)?;
-                if job.run.workflow_id == flow && job.run.trigger["documentId"] == document {
+                let own = erased && job.run.workflow_id == document;
+                let began = job.run.trigger["documentId"] == document;
+                if owns(&job.run.workflow_id) && (own || began) {
                     pool.remove(&row.key);
                     self.remove_links(&row.key, &mut batch).await?;
                     self.clear_run(&row.key).await?;
@@ -116,10 +142,9 @@ impl Engine {
                 self.store.commit(batch).await?;
             }
             if done {
-                break;
+                return Ok(());
             }
         }
-        self.discard_samples(flow, document).await
     }
     /// The claim goes with its run, unless a later run has it by now.
     async fn release_claim(&self, job: &Journal, batch: &mut Commit) -> Result<()> {
@@ -141,10 +166,9 @@ impl Engine {
     pub(crate) fn unpark_changed(&self, pool: &mut Pool) -> Result<bool> {
         let mut changed = false;
         for id in pool.parked.clone() {
-            let Some(flow) = self.flows.get(&id) else {
+            let Some(current) = self.marker(&id)? else {
                 continue;
             };
-            let current = digest(flow)?;
             let failed = pool.parked_revisions.get(&id);
             if failed.is_some_and(|failed| *failed == current) {
                 continue;
@@ -162,9 +186,9 @@ impl Engine {
     /// Whether the failure of this run parks its workflow. A run of a former
     /// definition says nothing about the current one.
     pub(crate) fn parks(&self, run: &Run) -> Result<bool> {
-        Ok(match self.flows.get(&run.workflow_id) {
+        Ok(match self.flow(&run.workflow_id) {
             Some(flow) if run.status == Status::Failed && run.automatic() => {
-                flow.policy.on_failure == OnFailure::Park && digest(flow)? == run.revision
+                flow.policy.on_failure == OnFailure::Park && digest(flow.as_ref())? == run.revision
             }
             _ => false,
         })
@@ -218,8 +242,15 @@ impl Engine {
             .map(|v| Ok(serde_json::from_value::<Journal>(v.value)?.run))
             .collect()
     }
-    pub fn workflow(&self, id: &str) -> Result<&Workflow> {
-        self.flows.get(id).context("workflow not registered")
+    /// The definition that a new run gets. An error says why none can start.
+    pub fn workflow(&self, id: &str) -> Result<Arc<Workflow>> {
+        if let Some(flow) = self.flows.get(id) {
+            return Ok(flow.clone());
+        }
+        match (&self.documents, self.entry(id)) {
+            (Some(docs), Some(entry)) => docs.armed(&entry),
+            _ => bail!("workflow not registered"),
+        }
     }
     /// A source must reuse the same delivery id following a lost response.
     pub async fn fire(&self, id: &str, delivery: &str, payload: Value) -> Result<Run> {
@@ -238,17 +269,11 @@ impl Engine {
         self.admit_as(id, delivery, payload, None, None, None, known)
             .await
     }
-    pub(crate) async fn preview(
-        &self,
-        id: &str,
-        step: &str,
-        payload: Value,
-        outputs: Value,
-        documents: Option<BTreeSet<String>>,
-    ) -> Result<Run> {
+    pub(crate) async fn preview(&self, payload: Value, test: Test) -> Result<Run> {
         let delivery = format!("test/{}", Uuid::new_v4());
-        let test = Some((step, outputs, documents));
-        self.admit(id, &delivery, payload, None, test, None).await
+        let id = test.flow.id.clone();
+        self.admit(&id, &delivery, payload, None, Some(test), None)
+            .await
     }
     pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
         self.start_again(prior, delivery, false).await
@@ -286,7 +311,7 @@ impl Engine {
         delivery: &str,
         payload: Value,
         previous: Option<String>,
-        test: Option<(&str, Value, Option<BTreeSet<String>>)>,
+        test: Option<Test>,
         parent: Option<Parent>,
     ) -> Result<Run> {
         self.admit_as(id, delivery, payload, previous, test, parent, Known::Same)
@@ -301,7 +326,7 @@ impl Engine {
         delivery: &str,
         payload: Value,
         previous: Option<String>,
-        test: Option<(&str, Value, Option<BTreeSet<String>>)>,
+        test: Option<Test>,
         parent: Option<Parent>,
         known: Known,
     ) -> Result<Option<Run>> {
@@ -310,7 +335,11 @@ impl Engine {
             "missing delivery identifier"
         );
         self.limits.admits(&payload, "workflow input")?;
-        let flow = self.workflow(id)?;
+        let (flow, publisher) = match &test {
+            Some(test) => (test.flow.clone(), None),
+            None => self.ready(id).await?,
+        };
+        let flow = flow.as_ref();
         let claim = digest(&(id, delivery))?;
         let version = digest(flow)?;
         let now = self.store.now_ms().await?;
@@ -318,10 +347,11 @@ impl Engine {
         let policy = &flow.policy;
         let kind = trigger_kind(delivery, previous.is_some());
         let deadline = policy.deadline(now);
+        let drive_id = self.drives(id).await?.pop_first();
         // The new run starts with data of these documents.
         let source = previous.as_ref().or(parent.as_ref().map(|p| &p.run_id));
         let inherited = match (&test, source) {
-            (Some((_, _, documents)), _) => documents.clone(),
+            (Some(test), _) => test.documents.clone(),
             (None, Some(source)) => self.documents_of(&self.get(source).await?).await?,
             (None, None) => Some(BTreeSet::new()),
         };
@@ -370,19 +400,15 @@ impl Engine {
             if refused.is_none() {
                 ensure!(
                     pool.pending.len() + pool.waiting.len() < self.limits.max_queued,
-                    "workflow queue full"
+                    "{EVERY_QUEUE_FULL}"
                 );
                 pool.pending.push((run_id.clone(), id.to_owned()));
             }
             let run = Run {
                 id: run_id.clone(),
                 workflow_id: id.to_owned(),
-                workflow_name: flow
-                    .definition
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| id.to_owned()),
-                drive_id: flow.drive_id.clone(),
+                workflow_name: self.title(flow),
+                drive_id: drive_id.clone(),
                 workflow_version: flow.version.unwrap_or(1),
                 trigger_kind: kind.into(),
                 revision: version.clone(),
@@ -398,7 +424,7 @@ impl Engine {
                 error: refused.map(str::to_owned),
                 error_name: parked.then(|| PARKED_NAME.to_owned()),
                 trigger: payload.clone(),
-                test_step: test.as_ref().map(|(s, ..)| s.to_string()),
+                test_step: test.as_ref().map(|test| test.step.clone()),
                 waiting: None,
                 waitpoints: vec![],
                 previous: previous.clone(),
@@ -406,11 +432,12 @@ impl Engine {
                 leg: 0,
                 parent: parent.clone(),
                 documents_recorded: true,
+                publisher: publisher.clone(),
             };
-            let journal = if let Some((step, outputs, _)) = &test {
-                let one = flow.test_definition(step)?;
+            let journal = if let Some(test) = &test {
+                let one = flow.test_definition(&test.step)?;
                 let mut journal = Journal::new(run.clone(), claim.clone(), &one.definition)?;
-                journal.frames[0].scope["steps"] = outputs.clone();
+                journal.frames[0].scope["steps"] = test.outputs.clone();
                 journal
             } else {
                 Journal::new(run.clone(), claim.clone(), &flow.definition)?
@@ -456,7 +483,7 @@ impl Engine {
         Ok(self.pool().await?.1.parked)
     }
     pub async fn unpark(&self, id: &str) -> Result<()> {
-        self.workflow(id)?;
+        ensure!(self.is_known(id), "workflow not registered");
         let (rev, mut pool) = self.pool().await?;
         pool.unpark(id);
         let mut b = Commit::default();
@@ -619,11 +646,12 @@ impl Engine {
         }
         Ok(due)
     }
-    pub(crate) async fn reserve(&self, job: &Job, lease: &Lease) -> Result<Slot> {
+    /// `flow` is the definition of the run, for a workflow that starts no more.
+    pub(crate) async fn reserve(&self, job: &Job, flow: &Workflow, lease: &Lease) -> Result<Slot> {
         let r = &job.entry.run;
-        // Not its next attempt at a step, which belongs to work that began.
-        let begins = !job.entry.started || job.entry.resume.is_some();
-        let flow = self.workflow(&r.workflow_id)?;
+        let begins = job.begins();
+        let current = self.flow(&r.workflow_id);
+        let flow = current.as_deref().unwrap_or(flow);
         let name = &r.workflow_id;
         let limit = match flow.policy.concurrency {
             Concurrency::Parallel => flow.policy.max_parallel_runs.unwrap_or(usize::MAX),
@@ -747,8 +775,10 @@ impl Engine {
                 } else {
                     if self.parks(run)? {
                         pool.parked.insert(run.workflow_id.clone());
-                        pool.parked_revisions
-                            .insert(run.workflow_id.clone(), run.revision.clone());
+                        if let Some(marker) = self.marker(&run.workflow_id)? {
+                            pool.parked_revisions
+                                .insert(run.workflow_id.clone(), marker);
+                        }
                     }
                     b.delete(CANCEL, &run.id);
                 }

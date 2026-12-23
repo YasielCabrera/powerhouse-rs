@@ -3,7 +3,7 @@
 //! Neither a step input nor a package can grant itself a client.
 use crate::{
     Action, Builder, Call, Effect, Failure, Outcome, Result, Retry, RunResponse, Services, Step,
-    Value, async_trait, json,
+    Value, async_trait, documents::Documents, json,
 };
 use anyhow::{Context, ensure};
 use ph_api::{Api, RequestContext, WeakApi};
@@ -27,6 +27,8 @@ pub struct Grant {
 #[derive(Clone)]
 pub struct Access {
     api: Arc<OnceLock<WeakApi>>,
+    /// Set if the workflows of documents also run.
+    documents: Arc<OnceLock<Documents>>,
     token: Arc<dyn Fn() -> Result<String> + Send + Sync>,
     grants: Arc<BTreeMap<String, Grant>>,
 }
@@ -37,6 +39,7 @@ impl Access {
     ) -> Self {
         Self {
             api: Default::default(),
+            documents: Default::default(),
             token: Arc::new(token),
             grants: Arc::new(grants),
         }
@@ -61,6 +64,13 @@ impl Access {
         );
         Ok(())
     }
+    /// From now on, documents have the access of their publisher.
+    pub(crate) fn run_documents(&self, documents: &Documents) {
+        let _ = self.documents.set(documents.clone());
+    }
+    fn documents(&self, id: &str) -> Option<&Documents> {
+        self.documents.get().filter(|docs| docs.covers(id))
+    }
     fn grant(&self, id: &str, write: bool) -> Result<&Grant> {
         let g = self
             .grants
@@ -69,7 +79,24 @@ impl Access {
         ensure!(!write || g.write, "workflow has no Reactor write grant");
         Ok(g)
     }
-    pub(crate) async fn authorize(&self, id: &str, write: bool) -> Result<RequestContext> {
+    /// What a block of this workflow may use, and whether it may write. Only
+    /// workflow documents have a connection to look at. A step acts for the
+    /// publisher of its run, and a trigger for that of the current version.
+    pub(crate) async fn authorize(
+        &self,
+        id: &str,
+        run: Option<&crate::Run>,
+        write: bool,
+        connection: Option<&str>,
+    ) -> Result<(RequestContext, bool)> {
+        if let Some(docs) = self.documents(id) {
+            let publisher = match run {
+                Some(run) => run.publisher.clone(),
+                None => docs.entry(id).map(|entry| entry.publisher.clone()),
+            };
+            let publisher = publisher.unwrap_or_default();
+            return docs.reactor(&publisher, connection, write).await;
+        }
         let grant = self.grant(id, write)?;
         let weak = self.api.get().context("no workflow host")?;
         let api = weak.upgrade().context("workflow host unavailable")?;
@@ -78,7 +105,8 @@ impl Access {
         api.host.admit(&identity).await?;
         let ctx = api.host.request(identity);
         ctx.valid()?;
-        Ok(ctx.with_indexes(weak.clone(), grant.indexes.clone()))
+        let ctx = ctx.with_indexes(weak.clone(), grant.indexes.clone());
+        Ok((ctx, write))
     }
 }
 
@@ -133,7 +161,13 @@ impl Block {
         self.descriptor["requireReactor"].as_str()
     }
     pub(crate) fn check(&self, id: &str, connection: Option<&str>) -> Result<()> {
-        if let Some(access) = self.declaration() {
+        if self.access.documents(id).is_some() {
+            // The access of the publisher is checked for each run.
+            ensure!(
+                self.declaration().is_none() || connection.is_some(),
+                crate::documents::UNBOUND
+            );
+        } else if let Some(access) = self.declaration() {
             let grant = self.access.grant(id, access == "write")?;
             ensure!(
                 connection.is_none_or(|c| Some(c) == grant.connection_id.as_deref()),
@@ -193,13 +227,17 @@ impl Block {
         timeout: Option<Duration>,
         process: Option<PieceProcess>,
     ) -> std::result::Result<Reply, Failure> {
-        let write = task == "run" && self.declaration() == Some("write");
+        let mut write = task == "run" && self.declaration() == Some("write");
         let ctx = if self.declaration().is_some() && task != "onDisable" {
             let id = context["workflowId"].as_str().ok_or_else(|| {
                 Failure::new("ReactorAccess", "workflowId required for a Reactor block")
             })?;
-            let ctx = self.access.authorize(id, write).await;
-            Some(ctx.map_err(|e| Failure::new("ReactorAccess", e.to_string()))?)
+            let run = services.and_then(|s| s.step).map(|(run, _)| run);
+            let connection = services.and_then(|s| s.connection);
+            let ctx = self.access.authorize(id, run, write, connection).await;
+            let (ctx, writes) = ctx.map_err(|e| Failure::new("ReactorAccess", e.to_string()))?;
+            write = writes;
+            Some(ctx)
         } else {
             None
         };

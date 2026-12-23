@@ -276,12 +276,13 @@ impl RuntimeGraph {
     }
     /// The options of a piece come from its code, which can use a credential.
     /// Options that it reads from the Reactor have the access of this host.
-    fn may_run_options(&self, ctx: &RequestContext, desc: &Value, a: &Value) -> Result<()> {
+    async fn may_run_options(&self, ctx: &RequestContext, desc: &Value, a: &Value) -> Result<()> {
         if a["block"]["pieceName"] == CORE || ctx.is_operator()? {
             return Ok(());
         }
         ensure!(desc["requireReactor"].is_null(), Fault::FORBIDDEN);
-        self.write(ctx, a["workflowId"].as_str().context(Fault::FORBIDDEN)?)
+        let id = a["workflowId"].as_str().context(Fault::FORBIDDEN)?;
+        self.starts(ctx, id).await
     }
     pub(super) async fn catalog(
         &self,
@@ -294,7 +295,7 @@ impl RuntimeGraph {
             "blockDescriptor" => self.descriptor(block)?,
             "blockOptions" => {
                 let (_, desc) = self.block(block)?.context("block not available")?;
-                self.may_run_options(ctx, desc, a)?;
+                self.may_run_options(ctx, desc, a).await?;
                 let prop = text(a, "propName")?;
                 let reference = (
                     text(block, "pieceName")?.to_owned(),

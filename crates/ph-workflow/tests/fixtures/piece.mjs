@@ -224,6 +224,18 @@ const triggers = {
       },
     },
   ),
+  registers: trigger(
+    "registers",
+    "WEBHOOK",
+    { log: text() },
+    {
+      onEnable: async ({ auth, propsValue }) =>
+        appendFileSync(propsValue.log, `on ${auth.props.user}\n`),
+      onDisable: async ({ auth, propsValue }) =>
+        appendFileSync(propsValue.log, `off ${auth.props.user}\n`),
+      run: async () => [],
+    },
+  ),
   hook: trigger(
     "hook",
     "WEBHOOK",

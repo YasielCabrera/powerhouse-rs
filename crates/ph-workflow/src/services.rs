@@ -42,6 +42,7 @@ pub struct Services<'a> {
     pub(crate) pending: Option<Pending>,
     pub(crate) secret: Option<&'a crate::Secret>,
     pub(crate) access: Option<&'a crate::pieces::Access>,
+    pub(crate) connection: Option<&'a str>,
     /// Already recorded for this step.
     pub(crate) handed: Mutex<BTreeSet<String>>,
 }
@@ -268,7 +269,9 @@ impl Services<'_> {
             };
         }
         if let Some(access) = self.access
-            && let Ok(ctx) = access.authorize(self.flow, false).await
+            && let Ok((ctx, _)) = access
+                .authorize(self.flow, Some(run), false, self.connection)
+                .await
         {
             for document in documents(run) {
                 let input = json!({"ref":reference,"documentId":document});
@@ -422,7 +425,7 @@ impl PieceHost for Services<'_> {
                     .insert(run.id.clone(), (step.path.clone(), value));
                 Value::Null
             }
-            "flows" => self.engine.callable_flows(self.flow, &a)?,
+            "flows" => self.engine.callable_flows(self, &a).await?,
             "request" => self.engine.host_request(self, &a).await?,
             _ => bail!("unknown workflow service {method}"),
         })

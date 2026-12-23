@@ -337,3 +337,132 @@ async fn workflow_triggers_filter_committed_operations_replay_and_purge() -> Res
     s.stop().await?;
     Ok(())
 }
+
+/// The trigger and the step of a workflow document have the access of its
+/// publisher, and they follow the document without a restart.
+#[tokio::test]
+#[ignore = "requires PH_TS_SOURCE, the ph-rs binary and the Powerhouse pieces framework"]
+async fn the_reactor_piece_acts_for_the_publisher_of_a_document() -> Result<()> {
+    use ph_identity::{AppKey, Claims};
+    use ph_switchboard::sdk::Action;
+    let (_tmp, mut cfg) = prepare()?;
+    cfg.workflow_documents = true;
+    cfg.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    cfg.authorization.protected_by_default = true;
+    let address = "0x000000000000000000000000000000000000bbbb";
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: address.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    cfg.node.credentials()?.grant(&claims, None)?;
+    let user = ph_signing::User {
+        address: address.into(),
+        network_id: "eip155".into(),
+        chain_id: 1,
+    };
+    let signer = ph_signing::Identity::from_key(key.signing_key(), "test", user);
+    let s = Switchboard::start(cfg).await?;
+    let now = std::time::UNIX_EPOCH.elapsed()?.as_secs() as i64;
+    let bearer = key.bearer(address, "eip155", 1, now, 3600, None)?;
+    let ask = async |query: &str, variables: Value| -> Result<Value> {
+        let request = reqwest::Client::new().post(format!("{}/graphql", s.url()));
+        let request = request.header("authorization", &bearer);
+        let request = request.json(&json!({"query":query,"variables":variables}));
+        let mut reply: Value = request.send().await?.json().await?;
+        ensure!(reply["errors"].is_null(), "{}", reply["errors"]);
+        Ok(reply["data"].take())
+    };
+    let create = async |model: &str, edits: &[(&str, Value)]| -> Result<String> {
+        let query = "mutation($type:String!){createEmptyDocument(documentType:$type){id}}";
+        let made = ask(query, json!({"type":model})).await?;
+        let id = made["createEmptyDocument"]["id"].as_str().context("id")?;
+        let mut actions = vec![];
+        for (kind, input) in edits {
+            let mut action = Action::new(kind, input.clone());
+            signer.sign(id, &mut action, "")?;
+            actions.push(action);
+        }
+        let query = "mutation($id:String!,$actions:[JSONObject!]!){mutateDocument(documentIdentifier:$id,actions:$actions){id}}";
+        ask(query, json!({"id":id,"actions":actions})).await?;
+        Ok(id.to_owned())
+    };
+    let connection = create(
+        "powerhouse/connection",
+        &[
+            (
+                "SET_CONNECTOR",
+                json!({"connectorId":"@powerhousedao/reactor#reactor","authType":"REACTOR"}),
+            ),
+            ("SET_CONFIG", json!({"config":{"endpoint":"local"}})),
+        ],
+    )
+    .await?;
+    let step = |id: &str, action: &str, config: Value| {
+        let mut step = step(id, action, config);
+        step["name"] = json!(id);
+        step["reactorConnectionId"] = json!(connection);
+        step
+    };
+    let flow = create(
+        "powerhouse/workflow",
+        &[
+            (
+                "SET_TRIGGER",
+                json!({"id":"source","pieceName":PIECE,"pieceVersion":VERSION,
+                    "triggerName":"document-event","reactorConnectionId":connection,
+                    "config":{"documentType":["lab/sprint"],"actionType":"SET_GOAL"}}),
+            ),
+            (
+                "ADD_STEP",
+                step(
+                    "copy",
+                    "document-dispatch",
+                    json!({"documentId":"{{trigger.payload.documentId}}","actionType":"ADD_TASK",
+                        "input":{"id":"copy","title":"{{trigger.payload.action.input.goal}}"}}),
+                ),
+            ),
+            (
+                "ADD_EDGE",
+                json!({"id":"edge","from":"source","to":"copy","port":"next"}),
+            ),
+            (
+                "PUBLISH_WORKFLOW",
+                json!({"publishedAt":"2026-01-01T00:00:00.000Z"}),
+            ),
+            ("SET_WORKFLOW_STATUS", json!({"status":"ENABLED"})),
+        ],
+    )
+    .await?;
+
+    // Only the document of the publisher starts a run.
+    let goal = |goal: &str| [("SET_GOAL", json!({"goal":goal}))];
+    let client = &s.app.runtime.client;
+    let hidden = client.create_named("lab/sprint", "Hidden").await?;
+    let set = Action::new("SET_GOAL", json!({"goal":"Private"}));
+    client.apply(&hidden.key(), set).await?;
+    let own = create("lab/sprint", &goal("Launch")).await?;
+    let runs = observed(&s, 1).await?;
+    assert_eq!(runs[0]["workflowId"], flow);
+    assert_eq!(runs[0]["triggerPayload"]["documentId"], own);
+    let key = ph_switchboard::sdk::DocumentKey::main(&own);
+    let saved = client.read().require(&key).await?;
+    assert_eq!(saved.state["global"]["tasks"][0]["title"], "Launch");
+
+    let query = "mutation($id:String!,$actions:[JSONObject!]!){mutateDocument(documentIdentifier:$id,actions:$actions){id}}";
+    let mut off = Action::new("SET_WORKFLOW_STATUS", json!({"status":"DISABLED"}));
+    signer.sign(&flow, &mut off, "")?;
+    ask(query, json!({"id":flow,"actions":[off]})).await?;
+    create("lab/sprint", &goal("Later")).await?;
+    // The next one proves that the server is past the event before it.
+    let mut on = Action::new("SET_WORKFLOW_STATUS", json!({"status":"ENABLED"}));
+    signer.sign(&flow, &mut on, "")?;
+    ask(query, json!({"id":flow,"actions":[on]})).await?;
+    let last = create("lab/sprint", &goal("Again")).await?;
+    let runs = observed(&s, 2).await?;
+    assert_eq!(runs[0]["triggerPayload"]["documentId"], last);
+    s.stop().await
+}
