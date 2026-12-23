@@ -157,9 +157,14 @@ async fn resume_links_and_held_answers_over_http() -> Result<()> {
         )
     };
     let core = |id: &str, action: &str, config: Value| json!({"id":id,"key":id,"actionName":action,"pieceName":CORE,"pieceVersion":"1","config":config});
+    let limits = Limits {
+        input_bytes: 8192,
+        ..Default::default()
+    };
     let (engine, server) = serve(
         builder(memory())
             .await?
+            .limits(limits)
             .workflow(hook("respond", vec![step("a", "respond", json!({}))])?)?
             .workflow(hook(
                 "stop",
@@ -222,6 +227,9 @@ async fn resume_links_and_held_answers_over_http() -> Result<()> {
     assert_eq!(page.headers()["referrer-policy"], "no-referrer");
     let page = page.text().await?;
     assert!(page.contains("Confirm your response") && page.contains("/confirm?action=approve"));
+    // The headers count too. The sender can use the link again.
+    let large = http.post(&link).body("x".repeat(8190)).send().await?;
+    assert_eq!(large.status(), 413);
     let reply = http
         .post(format!("{link}/sync"))
         .json(&json!({"n":7}))

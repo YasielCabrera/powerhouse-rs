@@ -273,10 +273,7 @@ impl Engine {
         waitpoint: &str,
         payload: Value,
     ) -> Result<Answer> {
-        ensure!(
-            serde_json::to_vec(&payload)?.len() <= self.limits.input_bytes,
-            "resume payload too large"
-        );
+        self.limits.admits(&payload, "resume payload")?;
         for _ in 0..32 {
             let Some(row) = self.link(run, waitpoint).await? else {
                 return Ok(Answer::Unknown);

@@ -208,7 +208,8 @@ async fn crashed_external_call_is_never_blindly_repeated() -> Result<()> {
     assert_eq!(recovered.steps[0].status, StepStatus::Indeterminate);
     assert!(b.rerun(&r.id, "retry").await.is_err());
     assert!(b.parked().await?.contains("flow"));
-    assert!(b.fire("flow", "webhook/new", Value::Null).await.is_err());
+    let later = b.fire("flow", "webhook/new", Value::Null).await?;
+    assert_eq!(later.status, Status::Cancelled);
     b.unpark("flow").await?;
     assert!(b.parked().await?.is_empty());
     Ok(())
@@ -903,8 +904,9 @@ async fn only_a_triggers_run_parks_and_only_triggers_are_refused() -> Result<()>
     let queued = engine.fire("flow", "webhook/2", bad.clone()).await?;
     assert_eq!(engine.drive(&failing.id).await?.status, Status::Failed);
     assert!(engine.parked().await?.contains("flow"));
-    let refused = engine.fire("flow", "webhook/3", bad.clone()).await;
-    assert_eq!(refused.unwrap_err().to_string(), "workflow parked");
+    let refused = engine.fire("flow", "webhook/3", bad.clone()).await?;
+    assert_eq!(refused.status, Status::Cancelled);
+    assert_eq!(refused.error_name.as_deref(), Some("WorkflowParked"));
     // A trigger's run in the queue doesn't start any more. It would hold up
     // the manual runs that test a fix.
     let queued = engine.drive(&queued.id).await?;
