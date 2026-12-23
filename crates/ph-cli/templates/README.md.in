@@ -27,7 +27,7 @@ In the native editor, **Count notes** queries `NoteStats` on the open local data
 - In `src/models/note.rs` add fields and declare typed operations. Once history is shared, retain the old version and supply an upgrade.
 - Add behavior examples to `cases/note.json`. The Rust tests check every state transition. The Powerhouse `contracts/models.mjs` runner accepts that same file and the Wasm build.
 - In `src/editors/note.rs` edit the UI. Send an action to change the document.
-- In `web/src/lib.rs` edit the Yew component for Connect. The component receives the current note and a signed dispatcher. Styles live in `web/style.css`.
+- In `web/src/lib.rs` edit the Yew component for Connect. The component receives the current note, a signed dispatcher and a context with undo, attached files and the open drive. Styles live in `web/style.css`.
 - In `src/subgraphs/notes.rs` add queries using the caller's request context.
 - Run `rustup target add wasm32-unknown-unknown` and `cargo build --release --lib --no-default-features --target wasm32-unknown-unknown` to create `target/wasm32-unknown-unknown/release/@CRATE@.wasm`. A JavaScript host can load this guest with the SDK's `ph-model-wasm/js` adapter.
 - Back up each application key separately from exported documents. Keep both runtime directories private.

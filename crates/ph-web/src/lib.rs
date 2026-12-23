@@ -1,6 +1,10 @@
 //! Write a Connect document editor in Rust. The host owns selection, signed
 //! writes, subscriptions and undo. A component receives the latest snapshot
-//! as props and can keep a separate, unsaved draft in its own state.
+//! as props and can keep a separate, unsaved draft in its own state. The
+//! optional [`EditorContext`] gives it undo, files, the user, the theme and the
+//! open drive.
+mod context;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::rc::Rc;
@@ -8,6 +12,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use yew::{Properties, Renderer, html::BaseComponent};
 
+#[doc(hidden)]
+pub use context::Bridge;
+pub use context::{Blob, ContextState, DRIVE, Drive, EditorContext, Node, NodeKind, Theme, User};
+use context::{Page, Parsed};
 pub use js_sys::Function;
 #[doc(hidden)]
 pub use serde_json::json;
@@ -81,7 +89,7 @@ fn message(value: JsValue) -> String {
                 .ok()
                 .and_then(|text| text.as_string())
         })
-        .unwrap_or_else(|| "Could not submit the edit.".into())
+        .unwrap_or_else(|| "The page could not complete the request.".into())
 }
 
 impl Dispatcher {
@@ -114,30 +122,39 @@ impl Dispatcher {
 pub struct EditorProps {
     pub document: Rc<Document>,
     pub dispatch: Dispatcher,
-}
-
-fn snapshot(data: &str) -> Result<Rc<Document>, JsValue> {
-    serde_json::from_str(data)
-        .map(Rc::new)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
+    /// Connect always sets it. It is optional so that a component that passes
+    /// only the other two properties to another component still compiles.
+    #[prop_or_default]
+    pub context: Option<EditorContext>,
 }
 
 #[wasm_bindgen]
 pub struct EditorHandle {
-    document: (String, Option<String>),
-    apply: Box<dyn FnMut(Option<Rc<Document>>)>,
+    document: Parsed<Document>,
+    page: Option<Page>,
+    apply: Box<dyn FnMut(Option<Props>)>,
 }
+
+type Props = (Rc<Document>, Option<EditorContext>);
 
 #[wasm_bindgen]
 impl EditorHandle {
+    /// Render again with this snapshot and the current state of the page.
     pub fn update(&mut self, data: &str) -> Result<(), JsValue> {
-        let doc = snapshot(data)?;
-        if self.document.0 != doc.header.id || self.document.1 != doc.header.branch {
+        let mut next = self.document.clone();
+        next.replace(data.into())?;
+        let (old, new) = (&self.document.1.header, &next.1.header);
+        if old.id != new.id || old.branch != new.branch {
             return Err(JsValue::from_str(
                 "Cannot switch documents in a mounted editor",
             ));
         }
-        (self.apply)(Some(doc));
+        self.document = next;
+        if let Some(page) = &self.page {
+            page.refresh()?;
+        }
+        let context = self.page.as_ref().map(Page::context);
+        (self.apply)(Some((self.document.1.clone(), context)));
         Ok(())
     }
 }
@@ -154,24 +171,29 @@ pub fn render<C: BaseComponent<Properties = EditorProps> + 'static>(
     kind: &str,
     data: &str,
     callback: Function,
+    bridge: Option<Bridge>,
 ) -> Result<EditorHandle, JsValue> {
-    let doc = snapshot(data)?;
-    if doc.header.document_type != kind {
+    let document = Parsed::<Document>::new(data.into())?;
+    let actual = &document.1.header.document_type;
+    if actual != kind && !(context::is_drive(actual) && context::is_drive(kind)) {
         return Err(JsValue::from_str("Unexpected document type"));
     }
+    let page = bridge.map(Page::new).transpose()?;
     let dispatch = Dispatcher(callback);
-    let props = move |document| EditorProps {
+    let props = move |(document, context)| EditorProps {
         document,
         dispatch: dispatch.clone(),
+        context,
     };
-    let document = (doc.header.id.clone(), doc.header.branch.clone());
-    let mut app = Some(Renderer::<C>::with_root_and_props(root, props(doc)).render());
+    let first = props((document.1.clone(), page.as_ref().map(Page::context)));
+    let mut app = Some(Renderer::<C>::with_root_and_props(root, first).render());
     Ok(EditorHandle {
         document,
+        page,
         apply: Box::new(move |value| match value {
-            Some(doc) => {
+            Some(value) => {
                 if let Some(handle) = &mut app {
-                    handle.update(props(doc));
+                    handle.update(props(value));
                 }
             }
             None => {
@@ -185,7 +207,8 @@ pub fn render<C: BaseComponent<Properties = EditorProps> + 'static>(
 
 /// Export one or more Yew components from a `cdylib` using wasm-bindgen.
 /// Each tuple is `(component, document_type, editor_id, display_name)`.
-/// Everything after the component is a constant string.
+/// Everything after the component is a constant string. Use [`DRIVE`] as the
+/// document type of a drive app.
 /// `ph-rs connect build` checks the document types against the app's model inventory.
 #[macro_export]
 macro_rules! export_editors {
@@ -196,10 +219,10 @@ macro_rules! export_editors {
         }
 
         #[::wasm_bindgen::prelude::wasm_bindgen]
-        pub fn mount(id:&str, root:$crate::Element, data:&str, send:$crate::Function)
+        pub fn mount(id:&str, root:$crate::Element, data:&str, send:$crate::Function, page:Option<$crate::Bridge>)
             -> Result<$crate::EditorHandle, ::wasm_bindgen::JsValue> {
             $(if id == $id {
-                return $crate::render::<$view>(root, $kind, data, send);
+                return $crate::render::<$view>(root, $kind, data, send, page);
             })+
             Err(::wasm_bindgen::JsValue::from_str("Unknown editor"))
         }

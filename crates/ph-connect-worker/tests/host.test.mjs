@@ -188,3 +188,23 @@ test(
     assert.deepEqual(changes(await sent(1)), [["event", "updated", "a"]]);
   },
 );
+
+// The hooks of Connect tell a worker without policies apart only by this name.
+test(
+  "a worker that enforces no policies answers with the name in TypeScript",
+  { timeout: 10000 },
+  async (t) => {
+    const { host, sent, tab } = await subscribed(t, {});
+    host.call = async () => {
+      throw Error("AUTH_EVALUATION_UNSUPPORTED");
+    };
+    tab.postMessage({
+      k: "req",
+      id: 3,
+      method: "evaluateActions",
+      args: ["a", "main", []],
+    });
+    const [{ k, error }] = await sent(1);
+    assert.deepEqual([k, error.name], ["err", "AuthEnforcementDisabledError"]);
+  },
+);

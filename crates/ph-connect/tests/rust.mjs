@@ -4,7 +4,14 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -38,8 +45,29 @@ async function until(check, message) {
 let server, done, browser, page;
 try {
   ph("new", project);
-  // A second model has no web editor. The site must still carry it.
   ph("generate", "model", "task", "--project", project);
+  // Two more components use the rest of what the page offers: an editor with
+  // attached files and a drive app. The last one uses nothing of it.
+  const add = (kind, name, source, ...args) => {
+    ph("generate", kind, name, "--project", project, ...args);
+    const directory = kind === "model" ? "src/models" : "web/src/editors";
+    copyFileSync(
+      join(import.meta.dirname, "web", source),
+      join(project, directory, name + ".rs"),
+    );
+  };
+  add("model", "files", "model.rs");
+  add("web-editor", "files", "files.rs", "--model", "files");
+  add("web-editor", "home", "home.rs", "--model", "note");
+  add("web-editor", "task", "plain.rs", "--model", "task");
+  const manifest = join(project, "web/Cargo.toml");
+  writeFileSync(
+    manifest,
+    readFileSync(manifest, "utf8").replace(
+      '["HtmlTextAreaElement"]',
+      '["File", "FileList", "HtmlInputElement", "HtmlTextAreaElement"]',
+    ),
+  );
 
   cargo("build", "--bin", "switchboard", "--features", "server");
   cargo(
@@ -76,10 +104,12 @@ try {
   );
   const seed = (...args) => ph("--config", config, ...args);
   const drive = seed("drive", "create", "Notebook").header.id;
-  const create = (name) =>
-    seed("create", "team-notes/note", name, "--drive", drive).header.id;
+  const create = (name, type = "note") =>
+    seed("create", "team-notes/" + type, name, "--drive", drive).header.id;
   const id = create("Launch checklist");
   create("Meeting agenda");
+  create("Flight papers", "files");
+  create("Fuel order", "task");
   seed(
     "apply",
     id,
@@ -131,6 +161,11 @@ try {
   const state = async () =>
     (await query(`{document(idOrSlug:"${id}"){document{state}}}`, "/r"))
       .document.document.state.global;
+  const prefer = (editor) =>
+    query(
+      `mutation{setPreferredEditor(documentIdOrSlug:"${drive}",preferredEditor:${JSON.stringify(editor)}){id}}`,
+      "/r",
+    );
   assert.deepEqual(await stats(), { count: 2, pinned: 0 });
   console.log(
     "PASS new Rust project deployed with Wasm models, a native subgraph, a web editor and two shared documents",
@@ -153,6 +188,11 @@ try {
         async () => (await input.inputValue()) === expected,
         "expected " + expected + ", got " + (await input.inputValue()),
       );
+    // Lets only these users edit.
+    const allow = (list) =>
+      page.evaluate((list) => {
+        window.ph.allowList = list;
+      }, list);
     await page.goto(origin);
     await page
       .getByRole("link", { name: "Notebook", exact: true })
@@ -200,6 +240,114 @@ try {
     await find("Launch checklist").click();
     await value((await state()).text);
     await button("Unpin").waitFor();
+
+    // Undo the pin and then the text. A new edit leaves nothing to redo.
+    assert(await button("Redo").isDisabled());
+    await button("Undo").click();
+    await button("Pin note").waitFor();
+    await until(
+      async () => (await stats()).pinned === 0,
+      "undo did not reach Switchboard",
+    );
+    await button("Undo").click();
+    await value("Ask the tower for clearance.");
+    await button("Redo").click();
+    await until(
+      async () =>
+        (await input.inputValue()).endsWith("Notify the flight crew."),
+      "the page did not show the restored text",
+    );
+    await button("Redo").click();
+    await button("Unpin").waitFor();
+    await until(
+      async () =>
+        (await state()).text.endsWith("Notify the flight crew.") &&
+        (await stats()).pinned === 1,
+      "redo did not reach Switchboard",
+    );
+    await until(
+      () => button("Redo").isDisabled(),
+      "redo stayed on with nothing to restore",
+    );
+    console.log("PASS", engine, "undo and redo in the generated Rust editor");
+
+    // Only another user may edit on this site.
+    await allow(["0x1"]);
+    await until(() => button("Unpin").isDisabled(), "the editor stayed open");
+    assert(await button("Undo").isDisabled());
+    assert.equal(await input.isEditable(), false);
+    await allow(undefined);
+    await until(() => button("Unpin").isEnabled(), "the editor stayed closed");
+
+    // Connect shows the app of the drive in place of its explorer.
+    await prefer("team-home");
+    await page
+      .getByRole("link", { name: "Notebook", exact: true })
+      .first()
+      .click();
+    await page
+      .getByRole("heading", { name: "Team home of Notebook", exact: true })
+      .waitFor();
+    await find("Guest, Light theme").waitFor();
+    await button("Open Meeting agenda").waitFor();
+    await button("Read Launch checklist").click();
+    await page
+      .getByRole("status")
+      .filter({ hasText: "Notify the flight crew." })
+      .waitFor();
+    await page.screenshot({ path: join(target, "home-" + engine + ".png") });
+    await button("Open Launch checklist").click();
+    await value((await state()).text);
+    assert(await button("Open Launch checklist").isHidden());
+    await page
+      .getByRole("link", { name: "Notebook", exact: true })
+      .first()
+      .click();
+    await button("Open Flight papers").click();
+    console.log("PASS", engine, "Rust drive app listed, read and opened notes");
+
+    const paper = {
+      name: "Route " + engine + ".bin",
+      mimeType: "application/octet-stream",
+      buffer: randomBytes(4097),
+    };
+    const status = page.getByRole("status");
+    const says = (text) => status.filter({ hasText: text }).waitFor();
+    await page.getByLabel("Add a file").setInputFiles(paper);
+    await says("Added " + paper.name);
+    const row = page.getByRole("listitem").filter({ hasText: paper.name });
+    await row.getByRole("button", { name: "Measure" }).click();
+    await says("4097 bytes");
+    // Headless browsers cannot operate the save dialog of the system.
+    await page.evaluate(() => {
+      delete window.showSaveFilePicker;
+    });
+    const [saved] = await Promise.all([
+      page.waitForEvent("download"),
+      row.getByRole("button", { name: "Save" }).click(),
+    ]);
+    assert.equal(saved.suggestedFilename(), paper.name);
+    assert.deepEqual(readFileSync(await saved.path()), paper.buffer);
+    // The page asks the worker, as useCanExecute of a React editor does.
+    await button("Ask for permission").click();
+    await says("Allowed: Some([true])");
+    console.log("PASS", engine, "Rust editor uploaded and downloaded a file");
+
+    // The page changes, and an editor without the context stays as it is. The
+    // app around it shows that the change arrived.
+    await page
+      .getByRole("link", { name: "Notebook", exact: true })
+      .first()
+      .click();
+    await button("Open Fuel order").click();
+    await says("0 changes");
+    await allow(["0x1"]);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page
+      .getByText("Guest, Dark theme", { exact: true })
+      .waitFor({ state: "attached" });
+    await says("0 changes");
+    await prefer(null);
     await browser.close();
     browser = null;
     console.log(

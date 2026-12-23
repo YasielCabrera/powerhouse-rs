@@ -1,50 +1,72 @@
 // React owns the editor container and Connect hooks. Yew owns its children.
 // A draft stays mounted through model updates. Switching documents destroys
 // the previous component and invalidates its writes.
-import { createElement, useLayoutEffect, useRef, useState } from "react";
-import { useSelectedDocumentOfType } from "@powerhousedao/reactor-browser";
+import {
+  createElement,
+  Fragment,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  DRIVE_DOCUMENT_TYPES,
+  useNodesInSelectedDrive,
+  useSelectedDocumentOfType,
+} from "@powerhousedao/reactor-browser";
+import { action, snapshot, submit, usePage } from "./context.mjs";
 
-function snapshot({ header, state }) {
-  return JSON.stringify({ header, state });
+const CALLS = "undo redo allowed upload download save read".split(" ");
+
+// Reads the whole drive, so it runs only for a component that needs the list.
+function Listing({ show }) {
+  const nodes = useNodesInSelectedDrive();
+  useLayoutEffect(() => show(nodes), [show, nodes]);
+  return null;
 }
 
 export function rustEditors(entries, load) {
   return entries.map(({ id, name, documentType }) => {
-    function RustEditor() {
-      const [doc, send] = useSelectedDocumentOfType(documentType);
+    const app = DRIVE_DOCUMENT_TYPES.includes(documentType);
+    // Connect gives a drive app its drive only as properties. The selected
+    // document is the one that is open inside the app.
+    const useTarget = app
+      ? ({ document, dispatch }) => [document, dispatch]
+      : () => useSelectedDocumentOfType(documentType);
+    function RustEditor(props) {
+      const [doc, send] = useTarget(props);
       const node = useRef(null),
         handle = useRef(null),
         latest = useRef(null);
       const [problem, fail] = useState("");
+      const [listing, list] = useState(false);
+      const [listed, show] = useState();
       const { id: key, branch } = doc.header;
+      const data = useMemo(() => snapshot(doc), [doc]);
+      const page = usePage(doc, send, props.context?.readMode, listed);
       useLayoutEffect(() => {
-        latest.current = { data: snapshot(doc), send };
-        handle.current?.update(latest.current.data);
-      }, [doc, send]);
+        latest.current = { data, send, page };
+      });
+      useLayoutEffect(() => {
+        handle.current?.update(data);
+      }, [data, page.state, page.nodes]);
       useLayoutEffect(() => {
         let active = true;
         fail("");
-        const dispatch = (json) =>
-          new Promise((resolve, reject) => {
-            if (!active) throw Error("This document is no longer open");
-            const actions = JSON.parse(json).map(({ type, scope, input }) => ({
-              id: crypto.randomUUID(),
-              timestampUtcMs: new Date().toISOString(),
-              type,
-              scope,
-              input,
-            }));
-            const errors = (list) =>
-              reject(Error(list.map((e) => e.message || String(e)).join(" ")));
-            latest.current.send(actions, errors, (result, outcome) => {
-              if (outcome?.rejected?.length) return errors(outcome.rejected);
-              try {
-                resolve(snapshot(result));
-              } catch (error) {
-                reject(error);
-              }
-            });
-          });
+        const current = () => {
+          if (!active) throw Error("This document is no longer open");
+          return latest.current;
+        };
+        const dispatch = async (json) =>
+          snapshot(await submit(current().send, JSON.parse(json).map(action)));
+        const bridge = {
+          state: () => latest.current.page.state,
+          nodes: () => latest.current.page.nodes,
+          list: () => list(true),
+          open: (id) => current().page.calls.open(id),
+        };
+        for (const call of CALLS)
+          bridge[call] = async (...args) => current().page.calls[call](...args);
         void load()
           .then((module) => {
             if (active)
@@ -53,6 +75,7 @@ export function rustEditors(entries, load) {
                 node.current,
                 latest.current.data,
                 dispatch,
+                bridge,
               );
           })
           .catch((e) => {
@@ -64,16 +87,37 @@ export function rustEditors(entries, load) {
           handle.current = null;
         };
       }, [key, branch]);
-      if (problem) return createElement("p", { role: "alert" }, problem);
-      return createElement("div", {
+      const { children } = props;
+      if (problem)
+        return createElement(
+          Fragment,
+          null,
+          createElement("p", { role: "alert" }, problem),
+          children,
+        );
+      const root = createElement("div", {
         ref: node,
         "data-ph-editor": id,
-        style: { width: "100%", height: "100%", overflow: "auto" },
+        style: {
+          display: children ? "none" : undefined,
+          width: "100%",
+          height: "100%",
+          overflow: "auto",
+        },
       });
+      // A drive app gets the open document as children. It takes the place of
+      // the app, which stays mounted.
+      return createElement(
+        Fragment,
+        null,
+        listing && createElement(Listing, { show }),
+        root,
+        children,
+      );
     }
     return {
       config: { id, name },
-      documentTypes: [documentType],
+      documentTypes: app ? [...DRIVE_DOCUMENT_TYPES] : [documentType],
       Component: RustEditor,
     };
   });
