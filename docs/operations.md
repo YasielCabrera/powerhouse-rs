@@ -277,6 +277,8 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 
 ### Choose the trust boundary
 
+The [threat model](threat-model.md) says what each caller, peer and package can do, and what nothing protects.
+
 * `OPEN` is for development. `ADMIN_ONLY` gates requests to the configured addresses. `DOCUMENT_PERMISSIONS` applies host-level permissions alongside the document's own scope grants. Set `protectedByDefault` and `requireAuthenticatedCaller` explicitly for a deployment. Scope any exemptions to exact absolute paths. Verify anonymous access fails before admitting real data. [What anonymous callers can read](#what-anonymous-callers-can-read) lists what stays public.
 * A device key can sign an operation without a wallet delegation. The `actor` setting alone supplies no proof of account ownership. Separate **live caller authorization** from **historical signer evidence**. `issuedCredentials` lists signed proofs for replay. For strict attribution set `node.requireCredentials` and supply evidence for every historical signer, including the server. Test a recovery first.
 * A Renown deployment can set `PH_RENOWN_URL` for REST or `PH_RENOWN_SWITCHBOARD_URL` for GraphQL. Choose one. `PH_RENOWN_CACHE_TTL_MS` controls the lookup cache. A managed authority owns enrollment and revocation.
