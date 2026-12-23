@@ -8,6 +8,8 @@ use crate::{
     json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
     observe::Leg,
+    redact::{Known as Secrets, is_marked, was_marked},
+    sealed::{Given, Keeper},
 };
 use anyhow::{Context, bail, ensure};
 use ph_store::{Commit, Lease};
@@ -104,11 +106,32 @@ pub(crate) struct Job {
     pub(crate) state: Value,
     /// The same after the next commit, if that changes it.
     pub(crate) next: Option<Value>,
+    pub(crate) keeper: Keeper,
+    /// What must not show in the history.
+    pub(crate) known: Secrets,
+    /// `known` has more than the store.
+    pub(crate) learned: bool,
+    /// `entry` has the values that steps get. Otherwise it has the copies of
+    /// the history, which are no data.
+    pub(crate) real: bool,
+    /// The answer in `entry` is new, also if the rest is not real.
+    pub(crate) answered: bool,
+    /// The payload as the history shows it.
+    pub(crate) copy: Option<Value>,
+    /// The real payload needs no further row.
+    pub(crate) trigger_kept: bool,
 }
 impl Job {
     /// A run that the store does not have yet.
-    fn new(entry: Journal) -> Self {
+    fn new(entry: Journal, keeper: Keeper, given: &Given) -> Self {
         Self {
+            keeper,
+            known: given.known.clone(),
+            learned: given.known.values().next().is_some(),
+            real: true,
+            answered: false,
+            copy: given.partial.then(|| given.payload.clone()),
+            trigger_kept: given.partial,
             revision: 0,
             progressed: 0,
             complete: true,
@@ -234,8 +257,11 @@ impl Engine {
                 .unwrap_or_default(),
         ))
     }
+    /// A run as its history shows it, without secrets.
     pub async fn get(&self, id: &str) -> Result<Run> {
-        Ok(self.read(id).await?.entry.run)
+        let mut run = self.read(id).await?.entry.run;
+        run.conceal();
+        Ok(run)
     }
     pub(crate) async fn contains_run(&self, id: &str) -> Result<bool> {
         Ok(self.store.get(RUNS, id).await?.value.is_some())
@@ -256,8 +282,9 @@ impl Engine {
     }
     pub async fn list(&self, after: Option<&str>, limit: u32) -> Result<Vec<Run>> {
         let mut runs = vec![];
-        for listed in self.listed(after, limit).await? {
+        for mut listed in self.listed(after, limit).await? {
             if listed.complete {
+                listed.run.conceal();
                 runs.push(listed.run);
             } else {
                 runs.push(self.get(&listed.run.id).await?);
@@ -277,7 +304,10 @@ impl Engine {
     }
     /// A source must reuse the same delivery id following a lost response.
     pub async fn fire(&self, id: &str, delivery: &str, payload: Value) -> Result<Run> {
-        self.admit(id, delivery, payload, None, None, None).await
+        self.fire_with(id, delivery, payload.into()).await
+    }
+    pub(crate) async fn fire_with(&self, id: &str, delivery: &str, given: Given) -> Result<Run> {
+        self.admit(id, delivery, given, None, None, None).await
     }
     /// Start a run unless this delivery started one within `ttl`. What it
     /// brings does not matter then.
@@ -286,16 +316,19 @@ impl Engine {
         id: &str,
         delivery: &str,
         ttl: Duration,
-        payload: Value,
+        given: Given,
     ) -> Result<Option<Run>> {
         let known = Known::For(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
-        self.admit_as(id, delivery, payload, None, None, None, known)
+        self.admit_as(id, delivery, given, None, None, None, known)
             .await
     }
     pub(crate) async fn preview(&self, payload: Value, test: Test) -> Result<Run> {
         let delivery = format!("test/{}", Uuid::new_v4());
         let id = test.flow.id.clone();
-        self.admit(&id, &delivery, payload, None, Some(test), None)
+        let mut given = Given::from(payload);
+        // The sample of the trigger is a copy, too.
+        given.partial = was_marked(&given.payload);
+        self.admit(&id, &delivery, given, None, Some(test), None)
             .await
     }
     pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
@@ -307,7 +340,13 @@ impl Engine {
         self.start_again(prior, delivery, true).await
     }
     async fn start_again(&self, prior: &str, delivery: &str, repeat: bool) -> Result<Run> {
-        let prev = self.get(prior).await?;
+        let job = self.read(prior).await?;
+        let marked = if job.entry.sealed {
+            is_marked
+        } else {
+            was_marked
+        };
+        let prev = job.entry.run;
         ensure!(prev.status.terminal(), "run is still active");
         ensure!(prev.test_step.is_none(), "rerun a preview using testStep");
         let mut steps = prev.steps.iter();
@@ -318,10 +357,14 @@ impl Engine {
                 step.key
             );
         }
+        ensure!(
+            !marked(&prev.trigger),
+            "Trigger payload of run \"{prior}\" was redacted and cannot be replayed; fire the workflow again instead of rerunning it"
+        );
         self.admit(
             &prev.workflow_id,
             delivery,
-            prev.trigger,
+            prev.trigger.into(),
             Some(prior.to_string()),
             None,
             None,
@@ -332,12 +375,12 @@ impl Engine {
         &self,
         id: &str,
         delivery: &str,
-        payload: Value,
+        given: Given,
         previous: Option<String>,
         test: Option<Test>,
         parent: Option<Parent>,
     ) -> Result<Run> {
-        self.admit_as(id, delivery, payload, previous, test, parent, Known::Same)
+        self.admit_as(id, delivery, given, previous, test, parent, Known::Same)
             .await?
             .context("a delivery without a run")
     }
@@ -347,7 +390,7 @@ impl Engine {
         &self,
         id: &str,
         delivery: &str,
-        payload: Value,
+        given: Given,
         previous: Option<String>,
         test: Option<Test>,
         parent: Option<Parent>,
@@ -357,7 +400,7 @@ impl Engine {
             !delivery.trim().is_empty() && delivery.len() <= 2048,
             "missing delivery identifier"
         );
-        self.limits.admits(&payload, "workflow input")?;
+        self.limits.admits(&given.payload, "workflow input")?;
         let (flow, publisher) = match &test {
             Some(test) => (test.flow.clone(), None),
             None => self.ready(id).await?,
@@ -384,11 +427,12 @@ impl Engine {
                 let claimed = v.as_str().context("invalid delivery claim")?;
                 match known {
                     Known::Same => {
-                        let stored = self.get(claimed).await?;
+                        let mut stored = self.read(claimed).await?.entry.run;
                         ensure!(
-                            stored.trigger == payload && stored.previous == previous,
+                            given.started(&stored) && stored.previous == previous,
                             "delivery reused with different input"
                         );
+                        stored.conceal();
                         return Ok(Some(stored));
                     }
                     Known::For(ttl) => {
@@ -427,7 +471,7 @@ impl Engine {
                 );
                 pool.pending.push((run_id.clone(), id.to_owned()));
             }
-            let run = Run {
+            let mut run = Run {
                 id: run_id.clone(),
                 workflow_id: id.to_owned(),
                 workflow_name: self.title(flow),
@@ -446,7 +490,7 @@ impl Engine {
                 steps: Default::default(),
                 error: refused.map(str::to_owned),
                 error_name: parked.then(|| PARKED_NAME.to_owned()),
-                trigger: payload.clone(),
+                trigger: given.payload.clone(),
                 test_step: test.as_ref().map(|test| test.step.clone()),
                 waiting: None,
                 waitpoints: vec![],
@@ -460,11 +504,16 @@ impl Engine {
             let journal = if let Some(test) = &test {
                 let one = flow.test_definition(&test.step)?;
                 let outputs = test.outputs.clone();
-                Journal::new(run.clone(), claim.clone(), &one.definition, outputs)?
+                // An earlier version can have stored the samples.
+                let former = was_marked(&outputs) || was_marked(&run.trigger);
+                Journal {
+                    sealed: !former,
+                    ..Journal::new(run.clone(), claim.clone(), &one.definition, outputs)
+                }
             } else {
-                Journal::new(run.clone(), claim.clone(), &flow.definition, Value::Null)?
+                Journal::new(run.clone(), claim.clone(), &flow.definition, Value::Null)
             };
-            let mut b = Job::new(journal).changes()?;
+            let mut b = Job::new(journal, self.keeper(), &given).changes()?;
             if refused.is_none() {
                 let stored = self.store.get(DEFINITIONS, &version).await?;
                 b.guard(DEFINITIONS, &version, stored.revision);
@@ -488,10 +537,15 @@ impl Engine {
                         self.leg_ended(Leg::of(&run), run.status, now);
                     }
                     self.wake.notify_one();
+                    run.conceal();
                     return Ok(Some(run));
                 }
-                Err(e) if e.is_conflict() => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.keeper().undo(&format!("{run_id}/"));
+                    if !e.is_conflict() {
+                        return Err(e.into());
+                    }
+                }
             }
         }
         bail!("workflow admission busy")
@@ -515,12 +569,18 @@ impl Engine {
     }
     /// Go on with a run that waits. The answer does not have its steps.
     pub async fn resume(&self, id: &str, waitpoint: &str, payload: Value) -> Result<Run> {
+        let mut run = self.resume_run(id, waitpoint, payload).await?;
+        run.conceal();
+        Ok(run)
+    }
+    async fn resume_run(&self, id: &str, waitpoint: &str, payload: Value) -> Result<Run> {
         ensure!(
             self.can_continue(id).await?,
             "this run cannot continue, because its workflow changed or was removed. Cancel the run"
         );
         if self.link(id, waitpoint).await?.is_some() {
-            return match self.answer_waitpoint(id, waitpoint, payload).await? {
+            let given = payload.into();
+            return match self.answer_waitpoint(id, waitpoint, given).await? {
                 Answer::Resumed { run, .. } => Ok(*run),
                 Answer::Already => bail!("this waitpoint was already resolved"),
                 Answer::Gone | Answer::Unknown => bail!("no pending waitpoint"),
@@ -550,7 +610,7 @@ impl Engine {
             } else {
                 payload.clone()
             };
-            match self.requeue(job, Some(payload), None, now).await {
+            match self.requeue(job, Some(payload.into()), None, now).await {
                 Err(e) if conflict(&e) => continue,
                 result => return result,
             }
@@ -561,10 +621,10 @@ impl Engine {
         &self,
         job: Job,
         link: &StoredLink,
-        payload: Value,
+        given: Given,
     ) -> Result<Run> {
         let now = self.store.now_ms().await?;
-        self.requeue(job, Some(payload), Some(link), now).await
+        self.requeue(job, Some(given), Some(link), now).await
     }
     /// Continue a run whose delay or retry pause has ended.
     pub(crate) async fn resume_due(&self, id: &str) -> Result<()> {
@@ -580,7 +640,7 @@ impl Engine {
                 "waitpoint not due"
             );
             let payload = (waiting.kind != WaitKind::Retry)
-                .then(|| json!({"body":{},"headers":{},"queryParams":{}}));
+                .then(|| json!({"body":{},"headers":{},"queryParams":{}}).into());
             let link = self
                 .link(id, &waiting.waitpoint_id)
                 .await?
@@ -597,7 +657,7 @@ impl Engine {
     async fn requeue(
         &self,
         mut job: Job,
-        payload: Option<Value>,
+        given: Option<Given>,
         link: Option<&StoredLink>,
         now: u64,
     ) -> Result<Run> {
@@ -609,7 +669,12 @@ impl Engine {
             waiting.expires_at.is_none_or(|t| now < t),
             "waitpoint expired"
         );
-        job.entry.resumed(payload, now);
+        if let Some(given) = &given {
+            job.known.join(&self.known_to(&run.id).await?);
+            job.learn(&given.known);
+            job.answered = true;
+        }
+        job.entry.resumed(given.map(|given| given.payload), now);
         let mut b = job.changes()?;
         let run = job.entry.run;
         pool.remove(&run.id);
@@ -733,8 +798,10 @@ impl Engine {
                 }
                 continue;
             };
+            let (payload, known) = row.link.early(self, payload).await?;
             let now = self.store.now_ms().await?;
             let mut next = job.clone();
+            next.learn(&known);
             next.entry.resumed(Some(payload), now);
             next.entry.run.status = Status::Running;
             let changes = next.changes()?;
@@ -757,6 +824,7 @@ impl Engine {
     }
     /// False when one of `links` changed first.
     async fn checkpoint(&self, job: &mut Job, lease: &Lease, links: &[StoredLink]) -> Result<bool> {
+        self.hold_answer(job);
         let changes = job.changes()?;
         let run = &job.entry.run;
         for _ in 0..32 {
@@ -887,6 +955,8 @@ impl Journal {
         }
         run.resolve_wait(crate::Resolution::Consumed, now, actor);
         // A stored null reads back as no payload, which would repeat the wait.
+        // Two answers can come at the same time, and only one counts.
+        self.answer = payload.is_some().then(|| Uuid::new_v4().to_string());
         self.resume = payload.map(|p| if p.is_null() { json!({}) } else { p });
     }
 }

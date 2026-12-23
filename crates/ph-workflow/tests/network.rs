@@ -71,7 +71,10 @@ async fn real_typescript_action_uses_connection_and_redacts_the_journal() -> Res
     let run = w.run("example", "one", json!({"title":"typed"})).await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     assert_eq!(run.steps[0].output["echo"], "typed");
-    assert_eq!(run.steps[0].output["hidden"][0], "response [REDACTED]");
+    assert_eq!(
+        run.steps[0].output["hidden"][0],
+        "response [redacted:secret]"
+    );
     assert!(!serde_json::to_string(&store.export().await?)?.contains(TOKEN));
     Ok(())
 }

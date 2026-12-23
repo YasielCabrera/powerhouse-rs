@@ -164,7 +164,7 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
     assert_eq!(result["fire"]["status"], "SUCCEEDED", "{result}");
     assert_eq!(
         result["fire"]["steps"][0]["output"],
-        json!({"ok":true,"accidentalEcho":"[REDACTED]"})
+        json!({"ok":true,"accidentalEcho":"[redacted:secret]"})
     );
     let snapshot = serde_json::to_string(&sb.app.runtime.store().export().await?)?;
     for entry in [

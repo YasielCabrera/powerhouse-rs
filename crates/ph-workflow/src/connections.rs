@@ -223,8 +223,8 @@ mod tests {
         let secrets = BTreeMap::from([("key".to_owned(), "s3cret".to_owned())]);
         let secret = shape(&state, secrets)?.context("no credential")?;
         assert_eq!(
-            secret.redact("GET https://x.test?key=s3cret"),
-            "GET https://x.test?key=[REDACTED]"
+            secret.known().text("GET https://x.test?key=s3cret"),
+            "GET https://x.test?key=[redacted:secret]"
         );
         Ok(())
     }

@@ -11,7 +11,7 @@ use std::{
 };
 #[allow(dead_code)]
 mod support;
-use support::{ended, until};
+use support::{Log, ended, until};
 
 fn step(id: &str, action: &str, config: Value) -> Value {
     let piece = if matches!(action, "work" | "external" | "read") {
@@ -1028,38 +1028,6 @@ async fn a_run_of_a_former_definition_does_not_park_the_current_one() -> Result<
     Ok(())
 }
 
-/// The messages of one level.
-#[derive(Clone)]
-struct Log(Arc<std::sync::Mutex<Vec<String>>>, tracing::Level);
-impl Log {
-    fn of(level: tracing::Level) -> Self {
-        Self(Default::default(), level)
-    }
-    fn text(&self) -> String {
-        self.0.lock().unwrap().join(" ")
-    }
-}
-impl tracing::field::Visit for Log {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let line = format!("{field}={value:?}");
-        self.0.lock().unwrap().push(line);
-    }
-}
-impl tracing::Subscriber for Log {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == self.1
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut self.clone());
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
 #[tokio::test]
 async fn notify_logs_the_failed_run_of_a_trigger() -> Result<()> {
     let store = memory();

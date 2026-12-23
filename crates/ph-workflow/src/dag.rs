@@ -198,17 +198,14 @@ fn loop_output(loop_step: &StepRecord, iterations: Vec<Value>, truncated: bool) 
     output
 }
 impl Journal {
-    pub fn new(run: Run, claim: String, d: &Definition, samples: Value) -> Result<Self> {
-        let mut frame = Frame::new(
+    pub fn new(run: Run, claim: String, d: &Definition, samples: Value) -> Self {
+        let frame = Frame::new(
             String::new(),
             members(d, d.steps.iter().map(|s| s.id.clone()).collect()),
             None,
         );
         let scope = first_scope(&run, d, &samples);
-        if let Some(t) = &d.trigger {
-            frame.decide(d, &scope, &t.id, Some("next"))?;
-        }
-        Ok(Self {
+        Self {
             run,
             claim,
             frames: vec![frame],
@@ -218,8 +215,18 @@ impl Journal {
             kept: Default::default(),
             latest: vec![],
             samples,
+            answer: None,
+            sealed: true,
             scope,
-        })
+        }
+    }
+    /// Choose the first steps. Their conditions can need values that only a
+    /// run may have. A repetition gives the same result.
+    pub fn enter(&mut self, d: &Definition) -> Result<()> {
+        if let (Some(frame), Some(trigger)) = (self.frames.first_mut(), &d.trigger) {
+            frame.decide(d, &self.scope, &trigger.id, Some("next"))?;
+        }
+        Ok(())
     }
     /// Work out from the step records what expressions can read, and what the
     /// loops did so far. The store does not have it.

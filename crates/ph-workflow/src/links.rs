@@ -2,8 +2,11 @@
 //! them. A link can be used before its step has paused, so a delivery that
 //! comes early is kept and applied when the run starts waiting.
 use crate::{
-    Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest, engine::Results,
+    Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest,
+    engine::Results,
     json,
+    redact::{Known, is_marked},
+    sealed::{Given, texts, withhold_all},
 };
 use anyhow::{Context, bail, ensure};
 use ph_store::Commit;
@@ -78,7 +81,10 @@ pub(crate) struct Link {
     /// Only digests are kept. A copy of the store can't resume a run.
     tokens: Vec<String>,
     state: LinkState,
+    /// Without its secrets. `kept` names the row that has them.
     early: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<String>,
 }
 pub(crate) struct StoredLink {
     pub key: String,
@@ -131,9 +137,22 @@ impl Link {
     pub fn pending(&self, run: &Run) -> Option<Value> {
         self.early.clone().filter(|_| self.resumes(run))
     }
+    /// The answer that came early, and what must not show of it.
+    pub async fn early(&self, engine: &Engine, copy: Value) -> Result<(Value, Known)> {
+        let what = "The answer that this run waited for";
+        let Some(id) = &self.kept else {
+            return Ok((copy, Known::default()));
+        };
+        let mut kept = engine.kept(&format!("{}/early/{id}", self.run)).await?;
+        Ok(match kept.remove("") {
+            Some(mut row) => (row["value"].take(), Known::of(texts(&row["known"]))),
+            None => (withhold_all(copy, what, false), Known::default()),
+        })
+    }
     pub fn consumed(mut self) -> Result<Value> {
         self.state = LinkState::Consumed;
         self.early = None;
+        self.kept = None;
         Ok(serde_json::to_value(self)?)
     }
 }
@@ -164,6 +183,8 @@ impl Services<'_> {
             url => url?,
         };
         let hash = token_key(&token);
+        let copy = wait.response.as_ref().map(|r| self.known.response(r));
+        *self.answer.lock().unwrap_or_else(|e| e.into_inner()) = wait.response;
         for _ in 0..8 {
             let existing = self.engine.links(&run.id).await?.into_iter().find(|row| {
                 row.link.path == step.path && row.link.leg == run.leg && row.link.usable()
@@ -172,7 +193,7 @@ impl Services<'_> {
                 Some(mut row) => {
                     row.link.kind = wait.kind.clone();
                     row.link.resume_at = wait.resume_at;
-                    row.link.response = wait.response.clone();
+                    row.link.response = copy.clone();
                     (row.key, row.revision, row.link)
                 }
                 None => {
@@ -185,10 +206,11 @@ impl Services<'_> {
                         kind: wait.kind.clone(),
                         resume_at: wait.resume_at,
                         expires_at: wait.expires_at.into_iter().chain(limit).min(),
-                        response: wait.response.clone(),
+                        response: copy.clone(),
                         tokens: vec![],
                         state: LinkState::Open,
                         early: None,
+                        kept: None,
                     };
                     (format!("{}/{id}", run.id), 0, link)
                 }
@@ -266,11 +288,14 @@ impl Engine {
     }
     /// Use a resume link. Safe to repeat: the first delivery wins.
     pub async fn answer(&self, token: &str, payload: Value) -> Result<Answer> {
+        self.answer_with(token, payload.into()).await
+    }
+    pub(crate) async fn answer_with(&self, token: &str, given: Given) -> Result<Answer> {
         match self.link_for_token(token).await? {
             // Nothing would act on an answer that such a run took.
             Some(row) if !self.can_continue(&row.link.run).await? => Ok(Answer::Gone),
             Some(row) => {
-                self.answer_waitpoint(&row.link.run, &row.link.waitpoint, payload)
+                self.answer_waitpoint(&row.link.run, &row.link.waitpoint, given)
                     .await
             }
             None => Ok(Answer::Unknown),
@@ -280,9 +305,9 @@ impl Engine {
         &self,
         run: &str,
         waitpoint: &str,
-        payload: Value,
+        given: Given,
     ) -> Result<Answer> {
-        self.limits.admits(&payload, "resume payload")?;
+        self.limits.admits(&given.payload, "resume payload")?;
         for _ in 0..32 {
             let Some(row) = self.link(run, waitpoint).await? else {
                 return Ok(Answer::Unknown);
@@ -310,12 +335,12 @@ impl Engine {
             }
             let next = state.leg + 1;
             let result = if state.waiting.is_some() && row.link.resumes(state) {
-                self.resume_with(job, &row, payload.clone()).await
+                self.resume_with(job, &row, given.clone()).await
             } else if state.paused() {
                 // A step that failed after sending its link can't be resumed.
                 return Ok(Answer::Gone);
             } else {
-                self.keep_early(job, &row, payload.clone()).await
+                self.keep_early(job, &row, given.clone()).await
             };
             match result {
                 Ok(run) => {
@@ -334,11 +359,24 @@ impl Engine {
         &self,
         job: crate::journal::Job,
         row: &StoredLink,
-        payload: Value,
+        given: Given,
     ) -> Result<Run> {
         let mut link = row.link.clone();
-        link.early = Some(payload);
         let mut batch = Commit::default();
+        let mut known = self.known_to(&link.run).await?;
+        known.join(&given.known);
+        let copy = known.value(&given.payload);
+        // The run is at work and has its own list of secrets.
+        let secrets: Vec<_> = given.known.values().collect();
+        if is_marked(&copy) || !secrets.is_empty() {
+            // Two answers can come at the same time, and only one counts.
+            let id = uuid::Uuid::new_v4().to_string();
+            let key = format!("{}/early/{id}", link.run);
+            link.kept = Some(id);
+            let value = json!({"value":given.payload,"known":secrets});
+            self.keeper().put(&mut batch, key, &value)?;
+        }
+        link.early = Some(copy);
         batch
             .guard(crate::journal::RUNS, &link.run, job.revision)
             .guard(LINKS, &row.key, row.revision)
@@ -383,7 +421,7 @@ impl Engine {
             .answer_waitpoint(
                 text("run")?,
                 text("waitpoint")?,
-                callback["payload"].clone(),
+                callback["payload"].clone().into(),
             )
             .await?;
         tracing::debug!(?answer, "reported a failed workflow call");

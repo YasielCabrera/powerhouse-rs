@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
 use ph_workflow::{pieces::Access, *};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+#[allow(dead_code)]
 mod support;
 use support::*;
 

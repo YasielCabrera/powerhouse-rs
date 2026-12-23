@@ -140,6 +140,7 @@ impl Engine {
         let mut batch = job.changes()?;
         batch.guard(RUNS, id, job.revision);
         self.store.commit(batch).await?;
+        job.entry.run.conceal();
         Ok(job.entry.run)
     }
 }

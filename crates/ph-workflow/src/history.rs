@@ -6,6 +6,8 @@ use crate::{
     Engine, Journal, Result, Run, StepRecord, StepStatus, Value, Waitpoint,
     journal::{Job, RUNS},
     json,
+    redact::{Known, is_marked},
+    sealed::{Keeper, step_part},
 };
 use anyhow::{Context, bail, ensure};
 use ph_store::{Commit, Entry, Keys, Receipt, StoreError};
@@ -72,6 +74,13 @@ impl Steps {
     pub(crate) fn change(&mut self, index: usize) -> &mut StepRecord {
         self.changed.insert(index);
         &mut self.list[index]
+    }
+    /// The store does not need this change.
+    pub(crate) fn quietly(&mut self, index: usize) -> &mut StepRecord {
+        &mut self.list[index]
+    }
+    pub(crate) fn all_quietly(&mut self) -> &mut [StepRecord] {
+        &mut self.list
     }
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
@@ -160,7 +169,7 @@ pub(crate) struct Listed {
     pub complete: bool,
 }
 impl Listed {
-    fn decode(mut row: Value, revision: u64) -> Result<Self> {
+    pub(crate) fn decode(mut row: Value, revision: u64) -> Result<Self> {
         let complete = is_complete(&row);
         let mut run: Run = serde_json::from_value(row["run"].take())?;
         if complete {
@@ -187,7 +196,12 @@ fn state_of(row: &mut Value) -> Value {
 impl Job {
     /// Read the row of a run, and the row of its progress. A row of an earlier
     /// version has everything.
-    fn decode(mut row: Value, progress: Option<Entry>, revision: u64) -> Result<Self> {
+    fn decode(
+        mut row: Value,
+        progress: Option<Entry>,
+        revision: u64,
+        keeper: Keeper,
+    ) -> Result<Self> {
         let progressed = progress.as_ref().map_or(0, |entry| entry.revision);
         let complete = is_complete(&row);
         let state = state_of(&mut row);
@@ -231,6 +245,14 @@ impl Job {
             undocumented,
             state,
             next: None,
+            keeper,
+            known: Known::default(),
+            learned: false,
+            // An earlier version stored the values as they were.
+            real: complete,
+            answered: false,
+            copy: None,
+            trigger_kept: false,
         })
     }
     /// Everything that the store does not have yet. If the row of the run is
@@ -238,8 +260,11 @@ impl Job {
     /// change the run further and ask again.
     pub(crate) fn changes(&mut self) -> Result<Commit> {
         let mut rows = Commit::default();
+        let (known, keeper) = (&self.known, &self.keeper);
         let run = &mut self.entry.run;
         let id = run.id.clone();
+        let goes_on = !run.status.terminal();
+        let real = self.real && goes_on;
         if self.undocumented {
             // An earlier version started this run.
             Engine::note_documents(&mut rows, &id, None)?;
@@ -257,7 +282,13 @@ impl Job {
             } else if kept.failed == Some(*index) {
                 kept.failed = run.steps.iter().rposition(StepRecord::failed);
             }
-            let row = serde_json::to_value(step)?;
+            let mut row = serde_json::to_value(step)?;
+            known.record(&mut row);
+            if real && (is_marked(&row["input"]) || is_marked(&row["output"])) {
+                let key = format!("{id}/{}", step_part(*index));
+                let values = json!({"input":step.input,"output":step.output});
+                keeper.put(&mut rows, key, &values)?;
+            }
             if step.ended_at.is_some() {
                 kept.bytes += size(&row)?;
             }
@@ -269,11 +300,9 @@ impl Job {
             }
         }
         for wait in &run.waitpoints[self.waits..] {
-            rows.put(
-                WAITS,
-                wait_key(&id, kept.waits),
-                serde_json::to_value(wait)?,
-            );
+            let mut row = serde_json::to_value(wait)?;
+            known.record(&mut row);
+            rows.put(WAITS, wait_key(&id, kept.waits), row);
             kept.waits += 1;
         }
         // The payload can be large, so it is not copied for each step.
@@ -287,6 +316,23 @@ impl Job {
         run.waitpoints = waits;
         run.trigger = payload;
         let mut progress = progress?;
+        known.record(&mut progress["run"]);
+        known.record(&mut progress["run"]["waiting"]);
+        if let Some(samples) = progress.get_mut("samples") {
+            *samples = known.value(samples);
+        }
+        if let Some(resume) = &self.entry.resume {
+            let copy = known.value(resume);
+            if goes_on && (self.real || self.answered) && is_marked(&copy) {
+                let part = self.entry.answer.as_deref().unwrap_or_default();
+                keeper.put(&mut rows, format!("{id}/resume/{part}"), resume)?;
+            }
+            progress["resume"] = copy;
+        }
+        if goes_on && self.learned {
+            let known: Vec<_> = known.values().collect();
+            keeper.put(&mut rows, format!("{id}/known"), &json!(known))?;
+        }
         let mut state = json!({"run":progress["run"].take(),"claim":progress["claim"].take()});
         // An earlier version refuses a row without them, so it cannot take the
         // run for one that has no steps.
@@ -304,7 +350,14 @@ impl Job {
         }
         if state != self.state {
             let mut row = state.clone();
-            row["run"]["trigger"] = run.trigger.clone();
+            let copy = self.copy.take();
+            let copy = copy.unwrap_or_else(|| self.known.value(&run.trigger));
+            if real && !self.trigger_kept && is_marked(&copy) {
+                let key = format!("{id}/trigger");
+                self.keeper.put(&mut rows, key, &run.trigger)?;
+            }
+            row["run"]["trigger"] = copy.clone();
+            self.copy = self.real.then_some(copy);
             rows.changes.insert(0, (RUNS.into(), id.clone(), Some(row)));
             self.next = Some(state);
         }
@@ -320,6 +373,7 @@ impl Job {
             .is_some_and(|(name, ..)| name == RUNS)
         {
             self.revision = receipt.revisions[0];
+            self.trigger_kept |= self.real;
         }
         let mut rows = changes.changes.iter().zip(&receipt.revisions);
         if let Some((_, revision)) = rows.find(|((name, ..), _)| name == PROGRESS) {
@@ -329,6 +383,8 @@ impl Job {
             self.state = state;
         }
         self.undocumented = false;
+        self.learned = false;
+        self.answered = false;
         self.saved = self.entry.kept.clone();
         self.entry.run.steps.changed.clear();
         self.waits = self.entry.run.waitpoints.len();
@@ -410,6 +466,13 @@ fn shrink_text(text: &mut String, budget: &mut usize) {
         None => text.truncate(text.floor_char_boundary(SHORT)),
     }
 }
+fn shown_step(row: Value, budget: &mut usize) -> Result<StepRecord> {
+    let mut step: StepRecord = serde_json::from_value(row)?;
+    // Earlier versions stored it as it was.
+    step.conceal(&Known::default());
+    shrink_step(&mut step, budget)?;
+    Ok(step)
+}
 fn shrink_step(step: &mut StepRecord, budget: &mut usize) -> Result<()> {
     if let Some(error) = &mut step.error {
         shrink_text(error, budget);
@@ -455,7 +518,7 @@ impl Engine {
         })
         .await?;
         let (run, revision) = run.context("workflow run not found")?;
-        Job::decode(run, progress, revision)
+        Job::decode(run, progress, revision, self.keeper())
     }
     /// Visit the rows of these ranges. All of them show the same commit.
     async fn rows(
@@ -497,7 +560,7 @@ impl Engine {
         })
         .await?;
         let (run, revision) = run.context("workflow run not found")?;
-        let mut job = Job::decode(run, progress, revision)?;
+        let mut job = Job::decode(run, progress, revision, self.keeper())?;
         if !job.complete {
             ensure!(
                 steps.len() == job.saved.steps && waits.len() == job.saved.waits,
@@ -556,8 +619,7 @@ impl Engine {
                 0 => run = Some((entry.value, entry.revision)),
                 1 => progress = Some(entry),
                 _ => {
-                    let mut step = serde_json::from_value(entry.value)?;
-                    shrink_step(&mut step, budget)?;
+                    let step = shown_step(entry.value, budget)?;
                     steps.insert(index_of(&entry.key)?, step);
                 }
             }
@@ -567,7 +629,7 @@ impl Engine {
         let Some((run, revision)) = run else {
             return Ok(None);
         };
-        let job = Job::decode(run, progress, revision)?;
+        let job = Job::decode(run, progress, revision, self.keeper())?;
         if job.complete {
             return old_view(job, detail, budget).map(Some);
         }
@@ -577,6 +639,7 @@ impl Engine {
             latest,
             ..
         } = job.entry;
+        run.conceal();
         if detail == Detail::Iterations {
             let prefix = format!("{id}/each/");
             let mut after: Option<String> = None;
@@ -590,8 +653,7 @@ impl Engine {
                 left = if page.len() < limit { 0 } else { left - limit };
                 after = page.last().map(|row| row.key.clone());
                 for row in page {
-                    let mut step = serde_json::from_value(row.value)?;
-                    shrink_step(&mut step, budget)?;
+                    let step = shown_step(row.value, budget)?;
                     steps.insert(index_of(&row.key)?, step);
                 }
             }
@@ -605,7 +667,8 @@ impl Engine {
         waits.start = wait_key(id, first);
         let mut ended: Vec<Waitpoint> = vec![];
         self.rows(&[waits], |_, entry| {
-            let mut wait = serde_json::from_value(entry.value)?;
+            let mut wait: Waitpoint = serde_json::from_value(entry.value)?;
+            wait.conceal();
             shrink_wait(&mut wait, budget)?;
             ended.push(wait);
             Ok(())
@@ -654,8 +717,7 @@ impl Engine {
         for keys in keys.chunks(32) {
             let keys: Vec<_> = keys.iter().map(String::as_str).collect();
             for row in self.store.lookup(STEPS, &keys).await? {
-                let mut step = serde_json::from_value(row.value)?;
-                shrink_step(&mut step, budget)?;
+                let step = shown_step(row.value, budget)?;
                 found.insert(index_of(&row.key)?, step);
             }
         }
@@ -709,6 +771,7 @@ fn old_view(job: Job, detail: Detail, budget: &mut usize) -> Result<View> {
     let Journal {
         mut run, latest, ..
     } = job.entry;
+    run.conceal();
     let failed = run.steps.iter().rfind(|step| step.failed());
     let error_name = failed.and_then(|step| step.error_name.clone());
     let failed = failed.map(|step| step.path.clone());

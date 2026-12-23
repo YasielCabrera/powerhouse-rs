@@ -250,10 +250,6 @@ impl Workflow {
         for v in &d.variables {
             validate_id(&v.key)?;
             ensure!(names.insert(&v.key), "duplicate variable");
-            ensure!(
-                v.kind.as_deref() != Some("SECRET"),
-                "supply confidential values through a scoped connection"
-            );
         }
         ensure!(
             self.policy.max_parallel_runs != Some(0),
@@ -456,6 +452,13 @@ pub(crate) struct Journal {
     /// The outputs of other steps, for the test of one step.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub samples: Value,
+    /// The row with the secrets of `resume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// This version stored the run from its start. Earlier ones wrote
+    /// `[REDACTED]` into the values that later steps read.
+    #[serde(default)]
+    pub sealed: bool,
     /// What expressions can read. It follows from the step records.
     #[serde(skip)]
     pub scope: Value,

@@ -617,7 +617,7 @@ async fn a_connection_gives_its_credential_only_to_its_piece() -> Result<()> {
     // This action fails with the password that it got.
     let run = s.fire(me, &key).await?;
     let error = run["steps"][0]["error"].as_str().context("error")?;
-    assert_eq!(error, "login failed for [REDACTED]");
+    assert_eq!(error, "login failed for [redacted:secret]");
     s.edit(me, &connection, connector("piece-other")).await?;
     let run = s.fire(me, &key).await?;
     let error = run["steps"][0]["error"].as_str().context("error")?;
@@ -659,7 +659,10 @@ async fn a_connection_uses_only_secrets_of_its_own() -> Result<()> {
     edits.extend([publish(), status("ENABLED")]);
     s.edit(me, &key, edits).await?;
     let run = s.fire(me, &key).await?;
-    assert_eq!(run["steps"][0]["error"], "login failed for [REDACTED]");
+    assert_eq!(
+        run["steps"][0]["error"],
+        "login failed for [redacted:secret]"
+    );
     s.edit(me, &connection, vec![uses(&other.await?.reference)])
         .await?;
     let run = s.fire(me, &key).await?;

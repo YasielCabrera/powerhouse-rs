@@ -165,7 +165,11 @@ impl Engine {
                 || (run.leg == leg && (run.held_response().is_some() || run.paused()))
         };
         let limit = tokio::time::sleep(self.limits.webhook_timeout);
-        Ok(self.watch(id, limit, answered).await?.ok())
+        let mut run = self.watch(id, limit, answered).await?.ok();
+        if let Some(run) = &mut run {
+            self.real_answer(run, leg);
+        }
+        Ok(run)
     }
     /// Follow a run until `done` holds or `limit` ends, and then give its
     /// current state as an error. The scheduler executes the run, so it goes on

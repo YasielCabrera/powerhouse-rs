@@ -21,9 +21,11 @@ mod manual;
 pub mod oauth;
 mod observe;
 pub mod pieces;
+mod redact;
 mod replay;
 #[cfg(test)]
 mod rules;
+mod sealed;
 mod services;
 mod sources;
 mod subflows;

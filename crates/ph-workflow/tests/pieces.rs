@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[allow(dead_code)]
 mod support;
 use support::*;
 
@@ -129,7 +130,10 @@ async fn props_errors_retries_and_stored_values() -> Result<()> {
     let run = engine.run("leak", "1", json!({})).await?;
     let step = &run.steps[0];
     assert_eq!(step.status, StepStatus::Failed);
-    assert_eq!(step.error.as_deref(), Some("login failed for [REDACTED]"));
+    assert_eq!(
+        step.error.as_deref(),
+        Some("login failed for [redacted:secret]")
+    );
     assert!(!serde_json::to_string(&store.export().await?)?.contains("hunter2"));
 
     for (delivery, own, shared) in [("1", 2, 5), ("2", 4, 10)] {
@@ -564,7 +568,7 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
     .await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     assert_eq!(run.trigger["body"]["n"], 2);
-    assert_eq!(run.trigger["headers"]["authorization"], "[REDACTED]");
+    assert_eq!(run.trigger["headers"]["authorization"], "[redacted:secret]");
     assert_eq!(
         engine.stored_value("hook", "started").await?,
         Some(json!([run.id, 2]))

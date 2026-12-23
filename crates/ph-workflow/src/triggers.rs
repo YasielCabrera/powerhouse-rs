@@ -1,4 +1,7 @@
-use crate::{CORE, Engine, Result, Run, Trigger, Value, digest, engine::Results, json};
+use crate::{
+    CORE, Engine, Result, Run, Trigger, Value, digest, engine::Results, json, redact::Known,
+    sealed::Given,
+};
 use anyhow::{Context, bail, ensure};
 use axum::{
     Json, Router,
@@ -407,16 +410,16 @@ impl Engine {
         flow: &str,
         event: Option<String>,
         ttl: Duration,
-        payload: Value,
+        given: Given,
     ) -> Result<Option<Run>> {
         // Equal deliveries can be two events. Only the author knows the field
         // that tells them apart.
         let Some(event) = event else {
             let delivery = format!("webhook/{}", uuid::Uuid::new_v4());
-            return self.fire(flow, &delivery, payload).await.map(Some);
+            return self.fire_with(flow, &delivery, given).await.map(Some);
         };
         let delivery = format!("webhook/{}", digest(&event)?);
-        self.fire_once(flow, &delivery, ttl, payload).await
+        self.fire_once(flow, &delivery, ttl, given).await
     }
     /// The path of a workflow's own webhook. A webhook that checks no
     /// signature gets a random part, which stays the same across restarts.
@@ -553,15 +556,15 @@ async fn receive(
     let event = hook.dedupe().map_err(invalid)?.and_then(read);
     let proof = (!hook.open()).then(|| hook.verification.header());
     redact_headers(&mut sent, proof);
-    let mut payload = json!({"method":method.as_str(),"path":format!("/workflows/{id}/webhook"),"body":value,"headers":sent,"queryParams":query});
-    if let Some(secret) = secret {
-        secret.scrub(&mut payload);
-    }
+    let payload = json!({"method":method.as_str(),"path":format!("/workflows/{id}/webhook"),"body":value,"headers":sent,"queryParams":query});
+    let known = secret.map_or_else(Known::default, |secret| secret.known().clone());
+    let copy = known.value(&payload);
     let ttl = hook.dedupe_ttl_seconds.unwrap_or(300.);
     let ttl = Duration::try_from_secs_f64(ttl).unwrap_or(Duration::MAX);
-    let fired = engine.receive(&id, event, ttl, payload.clone()).await;
+    let given = Given::new(payload, known);
+    let fired = engine.receive(&id, event, ttl, given).await;
     if !matches!(fired, Ok(None)) {
-        engine.previews.deliver(&id, payload);
+        engine.previews.deliver(&id, copy);
     }
     let run = match fired {
         Ok(Some(run)) => run,

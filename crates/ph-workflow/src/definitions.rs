@@ -76,6 +76,7 @@ impl Engine {
     /// Also forget the parked state of workflows that changed.
     pub(crate) async fn tidy(&self) -> Result<()> {
         self.follow().await?;
+        self.sweep_values().await?;
         for _ in 0..8 {
             // Every admission changes the pool, so no run can start to need a
             // definition between this read and the commit.

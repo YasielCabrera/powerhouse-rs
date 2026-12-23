@@ -1,5 +1,5 @@
 use super::*;
-use crate::CORE;
+use crate::{CORE, redact::Known};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 fn nodes(v: &Value, depth: usize) -> Vec<Value> {
@@ -391,7 +391,8 @@ impl RuntimeGraph {
                             .sees_documents(ctx, sample.documents.as_ref(), &mut Default::default())
                             .await? =>
                     {
-                        let output = sample.output;
+                        // Earlier versions stored it as it was.
+                        let output = Known::default().value(&sample.output);
                         json!({"source":"test","nodes":nodes(&output,0),"sample":output})
                     }
                     _ => json!({"source":"none","nodes":[]}),
