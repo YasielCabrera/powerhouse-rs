@@ -1,29 +1,138 @@
 use super::*;
 use ph_runtime::drives::ResolveDrive;
+use settings::{ConnectConfig, ConnectRunner, Kind, Reactor, StorageKind};
 
 fn origin(link: &str) -> Option<&str> {
     link.rsplit_once("/d/").map(|(base, _)| base)
 }
 
+type Connect = Member<ConnectRunner, ConnectConfig>;
+
+/// The replay settings of the browser. Its reactor block wins over the same
+/// settings in the Connect configuration.
+pub(crate) fn protocol(host: &Connect) -> Result<Protocol> {
+    if host.reactor.protocol.is_some() {
+        return host.reactor.protocol();
+    }
+    Reactor {
+        protocol: host.config.reactor.clone(),
+        ..Default::default()
+    }
+    .protocol()
+}
+
+/// Settings that this host leaves out of the site.
+fn unused(host: &Connect, compound: bool, mode: &str, notices: &mut Vec<String>) {
+    let runner = &host.runner;
+    let packages = host.config.packages.as_ref();
+    let port = runner.port.is_some() && compound;
+    let address = runner
+        .host
+        .as_deref()
+        .is_some_and(|name| name != "localhost" && name != "127.0.0.1");
+    // One origin serves a compound host, so its Connect needs no proxy.
+    let proxy = runner
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| !compound || proxy.target.as_deref() != Some("${origin}"));
+    let site = "The site has only the packages that its build includes.";
+    let shared = "The server of this host also serves its Connect. Use --port, or the port of the Switchboard member.";
+    for (key, set, why) in [
+        (
+            "reactor.router",
+            host.reactor.router.is_some() && mode == "worker",
+            "This Connect has no remote backend.",
+        ),
+        ("runner.port", port, shared),
+        (
+            "runner.host",
+            address,
+            if compound {
+                shared
+            } else {
+                "ph-rs run serves a site alone on 127.0.0.1. Use ph-switchboard with server.connect for a public address."
+            },
+        ),
+        (
+            "runner.defaultVerb",
+            runner
+                .default_verb
+                .as_deref()
+                .is_some_and(|v| v != "run" && v != "serve"),
+            VERB,
+        ),
+        (
+            "runner.openBrowser",
+            runner.open_browser == Some(true),
+            "Open the address that ph-rs run prints, or use ph-rs dev for a window.",
+        ),
+        (
+            "runner.strictPort",
+            runner.strict_port == Some(false),
+            "A Rust server never moves to another port. Choose a free one with --port.",
+        ),
+        (
+            "runner.outDir",
+            runner.out_dir.is_some(),
+            "Use --connect to serve a site that you built.",
+        ),
+        (
+            "runner.cspRegistrySync",
+            runner.csp_registry_sync == Some(true),
+            REGISTRY,
+        ),
+        (
+            "runner.routes",
+            runner.routes.as_ref().is_some_and(|v| v.0 != false),
+            "Serve HTTP routes from a package with a subgraph or a processor.",
+        ),
+        (
+            "runner.proxy",
+            proxy,
+            "Serve Connect and the Switchboard as members of one compound host, which has one origin.",
+        ),
+        (
+            "runner.devPlugins",
+            runner.dev_plugins.as_ref().is_some_and(|v| !v.is_empty()),
+            "They extend the development server of TypeScript.",
+        ),
+        (
+            "config.packages.externalEnabled",
+            packages.is_some_and(|p| p.external_enabled == Some(true)),
+            site,
+        ),
+        (
+            "config.packages.liveReload",
+            packages.is_some_and(|p| p.live_reload == Some(true)),
+            site,
+        ),
+    ] {
+        if set {
+            notices.push(host.unused(key, why));
+        }
+    }
+}
+
+/// `source` is the JSON behind `host`. The site keeps its values as they are.
 pub(crate) fn project(
-    host: &Host,
+    host: &Connect,
+    source: &Host,
     project: &str,
     sources: &Sources,
+    compound: bool,
     notices: &mut Vec<String>,
 ) -> Result<Value> {
-    let mut connect = host.config.clone();
-    ensure!(
-        connect.is_null() || connect.is_object(),
-        "invalid Connect settings"
-    );
+    let mut connect = source.config.clone();
+    let reactor = &source.reactor;
     let r = &host.reactor;
-    let mut protocol = host.protocol()?;
+    let mut protocol = protocol(host)?;
     protocol.feature_flags = Some(protocol.resolve()?.into());
     connect["reactor"] = json!(protocol);
-    let namespace = r["namespace"]
-        .as_str()
-        .or_else(|| connect["instance"]["namespace"].as_str())
-        .map(str::to_owned)
+    let instance = host.config.instance.as_ref();
+    let namespace = r
+        .namespace
+        .clone()
+        .or_else(|| instance?.namespace.clone().flatten())
         .unwrap_or_else(|| {
             project
                 .chars()
@@ -45,57 +154,64 @@ pub(crate) fn project(
         "invalid Connect namespace"
     );
     connect["instance"]["namespace"] = json!(namespace);
-    let mut backends = r["backends"]
-        .as_object()
-        .map(|values| values.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    if let Some(primary) = r["placement"]["primary"].as_str() {
-        ensure!(
-            backends.iter().any(|(k, _)| k.as_str() == primary),
-            "unknown primary backend"
-        );
-        backends.sort_by_key(|(name, _)| name.as_str() != primary);
-    }
+    let placement = r.placement.clone().unwrap_or_default();
+    ensure!(
+        placement.primary.is_none(),
+        "{}: Connect does not use reactor.placement.primary. To choose where new drives go, use reactor.placement.newDrives",
+        host.label
+    );
+    let placed = placement.drives.unwrap_or_default();
+    let backends = r.backends.clone().unwrap_or_default();
     let mut remotes = vec![];
     let mut local = false;
-    let mut names = BTreeSet::new();
-    for (name, backend) in backends {
-        names.insert(name.as_str());
-        match backend["kind"].as_str() {
-            Some("worker" | "in-process") => {
+    for (name, backend) in &backends {
+        match backend.kind {
+            Some(Kind::Worker | Kind::InProcess) => {
                 ensure!(!local, "one local browser store per namespace");
-                if backend["kind"] == "in-process" {
+                if backend.kind == Some(Kind::InProcess) {
                     notices.push(
                         "This Connect build uses a Rust worker for the local browser backend."
                             .into(),
                     );
                 }
-                if let Some(storage) = backend["storage"]["kind"].as_str() {
-                    ensure!(
-                        matches!(storage, "idb" | "memory"),
-                        "Connect needs idb or memory storage"
-                    );
-                    connect["instance"]["storage"] = json!(storage);
+                if let Some(kind) = backend.storage.as_ref().and_then(|s| s.kind) {
+                    connect["instance"]["storage"] = match kind {
+                        StorageKind::Idb => json!("idb"),
+                        StorageKind::Memory => json!("memory"),
+                        _ => bail!("Connect needs idb or memory storage"),
+                    };
                 }
                 local = true;
             }
-            Some("remote") => {
-                let url = backend["remote"]["url"]
-                    .as_str()
+            Some(Kind::Remote) => {
+                let remote = backend.remote.as_ref();
+                let url = remote
+                    .and_then(|remote| remote.url.as_deref())
                     .context("missing backend URL")?;
                 ensure!(
                     origin(url).is_some(),
                     "remote backend must name a drive link"
                 );
+                let twin = remotes
+                    .iter()
+                    .find(|other: &&Value| other["url"].as_str().and_then(origin) == origin(url));
+                if let Some(other) = twin {
+                    bail!(
+                        "{}: the backends {} and {name} open drives of the same Switchboard. Keep one, and list the other drive in reactor.drives",
+                        host.label,
+                        other["name"].as_str().unwrap_or_default()
+                    );
+                }
                 let mut served = json!({"name":name,"url":url});
+                let given = &reactor["backends"][name]["remote"];
                 for key in ["requestTimeoutMs", "breaker", "realtime"] {
-                    if let Some(value) = backend["remote"].get(key) {
+                    if let Some(value) = given.get(key) {
                         served[key] = value.clone();
                     }
                 }
                 remotes.push(served);
             }
-            _ => bail!("unsupported Connect backend"),
+            None => bail!("unsupported Connect backend"),
         }
     }
     let mode = if remotes.is_empty() {
@@ -105,15 +221,21 @@ pub(crate) fn project(
     } else {
         "remote"
     };
+    ensure!(
+        local || remotes.len() < 2 || placement.new_drives.is_some(),
+        "{}: this Connect keeps no documents in the browser and has {} remote backends. Set reactor.placement.newDrives to the one for new drives",
+        host.label,
+        remotes.len()
+    );
+    unused(host, compound, mode, notices);
     connect["instance"]["reactorWorker"] = json!(mode != "remote");
     connect["instance"]["reactorClient"] = json!(mode);
     connect["instance"]["multiReactor"] = json!(mode == "router");
-    let mut router = r["router"].clone();
-    if let Some(create) = r["placement"]["newDrives"].as_str() {
-        ensure!(names.contains(create), "unknown backend for new drives");
-        if remotes.iter().any(|backend| backend["name"] == create) {
-            router["newDrives"] = json!(create);
-        }
+    let mut router = reactor["router"].clone();
+    if let Some(create) = &placement.new_drives
+        && remotes.iter().any(|backend| backend["name"] == *create)
+    {
+        router["newDrives"] = json!(create);
     }
     if !router.is_null() {
         connect["instance"]["router"] = router;
@@ -127,8 +249,13 @@ pub(crate) fn project(
         .unwrap_or_default();
     let mut known = BTreeSet::new();
     let mut local_drives = json!({});
-    for declaration in host.drives()? {
+    for (index, declaration) in r.drives().into_iter().enumerate() {
         if let Some(remote) = declaration.remote {
+            ensure!(
+                origin(&remote.url).is_some(),
+                "{}: reactor.drives.{index}.remote.url must be the address of a drive, such as https://example.org/d/team",
+                host.label
+            );
             if defaults.iter().all(|d| d["url"] != remote.url) {
                 defaults.push(
                     json!({"url":remote.url,"name":declaration.name,"icon":declaration.icon}),
@@ -165,17 +292,23 @@ pub(crate) fn project(
             let backend = &remote["name"];
             let slug = slug.to_owned();
             known.insert(slug.clone());
+            if let Some(name) = placed.get(&slug)
+                && backend != name
+                && remotes.iter().any(|other| other["name"] == *name)
+            {
+                bail!(
+                    "{}: reactor.placement.drives.{slug} names the backend {name}, but the drive is on {}",
+                    host.label,
+                    backend.as_str().unwrap_or_default()
+                );
+            }
             drive["backend"] = backend.clone();
-            if mode == "remote" || r["placement"]["drives"][&slug] == *backend {
+            if mode == "remote" || placed.get(&slug).is_some_and(|name| backend == name) {
                 drive["sync"] = json!(false);
             }
         }
     }
-    for (slug, name) in r["placement"]["drives"].as_object().into_iter().flatten() {
-        ensure!(
-            names.contains(name.as_str().context("invalid backend")?),
-            "unknown backend for {slug}"
-        );
+    for (slug, name) in &placed {
         if !known.contains(slug) && remotes.iter().any(|b| b["name"] == *name) {
             connect["instance"]["collections"][slug] = json!({"backend":name,"sync":false});
         }
@@ -186,7 +319,7 @@ pub(crate) fn project(
     // through operator approval before they are included in this build.
     connect["packages"]["externalEnabled"] = json!(false);
     connect["packages"]["liveReload"] = json!(false);
-    for entry in host.plugins()? {
+    for entry in host.plugins(host.runner.plugins.as_ref())? {
         let module = entry.module.as_str();
         let cfg = &entry.config;
         match module {

@@ -5864,6 +5864,7 @@ dependencies = [
  "ph-wire",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sysinfo",
  "tempfile",
  "tokio",
