@@ -4,6 +4,13 @@ import { IdbFs } from "@electric-sql/pglite";
 
 const MIB = 1024 * 1024;
 export const fileLimit = 120 * MIB;
+// Chromium 161 can crash when it refuses a value, as it does when no earlier
+// request of the transaction has an answer. Such a file never reaches it. The
+// value also has a few bytes around the contents.
+const largestValue = () =>
+  /Chrome\//.test(globalThis.navigator?.userAgent)
+    ? 127 * MIB - 4096
+    : Infinity;
 
 // PGlite 0.3.15 looks for its connection under another name and leaves it open.
 // Until the worker ends, nobody could then delete or replace the database.
@@ -26,14 +33,26 @@ export class ProfileFiles extends BrowserFiles {
     const write = store.storeRemoteEntry;
     // Without this abort, a refused file leaves the other files of the same
     // flush on the disk, and they can belong to a later checkpoint.
-    store.storeRemoteEntry = (files, path, entry, done) =>
-      write(files, path, entry, (error) => {
+    store.storeRemoteEntry = (files, path, entry, done) => {
+      const written = (error) => {
         done(error);
         if (error)
           try {
             files.transaction.abort();
           } catch {}
-      });
+      };
+      let { contents } = entry;
+      const size = contents?.byteLength ?? 0;
+      if (size > largestValue())
+        return written(
+          Error(`the database file ${path} is too large: ${size} bytes`),
+        );
+      // A growing file has spare memory behind its contents, and the browser
+      // would store that too.
+      if (contents?.buffer.byteLength > largestValue())
+        contents = contents.slice();
+      write(files, path, { ...entry, contents }, written);
+    };
     await super.initialSyncFs();
   }
   // PGlite also writes while it opens. A file that is too large must become

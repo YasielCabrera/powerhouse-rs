@@ -200,7 +200,9 @@ try {
         }),
       input,
     );
-  assert.equal(await fill(full, { copies: 121, size: 1024 * 1024 }), undefined);
+  // The second part makes the file grow, with spare memory above the limit.
+  for (const copies of [113, 8])
+    assert.equal(await fill(full, { copies, size: MIB }), undefined);
   await setGoal(full, kept, "Before the limit");
   assert((await largestValue(full, "limit")) > 120 * MIB);
   const failure = await fill(full, { copies: 8, size: 1024 * 1024 });
