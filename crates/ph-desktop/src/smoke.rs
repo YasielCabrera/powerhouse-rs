@@ -34,6 +34,10 @@ pub(crate) struct Smoke {
     stage: u8,
     account: bool,
     sharing: bool,
+    /// The folder that the user selects in each save dialog.
+    export: Option<PathBuf>,
+    exported: PathBuf,
+    earlier: Vec<u8>,
     transition: Instant,
     pending: Vec<Event>,
     result: Option<Sender<Result<()>>>,
@@ -48,12 +52,22 @@ impl Smoke {
             stage: 0,
             account,
             sharing,
+            export: None,
+            exported: PathBuf::new(),
+            earlier: vec![],
             transition: Instant::now(),
             pending: vec![],
             result: Some(tx),
             #[cfg(all(feature = "webview", target_os = "macos"))]
             editor: None,
         }
+    }
+    pub(crate) fn export(mut self, folder: Option<PathBuf>) -> Self {
+        self.export = folder;
+        self
+    }
+    pub(crate) fn save_dialog(&self, name: &str) -> Option<PathBuf> {
+        self.export.as_ref().map(|folder| folder.join(name))
     }
     pub(crate) fn inject(&mut self, input: &mut RawInput) {
         drive_test_input(input, &mut self.pending);
@@ -98,6 +112,41 @@ impl Smoke {
         let count = doc.state["global"]["tasks"].as_array().map_or(0, Vec::len);
         let control = |id: &'static str| ctx.data(|d| d.get_temp::<Pos2>(Id::unique(id)));
         match self.stage {
+            // Export a Sprint, change it and export it to the same file.
+            0 | 21 if self.export.is_some() => {
+                if self.start.elapsed() > Duration::from_millis(500)
+                    && (self.stage == 0 || count == 5)
+                    && let Some(pos) = control("export-control")
+                {
+                    self.exported = self
+                        .save_dialog(&format!("{}.sprint.phd", doc.header.name))
+                        .unwrap_or_default();
+                    self.click(pos);
+                    self.stage += 20;
+                }
+            }
+            20 | 41 => {
+                let Ok(bytes) = std::fs::read(&self.exported) else {
+                    return;
+                };
+                if bytes == self.earlier {
+                    return;
+                }
+                self.earlier = bytes;
+                if self.stage == 41 {
+                    self.pending.push(Event::PointerGone);
+                    self.stage = 7;
+                } else {
+                    queue.send(Command::Execute(
+                        doc.key(),
+                        vec![ph_sdk::Action::new(
+                            "ADD_TASK",
+                            serde_json::json!({"id":"export","title":TITLE}),
+                        )],
+                    ));
+                    self.stage = 21;
+                }
+            }
             0 if self.sharing => {
                 if self.start.elapsed() > Duration::from_millis(500)
                     && let Some(pos) = control("sharing-control")

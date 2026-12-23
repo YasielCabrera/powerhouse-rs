@@ -1,5 +1,8 @@
 use anyhow::Result;
-use ph_desktop::workspace::{Command, Workspace};
+use ph_desktop::{
+    ModelInfo,
+    workspace::{Command, Workspace, archive_name, is_archive},
+};
 use ph_runtime::{Config, Runtime};
 use ph_sdk::Action;
 use serde_json::json;
@@ -207,4 +210,75 @@ async fn sharing_acts_on_the_visible_document_or_drive_and_persists() -> Result<
         .await?;
     assert!(viewer.get(&key).await?.is_none());
     ws.close().await
+}
+
+#[tokio::test]
+async fn an_export_uses_the_name_of_connect_and_replaces_a_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    ws.apply(Command::New {
+        model: "lab/sprint".into(),
+        name: "Release 1/2".into(),
+    })
+    .await?;
+    let doc = ws.snapshot().await?.selected.unwrap();
+    let model = |extension: &str| ModelInfo {
+        id: "lab/sprint".into(),
+        name: "Sprint".into(),
+        version: 1,
+        extension: extension.into(),
+        specification: json!({}),
+    };
+    let name = archive_name(&doc, Some(&model(".sprint")));
+    assert_eq!(name, "Release 1_2.sprint.phd");
+    assert_eq!(archive_name(&doc, Some(&model(""))), "Release 1_2.phd");
+    assert_eq!(archive_name(&doc, None), "Release 1_2.phd");
+    let mut other = doc.clone();
+    other.header.name.clear();
+    other.header.document_type = "powerhouse/document-model".into();
+    other.state = json!({"global":{"extension":"phdm"}});
+    assert_eq!(archive_name(&other, None), "Untitled.phdm.phd");
+
+    let path = dir.path().join(name);
+    std::fs::write(&path, vec![b'x'; 1 << 20])?;
+    ws.apply(Command::Export(doc.key(), path.clone())).await?;
+    let first = std::fs::read(&path)?;
+    assert!(first.len() < 1 << 20);
+    ws.apply(Command::Execute(
+        doc.key(),
+        vec![Action::new("SET_GOAL", json!({"goal":"Second export"}))],
+    ))
+    .await?;
+    ws.apply(Command::Export(doc.key(), path.clone())).await?;
+    assert_ne!(std::fs::read(&path)?, first);
+
+    let mut next = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    next.apply(Command::Import(path.clone())).await?;
+    let copy = next.snapshot().await?.selected.unwrap();
+    assert_eq!(copy.header.id, doc.header.id);
+    assert_eq!(copy.state["global"]["goal"], "Second export");
+    next.close().await?;
+
+    // An export that fails leaves the file from before.
+    let before = std::fs::read(&path)?;
+    let mut missing = doc.key();
+    missing.document_id = "missing".into();
+    assert!(
+        ws.apply(Command::Export(missing, path.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    ws.close().await
+}
+
+#[test]
+fn only_document_files_are_imported_from_a_drop() {
+    for name in ["a.phd", "a.sprint.PHD", "a.phdm", "a.zip", "a.phdoc"] {
+        assert!(is_archive(name.as_ref()), "{name}");
+    }
+    for name in ["phd", "a.pdf", "a.phd.exe", ".phd"] {
+        assert!(!is_archive(name.as_ref()), "{name}");
+    }
 }

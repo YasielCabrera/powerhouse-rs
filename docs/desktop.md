@@ -45,6 +45,10 @@ The account panel supports a local encrypted wallet, an existing Web3 keystore o
 
 Create a private document or use the sharing panel to manage scope permissions and group grants. Host permissions and the signed document policy each apply independently. Use the native attachment editor to add or save files. Uploading bytes and signing the action containing the typed `AttachmentRef` are distinct operations. The attachment cache synchronizes separately. Reconnect to fetch missing bytes. A document archive does not include its referenced binaries. Use [profile backups](operations.md#backup-and-recovery-drill) to preserve both.
 
+An export suggests the name that Connect uses: `Name.<extension of the model>.phd`, for example `Rainfall log.sprint.phd`. Connect can import the file. A character that a file system refuses becomes `_`. When you select an existing file, the new one takes its place at once, and a failed save leaves the earlier file as it was. The same is true for a saved attachment.
+
+The import dialog shows `.phd`, `.phdm` and `.zip` files, and the `.phdoc` files of earlier versions of this workspace. You can also drop these files on the window.
+
 ## Load an existing TypeScript package
 
 The following example runs an actual TypeScript model and two React editors. The native Files model and other example models remain enabled. The package supplies Sprint. Prepare a new output directory on macOS, Windows or a Linux desktop with X11 or XWayland.
