@@ -1,9 +1,12 @@
-// Install a signed update over an older installed app: refuse a changed
-// archive, install the original in place, restart and keep the documents.
-// The feed and the archive come from this process on loopback.
+// Install a signed update over an older installed app. The feed and the archive
+// come from this process over HTTPS on loopback. First everything that must not
+// be installed: an older version, a changed archive, another key, an old archive
+// under a new version number and a download that stops in the middle. The app
+// keeps running. Then the original goes in, and the app restarts with the
+// documents from before.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createServer } from "node:http";
+import { createServer } from "node:https";
 import { once } from "node:events";
 import {
   existsSync,
@@ -13,6 +16,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -83,22 +87,87 @@ async function graphql(query) {
   return body.data;
 }
 
+let document, kept;
+/** The document with its history, as the running service returns it. */
+const stored = async () => {
+  const { document: found } = await graphql(
+    `{document(idOrSlug:"${document}"){document{id name state revisionsList{scope revision}}}}`,
+  );
+  return found.document;
+};
+// The app accepts this certificate only because its test configuration says so.
+const [key, cert] = ["feed.key", "feed.crt"].map((name) => join(root, name));
+execFileSync(
+  "/usr/bin/openssl",
+  `req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 -keyout ${key} -out ${cert}`.split(
+    " ",
+  ),
+  { stdio: "ignore" },
+);
+const otherKey = join(root, "other.key");
+const signer = (...args) =>
+  execFileSync("node_modules/.bin/tauri", ["signer", ...args], {
+    stdio: "ignore",
+    env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" },
+  });
+/** The signature of somebody else for this archive and version. */
+function signedByAnother(name) {
+  if (!existsSync(otherKey)) signer("generate", "--ci", "-w", otherKey);
+  const copy = join(root, name);
+  writeFileSync(copy, readFileSync(join(newer, "updates", name)));
+  signer("sign", "-f", otherKey, "--app-version", to.version, copy);
+  return readFileSync(copy + ".sig", "utf8").trim();
+}
+
 let offered = "nothing";
-const downloads = { changed: 0, original: 0 };
-const feed = createServer((request, response) => {
-  const name = decodeURIComponent(request.url.split("/").at(-1));
-  if (offered === "nothing") return response.writeHead(404).end();
-  if (name === to.shell.feed) {
-    const release = read(join(newer, "updates", name));
-    for (const item of Object.values(release.platforms))
-      item.url = `http://127.0.0.1:${feedPort}/${item.url.split("/").at(-1)}`;
-    return response.end(JSON.stringify(release));
-  }
-  const archive = readFileSync(join(newer, "updates", name));
-  if (offered === "changed") archive[archive.length >> 1] ^= 1;
-  downloads[offered]++;
-  response.end(archive);
-});
+const downloads = {};
+const feed = createServer(
+  { key: readFileSync(key), cert: readFileSync(cert) },
+  (request, response) => {
+    const [name, state] = decodeURIComponent(request.url).split("/").reverse();
+    if (offered === "nothing") return response.writeHead(404).end();
+    if (name === to.shell.feed) {
+      const release = read(join(newer, "updates", name));
+      if (offered === "older") release.version = "0.0.1";
+      if (offered === "relabelled") release.version = "9.0.0";
+      for (const item of Object.values(release.platforms)) {
+        const archive = decodeURIComponent(item.url.split("/").at(-1));
+        if (offered === "other key") item.signature = signedByAnother(archive);
+        item.url = `https://127.0.0.1:${feedPort}/${encodeURIComponent(offered)}/${encodeURIComponent(archive)}`;
+      }
+      return response.end(JSON.stringify(release));
+    }
+    downloads[state] = (downloads[state] ?? 0) + 1;
+    const archive = readFileSync(join(newer, "updates", name));
+    if (state === "changed") archive[archive.length >> 1] ^= 1;
+    response.setHeader("content-length", archive.length);
+    if (state !== "cut") return response.end(archive);
+    response.write(archive.subarray(0, archive.length >> 1), () =>
+      response.destroy(),
+    );
+  },
+);
+/** Offer something that the older app must refuse, and look at the app then. */
+async function refused(state, version, reason) {
+  const before = log().length;
+  offered = state;
+  const said = () => log().slice(before);
+  await until(`the older app accepted: ${state}`, () =>
+    reason.test(
+      said()
+        .split("\n")
+        .find((line) => line.includes(`${version} not installed: `)) ?? "",
+    ),
+  );
+  offered = "nothing";
+  assert(downloads[state] > 0);
+  assert.equal(installedVersion(), from.version);
+  assert(await ready());
+  assert.deepEqual(await stored(), kept);
+  console.log(
+    `PASS refused an update (${state}) and kept the older app running`,
+  );
+}
 try {
   assert.equal(installedVersion(), from.version);
   assert(!(await ready()), "The update test needs an unused port");
@@ -121,18 +190,27 @@ try {
     stdio: "ignore",
   });
   await until("the older app was not ready", ready);
-  const { renameDocument } = await graphql(
-    'mutation{renameDocument(documentIdOrSlug:"powerhouse",name:"Travel log"){id name}}',
+  const { createEmptyDocument } = await graphql(
+    'mutation{createEmptyDocument(documentType:"powerhouse/workflow"){id}}',
   );
+  document = createEmptyDocument.id;
+  await graphql(
+    `mutation{renameDocument(documentIdOrSlug:"${document}",name:"Travel log"){id}}`,
+  );
+  kept = await stored();
+  assert.equal(kept.name, "Travel log");
 
-  offered = "changed";
-  await until("the changed archive was not refused", () =>
-    logged(`${to.version} not installed`),
+  const before = log().length;
+  offered = "older";
+  await until("the older version was not compared", () =>
+    log().slice(before).includes("up to date"),
   );
-  assert(downloads.changed > 0);
-  assert.equal(installedVersion(), from.version);
-  assert(await ready());
-  console.log("PASS refused a changed archive and kept the older app running");
+  assert.equal(downloads.older, undefined);
+  console.log("PASS ignored a feed with an older version");
+  await refused("changed", to.version, /signature/i);
+  await refused("other key", to.version, /key|signature/i);
+  await refused("relabelled", "9.0.0", /version/i);
+  await refused("cut", to.version, /body|request|connection|decod/i);
 
   offered = "original";
   await until("the update was not installed", () =>
@@ -146,12 +224,9 @@ try {
   assert.equal(downloads.original, 1);
   assert.equal(installedVersion(), to.version);
   execFileSync("codesign", ["--verify", "--strict", "--deep", app]);
-  const { document } = await graphql(
-    '{document(idOrSlug:"powerhouse"){document{id name}}}',
-  );
-  assert.deepEqual(document.document, renameDocument);
+  assert.deepEqual(await stored(), kept);
   console.log(
-    `PASS installed ${to.version} over ${from.version}, restarted and kept the documents`,
+    `PASS installed ${to.version} over ${from.version}, restarted and kept the document`,
   );
   execFileSync("/usr/bin/pkill", [
     "-TERM",
