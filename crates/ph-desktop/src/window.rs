@@ -214,6 +214,17 @@ fn origin(address: &str) -> Result<url::Origin> {
     Ok(url.origin())
 }
 
+/// Whether the window follows this address. WebKitGTK also asks about each
+/// download, without saying that it is one, and Connect exports from `blob:`.
+/// It refuses by itself to show a page from `data:`.
+fn stays(address: &str, site: &url::Origin) -> bool {
+    let inside = |address: &str| origin(address).is_ok_and(|o| o == *site);
+    let made_by_page = |address: &str| {
+        address.starts_with("data:") || address.strip_prefix("blob:").is_some_and(inside)
+    };
+    inside(address) || cfg!(target_os = "linux") && made_by_page(address)
+}
+
 impl WebWindow {
     // The WKWebView storage partition holds the encrypted signing key. A
     // private file holds its wrapping key. The origin, including the port,
@@ -374,7 +385,7 @@ impl Shell {
             .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
             .with_devtools(false)
             .with_bounds(bounds)
-            .with_navigation_handler(move |address| origin(&address).is_ok_and(|o| o == allowed))
+            .with_navigation_handler(move |address| stays(&address, &allowed))
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_download_started_handler(move |address, path| {
                 started.borrow_mut().start(address, path);

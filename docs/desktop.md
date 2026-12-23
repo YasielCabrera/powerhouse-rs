@@ -157,7 +157,7 @@ Sign-in opens the page of Renown in the browser, and the window continues when t
 
 ### Save a download
 
-Each download of the page opens the save dialog of the system, on macOS, Windows and Linux: an exported document, a folder as a ZIP, an attached file or any other link to a file. The dialog suggests the name that the page gives.
+Each download of the page opens the save dialog of the system, on macOS, Windows and Linux: an exported document, a folder as a ZIP, an attached file or any other link to a file. The dialog suggests the name that the page gives. The WebKitGTK of some Linux systems writes `_` for a space.
 
 - The browser engine writes the file to a private temporary folder first, and the dialog opens when the download is complete. The app shows one dialog at a time.
 - **Cancel** leaves no file.

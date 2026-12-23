@@ -227,6 +227,7 @@ try {
     }
     // Only a click opens the browser. The page itself cannot leave the window.
     location.href = "https://example.org/script";
+    location.href = "data:text/html,elsewhere";
     await pause(500);
     return { blocked, refused, keys: Object.keys(window.phDesktop), at: location.pathname };
     `,
@@ -279,8 +280,10 @@ try {
     // The attachment client revokes its address after the click.
     download("Blue Hill.dat", "attachment", true);
     await until(() => count("saved") === 3, "attachment");
+    link("data:text/csv,a%2Cb", (node) => (node.download = "Table.csv")).click();
+    await until(() => count("saved") === 4, "file in an address");
     link("/large.bin").click();
-    await until(() => count("saved") === 4, "large file");
+    await until(() => count("saved") === 5, "large file");
     link("/broken.bin").click();
     await until(() => count("message") === 1, "failure");
     return { picker: "showSaveFilePicker" in window };
@@ -292,18 +295,26 @@ try {
   assert.deepEqual(list(saved.events, "message"), [
     "The download of broken.bin failed",
   ]);
+  // The WebKitGTK of Ubuntu 26.04 suggests a name without spaces.
+  const plain = (name) =>
+    process.platform === "linux" ? name.replaceAll("_", " ") : name;
   const files = Object.fromEntries(
-    readdirSync(folder).map((name) => [name, readFileSync(join(folder, name))]),
+    readdirSync(folder).map((name) => [
+      plain(name),
+      readFileSync(join(folder, name)),
+    ]),
   );
   assert.deepEqual(Object.keys(files).sort(), [
     "Blue Hill.dat",
     "Notes.sprint.phd",
     "Research.zip",
+    "Table.csv",
     "large.bin",
   ]);
   assert.equal(files["Notes.sprint.phd"].toString(), "exported");
   assert.equal(files["Research.zip"].toString(), "folder");
   assert.equal(files["Blue Hill.dat"].toString(), "attachment");
+  assert.equal(files["Table.csv"].toString(), "a,b");
   assert(files["large.bin"].equals(large));
 
   const cancelled = await run(
