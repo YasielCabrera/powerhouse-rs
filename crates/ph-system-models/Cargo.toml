@@ -25,3 +25,8 @@ crate-type = ["cdylib"]
 name = "document_drive_model"
 path = "examples/document_drive_model.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "workflow_models"
+path = "examples/workflow_models.rs"
+crate-type = ["cdylib"]

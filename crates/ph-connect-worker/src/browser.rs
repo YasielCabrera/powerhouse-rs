@@ -66,6 +66,13 @@ fn registry(input: &str, document_drive: bool) -> Result<Registry> {
     {
         registry.register(ph_sdk::system_models::document_drive::model()?)?;
     }
+    // As for drives, a package can have its own model of the same type.
+    #[cfg(feature = "workflows")]
+    for model in ph_sdk::system_models::workflows()? {
+        if registry.latest(model.id()).is_none() {
+            registry.register(model)?;
+        }
+    }
     Ok(registry)
 }
 fn error(e: impl std::fmt::Display) -> JsValue {

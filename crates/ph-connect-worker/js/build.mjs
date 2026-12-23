@@ -7,6 +7,8 @@ import { resolve, join } from "node:path";
 const target = resolve("target");
 const out = join(target, "browser");
 const runtimeOnly = process.argv.includes("--runtime-only");
+// The worker of a site with the workflow screens has two more models.
+const workflows = process.argv.includes("--workflows");
 mkdirSync(out, { recursive: true });
 function run(prog, args) {
   execFileSync(prog, args, { stdio: "inherit" });
@@ -22,10 +24,11 @@ if (!process.argv.includes("--bundle-only")) {
     "--target",
     "wasm32-unknown-unknown",
     "--release",
+    ...(workflows ? ["--features", "workflows"] : []),
   ]);
   bindings(
     join(target, "wasm32-unknown-unknown/release/ph_connect_worker.wasm"),
-    out,
+    workflows ? join(out, "workflows") : out,
     "ph_connect_worker",
   );
   if (!runtimeOnly)
