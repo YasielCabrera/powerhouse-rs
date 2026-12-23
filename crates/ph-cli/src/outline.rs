@@ -29,7 +29,7 @@ const KINDS: [(&str, &str, &[&str]); 5] = [
 pub struct Options {
     /// The project, or a folder in it.
     #[arg(long, default_value = ".")]
-    project: PathBuf,
+    pub project: PathBuf,
 }
 
 impl Options {

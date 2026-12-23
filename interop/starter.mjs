@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -180,15 +181,24 @@ try {
     const ids = (models) => models.map(({ type, version }) => [type, version]);
     const checked = print("model", "check");
     assert.deepEqual(ids(checked.models), names);
+    assert.equal(checked.status, "ok");
     assert.deepEqual(
-      checked.cases.map((suite) => suite.status),
-      ["PASS", "PASS"],
+      checked.models.map(({ status, cases }) => [
+        status,
+        cases.map((one) => [one.file, one.status]),
+      ]),
+      [
+        ["ok", [["cases/note.json", "ok"]]],
+        ["ok", [["cases/sprint-report.json", "ok"]]],
+      ],
     );
+    assert.equal(existsSync(join(project, "dist/package")), false);
     assert.deepEqual(ids(print("model", "inspect")), names);
     const { model } = print("model", "inspect", "team-notes/note@1");
     assert.equal(model.documentType, "team-notes/note");
     // The second build replaces the package of the first one.
     const digest = print("build").digest;
+    assert.equal(checked.package.digest, digest);
     const readme = join(project, "dist/package/README.md");
     writeFileSync(readme, "Notes of the author");
     const built = print("build");
@@ -217,7 +227,36 @@ try {
     });
     writeFileSync(suite, text);
     assert.equal(wrong.status, 1);
-    assert.match(wrong.stderr, /note\.json/);
+    assert.match(wrong.stderr, /found 1 problem:\s+cases\/note\.json: /);
+    const report = JSON.parse(wrong.stdout);
+    assert.equal(report.status, "failed");
+    assert.deepEqual(
+      report.models.map((model) => model.status),
+      ["failed", "ok"],
+    );
+    // So does a model that the index does not name, and a build error.
+    const refused = (file, text, pattern) => {
+      const path = join(project, file);
+      const before = existsSync(path) && readFileSync(path, "utf8");
+      writeFileSync(path, text);
+      const result = spawnSync(exe("ph-rs"), ["model", "check"], {
+        cwd: project,
+        encoding: "utf8",
+        env,
+      });
+      if (before) writeFileSync(path, before);
+      else rmSync(path);
+      assert.equal(result.status, 1);
+      const { status, models, problems } = JSON.parse(result.stdout);
+      assert.equal(status, "failed");
+      assert.match(problems.join("\n"), pattern);
+      return models.length;
+    };
+    const source = readFileSync(join(project, "src/models/note.rs"), "utf8");
+    const draft = source.replace("team-notes/note", "team-notes/draft");
+    const left = /src\/models\/draft\.rs: .* team-notes\/draft\./;
+    assert.equal(refused("src/models/draft.rs", draft, left), 2);
+    assert.equal(refused("src/models/note.rs", "mistake", /build|compil/), 0);
     console.log("PASS ph-rs model check, model inspect and build in a project");
   }
   const { documentModels } = loadRustModels(readFileSync(guest));

@@ -47,7 +47,7 @@ An option that Rust does not have is an error.
 | `mcp` | Different | It connects to the running server of `--url` and starts none. See [MCP tools](operations.md#mcp-tools) |
 | `migrate` | Not applicable | The SDK crates in `Cargo.toml` decide the version of a project |
 | `model` | Different | Each command below compiles the models of a Rust project to WebAssembly first |
-| `model check` | Different | It loads the models as a host does, and runs the cases in `cases/`. It prints JSON without `--json`, and a wrong model is exit code 1 |
+| `model check` | Different | It is always the release check, so there is no `--release`. It also runs the cases in `cases/`, and builds and loads the package. It prints JSON without `--json`. A wrong model and a project that does not compile are both exit code 1. See [Check the models before a release](applications.md#check-the-models-before-a-release) |
 | `model inspect` | Different | With `TYPE` or `TYPE@VERSION` it prints the definition, also of an installed model. `--sdl` prints the GraphQL schema |
 | `switchboard` | Different | Also `reactor`. It serves the installed packages of the [settings](operations.md). The models of a Rust project are part of its own server, so use `ph-rs run switchboard` there |
 | `login` | Different | It opens the console page of `https://www.renown.id`, or of `--renown-url` or `PH_CONNECT_RENOWN_URL`. It keeps the credential in the data folder. `--no-browser` only prints the address |
