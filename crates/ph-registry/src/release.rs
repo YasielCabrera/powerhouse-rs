@@ -118,7 +118,29 @@ fn check_integrity(value: &str) -> Result<Integrity> {
     Ok(integrity)
 }
 
+/// The integrity that npm records for these bytes.
+pub fn integrity(bytes: &[u8]) -> String {
+    let options = IntegrityOpts::new().algorithm(Algorithm::Sha512);
+    options.chain(bytes).result().to_string()
+}
+
 impl Release {
+    /// A tarball on this computer, for this registry.
+    pub fn local(registry: &str, name: &str, version: &str, bytes: &[u8]) -> Result<Self> {
+        let registry = base_url(registry)?;
+        let release = Self {
+            format_version: 1,
+            tarball: registry.join("local.tgz")?,
+            registry,
+            kind: Kind::Package,
+            spec: format!("{name}@{version}"),
+            name: name.into(),
+            version: version.into(),
+            integrity: integrity(bytes),
+        };
+        release.validate()?;
+        Ok(release)
+    }
     pub fn validate(&self) -> Result<()> {
         let request = self.spec.parse::<Request>()?;
         ensure!(
@@ -214,11 +236,7 @@ impl Client {
                 // Piece detail supplies a URL but no SRI. Record the digest
                 // of the reviewed bytes and enforce it on every later pull.
                 let bytes = self.read(url.clone(), MAX_TARBALL).await?;
-                let integrity = IntegrityOpts::new()
-                    .algorithm(Algorithm::Sha512)
-                    .chain(bytes)
-                    .result();
-                (resolved.to_string(), url, integrity.to_string())
+                (resolved.to_string(), url, integrity(&bytes))
             }
         };
         let release = Release {

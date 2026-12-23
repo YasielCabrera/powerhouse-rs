@@ -2,7 +2,7 @@
 //! that the operator approved. A server never downloads code, so this command
 //! is the only way from a registry to a server. Nothing changes in the catalog
 //! until the package is complete.
-use crate::{assemble, npmrc, registry};
+use crate::{assemble, npm, npmrc, registry};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use ph_packages::{Binding, VerifiedPackage};
@@ -16,12 +16,9 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
 };
-use tokio::process::Command;
 use url::Url;
 use zeroize::Zeroizing;
 
-/// Holds the token for npm, which reads its name from the configuration.
-const TOKEN: &str = "PH_PACKAGE_ADD_TOKEN";
 const STAGING: &str = ".staging-";
 const CACHE: &str = "npm-cache";
 
@@ -80,7 +77,7 @@ impl Add {
         fs::create_dir_all(&packages)?;
         let _lock = exclusive(&packages)?;
 
-        let address = registry::address(self.registry.as_deref())?;
+        let address = registry::address(Path::new("."), self.registry.as_deref())?;
         let (client, token) = self.client(&address)?;
         let release = client.resolve(&self.package, Kind::Package).await?;
         eprintln!(
@@ -194,30 +191,15 @@ impl Add {
             project.join("package.json"),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
-        let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        // Packages of the same scope are usually in the same registry.
+        let scope = release.name.split_once('/');
+        let scope = scope.map(|(scope, _)| format!("{scope}:registry={}\n", release.registry));
+        let token = token.as_ref().map(|t| (&release.registry, t.as_str()));
         // The file of the project has a higher rank than the one of the user,
-        // so copy it. Its values can be secret, so only variables have them.
-        let mut settings = String::new();
-        for (index, (key, value)) in npmrc::entries(Path::new(".npmrc"))?.iter().enumerate() {
-            settings += &format!("{key}=${{{TOKEN}_{index}}}\n");
-            npm.env(format!("{TOKEN}_{index}"), value.as_str());
-        }
-        if let Some((scope, _)) = release.name.split_once('/') {
-            // Packages of the same scope are usually in the same registry.
-            settings += &format!("{scope}:registry={}\n", release.registry);
-        }
-        if token.is_some() {
-            let place = npmrc::scope(&release.registry);
-            settings += &format!("{place}:_authToken=${{{TOKEN}}}\n");
-        }
-        fs::write(project.join(".npmrc"), settings)?;
-        if let Some(token) = token {
-            npm.env(TOKEN, token.as_str());
-        }
+        // so npm must also read it here.
+        let own = [PathBuf::from(".npmrc")];
+        let mut npm = npm::command(project, &own, &scope.unwrap_or_default(), token)?;
         let status = npm
-            .current_dir(project)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
             // A dependency from Git can choose the program that fetches it.
             .env("npm_config_allow_git", "none")
             // The import installs the same files again from here.

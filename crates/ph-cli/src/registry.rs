@@ -113,8 +113,8 @@ enum Command {
     },
 }
 
-fn selected() -> Result<String> {
-    let path = Path::new("powerhouse.config.json");
+fn selected(project: &Path) -> Result<String> {
+    let path = &project.join("powerhouse.config.json");
     if !path.is_file() {
         return Ok(DEFAULT_URL.into());
     }
@@ -135,8 +135,8 @@ fn read_lock(path: &Path) -> Result<Release> {
 }
 
 /// The registry that the caller names, or the one of the project.
-pub fn address(named: Option<&str>) -> Result<String> {
-    named.map_or_else(selected, |url| Ok(url.to_owned()))
+pub fn address(project: &Path, named: Option<&str>) -> Result<String> {
+    named.map_or_else(|| selected(project), |url| Ok(url.to_owned()))
 }
 pub fn client(address: &str, assets: &[String]) -> Result<Client> {
     let mut client = Client::new(address)?;
@@ -148,7 +148,7 @@ pub fn client(address: &str, assets: &[String]) -> Result<Client> {
 
 impl Options {
     fn client(&self) -> Result<Client> {
-        let address = address(self.registry.as_deref())?;
+        let address = address(Path::new("."), self.registry.as_deref())?;
         let mut client = client(&address, &self.asset_base)?;
         if let Some(key) = &self.token_env {
             ensure!(

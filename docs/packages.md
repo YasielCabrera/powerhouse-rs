@@ -159,7 +159,7 @@ ph-rs package verify target/team-board/powerhouse.json
 npm pack ./target/team-board --pack-destination target
 ```
 
-`ph-rs package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. No registry upload occurs.
+`ph-rs package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. [`ph-rs publish`](#publish-a-package) uploads it.
 
 In the consuming npm project, install the archive with the declared runtime peers. The reference build uses `document-model@6.3.0-dev.30` and `zod@4.6.7`. Provide both model sources and upgrade manifests when building the Reactor.
 
@@ -175,6 +175,30 @@ const edit = BoardV2.actions.renameBoard({ title: "Release" });
 The package root also supplies `manifest` and `editors`. The `./document-models` entry exports individual `BoardV1` and `BoardV2` modules. Each named export has typed state and action creators. The [npm integration test](../interop/npm.mjs) packs the output, installs it offline, checks consumer types including intentional compile errors, calls the actual TypeScript package loader and exchanges a signed edit.
 
 Browser bundles include the guest bytes. They do not fetch an executable from a peer. The browser must permit WebAssembly compilation. Native consumers can use `--package target/team-board/powerhouse.json` directly. The Wasmi host uses per-call fuel and memory limits. Node and browser WebAssembly rely on trusted input and their host's resource controls.
+
+## Publish a package
+
+```sh
+ph-rs login
+ph-rs build
+ph-rs publish --registry https://registry.example.org --dry-run
+ph-rs publish --registry https://registry.example.org
+ph-rs registry --registry https://registry.example.org info @team/board
+```
+
+`publish` takes the package in `dist/package` of the project, or in a folder that you name. It compares each file with `powerhouse.json` and packs the package once. It checks the archive again, and npm uploads this archive. If a file changed after the build or after the check, nothing is published. No script of the package runs. The command publishes a package of `ph-rs build` or `ph-rs package export-npm`. For a TypeScript package, use the TypeScript CLI.
+
+- **The registry** is `--registry`, `PH_REGISTRY_URL`, or `packageRegistryUrl` in `powerhouse.config.json`.
+- **A prerelease** such as `1.3.0-dev.1` needs `--tag dev`, so that it does not become `latest`. On a terminal, the command proposes a tag.
+- **`--access public`** is for a scoped package on the public registry of npm. If your account there needs a one-time password, set `NPM_CONFIG_OTP` to the code.
+- **`--provenance`** needs a build system that npm supports, and `repository` in `Cargo.toml` or `package export-npm --repository`.
+- **A version** cannot have build metadata such as `+build.5`, because npm drops it.
+- **The token** comes from the variable that `--token-env` names, then from the account of `ph-rs login`, then from the npm configuration, for example after `npm login`. The command makes the token of an account for one registry, and it lasts five minutes. A registry that does not know Renown needs one of the other two. If you are signed in, name it with `--token-env`, or run `ph-rs logout` first.
+- **For npm itself**, `ph-rs registry-login` saves a token of the account in the `.npmrc` of your home folder. The token lasts 30 days, but not longer than the sign-in. Anybody who can read the file can use the token.
+
+`ph-rs unpublish @team/board@1.2.0` removes a version. A name without a version removes all of them. The command asks first, and `--yes` accepts this. An installed copy stays where it is.
+
+[Tests](../crates/ph-cli/tests/publish.rs) run these commands with a registry on the same computer.
 
 ## Mount a package with several roles
 

@@ -20,6 +20,7 @@ mod keyframes;
 mod mcp;
 mod names;
 mod notices;
+mod npm;
 mod npmrc;
 mod online;
 mod outline;
@@ -27,6 +28,7 @@ mod packages;
 mod processors;
 mod project;
 mod registry;
+mod release;
 mod scaffold;
 mod sdk;
 mod server_import;
@@ -165,6 +167,19 @@ enum Command {
     /// Add, verify and archive packages.
     #[command(subcommand)]
     Package(packages::Package),
+    /// Publish the package of `ph-rs build` to a registry.
+    ///
+    /// The command checks every file of the package, packs it once, and gives
+    /// exactly this tarball to npm. No lifecycle script runs.
+    #[command(args = uses(shared::IDENTITY))]
+    Publish(release::Publish),
+    /// Remove a version of a package, or all of them, from a registry.
+    #[command(args = uses(shared::IDENTITY))]
+    Unpublish(release::Unpublish),
+    /// Save a token of the signed-in account for a registry in the npm
+    /// configuration of the user, for npm itself.
+    #[command(args = uses(shared::IDENTITY))]
+    RegistryLogin(release::Login),
     /// Discover packages, pin npm releases and retrieve workflow pieces.
     Registry(registry::Options),
     /// Verify portable code-first behavior cases or serve the JSON Lines protocol.
@@ -670,6 +685,9 @@ async fn execute(options: Options) -> Result<()> {
         Command::Identity(command) => return print(&command.run(&config).await?),
         Command::Workflow(command) => return print(&command.run(&config).await?),
         Command::Login(login) => return print(&login.run(&config).await?),
+        Command::Publish(publish) => return print(&Box::pin(publish.run(&config)).await?),
+        Command::Unpublish(unpublish) => return print(&Box::pin(unpublish.run(&config)).await?),
+        Command::RegistryLogin(login) => return print(&login.run(&config)?),
         Command::Logout => return print(&identity::logout(&config)?),
         Command::AccessToken(token) => return token.print(&settings, true),
         Command::Switchboard {
