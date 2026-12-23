@@ -19,7 +19,7 @@ pub const PUSH: &str = "mutation Push($envelopes:[SyncEnvelopeInput!]!, $peerMan
 const MAX_BODY: usize = 128 * 1024 * 1024;
 type Credentials = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 mod discovery;
-pub use discovery::DriveInfo;
+pub use discovery::{DriveInfo, DriveLinkError};
 #[cfg(not(target_arch = "wasm32"))]
 mod subscription;
 #[cfg(not(target_arch = "wasm32"))]

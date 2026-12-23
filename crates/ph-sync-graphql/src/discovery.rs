@@ -13,6 +13,15 @@ pub struct DriveInfo {
     pub graphql_endpoint: String,
 }
 
+/// Why the answer behind a drive link is not usable.
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveLinkError {
+    #[error("expected a Reactor endpoint on the same origin as the drive link")]
+    OtherOrigin,
+    #[error("invalid drive metadata")]
+    Metadata,
+}
+
 impl Graphql {
     pub fn is_drive_link(value: &str) -> bool {
         let Ok(url) = Url::parse(value) else {
@@ -29,10 +38,17 @@ impl Graphql {
             "expected a /d/ drive link"
         );
         let (status, bytes) = self.fetch(None, 1024 * 1024).await?;
-        ensure!(status.is_success(), "Drive discovery HTTP {status}");
-        let info: DriveInfo = serde_json::from_slice(&bytes).context("invalid drive metadata")?;
-        ph_wire::validate_name(&info.id)?;
-        let url = Url::parse(&info.graphql_endpoint)?;
+        ensure!(
+            status.is_success(),
+            Refused {
+                status: status.as_u16(),
+                code: None,
+                text: format!("Drive discovery HTTP {status}"),
+            }
+        );
+        let info: DriveInfo = serde_json::from_slice(&bytes).context(DriveLinkError::Metadata)?;
+        ph_wire::validate_name(&info.id).context(DriveLinkError::Metadata)?;
+        let url = Url::parse(&info.graphql_endpoint).context(DriveLinkError::Metadata)?;
         ensure!(
             url.origin() == self.url.origin()
                 && url.username().is_empty()
@@ -40,7 +56,7 @@ impl Graphql {
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && url.path().trim_end_matches('/').ends_with("/graphql/r"),
-            "expected a Reactor endpoint on the same origin as the drive link"
+            DriveLinkError::OtherOrigin
         );
         Ok((
             Self {

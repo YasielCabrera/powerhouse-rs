@@ -14,6 +14,7 @@ ph-drive = { path = "../ph-drive" }
 ph-identity = { path = "../ph-identity" }
 ph-sdk = { path = "../ph-sdk" }
 ph-runtime = { path = "../ph-runtime" }
+ph-store = { path = "../ph-store" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

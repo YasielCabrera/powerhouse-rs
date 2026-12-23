@@ -23,6 +23,7 @@ anyhow.workspace = true
 ph-runtime = { path = "../ph-runtime" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
+ph-sync-graphql = { path = "../ph-sync-graphql" }
 ph-extensions = { path = "../ph-extensions" }
 ph-host = { path = "../ph-host" }
 ph-api = { path = "../ph-api" }

@@ -1,5 +1,6 @@
 use super::views::select;
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::ToolError;
+use anyhow::{Result, bail, ensure};
 use ph_sdk::{
     Registry,
     model::{Model, compact_type},
@@ -41,6 +42,24 @@ pub(crate) fn resolve<'a>(model: &'a Model, name: &str) -> Option<(&'a Value, &'
             .map(|op| (module, op))
     })
 }
+/// The newest version of a model, or an error that names the known types.
+pub(crate) fn latest<'a>(models: &'a Registry, name: &str) -> Result<&'a Model> {
+    if let Some(model) = models.latest(name) {
+        return Ok(model);
+    }
+    let known: std::collections::BTreeSet<_> = models.iter().map(Model::id).collect();
+    let known = known.into_iter().collect::<Vec<_>>().join(", ");
+    bail!(ToolError::not_found(format!(
+        "Unknown document type \"{name}\". Known types: {known}"
+    )))
+}
+pub(crate) fn action_types(model: &Model) -> Vec<&str> {
+    let own = entries(&model.specification()["modules"])
+        .flat_map(|m| entries(&m["operations"]))
+        .filter_map(|op| op["actionType"].as_str());
+    own.chain(["SET_NAME", "SET_PREFERRED_EDITOR", "UNDO", "REDO", "NOOP"])
+        .collect()
+}
 fn operation(model: &Model, name: &str) -> Result<Value> {
     if let Some((module, op)) = resolve(model, name) {
         let mut result =
@@ -62,14 +81,15 @@ fn operation(model: &Model, name: &str) -> Result<Value> {
         }
         Ok(result)
     } else {
-        bail!("unknown operation {name}")
+        bail!(ToolError::not_found(format!(
+            "Unknown operation \"{name}\". Known operations: {}",
+            action_types(model).join(", ")
+        )))
     }
 }
 
 pub(crate) fn describe(models: &Registry, args: &Value) -> Result<Value> {
-    let model = models
-        .latest(text(args, "type"))
-        .context("unknown document type")?;
+    let model = latest(models, text(args, "type"))?;
     let identity = &model.definition()["model"];
     let spec = model.specification();
     let mut result = json!({"type":model.id()});
@@ -109,7 +129,10 @@ pub(crate) fn describe(models: &Registry, args: &Value) -> Result<Value> {
         sliced = true;
     }
     if let Some(scope) = args["state"].as_str() {
-        ensure!(matches!(scope, "global" | "local"), "unknown scope");
+        ensure!(
+            matches!(scope, "global" | "local"),
+            ToolError::invalid("unknown scope")
+        );
         let body = &spec["state"][scope]["materialized"];
         result["state"] = json!({"scope":scope,"schema":text(body,"schema"),"initialValue":text(body,"initialValue")});
         sliced = true;

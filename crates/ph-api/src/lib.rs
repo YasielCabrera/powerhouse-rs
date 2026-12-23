@@ -38,7 +38,7 @@ pub use administration::{AuthGraph, SystemGraph};
 pub use anyhow::Result;
 pub use async_graphql::{Request, Response};
 pub use async_trait::async_trait;
-pub use drives::DriveGraph;
+pub use drives::{DriveGraph, is_drive};
 pub use engine::{
     Api, ApiBuilder, Consequence, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal,
     STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable,

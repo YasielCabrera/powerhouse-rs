@@ -362,6 +362,7 @@ export async function startServer(
       return handle.document();
     }
     return {
+      client: built.client,
       read,
       write,
       reactor,
