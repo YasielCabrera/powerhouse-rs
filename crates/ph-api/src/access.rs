@@ -8,6 +8,8 @@ use ph_store::Commit;
 use ph_sync::{Access, SyncManager};
 use ph_wire::Fault;
 use serde_json::json;
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{
     Arc, RwLock, RwLockWriteGuard,
     atomic::{AtomicU64, Ordering},
@@ -115,6 +117,12 @@ impl Permissions {
             Some(index) => index.check(id, |parents| decision(&auth, Some(parents))),
         }
     }
+    fn has_admins(&self) -> Result<bool> {
+        self.0
+            .read()
+            .map(|guard| !guard.admins().is_empty())
+            .map_err(|_| anyhow::anyhow!("authorization unavailable"))
+    }
     fn snapshot(&self) -> Result<Authorization> {
         self.0
             .read()
@@ -187,6 +195,14 @@ pub async fn edit_stored_permissions(
     Ok(())
 }
 
+/// Where a host records the account that claimed it.
+#[derive(Clone, Debug)]
+pub struct OwnerClaim {
+    pub file: PathBuf,
+    /// The address that the host listens on. A claim needs a loopback address.
+    pub bound: IpAddr,
+}
+
 /// Common state for request, subscription and attachment authorization.
 #[derive(Clone)]
 pub struct Host {
@@ -204,6 +220,9 @@ pub struct Host {
     /// Accept settings that open documents which the stored settings protect.
     /// Only an operator's explicit choice for this start may set it.
     pub confirm_open: bool,
+    /// The first verified caller becomes the administrator of a host that has
+    /// none. Only for a host that nobody else can reach before its owner.
+    pub owner_claim: Option<OwnerClaim>,
     pub shutdown: ph_sdk::CancellationToken,
     pub prefix: String,
     pub trust: crate::Trust,
@@ -247,6 +266,7 @@ impl Host {
             auth_exempt_paths: Default::default(),
             access_gate: None,
             confirm_open: false,
+            owner_claim: None,
             shutdown: ph_sdk::CancellationToken::new(),
             prefix: String::new(),
             trust: Default::default(),
@@ -362,6 +382,32 @@ impl Host {
             );
             ensure!(self.current(identity)?, Fault::UNAUTHENTICATED);
         }
+        if let Some(claim) = &self.owner_claim
+            && !self.permissions.has_admins()?
+        {
+            self.claim(claim, c).await?;
+        }
+        Ok(())
+    }
+    /// The record on disk comes first and is written at once, so an owner that
+    /// one request saw is still the owner after a crash.
+    async fn claim(&self, claim: &OwnerClaim, caller: &Claims) -> Result<()> {
+        let _lock = self.policy_lock.lock().await;
+        let mut next = self.permissions.snapshot()?;
+        let (record, caller) = (claim.clone(), caller.clone());
+        let (next, claimed) = tokio::task::spawn_blocking(move || {
+            let claimed = next.claim_local_owner(&record.file, record.bound, &caller)?;
+            Ok::<_, ph_identity::IdentityError>((next, claimed))
+        })
+        .await??;
+        if claimed {
+            tracing::warn!(
+                administrators = ?next.admins(),
+                "the first verified account is now the administrator of this server. {} records it",
+                claim.file.display()
+            );
+        }
+        self.permissions.edit()?.configure(&next);
         Ok(())
     }
     pub(crate) async fn admit_graphql(

@@ -1,15 +1,28 @@
 //! Async Renown authority adapter for native hosts. The endpoint is configured
 //! by the operator and never taken from a bearer or document.
 use crate::{
-    Claims, IdentityError, RenownSource, Result, TokenRules, switchboard_credentials_query,
-    verify_bearer, verify_issued_response, verify_renown_response,
+    Claims, IdentityError, RenownSource, Result, TokenRules, renown::active_credential,
+    switchboard_credentials_query, verify_bearer, verify_issued_response,
 };
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{Client, Response, StatusCode, Url, redirect::Policy};
 use serde_json::Value;
 use std::time::Duration;
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why there is no active credential now.
+pub(crate) struct Refusal {
+    pub error: IdentityError,
+    /// The authority itself said so. Otherwise it gave no usable answer.
+    pub decided: bool,
+}
+impl From<IdentityError> for Refusal {
+    fn from(error: IdentityError) -> Self {
+        let decided = matches!(error, IdentityError::NotAdmitted | IdentityError::Time);
+        Self { error, decided }
+    }
+}
 
 #[derive(Clone)]
 pub struct RenownClient {
@@ -59,7 +72,12 @@ impl RenownClient {
         })
     }
 
-    async fn request(&self, claims: &Claims, issued: bool) -> Result<Value> {
+    /// What this client asks, without a secret.
+    pub(crate) fn endpoint(&self) -> &str {
+        self.endpoint.as_str()
+    }
+
+    async fn request(&self, claims: &Claims, issued: bool) -> Result<(StatusCode, Value)> {
         let request = match self.source {
             RenownSource::Rest => {
                 crate::renown::renown_account(claims)?;
@@ -76,36 +94,51 @@ impl RenownClient {
                 .post(self.endpoint.clone())
                 .json(&switchboard_credentials_query(claims, issued)?),
         };
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|_| IdentityError::Unavailable)?;
-        // Renown's REST endpoint has no other answer for a credential that
-        // expired, was revoked or never existed. A login asks again instead,
-        // because its credential can still arrive.
-        if issued && self.source == RenownSource::Rest && response.status() == StatusCode::NOT_FOUND
-        {
+        let status = response.status();
+        let missing = self.source == RenownSource::Rest && status == StatusCode::NOT_FOUND;
+        if missing && issued {
             return Err(IdentityError::NotAdmitted);
         }
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|size| size > MAX_BODY_BYTES as u64)
-        {
+        if !status.is_success() && !missing {
             return Err(IdentityError::Unavailable);
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| IdentityError::Unavailable)?
+        Ok((status, read_json(response).await?))
+    }
+
+    /// The active credential of a binding, and the claims that it admits.
+    pub(crate) async fn check(
+        &self,
+        claims: &Claims,
+        now_seconds: i64,
+    ) -> Result<(Claims, Value), Refusal> {
+        if claims
+            .expires_at
+            .is_some_and(|expiry| expiry <= now_seconds)
         {
-            if chunk.len() > MAX_BODY_BYTES - bytes.len() {
-                return Err(IdentityError::Unavailable);
-            }
-            bytes.extend_from_slice(&chunk);
+            return Err(IdentityError::Time.into());
         }
-        serde_json::from_slice(&bytes).map_err(|_| IdentityError::Unavailable)
+        let (status, body) = self.request(claims, false).await?;
+        // Renown's REST endpoint has no other answer for a credential that
+        // expired, was revoked or never existed. The caller can ask again,
+        // because the credential of a login can still arrive. The page of a
+        // proxy is no JSON object and decides nothing.
+        let none =
+            self.source == RenownSource::Rest && body.is_object() && body["credential"].is_null();
+        let active = match status {
+            StatusCode::NOT_FOUND => Err(IdentityError::Unavailable),
+            _ => active_credential(self.source, claims, &body, now_seconds),
+        };
+        active.map_err(|error| {
+            let refusal = Refusal::from(error);
+            Refusal {
+                decided: refusal.decided || none,
+                ..refusal
+            }
+        })
     }
 
     /// Verify the signed bearer locally, then confirm the account grant with
@@ -123,21 +156,38 @@ impl RenownClient {
     /// Refresh authorization for a subscriber. An outage, malformed response,
     /// absent proof, revoked grant or expired bearer all withhold access.
     pub async fn recheck(&self, claims: &Claims, now_seconds: i64) -> Result<Claims> {
-        if claims
-            .expires_at
-            .is_some_and(|expiry| expiry <= now_seconds)
-        {
-            return Err(IdentityError::Time);
+        match self.check(claims, now_seconds).await {
+            Ok((accepted, _)) => Ok(accepted),
+            Err(refusal) => Err(refusal.error),
         }
-        let body = self.request(claims, false).await?;
-        verify_renown_response(self.source, claims, &body, now_seconds)
     }
 
     /// Check a previously v2-verified ordinary action against historical
     /// wallet proofs. Do not use this method to admit a transport session.
     pub async fn authorize_issued_action(&self, action: &Value) -> Result<Claims> {
         let candidate = Claims::ordinary(action)?;
-        let body = self.request(&candidate, true).await?;
+        let (_, body) = self.request(&candidate, true).await?;
         verify_issued_response(self.source, &candidate, &body)
     }
+}
+
+pub(crate) async fn read_json(mut response: Response) -> Result<Value> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_BODY_BYTES as u64)
+    {
+        return Err(IdentityError::Unavailable);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| IdentityError::Unavailable)?
+    {
+        if chunk.len() > MAX_BODY_BYTES - bytes.len() {
+            return Err(IdentityError::Unavailable);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| IdentityError::Unavailable)
 }

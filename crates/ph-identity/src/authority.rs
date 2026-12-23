@@ -1,13 +1,16 @@
 //! Verify live and historical Renown bindings independently. Remote cache
-//! entries are transient and never become local grants on disk.
+//! entries are transient and never become local grants on disk. Only a host
+//! that asks for it keeps confirmed credentials for an outage.
 use crate::{
-    Claims, IdentityError, RenownClient, Result, TokenRules, credentials::Binding, verify_bearer,
+    Claims, IdentityError, RenownClient, Result, TokenRules, credentials::Binding, http::Refusal,
+    offline::Keep, verify_bearer,
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -22,6 +25,7 @@ struct Inner {
     client: RenownClient,
     ttl: Duration,
     entries: Mutex<Cache>,
+    keep: OnceLock<Keep>,
 }
 
 #[derive(Default)]
@@ -85,7 +89,7 @@ impl RemoteGrant {
         // Different bearer expiries may share one wallet verification.
         subject.expires_at = None;
         let epoch = self.slot.version.load(Ordering::Acquire);
-        let result = self.issuer.client.recheck(&subject, now).await;
+        let checked = self.issuer.client.check(&subject, now).await;
         let mut answer = self
             .slot
             .answer
@@ -95,6 +99,9 @@ impl RemoteGrant {
         if self.slot.version.load(Ordering::Acquire) != epoch {
             return Err(IdentityError::NotAdmitted);
         }
+        // Under the lock of the answer, so that an invalidation comes either
+        // before this change of the kept credentials or after it.
+        let result = self.issuer.settle(&self.binding, checked, now);
         *answer = match &result {
             Ok(proof) => Some(Answer {
                 allowed: true,
@@ -112,13 +119,59 @@ impl RemoteGrant {
     }
 }
 
+impl Inner {
+    /// Keep what the authority confirmed and drop what it refused. Only while
+    /// it does not answer, a kept credential decides, until its own end.
+    fn settle(
+        &self,
+        binding: &Binding,
+        checked: Result<(Claims, Value), Refusal>,
+        now: i64,
+    ) -> Result<Claims> {
+        let keep = self.keep.get();
+        match checked {
+            Ok((claims, credential)) => {
+                if let Some(keep) = keep {
+                    keep.store(binding, &credential, now);
+                }
+                Ok(claims)
+            }
+            Err(refusal) => {
+                if refusal.decided {
+                    if let Some(keep) = keep {
+                        keep.remove(binding);
+                    }
+                } else if matches!(refusal.error, IdentityError::Unavailable)
+                    && let Some(claims) = keep.and_then(|keep| keep.find(binding, now))
+                {
+                    tracing::warn!(
+                        account = binding.address,
+                        "the Renown service does not answer, so a kept credential admits this account"
+                    );
+                    return Ok(claims);
+                }
+                Err(refusal.error)
+            }
+        }
+    }
+}
+
 impl Authority {
     pub fn new(client: RenownClient, ttl: Duration) -> Self {
         Self(Arc::new(Inner {
             client,
             ttl,
             entries: Mutex::default(),
+            keep: OnceLock::new(),
         }))
+    }
+    /// Keep confirmed credentials in this file and accept them while the
+    /// authority does not answer. The first call decides. Only for a private
+    /// host: during an outage it cannot learn about a revocation.
+    pub fn keep_offline(&self, path: &Path) -> Result<()> {
+        let keep = Keep::open(path, self.0.client.endpoint().to_owned())?;
+        let _ = self.0.keep.set(keep);
+        Ok(())
     }
     fn slot(&self, key: &Binding) -> Result<Arc<Slot>> {
         let mut index = self
@@ -185,6 +238,7 @@ impl Authority {
             .entries
             .lock()
             .map_err(|_| IdentityError::Unavailable)?;
+        let keep = self.0.keep.get();
         let mut affected = 0;
         for (binding, slot) in &index.entries {
             if binding.address.eq_ignore_ascii_case(address)
@@ -194,7 +248,15 @@ impl Authority {
                 let mut answer = slot.answer.lock().map_err(|_| IdentityError::Unavailable)?;
                 slot.version.fetch_add(1, Ordering::AcqRel);
                 affected += usize::from(answer.take().is_some());
+                // Before a new check of this binding can use it.
+                if let Some(keep) = keep {
+                    keep.remove(binding);
+                }
             }
+        }
+        // The rest has no slot, and gets none while the index is locked.
+        if let Some(keep) = keep {
+            keep.invalidate(address, chain_id, app);
         }
         Ok(affected)
     }

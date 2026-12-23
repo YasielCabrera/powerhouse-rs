@@ -478,7 +478,9 @@ impl Installation {
             workflows,
             ..
         } = self;
-        let settings = &config.authorization;
+        let data = &runtime.config.data_dir;
+        let owner = data.join("owner.json");
+        let settings = &config.authorization.with_owner(&owner)?;
         let reactor = runtime.reactor().clone();
         let mut host = Host::new(
             reactor.clone(),
@@ -487,6 +489,21 @@ impl Installation {
         );
         host.confirm_open = settings.confirm_open;
         host.authority = runtime.authority.clone();
+        host.owner_claim = settings.owner_claim.then_some(ph_api::OwnerClaim {
+            file: owner,
+            bound: config.server.host,
+        });
+        let kept = data.join("offline-credentials.json");
+        match &runtime.authority {
+            Some(authority) if settings.offline_credentials => authority
+                .keep_offline(&kept)
+                .with_context(|| format!("could not read {}", kept.display()))?,
+            // This server will not notice revocations for it any more.
+            _ if !runtime.config.memory && kept.exists() => {
+                ph_identity::LockedFile::acquire(&kept)?.remove()?
+            }
+            _ => {}
+        }
         host.sync = host
             .sync
             .with_purge_authorities(settings.purge_authorities.clone())?

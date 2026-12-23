@@ -231,6 +231,34 @@ Run `ph-rs --data-dir client token --audience team-server` for a short-lived Gra
 
 For a self-hosted development authority, set `node.renownDirectory` to an object such as `{"chainId":1,"accounts":["<wallet address>"]}`. Choose a concrete list of accounts allowed to enroll with wallet proofs. A remote Renown authority and this local mode are mutually exclusive. When requiring a caller for all other routes, an enrollment client without an existing credential needs the exact exemption `authorization.requireAuthenticatedCallerExemptPaths: ["/graphql/renown"]`. Issuance and revocation still require proof. Inspect [the directory](../crates/ph-identity/src/directory.rs) and [the SDK rehearsal](../interop/renown-directory.mjs) before deploying. Never use a development seed or example wallet for a live account.
 
+### Run a private server on your own computer
+
+Two settings of the `authorization` section help a server that only you can reach. **Both are off by default, and the server refuses to start with one of them unless it listens on a loopback address.**
+
+```json
+{
+  "node": { "renown": { "source": "rest", "url": "https://<your Renown service>" } },
+  "authorization": { "policy": "ADMIN_ONLY", "ownerClaim": true, "offlineCredentials": true }
+}
+```
+
+**`ownerClaim` makes the first verified account the administrator** of a server whose settings name none. Verified means that the sign-in check passed: the token is valid, and Renown or an earlier `identity grant` confirms its account. This can also be the account of another server that synchronizes with this one, so sign in yourself first.
+
+- The server writes the address to `owner.json` in the data directory before it answers the request, and reads it at each start. Later accounts do not change it.
+- A list in `authorization.admins` or `ADMINS` always wins. The file then has no effect and stays as it is.
+- To give the server to another account, stop it, delete `owner.json`, start it and sign in.
+- The policy must be `ADMIN_ONLY` or `DOCUMENT_PERMISSIONS`. `server.publicUrl`, `server.trustForwardedHeaders` and `allowedHosts` are refused, because others could then reach the server through a proxy before you do. **The server cannot see a proxy or a tunnel that you do not configure**, so do not put one in front of it before you signed in.
+- `workflows`, `privacy` and `server.inspectionAdmin` still need an administrator in the settings. With `workflowRuntime` alone, workflows run after the restart that follows the claim.
+
+**`offlineCredentials` keeps each credential that Renown confirms**, in `offline-credentials.json` in the data directory. While the service does not answer, the server accepts the kept credential of the same account, chain and app key. This also works after a restart. It needs a remote service in `node.renown` or the variables.
+
+- A kept credential ends at its own `expirationDate`, which is part of what the wallet signed. The default is 7 days after the sign-in with the TypeScript SDK, and 365 days with a wallet file of `ph-rs`. TypeScript also accepts it after that date.
+- When the service says that a credential is not active, the server deletes the kept copy at once, and a later outage does not bring it back. A server error, a timeout or the page of a proxy does not count as an answer.
+- **A revocation during an outage has no effect until the service answers again.** The last contact counts for each credential separately. The server asks again after `cacheTtlMs`, 60 seconds by default. To withdraw access without the service, for example after a key leaked, stop the server and delete the file.
+- If the file cannot be written, the server logs an error and deletes it, so that a revoked credential does not come back after a restart. If the file cannot be deleted either, the log asks you to do it.
+- With `node.requireCredentials`, a write also needs a proof for its signer. During an outage the server has it only for signers that it checked since its start and for those in `node.issuedCredentials`. Other writes fail with `TRUST_UNAVAILABLE` until the service answers. Reads work.
+- If you turn the setting off, the next start deletes the file. Another Renown address starts with an empty file.
+
 ### Which tokens a server accepts
 
 A client signs its own token with its app key and sends it in the `Authorization` header. Everybody who has the token can act as that user until it ends, so a server limits which tokens it takes.

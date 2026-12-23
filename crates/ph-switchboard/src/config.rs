@@ -425,6 +425,12 @@ pub struct Access {
     pub audience: Option<String>,
     /// The longest time that a token can still be valid.
     pub max_token_seconds: u32,
+    /// The first verified account becomes the administrator of a server that
+    /// has none. Only on a loopback address.
+    pub owner_claim: bool,
+    /// Keep credentials that Renown confirmed, and accept them until their own
+    /// end while it does not answer. Only on a loopback address.
+    pub offline_credentials: bool,
     /// Set by `--confirm-open` for one start. A settings file cannot hold it,
     /// because it would then also accept a later mistake.
     #[serde(skip)]
@@ -442,11 +448,28 @@ impl Default for Access {
             protected_by_default: true,
             audience: None,
             max_token_seconds: TokenRules::DEFAULT_MAX_SECONDS,
+            owner_claim: false,
+            offline_credentials: false,
             confirm_open: false,
         }
     }
 }
 impl Access {
+    /// With `owner_claim`, the owner of an earlier start is the administrator.
+    pub(crate) fn with_owner(&self, file: &Path) -> Result<Self> {
+        let mut settings = self.clone();
+        if self.owner_claim && self.admins.is_empty() {
+            let owner = ph_identity::local_owner(file)
+                .with_context(|| format!("could not read the owner in {}", file.display()))?;
+            if owner.is_none() {
+                tracing::warn!(
+                    "this server has no administrator. The first verified account becomes its administrator"
+                );
+            }
+            settings.admins.extend(owner);
+        }
+        Ok(settings)
+    }
     /// The permissions of a store without grants.
     pub fn permissions(&self) -> Authorization {
         Authorization::new(
@@ -813,9 +836,35 @@ impl Config {
         );
         if self.authorization.policy == AuthorizationPolicy::AdminOnly {
             ensure!(
-                !self.authorization.admins.is_empty(),
+                !self.authorization.admins.is_empty() || self.authorization.owner_claim,
                 "ADMIN_ONLY needs at least one administrator. Set ADMINS, authorization.admins or auth.admins in powerhouse.config.json"
             )
+        }
+        if self.authorization.owner_claim {
+            // These settings are for a proxy, and it can let anybody in.
+            let named = |mcp: &ph_mcp::Options| !mcp.allowed_hosts.is_empty();
+            let proxied = s.public_url.is_some()
+                || s.trust_forwarded_headers
+                || !s.allowed_hosts.is_empty()
+                || self.mcp.as_ref().is_some_and(named);
+            ensure!(
+                s.host.is_loopback() && !proxied,
+                "authorization.ownerClaim needs a loopback address, without server.publicUrl, server.trustForwardedHeaders and allowedHosts. The first stranger who signs in would own any other server. Set the administrators instead"
+            );
+            ensure!(
+                self.authorization.policy != AuthorizationPolicy::Open && !self.node.memory,
+                "authorization.ownerClaim needs the policy ADMIN_ONLY or DOCUMENT_PERMISSIONS, and a data directory that keeps the owner"
+            );
+        }
+        if self.authorization.offline_credentials {
+            ensure!(
+                s.host.is_loopback(),
+                "authorization.offlineCredentials needs a loopback address, because a server cannot learn about a revoked credential while Renown is away"
+            );
+            ensure!(
+                self.node.renown.is_some() && !self.node.memory,
+                "authorization.offlineCredentials needs a remote Renown service (PH_RENOWN_URL or node.renown) and a data directory. A server that hosts its own credentials needs no network to check them"
+            );
         }
         for id in &self.authorization.admins {
             ensure!(

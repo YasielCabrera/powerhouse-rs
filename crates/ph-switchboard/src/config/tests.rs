@@ -646,3 +646,69 @@ fn credential_sources_of_typescript_map_or_name_their_replacement() -> Result<()
     assert!(environment(&[("SKIP_CREDENTIAL_VERIFICATION", "false")]).is_ok());
     Ok(())
 }
+
+#[test]
+fn the_settings_of_a_private_server_need_a_loopback_address() -> Result<()> {
+    let service = json!({"source":"rest","url":"https://renown.example.test"});
+    let check = |change: Value| -> Result<()> {
+        let mut file = json!({
+            "node":{"renown":service},
+            "server":{"host":"127.0.0.1"},
+            "authorization":{"policy":"ADMIN_ONLY","ownerClaim":true,"offlineCredentials":true},
+        });
+        for (section, values) in change.as_object().unwrap() {
+            for (name, value) in values.as_object().unwrap() {
+                file[section][name] = value.clone();
+            }
+        }
+        let (config, _) = Folder::new(json!({})).load(Some(file), &[])?;
+        config.validate()
+    };
+    check(json!({}))?;
+    check(json!({"authorization":{"policy":"DOCUMENT_PERMISSIONS"}}))?;
+    let admins = json!([ADMIN]);
+    for (change, reason) in [
+        (
+            json!({"server":{"host":"0.0.0.0"},"authorization":{"offlineCredentials":false}}),
+            "ownerClaim needs a loopback",
+        ),
+        (
+            json!({"server":{"host":"0.0.0.0"},"authorization":{"ownerClaim":false,"admins":admins}}),
+            "offlineCredentials needs a loopback",
+        ),
+        (
+            json!({"server":{"publicUrl":"https://a.example.test"}}),
+            "ownerClaim needs a loopback",
+        ),
+        (
+            json!({"server":{"trustForwardedHeaders":true}}),
+            "ownerClaim needs a loopback",
+        ),
+        (
+            json!({"server":{"allowedHosts":["docs.example.test"]}}),
+            "ownerClaim needs a loopback",
+        ),
+        (
+            json!({"authorization":{"policy":"OPEN"}}),
+            "ownerClaim needs the policy",
+        ),
+        (
+            json!({"node":{"memory":true}}),
+            "ownerClaim needs the policy",
+        ),
+        (
+            json!({"node":{"renown":null}}),
+            "offlineCredentials needs a remote",
+        ),
+        // Neither setting is on by itself.
+        (
+            json!({"authorization":{"ownerClaim":false}}),
+            "ADMIN_ONLY needs at least one administrator",
+        ),
+    ] {
+        let error = format!("{:#}", check(change.clone()).unwrap_err());
+        assert!(error.contains(reason), "{change}: {error}");
+    }
+    assert!(!Access::default().owner_claim && !Access::default().offline_credentials);
+    Ok(())
+}
