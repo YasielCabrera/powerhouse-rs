@@ -254,6 +254,13 @@ async function until(check, label) {
     await wait(200);
   }
 }
+// Takes the lock that the worker of the copy holds, as if the worker ended.
+const endWorker = (page) =>
+  page.evaluate(async () => {
+    const { held } = await navigator.locks.query();
+    const { name } = held.find(({ name }) => name.startsWith("ph-copy:"));
+    await navigator.locks.request(name, { steal: true }, () => {});
+  });
 const rustSite = () =>
   start(
     new URL(origin).port,
@@ -499,10 +506,36 @@ async function declined() {
   assert.deepEqual(await names(), ["Handbook"]);
   await page.goto(origin + "/?copy-documents");
   await button(page, "Copy documents").click();
+  await said(page, "This version now has 1 document");
+  // The user reads the report before the page connects to the next worker.
+  await page.evaluate(() => (globalThis.stays = true));
+  await endWorker(page);
+  await wait(1000);
+  await said(page, "This version now has 1 document");
+  assert(await page.evaluate(() => globalThis.stays));
   await button(page, "Continue").click();
+  await page.waitForFunction(() => !globalThis.stays);
   await ready(page);
+  assert.equal(new URL(page.url()).search, "");
   assert.deepEqual((await names()).sort(), ["Archive", "Handbook"]);
   console.log("PASS started empty, then copied the documents from the address");
+
+  // Another tab keeps this worker, which lost its lock for good. So each
+  // reload finds it ended again.
+  const keeper = await tab();
+  await ready(keeper);
+  let visits = 0;
+  page.on("request", (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame())
+      visits++;
+  });
+  await page.goto(origin + "/?copy-documents");
+  await said(page, "You copied them before");
+  // The page can reload before the answer.
+  await endWorker(page).catch(() => {});
+  await page.getByText("reloads again and again").waitFor();
+  assert(visits <= 6, visits + " navigations");
+  console.log("PASS the copy screen stopped after a few reloads");
 
   // A visitor without an earlier store loads nothing of this.
   await browse("fresh");

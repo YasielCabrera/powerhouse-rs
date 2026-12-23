@@ -35,10 +35,24 @@ export class TypescriptStore {
     const state = await this.state();
     return (!state || state.status === "started") && (await this.exists());
   }
+  // The name of a lock that this worker holds until it ends.
+  alive() {
+    const name = "ph-copy:" + this.host.owner;
+    this.living ??= new Promise((held, failed) => {
+      navigator.locks
+        .request(name, () => {
+          held(name);
+          return new Promise(() => {});
+        })
+        .catch(failed);
+    });
+    return this.living;
+  }
   async call(method) {
     const { host } = this;
     if (method === "status")
       return {
+        alive: await this.alive(),
         exists: await this.exists(),
         offered: await this.offered(),
         state: await this.state(),

@@ -47,7 +47,7 @@ function clearStorage(router) {
 }
 
 // Connects the messages of the Rust worker to the page. `rejected` handles an
-// account that the site must verify.
+// account that the site must verify. Returns a reload that has a limit.
 export function guard(router, reload, rejected) {
   let requested = false;
   router.on("boot-error", ({ message, clear }) =>

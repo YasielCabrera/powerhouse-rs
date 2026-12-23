@@ -323,9 +323,10 @@ export async function buildClient({
                 export * from "@powerhousedao/reactor-browser/rpc";
                 ${profileNamespace ? 'import {rejected} from "../../ph-connect/js/signer.mjs";' : "const rejected=undefined;"}
                 export function connectReactorClient(router,hello,reload,...args){
-                  const client=connect(router,hello,guard(router,reload,rejected),...args);
+                  const limited=guard(router,reload,rejected);
+                  const client=connect(router,hello,limited,...args);
                   ${localAttachments ? "bindWorkerFiles(localAttachmentService(router));" : ""}
-                  ${typescriptStore ? "offerCopy(router);" : ""}
+                  ${typescriptStore ? "offerCopy(router,limited);" : ""}
                   return client;
                 }
               `,
