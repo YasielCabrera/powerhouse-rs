@@ -6,6 +6,38 @@ import { summaryQuery } from "../../../examples/field-notes/processor.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { download } from "../../ph-connect-worker/tests/launch.mjs";
 
+// The service worker stores every file of the site before it takes the page.
+// WebKit needs a minute for that when other tests use the same processors. If
+// it fails, the page does not try again before the next visit.
+async function controlled(page, errors) {
+  try {
+    await page.waitForFunction(
+      () => !!navigator.serviceWorker.controller,
+      undefined,
+      { timeout: 240000 },
+    );
+  } catch (cause) {
+    const found = await page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      const state = (worker) => worker?.state ?? null;
+      const stored = {};
+      for (const name of await caches.keys())
+        stored[name] = (await (await caches.open(name)).keys()).length;
+      return {
+        registered: !!registration,
+        installing: state(registration?.installing),
+        waiting: state(registration?.waiting),
+        active: state(registration?.active),
+        stored,
+      };
+    });
+    const details = JSON.stringify({ ...found, errors });
+    throw new Error("The service worker did not take the page: " + details, {
+      cause,
+    });
+  }
+}
+
 // No seed, injected document, registry patch or sync service. Create everything
 // from the official drive explorer as a user with a new profile would.
 export async function author({
@@ -18,6 +50,11 @@ export async function author({
   checkProcessor,
 }) {
   const page = await open();
+  const serviceWorkerErrors = [];
+  page.on("console", (message) => {
+    if (message.type() === "error" && /service\s?worker/i.test(message.text()))
+      serviceWorkerErrors.push(message.text());
+  });
   const button = (name) => page.getByRole("button", { name, exact: true });
   const textbox = (name) => page.getByRole("textbox", { name });
   const find = (name) => page.getByText(name, { exact: true }).first();
@@ -136,11 +173,7 @@ export async function author({
       remoteRequests++;
   });
   await page.getByLabel("Add a file").waitFor();
-  await page.waitForFunction(
-    () => !!navigator.serviceWorker.controller,
-    undefined,
-    { timeout: 90000 },
-  );
+  await controlled(page, serviceWorkerErrors);
   await page.reload();
   await page.getByLabel("Add a file").waitFor();
   await stop();

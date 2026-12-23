@@ -1,3 +1,5 @@
+const LEAVING_MS = 500;
+
 // WebKit's SharedWorker cannot round-trip an IndexedDB CryptoKey. A
 // same-origin dedicated worker can. Send a private channel directly between
 // the two workers. No signing bytes travel via the window or RPC transport.
@@ -23,8 +25,13 @@ export async function attachProfile({
         () => reject(new Error("Profile worker connection timed out")),
         timeout,
       );
-      worker.onerror = () =>
-        reject(new Error("Profile worker failed to start"));
+      // WebKit cancels the script when the user leaves the page, and reports
+      // that before `pagehide`. A page that leaves never runs this timer.
+      worker.onerror = (event) =>
+        setTimeout(() => {
+          const reason = event.message ? ": " + event.message : "";
+          reject(new Error("Profile worker failed to start" + reason));
+        }, LEAVING_MS);
       port.onmessage = ({ data }) =>
         data?.ok
           ? resolve()
