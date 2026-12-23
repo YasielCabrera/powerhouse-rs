@@ -34,6 +34,8 @@ pub struct Watched {
     /// The namespace and key of a row that another task changes just before the
     /// next commit that guards it.
     pub rival: Mutex<Option<(String, String)>>,
+    /// How many milliseconds the clock of the store is late.
+    pub late: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,7 @@ impl Watched {
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             page: AtomicU32::new(u32::MAX),
+            late: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             unreadable: AtomicU64::new(0),
             rival: Mutex::new(None),
@@ -195,6 +198,6 @@ impl Store for Watched {
         self.inner.restore(snapshot).await
     }
     async fn now_ms(&self) -> Result<u64> {
-        self.inner.now_ms().await
+        Ok(self.inner.now_ms().await? - self.late.load(SeqCst))
     }
 }
