@@ -13,6 +13,9 @@ use std::{
     sync::Arc,
 };
 
+/// How old the stored time of the last exchange can get in milliseconds.
+const QUIET_MS: i64 = 60_000;
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -100,9 +103,16 @@ pub struct Channel {
     /// `peer` when that announcement was older and thus ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) announced: Option<String>,
-    /// Last authenticated poll with mutually current manifests.
+    /// Last authenticated poll with mutually current manifests. The store of a
+    /// server can be up to `QUIET_MS` behind this process.
     #[serde(default)]
     pub last_exchange_at: Option<i64>,
+    /// The time of the last exchange in the store.
+    #[serde(skip)]
+    pub(crate) saved_exchange_at: Option<i64>,
+    /// Whether a scan met events. A later scan must not read them again.
+    #[serde(skip)]
+    pub(crate) scanned_events: bool,
     #[serde(default)]
     pub staged: usize,
     /// Parts of a received page that are stored and not yet processed.
@@ -283,6 +293,8 @@ impl Channel {
             peer_received_at: None,
             announced: None,
             last_exchange_at: None,
+            saved_exchange_at: None,
+            scanned_events: false,
             staged: 0,
             parts: 0,
             progress: Progress::default(),
@@ -334,6 +346,24 @@ impl Channel {
         self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         Ok(())
     }
+    /// The state without what each request of an idle peer moves.
+    pub(crate) fn lasting(&mut self) -> Value {
+        let mut state = self.state();
+        state["lastExchangeAt"] = Value::Null;
+        state["peerReceivedAt"] = Value::Null;
+        state["progress"]["scanned"] = Value::Null;
+        state
+    }
+    /// The stored state. The documents have their own record.
+    fn state(&mut self) -> Value {
+        let visible = std::mem::take(&mut self.visible);
+        let mut state = json!(self);
+        self.visible = visible;
+        if let Some(fields) = state.as_object_mut() {
+            fields.remove("visible");
+        }
+        state
+    }
     /// The peer has received more than this channel ever sent, because this
     /// store was replaced with an older or a new one. Send everything again,
     /// after the positions that the peer knows. It skips the operations that it
@@ -381,6 +411,7 @@ impl SyncManager {
             let mut channel: Option<Channel> = r.value.map(serde_json::from_value).transpose()?;
             if let Some(ch) = &mut channel {
                 ch.revision = r.revision;
+                ch.saved_exchange_at = ch.last_exchange_at;
                 ch.track_letters();
                 if !self.load_visible(ch).await? {
                     continue;
@@ -395,15 +426,9 @@ impl SyncManager {
     pub(crate) async fn save(&self, state: &mut Channel, mut batch: Commit) -> Result<()> {
         let key = state.storage_key();
         self.save_visible(state, &mut batch)?;
-        let visible = std::mem::take(&mut state.visible);
-        let mut value = json!(state);
-        state.visible = visible;
-        if let Some(state) = value.as_object_mut() {
-            state.remove("visible");
-        }
         batch
             .guard(STATE, &key, state.revision)
-            .put(STATE, &key, value);
+            .put(STATE, &key, state.state());
         let receipt = self.reactor.store().commit(batch).await?;
         if self.reactor.config().observer.is_some() {
             for letter in &state.dead_letters {
@@ -420,8 +445,29 @@ impl SyncManager {
             .last()
             .context("missing channel revision")?;
         state.set_changed = false;
+        state.saved_exchange_at = state.last_exchange_at;
+        state.scanned_events = false;
         self.remember(state);
         Ok(())
+    }
+    /// Save what a request of a peer changed since `before`. An idle peer asks
+    /// every second and moves only the times and the scanned position, so those
+    /// alone are stored once in a while. After a restart the channel scans the
+    /// same empty range again.
+    pub(crate) async fn save_request(
+        &self,
+        ch: &mut Channel,
+        before: Option<&Value>,
+    ) -> Result<()> {
+        let quiet = match (ch.saved_exchange_at, ch.last_exchange_at) {
+            (Some(saved), Some(last)) => (0..QUIET_MS).contains(&(last - saved)),
+            (saved, last) => saved == last,
+        };
+        if quiet && !ch.set_changed && !ch.scanned_events && before == Some(&ch.lasting()) {
+            self.remember(ch);
+            return Ok(());
+        }
+        self.save(ch, Commit::default()).await
     }
     pub async fn channels(&self) -> Result<Vec<Channel>> {
         let mut result = vec![];
@@ -437,6 +483,7 @@ impl SyncManager {
                 let mut channel: Channel = serde_json::from_value(entry.value)?;
                 after = Some(entry.key);
                 channel.revision = entry.revision;
+                channel.saved_exchange_at = channel.last_exchange_at;
                 channel.track_letters();
                 if self.load_visible(&mut channel).await? {
                     result.push(channel);

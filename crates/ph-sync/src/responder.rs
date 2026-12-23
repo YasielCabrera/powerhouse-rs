@@ -72,6 +72,7 @@ impl SyncManager {
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
         ensure!(self.access.read(subject, &requested.drive), hidden());
         let (revision, mut existing) = self.maybe(Role::Serve, &input.id).await?;
+        let before = existing.as_mut().map(Channel::lasting);
         if let Some(ch) = &mut existing {
             self.authorize(ch, subject)?;
             ensure!(
@@ -82,7 +83,7 @@ impl SyncManager {
         let mut channel = existing.unwrap_or(requested);
         channel.revision = revision;
         channel.negotiate(input.manifest)?;
-        self.save(&mut channel, Commit::default()).await?;
+        self.save_request(&mut channel, before.as_ref()).await?;
         self.resume_inbox(&mut channel).await?;
         Ok(Touched {
             success: true,
@@ -153,6 +154,7 @@ impl SyncManager {
             // announcement that was too old to replace the held one is current.
             return Ok(result);
         }
+        let before = channel.lasting();
         if input.outbox_latest > channel.progress.emitted {
             tracing::warn!(
                 channel = channel.name,
@@ -204,7 +206,7 @@ impl SyncManager {
             }
         }
         (result.envelopes, result.has_more) = self.outgoing(&mut channel).await?;
-        self.save(&mut channel, Commit::default()).await?;
+        self.save_request(&mut channel, Some(&before)).await?;
         Ok(result)
     }
 }
