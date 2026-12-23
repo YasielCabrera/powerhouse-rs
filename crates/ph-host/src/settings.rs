@@ -396,6 +396,8 @@ settings! {
 pub(crate) struct Member<R, C> {
     /// How messages name this member.
     pub label: String,
+    /// What it does. It selects the plugins.
+    pub verb: Verb,
     pub name: String,
     pub profile: Profile,
     pub runner: R,
@@ -407,8 +409,9 @@ where
     R: Default + for<'de> Deserialize<'de>,
     C: Default + for<'de> Deserialize<'de>,
 {
-    pub fn read(label: String, host: &Host) -> Result<Self> {
+    pub fn read(label: String, verb: Verb, host: &Host) -> Result<Self> {
         let member = Self {
+            verb,
             name: host.name.clone(),
             profile: parse(&label, "profile", &host.profile)?,
             runner: parse(&label, "runner", &host.runner)?,
@@ -430,7 +433,7 @@ where
         let Some(entries) = entries else {
             return Ok(vec![]);
         };
-        plugins::active(&json!(entries), "run").map_err(|error| {
+        plugins::active(&json!(entries), self.verb.name()).map_err(|error| {
             // The errors of serde can repeat a value.
             match error.downcast_ref::<serde_json::Error>() {
                 Some(cause) => explain(&self.label, "runner.plugins", &cause.to_string()),

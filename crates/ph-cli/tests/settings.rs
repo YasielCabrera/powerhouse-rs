@@ -773,6 +773,47 @@ fn the_error_about_workflows_leads_to_the_first_run() {
 }
 
 #[test]
+fn a_host_starts_with_the_verb_that_somebody_types() {
+    let folder = tempfile::tempdir().unwrap();
+    let host = export_with(folder.path(), |host| {
+        host["runner"]["defaultVerb"] = json!("dev");
+        host["runner"]["plugins"] = json!([
+            {"module": "@powerhousedao/switchboard/plugins/analytics", "verbs": ["serve"]},
+            {"module": "studio", "verbs": ["dev"]},
+        ]);
+    });
+    let project = ["--project-name", "team"];
+    let serve = ["--memory", "run", &host, "serve", "--port", "0"];
+    let server = Server::start(command(folder.path(), &[&serve[..], &project].concat()));
+    let ps = command(folder.path(), &[&["ps"], &project[..]].concat())
+        .output()
+        .unwrap();
+    let ps: Value = serde_json::from_slice(&ps.stdout).unwrap();
+    assert_eq!(ps["team-switchboard"]["record"]["verb"], "serve", "{ps}");
+    drop(server);
+
+    let check = |verb: &str| {
+        let args = ["--memory", "run", &host, verb, "--check"];
+        command(folder.path(), &args).output().unwrap()
+    };
+    let output = check("run");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("runner.defaultVerb has no effect"), "{text}");
+    for (verb, instead) in [("dev", "ph-rs dev"), ("migrate", "ph-rs import-server")] {
+        let output = check(verb);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success() && error.contains(instead),
+            "{error}"
+        );
+    }
+    let args = ["run", &host, "--format", "dmg"];
+    let output = command(folder.path(), &args).output().unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("verb build"), "{error}");
+}
+
+#[test]
 fn a_host_can_give_the_server_to_its_first_account() {
     let folder = tempfile::tempdir().unwrap();
     let check = |auth: Value, extra: &[&str]| {

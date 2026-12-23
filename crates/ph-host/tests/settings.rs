@@ -1,6 +1,6 @@
 //! A host file states what its author wants. Each setting works, is reported
 //! or stops the import.
-use ph_host::{Deployment, Export, Sources};
+use ph_host::{Deployment, Export, Sources, Verb};
 use serde_json::{Value, json};
 
 const SWITCHBOARD: &str = "@powerhousedao/ph-cli/runners/switchboard";
@@ -16,10 +16,13 @@ fn sources() -> Sources {
     }
 }
 fn deploy(host: Value, members: Value) -> Result<Deployment, String> {
+    start(host, members, Verb::Run)
+}
+fn start(host: Value, members: Value, verb: Verb) -> Result<Deployment, String> {
     let export = json!({"format": "ph-host-export", "version": 1, "name": "team",
         "project": {"name": "team", "root": "/project"}, "host": host, "members": members});
     Export::read(&serde_json::to_vec(&export).unwrap())
-        .and_then(|export| export.deploy(sources()))
+        .and_then(|export| export.deploy(Sources { verb, ..sources() }))
         .map_err(|error| format!("{error:#}"))
 }
 /// A host with one runner. `settings` adds to it by JSON pointer.
@@ -411,4 +414,94 @@ fn the_outputs_of_a_server_have_its_base_path() {
     assert_eq!(url, "${origin}/team/d/powerhouse");
     let url = &connect["renown"]["switchboardUrl"];
     assert_eq!(url, "${origin}/team/graphql");
+}
+
+/// The plugins of a server that need the approval of an operator.
+fn plugins(deployment: &Deployment) -> Vec<&str> {
+    let server = deployment.switchboard.as_ref().unwrap();
+    let plugins = server.host_plugins.as_ref().unwrap().iter();
+    plugins.map(|plugin| plugin.module.as_str()).collect()
+}
+
+#[test]
+fn a_plugin_for_another_verb_stays_off() {
+    let entries = json!([
+        "always",
+        {"module": "runs", "verbs": ["run"]},
+        {"module": "serves", "verbs": ["serve"]},
+        {"module": "studio", "verbs": ["dev"]},
+        {"module": "@powerhousedao/switchboard/plugins/analytics", "verbs": ["dev"]},
+        {"module": "@powerhousedao/switchboard/plugins/attachments", "verbs": ["serve"]},
+    ]);
+    let with = |default: Value, verb| {
+        let settings = [
+            ("runner.plugins", entries.clone()),
+            ("runner.defaultVerb", default),
+        ];
+        start(host(SWITCHBOARD, &settings), json!({}), verb).unwrap()
+    };
+    let services = |deployment: &Deployment| {
+        let server = deployment.switchboard.as_ref().unwrap();
+        (server.analytics, server.attachments)
+    };
+    let run = with(json!("run"), Verb::Run);
+    assert_eq!(plugins(&run), ["always", "runs"]);
+    assert_eq!(services(&run), (false, false));
+    let serve = with(json!("run"), Verb::Serve);
+    assert_eq!(plugins(&serve), ["always", "serves"]);
+    assert_eq!(services(&serve), (false, true));
+    // As in TypeScript, `run` stands for the default verb of the host.
+    assert_eq!(
+        plugins(&with(json!("serve"), Verb::Run)),
+        ["always", "serves"]
+    );
+    // Rust has no `dev`, so it starts as `run` and says so.
+    let dev = with(json!("dev"), Verb::Run);
+    assert_eq!(plugins(&dev), ["always", "runs"]);
+    let notice = |d: &Deployment| d.notices.iter().any(|n| n.contains("runner.defaultVerb"));
+    assert!(notice(&dev) && !notice(&with(json!("dev"), Verb::Serve)));
+}
+
+#[test]
+fn a_member_starts_with_its_own_default_verb() {
+    let entry = |verb: &str| json!([{"module": "serves", "verbs": ["serve"]}, {"module": "runs", "verbs": [verb]}]);
+    let member = [
+        ("runner.plugins", entry("run")),
+        ("runner.defaultVerb", json!("serve")),
+    ];
+    let members = json!({"switchboard": host(SWITCHBOARD, &member)});
+    // `ph init` writes this verb into hosts/vetra.
+    let root = |default: &str| {
+        json!({"name": "vetra", "runner": {"module": COMPOUND, "defaultVerb": default},
+            "children": {"api": {"host": "switchboard"}}})
+    };
+    let vetra = deploy(root("dev"), members.clone()).unwrap();
+    assert_eq!(plugins(&vetra), ["serves"]);
+    let notices = vetra.notices.join("\n");
+    assert!(
+        notices.contains("the host vetra: runner.defaultVerb has no effect here"),
+        "{notices}"
+    );
+    let quiet = deploy(root("serve"), members).unwrap();
+    assert!(!quiet.notices.join("\n").contains("defaultVerb"));
+}
+
+#[test]
+fn a_verb_that_rust_lacks_names_what_to_use() {
+    for verb in [Verb::Run, Verb::Serve, Verb::Build] {
+        assert_eq!(verb.name().parse::<Verb>().unwrap(), verb);
+    }
+    for (verb, instead) in [
+        ("dev", "ph-rs dev"),
+        ("preview", "`serve`"),
+        ("migrate", "ph-rs import-server"),
+        ("reset", "data folder"),
+        ("lint", "`run`, `serve` or `build`"),
+    ] {
+        let error = verb.parse::<Verb>().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("`{verb}`")) && error.contains(instead),
+            "{error}"
+        );
+    }
 }

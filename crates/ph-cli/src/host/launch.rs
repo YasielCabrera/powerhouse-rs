@@ -8,7 +8,8 @@ use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal};
 use std::net::{Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
 mod desktop;
-pub use desktop::{Build, Dev};
+use desktop::Package;
+pub use desktop::{Dev, PACKAGING};
 use desktop::{WindowLaunch, wait};
 
 #[derive(Args)]
@@ -49,6 +50,31 @@ impl Control {
                 .into_owned()
         };
         Ok(Records::new(&self.base()?, &name))
+    }
+}
+
+/// `ph-rs run HOST [VERB]`.
+#[derive(Args)]
+pub struct Launch {
+    #[command(flatten)]
+    run: Run,
+    /// `run` and `serve` start the host. `build` packages a desktop or Connect
+    /// host as an app to install.
+    #[arg(default_value = "run", hide_default_value = true)]
+    pub verb: Verb,
+    #[command(flatten)]
+    package: Package,
+}
+impl Launch {
+    /// The project whose settings a started host uses.
+    pub fn served(&self) -> Option<&Path> {
+        (self.verb != Verb::Build).then(|| self.run.project())
+    }
+    pub async fn start(&self, options: &crate::Options) -> Result<()> {
+        if self.verb == Verb::Build {
+            return crate::print(&self.package.build(&self.run, options)?);
+        }
+        self.run.start_mode(options, self.verb, None).await
     }
 }
 
@@ -99,7 +125,7 @@ impl Run {
     pub fn project(&self) -> &Path {
         &self.control.project
     }
-    fn load(&self) -> Result<(Export, Deployment, Hidden)> {
+    fn load(&self, verb: Verb) -> Result<(Export, Deployment, Hidden)> {
         let root = self.control.root()?;
         let host = self.host.as_deref().context("missing host")?;
         let export = if host.ends_with(".json") {
@@ -117,7 +143,7 @@ impl Run {
             variables: self.variables.clone(),
             outputs: self.outputs.clone(),
         };
-        let (deployment, hidden) = input.deploy(&export)?;
+        let (deployment, hidden) = input.deploy(&export, verb)?;
         Ok((export, deployment, hidden))
     }
 
@@ -187,17 +213,20 @@ impl Run {
         Ok((bundle, site))
     }
 
-    pub async fn start(&self, options: &crate::Options) -> Result<()> {
-        self.start_mode(options, None).await
-    }
-    async fn start_mode(&self, options: &crate::Options, dev: Option<&Dev>) -> Result<()> {
-        let (export, deployment, hidden) = self.load()?;
-        let launch = Box::pin(self.launch(options, dev, export, deployment, &hidden));
+    async fn start_mode(
+        &self,
+        options: &crate::Options,
+        verb: Verb,
+        dev: Option<&Dev>,
+    ) -> Result<()> {
+        let (export, deployment, hidden) = self.load(verb)?;
+        let launch = Box::pin(self.launch(options, verb, dev, export, deployment, &hidden));
         launch.await.map_err(|error| hidden.error(error))
     }
     async fn launch(
         &self,
         options: &crate::Options,
+        verb: Verb,
         dev: Option<&Dev>,
         export: Export,
         mut deployment: Deployment,
@@ -338,6 +367,7 @@ impl Run {
             };
             let session = Session {
                 export: &export,
+                verb,
                 base,
                 deployment: &deployment,
                 window: window.as_ref(),
@@ -369,7 +399,7 @@ impl Run {
         let server = ph_api::serve_router(router, address).await?;
         let origin = format!("http://{}", server.address);
         let result=async {
-            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin,&home)),window.is_some())?;
+            let record=lease.publish_host(&export,None,Some(&connect_outputs(&origin,&home)),verb,window.is_some())?;
             ready(json!({"url":origin,"record":hidden.json(&json!(record)),"connect":inventory,"notices":hidden.json(&json!(deployment.notices))}))?;
             wait(lease,&format!("{origin}{home}"),window.as_ref(),None,shutdown_signal()).await
         }.await;
@@ -389,6 +419,7 @@ fn ready(data: Value) -> Result<()> {
 }
 struct Session<'a> {
     export: &'a Export,
+    verb: Verb,
     base: Option<String>,
     deployment: &'a Deployment,
     window: Option<&'a WindowLaunch>,
@@ -407,7 +438,13 @@ impl Session<'_> {
         let base = self.base.as_deref();
         let browser = base.map(|base| connect_outputs(&origin, base));
         let window = self.window.is_some();
-        let record = lease.publish_host(self.export, Some(&outputs), browser.as_ref(), window)?;
+        let record = lease.publish_host(
+            self.export,
+            Some(&outputs),
+            browser.as_ref(),
+            self.verb,
+            window,
+        )?;
         ready(
             json!({"url":origin,"record":self.hidden.json(&json!(record)),"status":self.hidden.json(&server.app.status()),"notices":self.hidden.json(&json!(self.deployment.notices))}),
         )?;

@@ -5,6 +5,7 @@ use clap::{
     Arg, ArgMatches, Args, Command, CommandFactory, FromArgMatches, error::ErrorKind,
     parser::ValueSource,
 };
+use ph_host::Verb;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 #[derive(Args)]
@@ -138,6 +139,28 @@ impl Options {
             command = command.find_subcommand_mut(name).expect("a parsed command");
             found = next;
         }
+        // `package run` has no verb.
+        if command.get_arguments().any(|arg| arg.get_id() == "verb") {
+            let packages = found.get_one::<Verb>("verb") == Some(&Verb::Build);
+            let mut misplaced = None;
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                let typed = found.value_source(id) == Some(ValueSource::CommandLine);
+                if typed && !packages && arg.get_help_heading() == Some(crate::host::PACKAGING) {
+                    misplaced = misplaced.or(arg.get_long().map(str::to_owned));
+                }
+                let installs = INSTALLER.iter().any(|names| names.contains(&id));
+                if packages && given.contains_key(id) && !installs {
+                    unused.push(arg.clone());
+                }
+            }
+            if let Some(option) = misplaced {
+                let message = format!(
+                    "'--{option}' needs the verb build, as in `ph-rs run HOST build --{option}`"
+                );
+                return Err(command.error(ErrorKind::ArgumentConflict, message));
+            }
+        }
         if let Some(option) = unused.first().and_then(Arg::get_long) {
             let name = command.get_bin_name().unwrap_or_default();
             let message = format!("'{name}' does not use the option '--{option}'");
@@ -200,8 +223,9 @@ mod tests {
             ("----p-------", "host import x.json -o out"),
             ("----p-------", "connect build app -o x.zip"),
             ("----p---n---", "bundle"),
-            ("----p---n---", "build host"),
+            ("----p---n---", "run host build"),
             ("--dmpgheno--", "run host"),
+            ("--dmpgheno--", "run host serve"),
             ("--dmpgheno--", "dev host"),
             ("csdmpgheno--", "serve"),
             ("csd---------", "identity status"),
