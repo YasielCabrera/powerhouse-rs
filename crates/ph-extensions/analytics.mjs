@@ -1,45 +1,106 @@
 // IAnalyticsStore values keep their AnalyticsPath and Luxon instances in
 // the guest. Only the serializable representation crosses the Rust API.
-export function analyticsAdapter(resource) {
-  const listeners = new Set();
-  function asPath(value) {
-    return value?.toString().replace(/\/+$/, "");
+function asPath(value) {
+  return value?.toString().replace(/\/+$/, "");
+}
+const segments = (path) =>
+  path
+    .toString("/")
+    .split("/")
+    .filter((part) => part);
+
+/**
+ * The listeners of one process, with the rules of TypeScript: a listener gets
+ * the changes of its path and of all paths below it, and `*` is any segment.
+ */
+export class AnalyticsListeners {
+  #paths = new Map();
+  #watch;
+  #run;
+  /**
+   * `watch(path, on)` learns the first and the last listener of a path, and
+   * `run(work)` calls each listener.
+   */
+  constructor({ watch, run = (work) => work() } = {}) {
+    this.#watch = watch;
+    this.#run = run;
   }
-  function notifySources(sources) {
-    for (const { source, callback } of listeners) {
-      for (const changed of sources) {
-        if (
-          asPath(changed) === source ||
-          asPath(changed)?.startsWith(source + "/")
+  subscribe(source, callback) {
+    const parts = segments(source);
+    const path = "/" + parts.join("/");
+    let entry = this.#paths.get(path);
+    if (!entry) {
+      entry = { path, parts, callbacks: new Set() };
+      this.#paths.set(path, entry);
+      this.#watch?.(path, true);
+    }
+    entry.callbacks.add(callback);
+    return () => {
+      entry.callbacks.delete(callback);
+      if (entry.callbacks.size || this.#paths.get(path) !== entry) return;
+      this.#paths.delete(path);
+      this.#watch?.(path, false);
+    };
+  }
+  /** Call every listener, also after one of them failed. Get the errors. */
+  notify(sources) {
+    const errors = [];
+    for (const source of sources) {
+      const changed = segments(source);
+      const exact = [];
+      const wildcard = [];
+      for (const { path, parts, callbacks } of this.#paths.values()) {
+        const start = changed.slice(0, parts.length);
+        if (path === "/" + start.join("/")) {
+          if (parts.length || !changed.length) exact.push({ parts, callbacks });
+        } else if (
+          parts.length <= changed.length &&
+          parts.every(
+            (part, i) =>
+              part === "*" || part.startsWith("*:") || part === changed[i],
+          )
         )
-          callback(changed);
+          wildcard.push({ callbacks });
+      }
+      exact.sort((a, b) => a.parts.length - b.parts.length);
+      for (const { callbacks } of [...exact, ...wildcard]) {
+        for (const callback of callbacks) {
+          try {
+            this.#run(() => callback(source));
+          } catch (error) {
+            errors.push(error);
+          }
+        }
       }
     }
+    return errors;
+  }
+}
+
+/** `origin` names this process, so that the host does not notify it, too. */
+export function analyticsAdapter(
+  resource,
+  listeners = new AnalyticsListeners(),
+  origin,
+) {
+  async function notifySources(sources) {
+    const errors = listeners.notify(sources);
+    if (!errors.length) return;
+    const { NotificationError } =
+      await import("@powerhousedao/analytics-engine-core");
+    throw new NotificationError(errors);
   }
   const analyticsStore = Object.freeze({
     async addSeriesValues(inputs) {
-      await resource(
-        "analytics",
-        "add",
-        inputs.map((v) => {
-          const meta = v.dimensionMetadata ?? {};
+      await resource("analytics", "add", {
+        origin,
+        rows: inputs.map((v) => {
+          const meta = v.dimensionMetadata;
           const dimensions = Object.fromEntries(
-            Object.entries(v.dimensions ?? {}).map(([key, entry]) => {
-              const path = asPath(entry);
-              return [
-                key,
-                {
-                  ...(asPath(meta.path) === path
-                    ? {
-                        label: meta.label ?? "",
-                        description: meta.description ?? "",
-                        icon: meta.icon ?? "",
-                      }
-                    : {}),
-                  path,
-                },
-              ];
-            }),
+            Object.entries(v.dimensions ?? {}).map(([key, entry]) => [
+              key,
+              { path: asPath(entry) },
+            ]),
           );
           const fn = v.fn ?? "Single";
           return {
@@ -57,17 +118,28 @@ export function analyticsAdapter(resource) {
                   : fn,
             params: v.params ?? null,
             dimensions,
+            // It names a path, which any row can have.
+            label: meta?.path && {
+              path: asPath(meta.path),
+              label: meta.label ?? "",
+              description: meta.description ?? "",
+              icon: meta.icon ?? "",
+            },
           };
         }),
-      );
-      notifySources(inputs.map((v) => v.source));
+      });
+      await notifySources(inputs.map((v) => v.source));
     },
     addSeriesValue(input) {
       return analyticsStore.addSeriesValues([input]);
     },
-    async clearSeriesBySource(source) {
-      const count = await resource("analytics", "clear", asPath(source));
-      notifySources([source]);
+    async clearSeriesBySource(source, cleanUpDimensions = false) {
+      const count = await resource("analytics", "clear", {
+        origin,
+        source: asPath(source),
+        cleanUpDimensions,
+      });
+      await notifySources([source]);
       return count;
     },
     clearEmptyAnalyticsDimensions: () =>
@@ -102,11 +174,8 @@ export function analyticsAdapter(resource) {
         ),
       }));
     },
-    subscribeToSource(source, callback) {
-      const record = { source: asPath(source), callback };
-      listeners.add(record);
-      return () => listeners.delete(record);
-    },
+    subscribeToSource: (source, callback) =>
+      listeners.subscribe(source, callback),
   });
 
   return analyticsStore;

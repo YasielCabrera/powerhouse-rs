@@ -27,14 +27,30 @@ async function count(store: any, source: string) {
 const actions: Record<string, (store: any, input: string) => unknown> = {
   add: (store, input) => store.addSeriesValue(row(input)),
   count,
+  /** Write down each change, and what the listener can read then. */
+  watch(store, input) {
+    const read = async (changed: AnalyticsPath) => {
+      const source = changed.toString();
+      // It works for longer than the request of the writer.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const rows = await count(store, source);
+      note({ watched: input, source, rows });
+    };
+    store.subscribeToSource(path(input), (changed: AnalyticsPath) => {
+      void read(changed);
+    });
+  },
 };
+const note = (entry: object) =>
+  appendFileSync(process.env.PROBE_JOURNAL!, JSON.stringify(entry) + "\n");
 export class Board extends BaseSubgraph {
   name: string;
   typeDefs: BaseSubgraph["typeDefs"];
   resolvers: BaseSubgraph["resolvers"];
   constructor(args: any) {
     super(args);
-    const { name, prefix } = args.options;
+    const { name, prefix, config } = args.options;
+    if (config.notes) actions.watch!(args.analyticsStore, "documents");
     this.name = name;
     const field = `${prefix}(action: String!, input: String!): String!`;
     this.typeDefs = parse(`type Query { ${field} } type Mutation { ${field} }`);
@@ -62,10 +78,15 @@ export async function processorFactory({ analyticsStore }: any) {
           await analyticsStore.clearSeriesBySource(path(source));
           await analyticsStore.addSeriesValue(row(source));
           const rows = await count(analyticsStore, source);
-          const line = JSON.stringify({ source, rows });
-          appendFileSync(process.env.PROBE_JOURNAL!, line + "\n");
+          note({ source, rows });
         },
       },
     },
   ];
+}
+
+/** Has no processor of its own, and watches the rows of the other one. */
+export async function watcherFactory({ analyticsStore }: any) {
+  actions.watch!(analyticsStore, "documents");
+  return () => [];
 }

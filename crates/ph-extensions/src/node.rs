@@ -1,3 +1,4 @@
+mod changes;
 mod connection;
 pub(crate) use connection::forward;
 mod http;
@@ -251,12 +252,13 @@ impl Connection {
         stdin.write_all(source.as_bytes()).await?;
         let stdout = child.stdout.take().context("extension output")?;
         let session = Self::spawn(entry, options, child, stdin, stdout);
-        // The setup of a processor reads like its deliveries. Everything else
-        // starts without rights and gets the context of each caller.
-        let setup = host.map(|h| match entry.kind() {
-            "processor" => h.processor_context(),
-            _ => h.request(Default::default()),
-        });
+        // A piece has no analytics, and it must be idle between its calls.
+        if let Some(host) = host.filter(|_| entry.kind() != "piece") {
+            let context = setup_context(host, entry.kind());
+            session.serve_background(context, entry.kind() != "processor");
+            changes::forward(&session, host, options.timeout);
+        }
+        let setup = host.map(|h| setup_context(h, entry.kind()));
         let description = session
             .exchange(
                 json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,
@@ -269,6 +271,14 @@ impl Connection {
             )
             .await?;
         Ok((session, description))
+    }
+}
+/// The setup of a processor reads like its deliveries. Everything else starts
+/// without rights and gets the context of each caller.
+fn setup_context(host: &ph_api::Host, kind: &str) -> RequestContext {
+    match kind {
+        "processor" => host.processor_context(),
+        _ => host.request(Default::default()),
     }
 }
 struct Worker {

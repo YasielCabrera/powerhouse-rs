@@ -65,11 +65,11 @@ async fn sources_labels_and_unused_paths() -> Result<()> {
     }
     analytics.add_series_values(&rows).await?;
     same_answers(&analytics, &rows).await?;
-    assert_eq!(call("clear", json!("a/b")).await?, 4);
-    assert_eq!(call("clear", json!("a/b")).await?, 0);
+    assert_eq!(call("clear", json!({"source": "a/b"})).await?, 4);
+    assert_eq!(call("clear", json!({"source": "a/b"})).await?, 0);
     rows.retain(|row| !row.source.starts_with("a/b"));
     same_answers(&analytics, &rows).await?;
-    assert_eq!(call("clear", json!("a")).await?, 2);
+    assert_eq!(call("clear", json!({"source": "a"})).await?, 2);
     rows.retain(|row| row.source != "a");
     same_answers(&analytics, &rows).await?;
 
@@ -104,6 +104,10 @@ async fn sources_labels_and_unused_paths() -> Result<()> {
         (paths().await?, call("clearEmpty", json!(null)).await?),
         (1, json!(0))
     );
+    // Both at once count together.
+    let clear = json!({"source": "later", "cleanUpDimensions": true});
+    assert_eq!(call("clear", clear).await?, 2);
+    assert_eq!(paths().await?, 0);
     Ok(())
 }
 

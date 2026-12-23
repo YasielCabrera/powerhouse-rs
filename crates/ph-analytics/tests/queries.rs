@@ -107,7 +107,7 @@ async fn sources_reopen_and_authorize_graphql() -> Result<()> {
         );
         left?;
         right?;
-        assert_eq!(events.recv().await?, "plan/1");
+        assert_eq!(events.recv().await?.source, "plan/1");
     }
     let r = Reactor::builder(ph_examples::registry()?)
         .store(Arc::new(SqliteStore::open(&file).await?))
@@ -124,7 +124,7 @@ async fn sources_reopen_and_authorize_graphql() -> Result<()> {
         assert_eq!(data["analytics"]["series"][0]["rows"][0]["value"], 6.);
         assert_eq!(
             data["analytics"]["dimensions"][0]["values"][0]["path"],
-            "dev/backend"
+            "dev/backend/"
         );
     }
     let closed = Host::new(

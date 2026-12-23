@@ -12,7 +12,7 @@ mod sources;
 
 pub use calendar::{Calendar, Granularity, Instant, parse};
 pub use query::{Operator, combine, multi_currency, query};
-pub use sources::Analytics;
+pub use sources::{Analytics, SourceChange};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

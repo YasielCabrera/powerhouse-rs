@@ -125,7 +125,31 @@ function resource(name, method, input) {
   return call("resource", { name, method, input });
 }
 
-const analyticsStore = analyticsAdapter(resource);
+const analyticsOrigin = crypto.randomUUID();
+const listenerFailed = (error) =>
+  console.error("A listener of analytics failed:", error);
+const analyticsListeners = new AnalyticsListeners({
+  watch: (path, on) =>
+    send({ id: 0, method: "watch", path, on, origin: analyticsOrigin }),
+  // Nobody waits for a listener, and it can work for longer than any request.
+  run(work) {
+    const scope = background.access ? background : local.getStore();
+    const result = local.run(scope, work);
+    if (typeof result?.then === "function") result.then(null, listenerFailed);
+  },
+});
+const analyticsStore = analyticsAdapter(
+  resource,
+  analyticsListeners,
+  analyticsOrigin,
+);
+/** Another process changed these sources. */
+async function analyticsChanged(sources) {
+  const { AnalyticsPath } =
+    await import("@powerhousedao/analytics-engine-core");
+  const changed = sources.map((source) => AnalyticsPath.fromString(source));
+  analyticsListeners.notify(changed).forEach(listenerFailed);
+}
 
 async function createAttachments() {
   const { createAttachmentClient, AttachmentAlreadyExists } =

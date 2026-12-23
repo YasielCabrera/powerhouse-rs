@@ -1,16 +1,24 @@
 //! Request-scoped IAnalyticsStore adapter. Source writes go through the same
 //! compare-and-swap updates as native processors. Dimensions live with series.
 use crate::sources::Access;
-use crate::{Analytics, Series, parse, path, rows::Need};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    Analytics, Dimension, Series, parse, path,
+    rows::{Need, has_text},
+};
+use anyhow::{Result, bail, ensure};
 #[cfg(not(target_arch = "wasm32"))]
 use async_trait::async_trait;
-#[cfg(not(target_arch = "wasm32"))]
-use ph_api::{PackageService, RequestContext};
 use ph_sdk::Fault;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    crate::SourceChange,
+    futures::stream::{self, BoxStream, StreamExt},
+    ph_api::{Change, PackageService, RequestContext},
+    tokio::sync::broadcast::error::RecvError,
+};
 #[derive(Deserialize)]
 struct Query {
     metrics: Vec<String>,
@@ -18,6 +26,27 @@ struct Query {
     currency: Option<String>,
     #[serde(default)]
     select: BTreeMap<String, Vec<String>>,
+}
+#[derive(Deserialize)]
+struct Add {
+    /// The process that calls, which tells its own listeners about it.
+    origin: Option<String>,
+    rows: Vec<AddedRow>,
+}
+#[derive(Deserialize)]
+struct AddedRow {
+    #[serde(flatten)]
+    series: Series,
+    /// The texts of a path, which can be one that this row does not have.
+    label: Option<Dimension>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Clear {
+    origin: Option<String>,
+    source: String,
+    #[serde(default)]
+    clean_up_dimensions: bool,
 }
 impl Analytics {
     #[cfg(not(target_arch = "wasm32"))]
@@ -27,9 +56,19 @@ impl Analytics {
     async fn dimensions_for(&self, ctx: Access<'_>) -> Result<Value> {
         let mut groups = BTreeMap::<String, Vec<Value>>::new();
         for (name, value) in self.paths(ctx).await? {
-            if !matches!(value.path.as_str(), "" | "/") {
-                groups.entry(name).or_default().push(json!(value));
+            if matches!(value.path.as_str(), "" | "/") {
+                continue;
             }
+            // TypeScript stores each path with a slash at the end. All texts
+            // of a path are null until one of them is set.
+            let known = has_text(&value);
+            let text = |text: String| known.then_some(text);
+            groups.entry(name).or_default().push(json!({
+                "path": value.path + "/",
+                "label": text(value.label),
+                "description": text(value.description),
+                "icon": text(value.icon),
+            }));
         }
         let groups = groups.into_iter();
         Ok(groups
@@ -88,6 +127,20 @@ impl PackageService for Analytics {
         self.action(Access::Request(ctx), method, input, write)
             .await
     }
+    fn changes(&self) -> Option<BoxStream<'static, Change>> {
+        let changes = stream::unfold(self.subscribe(), |mut changes| async {
+            let change = match changes.recv().await {
+                Ok(SourceChange { source, origin }) => Change::At {
+                    path: source,
+                    origin,
+                },
+                Err(RecvError::Lagged(_)) => Change::Missed,
+                Err(RecvError::Closed) => return None,
+            };
+            Some((change, changes))
+        });
+        Some(changes.boxed())
+    }
 }
 impl Analytics {
     /// Only for host code that already owns the local Reactor. Remote
@@ -105,18 +158,27 @@ impl Analytics {
         ctx.check()?;
         match method {
             "add" if write => {
-                let series: Vec<Series> = serde_json::from_value(input)?;
-                self.add_series_values(&series).await?;
+                let Add { origin, rows } = serde_json::from_value(input)?;
+                let rows = rows.into_iter().map(|row| (row.series, row.label));
+                self.add(rows, origin.as_deref()).await?;
                 Ok(Value::Null)
             }
             "clear" if write => {
-                let source = input.as_str().context("missing source path")?;
-                ensure!(!source.is_empty(), "missing source");
-                Ok(json!(self.clear_below(source).await?))
+                let input: Clear = serde_json::from_value(input)?;
+                ensure!(!input.source.is_empty(), "missing source");
+                let mut removed = self.clear_below(&input.source).await?;
+                if input.clean_up_dimensions {
+                    removed += self.rows().forget_unused().await?;
+                }
+                self.announce(&input.source, input.origin.as_deref());
+                Ok(json!(removed))
             }
             "clearEmpty" if write => Ok(json!(self.rows().forget_unused().await?)),
             "dimensions" => self.dimensions_for(ctx).await,
             "matching" => self.matching(ctx, serde_json::from_value(input)?).await,
+            "add" | "clear" | "clearEmpty" => {
+                bail!(Fault::FORBIDDEN.because("only a mutation can change analytics"))
+            }
             _ => bail!(Fault::FORBIDDEN.because("unavailable analytics method")),
         }
     }

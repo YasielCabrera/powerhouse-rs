@@ -53,10 +53,21 @@ const differs = (query, rust, typescript) => ({
   differs: { rust, typescript },
 });
 
-/** Rows of a case, its queries, and what the console says about it. */
+const PATHS = {
+  query: "{analytics{dimensions{name values{path label description icon}}}}",
+};
+
+/**
+ * The rows of a case or what it does with a store, its queries, and what the
+ * console says about it.
+ */
 const cases = [];
 function check(title, inputs, queries) {
-  cases.push({ title, inputs, queries });
+  const write =
+    typeof inputs === "function"
+      ? inputs
+      : (store) => store.addSeriesValues(inputs);
+  cases.push({ title, write, queries });
 }
 
 {
@@ -206,25 +217,94 @@ function check(title, inputs, queries) {
   );
 }
 
+{
+  const rows = (source, dimensions, metadata) =>
+    row("2024-02-01", 1, dimensions, {
+      source: path(source),
+      ...(metadata && {
+        dimensionMetadata: { ...metadata, path: path(metadata.path) },
+      }),
+    });
+  const both = series({
+    start: "2024-01-01",
+    end: "2025-01-01",
+    metrics: ["Budget"],
+    dimensions: [{ name: "team", select: "dev", lod: 2 }],
+  });
+  const plain = (store) =>
+    store.addSeriesValues([
+      rows("plan/1", { team: "dev/web", area: "north" }),
+      rows("plan/1", { team: "dev/mobile" }),
+    ]);
+  const web = { path: "dev/web", label: "Web", icon: "web.svg" };
+  check("paths without a label", plain, [PATHS, both]);
+  check(
+    "a label for a path that other rows use",
+    async (store) => {
+      await plain(store);
+      await store.addSeriesValues([
+        rows("plan/2", { team: "dev/api" }, web),
+        rows("plan/2", { team: "dev/api" }, { path: "dev/api", label: "" }),
+        rows("plan/2", { team: "dev/api" }, { path: "later", label: "No" }),
+      ]);
+      await store.addSeriesValue(rows("plan/3", { area: "later" }));
+    },
+    [PATHS, both],
+  );
+  check(
+    "a path that two dimensions share has one label",
+    async (store) => {
+      await plain(store);
+      await store.addSeriesValue(rows("plan/2", { area: "dev/web" }, web));
+    },
+    [
+      PATHS,
+      differs(
+        both,
+        ["total: dev/mobile 1 of 1, dev/web=Web 1 of 1"],
+        ["total: dev/mobile 1 of 1, dev/web=Web 2 of 2"],
+      ),
+    ],
+  );
+  check(
+    "the last label of a path replaces all texts of the first one",
+    async (store) => {
+      await store.addSeriesValue(rows("plan/1", { team: "dev/web" }, web));
+      const description = "Browser team";
+      const last = { path: "dev/web", description };
+      await store.addSeriesValue(rows("plan/2", { area: "dev" }, last));
+    },
+    [PATHS, both],
+  );
+  const cleared = (cleanUp) => async (store) => {
+    await plain(store);
+    await store.addSeriesValue(rows("plan/1/a", { team: "dev/api" }, web));
+    await store.addSeriesValue(rows("plan/2", { team: "dev/web" }));
+    await store.clearSeriesBySource(path("plan/1"), cleanUp);
+  };
+  check("a cleared source keeps its paths", cleared(false), [PATHS, both]);
+  check("a cleared source with its paths", cleared(true), [PATHS, both]);
+}
+
 const schema = buildSchema("scalar DateTime type Query " + typedefs);
 for (const [type, fields] of Object.entries(AnalyticsResolvers))
   for (const [name, resolve] of Object.entries(fields))
     schema.getType(type).getFields()[name].resolve = resolve;
 
 /** The calls that the adapter of a package sends to Rust. */
-async function calls(inputs) {
+async function calls(write) {
   const sent = [];
   const store = analyticsAdapter(async (_, method, input) => {
     sent.push([method, input]);
   });
-  await store.addSeriesValues(inputs);
+  await write(store);
   return sent;
 }
-async function typescript({ inputs, queries }) {
+async function typescript({ write, queries }) {
   const pgLite = new PGlite();
   const store = new BrowserAnalyticsStore({ pgLite });
   await store.init();
-  await store.addSeriesValues(inputs);
+  await write(store);
   const Analytics = new AnalyticsModel(new AnalyticsQueryEngine(store));
   const contextValue = { dataSources: { db: { Analytics } } };
   const answers = [];
@@ -246,8 +326,8 @@ async function typescript({ inputs, queries }) {
 }
 async function rust(cases) {
   const input = [];
-  for (const { inputs, queries } of cases)
-    input.push(JSON.stringify({ calls: await calls(inputs), queries }) + "\n");
+  for (const { write, queries } of cases)
+    input.push(JSON.stringify({ calls: await calls(write), queries }) + "\n");
   const ran = spawnSync(
     process.env.PH_ANALYTICS_DRIVER ?? "target/debug/examples/series",
     [],
@@ -257,7 +337,7 @@ async function rust(cases) {
   assert.equal(ran.status, 0, ran.stderr);
   return ran.stdout.trim().split("\n").map(JSON.parse);
 }
-/** Without the order of rows, which TypeScript takes from its row numbers. */
+/** Without the order of rows and paths, which TypeScript takes from its row numbers. */
 function canonical(answer) {
   const round = (n) => (n === null ? null : +n.toFixed(10));
   const place = ({ dimensions, metric, unit }) =>
@@ -269,6 +349,9 @@ function canonical(answer) {
         .map((r) => ({ ...r, value: round(r.value), sum: round(r.sum) }))
         .sort((a, b) => (place(a) < place(b) ? -1 : 1));
     }
+  const by = (key) => (a, b) => (a[key] < b[key] ? -1 : 1);
+  for (const { values } of result.dimensions?.sort(by("name")) ?? [])
+    values.sort(by("path"));
   return result;
 }
 

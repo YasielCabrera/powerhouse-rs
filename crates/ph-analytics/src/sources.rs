@@ -52,12 +52,19 @@ impl Access<'_> {
     }
 }
 
+/// The rows of a source changed, or the rows of the sources below it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceChange {
+    pub source: String,
+    /// The process that wrote the rows, if it named itself.
+    pub origin: Option<String>,
+}
 #[derive(Clone)]
 pub struct Analytics {
     reactor: Reactor,
     rows: Rows,
     projection: Option<Projection>,
-    updates: broadcast::Sender<String>,
+    updates: broadcast::Sender<SourceChange>,
 }
 
 impl Analytics {
@@ -105,27 +112,32 @@ impl Analytics {
     pub fn processor(&self) -> Option<Projection> {
         self.projection.clone()
     }
-    /// Receivers get the post-commit source name. An overflow requires a rescan.
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    /// Receivers get each change after its commit. An overflow requires a rescan.
+    pub fn subscribe(&self) -> broadcast::Receiver<SourceChange> {
         self.updates.subscribe()
     }
     /// Host-owned sources are visible to policy-wide readers. Store document
     /// data through `from_documents` to retain its independent access control.
     /// The labels of the dimensions belong to their paths, in every source.
     pub async fn add_series_values(&self, values: &[Series]) -> Result<()> {
-        self.add(values.iter().map(|row| (row.clone(), None))).await
+        let rows = values.iter().map(|row| (row.clone(), None));
+        self.add(rows, None).await
     }
     /// Add rows, each with the label of any path that has rows.
     pub(crate) async fn add(
         &self,
         values: impl IntoIterator<Item = (Series, Option<Dimension>)>,
+        origin: Option<&str>,
     ) -> Result<()> {
         let mut additions = Additions::default();
         for (row, label) in values {
             row.validate()?;
             additions.push(row, label);
         }
-        self.change(additions, false).await?;
+        self.rows.change(&additions, false).await?;
+        for source in additions.sources() {
+            self.announce(source, origin);
+        }
         Ok(())
     }
     pub async fn replace_source(&self, source: &str, values: Vec<Series>) -> Result<usize> {
@@ -137,7 +149,9 @@ impl Analytics {
             row.validate()?;
             additions.push(row, None);
         }
-        self.change(additions, true).await
+        let removed = self.rows.change(&additions, true).await?;
+        self.announce(source, None);
+        Ok(removed)
     }
     pub async fn clear_source(&self, source: &str) -> Result<usize> {
         self.replace_source(source, vec![]).await
@@ -148,14 +162,14 @@ impl Analytics {
         for source in self.rows.sources(source).await? {
             additions.touch(&source);
         }
-        self.change(additions, true).await
+        self.rows.change(&additions, true).await
     }
-    async fn change(&self, additions: Additions, replace: bool) -> Result<usize> {
-        let removed = self.rows.change(&additions, replace).await?;
-        for source in additions.sources() {
-            let _ = self.updates.send(source.clone());
-        }
-        Ok(removed)
+    pub(crate) fn announce(&self, source: &str, origin: Option<&str>) {
+        // Nobody may listen.
+        let _ = self.updates.send(SourceChange {
+            source: source.to_owned(),
+            origin: origin.map(str::to_owned),
+        });
     }
     pub(crate) fn rows(&self) -> &Rows {
         &self.rows
