@@ -1,8 +1,17 @@
 // A local npm registry. It serves the packages of a test, only with a token,
 // and the modules of this checkout for their dependencies. It downloads nothing.
+// It also takes a package from npm, and then serves it as a Powerhouse registry
+// does, with the files of the package below `/-/cdn/`.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { dirname, basename, join, resolve } from "node:path";
 
@@ -43,6 +52,115 @@ function installed(path, wanted = {}, kind) {
   }
   return found;
 }
+// What npm published here: a document for each name, as npm reads it.
+const published = new Map();
+const place = (name, version) =>
+  join(folder, "published", name.replace("/", "-") + "-" + version);
+// The token of the test, or one that a sign-in made for this registry.
+function allowed(req) {
+  const [kind, given] = (req.headers.authorization ?? "").split(" ");
+  if (kind !== "Bearer") return false;
+  if (given === token) return true;
+  try {
+    const claims = Buffer.from(given.split(".")[1], "base64url").toString();
+    return JSON.parse(claims).aud === url;
+  } catch {
+    return false;
+  }
+}
+async function body(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+async function publish(name, sent) {
+  const old = published.get(name);
+  // `npm unpublish NAME@VERSION` sends the versions that stay.
+  if (!sent._attachments) {
+    const { versions, "dist-tags": tags } = sent;
+    published.set(name, { ...old, versions, "dist-tags": tags });
+    return 201;
+  }
+  const [version] = Object.keys(sent.versions);
+  if (old?.versions[version]) return 409;
+  const [{ data }] = Object.values(sent._attachments);
+  const path = place(name, version);
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "package.tgz"), Buffer.from(data, "base64"));
+  await new Promise((done, failed) => {
+    const tar = spawn("tar", ["-xzf", "package.tgz"], { cwd: path });
+    tar.on("error", failed);
+    tar.on("close", (code) => (code ? failed(Error("tar " + code)) : done()));
+  });
+  const meta = sent.versions[version];
+  meta.dist.tarball = `${url}/${name}/-/${version}.tgz`;
+  published.set(name, {
+    _id: name,
+    _rev: "1",
+    name,
+    versions: { ...old?.versions, [version]: meta },
+    "dist-tags": { ...old?.["dist-tags"], ...sent["dist-tags"] },
+  });
+  return 201;
+}
+// The routes for packages that npm published, and undefined for all others.
+async function answer(req, path) {
+  const json = (value, status = 200) => ({
+    status,
+    type: "application/json",
+    data: JSON.stringify(value),
+  });
+  const refused = json({ error: "authentication required" }, 401);
+  if (path === "-/whoami")
+    return allowed(req) ? json({ username: "team" }) : refused;
+  if (path.startsWith("-/cdn/")) {
+    const [, name, spec, file] =
+      /^-\/cdn\/(@[^/]+\/[^/@]+|[^/@]+)(?:@([^/]+))?\/(.+)$/.exec(path) ?? [];
+    const meta = published.get(name);
+    const version = meta?.["dist-tags"][spec ?? "latest"] ?? spec;
+    if (!meta?.versions[version]) return json({}, 404);
+    const found = join(place(name, version), "package", file);
+    if (!existsSync(found) || !statSync(found).isFile()) return json({}, 404);
+    const type = /\.m?js$/.test(file) ? "text/javascript" : "application/json";
+    return { status: 200, type, data: readFileSync(found) };
+  }
+  if (path.startsWith("packages/")) {
+    const meta = published.get(path.slice(9));
+    if (!meta) return json({}, 404);
+    const tags = meta["dist-tags"];
+    const manifest = join(
+      place(meta.name, tags.latest),
+      "package/powerhouse.manifest.json",
+    );
+    return json({
+      name: meta.name,
+      latestVersion: tags.latest,
+      distTags: tags,
+      versions: Object.keys(meta.versions),
+      manifest: read(manifest),
+    });
+  }
+  const [name] = path.split(/\/-(?:rev)?\//);
+  if (req.method === "PUT") {
+    if (!allowed(req)) return refused;
+    return json({ ok: true }, await publish(name, await body(req)));
+  }
+  if (req.method === "DELETE") {
+    if (!allowed(req)) return refused;
+    // The tarball of one version has a path of its own.
+    if (!path.includes("/-/")) published.delete(name);
+    else rmSync(place(name, /([^/]+)\.tgz/.exec(path)[1]), { recursive: true });
+    return json({ ok: true });
+  }
+  const meta = published.get(name);
+  if (!meta) return;
+  if (path === name) return json(meta);
+  const version = /\/-\/([^/]+)\.tgz$/.exec(path)?.[1];
+  const file = join(place(name, version), "package.tgz");
+  return existsSync(file)
+    ? { status: 200, type: "", data: readFileSync(file) }
+    : json({}, 404);
+}
 const archives = new Map();
 function archive(path) {
   if (!archives.has(path))
@@ -72,10 +190,15 @@ let url;
 const server = createServer(async (req, res) => {
   try {
     const path = decodeURIComponent(req.url.split("?")[0]).slice(1);
+    const reply = await answer(req, path);
+    if (reply) {
+      res.writeHead(reply.status, { "content-type": reply.type });
+      return res.end(reply.data);
+    }
     const [name, wanted] = path.split("/-/");
     const list = versions(name);
-    const allowed = req.headers.authorization === "Bearer " + token;
-    if (list.some((v) => v.secret) && !allowed) return res.writeHead(401).end();
+    if (list.some((v) => v.secret) && !allowed(req))
+      return res.writeHead(401).end();
     if (!list.length) return res.writeHead(404).end("{}");
     if (wanted) {
       const { path } = list.find(

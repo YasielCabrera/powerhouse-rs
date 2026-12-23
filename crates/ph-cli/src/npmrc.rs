@@ -1,21 +1,67 @@
 //! The token that the usual npm configuration has for a registry.
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
 use url::Url;
 use zeroize::Zeroizing;
 
 /// The npm configuration of this folder, and the one of the user.
 pub fn files(folder: &Path) -> Vec<PathBuf> {
-    let user = ["NPM_CONFIG_USERCONFIG", "npm_config_userconfig"]
-        .iter()
-        .find_map(std::env::var_os)
-        .map(PathBuf::from)
-        .or_else(|| Some(std::env::home_dir()?.join(".npmrc")));
-    [Some(folder.join(".npmrc")), user]
+    [Some(folder.join(".npmrc")), user()]
         .into_iter()
         .flatten()
         .filter(|path| path.is_file())
         .collect()
+}
+
+/// The npm configuration of the user, which can be absent.
+pub fn user() -> Option<PathBuf> {
+    ["NPM_CONFIG_USERCONFIG", "npm_config_userconfig"]
+        .iter()
+        .find_map(std::env::var_os)
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".npmrc")))
+}
+
+/// Set the token of a registry and keep all other lines. Only the user can
+/// read the file after it, as npm does it.
+pub fn save(file: &Path, registry: &Url, token: &str) -> Result<()> {
+    // The file can be a link to another place.
+    let file = &match dunce::canonicalize(file) {
+        Ok(real) => real,
+        Err(error) if error.kind() == ErrorKind::NotFound => std::path::absolute(file)?,
+        Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
+    };
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => Zeroizing::new(text),
+        Err(error) if error.kind() == ErrorKind::NotFound => Zeroizing::default(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
+    };
+    let key = format!("{}:_authToken", scope(registry));
+    let others = text.lines().filter(|line| {
+        let name = entry(line).map(|(name, _)| name);
+        name != Some(key.as_str())
+    });
+    let mut next = Zeroizing::new(String::with_capacity(
+        text.len() + key.len() + token.len() + 3,
+    ));
+    for line in others {
+        next.push_str(line);
+        next.push('\n');
+    }
+    next.push_str(&format!("{key}="));
+    next.push_str(token);
+    next.push('\n');
+    let folder = file.parent().context("missing folder")?;
+    std::fs::create_dir_all(folder)?;
+    // A temporary file has the right permissions from the start.
+    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
+    temporary.write_all(next.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(file)?;
+    Ok(())
 }
 
 /// npm names a registry without its scheme, and a token of a folder also
@@ -50,7 +96,7 @@ pub fn token(files: &[PathBuf], registry: &Url) -> Result<Option<Zeroizing<Strin
 pub fn entries(file: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => Zeroizing::new(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
     };
     let entries = text.lines().filter_map(|line| {
@@ -82,7 +128,7 @@ fn value(text: &str, key: &str) -> Option<Zeroizing<String>> {
     found.map(|(_, value)| Zeroizing::new(value.to_owned()))
 }
 
-/// npm replaces `${NAME}` by the variable.
+/// npm replaces `${NAME}` by the variable. `${NAME?}` can be absent.
 fn expand(text: &str, read: impl Fn(&str) -> Option<String>) -> Result<Zeroizing<String>> {
     let mut out = Zeroizing::new(String::with_capacity(text.len()));
     let mut rest = text;
@@ -90,11 +136,15 @@ fn expand(text: &str, read: impl Fn(&str) -> Option<String>) -> Result<Zeroizing
         let (name, after) = after
             .split_once('}')
             .context("the registry token in the npm configuration has an open ${")?;
-        let value = Zeroizing::new(read(name).with_context(|| {
-            format!(
-                "the npm configuration takes the registry token from {name}, but {name} is not set"
-            )
-        })?);
+        let value = match name.strip_suffix('?') {
+            Some(name) => read(name).unwrap_or_default(),
+            None => read(name).with_context(|| {
+                format!(
+                    "the npm configuration takes the registry token from {name}, but {name} is not set"
+                )
+            })?,
+        };
+        let value = Zeroizing::new(value);
         out.push_str(before);
         out.push_str(&value);
         rest = after;
@@ -127,6 +177,36 @@ mod tests {
         ] {
             let token = token(&files, &Url::parse(url)?)?;
             assert_eq!(token.as_ref().map(|t| t.as_str()), expected, "{url}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_variable_with_a_question_mark_can_be_absent() -> Result<()> {
+        let read = |name: &str| (name == "SET").then(|| "token".to_owned());
+        assert_eq!(&**expand("${SET?}", read)?, "token");
+        assert_eq!(&**expand("a${UNSET?}b", read)?, "ab");
+        assert!(expand("${UNSET}", read).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_token_replaces_the_one_of_its_registry() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("npmrc");
+        let registry = Url::parse("https://npm.test/team")?;
+        save(&file, &registry, "first")?;
+        let before = "registry=https://other.test/\n; a note\n//npm.test/team/:_authToken = old\n//npm.test/:_authToken=host\n";
+        std::fs::write(&file, before)?;
+        save(&file, &registry, "second")?;
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            "registry=https://other.test/\n; a note\n//npm.test/:_authToken=host\n//npm.test/team/:_authToken=second\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file)?.permissions().mode() & 0o077, 0);
         }
         Ok(())
     }

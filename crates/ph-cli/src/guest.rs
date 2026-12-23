@@ -240,7 +240,7 @@ fn approved(folder: &Path) -> Result<BTreeMap<String, (PathBuf, Option<String>)>
 }
 
 /// The project of a command about packages. It can also be a TypeScript one.
-fn home(folder: &Path) -> Result<PathBuf> {
+pub fn home(folder: &Path) -> Result<PathBuf> {
     let own = || Ok(dunce::canonicalize(folder)?);
     root(folder)?.map_or_else(own, Ok)
 }

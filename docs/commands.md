@@ -37,10 +37,10 @@ An option that Rust does not have is an error.
 | `connect preview` | Not yet available | Use `ph-rs run connect`. With `--watch` it also follows the source |
 | `connect config` | Not yet available | Change `connect` in `powerhouse.config.json`, and build the site again |
 | `build` | Different | It compiles the models of a Rust project to WebAssembly, runs the cases in `cases/`, and writes an npm package. `--out-dir` is `dist/package`, because `ph-rs bundle` writes installers to `dist`. The next build replaces its own files there and keeps the ones that you added. It refuses a folder that is not a package |
-| `publish` | Not yet available | Run `ph-rs build`, and `npm publish` in `dist/package` |
-| `unpublish` | Not yet available | Use `npm unpublish` |
+| `publish` | Different | It checks the package in `dist/package`, or in the folder that you name, and gives exactly the checked files to npm. It has the options `--tag`, `--access`, `--dry-run`, `--provenance` and `--registry`, and no other option of npm. `NPM_CONFIG_OTP` has a one-time password. See [Publish a package](packages.md#publish-a-package) |
+| `unpublish` | Different | It asks before it removes a version, or all versions with a bare name. `--yes` accepts this. Without a name it takes the version in `dist/package`. It fails if the registry does not have the package |
 | `access-token` | Different | It prints the token on stdout and its details on stderr. The app key is in the data folder and not in `.ph`. A token cannot last longer than the [limit of a server](operations.md#which-tokens-a-server-accepts), which is 7 days |
-| `registry-login` | Not yet available | Use `npm login`, or `ph-rs registry --token-env` |
+| `registry-login` | Different | It saves a token of the account of `ph-rs login` in the npm configuration of the user. The token lasts 30 days, or `--expiry`, but not longer than the sign-in. The command prints no token |
 | `inspect` | Different | Also `is`. It reads an approved package of the project, or its manifest in `node_modules`, and prints JSON |
 | `keyframes` | Different | `--url` and `--token-env` select the server and the token, as for the other commands. A token on the command line works with `--token`, but other users of the computer can read it there. See [Clean up keyframes](operations.md#clean-up-keyframes) |
 | `list` | Different | Also `l`. It prints JSON with the approved packages in `ph-packages/catalog.json` and the packages of `powerhouse.config.json`. `approved` tells which ones a Rust server loads |
@@ -140,4 +140,6 @@ The owner of the port can still change these.
 - `init` takes a name in both forms of TypeScript. `--template` and `--sdk` are options of Rust alone.
 - A command that Rust lacks fails and names the closest one. It does not do a part of the job.
 - `run` looks for a `.json` export, then for an app of the project, and then for a TypeScript host. No name starts the desktop app and the server together, and the headless example has no name.
+- `publish` checks the package, packs it once, and gives this archive to npm. A file that changed after the check stops it. No script of the package runs.
+- `publish` and `unpublish` take the token of `--token-env`, then the account of `ph-rs login`, then the npm configuration. A token is never in the output or in the arguments of a process.
 - `run`, `serve` and `build` are the verbs of hosts and apps. A `defaultVerb` that Rust does not have is only a notice, and a plugin for another verb stays off.

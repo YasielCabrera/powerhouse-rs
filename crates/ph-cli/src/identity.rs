@@ -389,9 +389,9 @@ impl Token {
     }
 }
 
-const DAY: u64 = 24 * 60 * 60;
+pub const DAY: u64 = 24 * 60 * 60;
 /// The durations of `ph access-token --expiry`.
-fn lifetime(text: &str) -> Result<u64, String> {
+pub fn lifetime(text: &str) -> Result<u64, String> {
     let text = text.trim().to_ascii_lowercase();
     let digits = text.trim_end_matches(['d', 'h', 's']);
     let unit = match &text[digits.len()..] {
@@ -406,7 +406,7 @@ fn lifetime(text: &str) -> Result<u64, String> {
         .filter(|seconds| *seconds > 0)
         .ok_or_else(|| "use a whole number with d, h or s, such as 7d, 24h or 3600s".into())
 }
-fn duration(seconds: u64) -> String {
+pub fn duration(seconds: u64) -> String {
     let count = |count: u64, unit: &str| {
         let end = if count == 1 { "" } else { "s" };
         format!("{count} {unit}{end}")

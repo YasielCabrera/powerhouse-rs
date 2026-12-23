@@ -6,7 +6,7 @@ pub use archive::Receipt;
 mod release;
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
-pub use release::{Kind, Release, Request};
+pub use release::{Kind, Release, Request, integrity};
 use reqwest::{Url, header, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;

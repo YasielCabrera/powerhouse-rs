@@ -45,7 +45,7 @@ struct Missing(&'static str, &'static [&'static str], Reason, &'static str);
 
 const SDK: &str = "`ph-rs use REVISION` changes the version of the SDK in Cargo.toml";
 /// Commands of the TypeScript CLI.
-const TYPESCRIPT: [Missing; 19] = [
+const TYPESCRIPT: [Missing; 16] = [
     Missing(
         "generate all",
         &[],
@@ -99,19 +99,6 @@ const TYPESCRIPT: [Missing; 19] = [
         &[],
         NotYet,
         "Change `connect` in powerhouse.config.json, and run `ph-rs connect build` again",
-    ),
-    Missing(
-        "publish",
-        &[],
-        NotYet,
-        "`ph-rs build` writes a package to dist/package. Publish that folder with `npm publish`",
-    ),
-    Missing("unpublish", &[], NotYet, "Use `npm unpublish`"),
-    Missing(
-        "registry-login",
-        &[],
-        NotYet,
-        "Use `npm login`, or name a variable with a token in `ph-rs registry --token-env`",
     ),
     Missing("migrate", &[], NotHere, SDK),
     Missing(
