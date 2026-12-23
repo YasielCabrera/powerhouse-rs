@@ -5,6 +5,14 @@ edition = "2024"
 publish = false
 default-run = "example"
 
+# The apps of `ph-rs run`. `ph-rs bundle` also reads the desktop app.
+[package.metadata.powerhouse.switchboard]
+binary = "switchboard"
+features = ["server"]
+
+[package.metadata.powerhouse.connect]
+port = 3000
+
 [package.metadata.powerhouse.desktop]
 binary = "desktop"
 identifier = "dev.powerhouse.@PROJECT@"
@@ -22,13 +30,14 @@ default-members = ["."]
 [features]
 default = ["client"]
 client = ["dep:anyhow", "dep:ph-sdk", "dep:ph-runtime", "dep:tokio"]
-server = ["client", "dep:ph-api", "dep:ph-switchboard"]
+server = ["client", "dep:clap", "dep:ph-api", "dep:ph-switchboard"]
 desktop = ["client", "dep:ph-desktop", "ph-desktop/embedded", "dep:ph-api", "dep:ph-switchboard"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 ph-model = { path = "@SDK@/ph-model" }
 anyhow = { version = "1", optional = true }
+clap = { version = "4", optional = true }
 ph-runtime = { path = "@SDK@/ph-runtime", optional = true }
 ph-sdk = { path = "@SDK@/ph-sdk", optional = true }
 ph-desktop = { path = "@SDK@/ph-desktop", optional = true, default-features = false }

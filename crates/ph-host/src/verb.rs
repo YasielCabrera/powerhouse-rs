@@ -50,6 +50,6 @@ impl FromStr for Verb {
             "reset" => "Stop the server and delete its data folder",
             _ => "Use the verb `run`, `serve` or `build`",
         };
-        bail!("a Rust host has no verb `{name}`. {instead}")
+        bail!("`ph-rs run` has no verb `{name}`. {instead}")
     }
 }

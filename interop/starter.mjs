@@ -19,6 +19,8 @@ const cargo = (...args) =>
   });
 const exe = (name) =>
   join(target, "debug", name + (process.platform === "win32" ? ".exe" : ""));
+const env = { ...process.env, CARGO_TARGET_DIR: target };
+const app = ["switchboard", "--project", project];
 let server, closed;
 try {
   if (!process.env.PH_STARTER_BUILT) {
@@ -45,7 +47,11 @@ try {
       "wasm32-unknown-unknown",
     );
     cargo("run", "--", "Notes from Rust");
-    cargo("build", "--features", "server,desktop", "--bins");
+    cargo("build", "--features", "desktop", "--bin", "desktop");
+    execFileSync(exe("ph-rs"), ["run", ...app, "build"], {
+      env,
+      stdio: ["ignore", "ignore", "inherit"],
+    });
     cargo(
       "build",
       "--release",
@@ -105,10 +111,9 @@ try {
     () => stateReducerOf(model.reducer),
   );
   assert.equal(doc.state.global.text, "A cross-language note");
-  server = spawn(exe("switchboard"), [], {
-    cwd: dir,
+  server = spawn(exe("ph-rs"), ["run", ...app, "--port", "0"], {
     stdio: ["ignore", "pipe", "inherit"],
-    env: { ...process.env, PORT: "0" },
+    env,
   });
   closed = once(server, "exit");
   const lines = createInterface({ input: server.stdout });
@@ -159,12 +164,13 @@ try {
       "PASS ph-rs generate model, native and web editor, subgraph and processor in an existing project",
     );
   }
+  execFileSync(exe("ph-rs"), ["stop", ...app], { stdio: "ignore" });
+  assert.deepEqual(await closed, [0, null]);
   // The project's own server follows its .env, here an unfinished policy.
-  writeFileSync(join(dir, ".env"), "AUTH_ENABLED=true\n");
-  const refused = spawnSync(exe("switchboard"), [], {
-    cwd: dir,
+  writeFileSync(join(project, ".env"), "AUTH_ENABLED=true\n");
+  const refused = spawnSync(exe("ph-rs"), ["run", ...app], {
     encoding: "utf8",
-    env: { ...process.env, PORT: "0" },
+    env: { ...env, PORT: "0" },
     timeout: 12000,
   });
   assert(refused.status > 0, "the generated server ignored its .env");
@@ -174,7 +180,8 @@ try {
   );
 } finally {
   if (server?.pid && server.exitCode === null) {
-    server.kill("SIGINT");
+    spawnSync(exe("ph-rs"), ["stop", ...app], { stdio: "inherit" });
+    server.kill();
     await closed;
   }
   rmSync(dir, { recursive: true, force: true });

@@ -96,15 +96,6 @@ struct Desktop {
     #[serde(default)]
     file_associations: Vec<FileAssociation>,
 }
-impl Desktop {
-    fn features(&self) -> Vec<String> {
-        if self.features.is_empty() {
-            return Vec::new();
-        }
-        let features = format!("--features={}", self.features.join(","));
-        vec!["--no-default-features".into(), features]
-    }
-}
 fn target(requested: Option<&str>) -> Result<&str> {
     let supported: &[&str] = match std::env::consts::OS {
         "macos" => &["app", "dmg"],
@@ -144,12 +135,7 @@ fn compile(
     let mut command = Command::new("cargo");
     command
         .current_dir(root)
-        .args([
-            "build",
-            "--message-format=json-render-diagnostics",
-            "--bin",
-            &settings.binary,
-        ])
+        .arg("build")
         .env("PH_DESKTOP_BUNDLE", serde_json::to_string(app)?);
     // A packaged executable expects resources beside the installed app.
     // Leave the user's ordinary debug/release programs runnable during and
@@ -165,20 +151,8 @@ fn compile(
     if options.locked {
         command.arg("--locked");
     }
-    command.args(settings.features());
-    let output = command.stderr(std::process::Stdio::inherit()).output()?;
-    ensure!(output.status.success(), "desktop build failed");
-    for line in output.stdout.split(|b| *b == b'\n') {
-        if let Ok(v) = serde_json::from_slice::<Value>(line)
-            && v["reason"] == "compiler-artifact"
-            && v["package_id"] == package["id"]
-            && v["target"]["name"] == settings.binary
-            && let Some(path) = v["executable"].as_str()
-        {
-            return Ok(PathBuf::from(path));
-        }
-    }
-    bail!("Cargo returned no desktop executable")
+    command.args(crate::project::features(&settings.features));
+    crate::project::compile(package, &settings.binary, &mut command)
 }
 
 fn icons(dir: &Path, path: Option<&Path>) -> Result<Vec<PathBuf>> {
@@ -450,7 +424,11 @@ impl Options {
         app.validate()?;
         let executable = compile(&project, self, &app, &settings, &pkg)?;
         let mut licenses = Notices::default();
-        licenses.cargo(&project, &notices::compiler()?.0, &settings.features())?;
+        licenses.cargo(
+            &project,
+            &notices::compiler()?.0,
+            &crate::project::features(&settings.features),
+        )?;
         for package in &app.packages {
             licenses.prebuilt(&package.name);
         }

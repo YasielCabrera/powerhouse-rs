@@ -1,32 +1,42 @@
 use @CRATE@::{models, processors, subgraphs};
-use ph_switchboard::{Builder, Config, dotenv};
+use clap::Parser;
+use ph_switchboard::{Builder, Options, dotenv};
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
-    let folder = Path::new(".");
     // SAFETY: the runtime of `serve` starts the first threads.
-    unsafe { dotenv::load(folder)? };
+    unsafe { dotenv::load(Path::new("."))? };
     ph_switchboard::log("warn");
-    // The environment, `.env` and `powerhouse.config.json` set access and more.
-    serve(Config::resolve(folder, None, dotenv::variable)?)
+    serve(Options::parse())
 }
 
 #[tokio::main]
-async fn serve(mut config: Config) -> anyhow::Result<()> {
-    config.node.data_dir = dotenv::variable("PH_DATA_DIR")
-        .or_else(|| dotenv::variable("PH_USER_DATA_DIR"))
-        .unwrap_or_else(|| ".server".into())
-        .into();
+async fn serve(options: Options) -> anyhow::Result<()> {
+    // The options, the environment, `.env` and `powerhouse.config.json` set
+    // the port, the access and more.
+    let mut config = options.resolve()?;
+    if options.data_dir.is_none() {
+        let named = dotenv::variable("PH_DATA_DIR").or_else(|| dotenv::variable("PH_USER_DATA_DIR"));
+        let default = options.config.is_none().then(|| ".server".into());
+        if let Some(folder) = named.or(default) {
+            config.node.data_dir = folder.into();
+        }
+    }
     config.node.document_drive = true;
     let mut builder = Builder::new(config);
     for model in models::all()? {
         builder = builder.model(model)?;
     }
-    let server = processors::install(subgraphs::install(builder)).start().await?;
+    let app = processors::install(subgraphs::install(builder)).prepare().await?;
+    if options.check {
+        println!("{}", app.status());
+        return app.close().await;
+    }
+    let server = app.start().await?;
     println!("Open {}/graphql and run {{ noteStats {{ count pinned }} }}", server.url());
     tokio::select! {
         _ = server.lost().cancelled_owned() => (),
-        result = tokio::signal::ctrl_c() => result?,
+        result = ph_switchboard::shutdown_signal() => result?,
     }
     server.stop().await
 }

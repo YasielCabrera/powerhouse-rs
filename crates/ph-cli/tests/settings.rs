@@ -792,6 +792,20 @@ fn a_host_starts_with_the_verb_that_somebody_types() {
     assert_eq!(ps["team-switchboard"]["record"]["verb"], "serve", "{ps}");
     drop(server);
 
+    // All folders of a Rust project have the same list.
+    let apps = "[package]\nname = \"team\"\n[package.metadata.powerhouse.connect]\n";
+    let project = folder.path().join("project");
+    fs::create_dir_all(project.join("deploy")).unwrap();
+    fs::write(project.join("Cargo.toml"), apps).unwrap();
+    let run = ["--memory", "run", &host, "--port", "0"];
+    let server = Server::start(command(&project.join("deploy"), &run));
+    for place in [project.join("deploy"), project] {
+        let ps = command(&place, &["ps"]).output().unwrap();
+        let ps: Value = serde_json::from_slice(&ps.stdout).unwrap();
+        assert!(ps.get("team-switchboard").is_some(), "{ps}");
+    }
+    drop(server);
+
     let check = |verb: &str| {
         let args = ["--memory", "run", &host, verb, "--check"];
         command(folder.path(), &args).output().unwrap()

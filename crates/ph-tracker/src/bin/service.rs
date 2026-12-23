@@ -53,7 +53,7 @@ async fn serve(args: Args) -> Result<()> {
     );
     tokio::select! {
         _=server.lost().cancelled_owned()=>(),
-        result=tokio::signal::ctrl_c()=>result?,
+        result=ph_switchboard::shutdown_signal()=>result?,
     }
     server.stop().await
 }

@@ -31,9 +31,10 @@ pub mod workspace;
 use anyhow::{Context, Result};
 pub use editor::{Editor, EditorContext};
 pub use ph_runtime::{self as runtime, Config};
+use ph_sdk::CancellationToken;
 pub use session::{Commands, ModelInfo, Session, Update};
 use start::{Arrival, Instance};
-use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
+use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 pub use workspace::{Command, Workspace};
 
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
@@ -218,11 +219,13 @@ impl Desktop {
             }
         };
         let mut actor = None;
+        let closed = CancellationToken::new();
         let result = eframe::run_native(
             &self.title,
             native,
             Box::new(|cc| {
                 theme::configure(&cc.egui_ctx);
+                rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
                 let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));
                 let commands = session.commands.clone();
@@ -236,11 +239,29 @@ impl Desktop {
                 create(cc, session).map_err(Into::into)
             }),
         );
+        closed.cancel();
         instance.close();
         if let Some((task, commands)) = actor {
             commands.send(Command::Close);
             rt.block_on(task)??;
         }
         result.map_err(|e| anyhow::anyhow!("desktop event loop: {e}"))
+    }
+}
+
+/// Ctrl+C and `ph-rs stop` close the window as a person does, so that the
+/// session saves its state.
+async fn close_on_request(window: egui::Context, closed: CancellationToken) {
+    if ph_runtime::shutdown_signal().await.is_err() {
+        return;
+    }
+    window.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+    window.request_repaint();
+    tokio::select! {
+        () = closed.cancelled() => (),
+        () = tokio::time::sleep(Duration::from_secs(10)) => {
+            eprintln!("The window did not close in 10 seconds, so the app ends now");
+            std::process::exit(1);
+        }
     }
 }

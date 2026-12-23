@@ -9,12 +9,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
 mod desktop;
 use desktop::Package;
+use desktop::WindowLaunch;
+pub(crate) use desktop::wait;
 pub use desktop::{Dev, PACKAGING};
-use desktop::{WindowLaunch, wait};
 
 #[derive(Args)]
 pub struct Control {
-    /// Directory containing the project's package.json.
+    /// Folder of the project. For the apps of a Rust project, it can also be a
+    /// folder inside.
     #[arg(long, default_value = ".")]
     project: PathBuf,
     /// Parent directory for .ph/run and local profiles.
@@ -25,14 +27,26 @@ pub struct Control {
     project_name: Option<String>,
 }
 impl Control {
-    fn root(&self) -> Result<PathBuf> {
+    pub fn root(&self) -> Result<PathBuf> {
         project_path(&self.project)
     }
     fn base(&self) -> Result<PathBuf> {
         Ok(self.user_data.clone().unwrap_or(self.root()?))
     }
+    /// The folder that contains the apps of a Rust project. A command can start
+    /// below it.
+    pub fn apps(&self) -> Result<Option<PathBuf>> {
+        let root = self.root()?;
+        Ok(crate::project::enclosing(&root).map(Path::to_owned))
+    }
+    /// The folder of --user-data, or else the one of its variable.
+    pub fn user_data(&self) -> Result<Option<PathBuf>> {
+        let path = self.user_data.as_ref();
+        Ok(path.map(std::path::absolute).transpose()?)
+    }
     pub fn records(&self) -> Result<Records> {
-        let project = self.root()?;
+        let apps = self.apps()?;
+        let project = apps.clone().map_or_else(|| self.root(), Ok)?;
         let package = project.join("package.json");
         let name = if let Some(name) = &self.project_name {
             name.clone()
@@ -42,6 +56,8 @@ impl Control {
                 .as_str()
                 .context("missing project name")?
                 .to_string()
+        } else if apps.is_some() {
+            crate::project::name(&project)?
         } else {
             project
                 .file_name()
@@ -49,23 +65,35 @@ impl Control {
                 .to_string_lossy()
                 .into_owned()
         };
-        Ok(Records::new(&self.base()?, &name))
+        Ok(Records::new(&self.place()?, &name))
+    }
+    /// The parent folder of the records. All folders of a Rust project share it.
+    fn place(&self) -> Result<PathBuf> {
+        if let Some(folder) = &self.user_data {
+            return Ok(folder.clone());
+        }
+        self.apps()?.map_or_else(|| self.root(), Ok)
     }
 }
 
-/// `ph-rs run HOST [VERB]`.
+/// `ph-rs run HOST [VERB]`. `crate::app` takes the lines with an app.
 #[derive(Args)]
 pub struct Launch {
     #[command(flatten)]
     run: Run,
-    /// `run` and `serve` start the host. `build` packages a desktop or Connect
-    /// host as an app to install.
+    /// `run` and `serve` start the app or the host. `build` packages a desktop
+    /// app, or a desktop or Connect host, as an app to install.
     #[arg(default_value = "run", hide_default_value = true)]
     pub verb: Verb,
     #[command(flatten)]
     package: Package,
 }
 impl Launch {
+    /// The name of the host and where it is.
+    pub fn target(&self) -> (&str, &Control) {
+        let name = self.run.host.as_deref().unwrap_or_default();
+        (name, &self.run.control)
+    }
     /// The project whose settings a started host uses.
     pub fn served(&self) -> Option<&Path> {
         (self.verb != Verb::Build).then(|| self.run.project())
@@ -80,8 +108,9 @@ impl Launch {
 
 #[derive(Args)]
 pub struct Run {
-    /// A portable .json export, or a host folder name in a trusted project.
-    #[arg(required = true)]
+    /// An app that the Cargo.toml of a Rust project declares, a portable .json
+    /// export, or a host folder name in a trusted project.
+    #[arg(required = true, value_name = "NAME")]
     host: Option<String>,
     #[command(flatten)]
     control: Control,
@@ -237,8 +266,7 @@ impl Run {
             supplied.edited(source)?;
         }
         self.supplied(&mut deployment, &supplied)?;
-        let root = self.control.base()?;
-        let records = Records::new(&root, &export.project.name);
+        let records = Records::new(&self.control.place()?, &export.project.name);
         let mut lease = if self.check {
             None
         } else {
@@ -407,10 +435,10 @@ impl Run {
     }
 }
 
-fn connect_outputs(origin: &str, base: &str) -> Value {
+pub(crate) fn connect_outputs(origin: &str, base: &str) -> Value {
     json!({"origin":origin,"endpoints":{"connect":format!("{origin}{base}")}})
 }
-fn ready(data: Value) -> Result<()> {
+pub(crate) fn ready(data: Value) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, &data)?;
     writeln!(stdout)?;

@@ -105,7 +105,7 @@ pub struct Dev {
     capture: Option<PathBuf>,
 }
 
-pub(super) struct WindowLaunch {
+pub(crate) struct WindowLaunch {
     program: PathBuf,
     settings: PathBuf,
     profile: PathBuf,
@@ -193,7 +193,7 @@ impl Dev {
     }
 }
 
-pub(super) async fn wait(
+pub(crate) async fn wait(
     lease: &Lease,
     page: &str,
     window: Option<&WindowLaunch>,

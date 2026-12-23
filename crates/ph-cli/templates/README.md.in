@@ -4,9 +4,21 @@ This app uses one Rust code-first note model for a desktop editor, a Switchboard
 
 ## Start locally
 
-Run `cargo test --all-features` and `cargo run -- "First draft"`. A second run uses the same note. Then run `cargo run --features desktop --bin desktop`. The desktop app shares the `.notes` database with the example. Run them one at a time. Create a drive, open it, and create a Note inside it to share it.
+With the SDK's `ph-rs` executable on your path, these commands work in every folder of this project.
 
-For the server run `cargo run --features server --bin switchboard`. It listens on loopback with a separate `.server` directory. Open [GraphiQL](http://127.0.0.1:4001/graphql) and run `{ noteStats { count pinned } }`. Inspect the schema for generated note queries and mutations. Connect from the desktop sync settings using `http://127.0.0.1:4001/graphql/r` and the drive ID. Stop with Ctrl+C. Configure authentication and public origins before exposing a server to a network.
+```sh
+ph-rs run desktop
+ph-rs run switchboard --port 4001
+ph-rs run connect
+ph-rs ps
+ph-rs stop switchboard
+```
+
+`ph-rs run` builds an app and starts it in the project folder. Add `--release` for an optimized build. The words after the name go to the app. `Cargo.toml` declares the apps in `[package.metadata.powerhouse]`.
+
+Run `cargo test --all-features` and `cargo run -- "First draft"`. A second run uses the same note. The desktop app shares the `.notes` database with this example. Run them one at a time. Create a drive, open it, and create a Note inside it to share it.
+
+The server listens on loopback with a separate `.server` directory. Open [GraphiQL](http://127.0.0.1:4001/graphql) and run `{ noteStats { count pinned } }`. Inspect the schema for generated note queries and mutations. Connect from the desktop sync settings using `http://127.0.0.1:4001/graphql/r` and the drive ID. Stop with Ctrl+C. `ph-rs run switchboard --help` lists the options of the server. Configure authentication and public origins before exposing a server to a network.
 
 ## Add a module
 
@@ -34,14 +46,15 @@ In the native editor, **Count notes** queries `NoteStats` on the open local data
 
 ## Run in a browser
 
-Install the SDK’s Node dependencies, the `wasm32-unknown-unknown` target and the matching `wasm-bindgen-cli`. Set `PH_TS_SOURCE` to the prepared TypeScript checkout containing Connect. Run these commands from this project after `cargo test` has created the lockfile.
+Install the SDK’s Node dependencies, the `wasm32-unknown-unknown` target and the matching `wasm-bindgen-cli`. Set `PH_TS_SOURCE` to the prepared TypeScript checkout containing Connect, or `PH_CONNECT_SHELL` to a prepared Connect shell.
+
+`ph-rs run connect` builds the browser app when a file of the project changed, serves it on this computer and prints its address. Open it to create a local drive and note. To serve the browser app and the documents from one address, give a site to the server.
 
 ```sh
 ph-rs connect build . -o site.zip
-PH_CONNECT_BUNDLE=site.zip cargo run --features server --bin switchboard
+ph-rs run switchboard --connect site.zip
 ```
-
-Open the root URL to create a local drive and note. To share an existing drive on this server, set `connect.drives.defaultDrives` in `powerhouse.config.json` to `[{"url":"${origin}/d/DRIVE_ID"}]` with the desired ID and build a fresh ZIP. Keep `${origin}` literal. The CLI compiles the model and editor separately. The model runs without host imports and the editor needs browser APIs.
+ To share an existing drive on this server, set `connect.drives.defaultDrives` in `powerhouse.config.json` to `[{"url":"${origin}/d/DRIVE_ID"}]` with the desired ID and build a fresh ZIP. Keep `${origin}` literal. The CLI compiles the model and editor separately. The model runs without host imports and the editor needs browser APIs.
 
 ## Distribute the model
 
