@@ -29,7 +29,7 @@ zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = {version="1",features=["sync"],optional=true}
+tokio = {version="1",features=["sync","time"],optional=true}
 tracing = { workspace = true, optional = true }
 scrypt = { version="0.11",default-features=false,optional=true }
 # The version that scrypt already uses.
