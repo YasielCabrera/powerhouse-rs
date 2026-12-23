@@ -18,6 +18,8 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub version: u32,
+    /// The end of a file name, without a dot. It can be empty.
+    pub extension: String,
     pub specification: Value,
 }
 #[derive(Clone)]
@@ -67,15 +69,15 @@ pub(crate) fn models(w: &Workspace) -> BTreeMap<String, ModelInfo> {
         .registry()
         .iter()
         .map(|model| {
-            let name = model.definition()["model"]["name"]
-                .as_str()
-                .unwrap_or(model.id());
+            let about = &model.definition()["model"];
+            let name = about["name"].as_str().unwrap_or(model.id());
             (
                 model.id().into(),
                 ModelInfo {
                     id: model.id().into(),
                     name: name.into(),
                     version: model.version(),
+                    extension: about["extension"].as_str().unwrap_or_default().into(),
                     specification: model.specification().clone(),
                 },
             )

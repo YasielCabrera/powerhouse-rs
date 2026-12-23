@@ -34,6 +34,14 @@ struct Options {
     /// Exercise a real private policy and wallet grant in a disposable workspace.
     #[arg(long, requires = "smoke_test", conflicts_with = "smoke_account")]
     smoke_sharing: bool,
+    /// Export a changed Sprint two times to the same file in this folder.
+    #[arg(
+        long,
+        value_name = "FOLDER",
+        requires = "smoke_test",
+        conflicts_with_all = ["smoke_account", "smoke_sharing"]
+    )]
+    smoke_export: Option<PathBuf>,
     /// Runtime JSON, with paths resolved relative to the file.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -88,6 +96,9 @@ fn main() -> Result<()> {
         app = app.smoke_test(output);
         if args.smoke_sharing {
             app = app.smoke_sharing();
+        }
+        if let Some(folder) = args.smoke_export {
+            app = app.smoke_export(folder);
         }
         if let Some(dir) = &disposable {
             app.runtime.config = Config::at(dir.path());

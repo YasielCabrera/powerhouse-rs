@@ -1,17 +1,18 @@
 use crate::{
-    Commands, EditorFactory,
+    EditorFactory,
     dialogs::{Dialog, DialogState},
     editor::{Actions, Editor, EditorContext},
     egui::{self, *},
     session::{Session, Update},
     smoke::Smoke,
     theme::*,
-    workspace::{Command, Item, Snapshot, is_drive},
+    workspace::{ARCHIVES, Command, Item, Snapshot, archive_name, is_archive, is_drive},
 };
 use ph_sdk::{Document, DocumentKey};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -434,13 +435,19 @@ impl Shell {
                     }
                 }
                 if tool(ui, icon::UPLOAD_SIMPLE, "Import document archive").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Powerhouse documents", &ARCHIVES)
+                        .pick_file()
                 {
                     self.send(Command::Import(path));
                 }
                 if let Some(doc) = &data.selected {
-                    if tool(ui, icon::DOWNLOAD_SIMPLE, "Export document").clicked() {
-                        export(ui, &self.session.commands, doc);
+                    let button = tool(ui, icon::DOWNLOAD_SIMPLE, "Export document");
+                    ui.data_mut(|d| {
+                        d.insert_temp(Id::unique("export-control"), button.rect.center())
+                    });
+                    if button.clicked() {
+                        self.export(doc);
                     }
                     if tool(ui, icon::CLOCK_COUNTER_CLOCKWISE, "Toggle activity").clicked() {
                         self.activity = !self.activity;
@@ -656,6 +663,33 @@ impl Shell {
             Tab::History => activity(ui, &self.data),
         });
     }
+    fn export(&self, doc: &Document) {
+        let model = self.session.models.get(&doc.header.document_type);
+        let name = archive_name(doc, model);
+        // An acceptance run must not wait for a dialog of the system.
+        let path = match &self.smoke {
+            Some(smoke) => smoke.save_dialog(&name),
+            None => rfd::FileDialog::new()
+                .add_filter("Powerhouse document", &["phd"])
+                .set_file_name(name)
+                .save_file(),
+        };
+        if let Some(path) = path {
+            self.send(Command::Export(doc.key(), path));
+        }
+    }
+    fn import_dropped(&mut self, paths: Vec<PathBuf>) {
+        let (archives, others): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_archive(p));
+        for path in archives {
+            self.send(Command::Import(path));
+        }
+        if let Some(name) = others.first().and_then(|p| p.file_name()) {
+            self.errors = Some(format!(
+                "{} is not a Powerhouse document. Drop a .phd file.",
+                name.to_string_lossy()
+            ));
+        }
+    }
     fn shortcuts(&mut self, ctx: &Context) {
         if self.dialog.is_some() || ctx.egui_wants_keyboard_input() {
             return;
@@ -673,15 +707,6 @@ impl Shell {
                 self.send(Command::Undo(doc.key(), "global".into()));
             }
         }
-    }
-}
-fn export(_ui: &Ui, send: &Commands, doc: &Document) {
-    let name = doc.header.name.replace(['/', '\\'], "_");
-    if let Some(path) = rfd::FileDialog::new()
-        .set_file_name(format!("{name}.phdoc"))
-        .save_file()
-    {
-        send.send(Command::Export(doc.key(), path));
     }
 }
 fn state_fields(ui: &mut Ui, state: &Value) {
@@ -783,6 +808,11 @@ impl eframe::App for Shell {
         self.web.rect = None;
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
+        let dropped = ctx.input(|i| {
+            let files = i.raw.dropped_files.iter();
+            files.map(|f| f.path().to_owned()).collect()
+        });
+        self.import_dropped(dropped);
         let width = ui.available_width();
         if self.sidebar && width >= 710. {
             Panel::left("nav")

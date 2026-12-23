@@ -1,7 +1,11 @@
 //! The same controller powers native windows and headless application tests.
 //! UI code only sends commands. All reads, files and networking run off the UI thread.
+use crate::{
+    ModelInfo,
+    save::{self, Access},
+};
 use anyhow::{Context, Result, ensure};
-use futures::TryStreamExt;
+use futures::{TryStreamExt, stream};
 use ph_attachments::{Options, Service, parse_ref};
 use ph_drive::{Kind, Node};
 use ph_runtime::SyncReport;
@@ -18,7 +22,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 const UI: &str = "connect.workspace";
 pub fn is_drive(ty: &str) -> bool {
@@ -709,25 +712,8 @@ impl Workspace {
     }
     pub(crate) async fn save_file(&self, hash: &str, path: &Path) -> Result<()> {
         let (_, object) = self.attachments.get(hash).await?;
-        let mut stream = object.into_stream();
-        let mut file = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-            .await?;
-        let write = async {
-            while let Some(chunk) = stream.try_next().await? {
-                file.write_all(&chunk).await?;
-            }
-            file.sync_all().await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        drop(file);
-        if write.is_err() {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-        write
+        let bytes = object.into_stream().map_err(Into::into);
+        save::stream(path, Access::Usual, bytes).await
     }
     pub async fn close(mut self) -> Result<()> {
         self.clear_transfers().await;
@@ -738,15 +724,37 @@ impl Workspace {
         drained.and(self.runtime.close().await)
     }
 }
+/// Write a file that only this user can read. It replaces a file with the
+/// same name at once, and a failure leaves that file.
 pub async fn save_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path).await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    Ok(())
+    save::stream(path, Access::Private, stream::iter([Ok(bytes)])).await
+}
+/// The suggested name for an export: `Name.<model extension>.phd`.
+pub fn archive_name(doc: &Document, model: Option<&ModelInfo>) -> String {
+    // The extension of a document model is a part of its own state.
+    let extension = if doc.header.document_type == "powerhouse/document-model" {
+        doc.state["global"]["extension"].as_str()
+    } else {
+        model.map(|m| m.extension.as_str())
+    };
+    let name = match doc.header.name.as_str() {
+        "" => "Untitled",
+        name => name,
+    };
+    let name = match extension.unwrap_or_default().trim_matches('.') {
+        "" => format!("{name}.phd"),
+        extension => format!("{name}.{extension}.phd"),
+    };
+    // A file system refuses these characters, or reads them as a folder.
+    name.replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "_")
+}
+/// The files that Connect imports, and `phdoc` from earlier versions of this
+/// workspace.
+pub const ARCHIVES: [&str; 4] = ["phd", "phdm", "zip", "phdoc"];
+pub fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ARCHIVES.iter().any(|a| a.eq_ignore_ascii_case(e)))
 }
 pub fn peer_id() -> String {
     format!("desktop-{}", Uuid::new_v4())

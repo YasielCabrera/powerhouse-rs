@@ -12,6 +12,7 @@ mod editor_files;
 #[doc(hidden)]
 pub use editor_bridge::EditorQuery;
 mod launch;
+mod save;
 pub use launch::{launch, resource_directory};
 #[cfg(feature = "embedded")]
 mod services;
@@ -46,6 +47,7 @@ pub struct Desktop {
     demo: bool,
     smoke: Option<PathBuf>,
     smoke_sharing: bool,
+    smoke_export: Option<PathBuf>,
     initial_size: [f32; 2],
 }
 impl Desktop {
@@ -59,6 +61,7 @@ impl Desktop {
             demo: false,
             smoke: None,
             smoke_sharing: false,
+            smoke_export: None,
             initial_size: [1200., 780.],
         }
         .editor(editor::SprintEditor::default)
@@ -110,6 +113,10 @@ impl Desktop {
         self.smoke_sharing = true;
         self
     }
+    pub fn smoke_export(mut self, folder: PathBuf) -> Self {
+        self.smoke_export = Some(folder);
+        self
+    }
     pub fn run(mut self) -> Result<()> {
         let editors = std::mem::take(&mut self.editors);
         let smoke = self.smoke.take();
@@ -117,6 +124,7 @@ impl Desktop {
         let testing = smoke.is_some();
         let account = testing && !self.runtime.config.memory;
         let sharing = self.smoke_sharing;
+        let export = self.smoke_export.take();
         let (tx, rx) = mpsc::channel();
         self.run_window(
             async |_| Ok(()),
@@ -127,7 +135,7 @@ impl Desktop {
                     title,
                     editors,
                     web,
-                    smoke.map(|p| smoke::Smoke::new(p, tx, account, sharing)),
+                    smoke.map(|p| smoke::Smoke::new(p, tx, account, sharing).export(export)),
                 )))
             },
         )?;

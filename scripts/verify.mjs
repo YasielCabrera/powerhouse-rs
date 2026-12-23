@@ -9,6 +9,7 @@ import {
   globSync,
   mkdirSync,
   openSync,
+  rmSync,
   writeFileSync,
   readFileSync,
 } from "node:fs";
@@ -615,6 +616,15 @@ if (desktop) {
   add("Native desktop", exe("ph-desktop"), [
     "--smoke-test",
     screenshot("native"),
+  ]);
+  const exports = join(target, "verification", "exports");
+  rmSync(exports, { recursive: true, force: true });
+  mkdirSync(exports, { recursive: true });
+  add("Export a document twice", exe("ph-desktop"), [
+    "--smoke-export",
+    exports,
+    "--smoke-test",
+    screenshot("export"),
   ]);
   add("Account panel", exe("ph-desktop"), [
     "--smoke-account",
