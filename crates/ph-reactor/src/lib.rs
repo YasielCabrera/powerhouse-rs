@@ -23,6 +23,7 @@ mod execution;
 mod inspection;
 mod jobs;
 mod scheduler;
+mod structure;
 pub use scheduler::WorkerStats;
 pub mod keyframes;
 mod links;
@@ -211,6 +212,7 @@ struct Inner {
     profile_checked: AtomicBool,
     records_checked: AtomicBool,
     upgrading: tokio::sync::Mutex<()>,
+    structure: tokio::sync::Mutex<structure::Structure>,
     parents: std::sync::OnceLock<ParentIndex>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
@@ -258,6 +260,7 @@ impl Builder {
             Arc::new(Inner {
                 ahead: self.store.ahead(),
                 unsettled: Default::default(),
+                structure: Default::default(),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),

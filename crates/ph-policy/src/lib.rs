@@ -18,7 +18,8 @@ pub use grants::{
     mentioned_group_ids, referenced_group_ids, validate_grant, validate_initial_grants,
 };
 pub use reads::{
-    GroupReferences, ReadGate, always_readable, domain_scopes, unheld_scopes_read_on_state,
+    GroupReferences, ReadGate, always_readable, domain_scopes, reads_on_state,
+    unheld_scopes_read_on_state,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
