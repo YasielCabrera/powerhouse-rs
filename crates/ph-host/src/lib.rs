@@ -11,6 +11,7 @@ pub mod tokens;
 mod verb;
 pub mod window;
 use anyhow::{Context, Result, bail, ensure};
+pub use browser::{WORKFLOWS, open_workflows};
 pub use native::Server;
 use ph_runtime::{Config, DriveDeclaration, Protocol};
 use serde::{Deserialize, Serialize};

@@ -157,7 +157,7 @@ try {
   };
   // A setting that cannot be applied stops the build and is named.
   for (const [key, change] of Object.entries({
-    "connect.app.workflowsEnabled": { app: { workflowsEnabled: true } },
+    "connect.app.studioMode": { app: { studioMode: true } },
     "connect.branding.icon": { branding: { icon: "missing.png" } },
     "connect.branding.favicon": { branding: { favicon: "models.mjs" } },
     "connect.drives.icons.folder": { drives: { icons: { folder: "no.png" } } },

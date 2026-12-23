@@ -237,6 +237,23 @@ fn a_deployment_changes_only_what_the_build_leaves_open() -> Result<()> {
     assert_eq!(served(packaged.clone())?, packaged);
     let authored = json!({"connect":{"app":{"basePath":""}}});
     assert_eq!(served(authored)?, packaged);
+    // A site with the workflow screens accepts the setting that built it. The
+    // file does not repeat it, because a kept client of an earlier site reads it.
+    let screens = |on: bool| json!({"connect":{"app":{"workflowsEnabled":on}}});
+    let mut built = packaged.clone();
+    built["connect"]["app"]["workflowScreens"] = true.into();
+    let folder = temp.path().join("screens");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("index.html"), "page")?;
+    fs::write(folder.join("powerhouse.config.json"), built.to_string())?;
+    let archive = temp.path().join("screens.zip");
+    pack(&folder, &archive)?;
+    let apply = |on| Bundle::open(&archive, None)?.with_settings(&screens(on));
+    assert_eq!(apply(true)?.configuration(), Some(built));
+    let refused = format!("{:#}", apply(false).err().unwrap());
+    assert!(refused.contains("workflowsEnabled"), "{refused}");
+    let refused = error(&screens(true));
+    assert!(refused.contains("workflowsEnabled"), "{refused}");
     // An empty address turns off what the build turned on.
     let off = json!({"connect":{"renown":{"url":"","adapters":{"privy":{"clientId":"a"}}}}});
     assert_eq!(served(off)?["connect"]["renown"]["url"], "");
@@ -370,6 +387,7 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
     for name in [
         "connect.js",
         "generic.js",
+        "design.js",
         "workbox.js",
         "style.css",
         "template.html",
@@ -388,7 +406,7 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
         fs::write(src.join(name), name)?;
     }
     let manifest = serde_json::json!({"format":"ph-connect-shell","license":"AGPL-3.0-only",
-        "schemaVersion":2,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
+        "schemaVersion":3,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
     fs::write(src.join("ph-shell.json"), manifest.to_string())?;
     let record = Shell::pack(&src, &target)?;
     let batch = Shell::open(&target, Some(&record.sha256))?;
@@ -416,7 +434,7 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
     }
     for (key, value, reason) in [
         ("rpc", 3, "unsupported Connect shell"),
-        ("schemaVersion", 1, "Build it again"),
+        ("schemaVersion", 2, "Build it again"),
     ] {
         let mut wrong = manifest.clone();
         wrong[key] = value.into();

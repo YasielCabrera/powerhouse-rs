@@ -240,10 +240,11 @@ impl Command {
                     )
                 };
                 if !*no_build {
-                    step(
-                        "crates/ph-connect-worker/js/build.mjs",
-                        &["--runtime-only".as_ref()],
-                    )?;
+                    let mut worker = vec!["--runtime-only".as_ref()];
+                    if public.pointer(WORKFLOWS) == Some(&json!(true)) {
+                        worker.push("--workflows".as_ref());
+                    }
+                    step("crates/ph-connect-worker/js/build.mjs", &worker)?;
                     let result = Process::new("cargo")
                         .args([
                             "build",
@@ -326,18 +327,52 @@ impl Command {
     }
 }
 
+/// The public setting that decides whether the page loads the workflow screens.
+const WORKFLOWS: &str = "/connect/app/workflowsEnabled";
+
+/// As in TypeScript, a composition decides alone. Without one, the setting of
+/// Connect wins over the one of the whole project. The build does the work of
+/// the plugin, because the worker of the site must also permit its drive.
+fn workflow_screens(public: &mut Value) -> Result<bool> {
+    if let Some(plugins) = public
+        .pointer_mut("/connect/composition")
+        .and_then(Value::as_array_mut)
+    {
+        let found = plugins
+            .iter()
+            .position(|p| p["module"] == ph_host::WORKFLOWS);
+        let Some(index) = found else {
+            return Ok(false);
+        };
+        let entry = plugins.remove(index);
+        let config = entry["config"].as_object().cloned().unwrap_or_default();
+        let mut drives = public
+            .pointer("/connect/drives/defaultDrives")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        ph_host::open_workflows(&config, &mut drives).context("connect.composition")?;
+        public["connect"]["drives"]["defaultDrives"] = json!(drives);
+        return Ok(true);
+    }
+    let on = |pointer| public.pointer(pointer).and_then(Value::as_bool);
+    if on(WORKFLOWS) == Some(false) && on("/workflows/enabled") == Some(true) {
+        eprintln!(
+            "warning: powerhouse.config.json sets workflows.enabled but also connect.app.workflowsEnabled: false, so the site has no workflow screens. Remove workflowsEnabled from connect.app to follow workflows.enabled"
+        );
+    }
+    Ok(on(WORKFLOWS)
+        .or_else(|| on("/workflows/enabled"))
+        .unwrap_or(false))
+}
+
 /// Refuse what a build would otherwise drop in silence.
 fn supported(public: &Value) -> Result<()> {
     let on = |pointer: &str| public.pointer(pointer) == Some(&json!(true));
-    let workflows = "/connect/app/workflowsEnabled";
     for (pointer, reason) in [
         (
             "/connect/app/studioMode",
-            "Studio is not part of a Rust site. Remove the setting, or build this site with TypeScript",
-        ),
-        (
-            workflows,
-            "a Rust site has no workflow screens. Remove the setting, or build this site with TypeScript",
+            "Vetra Studio is not part of a Rust site, and TypeScript 6.4 removes it. Remove the setting. For Workflow Studio, set connect.app.workflowsEnabled to true",
         ),
         (
             "/connect/packages/liveReload",
@@ -351,14 +386,10 @@ fn supported(public: &Value) -> Result<()> {
     for plugin in plugins.and_then(Value::as_array).into_iter().flatten() {
         let name = plugin["module"].as_str().unwrap_or_default();
         ensure!(
-            !name.contains("vetra-studio") && !name.ends_with("/plugins/workflows"),
-            "connect.composition: a Rust site does not have {name}. Remove it, or build this site with TypeScript"
+            !name.contains("vetra-studio"),
+            "connect.composition: a Rust site does not have {name}, and TypeScript 6.4 removes it. Remove the entry"
         );
     }
-    ensure!(
-        !on("/workflows/enabled") || public.pointer(workflows).is_some_and(|v| v == false),
-        "workflows.enabled: it also turns on the workflow screens of Connect, which a Rust site does not have. Set connect.app.workflowsEnabled to false to run workflows only on the server"
-    );
     Ok(())
 }
 
@@ -374,6 +405,7 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
         format!("{name} has a setting that a Rust site does not support")
     })?;
     let base = ph_connect::base_path(&public)?;
+    let workflows = workflow_screens(&mut public)?;
     let connect = public
         .get_mut("connect")
         .and_then(Value::as_object_mut)
@@ -389,9 +421,12 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
     protocol.feature_flags = Some(replay.into());
     connect.insert("reactor".into(), json!(protocol));
     let app = connect.entry("app").or_insert_with(|| json!({}));
-    app.as_object_mut()
-        .context("expected settings in connect.app")?
-        .insert("basePath".into(), json!(base));
+    let app = app
+        .as_object_mut()
+        .context("expected settings in connect.app")?;
+    app.insert("basePath".into(), json!(base));
+    // The packaging scripts and the page read only this one.
+    app.insert("workflowsEnabled".into(), json!(workflows));
     Ok((public, replay))
 }
 
@@ -488,16 +523,6 @@ mod tests {
                 false,
             ),
             (
-                "connect.app.workflowsEnabled",
-                json!({"connect":{"app":{"workflowsEnabled":true}}}),
-                false,
-            ),
-            (
-                "workflows.enabled",
-                json!({"connect":{},"workflows":{"enabled":true}}),
-                false,
-            ),
-            (
                 "connect.packages.liveReload",
                 json!({"connect":{"packages":{"liveReload":true}}}),
                 false,
@@ -526,6 +551,36 @@ mod tests {
         std::fs::write(&path, r#"{"connect":{"app":{"basePath":"connect"}}}"#)?;
         let (public, _) = public_settings(&path)?;
         assert_eq!(public["connect"]["app"]["basePath"], "/connect/");
+        Ok(())
+    }
+    #[test]
+    fn the_workflow_screens_follow_the_settings_as_in_typescript() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("powerhouse.config.json");
+        let plugin = json!([{"module":ph_host::WORKFLOWS}]);
+        for (config, expected) in [
+            (json!({"connect":{}}), false),
+            (json!({"connect":{},"workflows":{"documents":true}}), false),
+            (json!({"connect":{},"workflows":{"enabled":true}}), true),
+            (json!({"connect":{"app":{"workflowsEnabled":true}}}), true),
+            (
+                json!({"connect":{"app":{"workflowsEnabled":false}},"workflows":{"enabled":true}}),
+                false,
+            ),
+            (json!({"connect":{"composition":plugin}}), true),
+            (
+                json!({"connect":{"composition":[],"app":{"workflowsEnabled":true}}}),
+                false,
+            ),
+        ] {
+            std::fs::write(&path, config.to_string())?;
+            let (public, _) = public_settings(&path)?;
+            assert_eq!(
+                public.pointer(WORKFLOWS),
+                Some(&json!(expected)),
+                "{config}"
+            );
+        }
         Ok(())
     }
     #[test]

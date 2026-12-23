@@ -200,6 +200,14 @@ pub(crate) fn apply(packaged: &Value, settings: &Value) -> Result<Value> {
     {
         *path = text.into();
     }
+    // The build stores this choice under another name, because a client that a
+    // browser kept from an earlier site must not turn on screens that it lacks.
+    if packaged.pointer("/connect/app/workflowScreens") == Some(&true.into())
+        && settings.pointer("/connect/app/workflowsEnabled") == Some(&true.into())
+        && let Some(Value::Object(app)) = settings.pointer_mut("/connect/app")
+    {
+        app.remove("workflowsEnabled");
+    }
     check("", &settings, Some(packaged), &SETTINGS)?;
     let mut merged = packaged.clone();
     merge(&mut merged, &settings);

@@ -204,6 +204,54 @@ fn placement_and_start_order_name_existing_parts() {
 }
 
 #[test]
+fn a_host_turns_on_the_workflow_screens_as_in_typescript() {
+    let plugin = "@powerhousedao/connect/plugins/workflows";
+    let generic = "@powerhousedao/connect/plugins/generic";
+    let on = ("reactor.workflows", json!(true));
+    let site = |settings: &[(&str, Value)]| {
+        let deployment = single(CONNECT, settings).unwrap();
+        assert_eq!(deployment.notices, Vec::<String>::new());
+        deployment.connect.unwrap()["connect"].clone()
+    };
+    let enabled = |settings: &[(&str, Value)]| site(settings)["app"]["workflowsEnabled"].clone();
+    assert_eq!(enabled(&[]), Value::Null);
+    assert_eq!(enabled(std::slice::from_ref(&on)), json!(true));
+    // The config of the host wins over its reactor block.
+    for own in [true, false] {
+        let own = json!(own);
+        let settings = [
+            ("reactor.workflows", json!(own == false)),
+            ("config.app.workflowsEnabled", own.clone()),
+        ];
+        assert_eq!(enabled(&settings), own);
+    }
+    // A list of plugins decides alone.
+    assert_eq!(
+        enabled(&[on, ("runner.plugins", json!([generic]))]),
+        json!(false)
+    );
+    let link = "https://example.org/d/workflows";
+    let entry = json!([{"module": plugin, "config": {"drive": link, "name": "Flows"}}]);
+    let connect = site(&[("runner.plugins", entry)]);
+    assert_eq!(connect["app"]["workflowsEnabled"], json!(true));
+    let drives = &connect["drives"]["defaultDrives"];
+    assert_eq!(
+        *drives,
+        json!([{"url": link, "name": "Flows", "icon": null}])
+    );
+    let declared = json!([{"slug": "flows", "name": "Own name", "remote": {"url": link}}]);
+    let entry = json!([{"module": plugin, "config": {"drive": link, "name": "Flows"}}]);
+    let connect = site(&[("runner.plugins", entry), ("reactor.drives", declared)]);
+    assert_eq!(
+        connect["drives"]["defaultDrives"],
+        json!([{"url": link, "name": "Own name", "icon": null}])
+    );
+    let wrong = json!([{"module": plugin, "config": {"drive": "workflows"}}]);
+    let error = single(CONNECT, &[("runner.plugins", wrong)]).unwrap_err();
+    assert!(error.contains("must be the address of a drive"), "{error}");
+}
+
+#[test]
 fn connect_refuses_remote_backends_that_do_not_fit() {
     let remote = |url: &str| json!({"kind": "remote", "remote": {"url": url}});
     let none = json!({});
@@ -275,7 +323,6 @@ fn a_valid_setting_without_an_effect_is_reported() {
         (CONNECT, "runner.devPlugins", json!(["./plugin.js"])),
         (CONNECT, "runner.cspRegistrySync", json!(true)),
         (CONNECT, "config.packages.externalEnabled", json!(true)),
-        (CONNECT, "reactor.workflows", json!(true)),
         (
             SWITCHBOARD,
             "config.switchboard.attachments.downloadTargetMaxTtlSeconds",

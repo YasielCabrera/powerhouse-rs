@@ -6,6 +6,36 @@ fn origin(link: &str) -> Option<&str> {
     link.rsplit_once("/d/").map(|(base, _)| base)
 }
 
+/// The plugin that puts the workflow screens into Connect.
+pub const WORKFLOWS: &str = "@powerhousedao/connect/plugins/workflows";
+
+/// Open the drive that an entry of this plugin names, as TypeScript does. The
+/// name of the entry shows until the browser has the drive.
+pub fn open_workflows(
+    entry: &serde_json::Map<String, Value>,
+    drives: &mut Vec<Value>,
+) -> Result<()> {
+    if let Some(key) = entry.keys().find(|key| *key != "drive" && *key != "name") {
+        bail!("{WORKFLOWS}: unknown setting {key}");
+    }
+    let name = entry.get("name").unwrap_or(&Value::Null);
+    ensure!(
+        name.is_null() || name.as_str().is_some_and(|name| !name.is_empty()),
+        "{WORKFLOWS}: name must be a text"
+    );
+    let Some(drive) = entry.get("drive") else {
+        return Ok(());
+    };
+    ensure!(
+        drive.as_str().and_then(origin).is_some(),
+        "{WORKFLOWS}: drive must be the address of a drive, such as https://example.org/d/workflows"
+    );
+    if drives.iter().all(|other| other["url"] != *drive) {
+        drives.push(json!({"url":drive,"name":name,"icon":null}));
+    }
+    Ok(())
+}
+
 type Connect = Member<ConnectRunner, ConnectConfig>;
 
 /// The replay settings of the browser. Its reactor block wins over the same
@@ -89,11 +119,6 @@ fn unused(host: &Connect, compound: bool, mode: &str, notices: &mut Vec<String>)
         }
     }
     for (key, set, why) in [
-        (
-            "reactor.workflows",
-            host.reactor.workflows == Some(true),
-            "A Rust site has no workflow screens. The Switchboard has a setting of its own.",
-        ),
         (
             "reactor.router",
             host.reactor.router.is_some() && mode == "worker",
@@ -336,6 +361,18 @@ pub(crate) fn project(
             }
         }
     }
+    let plugins = host.plugins(host.runner.plugins.as_ref())?;
+    let workflows = plugins.iter().find(|entry| entry.module == WORKFLOWS);
+    // A declared drive keeps its place, name and icon.
+    if let Some(entry) = workflows {
+        open_workflows(&entry.config, &mut defaults).context(host.label.clone())?;
+    }
+    // The plugins of a host decide alone, then its config and its reactor block.
+    let own = connect["app"]["workflowsEnabled"].as_bool();
+    let listed = host.runner.plugins.is_some().then_some(workflows.is_some());
+    if let Some(on) = listed.or(own).or(r.workflows) {
+        connect["app"]["workflowsEnabled"] = json!(on);
+    }
     for drive in &mut defaults {
         let Some(url) = drive["url"].as_str() else {
             continue;
@@ -382,7 +419,7 @@ pub(crate) fn project(
     // through operator approval before they are included in this build.
     connect["packages"]["externalEnabled"] = json!(false);
     connect["packages"]["liveReload"] = json!(false);
-    for entry in host.plugins(host.runner.plugins.as_ref())? {
+    for entry in &plugins {
         let module = entry.module.as_str();
         let cfg = &entry.config;
         match module {
@@ -396,6 +433,7 @@ pub(crate) fn project(
                     connect["home"]["background"] = value.clone();
                 }
             }
+            WORKFLOWS => {}
             _ => notices.push(format!(
                 "Include {module} through a browser package to activate its UI."
             )),
