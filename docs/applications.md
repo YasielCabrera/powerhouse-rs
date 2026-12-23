@@ -309,4 +309,36 @@ For a custom [processor](../crates/ph-processors/src/processor.rs), stage local 
 
 ## Ship and test
 
-Run the generated project's portable cases with `cargo test --all-features`. After you install the `wasm32-unknown-unknown` target, `ph-rs model check` runs the same cases against the WebAssembly build, and `ph-rs build` writes an npm package to `dist/package`. Continue with [publishing and consuming models](packages.md), [hosting and backups](operations.md), and [compatibility qualification](qualification.md).
+Run the generated project's portable cases with `cargo test --all-features`. After you install the `wasm32-unknown-unknown` target, `ph-rs model check` checks a release, and `ph-rs build` writes an npm package to `dist/package`. Continue with [publishing and consuming models](packages.md), [hosting and backups](operations.md), and [compatibility qualification](qualification.md).
+
+### Check the models before a release
+
+`ph-rs model check` answers whether the models of a project can be published. It leaves no files in the project except the compiled code in `target`:
+
+1. It compiles the models to WebAssembly and loads them.
+2. It runs the cases in `cases/`.
+3. It compares the models with each other. Two models of a package cannot have different scalars with the same name, and an upgrade must accept a new document of the version before.
+4. It builds the npm package in a temporary folder and verifies it, as `ph-rs build` does.
+5. It loads that package in a server with a store in memory, which has no address. The server makes the GraphQL API and creates a document with each version of each model.
+
+The command prints one result for each version of a model, and reports all problems and not only the first one:
+
+```json
+{
+  "models": [
+    {
+      "cases": [{ "file": "cases/note.json", "name": "team-notes", "status": "ok", "steps": 4 }],
+      "name": "Note",
+      "problems": [],
+      "status": "ok",
+      "type": "team-notes/note",
+      "version": 1
+    }
+  ],
+  "package": { "digest": "4a88…", "name": "team-notes", "version": "0.1.0" },
+  "problems": [],
+  "status": "ok"
+}
+```
+
+`problems` at the top has what belongs to no model, for example a case file for a model that does not exist, or a file in `src/models` that the index does not name. If the project does not compile or a model does not load, `models` is empty. If something is wrong, `status` is `failed` there and at the model, stderr lists the problems, and the exit code is 1.
