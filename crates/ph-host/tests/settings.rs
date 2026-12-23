@@ -99,6 +99,25 @@ fn an_unknown_setting_stops_the_import_with_its_name() {
 }
 
 #[test]
+fn an_assistant_host_is_refused_with_what_works() {
+    let module = "@powerhousedao/clint/mastra-runner";
+    let member = json!({"agent": host(module, &[])});
+    let root = json!({"name": "all", "runner": {"module": COMPOUND},
+        "children": {"helper": {"host": "agent"}}});
+    let alone = single(module, &[]).unwrap_err();
+    let shell = single("@powerhousedao/clint/clint-runner", &[]).unwrap_err();
+    // That host has no Reactor of its own. A child of it has one.
+    assert!(shell.contains("its mastra-runner child"), "{shell}");
+    for error in [alone, shell, deploy(root, member).unwrap_err()] {
+        for part in ["TypeScript CLI (ph run)", "remote.url", "docs/interop.md"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+    let error = single("@team/other", &[]).unwrap_err();
+    assert!(error.contains("no Rust host adapter for @team/other"));
+}
+
+#[test]
 fn a_wrong_value_is_named_but_never_repeated() {
     for (module, key, value, expected) in [
         (
