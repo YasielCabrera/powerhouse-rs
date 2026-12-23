@@ -31,6 +31,14 @@ try {
     "--name",
     "@sample/quota",
   );
+  await command(
+    "package",
+    "import",
+    join(root, "interop/typed-client/shapes.ts"),
+    "drawings",
+    "--name",
+    "@sample/drawing",
+  );
   const guest = join(
     target,
     "wasm32-unknown-unknown/release/examples/board_model.wasm",
@@ -70,6 +78,7 @@ try {
   );
   assert.equal(await readFile(join(cwd, "src/manual.rs"), "utf8"), "// keep");
   await codegen("boards", "lab/board", "board");
+  await codegen("drawings", "example/drawing", "drawing");
   await copyFile("interop/typed-client/main.rs", join(cwd, "src/main.rs"));
   await copyFile("Cargo.lock", join(cwd, "Cargo.lock"));
   await writeFile(

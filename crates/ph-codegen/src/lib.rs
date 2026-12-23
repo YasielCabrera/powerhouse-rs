@@ -143,6 +143,49 @@ mod tests {
         assert!(output.contains("pub enum Status"));
         assert!(output.contains("SelectItem("));
         assert!(output.contains("::ph_sdk::Field"));
+        // An interface that no field uses. The objects implement it.
+        assert!(output.contains("pub enum ActivityRecord"));
+        Ok(())
+    }
+    #[test]
+    fn an_interface_is_an_enum_of_the_objects_that_implement_it() -> Result<()> {
+        use ph_model::{ModelBuilder, ModelType};
+        use serde::{Deserialize, Serialize};
+        #[derive(Serialize, Deserialize, ModelType)]
+        #[ph(interface)]
+        struct Shape {
+            id: String,
+        }
+        #[derive(Serialize, Deserialize, ModelType)]
+        #[ph(implements(Shape))]
+        struct Circle {
+            id: String,
+            radius: f64,
+        }
+        #[derive(Serialize, Deserialize, ModelType)]
+        #[ph(interface)]
+        struct Label {
+            text: String,
+        }
+        #[derive(Serialize, Deserialize, ModelType)]
+        struct Drawing {
+            shapes: Vec<Shape>,
+            first: Option<Circle>,
+            title: Option<Label>,
+        }
+        let empty = Drawing {
+            shapes: vec![],
+            first: None,
+            title: None,
+        };
+        let model = ModelBuilder::new("lab/drawing", "Drawing", 1, empty).build()?;
+        let source: String = generate(&model)?.split_whitespace().collect();
+        assert!(source.contains(
+            r#"#[serde(tag="__typename")]pubenumShape{#[serde(rename="Circle")]Circle(::std::boxed::Box<Circle>),}"#
+        ), "{source}");
+        assert!(source.contains("pubshapes:::std::vec::Vec<super::types::Shape>"));
+        // Nothing implements this one, so its fields are all there is.
+        assert!(source.contains("pubstructLabel{"));
         Ok(())
     }
 }
