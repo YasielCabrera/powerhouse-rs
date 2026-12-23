@@ -63,9 +63,14 @@ async fn job_limits_follow_the_settings_and_errors_name_them() -> Result<()> {
     let node = Runtime::open(config(json!({"limits": limits}), None)?).await?;
     let goal = |text: String| Action::new("SET_GOAL", json!({"goal": text}));
     let short = || goal("short".into());
-    write(&node, ph_examples::SPRINT, vec![short(); 10]).await?;
+    // Copies of one action share its ID, so the server drops them. It refuses
+    // them when the time in their signatures differs.
+    let shorts = |count: usize| (0..count).map(|_| short()).collect::<Vec<_>>();
+    let job = write(&node, ph_examples::SPRINT, shorts(10)).await?;
+    let written = job.result.context("no result")?.appended;
+    ensure!(written == 10, "{written} operations");
     refused(
-        write(&node, ph_examples::SPRINT, vec![short(); 11]).await,
+        write(&node, ph_examples::SPRINT, shorts(11)).await,
         &["11 actions", "node.limits.maxActions is 10"],
     )?;
     refused(
