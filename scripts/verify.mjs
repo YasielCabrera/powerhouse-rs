@@ -723,7 +723,10 @@ async function runStep(test, overlapped) {
   const status = await new Promise((done) => {
     // An occluded native window can stop receiving redraws, including
     // the in-window timeout. Bound this one disposable process as well.
-    const timeout = bin === exe("ph-desktop") ? 90_000 : undefined;
+    // A script that hangs, for example in a browser, fails after 30 minutes.
+    // The builds and the tests of Cargo can take longer on a new machine.
+    const limits = { [exe("ph-desktop")]: 90_000, [node]: 30 * 60_000 };
+    const timeout = limits[bin];
     const child = spawn(bin, args, {
       env: { ...env, ...extra },
       stdio: overlapped ? ["ignore", output, output] : "inherit",
