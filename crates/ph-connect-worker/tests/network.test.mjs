@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Network } from "../js/network.mjs";
 import { ReactorHost } from "../js/host.mjs";
+import { remotePolicy } from "../js/origins.mjs";
 for (const fail of [false, true]) {
   test(
     "explicit pull catches changes after a " +
@@ -402,4 +403,30 @@ test("tabs follow the sync status of each document", async () => {
   ]);
   network.introduce({ post: (message) => tab.push(message) });
   assert.deepEqual(statuses(tab), []);
+});
+
+test("a site syncs with its own server and the ones of its settings", () => {
+  const may = (settings, url) =>
+    remotePolicy("https://site.example", settings)(new URL(url));
+  const connect = {
+    drives: {
+      defaultDrives: [
+        { url: "https://drives.example/d/one" },
+        { url: "${origin}/d/two" },
+      ],
+      allowedOrigins: ["https://hub.example:8443/"],
+    },
+    instance: { remoteBackends: [{ url: "https://team.example/d/x" }] },
+  };
+  for (const host of ["site", "drives", "team", "hub"]) {
+    const port = host === "hub" ? ":8443" : "";
+    assert(may({ connect }, `https://${host}.example${port}/graphql/r`));
+  }
+  assert.throws(() => may({ connect }, "https://hub.example/graphql/r"), {
+    message:
+      "RemoteDenied: this site does not sync with https://hub.example. Its setting connect.drives.allowedOrigins can permit it",
+  });
+  assert.throws(() => may({}, "http://site.example/graphql/r"), /RemoteDenied/);
+  const drives = { allowedOrigins: ["*"] };
+  assert(may({ connect: { drives } }, "http://any.example/graphql/r"));
 });

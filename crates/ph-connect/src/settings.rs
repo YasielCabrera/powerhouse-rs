@@ -15,6 +15,8 @@ enum Rule {
     Address,
     /// An address that its object cannot be without.
     Link,
+    /// The scheme, the host and the port of a server, or `*` for all servers.
+    Origin,
     /// An address, a data URI or an empty text. A deployment has no project
     /// files.
     Image,
@@ -65,7 +67,7 @@ const BACKEND: Rule = Keys(&[
     ("realtime", Flag),
 ]);
 /// The part of `connectRuntimeConfigSchema` that the page or the worker reads
-/// only at runtime.
+/// only at runtime. `allowedOrigins` exists only in a Rust site.
 const SETTINGS: Rule = Keys(&[(
     "connect",
     Keys(&[
@@ -91,6 +93,7 @@ const SETTINGS: Rule = Keys(&[(
             Keys(&[
                 ("allowAddDrive", Flag),
                 ("defaultDrives", List(&DRIVE)),
+                ("allowedOrigins", List(&Origin)),
                 (
                     "preserveStrategy",
                     Choice(&["preserve-all", "preserve-by-url-and-detach"]),
@@ -213,6 +216,7 @@ fn check(at: &str, new: &Value, packaged: Option<&Value>, rule: &Rule) -> Result
         | (Number, Value::Number(_)) => return Ok(()),
         (Choice(names), Value::String(text)) if names.contains(&&**text) => return Ok(()),
         (Address, Value::String(text)) if address(text) => return Ok(()),
+        (Origin, Value::String(text)) if text == "*" || origin(text) => return Ok(()),
         (Image, Value::String(text)) if address(text) || text.starts_with("data:image/") => {
             return Ok(());
         }
@@ -271,6 +275,7 @@ fn check(at: &str, new: &Value, packaged: Option<&Value>, rule: &Rule) -> Result
         (Address | Link, _) => {
             "an http or https address, or one that starts with ${origin}/".into()
         }
+        (Origin, _) => "an origin such as https://hub.example, or * for all servers".into(),
         (Image, _) => "the address of an image or a data URI. A deployment has no files".into(),
         (List(_), _) => "a list".into(),
         (Map(_) | Keys(_), _) => "an object".into(),
@@ -290,6 +295,16 @@ fn changed(at: &str, old: &Value, new: &Value) -> Option<String> {
         }
         _ => (old != new).then(|| at.into()),
     }
+}
+
+fn origin(text: &str) -> bool {
+    ["https://", "http://"]
+        .iter()
+        .filter_map(|scheme| text.strip_prefix(scheme))
+        .map(|rest| rest.strip_suffix('/').unwrap_or(rest))
+        .any(|host| {
+            !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || "/?#@*".contains(c))
+        })
 }
 
 fn address(text: &str) -> bool {

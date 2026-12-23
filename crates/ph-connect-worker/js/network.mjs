@@ -228,13 +228,17 @@ export class Network {
         throw Error("IdentityMismatch");
     };
   }
+  async permit(url) {
+    const { allowRemote } = this.host.options;
+    if (allowRemote && !(await allowRemote(new URL(url))))
+      throw Error("RemoteDenied: this site does not sync with " + url.origin);
+  }
   async credential(entry, check = this.guard(entry)) {
     check();
     // Recheck after restart. The previous deployment may have allowed a
     // different set of remote endpoints.
     const target = new URL(entry.url);
-    const allow = this.host.options.allowRemote;
-    if (allow && !(await allow(new URL(target)))) throw Error("RemoteDenied");
+    await this.permit(target);
     check();
     const token =
       this.host.wallet && this.host.user
@@ -335,12 +339,8 @@ export class Network {
         const url = new URL(config.parameters.url);
         if (url.username || url.password || url.search || url.hash)
           throw new Error("Remote URLs cannot carry secrets");
-        if (
-          this.host.options.allowRemote &&
-          !(await this.host.options.allowRemote(new URL(url)))
-        )
-          throw new Error("RemoteDenied");
-        this.host.wallet?.peer(url);
+        await this.permit(url);
+        if (this.host.user) this.host.wallet?.peer(url);
         this.host.authorize();
         const { branch } = parseCollection(collectionId);
         const entry = {
