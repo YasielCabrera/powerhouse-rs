@@ -340,6 +340,7 @@ if (profiles.has("interop")) {
     "import.mjs",
     "registry.mjs",
     "npm.mjs",
+    "npm-registry.mjs",
   ]) {
     play(script, script);
   }

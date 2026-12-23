@@ -172,6 +172,18 @@ builder.withUpgradeManifests(upgradeManifests);
 const edit = BoardV2.actions.renameBoard({ title: "Release" });
 ```
 
+**The package has models only.** It has no editors, subgraphs or processors. Its `powerhouse.manifest.json` has the name, the version, the models, and a description and a publisher if they are known. `ph-rs build` takes them from `description`, the first of `authors` and `homepage` in `Cargo.toml`. It writes `repository` to `package.json`. `export-npm` has `--description`, `--publisher`, `--publisher-url` and `--repository`. Without a description or a publisher, the first model supplies them.
+
+**From a registry, the hosts of TypeScript fetch fixed paths** of a package, and the package has them:
+
+| File | Who loads it |
+| --- | --- |
+| `browser/index.js` | The page of Connect |
+| `browser/document-models/index.js` | The worker of Connect |
+| `node/document-models/index.mjs` | Switchboard |
+
+A package from an earlier version of the command does not have these files. Build and publish a new version. [A test](../interop/npm-registry.mjs) publishes a package to a registry on the same computer and loads it with the loaders of TypeScript.
+
 The package root also supplies `manifest` and `editors`. The `./document-models` entry exports individual `BoardV1` and `BoardV2` modules. Each named export has typed state and action creators. The [npm integration test](../interop/npm.mjs) packs the output, installs it offline, checks consumer types including intentional compile errors, calls the actual TypeScript package loader and exchanges a signed edit.
 
 Browser bundles include the guest bytes. They do not fetch an executable from a peer. The browser must permit WebAssembly compilation. Native consumers can use `--package target/team-board/powerhouse.json` directly. The Wasmi host uses per-call fuel and memory limits. Node and browser WebAssembly rely on trusted input and their host's resource controls.

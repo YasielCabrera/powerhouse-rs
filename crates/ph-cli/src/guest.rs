@@ -4,6 +4,7 @@ use crate::{connect, project, shared};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use ph_model::Registry;
+use ph_packages::npm::{Details, Distribution};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,8 @@ pub struct Guest {
     pub root: PathBuf,
     pub name: String,
     pub version: String,
+    /// What Cargo.toml says about the project.
+    pub details: Details,
     pub wasm: Vec<u8>,
     pub registry: Registry,
 }
@@ -41,9 +44,18 @@ impl Guest {
         registry.register_all(ph_model_wasm::load_all(&wasm)?)?;
         let (package, _) = project::package(&root, false)?;
         let text = |key: &str| package[key].as_str().map(str::to_owned);
+        // Cargo writes an author as `Name <address>`. The address stays here.
+        let author = package["authors"][0].as_str().unwrap_or_default();
+        let author = author.split('<').next().unwrap_or_default().trim();
         Ok(Self {
             name: text("name").context("missing package name")?,
             version: text("version").context("missing package version")?,
+            details: Details {
+                description: text("description"),
+                publisher: (!author.is_empty()).then(|| author.to_owned()),
+                publisher_url: text("homepage"),
+                repository: text("repository"),
+            },
             root,
             wasm,
             registry,
@@ -174,17 +186,40 @@ pub struct Build {
     #[arg(long)]
     name: Option<String>,
 }
+/// Move what the author added, such as a README or an .npmrc, to the next
+/// package. `place` is a folder in both.
+fn keep(old: &Path, next: &Path, place: &Path, generated: &[String]) -> Result<()> {
+    for entry in fs::read_dir(old.join(place))? {
+        let entry = entry?;
+        let place = place.join(entry.file_name());
+        let name = place.to_string_lossy().replace('\\', "/");
+        let folder = format!("{name}/");
+        if generated.contains(&name) {
+            continue;
+        }
+        let shared = generated.iter().any(|file| file.starts_with(&folder));
+        if entry.file_type()?.is_dir() && (shared || next.join(&place).is_dir()) {
+            keep(old, next, &place, generated)?;
+        } else if !next.join(&place).try_exists()? {
+            let target = next.join(&place);
+            fs::create_dir_all(target.parent().context("missing folder")?)?;
+            fs::rename(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
 impl Build {
     pub fn run(&self) -> Result<Value> {
         let guest = Guest::compile(&self.project)?;
         let name = self.name.as_ref().unwrap_or(&guest.name);
         let suites: Vec<_> = guest.cases()?.into_iter().map(|(_, bytes)| bytes).collect();
         let package =
-            ph_packages::npm::Distribution::build(name, &guest.version, &guest.wasm, &suites)?;
+            Distribution::build(name, &guest.version, &guest.wasm, &suites, &guest.details)?;
         let output = self.out_dir.clone();
         let output = output.unwrap_or_else(|| guest.root.join("dist/package"));
         let output = std::path::absolute(output)?;
         let old = output.try_exists()?;
+        let mut generated = Vec::<String>::new();
         if old && fs::read_dir(&output)?.next().is_some() {
             let file = fs::read(output.join("package.json")).unwrap_or_default();
             let file = serde_json::from_slice::<Value>(&file).unwrap_or_default();
@@ -193,6 +228,10 @@ impl Build {
                 "{} has other files. Choose another folder with --out-dir",
                 output.display()
             );
+            // An earlier version of this command can write files that this one
+            // does not.
+            let files = serde_json::from_value(file["files"].clone());
+            generated = files.unwrap_or_default();
         }
         let parent = output.parent().context("missing output folder")?;
         fs::create_dir_all(parent)?;
@@ -200,14 +239,7 @@ impl Build {
         let next = work.path().join("package");
         let digest = package.write(&next)?.digest()?;
         if old {
-            // Keep what the author added, such as a README or an .npmrc.
-            for entry in fs::read_dir(&output)? {
-                let entry = entry?;
-                let place = next.join(entry.file_name());
-                if entry.file_name() != "cases" && !place.try_exists()? {
-                    fs::rename(entry.path(), place)?;
-                }
-            }
+            keep(&output, &next, Path::new(""), &generated)?;
             fs::rename(&output, work.path().join("old"))?;
         }
         fs::rename(&next, &output)?;
@@ -300,4 +332,31 @@ pub fn package(name: &str, folder: &Path) -> Result<Value> {
         "the project in {} has no package {name}. `ph-rs list` lists its packages, and `ph-rs model inspect TYPE` prints a document model",
         folder.display()
     )
+}
+
+#[test]
+fn a_new_build_keeps_only_the_files_of_the_author() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let [old, next] = ["old", "next"].map(|name| folder.path().join(name));
+    let write = |root: &Path, names: &[&str]| -> Result<()> {
+        for name in names {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().context("folder")?)?;
+            fs::write(path, root.to_string_lossy().as_bytes())?;
+        }
+        Ok(())
+    };
+    let own = ["README.md", "browser/notes.txt", "docs/deep/guide.md"];
+    let generated = ["guest.js", "browser/index.js", "gone/old.js"];
+    write(&old, &own)?;
+    write(&old, &generated)?;
+    write(&next, &["browser/index.js"])?;
+    keep(&old, &next, Path::new(""), &generated.map(String::from))?;
+    for name in own {
+        ensure!(next.join(name).is_file(), "{name} is lost");
+    }
+    let index = fs::read_to_string(next.join("browser/index.js"))?;
+    assert_eq!(index, next.to_string_lossy());
+    ensure!(!next.join("guest.js").exists() && !next.join("gone").exists());
+    Ok(())
 }
