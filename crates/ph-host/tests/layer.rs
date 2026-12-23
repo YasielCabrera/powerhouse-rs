@@ -209,11 +209,6 @@ fn a_setting_without_a_counterpart_is_reported() {
             json!({"storage": {"pglite": {"fsync": false}}}),
             "storage.pglite",
         ),
-        (json!({"auth": {"ownerClaim": true}}), "auth.ownerClaim"),
-        (
-            json!({"auth": {"offlineCredentials": true}}),
-            "auth.offlineCredentials",
-        ),
         (json!({"auth": {"wsRecheckMs": 5}}), "auth.wsRecheckMs"),
         (
             json!({"workers": {"executor": {"poolSize": 5}}}),
@@ -396,4 +391,17 @@ fn variables_come_from_the_file_or_the_shell_and_stay_out_of_messages() {
         error.contains("missing declared host variable ABSENT") && error.contains("--variables"),
         "{error}"
     );
+}
+
+#[test]
+fn a_private_server_keeps_its_owner_and_its_credentials() {
+    let (server, notices) = layer(json!({
+        "auth": {"enabled": true, "ownerClaim": true, "offlineCredentials": false}
+    }))
+    .unwrap();
+    assert_eq!(server.owner_claim, Some(true));
+    assert_eq!(server.offline_credentials, Some(false));
+    assert!(notices.is_empty(), "{notices:?}");
+    let (server, _) = layer(json!({"auth": {"enabled": true}})).unwrap();
+    assert!(server.owner_claim.is_none() && server.offline_credentials.is_none());
 }

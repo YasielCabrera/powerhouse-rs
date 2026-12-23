@@ -771,3 +771,44 @@ fn the_error_about_workflows_leads_to_the_first_run() {
     let answer = server.ask(None, query);
     assert!(answer.contains("UNAUTHENTICATED"), "{answer}");
 }
+
+#[test]
+fn a_host_can_give_the_server_to_its_first_account() {
+    let folder = tempfile::tempdir().unwrap();
+    let check = |auth: Value, extra: &[&str]| {
+        let host = export_with(folder.path(), |host| {
+            host["config"] = json!({"switchboard": {"auth": auth}});
+        });
+        let args = [&["run", &host, "--check"], extra].concat();
+        let output = command(folder.path(), &args).output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        (output.status.success(), error)
+    };
+    let owner = json!({"enabled": true, "ownerClaim": true});
+    let (started, error) = check(owner.clone(), &[]);
+    assert!(started, "{error}");
+    // The limits of a standalone server stay.
+    let (started, error) = check(owner.clone(), &["--memory"]);
+    assert!(!started && error.contains("ownerClaim needs"), "{error}");
+    let offline = json!({"enabled": true, "ownerClaim": true, "offlineCredentials": true});
+    let (started, error) = check(offline, &[]);
+    assert!(
+        !started && error.contains("remote Renown service"),
+        "{error}"
+    );
+
+    let host = export_with(folder.path(), |host| {
+        host["config"] = json!({"switchboard": {"auth": owner}});
+    });
+    let args = ["host", "import", &host, "--output", "out"];
+    let output = command(folder.path(), &args).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && !text.contains("administrator"),
+        "{text}"
+    );
+    let file = fs::read(folder.path().join("out/switchboard.json")).unwrap();
+    let settings: Value = serde_json::from_slice(&file).unwrap();
+    let access = json!({"policy": "ADMIN_ONLY", "ownerClaim": true});
+    assert_eq!(settings["authorization"], access);
+}
