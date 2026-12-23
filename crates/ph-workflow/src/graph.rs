@@ -58,7 +58,7 @@ impl Subgraph for Engine {
             ),
             "parkedWorkflows" => json!(self.parked().await?),
             "fireWorkflow" => json!(
-                self.fire(arg("id")?, arg("delivery")?, a["payload"].clone())
+                self.fire_manually(arg("id")?, arg("delivery")?, a["payload"].clone())
                     .await?
             ),
             "resumeWorkflow" => {

@@ -1,6 +1,8 @@
 //! Compares the rules of the engine with TypeScript. The record comes from
 //! `interop/workflow-rules.mjs`.
-use crate::{Failure, Outcome, Result, Step, Value, conditions, json, template::step_input};
+use crate::{
+    Failure, Outcome, Result, Step, Value, conditions, json, manual, template::step_input,
+};
 
 fn record() -> Value {
     serde_json::from_str(include_str!("../../../interop/workflow-rules.json")).unwrap()
@@ -83,6 +85,18 @@ fn core_steps_give_the_output_of_typescript() {
             }
             Ok(_) => panic!("{case}"),
             Err(error) => json!({"name":error.name,"message":error.message}),
+        };
+        assert!(same(&found, &case[2]), "{case}\nfound {found}");
+    }
+}
+
+#[test]
+fn a_manual_trigger_takes_the_payloads_of_typescript() {
+    for case in record()["inputs"].as_array().unwrap() {
+        let given = case[1].clone();
+        let found = match manual::payload(&json!({"inputs":case[0]}), given) {
+            Ok(value) => json!({"value":value}),
+            Err(error) => json!({"error":error.to_string()}),
         };
         assert!(same(&found, &case[2]), "{case}\nfound {found}");
     }

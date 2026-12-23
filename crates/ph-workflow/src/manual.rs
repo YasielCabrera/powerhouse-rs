@@ -1,6 +1,6 @@
 //! The inputs that the author of a manual trigger declares. A payload is
 //! checked and completed before a person starts the workflow.
-use crate::{Result, Value, json};
+use crate::{Engine, Result, Run, Trigger, Value, dates, ecma, json};
 use anyhow::bail;
 use serde_json::Map;
 
@@ -23,21 +23,22 @@ struct Input {
     options: Vec<(String, String)>,
 }
 fn text(value: &Value) -> Option<String> {
-    let text = value.as_str()?.trim();
+    let text = ecma::trim(value.as_str()?);
     (!text.is_empty()).then(|| text.to_owned())
 }
 fn default_text(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
         Value::String(text) => (!text.is_empty()).then(|| text.clone()),
-        value => Some(value.to_string()),
+        Value::Array(_) | Value::Object(_) => Some(ecma::json(value)),
+        value => Some(ecma::string(value)),
     }
 }
 /// `Label = value`, or a value that is its own label.
 fn option_line(line: &str) -> Option<(String, String)> {
     let (label, value) = match line.split_once(" = ") {
-        Some((label, value)) => (label.trim(), value.trim()),
-        None => (line.trim(), line.trim()),
+        Some((label, value)) => (ecma::trim(label), ecma::trim(value)),
+        None => (ecma::trim(line), ecma::trim(line)),
     };
     let label = if label.is_empty() { value } else { label };
     (!value.is_empty()).then(|| (label.to_owned(), value.to_owned()))
@@ -45,9 +46,9 @@ fn option_line(line: &str) -> Option<(String, String)> {
 fn options(value: &Value) -> Vec<(String, String)> {
     let entry = |entry: &Value| {
         if !entry.is_object() {
-            return option_line(&default_text(entry)?);
+            return option_line(&ecma::string(entry));
         }
-        let value = default_text(&entry["value"])?.trim().to_owned();
+        let value = ecma::trim(&default_text(&entry["value"])?).to_owned();
         let label = text(&entry["label"]).unwrap_or_else(|| value.clone());
         (!value.is_empty()).then_some((label, value))
     };
@@ -84,24 +85,35 @@ fn inputs(config: &Value) -> Vec<Input> {
     }
     inputs
 }
-/// A calendar date, or a date and a time. Without an offset the time is UTC.
-fn date(text: &str) -> Option<String> {
-    let text = text.trim();
-    let time = chrono::DateTime::parse_from_rfc3339(&text.replacen(' ', "T", 1))
-        .or_else(|_| chrono::DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        .map(|time| time.with_timezone(&chrono::Utc));
-    let local = || {
-        let time = text.replacen(' ', "T", 1);
-        ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
-            .iter()
-            .find_map(|form| chrono::NaiveDateTime::parse_from_str(&time, form).ok())
-            .or_else(|| {
-                let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-                (text.len() == 10).then(|| day.and_time(chrono::NaiveTime::MIN))
-            })
-            .map(|time| time.and_utc())
+/// `YYYY-MM-DD`, also with a time and an offset. This refuses the other forms
+/// that JavaScript can read.
+fn is_iso(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = |from: usize, to: usize| {
+        let part = bytes.get(from..to);
+        part.is_some_and(|part| part.iter().all(u8::is_ascii_digit))
     };
-    let time = time.ok().or_else(local)?;
+    let day = digits(0, 4) && digits(5, 7) && digits(8, 10);
+    if !day || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let time = &text[10..];
+    let Some(time) = time.strip_prefix(['T', ' ']) else {
+        return time.is_empty();
+    };
+    let end = time.find(|c: char| !c.is_ascii_digit() && c != ':' && c != '.');
+    let (time, offset) = time.split_at(end.unwrap_or(time.len()));
+    let zone = offset.strip_prefix(['+', '-']).map(|offset| {
+        let digits = offset.bytes().filter(u8::is_ascii_digit).count();
+        digits == 4 && (offset.len() == 4 || (offset.len() == 5 && &offset[2..3] == ":"))
+    });
+    !time.is_empty() && (matches!(offset, "" | "Z") || zone == Some(true))
+}
+/// A time without an offset is a local time of this server.
+fn date(text: &str) -> Option<String> {
+    let text = ecma::trim(text);
+    let ms = dates::parse(text).filter(|_| is_iso(text))?;
+    let time = chrono::DateTime::from_timestamp_millis(ms)?;
     Some(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 impl Input {
@@ -109,12 +121,12 @@ impl Input {
     fn read(&self, raw: &Value) -> std::result::Result<Value, String> {
         let plain = match raw {
             Value::String(text) => Some(text.clone()),
-            Value::Number(_) | Value::Bool(_) => Some(raw.to_string()),
+            Value::Number(_) | Value::Bool(_) => Some(ecma::string(raw)),
             _ => None,
         };
         match self.kind.as_str() {
             "number" => {
-                let parsed = || raw.as_str()?.trim().parse::<f64>().ok();
+                let parsed = || ecma::to_number(raw.as_str()?);
                 let number = raw.as_f64().or_else(parsed).filter(|n| n.is_finite());
                 let whole = |n: f64| n.fract() == 0. && n.abs() < 9e15;
                 number
@@ -126,7 +138,7 @@ impl Input {
                     .ok_or_else(|| "must be a number".into())
             }
             "toggle" => {
-                let word = plain.map(|text| text.trim().to_ascii_lowercase());
+                let word = plain.map(|text| ecma::trim(&text).to_ascii_lowercase());
                 match word.as_deref().filter(|_| !raw.is_number()) {
                     Some("true") => Ok(json!(true)),
                     Some("false") => Ok(json!(false)),
@@ -176,6 +188,19 @@ impl Input {
             }
             _ => self.read(&json!(default)).ok(),
         }
+    }
+}
+impl Engine {
+    /// Start a workflow for a person. A manual trigger can declare inputs, and
+    /// then no run starts with a payload that does not fit. A rerun keeps its
+    /// payload and does not come here.
+    pub async fn fire_manually(&self, id: &str, delivery: &str, mut given: Value) -> Result<Run> {
+        let flow = self.workflow(id)?;
+        let manual = |t: &&Trigger| t.piece_name == crate::CORE && t.trigger_name == "manual";
+        if let Some(trigger) = flow.definition.trigger.as_ref().filter(manual) {
+            given = payload(&trigger.config, given)?;
+        }
+        self.fire(id, delivery, given).await
     }
 }
 /// The payload with each declared input in its type, and with the defaults.

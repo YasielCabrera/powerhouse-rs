@@ -246,6 +246,44 @@ async fn queue_deadlines_and_failure_edges() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_person_starts_a_workflow_only_with_its_inputs() -> Result<()> {
+    let count = json!({"name":"count","type":"number","required":true});
+    let day = json!({"name":"day","type":"text","required":true});
+    let workflow = |inputs: Value| {
+        let trigger = json!({"id":"start","pieceName":CORE,"pieceVersion":"1",
+            "triggerName":"manual","config":{"inputs":inputs}});
+        let check = json!({"value":"{{trigger.payload.count}}"});
+        support::flow("flow", trigger, vec![step("check", "assert", check)])
+    };
+    let store = memory();
+    let engine = Builder::new(store.clone())
+        .workflow(workflow(json!([count]))?)?
+        .build()?;
+    let refused = engine.fire_manually("flow", "none", json!({})).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("count"), "{refused}");
+    assert!(engine.list(None, 10).await?.is_empty());
+
+    let run = engine.fire_manually("flow", "text", json!({"count":"5"}));
+    let first = engine.drive(&run.await?.id).await?;
+    assert_eq!(first.trigger, json!({"count":5}));
+    assert_eq!(first.steps[0].input["value"], 5);
+
+    // The author adds an input that the stored payload does not have.
+    let engine = Builder::new(store)
+        .workflow(workflow(json!([count, day]))?)?
+        .build()?;
+    let refused = engine.fire_manually("flow", "old", json!({"count":5}));
+    assert!(refused.await.is_err());
+    let again = engine.rerun(&first.id, "again").await?;
+    let again = engine.drive(&again.id).await?;
+    assert_eq!(again.trigger, first.trigger);
+    assert_eq!(again.status, Status::Succeeded);
+    assert_eq!(engine.list(None, 10).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn wait_history_restricts_approvers_reason_and_expiry() -> Result<()> {
     let config = json!({"title":"Publish","approvers":["did:pkh:eip155:1:0xabcd"],"reasonRequiredOn":"reject","expiresAfter":1,"expiresUnit":"hours"});
     let flow1 = flow(

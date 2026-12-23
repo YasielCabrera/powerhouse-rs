@@ -3,7 +3,7 @@ mod catalog;
 mod conceal;
 mod editor;
 mod runs;
-use crate::{CORE, Engine, Result, Run, Status, Trigger, Value, async_trait, json};
+use crate::{Engine, Result, Run, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;
 use ph_api::{FieldRequest, RequestContext, Right, Subgraph};
@@ -243,17 +243,9 @@ impl RuntimeGraph {
             "fire" => {
                 let id = workflow()?;
                 self.starts(ctx, id).await?;
-                let mut payload = a["payload"].clone();
-                if self.engine.is_document(id) {
-                    let flow = self.engine.workflow(id)?;
-                    let trigger = flow.definition.trigger.as_ref();
-                    let manual = |t: &&Trigger| t.piece_name == CORE && t.trigger_name == "manual";
-                    if let Some(trigger) = trigger.filter(manual) {
-                        payload = crate::manual::payload(&trigger.config, payload)?;
-                    }
-                }
                 let delivery = Uuid::new_v4().to_string();
-                let result = self.engine.fire(id, &delivery, payload).await?;
+                let payload = a["payload"].clone();
+                let result = self.engine.fire_manually(id, &delivery, payload).await?;
                 self.result(ctx, &result.id).await?
             }
             "rerun" => {
