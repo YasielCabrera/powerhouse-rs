@@ -1,6 +1,7 @@
 //! This example is compiled as an independent application by interop/bindings.mjs.
-//! The three sibling modules are generated from the local package catalog.
+//! The four sibling modules are generated from the local package catalog.
 pub mod board;
+pub mod drawing;
 pub mod quota;
 pub mod quota_v1;
 use ph_runtime::{Config, Runtime};
@@ -13,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
     config.packages = vec![
         "tracking/powerhouse.json".into(),
         "boards/powerhouse.json".into(),
+        "drawings/powerhouse.json".into(),
     ];
     let app = Runtime::open(config.clone()).await?;
     let client = &app.client;
@@ -79,6 +81,13 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(pinned.local.selected.as_deref(), Some("a"));
     let cleared = plan.send(select(Field::Null)).await?;
     assert_eq!(cleared.local.selected, None);
+    let sketch = drawing::Handle::create(client, Creation::default()).await?;
+    sketch
+        .send(drawing::Command::AddCircle(drawing::input::AddCircleInput {
+            id: "c1".into(),
+            radius: 2.5,
+        }))
+        .await?;
     app.close().await?;
 
     let reopened = Runtime::open(config).await?;
@@ -87,9 +96,19 @@ async fn main() -> anyhow::Result<()> {
     let account = quota::Handle::open(&reopened.client, current.key()).await?;
     assert!(account.state().await?.local.visible);
     assert_eq!(account.state().await?.global.minutes, serde_json::Number::from(7));
+    // The state names the shared interface, and the values are the types that
+    // implement it.
+    let sketch = drawing::Handle::open(&reopened.client, sketch.key()).await?;
+    let shapes = sketch.state().await?.global.shapes;
+    let [drawing::types::Shape::Circle(circle), drawing::types::Shape::Group(group)] = &shapes[..]
+    else {
+        anyhow::bail!("unexpected shapes {shapes:?}")
+    };
+    assert_eq!((circle.id.as_str(), circle.radius), ("c1", 2.5));
+    assert_eq!(group.first, drawing::types::Shape::Circle(circle.clone()));
     reopened.close().await?;
     println!(
-        "PASS  Typed Rust client against a TypeScript family and a Wasm model, pinned version, domain failure, upgrade, local state, omitted default, null and restart"
+        "PASS  Typed Rust client against a TypeScript family and a Wasm model, pinned version, domain failure, upgrade, local state, omitted default, null, interface values and restart"
     );
     Ok(())
 }

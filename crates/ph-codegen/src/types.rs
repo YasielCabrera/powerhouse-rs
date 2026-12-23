@@ -63,7 +63,29 @@ impl<'a> Types<'a> {
         }
     }
 
-    // A list or a boxed union already provides indirection. Only box direct
+    /// The types of the values, for a type that becomes an enum tagged by
+    /// `__typename`. An interface lists none of them, so each object names the
+    /// interfaces that it implements. One that no object implements is a record.
+    fn variants(&self, ty: &'a Value) -> Result<Option<Vec<&'a str>>> {
+        let names: Vec<_> = match field(ty, "kind")? {
+            "union" => array(ty, "members")?
+                .iter()
+                .map(|name| name.as_str().context("invalid union member"))
+                .collect::<Result<_>>()?,
+            "interface" => {
+                let implements = |object: &Value| {
+                    let names = object["implements"].as_array();
+                    object["kind"] == "object" && names.is_some_and(|n| n.contains(&ty["name"]))
+                };
+                let objects = self.nodes.iter().filter(|(_, ty)| implements(ty));
+                objects.map(|(name, _)| *name).collect()
+            }
+            _ => return Ok(None),
+        };
+        Ok((!names.is_empty()).then_some(names))
+    }
+
+    // A list or a boxed variant already provides indirection. Only box direct
     // record edges that can lead back to the containing record.
     fn reaches(&self, from: &str, to: &str, visited: &mut BTreeSet<String>) -> bool {
         if from == to {
@@ -74,6 +96,7 @@ impl<'a> Types<'a> {
         }
         self.nodes
             .get(from)
+            .filter(|ty| !matches!(self.variants(ty), Ok(Some(_))))
             .and_then(|ty| ty["fields"].as_array())
             .is_some_and(|fields| {
                 fields.iter().any(|f| {
@@ -154,32 +177,31 @@ impl<'a> Types<'a> {
         let mut declarations = TokenStream::new();
         for (name, ty) in &self.nodes {
             let ident = self.named(name)?;
-            let kind = field(ty, "kind")?;
-            if matches!(kind, "object" | "input" | "interface") {
-                declarations.extend(self.record(ty, ident, true)?);
-                continue;
-            }
             let mut pool = Names::default();
             let mut variants = Vec::new();
-            let tag = match kind {
-                "enum" => {
-                    for item in array(ty, "values")? {
-                        let raw = field(item, "name")?;
-                        let key = pool.allocate(raw.to_upper_camel_case());
-                        variants.push(quote!(#[serde(rename=#raw)] #key,));
-                    }
-                    quote!()
+            let tag = if let Some(names) = self.variants(ty)? {
+                for raw in names {
+                    let key = pool.allocate(raw.to_upper_camel_case());
+                    let dt = self.named(raw)?;
+                    variants.push(quote!(#[serde(rename=#raw)] #key(::std::boxed::Box<#dt>),));
                 }
-                "union" => {
-                    for name in array(ty, "members")? {
-                        let raw = name.as_str().context("invalid union member")?;
-                        let key = pool.allocate(raw.to_upper_camel_case());
-                        let dt = self.named(raw)?;
-                        variants.push(quote!(#[serde(rename=#raw)] #key(::std::boxed::Box<#dt>),));
+                quote!(#[serde(tag="__typename")])
+            } else {
+                match field(ty, "kind")? {
+                    "object" | "input" | "interface" => {
+                        declarations.extend(self.record(ty, ident, true)?);
+                        continue;
                     }
-                    quote!(#[serde(tag="__typename")])
+                    "enum" => {
+                        for item in array(ty, "values")? {
+                            let raw = field(item, "name")?;
+                            let key = pool.allocate(raw.to_upper_camel_case());
+                            variants.push(quote!(#[serde(rename=#raw)] #key,));
+                        }
+                        quote!()
+                    }
+                    kind => bail!("unsupported declaration {kind}"),
                 }
-                _ => bail!("unsupported declaration {kind}"),
             };
             declarations.extend(quote!(
                 #[derive(Clone,Debug,PartialEq,::serde::Serialize,::serde::Deserialize)]
