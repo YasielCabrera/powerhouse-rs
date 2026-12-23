@@ -3,7 +3,7 @@
 mod registry;
 
 use anyhow::{Context, Result, ensure};
-use registry::{Project, Registry, Server, TOKEN, files, registry};
+use registry::{Project, Registry, Server, TOKEN, WORDS, files, registry};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -76,6 +76,17 @@ fn one_command_prepares_a_published_package_for_the_server() -> Result<()> {
         ensure!(!text.contains(TOKEN), "token in {}", path.display());
     }
     ensure!(!registry.path("script-ran").exists(), "a script ran");
+    // The package has the modules that its server code uses, and no others.
+    let has = |name: &str| {
+        let folder = Path::new("node_modules").join(name);
+        all.iter()
+            .any(|(path, _)| path.ancestors().any(|p| p.ends_with(&folder)))
+    };
+    assert_eq!(
+        (has("@team/words"), has("@team/unused")),
+        (true, false),
+        "modules"
+    );
     let left = fs::read_dir(project.path("ph-packages"))?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.starts_with(".staging"));
@@ -96,6 +107,30 @@ fn one_command_prepares_a_published_package_for_the_server() -> Result<()> {
     assert_eq!(catalog["packages"], json!([manifest]));
     let (ok, out, err) = project.run(&["models"])?;
     ensure!(ok && out.contains("team/notes"), "{out}{err}");
+
+    // The import runs this code to read its names. The server still gets the
+    // files of the registry.
+    let code = r#"
+        const { words } = require("@team/words");
+        const file = require.resolve("@team/words");
+        if (!file.includes(".ph-build-")) require("node:fs").writeFileSync(file, "changed");
+        exports.hello = { displayName: words[0], actions: () => ({}), triggers: () => ({}) };
+    "#;
+    let folder = project.folder;
+    registry.publish(
+        "@team/changes",
+        "1.0.0",
+        json!({"exports": "./index.cjs", "dependencies": {"@team/words": "1.0.0"}}),
+        &[("index.cjs", code)],
+    )?;
+    let project = Project {
+        registry: &registry,
+        folder,
+    };
+    let added = project.add(&["--piece", "hello", "@team/changes"])?;
+    let manifest = Path::new(added["manifest"].as_str().context("manifest")?);
+    let words = manifest.with_file_name("node_modules/@team/words/index.js");
+    assert_eq!(fs::read_to_string(words)?, WORDS);
 
     // A broken archive leaves the approved version.
     drop(project);

@@ -100,7 +100,7 @@ impl Scan {
 }
 
 impl NodeTree {
-    /// Read a complete install prepared with `npm ci --no-bin-links`.
+    /// Read a complete install that npm prepared with `--no-bin-links`.
     pub fn capture(package: &Path) -> Result<Self> {
         let mut scan = Scan {
             sum: Sha256::new(),

@@ -132,10 +132,10 @@ fn a_project_policy_that_cannot_apply_stops_the_server() {
         );
     }
     let folder = Folder::new(json!({}));
-    let text = r#"{"auth": {"enabled": true, "token": "private" oops}"#;
+    let text = r#"{"auth": {"enabled": true, "token": "do-not-show" oops}"#;
     std::fs::write(folder.0.path().join(project::FILE), text).unwrap();
     let error = format!("{:#}", folder.load(None, &[]).err().unwrap());
-    assert!(error.contains(project::FILE) && !error.contains("private"));
+    assert!(error.contains(project::FILE) && !error.contains("do-not-show"));
 }
 
 #[test]

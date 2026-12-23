@@ -93,6 +93,14 @@ jobs:
           cache: workspace
           save-cache: true
       - run: cargo build --locked --workspace --all-features --bins --examples
+      # The usual folder is on a drive that writes small files much more slowly.
+      # Tests of credentials need one that other accounts cannot read.
+      - name: Temporary files on the fast drive
+        shell: pwsh
+        run: |
+          $temp = New-Item -ItemType Directory "$env:RUNNER_TEMP\own"
+          icacls $temp /inheritance:r /grant "${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+          "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
       - run: npm run verify -- rust --keep-going
 
   # A new advisory must not stop unrelated work, so the nightly workflow has them.

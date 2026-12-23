@@ -267,11 +267,13 @@ impl Task<'_> {
         let status = npm
             // A dependency from Git can choose the program that fetches it.
             .env("npm_config_allow_git", "none")
-            // The import installs the same files again from here.
+            // The import can install the same files again from here.
             .env("npm_config_cache", project.join(CACHE))
             .args([
                 "install",
                 "--ignore-scripts",
+                // The import takes the folders as they are.
+                "--install-strategy=hoisted",
                 // The import needs the lock, also if npm is set to write none.
                 "--save",
                 "--package-lock",

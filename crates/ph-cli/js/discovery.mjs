@@ -96,9 +96,7 @@ async function discoverEntries() {
     if (path) {
       // The Powerhouse ./pieces module is a list of {name,entry} records.
       // Bundle each declared entry independently and never guess from filenames.
-      const index = await import(
-        pathToFileURL(join(dir, await nodeBundle(path))).href
-      );
+      const index = await runPackageCode(join(dir, await nodeBundle(path)));
       const list = index.pieces ?? index.default?.pieces ?? index.default;
       if (!Array.isArray(list))
         throw Error(

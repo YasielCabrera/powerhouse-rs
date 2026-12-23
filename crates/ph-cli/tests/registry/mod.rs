@@ -14,6 +14,7 @@ use std::{
 
 pub const ADMIN: &str = "0x0000000000000000000000000000000000001234";
 pub const TOKEN: &str = "registry-token-of-the-test";
+pub const WORDS: &str = "export const words = ['first'];";
 
 pub struct Registry {
     server: Child,
@@ -106,7 +107,7 @@ impl Registry {
     pub fn notes(&mut self, version: &str, title: &str) -> Result<()> {
         let meta = json!({
             "exports": {"./document-models": "./models.js"},
-            "dependencies": {"@team/words": "^1.0.0"},
+            "dependencies": {"@team/words": "^1.0.0", "@team/unused": "1.0.0"},
             "peerDependencies": {"document-model": "*"},
         });
         let model = include_str!("../fixtures/notes.js").replace("TITLE", title);
@@ -201,13 +202,10 @@ pub fn files(folder: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
 
 pub fn registry() -> Result<Registry> {
     let mut registry = Registry::start()?;
-    let words = [("index.js", "export const words = ['first'];")];
-    registry.publish(
-        "@team/words",
-        "1.0.0",
-        json!({"exports": "./index.js"}),
-        &words,
-    )?;
+    for name in ["@team/words", "@team/unused"] {
+        let meta = json!({"exports": "./index.js"});
+        registry.publish(name, "1.0.0", meta, &[("index.js", WORDS)])?;
+    }
     registry.notes("1.0.0", "old")?;
     Ok(registry)
 }
