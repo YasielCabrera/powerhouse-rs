@@ -15,7 +15,7 @@ There are three ways to ship a desktop app. Choose one by what the app contains:
 | Renown sign-in in the system browser | Yes | Yes | No. The account panel has a local wallet and credential files |
 | Tray icon, and an app that continues without its window | Yes | No | No |
 | Signed updates | Yes | No | No |
-| `settings.json` for the person who uses the app | Only partly | No | No |
+| `settings.json` for the person who uses the app | [If the app has a sign-in page](#settings-of-the-person-who-uses-the-app) | No | No |
 | One window for each profile, also after a second start | Yes | No | No |
 | Log file | Yes | No | No |
 | Message when the app cannot start | On its page if the app has a sign-in page. Otherwise only in the log | Only on a terminal | Only on a terminal |
@@ -192,6 +192,23 @@ With `signIn` enabled, the shell creates or unlocks the wallet key and stores a 
 To produce updates, add `updates` with a public key and endpoints to `app.json`. Set `TAURI_SIGNING_PRIVATE_KEY`, its password and `PH_DESKTOP_RELEASE_URL`, then pass `--sign-updates`. The output's `updates` directory holds the signed archive and the platform feed. Upload them yourself. The CLI never publishes, and it withholds the signing key from builds without that flag.
 
 On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory and checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and signed updates. The update check uses a disposable key and a loopback feed. It refuses a changed archive, installs a newer version over an older one, restarts the app and reads the same document back. Untested are Windows and Linux builds of this shell.
+
+### Settings of the person who uses the app
+
+An app with `signIn` reads `settings.json` in its data folder at each start. The shell without a sign-in page does not read this file. These entries have an effect:
+
+| Entry | Effect |
+| --- | --- |
+| `automations` | `false` turns the workflow runtime off, also when the app has workflows of its own |
+| `memory.workflowWorkerMb` | The memory limit of a workflow worker. Without the entry, the shell takes a sixteenth of the memory of the computer, from 512 to 2,048 MB |
+| `logLevel` | `error`, `warn`, `info`, `debug` or `verbose` for the service. The default is `info` |
+| `telemetry.errorReports` | `true` permits the error reports that the publisher configured. Without it, the service sends none |
+| `renown.url`, `renown.switchboardUrl` | The Renown instance for the sign-in and for the service |
+| `startupTimeoutSeconds`, `window.closeQuits` | Used by the shell itself |
+
+`memory.mainMb`, `memory.pgliteWorkerMb`, `concurrency.workflowRuns`, `registryUrl` and `telemetry.diagnostics` tune the TypeScript service. The log names each of them that the file contains, because they have no effect here.
+
+The service also reads the [variables of the server](operations.md#execution-and-service-settings) from the environment. Some settings stay as the publisher built them, whatever the environment contains: the address and port, the data folder and database, the site, the replay rules, the permissions and the administrators. The log names each variable that has no effect. The sign-in page alone selects the administrator.
 
 ### Limits of the published shell
 

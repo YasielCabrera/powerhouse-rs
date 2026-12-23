@@ -849,10 +849,18 @@ impl Config {
     /// Apply the environment alone. A program that owns its settings uses
     /// this. A server in a project folder uses [`Config::resolve`].
     pub fn apply_environment(&mut self, read: impl Fn(&str) -> Option<String>) -> Result<()> {
-        for notice in self.environment(&read)? {
+        for notice in self.environment_notices(read)? {
             tracing::warn!("{notice}");
         }
         Ok(())
+    }
+    /// The same, for a program that reports the notices itself. Each one names
+    /// a variable that has no effect.
+    pub fn environment_notices(
+        &mut self,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<String>> {
+        self.environment(&read)
     }
     /// Returns a notice for each variable that has no effect here.
     fn environment(&mut self, read: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>> {

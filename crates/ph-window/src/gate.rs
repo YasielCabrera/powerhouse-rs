@@ -16,17 +16,27 @@ use std::{
 pub struct Gate {
     enrollment: Enrollment,
     proofs: Option<Vec<Value>>,
+    switchboard_url: Option<String>,
+    renown_url: Option<String>,
 }
 
 impl Gate {
-    pub fn from_shell(root: &Path, address: String, kept: bool) -> Result<Self> {
+    /// `read` gives a variable of the environment that the shell prepared.
+    pub fn from_shell(root: &Path, read: crate::environment::Read<'_>) -> Result<Self> {
+        let address = read("ADMINS").context("missing desktop account")?;
+        let kept = read("RENOWN_SOURCE").is_some_and(|source| source == "kept");
         let enrollment = Enrollment {
             chain_id: 1, // The official shell's local wallet network.
             accounts: [address.to_ascii_lowercase()].into(),
         };
         enrollment.validate()?;
         let proofs = kept.then(|| read_kept(root, &address)).transpose()?;
-        Ok(Self { enrollment, proofs })
+        Ok(Self {
+            enrollment,
+            proofs,
+            switchboard_url: read("SWITCHBOARD_URL"),
+            renown_url: read("RENOWN_URL"),
+        })
     }
     pub(crate) fn authorize(self, mut config: Config) -> Result<Builder> {
         let local = self.proofs.is_some();
@@ -53,7 +63,7 @@ impl Gate {
         } else {
             // The shell is the only source of a run-time authority override.
             // Never infer an issuer from an incoming bearer or the page.
-            if let Ok(url) = std::env::var("SWITCHBOARD_URL") {
+            if let Some(url) = self.switchboard_url {
                 config.node.renown = Some(Renown {
                     source: RenownSource::Switchboard,
                     url,
@@ -62,7 +72,9 @@ impl Gate {
             }
             let provider = config.node.renown.get_or_insert_with(|| Renown {
                 source: RenownSource::Rest,
-                url: std::env::var("RENOWN_URL").unwrap_or_else(|_| "https://www.renown.id".into()),
+                url: self
+                    .renown_url
+                    .unwrap_or_else(|| "https://www.renown.id".into()),
                 cache_ttl_ms: 60_000,
             });
             if matches!(provider.source, RenownSource::Switchboard) {
