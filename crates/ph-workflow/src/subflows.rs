@@ -7,6 +7,7 @@ use crate::{
     sources::{SourceStatus, callable},
 };
 use anyhow::Context;
+use ph_sdk::Subject;
 use std::sync::Arc;
 
 const PARENT_RUN: &str = "ap-parent-run-id";
@@ -20,8 +21,11 @@ fn message(status: u16, text: impl Into<String>) -> Value {
 }
 impl Engine {
     /// Workflows in the caller's drive that start with a Callable Flow trigger.
-    async fn callable_from(&self, from: &Services<'_>) -> Result<Vec<Arc<Workflow>>> {
-        let caller = from.flow;
+    async fn callable_from(
+        &self,
+        caller: &str,
+        person: Option<&Subject>,
+    ) -> Result<Vec<Arc<Workflow>>> {
         let callable = |flow: &Workflow| flow.definition.trigger.as_ref().is_some_and(callable);
         let Some(docs) = self.documents.as_ref().filter(|docs| docs.covers(caller)) else {
             let own = self.definition(caller).context("workflow not registered")?;
@@ -34,7 +38,7 @@ impl Engine {
         self.follow().await?;
         let mut found = vec![];
         let drives = docs.drives(caller).await?;
-        let person = from.person.clone().or_else(|| self.publisher(caller));
+        let person = person.cloned().or_else(|| self.publisher(caller));
         let reader = docs.acting_for(&person.unwrap_or_default());
         for flow in self.flows() {
             if docs.covers(&flow.id)
@@ -47,10 +51,15 @@ impl Engine {
         }
         Ok(found)
     }
-    pub(crate) async fn callable_flows(&self, from: &Services<'_>, a: &Value) -> Result<Value> {
+    pub(crate) async fn callable_flows(
+        &self,
+        caller: &str,
+        person: Option<&Subject>,
+        a: &Value,
+    ) -> Result<Value> {
         let wanted = a["externalIds"].as_array();
         let data = self
-            .callable_from(from)
+            .callable_from(caller, person)
             .await?
             .iter()
             .filter(|flow| wanted.is_none_or(|ids| ids.iter().any(|id| id == &flow.id)))
@@ -116,7 +125,7 @@ impl Engine {
     ) -> Result<Value> {
         let target = percent(target);
         let Some(flow) = self
-            .callable_from(from)
+            .callable_from(from.flow, from.person.as_ref())
             .await?
             .into_iter()
             .find(|flow| flow.id == target)

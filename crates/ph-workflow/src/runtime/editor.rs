@@ -6,6 +6,7 @@ use crate::{
     journal::{Job, RUNS, Test},
     redact::Known,
 };
+use ph_sdk::{GLOBAL, system_models::connection};
 use ph_store::Commit;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -135,11 +136,14 @@ impl Engine {
         let Some(block) = node else {
             return Ok(json!({"ok":true,"detail":"Credential available"}));
         };
-        let result = block.check_auth(&secret).await;
+        let result = block.check_auth(Some(&secret)).await;
         let result = result.map_err(|e| anyhow::anyhow!("{}", secret.known().text(&e.message)))?;
         let result = secret.known().value(&result);
         let detail = match (&result["ok"], &result["checked"]) {
-            (Value::Bool(false), _) => result["detail"].clone(),
+            (Value::Bool(false), _) => match &result["detail"] {
+                Value::Null => json!("The piece refused it"),
+                detail => detail.clone(),
+            },
             (_, Value::Bool(true)) => json!("The piece accepted this credential"),
             _ => json!("Credential available"),
         };
@@ -369,7 +373,25 @@ impl RuntimeGraph {
                 );
             }
         }
-        Ok(json!(found.into_values().collect::<Vec<_>>()))
+        let mut found = found.into_values().collect::<Vec<_>>();
+        if let Some(docs) = &self.engine.documents {
+            let filter = ph_sdk::Filter {
+                branch: Some("main".into()),
+                document_type: Some(connection::ID.into()),
+                ..Default::default()
+            };
+            for doc in ctx.find(&filter).await? {
+                // The signed policy can hide only this part.
+                let state = doc.state.get(GLOBAL).filter(|state| state.is_object());
+                let Some(state) = state.filter(|_| docs.covers(&doc.header.id)) else {
+                    continue;
+                };
+                found.push(json!({"id":doc.header.id,"name":state["name"],
+                    "connectorId":state["connectorId"],"authType":state["authType"],
+                    "status":state["status"],"accountLabel":state["accountLabel"]}));
+            }
+        }
+        Ok(json!(found))
     }
     fn bindings<'a>(&self, f: &'a Workflow) -> impl Iterator<Item = (&'a str, &'a str)> {
         f.definition
@@ -394,7 +416,15 @@ impl RuntimeGraph {
                 );
             }
         }
-        bail!("no connection with this identifier")
+        let Some(docs) = &self.engine.documents else {
+            bail!("no connection with this identifier");
+        };
+        let doc = docs.connection(id, Some(&ctx.subject)).await?;
+        let id = &doc.header.id;
+        // A check writes its result to the connection.
+        ensure!(ctx.authorize(id, Right::Write).await?, Fault::FORBIDDEN);
+        let checked = self.engine.check_connection(id).await?;
+        Ok(json!({"ok":checked.ok,"detail":checked.detail,"accountLabel":checked.label}))
     }
     /// The result of a step test. It waits for the run.
     pub(super) async fn tested(

@@ -222,7 +222,9 @@ impl RuntimeGraph {
         if matches!(field, "runs" | "runsPage" | "run" | "waitingRuns") {
             return self.runs(ctx, field, a).await;
         }
-        if let Some(id) = a["workflowId"].as_str() {
+        // Options also have an answer for a workflow that is not here yet.
+        let options = field == "blockOptions" && self.edits_document(a);
+        if let Some(id) = a["workflowId"].as_str().filter(|_| !options) {
             ensure!(
                 self.engine.is_known(id) && self.reads(ctx, id).await?,
                 "workflow not available"

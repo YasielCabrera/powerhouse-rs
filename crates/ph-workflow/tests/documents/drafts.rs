@@ -16,7 +16,7 @@ impl Server {
         );
         Ok(self.call(person, &query).await?["testTrigger"].take())
     }
-    async fn ask(&self, person: &Person, field: &str) -> Result<Value> {
+    pub(super) async fn ask(&self, person: &Person, field: &str) -> Result<Value> {
         let query = format!("{{workflowRuntime{{answer:{field}}}}}");
         Ok(self.call(person, &query).await?["answer"].take())
     }
@@ -25,13 +25,13 @@ impl Server {
         let field = format!(r#"stepOutputTree(workflowId:"{id}",stepId:"{step}")"#);
         self.ask(person, &field).await
     }
-    async fn state(&self, key: &DocumentKey) -> Result<Value> {
+    pub(super) async fn state(&self, key: &DocumentKey) -> Result<Value> {
         let mut projection = self.api.host.reactor.replay(key).await?;
         Ok(projection.document.state["global"].take())
     }
 }
 /// The request must fail for this reason.
-fn says_why(answer: Result<Value>, reason: &str) -> Result<()> {
+pub(super) fn says_why(answer: Result<Value>, reason: &str) -> Result<()> {
     match answer {
         Ok(answer) => anyhow::bail!("this was accepted: {answer}"),
         Err(error) => ensure!(error.to_string().contains(reason), "{error}"),

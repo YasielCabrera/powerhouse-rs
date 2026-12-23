@@ -321,6 +321,82 @@ impl RuntimeGraph {
         let id = a["workflowId"].as_str().context(Fault::FORBIDDEN)?;
         self.starts(ctx, id).await
     }
+    /// Whether the options are for a block that is in no workflow of the settings.
+    pub(super) fn edits_document(&self, a: &Value) -> bool {
+        let Some(docs) = &self.engine.documents else {
+            return false;
+        };
+        a["workflowId"].as_str().is_none_or(|id| docs.covers(id))
+    }
+    /// The options have the access of the caller, also for what they read from
+    /// the Reactor.
+    async fn document_options(
+        &self,
+        ctx: &RequestContext,
+        block: &(String, String, String),
+        kind: &Value,
+        a: &Value,
+    ) -> Result<Option<Value>> {
+        let docs = self.engine.documents.as_ref();
+        let docs = docs.context("no workflow documents")?;
+        // Only the list of callable workflows needs the document.
+        let mut flow = None;
+        if let Some(id) = a["workflowId"].as_str()
+            && self.engine.is_known(id)
+            && self.reads(ctx, id).await?
+        {
+            flow = Some(id);
+        }
+        let connection = a["reactorConnectionId"].as_str();
+        if let Some(id) = connection {
+            docs.reactor(&ctx.subject, Some(id), false).await?;
+        }
+        let secret = match a["connectionId"].as_str() {
+            Some(id) => {
+                let person = Some(&ctx.subject);
+                self.engine
+                    .document_credential(id, &block.0, person)
+                    .await?
+            }
+            None => {
+                let named = flow.is_some() || connection.is_some();
+                ensure!(named || ctx.can_contribute()?, Fault::FORBIDDEN);
+                None
+            }
+        };
+        let editing = crate::Editing {
+            engine: &self.engine,
+            person: &ctx.subject,
+            connection,
+            flow,
+        };
+        let secret = secret.as_ref();
+        self.options(block, kind, flow, a, secret, Some(&editing))
+            .await
+    }
+    async fn options(
+        &self,
+        block: &(String, String, String),
+        kind: &Value,
+        flow: Option<&str>,
+        a: &Value,
+        secret: Option<&crate::Secret>,
+        editing: Option<&crate::Editing<'_>>,
+    ) -> Result<Option<Value>> {
+        let action = if kind == "trigger" {
+            let trigger = self.engine.piece_triggers.get(block);
+            trigger.map(|t| t as &dyn crate::Action)
+        } else {
+            self.engine.blocks.get(block).map(|a| a.as_ref())
+        };
+        let Some(action) = action else {
+            return Ok(None);
+        };
+        let (prop, search) = (text(a, "propName")?, a["searchValue"].as_str());
+        action
+            .options_for(flow, prop, &a["input"], search, secret, editing)
+            .await
+    }
     pub(super) async fn catalog(
         &self,
         ctx: &RequestContext,
@@ -332,7 +408,10 @@ impl RuntimeGraph {
             "blockDescriptor" => self.descriptor(block)?,
             "blockOptions" => {
                 let (_, desc) = self.block(block)?.context("block not available")?;
-                self.may_run_options(ctx, desc, a).await?;
+                let edits_document = self.edits_document(a);
+                if !edits_document {
+                    self.may_run_options(ctx, desc, a).await?;
+                }
                 let prop = text(a, "propName")?;
                 let reference = (
                     text(block, "pieceName")?.to_owned(),
@@ -341,7 +420,7 @@ impl RuntimeGraph {
                 );
                 let flow = a["workflowId"].as_str();
                 let secret =
-                    if let Some(id) = a["connectionId"].as_str() {
+                    if let Some(id) = a["connectionId"].as_str().filter(|_| !edits_document) {
                         let f = self
                             .engine
                             .workflow(flow.context("workflowId required for a connection")?)?;
@@ -364,26 +443,17 @@ impl RuntimeGraph {
                     } else {
                         None
                     };
-                let action = if block["kind"] == "trigger" {
-                    self.engine
-                        .piece_triggers
-                        .get(&reference)
-                        .map(|t| t as &dyn crate::Action)
-                } else {
-                    self.engine.blocks.get(&reference).map(|a| a.as_ref())
+                let secret = secret.as_ref();
+                let kind = &block["kind"];
+                let found = match edits_document {
+                    true => self.document_options(ctx, &reference, kind, a).await?,
+                    false => {
+                        self.options(&reference, kind, flow, a, secret, None)
+                            .await?
+                    }
                 };
-                if let Some(action) = action
-                    && let Some(out) = action
-                        .options_for(
-                            flow,
-                            prop,
-                            &a["input"],
-                            a["searchValue"].as_str(),
-                            secret.as_ref(),
-                        )
-                        .await?
-                {
-                    return Ok(out);
+                if let Some(options) = found {
+                    return Ok(options);
                 }
                 let options = named(&desc["props"], prop).map(|p| &p["staticOptions"]);
                 match options {

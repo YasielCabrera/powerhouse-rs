@@ -30,7 +30,15 @@ const actions = {
   pick: block(
     "pick",
     {
-      id: { ...text, type: "DROPDOWN", options: async () => ({ options: [] }) },
+      id: {
+        ...text,
+        type: "DROPDOWN",
+        options: async ({ id }, { reactor }) => {
+          if (!id) return { options: [] };
+          const { state } = await reactor.get(id);
+          return { options: [{ label: state.global.goal, value: id }] };
+        },
+      },
     },
     async () => ({}),
     { requireReactor: "read" },
@@ -38,7 +46,15 @@ const actions = {
   choose: block(
     "choose",
     {
-      id: { ...text, type: "DROPDOWN", options: async () => ({ options: [] }) },
+      id: {
+        ...text,
+        type: "DROPDOWN",
+        options: async (_, { flows, searchValue }) => ({
+          options: searchValue
+            ? (await flows.list()).data.map(({ id }) => id)
+            : [],
+        }),
+      },
     },
     async () => ({}),
   ),
