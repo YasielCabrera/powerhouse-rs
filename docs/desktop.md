@@ -191,7 +191,26 @@ With `signIn` enabled, the shell creates or unlocks the wallet key and stores a 
 
 To produce updates, add `updates` with a public key and endpoints to `app.json`. Set `TAURI_SIGNING_PRIVATE_KEY`, its password and `PH_DESKTOP_RELEASE_URL`, then pass `--sign-updates`. The output's `updates` directory holds the signed archive and the platform feed. Upload them yourself. The CLI never publishes, and it withholds the signing key from builds without that flag.
 
-On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory and checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and signed updates. The update check uses a disposable key and a loopback feed. It refuses a changed archive, installs a newer version over an older one, restarts the app and reads the same document back. Untested are Windows and Linux builds of this shell.
+On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory. It checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and updates. Untested are Windows and Linux builds of this shell.
+
+The [update check](../interop/tauri-update.mjs) has a disposable key and an HTTPS feed on loopback. Its certificate comes from no authority, so only the two test apps accept it. Your apps refuse such a feed. The app must ignore an older version. It must refuse a changed archive, an archive with another key, an old archive under a new version number, and a download that stops in the middle. Each time the old version keeps running with its documents. A second try then installs the update, the app restarts, and a document from before has the same state and history. Add `--release` for release builds of these two apps: `npm run test:tauri -- --release`.
+
+#### Release an update
+
+The app asks the feed 20 seconds after its start and then every four hours. It installs a newer version only after the person agrees. The new version uses the same data folder, so the documents stay. A failed check or download changes nothing, and the app asks again later. A person can thus stay on an old version for a long time.
+
+Nobody has checked these steps with a hosted feed and a Developer ID or Windows certificate. Do them for a first release, on each platform that you support:
+
+1. Keep the private key for updates and its password in a safe place with a backup. An installed app accepts only this key. If you lose it, people must install the next version themselves.
+2. Raise `version` in the `package.json` of the project. An installed app ignores an equal or older version, so you cannot go back with the feed. Publish the earlier code under a higher number instead.
+3. Set the variables for the [certificate](#sign-an-installer) and for updates. `PH_DESKTOP_RELEASE_URL` is the HTTPS address of the folder with the archives of this version. Build with `--sign-updates` on each platform.
+4. Install the **previous public** version on a clean computer, create a document, and leave the app open.
+5. Upload the archives first and the feed files last. An app that reads the feed too early finds no archive.
+6. Open the address of the feed and each archive address in it from another network. Both must answer over HTTPS without a sign-in.
+7. Start the previous version. Accept the update, and disconnect the network during the download. The app must keep working. Connect again and accept once more.
+8. Check that the app restarts with the new version, that the document from step 4 opens, and that you can edit it.
+9. On macOS run `spctl --assess --type execute --verbose APP` for the updated app. On Windows, look for your name as the publisher in the properties of the program.
+10. Record the date, both versions, the platform and the result with your release. If a step fails, put the previous feed files back. Apps that did not update yet then stay on the old version.
 
 ### Settings of the person who uses the app
 

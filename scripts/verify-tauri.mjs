@@ -1,5 +1,6 @@
 // Installed macOS checks. Use only disposable app data, signing keys and
 // update metadata. No publishing, external update checks or production keys.
+// With --release the two apps of the update check are release builds.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -52,6 +53,7 @@ const run = (file, args, options = {}) =>
     stdio: ["ignore", "pipe", "inherit"],
     ...options,
   });
+const release = process.argv.includes("--release");
 const project = join(
   env.PH_TS_SOURCE,
   "apps/reactor-monitor/src/lib/__fixtures__/host-export/desktop.json",
@@ -132,7 +134,7 @@ async function build(
         source,
         "--app",
         "examples/field-notes",
-        "--debug",
+        ...(release && updates ? [] : ["--debug"]),
         "--no-build",
         "--locked",
         "--tauri",
@@ -152,6 +154,15 @@ async function build(
   assert.equal(result.shell.updater, !!updates);
   assert.equal(result.shell.signed, sign);
   const installed = join(output, result.shell.installer);
+  if (vars.APPLE_SIGNING_IDENTITY) {
+    assert.deepEqual(result.signature, { identity: "-", notarized: false });
+    const programs = join(installed, "Contents/MacOS");
+    for (const name of readdirSync(programs))
+      assert.match(
+        run("/bin/sh", ["-c", 'codesign -dv "$0" 2>&1', join(programs, name)]),
+        /flags=.*runtime/,
+      );
+  }
   const plist = JSON.parse(
     run("/usr/bin/plutil", [
       "-convert",
@@ -185,11 +196,13 @@ try {
   run("node_modules/.bin/tauri", ["signer", "generate", "--ci", "-w", key], {
     stdio: "ignore",
   });
+  const feedPort = await freePort();
   const updates = {
     pubkey: readFileSync(key + ".pub", "utf8").trim(),
-    endpoints: ["https://updates.invalid/latest-{{target}}-{{arch}}.json"],
+    endpoints: [
+      `https://127.0.0.1:${feedPort}/latest-{{target}}-{{arch}}.json`,
+    ],
   };
-  const feedPort = await freePort();
   const signed = {
     id: "updater",
     port: await freePort(),
@@ -199,15 +212,11 @@ try {
       TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, "utf8").trim(),
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "",
       PH_DESKTOP_RELEASE_URL: "https://updates.invalid/releases/sample",
-      // app.json accepts only https feeds. A debug build may ask a loopback one.
+      // The steps of a signed release, without a certificate from Apple.
+      APPLE_SIGNING_IDENTITY: "-",
+      // The feed of this test has a certificate that no authority signed.
       TAURI_CONFIG: JSON.stringify({
-        plugins: {
-          updater: {
-            endpoints: [
-              `http://127.0.0.1:${feedPort}/latest-{{target}}-{{arch}}.json`,
-            ],
-          },
-        },
+        plugins: { updater: { dangerousAcceptInvalidCerts: true } },
       }),
     },
   };
