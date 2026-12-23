@@ -165,7 +165,8 @@ impl Project {
     }
 
     /// One message for every key of this file that the server does not use.
-    pub fn unused(&self, config: &Config) -> Option<String> {
+    /// `set` tells which keys somebody else reports.
+    pub fn unused(&self, config: &Config, set: &dyn Fn(&str) -> bool) -> Option<String> {
         let mut keys = vec![];
         for section in SECTIONS {
             for key in self.value[section]
@@ -182,7 +183,8 @@ impl Project {
         }
         for key in ["packageRegistryUrl", "packages"] {
             let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty);
-            if self.get(&format!("/{key}")).is_some_and(|v| !empty(v)) {
+            let pointer = format!("/{key}");
+            if !set(&pointer) && self.get(&pointer).is_some_and(|v| !empty(v)) {
                 keys.push(key.to_owned());
             }
         }

@@ -30,6 +30,13 @@ pub struct Server {
     pub ai: Option<Value>,
     pub analytics: bool,
     pub host_plugins: Option<Vec<plugins::Selection>>,
+    /// The packages from npm or a registry that the host names, with or
+    /// without a version. The operator approves each one.
+    #[serde(skip)]
+    pub packages: Vec<String>,
+    /// The host leaves out the models of its own project.
+    #[serde(skip)]
+    pub disable_local: bool,
 }
 impl Server {
     pub(crate) fn project(
@@ -69,6 +76,7 @@ impl Server {
         }
         // The host names a place for its documents.
         let mut stored = false;
+        let mut packages = vec![];
         if let Some(backends) = &reactor.backends {
             ensure!(
                 backends.len() <= 1,
@@ -122,20 +130,17 @@ impl Server {
                     backend.read_model.as_ref().is_none_or(|m| m.url.is_none()),
                     "{at}.readModel.url names a second database. A Rust server keeps the read model in the store of the backend, so remove this setting"
                 );
-                if let Some(packages) = &backend.packages
-                    && (packages.dynamic == Some(true) || packages.specs.is_some())
-                {
-                    notices.push("Supply executable packages with approved local manifests. The host import does not fetch or activate packages.".into());
-                }
-                if backend
-                    .packages
-                    .as_ref()
-                    .is_some_and(|packages| packages.cdn_url.is_some())
-                {
-                    notices.push(host.unused(
-                        &format!("reactor.backends.{name}.packages.cdnUrl"),
-                        REGISTRY,
-                    ));
+                if let Some(found) = &backend.packages {
+                    packages.extend(found.specs.iter().flatten().cloned());
+                    for (key, unused) in [
+                        ("dynamic", found.dynamic == Some(true)),
+                        ("cdnUrl", found.cdn_url.is_some()),
+                    ] {
+                        if unused {
+                            let key = format!("reactor.backends.{name}.packages.{key}");
+                            notices.push(host.unused(&key, REGISTRY));
+                        }
+                    }
                 }
             }
         }
@@ -211,13 +216,9 @@ impl Server {
             );
             node.memory |= memory;
         }
-        let packages = layer.packages.unwrap_or_default();
-        if [packages.list, packages.registry_packages]
-            .iter()
-            .flatten()
-            .any(|list| !list.is_empty())
-        {
-            notices.push("Supply executable packages with approved local manifests. The host import does not fetch or activate packages.".into());
+        let listed = layer.packages.unwrap_or_default();
+        for list in [listed.list, listed.registry_packages] {
+            packages.extend(list.into_iter().flatten());
         }
         let features = layer.features.unwrap_or_default();
         ensure!(
@@ -371,6 +372,8 @@ impl Server {
             ai,
             analytics,
             host_plugins: runner.plugins.as_ref().map(|_| external),
+            packages,
+            disable_local: listed.disable_local == Some(true),
         })
     }
 

@@ -193,7 +193,7 @@ mod tests {
             ("------------", "worker entry -o out"),
             ("------------", "registry search"),
             ("------------", "package verify x.json"),
-            ("------------", "host inspect x.json"),
+            ("----p-------", "host inspect x.json"),
             ("------------", "host protocol x.json"),
             ("------------", "connect pack site -o x.zip"),
             ("-----------u", "mcp"),
