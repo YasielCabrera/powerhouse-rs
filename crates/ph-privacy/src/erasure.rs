@@ -1,12 +1,15 @@
 use crate::{Privacy, scan};
 use anyhow::{Context, Result, ensure};
-use ph_sdk::reactor::PurgeOptions;
-use ph_store::{Commit, Lease};
+use ph_sdk::reactor::{PurgeCandidate, PurgeOptions};
+use ph_store::{Commit, Lease, StoreError};
 use ph_wire::Fault;
 use ph_wire::{millis_iso, parse_millis, validate_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use uuid::Uuid;
 
 const REQUESTS: &str = "privacy.requests";
@@ -63,6 +66,15 @@ pub struct ErasureItem {
     pub marker_ordinal: Option<u64>,
     pub last_error: Option<String>,
     pub updated_at: String,
+    /// Steps that failed since the last one that succeeded.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+    /// No step runs before this time, in milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+}
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 fn audit(
@@ -208,6 +220,8 @@ impl Privacy {
                 marker_ordinal: None,
                 last_error: None,
                 updated_at: at.clone(),
+                attempts: 0,
+                retry_at: None,
             });
         }
         let request = ErasureRequest {
@@ -247,193 +261,359 @@ impl Privacy {
     }
     /// At most one purge is in progress across the deployment. Two hosts may
     /// call tick. Only a live lease holder can move a request or append audit.
+    /// Returns 0 while another host has the lease.
     pub async fn tick(&self) -> Result<usize> {
         let _guard = self.lock.lock().await;
         let store = self.host.reactor.store();
-        let lease = store
-            .acquire_lease("privacy.erasure", &Uuid::new_v4().to_string(), 60_000)
-            .await?;
-        let result = self.advance(&lease).await;
+        let owner = Uuid::new_v4().to_string();
+        let acquired = store
+            .acquire_lease("privacy.erasure", &owner, self.lease_ms)
+            .await;
+        let mut lease = match acquired {
+            Err(StoreError::Conflict(_)) => return Ok(0),
+            acquired => acquired?,
+        };
+        let result = self.advance(&mut lease).await;
         let release = store.release_lease(&lease).await;
         let count = result?;
         release?;
         self.index.catch_up().await?;
         Ok(count)
     }
-    async fn advance(&self, lease: &Lease) -> Result<usize> {
+    async fn now(&self) -> Result<i64> {
+        Ok(i64::try_from(self.host.reactor.store().now_ms().await?)?)
+    }
+    async fn advance(&self, lease: &mut Lease) -> Result<usize> {
         let store = self.host.reactor.store();
-        let now = i64::try_from(store.now_ms().await?)?;
-        let at = millis_iso(now)?;
         let mut count = 0;
-        let mut started = false;
-        let mut rows = scan(&self.host.reactor, REQUESTS, "").await?;
-        rows.sort_by_key(|r| {
-            !r.value["items"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|i| i["status"] == "purging"))
-        });
-        for row in rows {
-            let mut req: ErasureRequest = serde_json::from_value(row.value)?;
-            if req.status != RequestStatus::Open {
-                continue;
+        let mut turn = Turn::default();
+        let mut requests = Vec::new();
+        for row in scan(&self.host.reactor, REQUESTS, "").await? {
+            match serde_json::from_value::<ErasureRequest>(row.value) {
+                Ok(req) if req.status == RequestStatus::Complete => {}
+                Ok(req) => requests.push((row.revision, req)),
+                Err(error) => tracing::error!(
+                    request = row.key,
+                    "an erasure request cannot be read: {}",
+                    ph_wire::reason(&error.into())
+                ),
             }
-            let key = &req.request_id;
+        }
+        // Finish a purge that was interrupted, and let new work go before the
+        // items that failed.
+        requests.sort_by_key(|(_, req)| {
+            let fresh = |status| {
+                let mut items = req.items.iter();
+                items.any(|i| i.attempts == 0 && i.status == status)
+            };
+            match (fresh(ItemStatus::Purging), fresh(ItemStatus::Waiting)) {
+                (true, _) => 0,
+                (_, true) => 1,
+                _ => 2,
+            }
+        });
+        for (revision, mut req) in requests {
             let mut batch = Commit::default();
             let mut dirty = false;
-            for item in &mut req.items {
-                let id = &item.document_id;
-                let mut event = None;
-                let mut detail = Value::Null;
-                match item.status {
-                    ItemStatus::Waiting => {
-                        if started {
-                            continue;
-                        }
-                        let pending = self.host.sync.delete_pending(id).await?;
-                        if !pending.is_empty() && now < parse_millis(&req.deadline)? {
-                            if item.last_error.as_deref() != Some("awaiting delete acknowledgement")
-                            {
-                                item.last_error = Some("awaiting delete acknowledgement".into());
-                                event = Some("waiting");
-                                detail = json!({"pending":pending.len()});
-                            }
-                        } else {
-                            if !pending.is_empty() {
-                                audit(
-                                    &mut batch,
-                                    key,
-                                    Some(id),
-                                    "deadline-passed",
-                                    json!({"pending":pending.len()}),
-                                    &at,
-                                );
-                            }
-                            item.status = ItemStatus::Purging;
-                            item.last_error = None;
-                            event = Some("purging");
-                            started = true;
-                        }
-                    }
-                    ItemStatus::Purging => {
-                        if started {
-                            continue;
-                        }
-                        started = true;
-                        let options = PurgeOptions {
-                            request_id: key.clone(),
-                            max_operations: self.options.max_purge_operations,
-                            allow_large: item.allow_large,
-                        };
-                        // A lost commit reply is ambiguous. Re-entering
-                        // purge_with first checks for a committed marker.
-                        let purge = tokio::time::timeout(
-                            std::time::Duration::from_millis(self.options.purge_timeout_ms),
-                            self.host.reactor.purge_with(id, options),
-                        )
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("PurgeTimeoutError")));
-                        match purge {
-                            Ok(marker) => {
-                                self.host.sync.scrub_purged(id).await?;
-                                item.status = ItemStatus::Purged;
-                                item.last_error = None;
-                                item.marker_ordinal = Some(marker.ordinal);
-                                detail = json!({"markerOrdinal":marker.ordinal});
-                                event = Some("purged");
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                let class = msg.split(':').next().unwrap_or_default();
-                                if matches!(
-                                    class,
-                                    "PurgeTooLargeError"
-                                        | "GroupInUseError"
-                                        | "DocumentNotDeletedError"
-                                        | "DocumentNotFoundError"
-                                ) {
-                                    item.last_error = Some(class.to_owned());
-                                    item.status = ItemStatus::Failed;
-                                    event = Some("failed");
-                                    detail = json!({"error":class});
-                                } else if class != "PurgeBusyError" {
-                                    return Err(err);
-                                }
-                            }
-                        }
-                    }
-                    ItemStatus::Purged => {
-                        let pending = self.host.sync.marker_pending(id).await?;
-                        let elapsed = now.saturating_sub(parse_millis(&item.updated_at)?) as u64;
-                        if !pending.is_empty() && elapsed < self.options.marker_grace_ms {
-                            continue;
-                        }
-                        let state = if pending.is_empty() {
-                            "marker-converged"
-                        } else {
-                            "marker-undelivered"
-                        };
-                        audit(
-                            &mut batch,
-                            key,
-                            Some(id),
-                            state,
-                            json!({"pending":pending.len()}),
-                            &at,
-                        );
-                        for ch in self
-                            .host
-                            .sync
-                            .channels()
-                            .await?
-                            .into_iter()
-                            .filter(|ch| ch.drive == *id)
-                        {
-                            self.host.sync.remove(ch.role, &ch.id).await?;
-                        }
-                        audit(
-                            &mut batch,
-                            key,
-                            Some(id),
-                            "remotes-removed",
-                            Value::Null,
-                            &at,
-                        );
-                        self.host
-                            .edit_permissions(|p| {
-                                p.remove_document(id);
-                            })
-                            .await?;
-                        item.status = ItemStatus::Erased;
-                        event = Some("permissions-erased");
-                    }
-                    _ => {}
+            for index in 0..req.items.len() {
+                let item = &req.items[index];
+                let now = self.now().await?;
+                if item.status == ItemStatus::Erased
+                    || item.retry_at.is_some_and(|at| now < at)
+                    || turn.purging && item.status != ItemStatus::Purged
+                {
+                    continue;
                 }
-                if let Some(event) = event {
-                    item.updated_at.clone_from(&at);
-                    audit(&mut batch, key, Some(id), event, detail, &at);
-                    count += 1;
-                    dirty = true;
+                let step = match self.depends(&req.items, index, &mut turn).await {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        let purges = [ItemStatus::Purging, ItemStatus::Failed];
+                        turn.purging |= purges.contains(&item.status);
+                        self.held(lease, self.step(&req, item, now)).await?
+                    }
+                    Err(error) => Err(error),
+                };
+                let at = millis_iso(self.now().await?)?;
+                let id = item.document_id.clone();
+                let item = &mut req.items[index];
+                let events = match step {
+                    Ok(None) if item.attempts == 0 => continue,
+                    Ok(None) => {
+                        item.last_error = None;
+                        vec![]
+                    }
+                    Ok(Some(step)) => {
+                        turn.purging |= step.status == ItemStatus::Purging;
+                        item.status = step.status;
+                        item.last_error = step.waits.map(str::to_owned);
+                        item.marker_ordinal = step.marker.or(item.marker_ordinal);
+                        item.updated_at.clone_from(&at);
+                        count += 1;
+                        step.events
+                    }
+                    Err(error) => {
+                        let failed = self.failed(&req.request_id, item, &error).await?;
+                        if let Some((event, detail)) = failed {
+                            item.updated_at.clone_from(&at);
+                            audit(&mut batch, &req.request_id, Some(&id), event, detail, &at);
+                        }
+                        dirty = true;
+                        continue;
+                    }
+                };
+                item.attempts = 0;
+                item.retry_at = None;
+                for (event, detail) in events {
+                    audit(&mut batch, &req.request_id, Some(&id), event, detail, &at);
                 }
-                // Parent work waits for an earlier member that is still live.
-                if matches!(item.status, ItemStatus::Waiting | ItemStatus::Failed) {
-                    break;
-                }
+                dirty = true;
             }
-            if req.items.iter().any(|i| i.status == ItemStatus::Failed) {
+            let at = millis_iso(self.now().await?)?;
+            let any = |status| req.items.iter().any(|i| i.status == status);
+            if any(ItemStatus::Failed) {
+                dirty |= req.status != RequestStatus::Failed;
                 req.status = RequestStatus::Failed;
-            } else if req.items.iter().all(|i| i.status == ItemStatus::Erased) {
+            } else if req.status == RequestStatus::Failed {
+                req.status = RequestStatus::Open;
+                audit(
+                    &mut batch,
+                    &req.request_id,
+                    None,
+                    "reopened",
+                    Value::Null,
+                    &at,
+                );
+                dirty = true;
+            }
+            if req.items.iter().all(|i| i.status == ItemStatus::Erased) {
                 req.status = RequestStatus::Complete;
-                audit(&mut batch, key, None, "complete", Value::Null, &at);
+                audit(
+                    &mut batch,
+                    &req.request_id,
+                    None,
+                    "complete",
+                    Value::Null,
+                    &at,
+                );
+                dirty = true;
             }
             if dirty {
-                batch.guard(REQUESTS, key, row.revision).fence(lease).put(
-                    REQUESTS,
-                    key,
-                    json!(req),
-                );
+                let key = &req.request_id;
+                batch
+                    .guard(REQUESTS, key, revision)
+                    .fence(lease)
+                    .put(REQUESTS, key, json!(req));
                 store.commit(batch).await?;
             }
         }
         Ok(count)
+    }
+
+    /// Whether an earlier item of the request must be purged first: a member
+    /// of this drive, or a document that uses this group. The marker of a member
+    /// travels through the channels of its drive, so a drive also waits for a
+    /// member that failed.
+    async fn depends(&self, items: &[ErasureItem], at: usize, turn: &mut Turn) -> Result<bool> {
+        let open: Vec<_> = items[..at]
+            .iter()
+            .filter(|i| !matches!(i.status, ItemStatus::Purged | ItemStatus::Erased))
+            .collect();
+        if open.is_empty() || matches!(items[at].status, ItemStatus::Purged) {
+            return Ok(false);
+        }
+        if turn.inventory.is_none() {
+            turn.inventory = Some(self.host.reactor.purge_inventory().await?);
+        }
+        let found = turn.inventory.as_ref();
+        let found = found.and_then(|all| all.get(&items[at].document_id));
+        Ok(found.is_some_and(|this| {
+            open.iter().any(|i| {
+                let id = &i.document_id;
+                this.children.contains(id) || this.group_referencers.contains(id)
+            })
+        }))
+    }
+
+    /// Move one item. `None` leaves it as it is.
+    async fn step(
+        &self,
+        req: &ErasureRequest,
+        item: &ErasureItem,
+        now: i64,
+    ) -> Result<Option<Step>> {
+        let id = &item.document_id;
+        let sync = &self.host.sync;
+        match item.status {
+            ItemStatus::Waiting => {
+                let pending = sync.delete_pending(id).await?;
+                let detail = json!({"pending":pending.len()});
+                if !pending.is_empty() && now < parse_millis(&req.deadline)? {
+                    if item.last_error.as_deref() == Some(AWAITING) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Step {
+                        waits: Some(AWAITING),
+                        ..Step::new(ItemStatus::Waiting, vec![("waiting", detail)])
+                    }));
+                }
+                let mut events = vec![("purging", Value::Null)];
+                if !pending.is_empty() {
+                    events.insert(0, ("deadline-passed", detail));
+                }
+                Ok(Some(Step::new(ItemStatus::Purging, events)))
+            }
+            ItemStatus::Purging | ItemStatus::Failed => {
+                let options = PurgeOptions {
+                    request_id: req.request_id.clone(),
+                    max_operations: self.options.max_purge_operations,
+                    allow_large: item.allow_large,
+                };
+                // A lost commit reply is ambiguous. Re-entering purge_with
+                // first checks for a committed marker.
+                let limit = Duration::from_millis(self.options.purge_timeout_ms);
+                let marker = tokio::time::timeout(limit, self.host.reactor.purge_with(id, options))
+                    .await
+                    .context("PurgeTimeoutError")??;
+                sync.scrub_purged(id).await?;
+                let detail = json!({"markerOrdinal":marker.ordinal});
+                Ok(Some(Step {
+                    marker: Some(marker.ordinal),
+                    ..Step::new(ItemStatus::Purged, vec![("purged", detail)])
+                }))
+            }
+            ItemStatus::Purged => {
+                let pending = sync.marker_pending(id).await?;
+                let elapsed = now.saturating_sub(parse_millis(&item.updated_at)?);
+                let grace = i64::try_from(self.options.marker_grace_ms).unwrap_or(i64::MAX);
+                if !pending.is_empty() && elapsed < grace {
+                    return Ok(None);
+                }
+                for ch in sync.channels().await?.iter().filter(|ch| ch.drive == *id) {
+                    sync.remove(ch.role, &ch.id).await?;
+                }
+                self.host
+                    .edit_permissions(|p| {
+                        p.remove_document(id);
+                    })
+                    .await?;
+                let state = match pending.is_empty() {
+                    true => "marker-converged",
+                    false => "marker-undelivered",
+                };
+                Ok(Some(Step::new(
+                    ItemStatus::Erased,
+                    vec![
+                        (state, json!({"pending":pending.len()})),
+                        ("remotes-removed", Value::Null),
+                        ("permissions-erased", Value::Null),
+                    ],
+                )))
+            }
+            ItemStatus::Erased => Ok(None),
+        }
+    }
+
+    /// Note why a step failed and when it runs again. Returns the audit of an
+    /// error that needs an operator, once.
+    async fn failed(
+        &self,
+        request: &str,
+        item: &mut ErasureItem,
+        error: &anyhow::Error,
+    ) -> Result<Option<(&'static str, Value)>> {
+        let reason = ph_wire::redact(&self.secret.hide_identifiers(&format!("{error:#}")));
+        // Counted from the end of the attempt, so that a purge that takes the
+        // whole timeout leaves room for other requests.
+        let doubled = 1_u64 << item.attempts.min(20);
+        let delay = self.options.interval_ms.saturating_mul(2 * doubled);
+        let delay = delay.min(LONGEST_DELAY_MS);
+        item.attempts = item.attempts.saturating_add(1);
+        item.retry_at = Some(self.now().await?.saturating_add(i64::try_from(delay)?));
+        tracing::warn!(
+            document = item.document_id,
+            request,
+            attempts = item.attempts,
+            retry_ms = delay,
+            "a step of an erasure failed: {reason}"
+        );
+        let text = error.to_string();
+        let class = text.split(':').next().unwrap_or_default();
+        let known = [
+            "PurgeTooLargeError",
+            "GroupInUseError",
+            "DocumentNotDeletedError",
+            "DocumentNotFoundError",
+        ];
+        let known = known.into_iter().find(|known| *known == class);
+        let known = known.filter(|_| item.status != ItemStatus::Purged);
+        let repeated =
+            item.status == ItemStatus::Failed && item.last_error.as_ref() == Some(&reason);
+        item.last_error = Some(reason);
+        let Some(class) = known else { return Ok(None) };
+        item.status = ItemStatus::Failed;
+        Ok((!repeated).then(|| ("failed", json!({"error":class}))))
+    }
+
+    /// Run some work while this host keeps the lease. The work stops when
+    /// another host has the lease.
+    async fn held<T>(&self, lease: &mut Lease, work: impl Future<Output = T>) -> Result<T> {
+        let store = self.host.reactor.store();
+        // Many short steps can also take longer than the lease.
+        if lease.expires_at_ms < store.now_ms().await? + self.lease_ms / 3 * 2 {
+            *lease = store.renew_lease(lease, self.lease_ms).await?;
+        }
+        let done = tokio::sync::Notify::new();
+        let work = async {
+            let output = work.await;
+            // A renewal that already started must end, because it changes the
+            // fence that the next commit needs.
+            done.notify_one();
+            Ok(output)
+        };
+        let renewals = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = done.notified() => return Ok(()),
+                    () = tokio::time::sleep(Duration::from_millis(self.lease_ms / 3)) => {}
+                }
+                match store.renew_lease(lease, self.lease_ms).await {
+                    Ok(next) => *lease = next,
+                    Err(e @ (StoreError::LeaseLost(_) | StoreError::Conflict(_))) => return Err(e),
+                    Err(error) => tracing::warn!(
+                        "the lease of the erasure was not renewed: {}",
+                        ph_wire::reason(&error.into())
+                    ),
+                }
+            }
+        };
+        let (output, ()) = tokio::try_join!(work, renewals)?;
+        Ok(output)
+    }
+}
+
+const AWAITING: &str = "awaiting delete acknowledgement";
+const LONGEST_DELAY_MS: u64 = 6 * 60 * 60_000;
+
+/// What one tick has done and read so far.
+#[derive(Default)]
+struct Turn {
+    purging: bool,
+    inventory: Option<BTreeMap<String, PurgeCandidate>>,
+}
+struct Step {
+    status: ItemStatus,
+    waits: Option<&'static str>,
+    marker: Option<u64>,
+    events: Vec<(&'static str, Value)>,
+}
+impl Step {
+    fn new(status: ItemStatus, events: Vec<(&'static str, Value)>) -> Self {
+        Self {
+            status,
+            waits: None,
+            marker: None,
+            events,
+        }
     }
 }
