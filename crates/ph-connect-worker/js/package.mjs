@@ -38,7 +38,9 @@ const generated = join(sdk, "target/browser");
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const quote = JSON.stringify;
-export async function packWorker(project, directory) {
+export async function packWorker(project, directory, { workflows } = {}) {
+  // `build.mjs --workflows` writes the worker with the workflow models here.
+  const runtime = workflows ? join(generated, "workflows") : generated;
   const out = resolve(directory);
   const entry = resolve(project);
   const result = await build({
@@ -71,7 +73,7 @@ export async function packWorker(project, directory) {
           builder.onLoad({ filter: /^owner$/, namespace: "worker" }, () => ({
             resolveDir: sdk,
             contents: `
-        import init,{WorkerReactor} from ${quote(join(generated, "ph_connect_worker.js"))};
+        import init,{WorkerReactor} from ${quote(join(runtime, "ph_connect_worker.js"))};
         import {install} from ${quote(here("./connect.mjs"))};
         import configure from ${quote(entry)};
         install({initialized:init(),WorkerReactor,configure});
@@ -95,11 +97,11 @@ export async function packWorker(project, directory) {
   const files = new Map(
     result.outputFiles.map((f) => [basename(f.path), f.contents]),
   );
-  for (const name of [
+  files.set(
     "ph_connect_worker_bg.wasm",
-    "pglite.wasm",
-    "pglite.data",
-  ])
+    readFileSync(join(runtime, "ph_connect_worker_bg.wasm")),
+  );
+  for (const name of ["pglite.wasm", "pglite.data"])
     files.set(name, readFileSync(join(generated, name)));
   for (const name of ["postgres.wasm", "postgres.data"])
     files.set(
