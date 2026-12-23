@@ -560,11 +560,20 @@ Also run the published version of each `powerhouse/workflow` document. Otherwise
 
 ### `workflowOauth`
 
-OAuth applications and connections for workflow pieces.
+OAuth applications and connections for workflow pieces. See [the sign-in of a connection document](operations.md#sign-in-with-oauth2).
 
 | Setting | Value | Default | Purpose |
 | --- | --- | --- | --- |
 | `workflowOauth.apps` | list of object | Required | The OAuth applications. |
+| `workflowOauth.apps[].id` | text | Required | The name of the app. Connections use it. |
+| `workflowOauth.apps[].clients` | object |  | The clients of the app at its provider. An app needs one of them or a relay. |
+| `workflowOauth.apps[].clients.desktop` | path |  | The JSON file of the client for a sign-in on this computer. |
+| `workflowOauth.apps[].clients.web` | path |  | The JSON file of the client for any other sign-in. |
+| `workflowOauth.apps[].relay` | object |  | A service that signs in for this app and keeps its secret. |
+| `workflowOauth.apps[].relay.clientId` | text | Required | The ID of the client that the relay has at the provider. |
+| `workflowOauth.apps[].relay.redirectUri` | text | Required | Where the provider sends the browser: an address of the relay, with HTTPS. |
+| `workflowOauth.apps[].relay.tokenUrl` | text | Required | Where the relay gives out and refreshes the tokens, with HTTPS. |
+| `workflowOauth.apps[].tokenHosts` | list of text |  | Where the secret of a client may go for a connection document, as `host` or `host:port`. Somebody who edits such a document can choose another provider, and the provider can take its host from the document. |
 | `workflowOauth.connections` | list of object | Required | The connections that an account can authorize. |
 
 ### `workflowAccess`

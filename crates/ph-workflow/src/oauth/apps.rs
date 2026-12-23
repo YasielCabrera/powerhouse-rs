@@ -6,24 +6,39 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct App {
+    /// The name of the app. Connections use it.
     pub id: String,
+    /// The clients of the app at its provider. An app needs one of them or a
+    /// relay.
     #[serde(default)]
     pub clients: Clients,
+    /// A service that signs in for this app and keeps its secret.
     pub relay: Option<Relay>,
+    /// Where the secret of a client may go for a connection document, as
+    /// `host` or `host:port`. Somebody who edits such a document can choose
+    /// another provider, and the provider can take its host from the document.
+    #[serde(default)]
+    pub token_hosts: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Clients {
+    /// The JSON file of the client for a sign-in on this computer.
     pub desktop: Option<PathBuf>,
+    /// The JSON file of the client for any other sign-in.
     pub web: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Relay {
+    /// The ID of the client that the relay has at the provider.
     pub client_id: String,
+    /// Where the provider sends the browser: an address of the relay, with
+    /// HTTPS.
     pub redirect_uri: String,
+    /// Where the relay gives out and refreshes the tokens, with HTTPS.
     pub token_url: String,
 }
 
@@ -72,6 +87,15 @@ pub(super) fn endpoint(source: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// The host of an address, and its port if it is not the usual one.
+fn authority(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
@@ -102,6 +126,15 @@ impl Settings {
                 app.clients.web.is_some() || app.clients.desktop.is_some() || app.relay.is_some(),
                 "missing OAuth client"
             );
+            for host in &app.token_hosts {
+                let url = Url::parse(&format!("https://{host}")).ok();
+                ensure!(
+                    !host.contains('*')
+                        && url.is_some_and(|url| authority(&url) == host.to_lowercase()),
+                    "invalid tokenHosts entry \"{host}\" of the OAuth app {}: write only a host, such as oauth2.example.com",
+                    app.id
+                );
+            }
             if let Some(r) = &app.relay {
                 ensure!(
                     !r.client_id.is_empty()
@@ -175,8 +208,27 @@ pub(super) struct Publisher {
     desktop: Option<Client>,
     web: Option<Client>,
     relay: Option<Relay>,
+    token_hosts: Vec<String>,
 }
 impl Publisher {
+    pub fn has(&self, label: &str) -> bool {
+        let clients = self.desktop.iter().chain(&self.web);
+        clients
+            .filter_map(|c| c.label.as_deref())
+            .any(|own| own == label)
+    }
+    /// Whether the secret of this app may go to an address that a connection
+    /// document chose.
+    pub fn may_send(&self, id: &str, url: &Url) -> Result<()> {
+        let host = authority(url);
+        ensure!(
+            self.token_hosts
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(&host)),
+            "The app \"{id}\" may not send its secret to {host}. An administrator can add this host to `tokenHosts` of the app"
+        );
+        Ok(())
+    }
     pub async fn load(app: App, vault: &Vault) -> Result<Self> {
         async fn load_client(
             path: Option<PathBuf>,
@@ -229,6 +281,7 @@ impl Publisher {
             desktop: load_client(app.clients.desktop, &app.id, "desktop", vault).await?,
             web: load_client(app.clients.web, &app.id, "web", vault).await?,
             relay: app.relay,
+            token_hosts: app.token_hosts,
         })
     }
     pub fn registration(&self, callback: &Url, token_url: &str) -> Option<Registration> {
@@ -253,5 +306,32 @@ impl Publisher {
             token_url: r.token_url.clone(),
             mode: "RELAY",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_host_is_only_a_host() {
+        let accepts = |host: &str| {
+            let app = json!({"id":"mail","clients":{"web":"web.json"},"tokenHosts":[host]});
+            let settings = json!({"apps":[app],"connections":[]});
+            let settings: Settings = serde_json::from_value(settings).unwrap();
+            settings.validate().is_ok()
+        };
+        for host in ["oauth2.example.com", "OAuth2.example.com", "127.0.0.1:8443"] {
+            assert!(accepts(host), "{host}");
+        }
+        for host in [
+            "",
+            "*",
+            "https://a.example",
+            "a.example/token",
+            "me@a.example",
+        ] {
+            assert!(!accepts(host), "{host}");
+        }
     }
 }

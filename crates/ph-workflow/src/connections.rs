@@ -276,6 +276,10 @@ impl Engine {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(id)
         );
+        if state["authType"] == "OAUTH2" {
+            // This can take as long as the provider.
+            Box::pin(self.refresh_sign_in(id, state)).await?;
+        }
         let mut secrets = BTreeMap::new();
         for entry in state["secretRefs"].as_array().into_iter().flatten() {
             let (Some(name), Some(reference)) = (entry["name"].as_str(), entry["ref"].as_str())

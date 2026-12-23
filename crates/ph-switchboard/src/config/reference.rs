@@ -16,9 +16,8 @@ use std::{
 use syn::{Attribute, Expr, Fields, GenericArgument, Item, Lit, Meta, PathArguments, Type};
 
 /// The types that another guide describes, with the text for their value.
-const OPAQUE: [(&str, &str); 6] = [
+const OPAQUE: [(&str, &str); 5] = [
     ("Workflow", "object"),
-    ("App", "object"),
     ("Connection", "object"),
     ("ProjectHash", "object"),
     ("RemoteDrive", "object"),
@@ -28,7 +27,7 @@ const OPAQUE: [(&str, &str); 6] = [
 const BOOLEAN: &str = "`true` or `false`";
 
 /// Where to read more about a part of the settings.
-const GUIDES: [(&str, &str); 18] = [
+const GUIDES: [(&str, &str); 19] = [
     (
         "node",
         "[storage, network and packages](operations.md#storage-network-and-packages), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server)",
@@ -82,6 +81,10 @@ const GUIDES: [(&str, &str); 18] = [
     (
         "workflows",
         "[the first workflow](operations.md#run-the-first-workflow)",
+    ),
+    (
+        "workflowOauth",
+        "[the sign-in of a connection document](operations.md#sign-in-with-oauth2)",
     ),
     (
         "workflowAccess",

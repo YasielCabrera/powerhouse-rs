@@ -10,6 +10,7 @@ mod definitions;
 mod documents;
 mod dynamic;
 mod ecma;
+mod egress;
 mod engine;
 mod erasure;
 mod events;

@@ -19,6 +19,8 @@ use std::{
 mod connections;
 #[path = "documents/drafts.rs"]
 mod drafts;
+#[path = "documents/sign_in.rs"]
+mod sign_in;
 #[allow(dead_code)]
 mod support;
 use support::{ended, flow, until};
@@ -60,6 +62,13 @@ impl Person {
         }
     }
 }
+/// The sign-ins of a server and the addresses that they can use.
+#[derive(Clone, Default)]
+struct SignIns {
+    settings: oauth::Settings,
+    addresses: Vec<String>,
+    public: Option<String>,
+}
 /// What stays when a server stops.
 struct World {
     store: Arc<dyn Store>,
@@ -68,6 +77,7 @@ struct World {
     admin: Person,
     editor: Person,
     reader: Person,
+    sign_ins: Option<SignIns>,
 }
 struct Server {
     api: Api,
@@ -85,6 +95,7 @@ impl World {
             admin: Person::new(ADMIN)?,
             editor: Person::new(EDITOR)?,
             reader: Person::new(READER)?,
+            sign_ins: None,
         })
     }
     /// A server that takes over this store, with these workflows in its
@@ -113,11 +124,28 @@ impl World {
         let mut builder = Builder::new(self.store.clone())
             .secrets(self.vault.clone())
             .public_url("https://flows.example.test")?;
-        for (file, name) in [
+        let mut pieces = vec![
             ("documents.mjs", PIECE),
             ("reactor.mjs", REACTOR),
             ("piece.mjs", "piece-test"),
-        ] {
+        ];
+        if let Some(SignIns {
+            settings,
+            addresses,
+            public,
+        }) = self.sign_ins.clone()
+        {
+            pieces = vec![("signin.mjs", "piece-signin")];
+            let (store, vault) = (self.store.clone(), self.vault.clone());
+            let manager =
+                oauth::Manager::open(settings, store, vault, public.as_deref(), "").await?;
+            let limits = Limits {
+                allow_addresses: addresses,
+                ..Default::default()
+            };
+            builder = builder.limits(limits).oauth(manager);
+        }
+        for (file, name) in pieces {
             let path = root.join("tests/fixtures").join(file);
             let package = json!({"name":name,"version":"1.0.0"});
             let entry =

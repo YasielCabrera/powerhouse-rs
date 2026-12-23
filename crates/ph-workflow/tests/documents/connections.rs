@@ -25,14 +25,19 @@ impl Server {
         let edit = Edit::new("SET_SECRET_REF", secret);
         self.edit(me, connection, vec![edit]).await
     }
-    async fn check(&self, person: &Person, connection: &DocumentKey) -> Result<Value> {
+    pub(super) async fn check(&self, person: &Person, connection: &DocumentKey) -> Result<Value> {
         let query = format!(
             r#"mutation{{workflowRuntime{{checkConnection(connectionId:"{}"){{ok detail accountLabel}}}}}}"#,
             connection.document_id
         );
         Ok(self.call(person, &query).await?["checkConnection"].take())
     }
-    async fn options(&self, person: &Person, block: [&str; 3], more: &str) -> Result<Value> {
+    pub(super) async fn options(
+        &self,
+        person: &Person,
+        block: [&str; 3],
+        more: &str,
+    ) -> Result<Value> {
         let [piece, name, prop] = block;
         let field = format!(
             r#"blockOptions(block:{{pieceName:"{piece}",pieceVersion:"1.0.0",name:"{name}",kind:"action"}},propName:"{prop}"{more})"#

@@ -24,6 +24,9 @@ struct Attempt {
     expires: u64,
     status: Status,
     error: Option<String>,
+    /// Set for a connection that is a document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    document: Option<documents::SignIn>,
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
@@ -40,6 +43,30 @@ impl Attempt {
     }
 }
 
+/// How a sign-in stands.
+pub(crate) struct Seen {
+    pub answer: Value,
+    pub connection: String,
+    /// Who started it, for a connection of the settings.
+    pub actor: String,
+    pub document: bool,
+}
+/// The page to go back to. It has to be the one that asks.
+pub(super) fn back(args: &Value, origin: Option<&str>) -> Result<Option<String>> {
+    let Some(requested) = args["returnUrl"].as_str() else {
+        return Ok(None);
+    };
+    let url = Url::parse(requested)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && Some(url.origin().ascii_serialization().as_str()) == origin
+            && !url.query_pairs().any(|(name, _)| name == "ph_oauth"),
+        "returnUrl must be on the requesting page's origin"
+    );
+    Ok(Some(url.to_string()))
+}
 pub(super) struct Outcome {
     pub ok: bool,
     pub back: Option<Url>,
@@ -56,21 +83,7 @@ impl Manager {
     ) -> Result<Value> {
         let callback = self.redirect(args["redirectUri"].as_str())?;
         let app = self.registration(c, &callback)?;
-        let back = args["returnUrl"]
-            .as_str()
-            .map(|s| -> Result<String> {
-                let url = Url::parse(s)?;
-                ensure!(
-                    matches!(url.scheme(), "http" | "https")
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && Some(url.origin().ascii_serialization().as_str()) == origin
-                        && !url.query_pairs().any(|(name, _)| name == "ph_oauth"),
-                    "returnUrl must be on the requesting page's origin"
-                );
-                Ok(url.to_string())
-            })
-            .transpose()?;
+        let back = back(args, origin)?;
         let client = token::client(c, &app)?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let (authorization, state) = {
@@ -111,18 +124,50 @@ impl Manager {
             expires,
             status: Status::Pending,
             error: None,
+            document: None,
         };
-        let key = digest(state.secret())?;
+        let expires = self.open_attempt(state.secret(), &row, now).await?;
+        Ok(
+            json!({"authorizationUrl":authorization.as_str(),"state":state.secret(),"redirectUri":app.redirect_uri,
+            "expiresAt":expires}),
+        )
+    }
+    /// The same for a connection that is a document.
+    pub(super) async fn keep_attempt(
+        &self,
+        connection: &str,
+        callback: &str,
+        return_url: Option<String>,
+        state: &str,
+        verifier: String,
+        sign_in: documents::SignIn,
+    ) -> Result<String> {
+        let now = self.0.store.now_ms().await?;
+        let row = Attempt {
+            connection: connection.into(),
+            actor: String::new(),
+            callback: callback.into(),
+            binding: String::new(),
+            token_revision: 0,
+            return_url,
+            verifier,
+            expires: now + ATTEMPT_LIFETIME,
+            status: Status::Pending,
+            error: None,
+            document: Some(sign_in),
+        };
+        self.open_attempt(state, &row, now).await
+    }
+    /// Returns when the attempt ends.
+    async fn open_attempt(&self, state: &str, row: &Attempt, now: u64) -> Result<String> {
+        let key = digest(&state)?;
         let mut batch = Commit::default();
         batch
             .guard(ATTEMPTS, &key, 0)
-            .put(ATTEMPTS, &key, self.attempt_record(&key, &row)?);
+            .put(ATTEMPTS, &key, self.attempt_record(&key, row)?);
         self.0.store.commit(batch).await?;
         self.prune(now).await?;
-        Ok(
-            json!({"authorizationUrl":authorization.as_str(),"state":state.secret(),"redirectUri":app.redirect_uri,
-            "expiresAt":chrono::DateTime::from_timestamp_millis(expires.try_into()?).context("invalid attempt clock")?.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}),
-        )
+        crate::blocks::iso(row.expires)
     }
     fn attempt_record(&self, key: &str, row: &Attempt) -> Result<Value> {
         let mut record = self.sealed(ATTEMPTS, key, row)?;
@@ -176,13 +221,10 @@ impl Manager {
             self.open_record(ATTEMPTS, key, &value)?,
         )))
     }
-    pub(crate) async fn view(&self, state: &str, actor: &str) -> Result<Value> {
+    pub(crate) async fn view(&self, state: &str) -> Result<Option<Seen>> {
         let Some((_, row)) = self.load(&digest(&state)?).await? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
-        if actor.to_lowercase() != row.actor || self.connection(&row.connection).is_none() {
-            return Ok(Value::Null);
-        }
         let expired = row.expired(self.0.store.now_ms().await?);
         let status = if expired { Status::Error } else { row.status };
         let error = if expired {
@@ -190,7 +232,12 @@ impl Manager {
         } else {
             row.error.as_deref()
         };
-        Ok(json!({"connectionId":row.connection,"status":status,"error":error}))
+        Ok(Some(Seen {
+            answer: json!({"connectionId":row.connection,"status":status,"error":error}),
+            connection: row.connection.clone(),
+            actor: row.actor.clone(),
+            document: row.document.is_some(),
+        }))
     }
     async fn accept(&self, row: &Attempt, query: &callback::ResponseQuery) -> Result<Value> {
         let code = query
@@ -216,7 +263,11 @@ impl Manager {
             .await?;
         self.sealed(TOKENS, &c.id, &token)
     }
-    pub(super) async fn complete(&self, query: callback::ResponseQuery) -> Result<Outcome> {
+    pub(super) async fn complete(
+        &self,
+        engine: &crate::Engine,
+        query: callback::ResponseQuery,
+    ) -> Result<Outcome> {
         let key = digest(&query.state)?;
         let (revision, mut row) = self.load(&key).await?.context("unknown sign-in")?;
         ensure!(
@@ -229,10 +280,21 @@ impl Manager {
             .guard(ATTEMPTS, &key, revision)
             .put(ATTEMPTS, &key, self.attempt_record(&key, &row)?);
         self.0.store.commit(claim).await?;
-        let response = self.accept(&row, &query).await;
-        row.verifier.zeroize();
         let mut finish = Commit::default();
-        if let Ok(token) = response {
+        if let Some(sign_in) = &row.document {
+            let (connection, callback) = (&row.connection, &row.callback);
+            let verifier = &row.verifier;
+            let done = engine.finish_sign_in(self, connection, callback, verifier, sign_in, &query);
+            let error = done.await.err();
+            row.status = match error {
+                None => Status::Ok,
+                Some(_) => Status::Error,
+            };
+            row.error = error.map(|error| match error.is::<ph_store::StoreError>() {
+                true => "The server could not store the sign-in; try again".into(),
+                false => error.to_string(),
+            });
+        } else if let Ok(token) = self.accept(&row, &query).await {
             finish
                 .guard(TOKENS, &row.connection, row.token_revision)
                 .put(TOKENS, &row.connection, token);
@@ -248,6 +310,7 @@ impl Manager {
                 .into(),
             );
         }
+        row.verifier.zeroize();
         finish.guard(ATTEMPTS, &key, revision + 1).put(
             ATTEMPTS,
             &key,

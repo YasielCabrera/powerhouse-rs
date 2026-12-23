@@ -3,12 +3,14 @@
 //! receives the access token. Refresh tokens never leave the encrypted host.
 mod apps;
 mod callback;
+mod documents;
 mod session;
 mod token;
 use crate::{Result, Secret, Secrets, Value, async_trait, digest, json};
 use anyhow::{Context, ensure};
 pub use apps::{App, Clients, Connection, Relay, Settings};
 use apps::{Publisher, Registration, endpoint, loopback};
+pub use callback::router;
 use oauth2::url::Url;
 use ph_secrets::Vault;
 use ph_store::{Commit, Store};
@@ -41,13 +43,19 @@ impl Manager {
     ) -> Result<Self> {
         settings.validate()?;
         let mut issuers = BTreeMap::new();
+        let strict = !settings.apps.is_empty();
         for app in settings.apps {
             issuers.insert(app.id.clone(), Publisher::load(app, &vault).await?);
         }
         let path = format!("{prefix}{CALLBACK}");
         let callback = match public_url {
+            // Without an app, the start must not depend on this. A sign-in
+            // checks the address.
             Some(origin) => {
-                let base = endpoint(origin)?;
+                let base = match strict {
+                    true => endpoint(origin)?,
+                    false => Url::parse(origin)?,
+                };
                 ensure!(
                     base.path() == "/" && base.query().is_none(),
                     "expected public origin"

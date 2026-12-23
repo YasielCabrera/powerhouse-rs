@@ -2,7 +2,12 @@
 use super::*;
 
 impl Server {
-    async fn test_step(&self, person: &Person, key: &DocumentKey, step: &str) -> Result<Value> {
+    pub(super) async fn test_step(
+        &self,
+        person: &Person,
+        key: &DocumentKey,
+        step: &str,
+    ) -> Result<Value> {
         let query = format!(
             r#"mutation{{workflowRuntime{{testStep(workflowId:"{}",stepId:"{step}"){{runId status output error errorName durationMs}}}}}}"#,
             key.document_id
