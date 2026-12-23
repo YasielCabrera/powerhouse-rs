@@ -363,6 +363,7 @@ if (profiles.has("interop")) {
     "registry.mjs",
     "npm.mjs",
     "npm-registry.mjs",
+    "live/stand-ins.mjs",
   ]) {
     play(script, script);
   }

@@ -186,6 +186,32 @@ A late edit sorts before edits the host already holds, so the host appends that 
 
 Compare the same machine, build profile, persistence settings, payload distribution and peer count. Set operational limits against the target workload. The examples are small regression checks and do not predict production throughput.
 
+### Checks with real services
+
+The suites above use local stand-ins for hosted services. The scripts in [interop/live](../interop/live) check the same functions with a real service. Run them by hand from the repository root, after `npm ci --ignore-scripts` and `cargo build -p ph-cli -p ph-switchboard`. Each script reads its access from the environment. Without it, the script names the missing variables and ends without a failure. It hides the secrets in its output, removes what it created and prints a row for this table. Two approvals stay until you remove them in your account: the app key at Renown and the client at the OAuth provider.
+
+| Service and script | Date | Version | Result |
+| --- | --- | --- | --- |
+| [OpenTelemetry Collector](../interop/live/otel.mjs) | 2026-12-23 | Official image 0.167.0, on loopback | Passed: metrics and traces |
+| [Public npm registry](../interop/live/registry.mjs) | 2026-12-23 | `@powerhousedao/renown-package` 1.14.0 | **Failed.** The download with its integrity works. `ph-rs install` stops, because an editor imports `@powerhousedao/document-engineering`, which the package does not declare. |
+| [S3](../interop/live/s3.mjs) | Never | | **Not run with a hosted service.** Passed on 2026-12-23 with MinIO in a local container: 100 MB up and down, changed files, expired links |
+| [Renown](../interop/live/renown.mjs) | Never | | **Not run with the real service or wallet.** Passed on 2026-12-23 with a local stand-in: sign-in and a protected document |
+| [OAuth provider](../interop/live/oauth.mjs) | Never | | **Not run with a real provider.** Passed on 2026-12-23 with a local stand-in: sign-in, and a refresh after the token ended |
+| [AI provider, OpenRouter](../interop/live/ai.mjs) | Never | | **Not run with the real service.** Passed on 2026-12-23 with a local stand-in: wrong and correct key, model, answer and stream |
+
+All ran with `ph-rs` 0.1.0 on macOS arm64. Three other published packages do not install either. `@powerhousedao/todo-demo` 2.0.4 and `@powerhousedao/project-management` 1.0.6 import themselves by name, which the offline copy does not support. The dependencies of `@powerhousedao/vetra` 6.3.0-dev.30 conflict in npm.
+
+| Script | Variables |
+| --- | --- |
+| `s3.mjs` | `PH_LIVE_S3_BUCKET`, `PH_LIVE_S3_REGION`, `PH_LIVE_S3_ACCESS_KEY_ID`, `PH_LIVE_S3_SECRET_ACCESS_KEY`. For a service other than AWS also `PH_LIVE_S3_ENDPOINT` and `PH_LIVE_S3_PATH_STYLE=true`. Use a test bucket. The script works below a random prefix. |
+| `renown.mjs` | `PH_LIVE_RENOWN_URL`. You approve the sign-in with a wallet in your browser. |
+| `oauth.mjs` | `PH_LIVE_OAUTH_AUTH_URL`, `PH_LIVE_OAUTH_TOKEN_URL`, `PH_LIVE_OAUTH_CLIENT_ID`, `PH_LIVE_OAUTH_CLIENT_SECRET`, `PH_LIVE_OAUTH_SCOPES`. Ask for a token that ends and can be refreshed. The script waits for the end, which takes an hour with many providers. Register `http://127.0.0.1:8765/api/@powerhousedao/switchboard/oauth/callback` as the redirect address, or select another port with `PH_LIVE_OAUTH_PORT`. |
+| `ai.mjs` | `PH_LIVE_OPENROUTER_API_KEY`, `PH_LIVE_OPENROUTER_MODEL`. It sends two short questions. |
+| `otel.mjs` | None. It needs Docker, and `PH_LIVE_OTEL_IMAGE` selects another image. |
+| `registry.mjs` | None. It uses the internet. |
+
+[The stand-ins](../interop/live/stand-ins.mjs) check these scripts in the `interop` profile. The one for S3 needs Docker: `node interop/live/stand-ins.mjs --s3`.
+
 ## Add another port
 
 `npm run contracts:pack -- --output target/bundles` writes the archive of the [kit](../contracts/KIT.md) and its digest to a folder. Two builds of the same commit give the same bytes. No release of the kit exists yet, so give the digest to the team of the other port in a separate message.
