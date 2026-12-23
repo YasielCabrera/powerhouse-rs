@@ -66,6 +66,7 @@ Add to the project later with `ph-rs generate document-model`, `editor`, `web-ed
 | Consume a TypeScript model through typed Rust commands | [Rust bindings](docs/packages.md#generate-rust-bindings) and [typed client](interop/typed-client/main.rs) |
 | Ship a Rust model to Node and browsers | [Export an npm package](docs/packages.md#export-an-npm-package) and [consumer test](interop/npm.mjs) |
 | Host GraphQL, replicate a drive, back up or restore | [Operations guide](docs/operations.md) and [Switchboard](crates/ph-switchboard) |
+| Know what is protected before you give others access | [Threat model](docs/threat-model.md) and [security policy](SECURITY.md) |
 | Find a setting or an environment variable | [Settings](docs/settings.md) |
 | Find the cause of a problem | [Troubleshooting](docs/troubleshooting.md) |
 | Run a server in a container | [Deployment guide](docs/deployment.md) and [compose file](docker/compose.yml) |
