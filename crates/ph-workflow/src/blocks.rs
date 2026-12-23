@@ -94,6 +94,32 @@ impl Secrets for ph_secrets::Vault {
         Some(self)
     }
 }
+/// A vault in which a secret can be for more workflows than its owner.
+pub struct SharedSecrets {
+    vault: ph_secrets::Vault,
+    shared: BTreeMap<String, Vec<String>>,
+}
+impl SharedSecrets {
+    /// `shared` has the other workflows of a secret, by its reference.
+    pub fn new(vault: ph_secrets::Vault, shared: BTreeMap<String, Vec<String>>) -> Self {
+        Self { vault, shared }
+    }
+}
+#[async_trait]
+impl Secrets for SharedSecrets {
+    async fn resolve(&self, workflow: &str, piece: &str, id: &str) -> Result<Secret> {
+        let others = self.shared.get(id).into_iter().flatten();
+        if !others.into_iter().any(|other| other == workflow) {
+            return self.vault.resolve(workflow, piece, id).await;
+        }
+        let owner = self.vault.stat(id).await?.owner_id;
+        let owner = owner.context("a secret of the server is for no workflow")?;
+        self.vault.resolve(&owner, piece, id).await
+    }
+    fn vault(&self) -> Option<&ph_secrets::Vault> {
+        Some(&self.vault)
+    }
+}
 #[derive(Default)]
 pub struct Environment(BTreeMap<(String, String, String), String>);
 impl Environment {

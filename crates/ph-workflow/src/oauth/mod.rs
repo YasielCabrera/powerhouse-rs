@@ -1,6 +1,6 @@
 //! Host-owned OAuth2 connections. The caller sees status and the browser
-//! authorization URL. Only the registered action for the owning workflow
-//! receives the access token. The refresh token that the host uses never leaves
+//! authorization URL. Only the registered action for a workflow of the
+//! connection receives the access token. The refresh token that the host uses never leaves
 //! the encrypted store, except in a connection document.
 mod apps;
 mod callback;
@@ -134,30 +134,33 @@ impl Manager {
     }
     pub(crate) fn validate(&self, flows: &BTreeMap<String, Arc<crate::Workflow>>) -> Result<()> {
         for c in self.0.connections.values() {
-            let flow = flows
-                .get(&c.workflow_id)
-                .context("missing owning workflow for OAuth connection")?;
-            ensure!(
-                flow.definition
-                    .steps
-                    .iter()
-                    .any(|s| s.piece_name == c.connector_id
-                        && s.connection_id.as_ref() == Some(&c.id))
-                    || flow
-                        .definition
-                        .trigger
-                        .as_ref()
-                        .is_some_and(|s| s.piece_name == c.connector_id
-                            && s.connection_id.as_ref() == Some(&c.id)),
-                "OAuth connection is not bound to its configured piece"
-            );
+            for id in c.workflows() {
+                let flow = flows.get(id).with_context(|| {
+                    format!("the OAuth connection \"{}\" names the workflow \"{id}\", which the settings do not have", c.id)
+                })?;
+                let uses = |piece: &str, connection: &Option<String>| {
+                    piece == c.connector_id && connection.as_ref() == Some(&c.id)
+                };
+                let definition = &flow.definition;
+                let mut steps = definition.steps.iter();
+                let trigger = definition.trigger.as_ref();
+                ensure!(
+                    steps.any(|s| uses(&s.piece_name, &s.connection_id))
+                        || trigger.is_some_and(|t| uses(&t.piece_name, &t.connection_id)),
+                    "the workflow \"{id}\" does not use the OAuth connection \"{}\" with the piece \"{}\"",
+                    c.id,
+                    c.connector_id
+                );
+            }
         }
         for f in flows.values() {
             let check = |piece: &str, id: &Option<String>| -> Result<()> {
                 if let Some(c) = id.as_ref().and_then(|k| self.connection(k)) {
                     ensure!(
-                        f.id == c.workflow_id && piece == c.connector_id,
-                        "OAuth connection owner mismatch"
+                        c.workflows().any(|id| id == f.id) && piece == c.connector_id,
+                        "the workflow \"{}\" may not use the OAuth connection \"{}\" with the piece \"{piece}\"",
+                        f.id,
+                        c.id
                     );
                 }
                 Ok(())
@@ -182,7 +185,7 @@ impl Secrets for Provider {
             return self.1.resolve(workflow, piece, id).await;
         };
         ensure!(
-            c.workflow_id == workflow && c.connector_id == piece,
+            c.workflows().any(|id| id == workflow) && c.connector_id == piece,
             "connection unavailable"
         );
         self.0.credential(c).await

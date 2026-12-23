@@ -68,6 +68,14 @@ const actions = {
     },
     { requireAuth: true },
   ),
+  knows: block(
+    "knows",
+    { guess: text(true) },
+    async ({ auth, propsValue }) => ({
+      right: auth.props.password === propsValue.guess,
+    }),
+    { requireAuth: true },
+  ),
   whoami: block("whoami", {}, async ({ auth }) => auth.props, {
     requireAuth: true,
   }),

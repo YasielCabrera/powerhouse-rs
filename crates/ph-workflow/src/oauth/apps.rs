@@ -61,6 +61,9 @@ pub struct Connection {
     pub name: String,
     /// The workflow that may use the connection.
     pub workflow_id: String,
+    /// More workflows that may use it, with the same sign-in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_workflow_ids: Vec<String>,
     /// The name of the piece that gets the token.
     pub connector_id: String,
     /// The app that signs in.
@@ -123,6 +126,11 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Connection {
+    /// Every workflow that may use this connection.
+    pub fn workflows(&self) -> impl Iterator<Item = &str> {
+        let own = std::iter::once(&self.workflow_id);
+        own.chain(&self.shared_workflow_ids).map(String::as_str)
+    }
     /// The filled `auth_url`.
     pub(super) fn sign_in_address(&self) -> Result<String> {
         documents::complete(&self.auth_url, &self.config)
@@ -179,7 +187,7 @@ impl Settings {
                 valid_id(&c.id)
                     && connections.insert(&c.id)
                     && !c.name.is_empty()
-                    && !c.workflow_id.is_empty()
+                    && c.workflows().all(|id| !id.is_empty())
                     && !c.connector_id.is_empty()
                     && apps.contains(&c.app_id),
                 "invalid OAuth connection or unknown app"

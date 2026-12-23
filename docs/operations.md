@@ -1486,7 +1486,25 @@ A workflow of the settings gets its OAuth connections from `workflowOauth.connec
 - An earlier version of the server did not keep the whole answer of the provider. A sign-in from then goes on, but `auth.data` has only the fields of later refreshes. If the piece needs others, sign in again.
 - A piece that does not declare an OAuth2 sign-in gets only the token.
 
+The status `ERROR` or `MISSING` and a new sign-in count for all workflows of the connection. See [share a secret or a connection](#share-a-secret-or-a-connection).
+
 **Client credentials.** A piece whose OAuth2 sign-in has the grant type `client_credentials` cannot run here. Neither can one with an OIDC sign-in, or with fields of its own that it refreshes itself (`CUSTOM_AUTH` with `refresh`). A server does not start if a workflow of its settings uses such a piece, and the error names the piece. A workflow document that uses it does not start, and `triggerStates` has the reason.
+
+### Share a secret or a connection
+
+Several workflows can use one credential. After you change it once, all of them use the new value.
+
+| Credential | Who may use it |
+| --- | --- |
+| Connection document | Every workflow document whose publisher can read the connection. It needs no list. A workflow of another publisher does not start |
+| Connection in `workflowOauth.connections` | The workflow in `workflowId`, and those in `sharedWorkflowIds` |
+| Secret that `createSecret` made | The workflow in `documentId`, and those that `workflowSecrets` lists for this secret |
+
+```json
+"workflowSecrets": { "secret://v1:...": ["returns", "reports"] }
+```
+
+A workflow that is not on the list is refused. For an OAuth connection the server does not start, and the error names the workflow. For a secret, the step fails with `connection unavailable`. Each workflow on a list must be in the settings, and one on the list of an OAuth connection must use the connection. A change of the list needs a restart, but no new sign-in. Only the workflow in `workflowId` is a part of the sign-in, so keep it when you add others. Whoever may change the secrets of the workflow in `documentId` still changes the value for all.
 
 ### Who may use a workflow
 
@@ -1572,7 +1590,7 @@ mutation { workflowRuntime { createSecret(documentId: "WORKFLOW", value: "...") 
 ]
 ```
 
-This works the same in a workflow document and in the settings. The server reads the secret each time that the run starts or goes on, so a changed secret applies at once. A run fails if the secret does not exist or belongs to another workflow, and the history has this run with the reason. If the `value` is not a reference, the server refuses the workflow, and its message does not repeat the value.
+This works the same in a workflow document and in the settings. The server reads the secret each time that the run starts or goes on, so a changed secret applies at once. A run fails if the secret does not exist or belongs to another workflow that does not [share it](#share-a-secret-or-a-connection), and the history has this run with the reason. If the `value` is not a reference, the server refuses the workflow, and its message does not repeat the value.
 
 A `NUMBER`, `BOOLEAN` or `JSON` variable gets its type when the server loads the workflow, so `"50"` arrives as the number 50. With a value that does not fit, a server does not start if the workflow is in its settings. A workflow document then does not start.
 

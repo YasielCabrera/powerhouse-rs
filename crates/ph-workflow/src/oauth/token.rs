@@ -56,6 +56,9 @@ impl Grant {
 
 /// Which client and connection a grant is for. Another one needs a new sign-in.
 pub(super) fn binding(c: &Connection, app: &Registration) -> Result<String> {
+    // Another workflow uses the same sign-in.
+    let mut c = c.clone();
+    c.shared_workflow_ids.clear();
     digest(&(c, app))
 }
 

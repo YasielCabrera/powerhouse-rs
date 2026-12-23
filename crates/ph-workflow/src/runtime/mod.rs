@@ -334,7 +334,9 @@ impl RuntimeGraph {
                     return self.engine.sign_in(ctx, id, a).await;
                 };
                 ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
-                self.starts(ctx, &c.workflow_id).await?;
+                for id in c.workflows() {
+                    self.starts(ctx, id).await?;
+                }
                 o.start(c, user, ctx.origin(), a).await?
             }
         })

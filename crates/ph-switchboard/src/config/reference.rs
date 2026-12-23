@@ -26,7 +26,7 @@ const OPAQUE: [(&str, &str); 4] = [
 const BOOLEAN: &str = "`true` or `false`";
 
 /// Where to read more about a part of the settings.
-const GUIDES: [(&str, &str); 19] = [
+const GUIDES: [(&str, &str); 20] = [
     (
         "node",
         "[storage, network and packages](operations.md#storage-network-and-packages), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server)",
@@ -84,6 +84,10 @@ const GUIDES: [(&str, &str); 19] = [
     (
         "workflowOauth",
         "[the sign-in of a connection document](operations.md#sign-in-with-oauth2)",
+    ),
+    (
+        "workflowSecrets",
+        "[share a secret or a connection](operations.md#share-a-secret-or-a-connection)",
     ),
     (
         "workflowAccess",

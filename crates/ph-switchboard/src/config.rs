@@ -90,6 +90,9 @@ pub struct Config {
     pub workflow_documents: bool,
     /// OAuth applications and connections for workflow pieces.
     pub workflow_oauth: Option<ph_workflow::oauth::Settings>,
+    /// The other workflows that may use a secret, by the reference of the
+    /// secret. The workflow that the secret was created for always may.
+    pub workflow_secrets: std::collections::BTreeMap<String, Vec<String>>,
     /// What each workflow can use, by workflow ID.
     pub workflow_access: std::collections::BTreeMap<String, ph_workflow::pieces::Grant>,
     /// Limits of workflow runs.
@@ -127,6 +130,7 @@ impl Default for Config {
             workflow_runtime: None,
             workflow_documents: false,
             workflow_oauth: None,
+            workflow_secrets: Default::default(),
             workflow_access: Default::default(),
             workflow_limits: Default::default(),
             peers: vec![],
@@ -844,6 +848,10 @@ impl Config {
         self.workflow_limits.validate()?;
         if let Some(oauth) = &self.workflow_oauth {
             oauth.validate()?;
+        }
+        for reference in self.workflow_secrets.keys() {
+            ph_secrets::parse_ref(reference)
+                .with_context(|| format!("workflowSecrets has \"{reference}\""))?;
         }
         if !self.workflows.is_empty() || self.workflow_oauth.is_some() {
             ensure!(
