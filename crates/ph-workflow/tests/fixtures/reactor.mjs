@@ -11,12 +11,21 @@ export const piece = {
       type: "POLLING",
       requireAuth: false,
       requireReactor: "read",
-      props: {},
+      props: {
+        documentId: {
+          type: "SHORT_TEXT",
+          displayName: "Document",
+          required: false,
+        },
+      },
       sampleData: {},
       onEnable: async () => {},
       onDisable: async () => {},
       run: async () => [],
-      test: async () => [],
+      test: async ({ reactor, propsValue: { documentId } }) => {
+        const { state } = await reactor.get(documentId);
+        return [{ documentId, goal: state.global.goal }];
+      },
     },
   }),
 };

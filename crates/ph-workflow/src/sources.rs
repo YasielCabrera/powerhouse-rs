@@ -16,9 +16,13 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::CancellationToken;
+use ph_sdk::Subject;
 use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use uuid::Uuid;
 
 const SOURCES: &str = "workflow.sources";
@@ -95,6 +99,10 @@ struct Hook<'a> {
     token: Option<&'a str>,
     /// What the run that starts knows.
     known: Known,
+    /// Who tests the trigger of a draft. None is the publisher.
+    person: Option<&'a Subject>,
+    /// Gets the documents that the trigger has data of, also if it fails.
+    documents: Option<&'a mut BTreeSet<String>>,
 }
 impl Hook<'_> {
     fn new(task: &str) -> Hook<'_> {
@@ -105,6 +113,8 @@ impl Hook<'_> {
             definition: None,
             token: None,
             known: Known::default(),
+            person: None,
+            documents: None,
         }
     }
 }
@@ -239,9 +249,10 @@ impl Engine {
             .map_err(|e| config(e.to_string()))?;
         let secret = match &t.connection_id {
             Some(id) => {
-                let publisher = self.publisher(flow).unwrap_or_default();
-                let publisher = (hook.task != "onDisable").then_some(&publisher);
-                self.credential(flow, &t.piece_name, id, publisher).await?
+                let person = hook.person.cloned().or_else(|| self.publisher(flow));
+                let person = person.unwrap_or_default();
+                let person = (hook.task != "onDisable").then_some(&person);
+                self.credential(flow, &t.piece_name, id, person).await?
             }
             None => None,
         };
@@ -272,6 +283,7 @@ impl Engine {
             pending: (hook.task == "run").then(Default::default),
             access: None,
             connection: t.reactor_connection_id.as_deref(),
+            person: hook.person.cloned(),
             handed: Default::default(),
         };
         let variables: Value = variables.into_iter().map(|v| (v.key, v.value)).collect();
@@ -299,6 +311,10 @@ impl Engine {
                 None,
             )
             .await;
+        if let Some(documents) = hook.documents {
+            let handed = services.handed.lock();
+            documents.extend(handed.unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        }
         match reply {
             Ok(reply) => {
                 let values = services
@@ -1111,14 +1127,36 @@ impl Engine {
     /// A sample from the piece itself, without touching the live cursor.
     pub(crate) async fn test_hook(&self, flow: &str) -> Result<Value> {
         let (t, _) = self.piece_trigger(flow).context("no piece trigger")?;
-        let sandbox = Uuid::new_v4().to_string();
-        let result = self
-            .call_hook(flow, &t, Hook::new("test"), Some(&sandbox))
-            .await;
-        self.clear_values(flow, Some(&sandbox)).await?;
-        match result {
-            Ok((reply, _, known)) => Ok(known.value(&reply.value)),
+        match self.sample_of(flow, &t, Hook::new("test")).await? {
+            Ok(sample) => Ok(sample),
             Err(failure) => bail!("{failure}"),
         }
+    }
+    /// The same for the trigger of a draft, with the access of this person.
+    pub(crate) async fn test_draft_hook(
+        &self,
+        draft: &Workflow,
+        t: &Trigger,
+        person: &Subject,
+        documents: &mut BTreeSet<String>,
+    ) -> Result<std::result::Result<Value, Failure>> {
+        let hook = Hook {
+            definition: Some(&draft.definition),
+            person: Some(person),
+            documents: Some(documents),
+            ..Hook::new("test")
+        };
+        self.sample_of(&draft.id, t, hook).await
+    }
+    async fn sample_of(
+        &self,
+        flow: &str,
+        t: &Trigger,
+        hook: Hook<'_>,
+    ) -> Result<std::result::Result<Value, Failure>> {
+        let sandbox = Uuid::new_v4().to_string();
+        let result = self.call_hook(flow, t, hook, Some(&sandbox)).await;
+        self.clear_values(flow, Some(&sandbox)).await?;
+        Ok(result.map(|(reply, _, known)| known.value(&reply.value)))
     }
 }

@@ -23,36 +23,69 @@ pub(crate) struct Sample {
     pub output: Value,
     pub documents: Option<BTreeSet<String>>,
 }
-type Registrations = BTreeMap<String, (Uuid, oneshot::Sender<Value>)>;
+/// What a test of a trigger waits for.
+pub(crate) enum Webhook {
+    /// Something that also starts the workflow.
+    Live,
+    /// A delivery to the webhook of a draft, which has this configuration.
+    Draft(Value),
+}
+struct Listener {
+    token: Uuid,
+    hook: Webhook,
+    answer: oneshot::Sender<std::result::Result<Value, &'static str>>,
+}
 #[derive(Default, Clone)]
-pub(crate) struct Previews(Arc<Mutex<Registrations>>);
+pub(crate) struct Previews(Arc<Mutex<BTreeMap<String, Listener>>>);
 struct Pending<'a>(&'a Previews, String, Uuid);
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         let mut active = self.0.0.lock().unwrap();
-        if active.get(&self.1).is_some_and(|(id, _)| *id == self.2) {
+        if active.get(&self.1).is_some_and(|l| l.token == self.2) {
             active.remove(&self.1);
         }
     }
 }
 impl Previews {
     pub(crate) fn deliver(&self, flow: &str, payload: Value) {
-        if let Some((_, tx)) = self.0.lock().unwrap().remove(flow) {
-            let _ = tx.send(payload);
+        if let Some(listener) = self.0.lock().unwrap().remove(flow) {
+            let _ = listener.answer.send(Ok(payload));
+        }
+    }
+    /// The configuration of the webhook that a test of a draft waits for.
+    pub(crate) fn webhook(&self, flow: &str) -> Option<Value> {
+        match &self.0.lock().unwrap().get(flow)?.hook {
+            Webhook::Draft(config) => Some(config.clone()),
+            Webhook::Live => None,
         }
     }
     pub(crate) fn cancel(&self, flow: &str) -> bool {
-        self.0.lock().unwrap().remove(flow).is_some()
+        let listener = self.0.lock().unwrap().remove(flow);
+        let waited = listener.is_some();
+        if let Some(listener) = listener {
+            let _ = listener.answer.send(Err("cancelled"));
+        }
+        waited
     }
-    async fn receive(&self, id: &str, timeout: Duration) -> Result<Value> {
-        let (tx, rx) = oneshot::channel();
+    pub(super) async fn receive(&self, id: &str, hook: Webhook, limit: Duration) -> Result<Value> {
+        let (answer, result) = oneshot::channel();
         let token = Uuid::new_v4();
         let _guard = Pending(self, id.to_owned(), token);
-        self.0.lock().unwrap().insert(id.to_owned(), (token, tx));
-        tokio::time::timeout(timeout, rx)
+        let listener = Listener {
+            token,
+            hook,
+            answer,
+        };
+        let before = self.0.lock().unwrap().insert(id.to_owned(), listener);
+        if let Some(before) = before {
+            let _ = before.answer.send(Err("superseded by a newer test"));
+        }
+        let seconds = limit.as_secs();
+        tokio::time::timeout(limit, result)
             .await
-            .context("trigger test timed out")?
-            .context("trigger test cancelled")
+            .with_context(|| format!("No webhook delivery arrived within {seconds}s"))?
+            .unwrap_or(Err("cancelled"))
+            .map_err(|reason| anyhow::anyhow!("Trigger test {reason}"))
     }
 }
 impl Workflow {
@@ -244,6 +277,7 @@ impl Engine {
             step: step.to_owned(),
             outputs,
             documents,
+            person: None,
         };
         self.preview(trigger, test).await
     }
@@ -252,6 +286,14 @@ impl Engine {
     pub(crate) async fn keep_test(&self, job: &Job) -> Result<()> {
         let run = &job.entry.run;
         self.clear_values(&run.workflow_id, Some(&run.id)).await?;
+        if run.tests_draft() {
+            // The document names the run, and the run has the output.
+            if let Some(step) = run.steps.last() {
+                self.note_test(&run.workflow_id, &step.step_id, &run.id)
+                    .await;
+            }
+            return Ok(());
+        }
         if let Some(s) = run
             .steps
             .last()
@@ -354,6 +396,51 @@ impl RuntimeGraph {
         }
         bail!("no connection with this identifier")
     }
+    /// The result of a step test. It waits for the run.
+    pub(super) async fn tested(
+        &self,
+        ctx: &RequestContext,
+        run: &str,
+        known: &mut runs::Known,
+    ) -> Result<Value> {
+        let mut run = self.wait(run).await?;
+        if !self.sees_data(ctx, &run, known).await? {
+            run.error = Some(runs::HIDDEN.into());
+            for index in 0..run.steps.len() {
+                let step = run.steps.change(index);
+                step.output = Value::Null;
+                step.error_name = None;
+            }
+        }
+        let step = run.steps.last();
+        let open = !run.status.terminal() && !run.paused();
+        let error = run
+            .error
+            .as_deref()
+            .or(open.then_some("The test is still running. The run history will show its result"));
+        let ms = run
+            .finished_at
+            .unwrap_or(self.engine.store.now_ms().await?)
+            .saturating_sub(run.fired_at);
+        // An unknown outcome is not the failure of the step.
+        let unknown = step.map(|s| s.status) == Some(crate::StepStatus::Indeterminate);
+        let status = if unknown {
+            json!("INDETERMINATE")
+        } else {
+            json!(run.status)
+        };
+        Ok(
+            json!({"runId":run.id,"status":status,"durationMs":ms.min(i32::MAX as u64),
+            "error":error,"errorName":step.and_then(|s|s.error_name.as_ref()),"output":step.map(|s|&s.output)}),
+        )
+    }
+    pub(super) fn webhook_record(&self, id: &str, path: &str, armed: bool) -> Value {
+        let origin = self.options.public_url.as_deref().unwrap_or_default();
+        let origin = origin.trim_end_matches('/');
+        let url = format!("{origin}{}{path}", self.options.prefix);
+        json!({"workflowId":id,"url":url,"absoluteUrl":!origin.is_empty(),"armed":armed,
+            "createdAt":self.started})
+    }
     pub(super) async fn editor(
         &self,
         ctx: &RequestContext,
@@ -427,12 +514,15 @@ impl RuntimeGraph {
         if e.is_document(id) {
             match field {
                 "cancelTriggerTest" => return Ok(json!(e.previews.cancel(id))),
-                // Nothing runs, so there is no address and nothing to poll.
-                "webhookEndpoint" if e.flow(id).is_none() => return Ok(Value::Null),
-                "pollNow" if e.flow(id).is_none() => return Ok(json!(false)),
-                "testStep" | "testTrigger" => {
-                    bail!("tests of workflow documents are not available")
+                "webhookEndpoint" if e.flow(id).is_none() => {
+                    return self.draft_webhook(ctx, id).await;
                 }
+                // Nothing runs, so there is nothing to poll.
+                "pollNow" if e.flow(id).is_none() => return Ok(json!(false)),
+                "testStep" => {
+                    return self.test_draft_step(ctx, id, text(a, "stepId")?).await;
+                }
+                "testTrigger" => return self.test_draft_trigger(ctx, id, a).await,
                 _ => {}
             }
         }
@@ -457,17 +547,8 @@ impl RuntimeGraph {
             let Some(path) = e.webhook_path(id).await? else {
                 return Ok(Value::Null);
             };
-            let origin = self
-                .options
-                .public_url
-                .as_deref()
-                .unwrap_or("")
-                .trim_end_matches('/');
-            let path = format!("{origin}{}{path}", self.options.prefix);
-            return Ok(
-                json!({"workflowId":id,"url":path,"absoluteUrl":!origin.is_empty(),
-                "armed":!e.parked().await?.contains(id),"createdAt":self.started}),
-            );
+            let armed = !e.parked().await?.contains(id);
+            return Ok(self.webhook_record(id, &path, armed));
         }
         Ok(match field {
             "testStep" => {
@@ -482,32 +563,7 @@ impl RuntimeGraph {
                     }
                 }
                 let run = e.test_step_with(id, text(a, "stepId")?, samples).await?;
-                let mut run = self.wait(&run.id).await?;
-                if !self.sees_data(ctx, &run, &mut known).await? {
-                    run.error = Some(runs::HIDDEN.into());
-                    for index in 0..run.steps.len() {
-                        let step = run.steps.change(index);
-                        step.output = Value::Null;
-                        step.error_name = None;
-                    }
-                }
-                let step = run.steps.last();
-                let open = !run.status.terminal() && !run.paused();
-                let error = run.error.as_deref().or(open
-                    .then_some("The test is still running. The run history will show its result"));
-                let ms = run
-                    .finished_at
-                    .unwrap_or(e.store.now_ms().await?)
-                    .saturating_sub(run.fired_at);
-                // An unknown outcome is not the failure of the step.
-                let unknown = step.map(|s| s.status) == Some(crate::StepStatus::Indeterminate);
-                let status = if unknown {
-                    json!("INDETERMINATE")
-                } else {
-                    json!(run.status)
-                };
-                json!({"runId":run.id,"status":status,"durationMs":ms.min(i32::MAX as u64),
-                    "error":error,"errorName":step.and_then(|s|s.error_name.as_ref()),"output":step.map(|s|&s.output)})
+                self.tested(ctx, &run.id, &mut known).await?
             }
             "cancelTriggerTest" => json!(e.previews.cancel(id)),
             "pollNow" if e.parked().await?.contains(id) => json!(false),
@@ -538,8 +594,8 @@ impl RuntimeGraph {
                             && (kind == "webhook" || trigger.is_some_and(crate::events::kind)) =>
                         {
                             let timeout = a["timeoutSeconds"].as_u64().unwrap_or(30).clamp(1, 300);
-                            let event =
-                                e.previews.receive(id, Duration::from_secs(timeout)).await?;
+                            let timeout = Duration::from_secs(timeout);
+                            let event = e.previews.receive(id, Webhook::Live, timeout).await?;
                             if trigger.is_some_and(crate::events::kind) {
                                 documents.extend(crate::events::documents(&event));
                                 ensure!(

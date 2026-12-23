@@ -1,6 +1,7 @@
 //! Application-facing workflowRuntime schema shared by native and web clients.
 mod catalog;
 mod conceal;
+mod drafts;
 mod editor;
 mod runs;
 use crate::{Engine, Result, Run, Status, Value, async_trait, json};

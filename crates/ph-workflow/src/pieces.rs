@@ -9,7 +9,7 @@ use anyhow::{Context, ensure};
 use futures::FutureExt;
 use ph_api::{Api, RequestContext, WeakApi};
 use ph_extensions::{Node, NodeOptions, Output, PackageEntry, PieceCall, PieceProcess};
-use ph_sdk::reactor::Observation;
+use ph_sdk::{Subject, reactor::Observation};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,22 +85,19 @@ impl Access {
         Ok(g)
     }
     /// What a block of this workflow may use, and whether it may write. Only
-    /// workflow documents have a connection to look at. A step acts for the
-    /// publisher of its run, and a trigger for that of the current version.
+    /// workflow documents have a connection to look at. Without a person, a
+    /// block acts for the publisher of the current version.
     pub(crate) async fn authorize(
         &self,
         id: &str,
-        run: Option<&crate::Run>,
+        person: Option<&Subject>,
         write: bool,
         connection: Option<&str>,
     ) -> Result<(RequestContext, bool)> {
         if let Some(docs) = self.documents(id) {
-            let publisher = match run {
-                Some(run) => run.publisher.clone(),
-                None => docs.entry(id).map(|entry| entry.publisher.clone()),
-            };
-            let publisher = publisher.unwrap_or_default();
-            return docs.reactor(&publisher, connection, write).await;
+            let publisher = || docs.entry(id).map(|entry| entry.publisher.clone());
+            let person = person.cloned().or_else(publisher).unwrap_or_default();
+            return docs.reactor(&person, connection, write).await;
         }
         let grant = self.grant(id, write)?;
         let weak = self.api.get().context("no workflow host")?;
@@ -292,9 +289,9 @@ impl Block {
             let id = context["workflowId"].as_str().ok_or_else(|| {
                 Failure::new("ReactorAccess", "workflowId required for a Reactor block")
             })?;
-            let run = services.and_then(|s| s.step).map(|(run, _)| run);
+            let person = services.and_then(|s| s.person.as_ref());
             let connection = services.and_then(|s| s.connection);
-            let ctx = self.access.authorize(id, run, write, connection).await;
+            let ctx = self.access.authorize(id, person, write, connection).await;
             let (ctx, writes) = ctx.map_err(|e| Failure::new("ReactorAccess", e.to_string()))?;
             write = writes;
             Some(ctx)

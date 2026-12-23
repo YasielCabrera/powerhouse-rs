@@ -739,6 +739,7 @@ impl Engine {
                     Ok(value) => {
                         refused = crate::dynamic::check(&value, step.property_settings.as_deref())
                             .and_then(|()| crate::waits::check(step, &value, now))
+                            .and_then(|()| crate::waits::check_test(step, &state.run))
                             .err();
                         input = value;
                     }
@@ -1055,6 +1056,7 @@ impl Engine {
                 pending: None,
                 access: action.reactor_access(),
                 connection: step.reactor_connection_id.as_deref(),
+                person: Some(run.publisher.clone().unwrap_or_default()),
                 handed: Default::default(),
             };
             let call = Call {

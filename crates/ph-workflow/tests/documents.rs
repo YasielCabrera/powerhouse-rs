@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "documents/drafts.rs"]
+mod drafts;
 #[allow(dead_code)]
 mod support;
 use support::{ended, flow, until};

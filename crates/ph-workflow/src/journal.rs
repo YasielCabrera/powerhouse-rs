@@ -8,10 +8,12 @@ use crate::{
     json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
     observe::Leg,
+    queue_of,
     redact::{Known as Secrets, is_marked, was_marked},
     sealed::{Given, Keeper},
 };
 use anyhow::{Context, bail, ensure};
+use ph_sdk::Subject;
 use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -86,6 +88,9 @@ pub(crate) struct Test {
     pub outputs: Value,
     /// Those that the outputs have data of. None if they are unknown.
     pub documents: Option<BTreeSet<String>>,
+    /// Who tests the draft of a document. The step has the access of this
+    /// person.
+    pub person: Option<Subject>,
 }
 #[derive(Clone)]
 pub(crate) struct Job {
@@ -299,6 +304,27 @@ impl Engine {
         );
         Ok(run)
     }
+    /// Keep the test of a trigger as a run that is over, unless one of its
+    /// documents was erased in the meantime.
+    pub(crate) async fn keep_run(&self, run: Run, documents: &BTreeSet<String>) -> Result<()> {
+        let id = run.id.clone();
+        let claim = digest(&(&run.workflow_id, &id))?;
+        let given = Given::from(run.trigger.clone());
+        let journal = Journal {
+            frames: vec![],
+            started: true,
+            ..Journal::new(run, claim, &Default::default(), Value::Null)
+        };
+        let mut batch = Job::new(journal, self.keeper(), &given).changes()?;
+        Self::note_documents(&mut batch, &id, Some(documents))?;
+        batch.guard(RUNS, &id, 0);
+        self.store.commit(batch).await?;
+        ensure!(
+            !self.forget_erased(documents).await?,
+            "a document of the sample was erased"
+        );
+        Ok(())
+    }
     pub async fn rerun(&self, prior: &str, delivery: &str) -> Result<Run> {
         self.start_again(prior, delivery, false).await
     }
@@ -370,7 +396,7 @@ impl Engine {
         );
         self.limits.admits(&given.payload, "workflow input")?;
         let (flow, publisher) = match &test {
-            Some(test) => (test.flow.clone(), None),
+            Some(test) => (test.flow.clone(), test.person.clone()),
             None => self.ready(id).await?,
         };
         let flow = flow.as_ref();
@@ -426,13 +452,14 @@ impl Engine {
                 None => None,
             };
             let (revision, mut pool) = self.pool().await?;
-            let queued = pool.pending.iter().filter(|(_, w)| w == id).count();
+            let queue = queue_of(id, test.as_ref().is_some_and(|test| test.person.is_some()));
+            let queued = pool.pending.iter().filter(|(_, w)| *w == queue).count();
             // The history shows a firing that was dropped.
             let parked = pool.parked.contains(id) && automatic(kind);
             let refused = if parked {
                 Some(PARKED)
             } else if policy.concurrency == Concurrency::Singleton
-                && (pool.busy(id) > 0 || queued > 0)
+                && (pool.busy(&queue) > 0 || queued > 0)
             {
                 Some("SINGLETON workflow is busy")
             } else if previous.is_none() && queued >= self.limits.max_queued_per_workflow {
@@ -445,7 +472,7 @@ impl Engine {
                     pool.pending.len() + pool.waiting.len() < self.limits.max_queued,
                     "{EVERY_QUEUE_FULL}"
                 );
-                pool.pending.push((run_id.clone(), id.to_owned()));
+                pool.pending.push((run_id.clone(), queue));
             }
             let mut run = Run {
                 id: run_id.clone(),
@@ -666,7 +693,7 @@ impl Engine {
         let mut b = job.changes()?;
         let run = job.entry.run;
         pool.remove(&run.id);
-        pool.pending.push((run.id.clone(), run.workflow_id.clone()));
+        pool.pending.push((run.id.clone(), run.queue()));
         b.guard(POOL, "slots", revision)
             .guard(RUNS, &run.id, job.revision)
             .put(POOL, "slots", json!(pool));
@@ -735,9 +762,9 @@ impl Engine {
     pub(crate) async fn reserve(&self, job: &Job, flow: &Workflow, lease: &Lease) -> Result<Slot> {
         let r = &job.entry.run;
         let begins = job.begins();
-        let current = self.flow(&r.workflow_id);
+        let current = self.flow(&r.workflow_id).filter(|_| !r.tests_draft());
         let flow = current.as_deref().unwrap_or(flow);
-        let name = &r.workflow_id;
+        let name = &r.queue();
         let limit = match flow.policy.concurrency {
             Concurrency::Parallel => flow.policy.max_parallel_runs.unwrap_or(usize::MAX),
             _ => 1,

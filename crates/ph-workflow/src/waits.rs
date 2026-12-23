@@ -72,6 +72,21 @@ pub(crate) fn check(step: &Step, input: &Value, now: u64) -> Result<(), Failure>
     }
     check_approvers(step, input).map_err(refuse)
 }
+/// Nobody could answer the test of a draft step that waits.
+pub(crate) fn check_test(step: &Step, run: &Run) -> Result<(), Failure> {
+    let waits = [
+        ("delay", "Delay"),
+        ("approval", "Request approval"),
+        ("waitForWebhook", "Wait for Webhook"),
+    ];
+    match waits.iter().find(|(name, _)| step.is_core(name)) {
+        Some((_, title)) if run.tests_draft() => Err(Failure::new(
+            "RunCannotPauseError",
+            format!("{title} suspends the run, which only a workflow run can do, not a step test"),
+        )),
+        _ => Ok(()),
+    }
+}
 /// Refuse an approval that names nobody although its author limits it.
 pub(crate) fn check_approvers(step: &Step, input: &Value) -> Result<()> {
     let list = approvers(&input["approvers"])?;

@@ -13,6 +13,7 @@ hostname = "0.4"
 ph-secrets={path="../ph-secrets"}
 axum.workspace=true
 croner="5.1"
+semver = "1"
 chrono-tz="0.10"
 hmac.workspace=true
 sha1.workspace=true

@@ -5,7 +5,7 @@ use crate::{Definition, Engine, Policy, Result, Run, Value, Workflow, digest, js
 use anyhow::{Context, bail, ensure};
 use ph_api::{Host, RequestContext};
 use ph_sdk::{
-    Document, DocumentKey, Filter, GLOBAL, Subject,
+    Action, Document, DocumentKey, Filter, GLOBAL, Subject,
     reactor::{event_row, is_replay},
     system_models::{connection, workflow},
 };
@@ -25,6 +25,8 @@ const UNSIGNED: &str = "The workflow was published unsigned or by the Switchboar
 /// Permissions, groups and the rules of a document can change without an
 /// event that this server looks at.
 const RECHECK: Duration = Duration::from_secs(60);
+/// The longest time for a record of the server on a document.
+const RECORD: Duration = Duration::from_secs(10);
 pub(crate) const UNBOUND: &str = "This step needs reactor access; bind a reactor connection";
 const CONFIGURED: &str =
     "a workflow of the settings has this ID, and only that one runs. Give one of them another ID";
@@ -77,20 +79,21 @@ impl Entry {
         connections(&flow.definition)
     }
 }
-pub(crate) fn connections(definition: &Definition) -> BTreeSet<(bool, &str)> {
+fn connections(definition: &Definition) -> BTreeSet<(bool, &str)> {
     let steps = definition.steps.iter();
     let steps = steps.map(|s| (&s.connection_id, &s.reactor_connection_id));
     let trigger = definition.trigger.iter();
     let trigger = trigger.map(|t| (&t.connection_id, &t.reactor_connection_id));
-    steps
-        .chain(trigger)
-        .flat_map(|(connection, reactor)| {
-            let connection = connection.as_deref().map(|id| (false, id));
-            connection
-                .into_iter()
-                .chain(reactor.as_deref().map(|id| (true, id)))
-        })
-        .collect()
+    steps.chain(trigger).flat_map(|(c, r)| uses(c, r)).collect()
+}
+/// The connections of one block, and whether each gives access to the Reactor.
+pub(crate) fn uses<'a>(
+    connection: &'a Option<String>,
+    reactor: &'a Option<String>,
+) -> BTreeSet<(bool, &'a str)> {
+    let connection = connection.as_deref().map(|id| (false, id));
+    let reactor = reactor.as_deref().map(|id| (true, id));
+    connection.into_iter().chain(reactor).collect()
 }
 
 #[derive(Default)]
@@ -206,6 +209,23 @@ impl Documents {
             "Connection \"{id}\" has the ID of a workflow of the settings"
         );
         Ok(doc)
+    }
+    /// The draft of a workflow document, if the caller may read it.
+    pub async fn draft(&self, context: &RequestContext, id: &str) -> Result<Draft> {
+        let doc = context.require_bare(&DocumentKey::main(id)).await?;
+        ensure!(
+            doc.header.document_type == workflow::ID,
+            "Document \"{id}\" is not a powerhouse/workflow"
+        );
+        Draft::new(id, &doc.state[GLOBAL])
+    }
+    /// The server records something on a document, so it signs the action.
+    pub async fn write(&self, id: &str, actions: Vec<Action>) -> Result<()> {
+        let key = DocumentKey::main(id);
+        let write = self.0.host.reactor.execute(&key, actions);
+        let job = tokio::time::timeout(RECORD, write).await;
+        job.context("the document did not take the change in time")??
+            .ensure_applied()
     }
     /// What a step or trigger may do with the Reactor, and whether it may
     /// write.
@@ -349,10 +369,14 @@ fn limit(value: &mut Value) {
     *value = number.map_or(Value::Null, |n| json!(n.ceil() as u64));
 }
 fn published(id: &str, state: &Value) -> Result<Option<Workflow>> {
-    let mut version = state["published"].clone();
+    let version = &state["published"];
     if version.is_null() {
         return Ok(None);
     }
+    definition(id, version.clone()).map(Some)
+}
+/// The published version or the draft, as the engine reads it.
+fn definition(id: &str, mut version: Value) -> Result<Workflow> {
     let policy = &mut version["policy"];
     if policy.is_null() {
         *policy = json!(Policy::default());
@@ -375,14 +399,46 @@ fn published(id: &str, state: &Value) -> Result<Option<Workflow>> {
     }
     let number = version["version"].as_f64().filter(|n| *n >= 1.);
     let policy = serde_json::from_value(version["policy"].take())?;
-    Ok(Some(Workflow {
+    Ok(Workflow {
         id: id.to_owned(),
         // A document can move, and that is no new version.
         drive_id: None,
         version: number.map(|n| n as u32),
         definition: serde_json::from_value(version)?,
         policy,
-    }))
+    })
+}
+
+/// What the editor of a workflow document shows. It never starts a run, but
+/// somebody can test one of its blocks.
+pub(crate) struct Draft {
+    pub flow: Workflow,
+    /// Why a block cannot use the variables.
+    pub problem: Option<String>,
+    /// The run of the last test of each block, and its time.
+    pub tests: BTreeMap<String, (String, String)>,
+}
+impl Draft {
+    fn new(id: &str, state: &Value) -> Result<Self> {
+        let parts = ["name", "version", "trigger", "steps", "edges", "variables"];
+        let version = parts.map(|part| (part, state[part].clone()));
+        let mut flow = definition(id, version.into_iter().collect())?;
+        let problem = flow.definition.convert().err().map(|e| e.to_string());
+        let steps = state["steps"].as_array().into_iter().flatten();
+        let tests = steps.chain([&state["trigger"]]).filter_map(|block| {
+            let text = |value: &Value| value.as_str().map(str::to_owned);
+            let last = &block["lastTest"];
+            Some((
+                text(&block["id"])?,
+                (text(&last["runId"])?, text(&last["testedAt"])?),
+            ))
+        });
+        Ok(Self {
+            problem,
+            tests: tests.collect(),
+            flow,
+        })
+    }
 }
 
 impl Engine {

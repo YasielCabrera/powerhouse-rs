@@ -424,12 +424,15 @@ impl Engine {
     /// The path of a workflow's own webhook. A webhook that checks no
     /// signature gets a random part, which stays the same across restarts.
     pub(crate) async fn webhook_path(&self, flow: &str) -> Result<Option<String>> {
-        let workflow = self.workflow(flow)?;
-        let trigger = workflow.definition.trigger.as_ref();
-        let Some(t) = trigger.filter(|t| t.piece_name == CORE && t.trigger_name == "webhook")
-        else {
+        match &self.workflow(flow)?.definition.trigger {
+            Some(trigger) => self.webhook_path_of(flow, trigger).await,
+            None => Ok(None),
+        }
+    }
+    pub(crate) async fn webhook_path_of(&self, flow: &str, t: &Trigger) -> Result<Option<String>> {
+        if t.piece_name != CORE || t.trigger_name != "webhook" {
             return Ok(None);
-        };
+        }
         let path = format!("/workflows/{flow}/webhook");
         if !Webhook::parse(&t.config)?.open() {
             return Ok(Some(path));
@@ -530,12 +533,16 @@ async fn receive(
         .follow()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let flow = engine.flow(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let trigger = flow.definition.trigger.as_ref();
-    let t = trigger
-        .filter(|t| t.piece_name == CORE && t.trigger_name == "webhook")
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let hook = Webhook::parse(&t.config).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let flow = engine.flow(&id);
+    let trigger = flow
+        .as_ref()
+        .and_then(|flow| flow.definition.trigger.as_ref());
+    let live = trigger.filter(|t| t.piece_name == CORE && t.trigger_name == "webhook");
+    // Else only the test of a draft can use the delivery.
+    let config = live.map(|t| t.config.clone());
+    let config = config.or_else(|| engine.previews.webhook(&id));
+    let config = config.ok_or(StatusCode::NOT_FOUND)?;
+    let hook = Webhook::parse(&config).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if !hook.accepts(&method) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -559,6 +566,14 @@ async fn receive(
     let payload = json!({"method":method.as_str(),"path":format!("/workflows/{id}/webhook"),"body":value,"headers":sent,"queryParams":query});
     let known = secret.map_or_else(Known::default, |secret| secret.known().clone());
     let copy = known.value(&payload);
+    let sync = hook.response_mode.as_deref() == Some("sync");
+    let usual = if sync { 200. } else { 202. };
+    let status = StatusCode::from_u16(hook.response_status.unwrap_or(usual) as u16)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if live.is_none() {
+        engine.previews.deliver(&id, copy);
+        return Ok(status.into_response());
+    }
     let ttl = hook.dedupe_ttl_seconds.unwrap_or(300.);
     let ttl = Duration::try_from_secs_f64(ttl).unwrap_or(Duration::MAX);
     let given = Given::new(payload, known);
@@ -572,10 +587,6 @@ async fn receive(
         Ok(None) => return Ok(StatusCode::OK.into_response()),
         Err(error) => return Err(crate::http::refusal(&error)),
     };
-    let sync = hook.response_mode.as_deref() == Some("sync");
-    let usual = if sync { 200. } else { 202. };
-    let status = StatusCode::from_u16(hook.response_status.unwrap_or(usual) as u16)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if sync {
         let run = engine
             .held(&run.id, run.leg)

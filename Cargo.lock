@@ -6631,6 +6631,7 @@ dependencies = [
  "ph-store",
  "ph-store-sqlite",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",

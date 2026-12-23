@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The value that a path names does not exist.
 #[derive(Debug)]
@@ -77,21 +78,22 @@ fn quoted(s: &str) -> Result<(String, &str)> {
     bail!("unterminated quoted value")
 }
 
-fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
-    let mut current = Some(scope);
+enum Part {
+    Key(String),
+    Index(usize),
+}
+fn parts(path: &str) -> Result<Vec<Part>> {
+    let mut found = vec![];
     let mut rest = path;
     let mut depth = 0;
     while !rest.is_empty() {
-        if let Some(why) = current.and_then(withheld) {
-            bail!("{why}");
-        }
         depth += 1;
         ensure!(depth <= 64, "expression path too deep");
         if let Some(tail) = rest.strip_prefix('[') {
             let inner = tail.trim_start();
             if inner.starts_with(['\'', '"']) {
                 let (key, tail) = quoted(inner)?;
-                current = current.and_then(|o| o.get(&key));
+                found.push(Part::Key(key));
                 rest = tail
                     .trim_start()
                     .strip_prefix(']')
@@ -99,7 +101,7 @@ fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
             } else {
                 let (index, tail) = inner.split_once(']').context("missing array index")?;
                 let index: usize = index.trim().parse().context("invalid array index")?;
-                current = current.and_then(|v| v.get(index));
+                found.push(Part::Index(index));
                 rest = tail;
             }
         } else {
@@ -115,15 +117,91 @@ fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
                         .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '$')),
                 "invalid path component"
             );
-            current = current.and_then(|o| o.get(key));
+            found.push(Part::Key(key.to_owned()));
             rest = &rest[end..];
         }
     }
     ensure!(depth > 0, "empty expression path");
+    Ok(found)
+}
+fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
+    let mut current = Some(scope);
+    for part in parts(path)? {
+        if let Some(why) = current.and_then(withheld) {
+            bail!("{why}");
+        }
+        current = current.and_then(|value| match part {
+            Part::Key(key) => value.get(key),
+            Part::Index(index) => value.get(index),
+        });
+    }
     if let Some(why) = current.and_then(unavailable) {
         bail!("{why}");
     }
     Ok(current)
+}
+/// The terms between `||`. A text in quotes reads nothing.
+fn paths(s: &str) -> Result<Vec<Vec<Part>>> {
+    let terms = alternatives(s)?.into_iter();
+    terms
+        .filter(|term| !term.starts_with(['\'', '"']))
+        .map(|term| parts(term.strip_suffix('?').unwrap_or(term).trim()))
+        .collect()
+}
+/// What the expressions of a block read from the blocks before it.
+#[derive(Default)]
+pub(crate) struct References {
+    pub trigger: bool,
+    /// `{{steps}}` reads every step before this one.
+    pub every_step: bool,
+    /// For each key of a step the fields, or `*` for the whole step.
+    pub steps: BTreeMap<String, BTreeSet<String>>,
+}
+impl References {
+    /// An expression with a mistake reads nothing here. The step fails with it.
+    pub fn of(config: &Value) -> Self {
+        let mut found = Self::default();
+        found.collect(config);
+        found
+    }
+    fn collect(&mut self, value: &Value) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| self.collect(item)),
+            Value::Object(map) => map.values().for_each(|item| self.collect(item)),
+            Value::String(text) => self.scan(text),
+            _ => {}
+        }
+    }
+    fn scan(&mut self, text: &str) {
+        let mut rest = text;
+        while let Some((before, tail)) = rest.split_once("{{") {
+            if before.ends_with('\\') {
+                rest = tail;
+                continue;
+            }
+            let Some((code, after)) = tail.split_once("}}") else {
+                return;
+            };
+            for path in paths(code).unwrap_or_default() {
+                let mut path = path.into_iter().map(|part| match part {
+                    Part::Key(key) => key,
+                    Part::Index(index) => index.to_string(),
+                });
+                match path.next().as_deref() {
+                    Some("trigger") => self.trigger = true,
+                    Some("steps") => match path.next() {
+                        Some(key) => {
+                            let field = path.next().unwrap_or_else(|| "*".into());
+                            self.steps.entry(key).or_default().insert(field);
+                        }
+                        None => self.every_step = true,
+                    },
+                    _ => {}
+                }
+            }
+            rest = after;
+        }
+    }
 }
 fn eval(scope: &Value, s: &str) -> Result<Value> {
     let terms = alternatives(s)?;
@@ -279,4 +357,18 @@ fn template_rules() -> Result<()> {
     assert!(resolve(&s, &json!("{{x}}")).is_err());
     assert!(!condition(&s, "{{variables.flag}}")?);
     Ok(())
+}
+#[test]
+fn the_references_of_a_step() {
+    use serde_json::json;
+    let config = json!({"a":"{{trigger.payload.id}} and \\{{steps.no}}",
+        "b":["{{steps.one.output.x || steps['two words'].error?}}"],"c":"{{steps.three}}",
+        "d":"{{steps.broken","e":"{{'steps.text'}} {{variables.steps}}"});
+    let found = References::of(&config);
+    assert!(found.trigger && !found.every_step);
+    assert_eq!(
+        json!(found.steps),
+        json!({"one":["output"],"three":["*"],"two words":["error"]})
+    );
+    assert!(References::of(&json!("{{ steps }}")).every_step);
 }
