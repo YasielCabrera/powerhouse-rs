@@ -192,7 +192,12 @@ impl Builder {
         self.workflows = Some(Box::new(setup));
         self
     }
-    pub async fn prepare(mut self) -> Result<App> {
+    pub async fn prepare(self) -> Result<App> {
+        Ok(*Box::pin(Box::new(self).prepare_boxed()).await?)
+    }
+    /// A builder and an application take kilobytes, and each function that
+    /// holds one adds to the stack of the caller. So both stay on the heap.
+    async fn prepare_boxed(mut self: Box<Self>) -> Result<Box<App>> {
         self.config.node = self.runtime.config.clone();
         self.config.validate()?;
         if self.runtime.backend.is_none() {
@@ -219,7 +224,7 @@ impl Builder {
         }
         result
     }
-    async fn prepare_reported(mut self, reporter: Option<Reporter>) -> Result<App> {
+    async fn prepare_reported(mut self: Box<Self>, reporter: Option<Reporter>) -> Result<Box<App>> {
         let provision = Provision::new(&self.config, self.javascript.clone())?;
         let pipeline = Pipeline::prepare(&mut self.config, &provision, &self.plugins, None).await?;
         self.runtime.config = self.config.node.clone();
@@ -230,11 +235,11 @@ impl Builder {
         result
     }
     async fn prepare_with(
-        mut self,
+        mut self: Box<Self>,
         pipeline: Arc<Pipeline>,
         provision: Provision,
         reporter: Option<Reporter>,
-    ) -> Result<App> {
+    ) -> Result<Box<App>> {
         let mut observers: Vec<Arc<dyn Observer>> = vec![];
         observers.extend(self.runtime.reactor.observer.take());
         let telemetry = match self.config.telemetry.clone() {
@@ -251,11 +256,10 @@ impl Builder {
         if !observers.is_empty() {
             self.runtime.reactor.observer = Some(Arc::new(observers));
         }
-        let result = Box::pin(self.assemble(telemetry.clone(), pipeline, provision)).await;
-        let result = result.map(|app| App { reporter, ..app });
-        if result.is_err()
-            && let Some(exporter) = telemetry
-        {
+        let mut result = Box::pin(self.assemble(telemetry.clone(), pipeline, provision)).await;
+        if let Ok(app) = &mut result {
+            app.reporter = reporter;
+        } else if let Some(exporter) = telemetry {
             let _ = exporter.close().await;
         }
         result
@@ -331,11 +335,11 @@ impl Builder {
     }
 
     async fn assemble(
-        self,
+        self: Box<Self>,
         telemetry: Option<ph_telemetry::Telemetry>,
         pipeline: Arc<Pipeline>,
         provision: Provision,
-    ) -> Result<App> {
+    ) -> Result<Box<App>> {
         let waits = self.waits;
         let (builder, config, installation) = self.split();
         let (runtime, waiting) = if waits {
@@ -382,20 +386,21 @@ impl Builder {
                         }
                     }));
         }
-        Ok(App {
+        Ok(Box::new(App {
             waiting,
             telemetry,
             reporter: None,
             runtime,
             config,
             services: composition,
-        })
+        }))
     }
     /// Prepare the application and serve it. If another server has the store,
     /// wait for the time in `server.leaseWaitMs`. `prepare` alone never waits.
     pub async fn start(mut self) -> Result<Switchboard> {
         self.waits = true;
-        self.prepare().await?.start().await
+        let app = Box::pin(Box::new(self).prepare_boxed()).await?;
+        Box::pin(app.start()).await
     }
 }
 
@@ -1235,8 +1240,7 @@ pub struct Switchboard {
 }
 impl Switchboard {
     pub async fn start(config: Config) -> Result<Self> {
-        // This future is too large for the stack of its caller.
-        Box::pin(Builder::new(config).start()).await
+        Builder::new(config).start().await
     }
     pub fn address(&self) -> SocketAddr {
         self.server.address
