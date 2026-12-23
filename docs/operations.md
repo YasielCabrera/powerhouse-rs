@@ -1414,6 +1414,10 @@ Some blocks have rules of their own:
 
 `blockOptions` works for a block that is in no published workflow. It needs `READ` for the connections that the request names, and options from the Reactor have the access of the caller. If the caller cannot read `workflowId`, or the workflow did not synchronize yet, only the list of callable workflows is missing. A request that names nothing the caller can read needs the right to create documents.
 
+#### A workflow that is not here yet
+
+An editor can ask this server for a workflow document that another server or a browser made a moment ago. `testStep`, `testTrigger` and `webhookEndpoint` then wait up to 10 seconds for the document, if the request has a `driveId` and the caller can read this drive. `createSecret` needs no drive and waits for the document in `documentId`. If the document does not arrive, the error has the code `WORKFLOW_SYNCING` and `retryable: true`, and the client can try again. All other requests, and those for a deleted document, get their answer at once.
+
 #### Sign in with OAuth2
 
 A connection document of the type `OAUTH2` needs no entry in the settings. `startOAuth` gives the address where a person signs in, and `oauthAttempt` says how the sign-in stands. `startOAuth` needs `READ` and `WRITE` for the connection, and the person must still have both when the provider sends the browser back. `oauthAttempt` needs `READ`.

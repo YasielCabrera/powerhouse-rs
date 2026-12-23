@@ -532,7 +532,7 @@ fn context(
 /// The codes that only the server itself gives. Clients and peers decide with
 /// them, so package code cannot use them: a sync client continues after some,
 /// and others say that a request never ran.
-const SERVER_CODES: [&str; 21] = [
+const SERVER_CODES: [&str; 22] = [
     "AUTH_EVALUATION_UNSUPPORTED",
     "ActionDeniedError",
     "ChannelOwnerMismatchError",
@@ -554,6 +554,7 @@ const SERVER_CODES: [&str; 21] = [
     "TOO_MANY_STREAMS",
     "TOO_MANY_SUBSCRIPTIONS",
     "TRUST_UNAVAILABLE",
+    "WORKFLOW_SYNCING",
 ];
 
 const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
@@ -652,10 +653,13 @@ impl Refusal {
             (None, Some(cause)) => cause.to_string(),
             (None, None) => default.into(),
         };
-        Self {
-            unexpected: bare,
-            ..Self::new(code, message)
+        let mut refusal = Self::new(code, message);
+        refusal.unexpected = bare;
+        // As in TypeScript, where only this error has the mark.
+        if is(Fault::WORKFLOW_SYNCING) {
+            refusal.extensions.insert("retryable".into(), json!(true));
         }
+        refusal
     }
     /// An error that package code threw. Like any error without a code, one
     /// with a code of the server is an `INTERNAL_SERVER_ERROR`.

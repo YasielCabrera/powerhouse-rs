@@ -13,8 +13,10 @@ use ph_workflow::{pieces::Access, *};
 use std::{
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[path = "documents/arrival.rs"]
+mod arrival;
 #[path = "documents/connections.rs"]
 mod connections;
 #[path = "documents/drafts.rs"]
@@ -78,6 +80,7 @@ struct World {
     editor: Person,
     reader: Person,
     sign_ins: Option<SignIns>,
+    wait_limit: Option<Duration>,
 }
 struct Server {
     api: Api,
@@ -96,6 +99,7 @@ impl World {
             editor: Person::new(EDITOR)?,
             reader: Person::new(READER)?,
             sign_ins: None,
+            wait_limit: None,
         })
     }
     /// A server that takes over this store, with these workflows in its
@@ -103,6 +107,7 @@ impl World {
     async fn serve(&self, configured: Vec<Workflow>, documents: bool) -> Result<Server> {
         let mut registry = ph_examples::registry()?;
         registry.register_all(system_models::workflows()?)?;
+        registry.register(system_models::drive()?)?;
         let reactor = Reactor::builder(registry)
             .store(self.store.clone())
             .identity(self.host_key.clone())
@@ -166,7 +171,10 @@ impl World {
             let (engine, stop) = (engine.clone(), stop.clone());
             async move { Task::run(&engine, stop).await }
         });
-        let options = RuntimeOptions::default();
+        let options = RuntimeOptions {
+            wait_limit: self.wait_limit,
+            ..Default::default()
+        };
         let graph = RuntimeGraph::new(engine.clone(), self.vault.clone(), options);
         let api = ApiBuilder::new(host).graph(graph)?.build()?;
         access.attach(&api)?;
