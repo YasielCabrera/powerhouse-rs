@@ -39,14 +39,60 @@ const ph = (...args) =>
 function cargo(...args) {
   execFileSync("cargo", args, { cwd: project, env, stdio: "inherit" });
 }
-async function until(check, message) {
-  for (let i = 0; i < 140; i++) {
+async function until(check, message, tries = 140) {
+  for (let i = 0; i < tries; i++) {
     if (await check()) return;
     await wait(200);
   }
   throw Error(message);
 }
 let server, done, browser, page;
+/// Change the source of an editor while a page shows a document in it.
+async function edit(address, log) {
+  browser = await launch(
+    browserName.split(",")[0],
+    join(root, "profile-watch"),
+  );
+  page = await browser.newPage();
+  page.setDefaultTimeout(30000);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await page.goto(address);
+  await page.getByRole("link", { name: "Desk", exact: true }).first().click();
+  await button("Create New Document").click();
+  await page.getByRole("textbox", { name: "Document name" }).fill("Packing");
+  await page.getByText("Select document type…").first().click();
+  await page.getByText("Note", { exact: true }).first().click();
+  await button("Create").click();
+  await page.getByLabel("Note text", { exact: true }).fill("Two ropes");
+  await button("Save note").click();
+  await button("Pin note").click();
+  await button("Unpin").waitFor();
+  const source = join(project, "web/src/editors/note.rs");
+  const text = readFileSync(source, "utf8");
+  assert(text.includes('"Save note"'));
+  writeFileSync(source, text.replace('"Save note"', "missing"));
+  await until(
+    () => log().includes("the previous version keeps running"),
+    "the compile error was not printed",
+    600,
+  );
+  assert.match(log(), /cannot find value `missing`/);
+  assert.equal(await button("Save note").count(), 1);
+  // Nobody touches the page. It loads the new editor and still has the note.
+  writeFileSync(source, text.replace('"Save note"', '"Keep note"'));
+  await button("Keep note").waitFor({ timeout: 240000 });
+  await button("Unpin").waitFor();
+  const input = page.getByLabel("Note text", { exact: true });
+  await until(
+    async () => (await input.inputValue()) === "Two ropes",
+    "the note is gone after the reload",
+  );
+  writeFileSync(source, text);
+  await button("Save note").waitFor({ timeout: 240000 });
+  await browser.close();
+  browser = null;
+  console.log("PASS an open page follows the source of its editor");
+}
 try {
   ph("init", project);
   ph("generate", "document-model", "task", "--project", project);
@@ -125,7 +171,10 @@ try {
   );
   const file = join(project, "powerhouse.config.json"),
     settings = JSON.parse(readFileSync(file));
-  settings.connect.drives.defaultDrives = [{ url: "${origin}/d/" + drive }];
+  // The app of the project runs without a server first.
+  settings.connect.drives.defaultDrives = [
+    { local: true, id: "desk", name: "Desk" },
+  ];
   settings.connect.renown = {
     url: "${origin}",
     switchboardUrl: "${origin}/graphql",
@@ -138,12 +187,13 @@ try {
   ];
   writeFileSync(file, JSON.stringify(settings));
   // The app of the project has its own site, and builds it only once.
-  for (const builds of [true, false]) {
-    const child = spawn(
-      join(target, "debug/ph-rs"),
-      ["run", "connect", "--project", project, "--port", "0"],
-      { env, stdio: ["ignore", "pipe", "pipe"] },
-    );
+  for (const watch of [false, true]) {
+    const args = ["run", "connect", "--project", project, "--port", "0"];
+    if (watch) args.push("--watch");
+    const child = spawn(join(target, "debug/ph-rs"), args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     const ended = once(child, "exit");
     let log = "";
     child.stderr.on("data", (text) => (log += text));
@@ -156,10 +206,13 @@ try {
         }),
       ]);
       const address = JSON.parse(line).url;
-      const page = await fetch(address);
-      assert.equal(page.status, 200);
-      assert.match(await page.text(), /<script/);
-      assert.equal(log.includes("Building the browser app"), builds, log);
+      const answer = await fetch(address);
+      assert.equal(answer.status, 200);
+      const html = await answer.text();
+      assert.match(html, /<script/);
+      assert.equal(html.includes("__ph-reload"), watch);
+      assert.equal(log.includes("Building the browser app"), !watch, log);
+      if (watch) await edit(address, () => log);
     } finally {
       if (child.exitCode === null) ph("stop", "connect", "--project", project);
       await ended;
@@ -167,6 +220,8 @@ try {
     assert.equal(child.exitCode, 0);
   }
   console.log("PASS ph-rs run connect built the site once and served it");
+  settings.connect.drives.defaultDrives = [{ url: "${origin}/d/" + drive }];
+  writeFileSync(file, JSON.stringify(settings));
   const { sha256 } = ph("connect", "build", project, "-o", site);
   server = spawn(join(target, "debug/switchboard"), [], {
     cwd: project,

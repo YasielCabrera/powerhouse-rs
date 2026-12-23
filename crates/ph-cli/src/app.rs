@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::process::Child;
 mod site;
+mod watch;
 use site::Site;
 
 /// The time that an app has to end by itself.
@@ -50,6 +51,8 @@ struct Request {
     control: Control,
     #[arg(long)]
     release: bool,
+    #[arg(long)]
+    watch: bool,
     /// The name, and all that comes after it.
     #[arg(trailing_var_arg = true)]
     rest: Vec<OsString>,
@@ -73,6 +76,7 @@ enum App {
 }
 
 /// The apps of a Rust project.
+#[derive(Clone)]
 struct Project {
     root: PathBuf,
     /// The build output of Cargo.
@@ -170,6 +174,7 @@ pub struct Launch {
     records: Records,
     user_data: Option<PathBuf>,
     release: bool,
+    watch: bool,
     args: Vec<OsString>,
 }
 
@@ -231,7 +236,7 @@ impl Words {
                 break;
             }
             let option = text.split_once('=').map_or(text, |(name, _)| name);
-            if text == "--release" {
+            if ["--release", "--watch"].contains(&text) {
                 own.push(word);
             } else if VALUES.contains(&option) {
                 let separate = option == text;
@@ -334,7 +339,10 @@ pub fn read(line: &[OsString]) -> Result<Option<Options>, clap::Error> {
     let matches = parse(&[first, own].concat())?;
     let given = Line::from_arg_matches(&matches)?;
     let Start::Run(Request {
-        control, release, ..
+        control,
+        release,
+        watch,
+        ..
     }) = given.command
     else {
         return Ok(None);
@@ -370,6 +378,10 @@ pub fn read(line: &[OsString]) -> Result<Option<Options>, clap::Error> {
             format!("the app {name} has options of its own. Write '--{option}' after its name");
         return Err(refuse(ErrorKind::ArgumentConflict, message));
     }
+    if watch && words.verb == Verb::Build {
+        let message = "the verb `build` builds once, without '--watch'";
+        return Err(refuse(ErrorKind::ArgumentConflict, message));
+    }
     if name == "desktop" && words.verb == Verb::Serve {
         let message = "a desktop app has no verb `serve`. Use `run`, or run the app switchboard";
         return Err(refuse(ErrorKind::InvalidValue, message));
@@ -394,6 +406,7 @@ pub fn read(line: &[OsString]) -> Result<Option<Options>, clap::Error> {
         records: control.records().map_err(error)?,
         user_data: control.user_data().map_err(error)?,
         release,
+        watch,
         args: words.app,
     };
     // An app does not use the shared options.
@@ -410,13 +423,23 @@ impl Launch {
                 crate::print(&json!({ "binary": binary }))
             }
             App::Program(program) => {
-                let status = self.run(program).await?;
-                match code(status) {
+                let code = match self.watch {
+                    // A build that nobody needs any more must not delay the end.
+                    true => std::process::exit(Box::pin(self.watch()).await?),
+                    false => code(self.run(program).await?),
+                };
+                match code {
                     0 => Ok(()),
                     code => std::process::exit(code),
                 }
             }
-            App::Connect { port } => Site::read(&self.args)?.start(self, *port).await,
+            App::Connect { port } => {
+                Box::pin(Site::read(&self.args)?.start(self, *port)).await?;
+                if self.watch {
+                    std::process::exit(0);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -429,19 +452,24 @@ impl Launch {
         })
     }
 
-    /// Build the program, and stay until it ends.
-    async fn run(&self, program: &Program) -> Result<ExitStatus> {
-        let mut lease = self.claim()?;
-        let binary = self.project.compile(program, self.release)?;
-        let mut command = tokio::process::Command::new(&binary);
+    fn command(&self, binary: &Path, args: &[OsString]) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(binary);
         command
-            .args(&self.args)
+            .args(args)
             .current_dir(&self.project.root)
             .kill_on_drop(true);
         if let Some(folder) = &self.user_data {
             command.env("PH_USER_DATA_DIR", folder);
         }
-        let mut child = command
+        command
+    }
+
+    /// Build the program, and stay until it ends.
+    async fn run(&self, program: &Program) -> Result<ExitStatus> {
+        let mut lease = self.claim()?;
+        let binary = self.project.compile(program, self.release)?;
+        let mut child = self
+            .command(&binary, &self.args)
             .spawn()
             .with_context(|| format!("start {}", binary.display()))?;
         lease.publish_app(self.verb, None)?;

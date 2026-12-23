@@ -168,7 +168,7 @@ pub(crate) struct Asset {
     pub(crate) policy: Option<HeaderValue>,
 }
 impl Asset {
-    fn new(name: &str, bytes: Vec<u8>) -> Result<Self> {
+    pub(crate) fn new(name: &str, bytes: Vec<u8>) -> Result<Self> {
         let etag = etag(&bytes)?;
         let mime = match name.rsplit('.').next() {
             Some("mjs" | "js") => "text/javascript".into(),

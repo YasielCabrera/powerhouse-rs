@@ -24,7 +24,7 @@ ph-rs run desktop
 | `ph-rs run switchboard` | The server of the project |
 | `ph-rs run connect` | The browser app. It is built when a file of the project or the SDK changed, and served on this computer. The command prints its address |
 
-- The words after the name go to the app, such as `ph-rs run switchboard --port 4010`. The app runs in the project folder, so a relative path starts there. `--release` makes an optimized build. `--project`, `--project-name`, `--user-data` and `--release` belong to `ph-rs`. After `--`, everything goes to the app.
+- The words after the name go to the app, such as `ph-rs run switchboard --port 4010`. The app runs in the project folder, so a relative path starts there. `--release` makes an optimized build. `--project`, `--project-name`, `--user-data`, `--release` and `--watch` belong to `ph-rs`. After `--`, everything goes to the app.
 - Ctrl+C stops the app, and `ph-rs run` returns its exit code. `ph-rs ps` lists the running apps and `ph-rs stop NAME` stops one. An app that does not stop in 30 seconds is ended. For a second copy, `--user-data PATH` keeps its record apart. The apps of a notes project also keep their data there, unless `PH_DATA_DIR` is set. A tracker needs `--data-dir` too.
 - If `ph-rs run` itself is killed, the app continues and `ph-rs stop` reports a stale record. End the app yourself then.
 - The verb `build` only builds: `ph-rs run switchboard build`. `ph-rs run desktop build` makes an installer, like `ph-rs bundle`.
@@ -45,6 +45,25 @@ port = 3000
 A project from an earlier version has only the table `desktop`. `ph-rs run switchboard` prints the lines to add. The server of an older notes project reads the port from `PORT` and not from `--port`. Copy the new [`switchboard.rs`](../crates/ph-cli/templates/switchboard.rs.in) to get the options.
 
 A name that ends in `.json`, or a folder in `hosts/` of a TypeScript project, starts a [host](operations.md#run-a-host). The app wins when both have the same name.
+
+### Follow the source
+
+With `--watch`, an app follows the source of the project.
+
+```sh
+ph-rs run switchboard --watch
+ph-rs run connect --watch
+ph-rs run desktop --watch
+```
+
+- When you save a file, `ph-rs` builds the app with Cargo. A build error is printed, and the last good app keeps running.
+- After a good build, a server or a desktop app stops and starts again with the same options, the same port and the same data. Documents that a server keeps with `--memory` are lost. For `--port 0` the system selects a port once.
+- An open page of Connect loads again by itself. Its documents are in the browser and stay there. Text that you did not save is lost. Such a page does not work offline, also when `connect.app.offline` is on.
+- A change that does not affect the app does not start it again. `powerhouse.config.json` and the file of `--config` count as source.
+- `ph-rs` watches the folder of the project without `target`, `node_modules`, names that begin with a dot, and folders with the documents of a server or an app. After a change in `.env` or in the SDK checkout, start the command again.
+- If a new version fails when it starts, `ph-rs` prints its exit code and waits for the next change. When you close the window of a desktop app, the command ends.
+
+Pages get the reload script only from `ph-rs run connect --watch`, which listens only on this computer.
 
 ### Change the example
 

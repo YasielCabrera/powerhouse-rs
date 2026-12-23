@@ -30,11 +30,11 @@ An option that Rust does not have is an error.
 | `generate connect-routes` | Not applicable | `ph-rs connect build` makes the routes |
 | `generate desktop-shell` | Not applicable | A new project has a desktop app. `ph-rs bundle` packages it |
 | `generate hosts` | Not applicable | The [apps of a project](applications.md#run-the-apps-of-a-project) need no host files |
-| `vetra` | Not yet available | Use `ph-rs run switchboard`, `ph-rs run connect` and `ph-rs dev --watch` |
+| `vetra` | Not yet available | `ph-rs run switchboard --watch` and `ph-rs run connect --watch` run the [apps of a Rust project](applications.md#follow-the-source) and follow its source. `ph-rs dev --watch SOURCE` does the same for a TypeScript package |
 | `connect` | Different | The group has `build`, and `shell`, `pack` and `inspect` of Rust alone |
-| `connect studio` | Not yet available | Use `ph-rs run connect` |
+| `connect studio` | Not yet available | Use `ph-rs run connect --watch`. Open pages load again after a change |
 | `connect build` | Different | `ph-rs connect build PROJECT -o SITE.zip` writes one archive. The settings come from `powerhouse.config.json` and not from options. See [Ship a Connect application](connect.md) |
-| `connect preview` | Not yet available | Use `ph-rs run connect` |
+| `connect preview` | Not yet available | Use `ph-rs run connect`. With `--watch` it also follows the source |
 | `connect config` | Not yet available | Change `connect` in `powerhouse.config.json`, and build the site again |
 | `build` | Different | It compiles the models of a Rust project to WebAssembly, runs the cases in `cases/`, and writes an npm package. `--out-dir` is `dist/package`, because `ph-rs bundle` writes installers to `dist`. The next build replaces its own files there and keeps the ones that you added. It refuses a folder that is not a package |
 | `publish` | Not yet available | Run `ph-rs build`, and `npm publish` in `dist/package` |

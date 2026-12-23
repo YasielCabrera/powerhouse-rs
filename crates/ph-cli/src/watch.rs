@@ -82,13 +82,15 @@ impl Drop for Project {
 }
 
 /// Reports that something changed, without saying what.
-struct Changes {
+pub struct Changes {
     /// A new folder in the project, which nobody watches yet, has its path.
     events: mpsc::UnboundedReceiver<Option<PathBuf>>,
     watcher: RecommendedWatcher,
+    /// A change that no call of `next` returned yet.
+    pending: bool,
 }
 impl Changes {
-    fn of(source: &Path, ignored: Vec<PathBuf>) -> Result<Self> {
+    pub fn of(source: &Path, ignored: Vec<PathBuf>) -> Result<Self> {
         let (send, events) = mpsc::unbounded_channel();
         let root = source.to_owned();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -104,13 +106,20 @@ impl Changes {
                 let _ = send.send(None);
             }
             for path in event.paths {
-                if watched(&root, &path) && !ignored.iter().any(|folder| path.starts_with(folder)) {
+                if watched(&root, &path)
+                    && !ignored.iter().any(|folder| path.starts_with(folder))
+                    && !in_store(&root, &path)
+                {
                     let folder = path.parent() == Some(&root) && path.is_dir();
                     let _ = send.send(folder.then_some(path));
                 }
             }
         })?;
-        let mut changes = Self { events, watcher };
+        let mut changes = Self {
+            events,
+            watcher,
+            pending: false,
+        };
         // Linux needs one watch for each folder, and node_modules has thousands.
         changes.watch(source, RecursiveMode::NonRecursive)?;
         for entry in std::fs::read_dir(source)? {
@@ -125,9 +134,14 @@ impl Changes {
         let watched = self.watcher.watch(path, mode);
         watched.with_context(|| format!("watch {}", path.display()))
     }
-    /// Wait for a change, and then until nobody writes any more.
-    async fn next(&mut self) -> Result<()> {
-        let mut event = Some(self.events.recv().await.context("the watcher stopped")?);
+    /// Wait for a change, and then until nobody writes any more. A caller that
+    /// drops this call gets the change from the next one.
+    pub async fn next(&mut self) -> Result<()> {
+        let mut event = match self.pending {
+            true => Some(None),
+            false => Some(self.events.recv().await.context("the watcher stopped")?),
+        };
+        self.pending = true;
         let started = Instant::now();
         while let Some(change) = event {
             if let Some(folder) = change {
@@ -140,8 +154,19 @@ impl Changes {
                 self.events.try_recv().ok()
             };
         }
+        self.pending = false;
         Ok(())
     }
+}
+
+/// Whether a folder has the documents of a server or an app.
+pub fn is_store(folder: &Path) -> bool {
+    folder.join("reactor.sqlite3").exists()
+}
+fn in_store(root: &Path, path: &Path) -> bool {
+    let folders = path.ancestors().skip(1);
+    let mut folders = folders.take_while(|folder| *folder != root);
+    folders.any(is_store)
 }
 
 /// Not a dependency, a build or a file of the server.
@@ -339,7 +364,7 @@ impl Watch {
         }
     }
 }
-fn kept(error: &anyhow::Error) {
+pub fn kept(error: &anyhow::Error) {
     eprintln!("the previous version keeps running: {error:#}");
 }
 fn discard(build: &Build) {
@@ -372,6 +397,10 @@ mod tests {
         let source = dunce::canonicalize(folder.path())?;
         let mut changes = Changes::of(&source, vec![source.join("data")])?;
         std::fs::create_dir(source.join("subgraphs"))?;
+        // Settings can put the documents in any folder of the project.
+        let store = source.join("documents");
+        std::fs::create_dir(&store)?;
+        std::fs::write(store.join("reactor.sqlite3"), "x")?;
         for i in 0..20 {
             std::fs::write(source.join(format!("{i}.ts")), "x")?;
         }
@@ -398,6 +427,7 @@ mod tests {
         std::fs::create_dir(source.join("data"))?;
         std::fs::write(source.join("data/reactor.sqlite3"), "x")?;
         std::fs::write(source.join(".env"), "x")?;
+        std::fs::write(store.join("reactor.sqlite3-wal"), "x")?;
         std::fs::read(source.join("1.ts"))?;
         let more = timeout(Duration::from_secs(1), changes.next()).await;
         ensure!(more.is_err(), "a build without a change");

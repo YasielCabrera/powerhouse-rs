@@ -1,12 +1,14 @@
 //! The browser app of a Rust project: build Connect with its models and
 //! editors when something changed, and serve it on this computer.
-use super::{Launch, Project};
+use super::{App, Launch, Project, watch};
 use crate::{
     connect,
     host::{connect_outputs, ready, wait},
+    watch::{Changes, is_store, kept},
 };
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use ph_connect::{Bundle, Live};
 use ph_host::Verb;
 use ph_switchboard::{Connect, shutdown_signal};
 use serde_json::{Value, json};
@@ -20,7 +22,7 @@ use std::{
 
 /// Build the browser app of this project when it is missing or out of date, and
 /// serve it on this computer. The verb `build` only builds it.
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 #[command(name = "ph-rs run connect")]
 pub struct Site {
     /// Listen on this port. Zero selects a free one.
@@ -54,7 +56,10 @@ fn files(folder: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
         }
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            files(&entry.path(), found)?;
+            // A server writes there all the time.
+            if !is_store(&entry.path()) {
+                files(&entry.path(), found)?;
+            }
         } else if kind.is_file() && !name.ends_with(".zip") && !name.ends_with(".tgz") {
             found.push(entry.path());
         }
@@ -160,23 +165,35 @@ impl Site {
         Ok((site, sha256.to_owned()))
     }
 
-    pub async fn start(&self, launch: &Launch, port: u16) -> Result<()> {
-        // Two builds must not write the same site.
-        let mut lease = launch.claim()?;
-        let (bundle, sha256) = self.build(&launch.project)?;
-        if launch.verb == Verb::Build {
-            return crate::print(&json!({"site": bundle, "sha256": sha256}));
-        }
+    /// Build the current sources, and open the site.
+    fn latest(&self, project: &Project) -> Result<Bundle> {
+        let (bundle, sha256) = self.build(project)?;
         let mut connect = Connect {
             bundle,
             sha256: Some(sha256),
             ..Default::default()
         };
         connect.environment(&ph_switchboard::dotenv::variable)?;
-        let site = connect.open()?.with_drives(&Default::default())?;
+        connect.open()?.with_drives(&Default::default())
+    }
+
+    pub async fn start(&self, launch: &Launch, port: u16) -> Result<()> {
+        // Two builds must not write the same site.
+        let mut lease = launch.claim()?;
+        if launch.verb == Verb::Build {
+            let (bundle, sha256) = self.build(&launch.project)?;
+            return crate::print(&json!({"site": bundle, "sha256": sha256}));
+        }
+        // Start first, so that a file saved during the build is not missed.
+        let changes = launch.watch.then(|| watch::changes(launch)).transpose()?;
+        let site = self.latest(&launch.project)?;
         let base = site.base().to_owned();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port.unwrap_or(port)));
-        let router = ph_connect::mount(Default::default(), site);
+        let live = launch.watch.then(|| Live::new(site.clone())).transpose()?;
+        let router = match &live {
+            Some(live) => live.router(),
+            None => ph_connect::mount(Default::default(), site),
+        };
         let server = ph_api::serve_router(router, address)
             .await
             .with_context(|| format!("listen on {address}. Use --port for another port"))?;
@@ -186,10 +203,43 @@ impl Site {
             let page = format!("{origin}{base}");
             lease.publish_app(launch.verb, Some(&outputs))?;
             ready(json!({ "url": page }))?;
-            wait(&lease, &page, None, None, shutdown_signal()).await
+            let stop = wait(&lease, &page, None, None, shutdown_signal());
+            let (Some(live), Some(changes)) = (live, changes) else {
+                return stop.await;
+            };
+            tokio::select! {
+                result = stop => result,
+                result = self.follow(launch, live, changes) => result,
+            }
         };
         let result = session.await;
         result.and(server.stop().await)
+    }
+
+    /// Replace the site after each change.
+    async fn follow(&self, launch: &Launch, live: Live, mut changes: Changes) -> Result<()> {
+        let root = &launch.project.root;
+        eprintln!(
+            "watching {}. A change reloads the open pages",
+            root.display()
+        );
+        loop {
+            changes.next().await?;
+            let (site, root) = (self.clone(), root.clone());
+            let build = watch::beside(move || {
+                let project = Project::read(root)?;
+                ensure!(
+                    matches!(project.apps.get("connect"), Some(App::Connect { .. })),
+                    "Cargo.toml no longer declares the app connect"
+                );
+                site.latest(&project)
+            });
+            match build.await.and_then(|site| live.replace(site)) {
+                Ok(true) => eprintln!("replaced the browser app"),
+                Ok(false) => (),
+                Err(error) => kept(&error),
+            }
+        }
     }
 }
 
