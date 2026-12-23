@@ -20,12 +20,64 @@ use zeroize::Zeroizing;
 type Cipher = ctr::Ctr128BE<aes::Aes128>;
 const LIMIT: u64 = 256 * 1024;
 const LOG_N: u8 = 18;
-fn derive(password: &str, salt: &[u8], log_n: u8) -> Result<Zeroizing<[u8; 32]>> {
-    let params = scrypt::Params::new(log_n, 8, 1, 32).map_err(|_| IdentityError::Keystore)?;
-    let mut key = Zeroizing::new([0; 32]);
-    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key[..])
-        .map_err(|_| IdentityError::Keystore)?;
-    Ok(key)
+/// Wallets write 262,144 iterations or less, and advice for new passwords is
+/// 600,000. A file with more than this could keep the computer busy for long.
+const MAX_ITERATIONS: u32 = 10_000_000;
+
+/// How a keystore turns the password into a key. Only work that ends soon.
+enum Kdf {
+    Scrypt { log_n: u8 },
+    Pbkdf2 { iterations: u32 },
+}
+impl Kdf {
+    fn read(crypto: &Value) -> Result<Self> {
+        let params = &crypto["kdfparams"];
+        let number = |name: &str| params[name].as_u64().ok_or(IdentityError::Keystore);
+        if number("dklen")? != 32 {
+            return Err(IdentityError::Keystore);
+        }
+        match crypto["kdf"].as_str() {
+            Some("scrypt") => {
+                let n = number("n")?;
+                if number("r")? != 8
+                    || number("p")? != 1
+                    || !n.is_power_of_two()
+                    || !(2..=1 << LOG_N).contains(&n)
+                {
+                    return Err(IdentityError::Keystore);
+                }
+                Ok(Self::Scrypt {
+                    log_n: n.ilog2() as u8,
+                })
+            }
+            Some("pbkdf2") if params["prf"] == "hmac-sha256" => {
+                let iterations = u32::try_from(number("c")?)
+                    .ok()
+                    .filter(|c| (1..=MAX_ITERATIONS).contains(c))
+                    .ok_or(IdentityError::Keystore)?;
+                Ok(Self::Pbkdf2 { iterations })
+            }
+            _ => Err(IdentityError::Keystore),
+        }
+    }
+    fn derive(&self, password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        let mut key = Zeroizing::new([0; 32]);
+        match *self {
+            Self::Scrypt { log_n } => {
+                let params =
+                    scrypt::Params::new(log_n, 8, 1, 32).map_err(|_| IdentityError::Keystore)?;
+                scrypt::scrypt(password.as_bytes(), salt, &params, &mut key[..])
+                    .map_err(|_| IdentityError::Keystore)?;
+            }
+            Self::Pbkdf2 { iterations } => pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+                password.as_bytes(),
+                salt,
+                iterations,
+                &mut key[..],
+            ),
+        }
+        Ok(key)
+    }
 }
 fn mac(key: &[u8], ciphertext: &[u8]) -> [u8; 32] {
     Keccak256::new()
@@ -66,7 +118,7 @@ impl Wallet {
         let mut iv = [0; 16];
         OsRng.fill_bytes(&mut salt);
         OsRng.fill_bytes(&mut iv);
-        let derived = derive(password, &salt, LOG_N)?;
+        let derived = Kdf::Scrypt { log_n: LOG_N }.derive(password, &salt)?;
         let mut block = Zeroizing::new(<[u8; 32]>::from(wallet.0.to_bytes()));
         convert(&derived[..], &iv, &mut block);
         let record = json!({
@@ -79,40 +131,39 @@ impl Wallet {
         target.write(&serde_json::to_vec_pretty(&record).map_err(|_| IdentityError::Keystore)?)?;
         Ok(wallet)
     }
-    /// Read a Powerhouse desktop key. Bound the work before deriving a key
-    /// and authenticate the ciphertext before passing it to the signer.
+    /// Read a Web3 V3 keystore of the desktop app or another wallet. Bound the
+    /// work before deriving a key and authenticate the ciphertext before
+    /// passing it to the signer.
     pub fn open(path: impl AsRef<Path>, password: &str) -> Result<Self> {
         let data = LockedFile::acquire(path.as_ref())?
             .read(LIMIT)?
-            .ok_or(IdentityError::Keystore)?;
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         let value: Value = serde_json::from_slice(&data).map_err(|_| IdentityError::Keystore)?;
-        let c = &value["crypto"];
-        let k = &c["kdfparams"];
-        let n = k["n"].as_u64().ok_or(IdentityError::Keystore)?;
-        if value["version"] != 3
-            || c["cipher"] != "aes-128-ctr"
-            || c["kdf"] != "scrypt"
-            || k["dklen"] != 32
-            || k["r"] != 8
-            || k["p"] != 1
-            || !n.is_power_of_two()
-            || !(2..=1 << LOG_N).contains(&n)
-        {
+        // Some wallets write the name with a capital letter.
+        let c = value.get("crypto").unwrap_or(&value["Crypto"]);
+        if value["version"] != 3 || c["cipher"] != "aes-128-ctr" {
             return Err(IdentityError::Keystore);
         }
+        let kdf = Kdf::read(c)?;
         let iv = bytes::<16>(&c["cipherparams"]["iv"])?;
-        let salt = bytes::<32>(&k["salt"])?;
+        // The definition sets no length, and 16 bytes are common too.
+        let salt = c["kdfparams"]["salt"]
+            .as_str()
+            .and_then(|text| hex::decode(text).ok())
+            .ok_or(IdentityError::Keystore)?;
         let check = bytes::<32>(&c["mac"])?;
         let mut block = Zeroizing::new(bytes::<32>(&c["ciphertext"])?);
-        let key = derive(password, &salt, n.ilog2() as u8)?;
+        let key = kdf.derive(password, &salt)?;
         if !bool::from(check.ct_eq(&mac(&key[..], &block[..]))) {
             return Err(IdentityError::Unlock);
         }
         convert(&key[..], &iv, &mut block);
         let wallet = Self(SigningKey::from_slice(&block[..]).map_err(|_| IdentityError::Unlock)?);
-        if !value["address"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(&wallet.address()[2..]))
+        // The format does not require an address. If it has one, it must match.
+        let own = wallet.address();
+        let named = value["address"].as_str();
+        if !value["address"].is_null()
+            && !named.is_some_and(|s| s.trim_start_matches("0x").eq_ignore_ascii_case(&own[2..]))
         {
             return Err(IdentityError::Unlock);
         }
@@ -226,7 +277,7 @@ impl Profile {
         if !entries.iter().all(|(key, value)| {
             key.matches('|').count() == 2 && value["credentialSubject"]["id"].is_string()
         }) {
-            return Err(IdentityError::Keystore);
+            return Err(IdentityError::Unavailable);
         }
         entries.insert(id, proof);
         file.write(&serde_json::to_vec_pretty(&entries).map_err(|_| IdentityError::Proof)?)?;
