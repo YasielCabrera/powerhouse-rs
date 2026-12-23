@@ -49,6 +49,9 @@ struct Options {
     /// Capture the rendered child on macOS.
     #[arg(long, requires = "probe")]
     capture: Option<PathBuf>,
+    /// Run the steps in this JavaScript file after Connect is ready.
+    #[arg(long, requires = "probe")]
+    probe_script: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -207,6 +210,7 @@ fn run(args: Options) -> Result<()> {
             parent.cancel();
         });
     }
+    let script = args.probe_script.map(fs::read_to_string).transpose()?;
     let mut service = None;
     let url = if let Some(url) = args.url {
         url
@@ -254,6 +258,7 @@ fn run(args: Options) -> Result<()> {
             create: args.probe_create,
             read: args.probe_read,
             capture: args.capture,
+            script,
         }),
     }
     .run(stop);

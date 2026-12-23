@@ -97,7 +97,7 @@ ph-window --connect target/field-site.zip --data-dir target/field-profile
 
 Create a local drive, choose **Add new**, add a **Sprint**, then reopen the same profile. The Rust launcher chooses a free port on first launch, records it under the profile and reuses it. A busy port, a competing instance or a changed installed asset stops startup. Keep the profile, its window data and the webview's application data together. The worker and the optional Switchboard have separate stores. Connect a drive to replicate between them. The embedded-service API above is the option for sharing one database.
 
-The window permits only its own `http://127.0.0.1:PORT` origin and denies requests for new windows. Treat every bundled script and dependency as trusted. On macOS 14 and later the launcher selects a WebKit data store by profile directory. A private per-origin key file in the profile lets the dedicated identity worker wrap its signing key without persisting a structured clone of a `CryptoKey`. The native bootstrap passes the wrapping material to the fixed worker before the UI starts. No HTTP endpoint exports it. The origin's IndexedDB holds the sealed identity. Back up the profile securely. Moving or deleting either part can leave a profile inaccessible.
+The window shows only its own `http://127.0.0.1:PORT` origin. A link to another site opens in the [system browser](#open-a-page-in-the-system-browser). Treat every bundled script and dependency as trusted. On macOS 14 and later the launcher selects a WebKit data store by profile directory. A private per-origin key file in the profile lets the dedicated identity worker wrap its signing key without persisting a structured clone of a `CryptoKey`. The native bootstrap passes the wrapping material to the fixed worker before the UI starts. No HTTP endpoint exports it. The origin's IndexedDB holds the sealed identity. Back up the profile securely. Moving or deleting either part can leave a profile inaccessible.
 
 For an existing desktop host use a [portable host export](operations.md#run-a-host) or the name of a trusted project host. The site compiler takes the host settings and optional application code. `ph-rs run` is headless. `ph-rs dev` owns a native window alongside its member services, and [`--watch`](packages.md#reload-a-package-while-you-edit-it) reloads a package that you edit. Closing it drains the host. `ph-rs stop` requests the same shutdown. A development host on an explicitly ephemeral port gets a new web origin on the next run. Use a fixed port to retain development edits.
 
@@ -107,7 +107,7 @@ ph-rs dev desktop.json --app examples/field-notes --user-data target/dev --port 
 ph-rs build desktop.json --app examples/field-notes --locked -o target/desktop-install
 ```
 
-The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. This native window ignores sign-in gates, update feeds, tray integration and file associations. Use Connect's in-app sign-in here, or [the Powerhouse shell](#keep-the-powerhouse-shell) when a project depends on those features.
+The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. This native window ignores sign-in gates, update feeds, tray integration and file associations. Use [Connect's in-app sign-in](#open-a-page-in-the-system-browser) here, or [the Powerhouse shell](#keep-the-powerhouse-shell) when a project depends on those features.
 
 To package a previously built site independently, run the following command after installing the packager. A `--window FILE` contains the window object alone. `--services FILE` includes a local service. Supply package manifests explicitly with `--package` for the server. The launcher assigns per-user storage and rejects external file paths in the distributed service configuration. Review all public assets, extension settings and service inputs for sensitive values before distribution.
 
@@ -116,6 +116,17 @@ ph-rs bundle crates/ph-window --locked --connect target/field-site.zip \
   --name "Field Notes" --identifier org.example.field-notes \
   -o target/field-window-install
 ```
+
+### Open a page in the system browser
+
+A page of the site has one native command, `window.phDesktop.openExternal(url)`. It has the name and the form of the command in the Powerhouse shell, so the sign-in of Connect uses it without a change. The promise resolves when the browser starts, and rejects with the reason when the app refuses the address.
+
+- **Permitted addresses** are `https` pages, and `http` pages on `localhost` or a loopback IP address, for example a local Renown instance. The app refuses every other scheme, such as `file:` or `mailto:`, and an address that contains a user name or a password. A message at the bottom of the window names the refused address.
+- **Only the site of the window** can use the command. A frame from another site cannot.
+- **One click or key opens one page at most.** A second address for the same click is refused. After a refusal, the page can try again.
+- **Links and `window.open`** to another site use the same command, so an editor needs no code for them. A script that changes `location` cannot leave the site and opens nothing.
+
+Sign-in opens the page of Renown in the browser, and the window continues when the person has confirmed there. The account is still there after a restart. To use the account for local documents, the site needs a [`rustRenown` entry](connect.md#bind-an-account-and-trusted-peers), as in a browser.
 
 ## Keep the Powerhouse shell
 

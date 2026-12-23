@@ -12,7 +12,9 @@
     const start = performance.now();
     while (!window.ph?.reactorClient?.read || !document.body) {
       if (performance.now() - start > 60000) {
-        throw new Error(["Connect did not initialize", ...failures].join(" | "));
+        throw new Error(
+          ["Connect did not initialize", ...failures].join(" | "),
+        );
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -25,8 +27,12 @@
       documentId = (await handle.document()).header.id;
     }
     const doc = documentId && (await read.get(documentId));
+    const result = await (async () => {
+      __PH_SCRIPT__;
+    })();
     send({
       ready: true,
+      result,
       id: doc?.header.id,
       model: doc?.header.documentType,
       name: doc?.header.name,
