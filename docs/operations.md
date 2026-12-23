@@ -978,6 +978,18 @@ The answers have the fields of TypeScript, with these differences:
 - `unreadableNodeCount` counts the damaged nodes in the state of a `powerhouse/document-drive`. It is always 0 for a `powerhouse/reactor-drive`, which has no such list.
 - An unknown name in `remote` returns the code `NOT_FOUND`. TypeScript returns `INTERNAL_SERVER_ERROR`.
 
+### Report what the server holds about a person
+
+`disclose` returns the documents, channels and permissions that name one address or key. It needs an administrator and the `privacy` settings.
+
+```graphql
+query { disclose(identifier: "0x…") { documents { documentId role } boundSyncRemotes { name channelType } peerManifests { remoteName heardAtUtcMs } permissions { table column documentId detail } notCovered } }
+```
+
+- `channelType` is `polling` for a channel that a peer opened here, `gql` for one that this server opened, and `local` for one between two tabs or processes.
+- `permissions` uses the table and column names of TypeScript. A person who granted a permission is found under `grantedBy`. A row never names the other person of a grant.
+- `notCovered` lists the places that the report does not search. Check them yourself before you answer a request of that person.
+
 ### An erasure that does not finish
 
 Each document of an erasure request moves on its own. When a step fails, the reason is in `lastError` of that document and in the log, and the other documents and requests continue.

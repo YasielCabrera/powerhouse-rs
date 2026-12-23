@@ -4,11 +4,16 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use ph_extensions::{Delivery, Processor};
+use ph_identity::{Authorization, GrantRecord};
 use ph_sdk::{DOCUMENT, Reactor};
 use ph_store::Commit;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use zeroize::Zeroizing;
 const SUBJECTS: &str = "privacy.subjects";
 const BY_DOCUMENT: &str = "privacy.by-document";
@@ -244,6 +249,74 @@ impl Processor for Subjects {
         Ok(())
     }
 }
+/// What the report leaves out, in the words of TypeScript.
+const NOT_COVERED: [&str; 8] = [
+    "personal data inside document-model state and action inputs beyond signer, app key, header key, auth creator, grant principals, grant condition literals and reactor-group members",
+    "PHDocumentState.deletedBy, a type that is never written",
+    "header keys that are not P-256 JWKs",
+    "processor, relational, analytics and other add-on read model tables",
+    "attachment bytes, which are content-addressed with no owner",
+    "erasure audit rows, which hold only keyed hashes",
+    "copies held by peers, and Connect's IndexedDB and browser backups",
+    "database backups, WAL and point-in-time recovery",
+];
+
+fn by(a: &Value, b: &Value, columns: &[&str]) -> Ordering {
+    let key = |row: &Value| -> Vec<String> {
+        let text = |column: &&str| row[*column].as_str().unwrap_or_default().to_owned();
+        columns.iter().map(text).collect()
+    };
+    key(a).cmp(&key(b))
+}
+
+/// The rows that name this address, under the table and column names of
+/// TypeScript. A row never names the other person: someone who granted a
+/// permission does not learn here who got it, and the reverse.
+fn permissions(authorization: &Authorization, identifier: &str) -> Vec<Value> {
+    let address = identifier.to_ascii_lowercase();
+    let mut direct = vec![];
+    let mut operations = vec![];
+    let mut owned = vec![];
+    let granted = |records: &BTreeMap<String, GrantRecord>, user: &String| {
+        records.get(user).is_some_and(|r| r.granted_by == address)
+    };
+    for (id, row) in authorization.permission_rows() {
+        let line = |table: &str, column: &str, detail: Value| json!({"documentId":id,"table":table,"column":column,"detail":detail.to_string()});
+        for (user, level) in &row.grants {
+            let detail = json!({ "permission": level });
+            if *user == address {
+                direct.push(line("DocumentPermission", "userAddress", detail.clone()));
+            }
+            if granted(&row.records, user) {
+                direct.push(line("DocumentPermission", "grantedBy", detail));
+            }
+        }
+        for (kind, users) in &row.operations {
+            let none = BTreeMap::new();
+            let records = row.operation_records.get(kind).unwrap_or(&none);
+            for user in users {
+                let detail = json!({ "operationType": kind });
+                if *user == address {
+                    operations.push(line(
+                        "OperationUserPermission",
+                        "userAddress",
+                        detail.clone(),
+                    ));
+                }
+                if granted(records, user) {
+                    operations.push(line("OperationUserPermission", "grantedBy", detail));
+                }
+            }
+        }
+        if row.owner.as_ref() == Some(&address) {
+            owned.push(json!({
+                "documentId":id,"table":"DocumentProtection","column":"ownerAddress","detail":null,
+            }));
+        }
+    }
+    [direct, operations, owned].concat()
+}
+
 impl Privacy {
     /// Run with other hosts stopped when rotating the deployment secret.
     pub async fn rebuild_index(&self) -> Result<()> {
@@ -274,9 +347,9 @@ impl Privacy {
                 documents.push(entry.value);
             }
         }
+        documents.sort_by(|a, b| by(a, b, &["documentId", "role"]));
         let mut bound = vec![];
         let mut peers = vec![];
-        let mut permissions = vec![];
         for channel in self.host.sync.channels().await? {
             if channel
                 .owner
@@ -284,39 +357,29 @@ impl Privacy {
                 .as_deref()
                 .is_some_and(|v| v.eq_ignore_ascii_case(identifier))
             {
-                bound.push(json!({"name":channel.name,"collectionId":channel.collection_id,"channelType":"gql"}));
+                bound.push(json!({
+                    "name":channel.name,"collectionId":channel.collection_id,
+                    "channelType":channel.channel_type(),
+                }));
             }
             if let Some(key) = channel
                 .peer
                 .and_then(|m| m.app_key)
                 .filter(|v| v.eq_ignore_ascii_case(identifier))
             {
-                peers.push(json!({"remoteName":channel.name,"appKey":key,"heardAtUtcMs":null}));
+                peers.push(json!({
+                    "remoteName":channel.name,"appKey":key,
+                    "heardAtUtcMs":channel.peer_received_at,
+                }));
             }
         }
-        let address = identifier.to_ascii_lowercase();
-        for (id, row) in self.host.authorization()?.permission_rows() {
-            let mut add = |column: &str, detail: Option<String>| {
-                permissions.push(json!({
-                    "documentId":id,"table":"document_permissions","column":column,"detail":detail
-                }))
-            };
-            if row.owner.as_ref() == Some(&address) {
-                add("owner", None);
-            }
-            if let Some(level) = row.grants.get(&address) {
-                add("grants", Some(serde_json::to_string(level)?));
-            }
-            for (kind, users) in &row.operations {
-                if users.contains(&address) {
-                    add("operations", Some(serde_json::to_string(kind)?));
-                }
-            }
-        }
+        bound.sort_by(|a, b| by(a, b, &["name"]));
+        peers.sort_by(|a, b| by(a, b, &["remoteName"]));
+        let permissions = permissions(&self.host.authorization()?, identifier);
         Ok(
             json!({"subjectHash":hash,"documents":documents,"boundSyncRemotes":bound,
             "peerManifests":peers,"permissions":permissions,
-            "notCovered":["Free text and opaque custom inputs","External processors and other deployments","Backups, logs and attachment contents"]}),
+            "notCovered":NOT_COVERED}),
         )
     }
 }

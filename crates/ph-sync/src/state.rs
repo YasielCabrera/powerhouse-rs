@@ -217,6 +217,14 @@ impl Channel {
     pub fn local_peer(&self) -> Option<&str> {
         self.source.as_deref().filter(|_| self.is_local_port())
     }
+    /// The name that TypeScript stores for this kind of channel.
+    pub fn channel_type(&self) -> &'static str {
+        match self.role {
+            Role::Serve => "polling",
+            Role::Request if self.is_local_port() => "local",
+            Role::Request => "gql",
+        }
+    }
     /// Check a persisted channel's endpoint without exposing it in reports.
     pub fn matches_source(&self, source: &str) -> bool {
         self.role == Role::Request && self.source.as_deref() == Some(source)
