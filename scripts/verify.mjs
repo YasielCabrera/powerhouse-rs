@@ -204,7 +204,21 @@ if (hosts) {
       "--",
       "--ignored",
     );
+    // With the features of the workspace build, Cargo compiles only the tests.
+    cargo(
+      "Published workflow pieces",
+      "test",
+      "--workspace",
+      "--all-features",
+      "--test",
+      "activepieces",
+      "--test",
+      "workflow_pieces",
+      "--",
+      "--ignored",
+    );
   }
+  play("Workflow client of the TypeScript editor", "workflow-client.mjs");
   cargo("Proof replica", "run", "--example", "replica");
   cargo(
     "Many peers reconnecting",
@@ -386,28 +400,6 @@ if (source) {
   add("Workflow block forms", node, ["interop/block-forms.mjs"]);
   add("Workflow documents", node, ["interop/workflow-documents.mjs"]);
   add("Workflow rules", node, ["interop/workflow-rules.mjs"]);
-  if (!ignored)
-    cargo(
-      "Published Activepieces packages",
-      "test",
-      "-p",
-      "ph-workflow",
-      "--test",
-      "activepieces",
-      "--",
-      "--ignored",
-    );
-  if (!ignored)
-    cargo(
-      "Powerhouse workflow pieces",
-      "test",
-      "-p",
-      "ph-switchboard",
-      "--test",
-      "workflow_pieces",
-      "--",
-      "--ignored",
-    );
   play("Original desktop identity", "desktop-identity.mjs");
   play("Reading list", "reading-list.mjs");
 }
@@ -727,8 +719,15 @@ for (const signal of ["SIGINT", "SIGTERM"])
   });
 const order = new Map(tests.map((test, index) => [test, index]));
 let failed = false;
+/** The tests that Cargo ran, or nothing if one of its programs had none. */
+function executed(log) {
+  if (/^running 0 tests$/m.test(log)) return [];
+  return [...log.matchAll(/^test (.+) \.\.\. ok$/gm)].map(([, name]) => name);
+}
 async function runStep(test, overlapped) {
   const { name, bin, args, extra } = test;
+  // A plain `cargo test` skips these tests, so the output names each one.
+  const named = args.includes("--ignored");
   const label = "[" + (order.get(test) + 1) + "/" + tests.length + "] " + name;
   const log = join(
     logs,
@@ -738,9 +737,9 @@ async function runStep(test, overlapped) {
       ".log",
   );
   if (!overlapped) console.log("\n" + label);
-  const output = overlapped ? openSync(log, "w") : undefined;
+  const output = overlapped || named ? openSync(log, "w") : undefined;
   const begin = performance.now();
-  const status = await new Promise((done) => {
+  let status = await new Promise((done) => {
     // An occluded native window can stop receiving redraws, including
     // the in-window timeout. Bound this one disposable process as well.
     // A script that hangs, for example in a browser, fails after 30 minutes.
@@ -749,7 +748,7 @@ async function runStep(test, overlapped) {
     const timeout = limits[bin];
     const child = spawn(bin, args, {
       env: { ...env, ...extra },
-      stdio: overlapped ? ["ignore", output, output] : "inherit",
+      stdio: output ? ["ignore", output, output] : "inherit",
       timeout,
     });
     running.add(child);
@@ -763,13 +762,19 @@ async function runStep(test, overlapped) {
     });
     child.on("exit", (code, signal) => finish(signal ? 128 : (code ?? 1)));
   });
-  if (overlapped) closeSync(output);
+  if (output) closeSync(output);
+  const ran = named && !status ? executed(readFileSync(log, "utf8")) : [];
+  if (named && !status && !ran.length) {
+    console.error("Cargo ran none of the ignored tests of " + name);
+    status = 1;
+  }
   const elapsedMs = Math.round(performance.now() - begin);
   report.steps.push({
     name,
     status: status ? "FAIL" : "PASS",
     elapsedMs,
     lane: test.lane,
+    ...(named ? { tests: ran } : {}),
   });
   report.complete = report.steps.length === tests.length;
   writeFileSync(destination, JSON.stringify(report, null, 2) + "\n");
@@ -781,14 +786,15 @@ async function runStep(test, overlapped) {
         Math.round(elapsedMs / 1000) +
         "s",
     );
+  for (const test of ran) console.log("     ran " + test);
   if (status) {
     failed = true;
     process.exitCode = 1;
-    if (overlapped)
+    if (output)
       console.error(
         readFileSync(log, "utf8").split("\n").slice(-40).join("\n"),
       );
-    console.error("FAILED " + name + (overlapped ? " " + log : ""));
+    console.error("FAILED " + name + (output ? " " + log : ""));
   }
 }
 const stopped = () => failed && !values["keep-going"];
