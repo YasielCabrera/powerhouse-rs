@@ -438,6 +438,39 @@ async fn runs_of_earlier_versions_with_pieces_stay_with_administrators() -> Resu
     s.stop().await
 }
 
+/// A list does not show the steps of loops, but it has to look at them.
+#[tokio::test]
+async fn a_piece_in_a_loop_of_an_earlier_version_hides_the_run() -> Result<()> {
+    let s = Setup::start().await?;
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/earlier-runs.json"))?;
+    let mut rows = fixture["rows"].as_array().context("rows")?.iter();
+    let row = rows.find(|row| row[1] == fixture["ended"]).context("run")?;
+    for (id, piece, visible) in [("plain", CORE, true), ("piece", PIECE, false)] {
+        let mut old = row[2].clone();
+        let run = &mut old["run"];
+        run["id"] = json!(id);
+        run["workflowId"] = json!("read");
+        run.as_object_mut()
+            .context("run")?
+            .remove("documentsRecorded");
+        for step in run["steps"].as_array_mut().context("steps")? {
+            if step["path"] != step["stepId"] {
+                step["pieceName"] = json!(piece);
+            }
+        }
+        let mut change = Commit::default();
+        change.put("workflow.runs", id, old);
+        s.store.commit(change).await?;
+        let query = format!(r#"{{workflowRuntime{{run(id:"{id}"){{status}}}}}}"#);
+        let found = s.call(&s.reader, &query).await?;
+        assert_eq!(found["run"].is_object(), visible, "{id}");
+        let listed = s.visible(&s.reader).await?;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+    }
+    assert_eq!(s.visible(&s.admin).await?.len(), 2);
+    s.stop().await
+}
+
 #[tokio::test]
 async fn a_document_with_the_id_of_a_workflow_gives_its_owner_nothing() -> Result<()> {
     let s = Setup::start().await?;

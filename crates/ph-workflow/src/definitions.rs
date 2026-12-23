@@ -40,7 +40,7 @@ impl Engine {
     }
     /// False when a run would only sit in the line after it was resumed.
     pub(crate) async fn can_continue(&self, id: &str) -> Result<bool> {
-        Ok(!self.contains_run(id).await? || self.runnable(&self.get(id).await?).await?.is_some())
+        Ok(!self.contains_run(id).await? || self.runnable(&self.state(id).await?).await?.is_some())
     }
     /// Take a run that cannot continue out of the line. It stays unfinished
     /// until somebody cancels it or installs its workflow again.
@@ -84,7 +84,7 @@ impl Engine {
             let mut runs = vec![];
             for id in pool.unfinished() {
                 if self.contains_run(id).await? {
-                    runs.push(self.get(id).await?);
+                    runs.push(self.state(id).await?);
                 }
             }
             let mut missing: BTreeSet<&str> = runs.iter().map(|r| r.revision.as_str()).collect();

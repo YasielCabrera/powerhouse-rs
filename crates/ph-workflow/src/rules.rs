@@ -153,3 +153,21 @@ async fn a_workflow_runs_as_in_typescript() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_loop_output_stops_growing_where_it_does_in_typescript() -> Result<()> {
+    let record = record();
+    let mut flows = record["flows"].as_array().unwrap().iter();
+    let flow = flows.find(|flow| flow["name"] == "a loop without a body");
+    let engine = Builder::new(Arc::new(MemoryStore::default()))
+        .workflow(workflow(&flow.unwrap()["definition"]))?
+        .build()?;
+    let items = vec!["x".repeat(1000); 300];
+    let run = engine.run("flow", "one", json!(items)).await?;
+    let output = &run.steps[0].output;
+    let shown = output["iterations"].as_array().map(Vec::len);
+    let found = json!({"count":output["count"],"shown":shown,
+        "iterationsTruncated":output["iterationsTruncated"]});
+    assert_eq!(found, record["truncation"]);
+    Ok(())
+}

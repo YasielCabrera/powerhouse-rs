@@ -1,10 +1,29 @@
 //! Explicitly enabled management surface. A public OPEN policy grants broad
 //! read privileges, so workflow execution always requires an authenticated admin.
-use crate::{Engine, Result, Settled, Value, async_trait, json};
+use crate::{
+    Engine, Result, Settled, Value, async_trait,
+    history::{ANSWER, Detail},
+    json,
+};
 use anyhow::{Context, bail, ensure};
 use ph_api::{FieldRequest, RequestContext, Subgraph};
 use ph_sdk::Fault;
 
+impl Engine {
+    /// A run with the first steps of its loop bodies. If it has more of them,
+    /// `iterationsTotal` is their number.
+    async fn admin_run(&self, id: &str) -> Result<Value> {
+        let mut budget = ANSWER;
+        let view = self.view(id, Detail::Iterations, &mut budget).await?;
+        let mut view = view.context("workflow run not found")?;
+        view.shrink_run(&mut budget)?;
+        let mut run = json!(view.run);
+        if let Some(total) = view.iterations {
+            run["iterationsTotal"] = json!(total);
+        }
+        Ok(run)
+    }
+}
 #[async_trait]
 impl Subgraph for Engine {
     fn name(&self) -> &str {
@@ -48,22 +67,29 @@ impl Subgraph for Engine {
                 self.follow().await?;
                 self.flows().iter().map(|flow| json!(flow.id)).collect()
             }
-            "workflowRun" => json!(self.get(arg("id")?).await?),
-            "workflowRuns" => json!(
-                self.list(
-                    a["after"].as_str(),
-                    a["limit"].as_u64().unwrap_or(50).min(200) as u32
-                )
-                .await?
-            ),
+            "workflowRun" => self.admin_run(arg("id")?).await?,
+            "workflowRuns" => {
+                let limit = a["limit"].as_u64().unwrap_or(50).min(200) as u32;
+                let mut budget = ANSWER;
+                let mut runs = vec![];
+                for listed in self.listed(a["after"].as_str(), limit).await? {
+                    let id = &listed.run.id;
+                    if let Some(mut view) = self.view(id, Detail::Own, &mut budget).await? {
+                        view.shrink_run(&mut budget)?;
+                        runs.push(json!(view.run));
+                    }
+                }
+                json!(runs)
+            }
             "parkedWorkflows" => json!(self.parked().await?),
-            "fireWorkflow" => json!(
-                self.fire_manually(arg("id")?, arg("delivery")?, a["payload"].clone())
-                    .await?
-            ),
+            "fireWorkflow" => {
+                let (id, delivery) = (arg("id")?, arg("delivery")?);
+                let run = self.fire_manually(id, delivery, a["payload"].clone());
+                self.admin_run(&run.await?.id).await?
+            }
             "resumeWorkflow" => {
                 let mut payload = a["payload"].clone();
-                let run = self.get(arg("id")?).await?;
+                let run = self.state(arg("id")?).await?;
                 if run
                     .waiting
                     .is_some_and(|w| w.kind == crate::WaitKind::Approval)
@@ -77,15 +103,17 @@ impl Subgraph for Engine {
                     ensure!(body.is_object(), "invalid approval body");
                     body["decidedBy"] = json!(ctx.subject.address);
                 }
-                json!(self.resume(arg("id")?, arg("waitpoint")?, payload).await?)
+                let run = self.resume(arg("id")?, arg("waitpoint")?, payload).await?;
+                self.admin_run(&run.id).await?
             }
             "rerunWorkflow" => {
                 let (id, delivery) = (arg("id")?, arg("delivery")?);
-                json!(if a["repeatIndeterminate"] == true {
+                let run = if a["repeatIndeterminate"] == true {
                     self.rerun_and_repeat(id, delivery).await?
                 } else {
                     self.rerun(id, delivery).await?
-                })
+                };
+                self.admin_run(&run.id).await?
             }
             "settleWorkflowStep" => {
                 let outcome = if arg("outcome")? == "SUCCEEDED" {
@@ -97,10 +125,8 @@ impl Subgraph for Engine {
                     Settled::Failed
                 };
                 let by = ctx.subject.address.clone();
-                json!(
-                    self.settle_step(arg("id")?, arg("path")?, outcome, by)
-                        .await?
-                )
+                let run = self.settle_step(arg("id")?, arg("path")?, outcome, by);
+                self.admin_run(&run.await?.id).await?
             }
             "cancelWorkflow" => {
                 self.cancel(arg("id")?).await?;

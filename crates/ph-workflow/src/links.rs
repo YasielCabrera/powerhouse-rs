@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(crate) const LINKS: &str = "workflow.links";
+const LINKS_PAGE: u32 = 1024;
 const TOKENS: &str = "workflow.links.tokens";
 /// Failures of called workflows still to be reported to their callers.
 pub(crate) const CALLBACKS: &str = "workflow.callbacks";
@@ -210,18 +211,26 @@ impl Services<'_> {
 }
 impl Engine {
     pub(crate) async fn links(&self, run: &str) -> Result<Vec<StoredLink>> {
-        self.store
-            .scan(LINKS, &format!("{run}/"), None, 1024)
-            .await?
-            .into_iter()
-            .map(|row| {
-                Ok(StoredLink {
+        let prefix = format!("{run}/");
+        let mut links: Vec<StoredLink> = vec![];
+        loop {
+            let after = links.last().map(|row| row.key.clone());
+            let page = self
+                .store
+                .scan(LINKS, &prefix, after.as_deref(), LINKS_PAGE)
+                .await?;
+            let last = page.len() < LINKS_PAGE as usize;
+            for row in page {
+                links.push(StoredLink {
                     link: serde_json::from_value(row.value)?,
                     key: row.key,
                     revision: row.revision,
-                })
-            })
-            .collect()
+                });
+            }
+            if last {
+                return Ok(links);
+            }
+        }
     }
     pub(crate) async fn link(&self, run: &str, waitpoint: &str) -> Result<Option<StoredLink>> {
         let key = format!("{run}/{waitpoint}");
@@ -288,7 +297,13 @@ impl Engine {
             if !self.contains_run(run).await? || row.link.expires_at.is_some_and(|at| at <= now) {
                 return Ok(Answer::Gone);
             }
-            let job = self.read(run).await?;
+            let mut job = self.head(run).await?;
+            let state = &job.entry.run;
+            let waits = state.waiting.as_ref();
+            if waits.is_some_and(|wait| wait.waitpoint_id != row.link.waitpoint) {
+                // Whether the step that sent this link succeeded.
+                job = self.read(run).await?;
+            }
             let state = &job.entry.run;
             if state.status.terminal() {
                 return Ok(Answer::Gone);
