@@ -16,6 +16,8 @@ pub struct ShellInfo {
     pub rpc: u32,
 }
 pub const MANIFEST: &str = "ph-shell.json";
+/// Raise it with each change that a site build expects of the shell.
+const SCHEMA: u32 = 2;
 const REQUIRED: &[&str] = &[
     MANIFEST,
     "connect.js",
@@ -63,6 +65,24 @@ impl Shell {
     }
     pub fn open(path: &Path, sha256: Option<&str>) -> Result<Self> {
         let (files, inventory) = archive::read(path, sha256)?;
+        let manifest = files
+            .get(MANIFEST)
+            .with_context(|| format!("missing Connect shell asset {MANIFEST}"))?;
+        let info: ShellInfo =
+            serde_json::from_slice(&manifest.bytes).context("invalid Connect shell manifest")?;
+        ensure!(
+            info.schema_version == SCHEMA,
+            "this Connect shell was compiled by another release. Build it again with ph-rs connect shell"
+        );
+        ensure!(
+            info.format == "ph-connect-shell"
+                && info.rpc == 4
+                && info.license == "AGPL-3.0-only"
+                && !info.version.is_empty()
+                && matches!(info.revision.len(), 40 | 64)
+                && info.revision.bytes().all(|b| b.is_ascii_hexdigit()),
+            "unsupported Connect shell"
+        );
         for name in REQUIRED {
             ensure!(
                 files.get(*name).is_some_and(|a| !a.bytes.is_empty()),
@@ -72,18 +92,6 @@ impl Shell {
         for name in files.keys() {
             ensure!(valid_file(name), "unexpected Connect shell input {name}");
         }
-        let info: ShellInfo = serde_json::from_slice(&files[MANIFEST].bytes)
-            .context("invalid Connect shell manifest")?;
-        ensure!(
-            info.format == "ph-connect-shell"
-                && info.schema_version == 1
-                && info.rpc == 4
-                && info.license == "AGPL-3.0-only"
-                && !info.version.is_empty()
-                && matches!(info.revision.len(), 40 | 64)
-                && info.revision.bytes().all(|b| b.is_ascii_hexdigit()),
-            "unsupported Connect shell"
-        );
         Ok(Self {
             info,
             inventory,

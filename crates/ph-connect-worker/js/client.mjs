@@ -72,7 +72,8 @@ export async function connect(
       sync: (method, ...args) => call("sync-op", method, ...args),
       admin: (method) => call("admin", method),
       query: (sql, params = []) => call("db-op", "query", sql, params),
-      packages: (specs) => request({ k: "register-packages", specs }),
+      packages: (specs, sources) =>
+        request({ k: "register-packages", specs, sources }),
       remove: (names) => request({ k: "unregister-packages", names }),
       identity: (user) => transport.post({ k: "identity", user }),
     };

@@ -49,7 +49,7 @@ writeFileSync(
   JSON.stringify(
     {
       format: "ph-connect-shell",
-      schemaVersion: 1,
+      schemaVersion: 2,
       version: info.version,
       revision,
       license: info.license,
