@@ -365,6 +365,17 @@ The server refuses these subgraphs, and the error names the subgraph and the typ
 - The schema defines one of these types itself. It may repeat a scalar.
 - The package has a resolver for a field of one of these types. Use `extend type` to add a field.
 
+#### GraphQL federation
+
+An external federation gateway is not supported. Each subgraph answers `_service` with its schema, but the server has no `_entities` field, so a gateway cannot resolve an entity.
+
+For this reason, a package with a subgraph that declares `schema.entity(...)` is refused:
+
+- `ph-rs package import` stops, and the error names the subgraph and its entities. It checks each exported class. A server checks a subgraph that a factory or a plugin makes when it loads the package.
+- A server that already has such a package starts without this subgraph. The log and `omittedSubgraphs` in `/operations` have the reason.
+
+Remove `schema.entity(...)` and use a normal type with a query field. A schema in the GraphQL language can still have a `@key` directive. The server keeps the directive in the text of `_service` and does nothing else with it.
+
 ### Write a processor
 
 A processor receives the committed operations that match its filter. The host runs the exported factory for each drive, and each processor that it returns keeps its own position. Package code is trusted, so a processor reads every document, whatever the access policy is. Do not show its data to callers without a check of your own. The [delivery tests](../crates/ph-extensions/tests/delivery.rs) show the rules below.

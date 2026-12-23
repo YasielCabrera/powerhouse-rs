@@ -543,6 +543,7 @@ async function initialize(req) {
     } else graph = component;
     if (!graph?.name || !graph.resolvers || !(graph.typeDefs ?? graph.sdl))
       throw new Error("Expected a named subgraph, typeDefs and resolvers");
+    refuseEntities(graph.constructor);
     await graph.onSetup?.();
     return { ...describeGraph(graph, entry), http: httpInventory() };
   }

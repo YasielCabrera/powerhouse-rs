@@ -121,6 +121,25 @@ try {
     );
   }
   assert.ok(built.external.includes("document-model"));
+  if (!standalone) {
+    await copyFile(
+      "crates/ph-extensions/tests/fixtures/entities.ts",
+      join(source, "entities.ts"),
+    );
+    await assert.rejects(
+      exec(
+        "import",
+        "./entities.ts",
+        "entities",
+        "--no-models",
+        "--subgraph",
+        "Builders",
+      ),
+      /schema\.entity\(\.\.\.\): Builder\. This host does not support entities/,
+    );
+    const plain = ["--no-models", "--subgraph", "Plain"];
+    await exec("import", "./entities.ts", "plain", ...plain);
+  }
   await assert.rejects(
     exec("import", "@sample/studio", "bundle"),
     /already exists/,
