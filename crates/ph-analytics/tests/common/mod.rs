@@ -10,7 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 
 pub fn analytics(store: Arc<dyn Store>) -> Result<Analytics> {
@@ -190,17 +190,25 @@ pub async fn one_state(store: Arc<dyn Store>) -> Result<()> {
     };
     move_one(0).await?;
     let done = AtomicBool::new(false);
+    let writes = AtomicUsize::new(0);
     let write = async {
-        let mut n = 1;
         while !done.load(SeqCst) {
-            move_one(n).await?;
-            n += 1;
+            move_one(writes.load(SeqCst) + 1).await?;
+            writes.fetch_add(1, SeqCst);
         }
-        Ok(n)
+        Ok(())
     };
     let read = async {
         let result = async {
-            for _ in 0..30 {
+            let started = std::time::Instant::now();
+            let mut reads = 0;
+            // With one connection, a commit waits for a query at each of its steps.
+            while reads < 30 || writes.load(SeqCst) < 4 {
+                reads += 1;
+                ensure!(
+                    started.elapsed().as_secs() < 120,
+                    "nobody wrote during the queries"
+                );
                 let periods = reader.local_series(&count).await?;
                 assert_eq!(periods[0].rows[0].sum, 0.);
                 tokio::task::yield_now().await;
@@ -211,7 +219,6 @@ pub async fn one_state(store: Arc<dyn Store>) -> Result<()> {
         done.store(true, SeqCst);
         result
     };
-    let (writes, _) = tokio::try_join!(write, read)?;
-    ensure!(writes > 5, "nobody wrote during the queries: {writes}");
+    tokio::try_join!(write, read)?;
     Ok(())
 }
