@@ -180,6 +180,11 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
             let bytes = std::fs::read(field("path")?)?;
             Ok(json!(c.import_bytes(&bytes).await?.document.header.id))
         }
+        "export" => {
+            let bytes = c.export(&key()?).await?.encode()?;
+            std::fs::write(field("path")?, bytes)?;
+            Ok(Value::Null)
+        }
         "delete" => Ok(json!(c.delete(&key()?, Propagation::Orphan).await?)),
         "purge" => {
             r.purge(field("id")?).await?;
