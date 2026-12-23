@@ -269,8 +269,14 @@ const rustSite = () =>
 
 async function moves() {
   const shared = node("drive", "create", "Team").header.id;
-  const plan = node("create", "lab/sprint", "Plan", "--drive", shared).header
-    .id;
+  const plan = node(
+    "document",
+    "create",
+    "lab/sprint",
+    "Plan",
+    "--drive",
+    shared,
+  ).header.id;
   hub = await start(0);
   await openEarlier();
   await browse("moved");
@@ -403,7 +409,7 @@ async function moves() {
   );
   await context.close();
   await stop();
-  const sent = node("history", plan);
+  const sent = node("document", "history", plan);
   const task = sent
     .map((row) => row.operation ?? row)
     .find((op) => JSON.stringify(op.action.input).includes("Unsent task"));

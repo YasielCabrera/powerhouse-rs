@@ -704,8 +704,8 @@ impl Config {
    "authorization": {{"policy": "{policy}", "admins": ["<account.address>"]}}
    Or set the variables PH_SWITCHBOARD_AUTH_POLICY={policy} and ADMINS=<account.address>.
 3. Start the server. Then get a token, which is valid for one hour:
-   ph-rs --data-dir "{folder}" token --seconds 3600{audience}
-4. Send the value of "token" in the Authorization header of a POST request to {prefix}/graphql. This starts a workflow:
+   ph-rs --data-dir "{folder}" access-token --expiry 1h{audience}
+4. Send Bearer and the token in the Authorization header of a POST request to {prefix}/graphql. This starts a workflow:
    mutation {{ workflowRuntime {{ fire(workflowId: "{flow}") {{ status error }} }} }}{memory}"#
         )
     }

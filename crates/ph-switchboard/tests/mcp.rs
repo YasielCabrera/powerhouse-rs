@@ -161,19 +161,19 @@ async fn every_refusal_is_a_json_rpc_error() -> Result<()> {
             named(post(&server, &list())),
             401,
             "UNAUTHENTICATED",
-            "ph-rs token",
+            "ph-rs access-token",
         ),
         (
             named(post(&server, &list())).header("authorization", unknown),
             401,
             "UNAUTHENTICATED",
-            "ph-rs token",
+            "ph-rs access-token",
         ),
         (
             named(post(&server, &list())).header("authorization", "Basic abc"),
             401,
             "UNAUTHENTICATED",
-            "ph-rs token",
+            "ph-rs access-token",
         ),
         (
             named(post(&server, &list())).header("origin", "https://evil.example"),

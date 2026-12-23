@@ -2,11 +2,11 @@
 
 There are three ways to ship a desktop app. Choose one by what the app contains:
 
-- **A product that uses Connect:** use [`ph-rs build --tauri`](#keep-the-powerhouse-shell). It builds the project around the published Powerhouse shell. It is the only route with a sign-in page, a tray and updates.
+- **A product that uses Connect:** use [`ph-rs run HOST build --tauri`](#keep-the-powerhouse-shell). It builds the project around the published Powerhouse shell. It is the only route with a sign-in page, a tray and updates.
 - **An app written in Rust:** use the native workspace, `ph-desktop`, with your own models, editors or window, and [`ph-rs bundle`](#package-an-application). It needs no web engine for native editors.
-- **Development and small internal apps:** use [`ph-window`](#open-connect-in-a-desktop-window), through `ph-rs dev` or `ph-rs build` without `--tauri`. It shows a Connect site in a plain window.
+- **Development and small internal apps:** use [`ph-window`](#open-connect-in-a-desktop-window), through `ph-rs dev` or `ph-rs run HOST build` without `--tauri`. It shows a Connect site in a plain window.
 
-| Feature | `ph-rs build --tauri` | `ph-rs build`, `ph-window` | `ph-desktop` and `ph-rs bundle` |
+| Feature | `ph-rs run HOST build --tauri` | `ph-rs run HOST build`, `ph-window` | `ph-desktop` and `ph-rs bundle` |
 | --- | --- | --- | --- |
 | Recommended for | Products that use Connect | Development and small internal apps | Apps written in Rust |
 | User interface | Connect | Connect | Rust widgets, and React editors if you add them |
@@ -58,7 +58,7 @@ For a single local board use `cargo run --locked -p ph-tracker -- --demo` in an 
 | An independent application using its own UI toolkit | A Tokio runtime, client calls, subscriptions and orderly shutdown | [Application guide](applications.md#use-an-embedded-or-remote-reactor) |
 | The same application in a browser | A Yew or React editor and a Connect configuration | [Connect guide](connect.md) |
 
-Use `ph-rs new ../notes` to start a model and editor, or `ph-rs new --template tracker ../planner` for a full application. Both projects depend on the selected SDK checkout. Keep the checkout available to Cargo and pin the application and SDK revisions together.
+Use `ph-rs init ../notes` to start a model and editor, or `ph-rs init --template tracker ../planner` for a full application. Both projects depend on the selected SDK checkout. Keep the checkout available to Cargo and pin the application and SDK revisions together.
 
 `Desktop::model` registers a native code-first model. `Desktop::editor` accepts a factory. Implement `Editor::document_type` and `Editor::show`. Read `ctx.document` and submit edits through `ctx.dispatch_input`. Keep the revision that the user began editing so a remote change can trigger a choice to keep the draft or reload the document.
 
@@ -131,10 +131,10 @@ For an existing desktop host use a [portable host export](operations.md#run-a-ho
 ```sh
 ph-rs dev desktop.json --app examples/field-notes --user-data target/dev --check
 ph-rs dev desktop.json --app examples/field-notes --user-data target/dev --port 6411
-ph-rs build desktop.json --app examples/field-notes --locked -o target/desktop-install
+ph-rs run desktop.json build --app examples/field-notes --locked -o target/desktop-install
 ```
 
-The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. `fileAssociations` gives the installed app [its documents](#open-documents-from-the-file-manager). This native window has no sign-in gate, update feed or tray icon, and the build refuses a project that asks for one. Use [Connect's in-app sign-in](#open-a-page-in-the-system-browser) here. For the other features, [`ph-rs build --tauri`](#keep-the-powerhouse-shell) is the only route.
+The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. `fileAssociations` gives the installed app [its documents](#open-documents-from-the-file-manager). This native window has no sign-in gate, update feed or tray icon, and the build refuses a project that asks for one. Use [Connect's in-app sign-in](#open-a-page-in-the-system-browser) here. For the other features, [`ph-rs run HOST build --tauri`](#keep-the-powerhouse-shell) is the only route.
 
 To package a previously built site independently, run the following command after installing the packager. A `--window FILE` contains the window object alone. `--services FILE` includes a local service. Supply package manifests explicitly with `--package` for the server. The launcher assigns per-user storage and rejects external file paths in the distributed service configuration. Review all public assets, extension settings and service inputs for sensitive values before distribution.
 
@@ -172,7 +172,7 @@ On Linux the dialog needs a desktop portal or `zenity`. Without them the app sav
 
 A TypeScript desktop project may already rely on `app.json` features such as the sign-in page, loading artwork, file associations or signed updates. Add `--tauri` to build that project around the published `ph-desktop-shell` crate. The shell keeps its own windows and sign-in. Rust Switchboard and the Rust browser worker replace the Node services behind it.
 
-| | `ph-rs build` | `ph-rs build --tauri` |
+| | `ph-rs run HOST build` | `ph-rs run HOST build --tauri` |
 | --- | --- | --- |
 | Window | `ph-window`, built in this repository | The published Tauri shell |
 | Node in the installer | Only with `--node-runtime` | Always. The shell starts its services through a Node sidecar, and sign-in uses Powerhouse's local-key helper |
@@ -181,7 +181,7 @@ A TypeScript desktop project may already rely on `app.json` features such as the
 
 ```sh
 npm ci --ignore-scripts
-ph-rs build desktop.json --project ../my-project --app examples/field-notes \
+ph-rs run desktop.json build --project ../my-project --app examples/field-notes \
   --tauri --port 6420 --locked -o target/shell-install
 ```
 
@@ -237,7 +237,7 @@ Do not publish a Rust build on the update feed of a TypeScript app until its use
      import-desktop "$HOME/Library/Application Support/org.example.app"
    ```
 
-   For an app from `ph-rs build` without `--tauri`, the command also has `--window`.
+   For an app from `ph-rs run HOST build` without `--tauri`, the command also has `--window`.
 
 3. Start the app again.
 
@@ -253,7 +253,7 @@ The documents of the browser side of the app are in a second store. The app offe
 
 ## Start, log and error message
 
-`ph-window`, `ph-desktop`, the tracker and a project from `ph-rs new` start through one helper, [`ph_desktop::start`](../crates/ph-desktop/src/start.rs). An app that calls `start::run` and `Desktop::run_window` gets the same behavior:
+`ph-window`, `ph-desktop`, the tracker and a project from `ph-rs init` start through one helper, [`ph_desktop::start`](../crates/ph-desktop/src/start.rs). An app that calls `start::run` and `Desktop::run_window` gets the same behavior:
 
 - **One window for each profile.** A second start brings the open window to the front, also when it is minimized, and ends with success. A system can refuse the focus: Wayland always does, and macOS does it for a program that the person did not start from the Finder or the Dock. The app then restores the window and asks for attention in the dock or the taskbar. If the first window still starts, the second start waits for it. If the first window closes, the second start waits until its documents are written, and opens the profile. A window that does not answer for 60 seconds is an error. An app with `--memory` has no profile, so it can run many times.
 - **A log file** in the profile, `logs/desktop.log`. A file of 1 MiB becomes `desktop.1.log`, and the app keeps three earlier files. The log has the start and the warnings of the app and its local services.
@@ -266,7 +266,7 @@ A person can send the log to the publisher. It contains no console output of pac
 
 An installed app can open `.phd` and `.phdm` files. Declare them, because no app does it by default. Three places have the same format as `fileAssociations` in `app.json`:
 
-- **`ph-rs build`:** `fileAssociations` in `app.json`, or in the shell settings of the host profile.
+- **`ph-rs run HOST build`:** `fileAssociations` in `app.json`, or in the shell settings of the host profile.
 - **`ph-rs bundle`:** `--file-associations FILE` with the list alone.
 - **A project of your own:** `fileAssociations` in `[package.metadata.powerhouse.desktop]`:
 
@@ -281,7 +281,7 @@ A document that opens the app waits until the window is ready. When the app is a
 
 The app refuses each other type of file, a folder and a file of more than 64 MiB, and shows the reason in the window.
 
-These apps have no update feed and no tray icon. `ph-rs build --tauri` is the only route for both. Otherwise, people install each new version themselves.
+These apps have no update feed and no tray icon. `ph-rs run HOST build --tauri` is the only route for both. Otherwise, people install each new version themselves.
 
 ## Platform requirements
 

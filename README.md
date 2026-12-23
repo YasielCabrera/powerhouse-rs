@@ -39,14 +39,14 @@ query Release {
 ```sh
 cargo build --locked -p ph-cli
 export PATH="$PWD/target/debug:$PATH"
-ph-rs new ../team-notes
+ph-rs init ../team-notes
 cd ../team-notes
 cargo test --all-features
 cargo run -- "First draft"
 ph-rs run desktop
 ```
 
-Add to the project later with `ph-rs generate model`, `editor`, `subgraph` or `processor`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `ph-rs run switchboard` in that project to serve the same model, or `ph-rs run connect` for the browser app. For a full board editor, search index and server, start with `ph-rs new --template tracker ../team-planner` instead.
+Add to the project later with `ph-rs generate document-model`, `editor`, `subgraph` or `processor`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `ph-rs run switchboard` in that project to serve the same model, or `ph-rs run connect` for the browser app. For a full board editor, search index and server, start with `ph-rs init --template tracker ../team-planner` instead.
 
 ## Choose an integration
 
@@ -100,7 +100,7 @@ An app that you make with this SDK contains AGPL-3.0-only code in these parts:
 
 | Part | AGPL-3.0-only code in it |
 | --- | --- |
-| Files that `ph-rs new` and `ph-rs generate` write | The templates and the tracker example of this repository. They have no separate license |
+| Files that `ph-rs init` and `ph-rs generate` write | The templates and the tracker example of this repository. They have no separate license |
 | Desktop app, server and other native programs | The `ph-*` crates that they link |
 | Wasm model or web editor, and the package of `ph-rs package export-npm` | `ph-model` or `ph-web`, and the JavaScript adapter |
 | Connect ZIP | The Connect UI and other TypeScript packages of Powerhouse, and the Rust worker |

@@ -98,15 +98,12 @@ try {
   });
   let page;
   const login = JSON.parse(
-    await ph(
-      ["identity", "login", "--no-browser", "--renown", renownUrl],
-      (text) => {
-        const line = /^ *(http:\S+)$/m.exec(text);
-        if (page || !line) return;
-        page = line[1];
-        void approve(page);
-      },
-    ),
+    await ph(["login", "--no-browser", "--renown-url", renownUrl], (text) => {
+      const line = /^ *(http:\S+)$/m.exec(text);
+      if (page || !line) return;
+      page = line[1];
+      void approve(page);
+    }),
   );
   assert.equal(login.mode, "wallet");
   assert.equal(login.account.address.toLowerCase(), address.toLowerCase());
@@ -125,7 +122,7 @@ try {
   };
   assert.equal(shape(page), shape(expected));
 
-  const raw = (await ph(["token", "--raw", "--expiry", "1h"])).trimEnd();
+  const raw = (await ph(["access-token", "--expiry", "1h"])).trimEnd();
   const accepted = async () => {
     const result = await auth.verifyBearer(`Bearer ${raw}`);
     return !(result instanceof Response) && result.user?.address;
@@ -141,7 +138,7 @@ try {
     join(folder, "credential.json"),
     JSON.stringify(stored.user.credential),
   );
-  await ph(["identity", "logout"]);
+  await ph(["logout"]);
   const bound = JSON.parse(await ph(["identity", "bind", "credential.json"]));
   assert.equal(bound.mode, "wallet");
   console.log(

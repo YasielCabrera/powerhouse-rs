@@ -177,7 +177,8 @@ try {
   const report = await ph("new", "import-server", "--from", folder);
   assert.equal(report.documents, 4);
   assert.equal(report.skipped.length, 4);
-  const get = async (id) => (await ph("new", "get", id)).state.global;
+  const get = async (id) =>
+    (await ph("new", "document", "get", id)).state.global;
   const expected = JSON.parse(
     JSON.stringify([
       original.states[original.first],
@@ -203,15 +204,28 @@ try {
   ]);
   for (const id of [copy.drive.to, second])
     assert.deepEqual(
-      (await ph("new", "get", id)).state.auth.grants,
+      (await ph("new", "document", "get", id)).state.auth.grants,
       protect.input.grants,
     );
-  assert.equal((await ph("new", "get", first)).state.auth.version, 0);
+  assert.equal(
+    (await ph("new", "document", "get", first)).state.auth.version,
+    0,
+  );
   // The guide gives the address of the original to the copy in this way.
   const address = JSON.stringify({ slug: "outside" });
-  await ph("new", "apply", loose, "SET_SLUG", address);
-  assert.equal((await ph("new", "get", loose)).header.slug, "outside");
-  const history = await ph("new", "history", first, "--scope", "document");
+  await ph("new", "document", "apply", loose, "SET_SLUG", address);
+  assert.equal(
+    (await ph("new", "document", "get", loose)).header.slug,
+    "outside",
+  );
+  const history = await ph(
+    "new",
+    "document",
+    "history",
+    first,
+    "--scope",
+    "document",
+  );
   const link = history
     .map((row) => (row.operation ?? row).action)
     .find(({ type }) => type === "ADD_RELATIONSHIP");
@@ -248,14 +262,17 @@ try {
   assert.match(letter.error, /base-reducer 3 and legacy signatures/);
   assert.match(letter.error, supported);
   assert.match(letter.error, nextStep);
-  assert.equal((await ph("peer", "get", current)).header.id, current);
+  assert.equal(
+    (await ph("peer", "document", "get", current)).header.id,
+    current,
+  );
 
   const file = join(root, "held.phd");
   const document = await hub.read.get(held);
   const { results } = await hub.read.getOperations(held);
   const operations = Object.groupBy(results, ({ action }) => action.scope);
   writeFileSync(file, await createZip({ ...document, operations }));
-  await assert.rejects(ph("peer", "import", file), (error) => {
+  await assert.rejects(ph("peer", "document", "import", file), (error) => {
     assert.match(error.message, /base-reducer 2 and legacy signatures/);
     assert.match(error.message, supported);
     assert.match(error.message, nextStep);

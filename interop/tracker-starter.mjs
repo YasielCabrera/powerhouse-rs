@@ -23,7 +23,7 @@ const run = (app, ...args) => ["run", app, "--project", project, ...args];
 let proc, closed;
 try {
   if (!process.env.PH_STARTER_BUILT) {
-    execFileSync(exe("ph-rs"), ["new", "--template", "tracker", project], {
+    execFileSync(exe("ph-rs"), ["init", "--template", "tracker", project], {
       stdio: "inherit",
     });
     cargo("test", "--all-features");

@@ -171,11 +171,24 @@ async function syncJourney() {
     }),
   );
   const drive = ph("drive", "create", "Trip planning").header.id;
-  const files = ph("create", "lab/files", "Sample files", "--drive", drive)
-    .header.id;
-  const id = ph("create", "lab/sprint", "Field notes", "--drive", drive).header
-    .id;
-  const apply = (op, input) => ph("apply", id, op, JSON.stringify(input));
+  const files = ph(
+    "document",
+    "create",
+    "lab/files",
+    "Sample files",
+    "--drive",
+    drive,
+  ).header.id;
+  const id = ph(
+    "document",
+    "create",
+    "lab/sprint",
+    "Field notes",
+    "--drive",
+    drive,
+  ).header.id;
+  const apply = (op, input) =>
+    ph("document", "apply", id, op, JSON.stringify(input));
   apply("SET_GOAL", { goal: "Make the most of an afternoon in Kyoto." });
   for (const [i, title] of [
     "Pick up rail passes",
@@ -607,7 +620,8 @@ try {
       stop,
       checkTools: process.argv.includes("--discover"),
       checkProcessor: !!combined,
-      importFile: (path) => cli(join(temp, "import"), "import", path),
+      importFile: (path) =>
+        cli(join(temp, "import"), "document", "import", path),
     });
   } else {
     await syncJourney();

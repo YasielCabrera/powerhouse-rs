@@ -54,7 +54,7 @@ impl Server {
     fn start(folder: &Path, settings: Value) -> Self {
         fs::write(folder.join("server.json"), settings.to_string()).unwrap();
         let args = ["--switchboard-config", "server.json", "--data-dir", "data"];
-        let args = [&args[..], &["serve", "--port", "0"]].concat();
+        let args = [&args[..], &["switchboard", "--port", "0"]].concat();
         let mut child = command(folder, &args)
             .stdout(Stdio::piped())
             .spawn()
@@ -72,9 +72,11 @@ impl Server {
         }
     }
     fn token(folder: &Path) -> String {
-        let args = ["--data-dir", "data", "token", "--seconds", "3600"];
-        let token = json(&mut command(folder, &args));
-        token["token"].as_str().unwrap().to_owned()
+        let args = ["--data-dir", "data", "identity", "token", "--expiry", "1h"];
+        let output = command(folder, &args).output().unwrap();
+        assert!(output.status.success());
+        let token = String::from_utf8(output.stdout).unwrap();
+        format!("Bearer {}", token.trim_end())
     }
 }
 
@@ -113,11 +115,14 @@ fn a_command_without_the_store_names_its_owner_and_the_url() {
     let server = Server::start(folder, open());
     let owner = format!("Process {}", server.child.id());
 
-    let listed = command(folder, &["--data-dir", "data", "list"]).output();
+    let listed = command(folder, &["--data-dir", "data", "document", "list"]).output();
     let text = error(&listed.unwrap());
     assert!(text.contains(&owner) && text.contains("--url"), "{text}");
     // A server cannot do these.
-    for line in [&["duplicate", "x", "y"][..], &["list", "--deleted"]] {
+    for line in [
+        &["document", "duplicate", "x", "y"][..],
+        &["document", "list", "--deleted"],
+    ] {
         let args = [&["--data-dir", "data"], line].concat();
         let text = error(&command(folder, &args).output().unwrap());
         assert!(text.contains(&owner) && text.contains("Stop"), "{text}");
@@ -131,7 +136,7 @@ fn the_server_accepts_a_token_made_while_it_runs() {
     let server = Server::start(folder, private(folder));
     let token = Server::token(folder);
     let list = |args: &[&str], value: &str| {
-        let args = [&["list", "--url", &server.url], args].concat();
+        let args = [&["document", "list", "--url", &server.url], args].concat();
         command(folder, &args).env(TOKEN, value).output().unwrap()
     };
     let named = ["--token-env", TOKEN];
@@ -189,7 +194,14 @@ fn document_commands_change_a_running_server() {
         let drive = id(&drive);
         let plans = call(&["drive", "mkdir", &drive, "Plans"]);
         let plans = plans["id"].as_str().unwrap();
-        let create = ["create", "lab/sprint", "Winter", "--drive", &drive];
+        let create = [
+            "document",
+            "create",
+            "lab/sprint",
+            "Winter",
+            "--drive",
+            &drive,
+        ];
         let sprint = call(&[&create[..], &["--folder", plans]].concat());
         assert_eq!(sprint["header"]["name"], "Winter");
         let sprint = id(&sprint);
@@ -203,25 +215,37 @@ fn document_commands_change_a_running_server() {
         let renamed = call(&["drive", "rename", &drive, &sprint, "Spring"]);
         assert_eq!(renamed["name"], "Spring");
 
-        let applied = call(&["apply", &sprint, "SET_NAME", r#"{"name":"Summer"}"#]);
+        let applied = call(&[
+            "document",
+            "apply",
+            &sprint,
+            "SET_NAME",
+            r#"{"name":"Summer"}"#,
+        ]);
         assert_eq!(applied["header"]["name"], "Summer");
         assert_eq!(
-            call(&["rename", &sprint, "Autumn"])["header"]["name"],
+            call(&["document", "rename", &sprint, "Autumn"])["header"]["name"],
             "Autumn"
         );
-        let got = call(&["get", &sprint]);
+        let got = call(&["document", "get", &sprint]);
         assert_eq!(got["header"]["name"], "Autumn");
         assert!(got["state"]["global"].is_object());
-        let goal = call(&["apply", &sprint, "SET_GOAL", r#"{"goal":"Ship"}"#]);
+        let goal = call(&[
+            "document",
+            "apply",
+            &sprint,
+            "SET_GOAL",
+            r#"{"goal":"Ship"}"#,
+        ]);
         assert_eq!(goal["state"]["global"]["goal"], "Ship");
-        let undone = call(&["undo", &sprint]);
+        let undone = call(&["document", "undo", &sprint]);
         assert_eq!(undone["state"]["global"]["goal"], "");
-        let redone = call(&["redo", &sprint]);
+        let redone = call(&["document", "redo", &sprint]);
         assert_eq!(redone["state"]["global"]["goal"], "Ship");
         let version = redone["state"]["document"]["version"].to_string();
-        let same = call(&["upgrade", &sprint, &version]);
+        let same = call(&["document", "upgrade", &sprint, &version]);
         assert_eq!(same["header"]["revision"], redone["header"]["revision"]);
-        let history = call(&["history", &sprint]);
+        let history = call(&["document", "history", &sprint]);
         let names = history
             .as_array()
             .unwrap()
@@ -229,10 +253,10 @@ fn document_commands_change_a_running_server() {
             .filter(|o| o["action"]["type"] == "SET_NAME");
         assert!(names.count() >= 4, "{history}");
 
-        let child = call(&["list", "--parent", &drive]);
+        let child = call(&["document", "list", "--parent", &drive]);
         assert_eq!(child[0]["id"], sprint);
         assert_eq!(child[0]["documentType"], "lab/sprint");
-        let all = call(&["list"]);
+        let all = call(&["document", "list"]);
         let all = all.as_array().unwrap().iter().map(|header| &header["id"]);
         let all: Vec<_> = all.collect();
         assert!(all.len() == 2 && all.contains(&&json!(sprint)), "{all:?}");
@@ -241,8 +265,14 @@ fn document_commands_change_a_running_server() {
             json!({"removed":1})
         );
         assert_eq!(call(&["drive", "add", &drive, &sprint])["name"], "Autumn");
-        assert_eq!(call(&["delete", &sprint]), json!({"deleted":true}));
-        assert_eq!(call(&["list", "--model", "lab/sprint"]), json!([]));
+        assert_eq!(
+            call(&["document", "delete", &sprint]),
+            json!({"deleted":true})
+        );
+        assert_eq!(
+            call(&["document", "list", "--model", "lab/sprint"]),
+            json!([])
+        );
         assert!(!elsewhere.path().join(".powerhouse").exists());
     }
 }
@@ -254,19 +284,22 @@ fn options_of_the_local_store_do_not_reach_a_server() {
     let url = "http://127.0.0.1:1";
     for (line, option) in [
         (
-            &["create", "lab/sprint", "x", "--protected"][..],
+            &["document", "create", "lab/sprint", "x", "--protected"][..],
             "--protected",
         ),
         (
-            &["create", "lab/sprint", "x", "--version", "1"],
+            &["document", "create", "lab/sprint", "x", "--version", "1"],
             "--version",
         ),
-        (&["list", "--deleted"], "--deleted"),
-        (&["apply", "x", "Y", "--group"], "--group"),
-        (&["history", "x", "--effective"], "--effective"),
-        (&["delete", "x", "--cascade-files"], "--cascade-files"),
-        (&["delete", "x", "--keep-slug"], "--keep-slug"),
-        (&["delete", "x", "--branch", "draft"], "main"),
+        (&["document", "list", "--deleted"], "--deleted"),
+        (&["document", "apply", "x", "Y", "--group"], "--group"),
+        (&["document", "history", "x", "--effective"], "--effective"),
+        (
+            &["document", "delete", "x", "--cascade-files"],
+            "--cascade-files",
+        ),
+        (&["document", "delete", "x", "--keep-slug"], "--keep-slug"),
+        (&["document", "delete", "x", "--branch", "draft"], "main"),
         (&["drive", "copy", "x", "y"], "drive copy"),
         (
             &["drive", "remove", "x", "y", "--delete-files"],
@@ -331,7 +364,7 @@ fn a_token_goes_only_to_the_address_of_the_caller() {
         assert!(!text.contains(secret), "{text}");
         text
     };
-    for args in [&["list"][..], &["mcp"]] {
+    for args in [&["document", "list"][..], &["mcp"]] {
         for url in [
             "http://example.org",
             "http://192.0.2.1:4001",
@@ -466,7 +499,14 @@ fn an_agent_over_stdio_uses_the_documents_of_a_running_server() {
     // The end of the input ends the bridge, and the server continues.
     drop(agent.child.stdin.take());
     assert!(agent.child.wait().unwrap().success());
-    let list = ["list", "--url", &server.url, "--token-env", TOKEN];
+    let list = [
+        "document",
+        "list",
+        "--url",
+        &server.url,
+        "--token-env",
+        TOKEN,
+    ];
     let list = json(command(folder, &list).env(TOKEN, &token));
     assert_eq!(list[0]["id"], id);
 }

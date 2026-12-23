@@ -48,19 +48,20 @@ async function until(check, message) {
 }
 let server, done, browser, page;
 try {
-  ph("new", project);
-  ph("generate", "model", "task", "--project", project);
+  ph("init", project);
+  ph("generate", "document-model", "task", "--project", project);
   // Two more components use the rest of what the page offers: an editor with
   // attached files and a drive app. The last one uses nothing of it.
   const add = (kind, name, source, ...args) => {
     ph("generate", kind, name, "--project", project, ...args);
-    const directory = kind === "model" ? "src/models" : "web/src/editors";
+    const directory =
+      kind === "document-model" ? "src/models" : "web/src/editors";
     copyFileSync(
       join(import.meta.dirname, "web", source),
       join(project, directory, name + ".rs"),
     );
   };
-  add("model", "files", "model.rs");
+  add("document-model", "files", "model.rs");
   add("web-editor", "files", "files.rs", "--model", "files");
   add("web-editor", "home", "home.rs", "--model", "note");
   add("web-editor", "task", "plain.rs", "--model", "task");
@@ -109,12 +110,14 @@ try {
   const seed = (...args) => ph("--config", config, ...args);
   const drive = seed("drive", "create", "Notebook").header.id;
   const create = (name, type = "note") =>
-    seed("create", "team-notes/" + type, name, "--drive", drive).header.id;
+    seed("document", "create", "team-notes/" + type, name, "--drive", drive)
+      .header.id;
   const id = create("Launch checklist");
   create("Meeting agenda");
   create("Flight papers", "files");
   create("Fuel order", "task");
   seed(
+    "document",
     "apply",
     id,
     "SET_TEXT",

@@ -333,7 +333,7 @@ fn select(root: &Path, requested: Option<&str>) -> Result<String> {
     match (requested, models.as_slice()) {
         (Some(name), _) if models.contains(&name) => Ok(name),
         (None, [only]) => Ok(only.clone()),
-        (_, []) => bail!("add a model first with `ph-rs generate model NAME`"),
+        (_, []) => bail!("add a model first with `ph-rs generate document-model NAME`"),
         _ => bail!("choose --model from {}", models.join(", ")),
     }
 }

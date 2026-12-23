@@ -79,7 +79,7 @@ try {
   const app = ["--switchboard-config", settings, "--data-dir", database];
   assert.deepEqual(
     inOrder(
-      (await ph(...app, "history", original.id)).map(
+      (await ph(...app, "document", "history", original.id)).map(
         (row) => row.operation ?? row,
       ),
     ),

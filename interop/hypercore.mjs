@@ -84,14 +84,23 @@ try {
     imported: true,
   });
   await assert.rejects(ph("hypercore", "import", old), /empty/);
-  const doc = await ph("get", id);
+  const doc = await ph("document", "get", id);
   assert.deepEqual(doc.state.global, expected.state.global);
-  await ph("apply", id, "SET_GOAL", JSON.stringify({ goal: "Ship" }));
-  const restart = await ph("get", id);
+  await ph(
+    "document",
+    "apply",
+    id,
+    "SET_GOAL",
+    JSON.stringify({ goal: "Ship" }),
+  );
+  const restart = await ph("document", "get", id);
   assert.equal(restart.state.global.goal, "Ship");
   assert.equal((await ph("doctor")).verifiedDocuments, 1);
   await open(next, async (store) => {
-    await assert.rejects(ph("list"), /--url[^]*has the Hypercore store/);
+    await assert.rejects(
+      ph("document", "list"),
+      /--url[^]*has the Hypercore store/,
+    );
     const rows = (await store.getSinceId(-1, { limit: 100 })).results;
     assert.equal(rows.length, ops.length + 1);
     assert.deepEqual(
@@ -117,7 +126,10 @@ try {
     (await exec("hypercore", "import", next)).operations,
     ops.length + 1,
   );
-  assert.deepEqual((await exec("get", id)).state.global, restart.state.global);
+  assert.deepEqual(
+    (await exec("document", "get", id)).state.global,
+    restart.state.global,
+  );
   console.log(
     "PASS  Hypercore • TS → Rust → TS operation store, hash rejection, restart, scoped reads and SQLite import",
   );

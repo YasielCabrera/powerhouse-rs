@@ -350,7 +350,7 @@ impl Server {
         let config = ph_switchboard::Config::load(&project.path(settings))?;
         config.node.credentials()?.grant(&claims, None)?;
         let mut child = project
-            .command(&["serve", "--switchboard-config", settings])
+            .command(&["switchboard", "--switchboard-config", settings])
             .stdout(Stdio::piped())
             .spawn()?;
         let mut output = BufReader::new(child.stdout.take().context("stdout")?);

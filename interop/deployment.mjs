@@ -44,16 +44,15 @@ if (s3) {
 }
 const file = (name) => join(dir, name);
 const pass = randomBytes(24).toString("hex") + "\n";
-const run = (program, args, input) =>
-  JSON.parse(
-    execFileSync(join(binaries, program), args, {
-      cwd: dir,
-      env,
-      input,
-      timeout: 30000,
-      stdio: ["pipe", "pipe", "pipe"],
-    }).toString(),
-  );
+const text = (program, args, input) =>
+  execFileSync(join(binaries, program), args, {
+    cwd: dir,
+    env,
+    input,
+    timeout: 30000,
+    stdio: ["pipe", "pipe", "pipe"],
+  }).toString();
+const run = (...args) => JSON.parse(text(...args));
 const ph = (profile, ...args) =>
   run(
     "ph-rs",
@@ -62,6 +61,10 @@ const ph = (profile, ...args) =>
   );
 const client = (...args) => ph("client", ...args);
 const server = (...args) => ph("server", ...args);
+const bearer = (audience) => {
+  const args = ["access-token", "--expiry", "60s", "--audience", audience];
+  return text("ph-rs", ["--data-dir", file("client"), ...args]).trimEnd();
+};
 const config = file("switchboard.json");
 const start = async () => {
   const child = spawn(join(binaries, "ph-switchboard"), ["--config", config], {
@@ -116,7 +119,14 @@ try {
   } = server("drive", "create", "Workspace");
   const {
     header: { id },
-  } = server("create", "lab/sprint", "Private plan", "--drive", drive);
+  } = server(
+    "document",
+    "create",
+    "lab/sprint",
+    "Private plan",
+    "--drive",
+    drive,
+  );
   const settings = {
     node: {
       dataDir: "server",
@@ -136,7 +146,7 @@ try {
   run("ph-switchboard", ["--config", config, "--check"]);
   active = await start();
   const link = active.url + "/d/" + drive;
-  const token = client("token", "--audience", "team-server").token;
+  const token = "Bearer " + bearer("team-server");
   const query = async (bearer) => {
     const res = await fetch(active.url + "/graphql/r", {
       method: "POST",
@@ -157,7 +167,7 @@ try {
     assert(!res.text.includes("Private plan") && !res.text.includes(id));
   };
   await denied();
-  await denied(client("token", "--audience", "other").token);
+  await denied("Bearer " + bearer("other"));
   const bytes = Buffer.alloc(11 * 1024 * 1024, 78);
   const hash = createHash("sha256").update(bytes).digest("hex");
   const reservations = active.url + "/attachments/reservations";
@@ -193,9 +203,15 @@ try {
     );
   sync();
   assert.equal(client("doctor").verifiedDocuments, 2);
-  client("apply", id, "SET_GOAL", '{"goal":"Delivered offline"}');
-  const child = client("create", "lab/sprint", "Release", "--drive", drive)
-    .header.id;
+  client("document", "apply", id, "SET_GOAL", '{"goal":"Delivered offline"}');
+  const child = client(
+    "document",
+    "create",
+    "lab/sprint",
+    "Release",
+    "--drive",
+    drive,
+  ).header.id;
   sync();
   const edited = await query(token);
   assert.equal(edited.status, 200, edited.text);
@@ -210,8 +226,11 @@ try {
   assert.throws(sync, /401|403|unauthorized|denied|[Aa]uthentication/);
   await active.stop();
   active = undefined;
-  assert.equal(server("get", id).state.global.goal, "Delivered offline");
-  assert.equal(server("get", child).header.name, "Release");
+  assert.equal(
+    server("document", "get", id).state.global.goal,
+    "Delivered offline",
+  );
+  assert.equal(server("document", "get", child).header.name, "Release");
   assert(server("drive", "list", drive).some((item) => item.id === child));
   const admin = (...args) =>
     run("ph-rs", ["--switchboard-config", config, ...args]);
@@ -265,9 +284,11 @@ try {
     settings.node.dataDir = "direct";
     const standalone = (...params) => ph("direct", ...params);
     standalone("identity", "grant", file("client.json"));
-    const fileDoc = standalone("create", "lab/files", "File index").header.id;
+    const fileDoc = standalone("document", "create", "lab/files", "File index")
+      .header.id;
     const ref = "attachment://v1:" + hash;
     standalone(
+      "document",
       "apply",
       fileDoc,
       "ADD_FILE",
@@ -278,11 +299,7 @@ try {
     const remote = () =>
       createRemoteAttachmentService({
         remoteUrl: active.url,
-        jwtHandler: async () =>
-          client("token", "--audience", "team-server").token.replace(
-            /^Bearer /,
-            "",
-          ),
+        jwtHandler: async () => bearer("team-server"),
       });
     const options = {
       fileName: "image.bin",
@@ -372,7 +389,7 @@ try {
   }
   assert.equal(ph("restored", "doctor").verifiedDocuments, 3);
   assert.equal(
-    ph("restored", "get", id).state.global.goal,
+    ph("restored", "document", "get", id).state.global.goal,
     "Delivered offline",
   );
   console.log(

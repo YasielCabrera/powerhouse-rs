@@ -103,7 +103,7 @@ impl FileAssociation {
     }
 }
 /// The only route with the features of the published shell.
-pub const TAURI: &str = "Use ph-rs build --tauri";
+pub const TAURI: &str = "Use ph-rs run HOST build --tauri";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -175,7 +175,7 @@ mod tests {
             json!({"fileAssociations":[{"ext":["csv"],"name":"Table"}]}),
         ] {
             let error = read(refused).unwrap_err().to_string();
-            assert!(error.contains("ph-rs build --tauri"), "{error}");
+            assert!(error.contains("ph-rs run HOST build --tauri"), "{error}");
         }
         for refused in [
             json!([kind, kind]),
