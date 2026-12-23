@@ -5,7 +5,7 @@ mod registry;
 use anyhow::{Context, Result, ensure};
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
 use ph_runtime::Wallet;
-use registry::{Project, Registry, TOKEN};
+use registry::{Project, Registry};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -185,6 +185,7 @@ fn a_changed_file_stops_the_publication() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn npm_gets_the_checked_tarball_and_no_token_in_its_arguments() -> Result<()> {
+    use registry::TOKEN;
     use std::os::unix::fs::PermissionsExt;
     let registry = Registry::start()?;
     let project = project(&registry)?;
