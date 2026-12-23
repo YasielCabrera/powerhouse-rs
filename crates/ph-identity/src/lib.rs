@@ -12,6 +12,8 @@ mod acl;
 mod authority;
 mod authorization;
 mod bearer;
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+mod console;
 mod credentials;
 mod delegation;
 mod directory;
@@ -37,6 +39,8 @@ pub use authorization::{
     local_owner,
 };
 pub use bearer::{Claims, TokenRules, verify_bearer, websocket_authorization};
+#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+pub use console::{ConsoleError, ConsoleLogin};
 pub use credentials::{Credentials, IssuedCredentials};
 pub use delegation::{Delegation, delegation_binding, verify_delegated_action, verify_delegation};
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
@@ -84,7 +88,9 @@ pub enum IdentityError {
     Unlock,
     #[error("the wallet already exists")]
     AlreadyExists,
-    #[error("invalid Renown endpoint")]
+    #[error(
+        "invalid address of a Renown service. Use https, or http on this computer, without a user, a password or a query"
+    )]
     Endpoint,
     #[error("credential I/O failed: {0}")]
     Io(#[from] std::io::Error),

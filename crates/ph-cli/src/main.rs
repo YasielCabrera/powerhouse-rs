@@ -335,7 +335,28 @@ enum Command {
         audience: Option<String>,
         #[arg(long, default_value_t = 60)]
         seconds: u64,
+        /// The lifetime, such as 7d, 24h or 3600s. A plain number is seconds.
+        #[arg(long, value_name = "TIME", value_parser = lifetime, conflicts_with = "seconds")]
+        expiry: Option<u64>,
+        /// Print only the token, for a header that already has `Bearer`.
+        #[arg(long)]
+        raw: bool,
     },
+}
+/// The durations of `ph access-token --expiry`.
+fn lifetime(text: &str) -> Result<u64, String> {
+    let digits = text.trim_end_matches(['d', 'h', 's']);
+    let unit = match &text[digits.len()..] {
+        "d" => 24 * 60 * 60,
+        "h" => 60 * 60,
+        "s" | "" => 1,
+        _ => 0,
+    };
+    let count = digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits);
+    count
+        .and_then(|digits| digits.parse::<u64>().ok()?.checked_mul(unit))
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| "use a whole number with d, h or s, such as 7d, 24h or 3600s".into())
 }
 impl Command {
     /// These find the store of a server in the same places as the server.
@@ -599,8 +620,24 @@ async fn execute(options: Options) -> Result<()> {
         }
         Command::Identity(command) => return print(&command.run(&config).await?),
         Command::Workflow(command) => return print(&command.run(&config).await?),
-        Command::Token { seconds, audience } => {
-            return print(&json!({"token":config.bearer(*seconds, audience.as_deref())?}));
+        Command::Token {
+            seconds,
+            expiry,
+            audience,
+            raw,
+        } => {
+            let seconds = expiry.unwrap_or(*seconds);
+            let limit = settings.authorization.max_token_seconds;
+            ensure!(
+                seconds <= limit.into(),
+                "a token can last {limit} seconds at most, and servers refuse a longer one. If your server accepts more, set authorization.maxTokenSeconds or PH_TOKEN_MAX_SECONDS here too"
+            );
+            let token = config.bearer(seconds, audience.as_deref())?;
+            if *raw {
+                println!("{}", token.strip_prefix("Bearer ").unwrap_or(&token));
+                return Ok(());
+            }
+            return print(&json!({ "token": token }));
         }
         Command::Serve {
             port,

@@ -26,7 +26,11 @@ impl Config {
         );
         ensure!(
             claims.chain_id == self.chain_id as u64 && claims.network_id == self.network_id,
-            "credential network differs from this profile"
+            "the credential is for the network {}:{}, and this profile uses {}:{}. Sign in on that network, or set node.chainId",
+            claims.network_id,
+            claims.chain_id,
+            self.network_id,
+            self.chain_id
         );
         ensure!(
             self.actor
