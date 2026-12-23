@@ -201,7 +201,9 @@ impl PeerSession {
             .transport
             .request::<Vec<Value>>(QUERY, variables, "syncHolds")
             .await
-            .inspect_err(|e| tracing::debug!("the server does not list its holds: {e:#}"))
+            .inspect_err(|e| {
+                tracing::debug!("the server does not list its holds: {}", ph_wire::reason(e))
+            })
             .ok()?;
         let describe = |mut hold: Value| {
             let reason = hold["reason"].take();

@@ -228,14 +228,16 @@ impl Subgraph for Inspector {
             "remotes" | "remote" | "deadLetters" => {
                 let now = r.store().now_ms().await? as i64;
                 let channels = self.host.sync.channels().await?;
+                let describe = |channel: &ph_sync::Channel| {
+                    let health = self.host.sync.health(&channel.id);
+                    report::remote(channel, health.as_ref(), now)
+                };
                 if field == "remotes" {
-                    return Ok(Value::Array(
-                        channels.iter().map(|c| report::remote(c, now)).collect(),
-                    ));
+                    return Ok(channels.iter().map(describe).collect());
                 }
                 let ch = report::select(&channels, text(args, "remoteName")?)?;
                 if field == "remote" {
-                    Ok(report::remote(ch, now))
+                    Ok(describe(ch))
                 } else {
                     report::dead_letters(ch, &args["cursor"], &args["limit"])
                 }

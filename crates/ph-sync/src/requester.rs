@@ -218,11 +218,15 @@ impl SyncManager {
             let position = last.context.ordinal;
             match push(transport, vec![envelope], revision).await {
                 Ok(()) => {
+                    self.push_ended(&ch.id, true);
                     result.pushed += rows.len();
                     highest = position;
                 }
                 Err(error) if is_refusal(&error) => self.reject(ch, &rows, &error).await?,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.push_ended(&ch.id, false);
+                    return Err(error);
+                }
             }
         }
         Ok(highest)
@@ -237,7 +241,10 @@ impl SyncManager {
         transport: &dyn Transport,
         timeout: Duration,
     ) -> Result<Exchange> {
-        self.exchange(remote, transport, timeout, false).await
+        let observed = self.observe(&remote.id);
+        let result = self.exchange(remote, transport, timeout, false).await;
+        observed.end(&result);
+        result
     }
 
     /// First exchange after opening a saved profile or restoring a backup.
@@ -251,7 +258,10 @@ impl SyncManager {
         transport: &dyn Transport,
         timeout: Duration,
     ) -> Result<Exchange> {
-        self.exchange(remote, transport, timeout, true).await
+        let observed = self.observe(&remote.id);
+        let result = self.exchange(remote, transport, timeout, true).await;
+        observed.end(&result);
+        result
     }
 
     async fn exchange(
@@ -369,6 +379,7 @@ impl SyncManager {
                     .unwrap_or(0);
                 match push(transport, envelopes.clone(), &announced).await {
                     Ok(()) => {
+                        self.push_ended(&ch.id, true);
                         result.pushed += pushed;
                         awaiting = highest;
                         continue;
@@ -398,7 +409,10 @@ impl SyncManager {
                         awaiting = 0;
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        self.push_ended(&ch.id, false);
+                        return Err(error);
+                    }
                 }
             }
             if count > 0 || more {

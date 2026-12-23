@@ -46,6 +46,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
   - Rust refuses a delegation whose carrier names another issuer than its statement or fills the unused fields, and one for another document or workflow.
   - A client action that repeats an id and also has a bad signature gets the code of the bad signature. TypeScript can report `DUPLICATE_ACTION`.
   - When the signer of an operation from a peer is not trusted, that document waits on the channel. TypeScript skips only that operation.
+- The inspector describes a connection with the fields of TypeScript and adds `lastError`. Rust exchanges in one step, so `receivingPages` is always false and `reconnecting` does not occur. TypeScript keeps an unreachable peer in `reconnecting` or `error`. See [why a peer does not sync](operations.md#find-out-why-a-peer-does-not-sync).
 - Rust and TypeScript share wire behavior through GraphQL. They do not generally share database files, internal class instances, package loaders, React components or a process scheduler. Transfer a collection via sync and [rehearse rollback](operations.md#move-one-collection-between-servers). Only use a logical backup with a compatible Rust store and deployment.
 - Rust refuses the store of a TypeScript server, because it cannot read the format. See [move the documents](operations.md#move-the-documents-of-a-typescript-server).
 - Rust stops when its port is in use. TypeScript tries the next 20 ports. See [a port that is in use](operations.md#a-port-that-is-in-use).

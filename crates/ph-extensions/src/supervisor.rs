@@ -14,7 +14,10 @@ pub struct TaskStatus {
     pub running: bool,
     pub attempts: u64,
     pub failures: u64,
+    /// Why the last run failed, without credentials and values of documents.
     pub last_failure: Option<String>,
+    /// In milliseconds since 1970.
+    pub last_failure_at: Option<i64>,
 }
 struct Worker {
     handle: JoinHandle<()>,
@@ -34,6 +37,12 @@ impl Monitor {
             .filter_map(|(k, v)| Some((k.clone(), v.lock().ok()?.clone())))
             .collect()
     }
+}
+
+fn message(panic: &(dyn std::any::Any + Send)) -> String {
+    let text = panic.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    ph_wire::redact(text.unwrap_or("no message"))
 }
 
 /// Jobs are independently restartable. A worker panic is isolated from
@@ -77,15 +86,16 @@ impl Supervisor {
                 }
                 let (failure, error) = match result {
                     Ok(Ok(())) => break,
-                    Ok(Err(error)) => ("failed", format!("{error:#}")),
-                    Err(_) => ("panicked", String::new()),
+                    Ok(Err(error)) => ("failed", ph_wire::reason(&error)),
+                    Err(panic) => ("panicked", format!("panicked: {}", message(&*panic))),
                 };
                 if notify.is_cancelled() {
                     break;
                 }
                 if let Ok(mut v) = view.lock() {
                     v.failures += 1;
-                    v.last_failure = Some(failure.into());
+                    v.last_failure = Some(error.clone());
+                    v.last_failure_at = ph_wire::parse_millis(&ph_wire::timestamp()).ok();
                 }
                 if started.elapsed() > Duration::from_secs(60) {
                     failures = 0;
