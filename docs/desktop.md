@@ -1,5 +1,32 @@
 # Build and distribute a desktop app
 
+There are three ways to ship a desktop app. Choose one by what the app contains:
+
+- **A product that uses Connect:** use [`ph-rs build --tauri`](#keep-the-powerhouse-shell). It builds the project around the published Powerhouse shell. It is the only route with a sign-in page, a tray and updates.
+- **An app written in Rust:** use the native workspace, `ph-desktop`, with your own models, editors or window, and [`ph-rs bundle`](#package-an-application). It needs no web engine for native editors.
+- **Development and small internal apps:** use [`ph-window`](#open-connect-in-a-desktop-window), through `ph-rs dev` or `ph-rs build` without `--tauri`. It shows a Connect site in a plain window.
+
+| Feature | `ph-rs build --tauri` | `ph-rs build`, `ph-window` | `ph-desktop` and `ph-rs bundle` |
+| --- | --- | --- | --- |
+| Recommended for | Products that use Connect | Development and small internal apps | Apps written in Rust |
+| User interface | Connect | Connect | Rust widgets, and React editors if you add them |
+| Name, icon, window title and size | Yes | Yes | Yes |
+| Sign-in page before the app opens | Yes | No | No |
+| Renown sign-in in the system browser | Yes | Yes | No. The account panel has a local wallet and credential files |
+| Tray icon, and an app that continues without its window | Yes | No | No |
+| Signed updates | Yes | No | No |
+| `settings.json` for the person who uses the app | Only partly | No | No |
+| One window for each profile, also after a second start | Yes | No | No |
+| Log file | Yes | No | No |
+| Message when the app cannot start | On its page if the app has a sign-in page. Otherwise only in the log | Only on a terminal | Only on a terminal |
+| Documents that open from the file manager | On Windows and Linux. [Not on macOS](#limits-of-the-published-shell) | No | No |
+| Exports and other downloads | [Not on macOS](#limits-of-the-published-shell). Not tested on Windows and Linux | A save dialog | A save dialog |
+| Node in the installer | Always | Only with `--node-runtime` | Only with `--node-runtime` |
+
+This recommendation is a decision of this project, and it can change. TypeScript has one route, the published shell.
+
+## Try the example apps
+
 Start with [Project Tracker](../crates/ph-tracker) for a full Rust application, or [Powerhouse](../crates/ph-desktop) for a document workspace with replaceable editors. Both persist signed edits locally. They can synchronize a drive with Rust or TypeScript Switchboard and continue working while disconnected.
 
 ![Project Tracker with cards in three columns](images/tracker.png)
@@ -166,7 +193,17 @@ To produce updates, add `updates` with a public key and endpoints to `app.json`.
 
 On macOS run `npm run test:tauri` with `PH_TS_SOURCE` set. The [suite](../scripts/verify-tauri.mjs) builds four installers in a temporary directory and checks sign-in, a wrong password, a mismatched account, a signed edit across a restart, a guest launch and signed updates. The update check uses a disposable key and a loopback feed. It refuses a changed archive, installs a newer version over an older one, restarts the app and reads the same document back. Untested are Windows and Linux builds of this shell.
 
-The published shell, version 0.1.2, does not save downloads on macOS: the system webview cancels a download when the app does not handle it. An export from Connect then gives no file. Use the window of `ph-rs build` when your users export files on macOS.
+### Limits of the published shell
+
+The published shell, version 0.1.2, has two limits on macOS. Both are in the shell, so its TypeScript apps have them too.
+
+- **An export gives no file.** The system webview cancels each download when the app does not handle it, and the shell does not. Connect shows no error.
+- **A document that is opened from the Finder does not arrive.** macOS sends an open file as an event, and the shell reads only the arguments of the program. The app starts or comes to the front, without the document. Dropping the file on a drive in Connect works.
+
+The project that `--tauri` generates cannot add these two functions, because the shell creates the window and runs the event loop itself. You have two ways around them:
+
+- Build the app without `--tauri`, if it does not need a sign-in page, a tray or updates.
+- Use your own copy of `ph-desktop-shell`. Add a handler with `on_download` where `src/lib.rs` creates the window. Set `shell.path`, or `shell.git` with `shell.rev`, in `app.json`, and pass the `Cargo.lock` of your copy with `--shell-lock`.
 
 ### Replace a TypeScript desktop app
 
@@ -184,6 +221,7 @@ Do not publish a Rust build on the update feed of a TypeScript app until its use
    ```
 
    For an app from `ph-rs build` without `--tauri`, the command also has `--window`.
+
 3. Start the app again.
 
 The settings file is necessary. It has the [replay rules](operations.md#run-a-host) of the app, the import stores them in the database, and the app refuses a database with other rules. Set `node.documentDrive` in the services of the app, because the drives of a TypeScript app usually have that type.
