@@ -33,8 +33,11 @@ function installOffline(result, candidates) {
     if (!pkg.resolved || !pkg.integrity)
       throw Error("Missing registry location or integrity for " + path);
     const url = new URL(pkg.resolved);
+    const local =
+      url.protocol === "http:" &&
+      ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname);
     if (
-      url.protocol !== "https:" ||
+      (url.protocol !== "https:" && !local) ||
       url.username ||
       url.password ||
       url.search ||

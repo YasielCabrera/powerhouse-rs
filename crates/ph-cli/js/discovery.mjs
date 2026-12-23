@@ -41,7 +41,11 @@ async function discoverEntries() {
         export: "processorFactory",
       });
   }
-  if (!selected.has("editor") && !selected.has("web-editor")) {
+  if (
+    !request.server &&
+    !selected.has("editor") &&
+    !selected.has("web-editor")
+  ) {
     const declared = inventory("editors");
     const apps = request.connect ? inventory("apps") : [];
     const ids = new Set();
@@ -122,6 +126,15 @@ async function discoverEntries() {
       }
     }
   }
+  // A package can contain only server extensions, and then its main entry
+  // has no model.
+  if (
+    request.server &&
+    !inventory("documentModels") &&
+    !dedicated("model") &&
+    (candidates.length || recipe.extensions.length)
+  )
+    recipe.models ??= [];
   return candidates;
 }
 

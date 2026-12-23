@@ -18,6 +18,35 @@ export PATH="$PWD/target/debug:$PATH"
 | Rust | Rust | Register the model directly or load a reviewed Wasm package with Wasmi. |
 | Another port | Any | Supply an equivalent executable and compare the model cases and signed traces with the [shared contracts](../contracts/README.md). |
 
+## Add a published package to a server
+
+A running server never downloads code. An operator approves each package on the machine of the server, with one command in the project folder:
+
+```sh
+ph-rs package add @team/boards@1.2.0 --registry https://registry.example.org
+```
+
+The command locks the version, downloads the package and its dependencies, checks their integrity, and builds the files that the server runs. Before it approves them, it prints the name, the exact version, the integrity and the digest. Then it adds the package to `ph-packages/catalog.json`. The server of that folder reads this file. Without a version the command takes the tag `latest`.
+
+Start the server, or let a running server read the file again. Both mutations need an administrator:
+
+```graphql
+mutation { Packages { reloadPackages { name version digest installed } } }
+mutation { Packages { installPackage(name: "@team/boards") { package { name version } } } }
+```
+
+- **An update** works in the same way: add the new version, reload and install. The server replaces the package and keeps its documents. If the new version does not start, the old one keeps running.
+- **`installPackage` for a name that is not approved** fails, and the error names the command. `reloadPackages` alone installs nothing.
+- **`--at-start`** approves the package for each start of the server, without `installPackage`.
+- **A package with a workflow piece or a lifecycle plugin** starts only with the server, because running workflows and requests use them. The command approves it for the next start and says so. `installPackage` and `uninstallPackage` answer that such a package needs a restart. A server refuses to start with a piece that it cannot load, so test an update before you deploy it. The command finds pieces that the package lists in `./pieces`. Name other exports with `--piece EXPORT` and `--plugin EXPORT`.
+- **`--switchboard-config FILE`** adds the package to `node.catalog` or `node.packages` of that settings file instead. The files go to `ph-packages` beside it. You can copy both to another machine with the same operating system and architecture. A server reads the settings file and the project folder, so the command refuses a package that is already in the other one.
+- **A failed or stopped command** leaves the approved packages as they were. The files of earlier versions stay in `ph-packages`, because a server can still use them. Delete them when no server does.
+- **No lifecycle script** of the package or of its dependencies runs. The command does load the code of the package once, to read its models and exports, so add only packages that you trust.
+- **A private registry** needs a token. The command takes it from the npm configuration, which is `.npmrc` in the folder or in your home directory, with `//registry.example.org/:_authToken=${TEAM_REGISTRY_TOKEN}`. The file in the folder wins, as in npm. Or name a variable with `--token-env` together with `--registry`. The token is never in the output or in a file that the command writes.
+- **Dependencies** come from the registries of your npm configuration, and packages of the same scope from the same registry. A dependency from Git or a URL is refused. The server provides `document-model` and the `@powerhousedao` packages in its own versions.
+
+The command needs Node, npm and an SDK checkout with its npm dependencies. Editors are not included, because a server does not use them. [A test](../crates/ph-cli/tests/package_add.rs) runs the command against a local registry. The next sections do the same steps by hand.
+
 ## Locate and pin a published package
 
 `ph-rs registry` resolves a project registry, `PH_REGISTRY_URL` or an explicit `--registry URL`. The following example uses a project-specific release stream. Replace the example origin and package names before running it. For a public registry omit `--token-env`. The flag takes the name of a variable that contains a registry token.

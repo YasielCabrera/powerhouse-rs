@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 pub struct Options {
     /// Installed npm name, directory, or source file. Only run trusted modules.
     source: String,
@@ -77,6 +77,24 @@ pub struct Options {
     /// Also include this locked npm package for dynamic imports. Repeat as needed.
     #[arg(long, requires = "standalone", value_name = "PACKAGE")]
     with_dependency: Vec<String>,
+    /// Leave out what only a browser or a desktop app uses.
+    #[arg(skip)]
+    server: bool,
+    /// The cache that has the packages of the runtime dependency project.
+    #[arg(skip)]
+    npm_cache: Option<PathBuf>,
+}
+/// A package from a registry, with its dependencies in an npm project.
+pub struct Published {
+    pub package: PathBuf,
+    pub output: PathBuf,
+    pub name: String,
+    pub project: PathBuf,
+    pub cache: PathBuf,
+    pub recipe: Option<PathBuf>,
+    pub sdk: Option<PathBuf>,
+    /// Exports that the package does not list itself, with their kind.
+    pub exports: Vec<(String, String)>,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -119,6 +137,28 @@ struct Built {
 }
 
 impl Options {
+    /// Everything that a server can load from a published package.
+    pub fn published(from: Published) -> Self {
+        let exports = |kind: &str| {
+            let chosen = from.exports.iter().filter(|(k, _)| k == kind);
+            chosen.map(|(_, export)| export.clone()).collect()
+        };
+        Self {
+            source: from.package.to_string_lossy().into_owned(),
+            output: from.output,
+            name: Some(from.name),
+            piece: exports("piece"),
+            plugin: exports("plugin"),
+            recipe: from.recipe,
+            sdk: from.sdk,
+            discover: true,
+            standalone: true,
+            node_project: Some(from.project),
+            server: true,
+            npm_cache: Some(from.cache),
+            ..Default::default()
+        }
+    }
     fn recipe(&self) -> Result<Recipe> {
         let mut recipe = if let Some(file) = &self.recipe {
             serde_json::from_slice::<Recipe>(&fs::read(file)?)?
@@ -179,7 +219,7 @@ impl Options {
         let recipe = self.recipe()?;
         let request = json!({"source":self.source,"dir":dir,"sdk":root,"name":self.name,"recipe":recipe,"discover":self.discover,
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),
-                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency});
+                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server});
         let mut child = Command::new("node")
             .env_clear()
             .envs(
@@ -199,6 +239,7 @@ impl Options {
                 .iter()
                 .filter_map(|key| std::env::var_os(key).map(|value| (*key, value))),
             )
+            .envs(self.npm_cache.iter().map(|path| ("npm_config_cache", path)))
             .args([
                 "--experimental-import-meta-resolve",
                 "--input-type=module",

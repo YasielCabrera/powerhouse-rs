@@ -1,6 +1,7 @@
 //! JSON-first application and administration commands. All mutation commands
 //! use the same client and admission path as the graphical application.
 mod access;
+mod approve;
 mod assemble;
 mod backup;
 mod bindings;
@@ -13,6 +14,7 @@ mod host;
 mod hypercore;
 mod identity;
 mod notices;
+mod npmrc;
 mod packages;
 mod processors;
 mod project;
@@ -107,7 +109,7 @@ enum Command {
     /// Maintain the workflow data of a stopped server.
     #[command(subcommand, args = uses(shared::STORE))]
     Workflow(workflow::Command),
-    /// List approved models, hosts, or installed module exports.
+    /// Add, build, verify and inspect packages.
     #[command(subcommand)]
     Package(packages::Package),
     /// Discover packages, pin npm releases and retrieve workflow pieces.
@@ -459,10 +461,12 @@ impl Options {
                 node = serde_json::from_slice(&fs::read(path)?)?;
                 node.resolve_paths(path.parent().unwrap_or(Path::new(".")));
             }
-            ph_switchboard::Config {
+            let mut settings = ph_switchboard::Config {
                 node,
                 ..Default::default()
-            }
+            };
+            settings.approve_project(Path::new("."))?;
+            settings
         };
         self.override_config(&mut settings)?;
         Ok(settings)

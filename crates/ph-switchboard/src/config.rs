@@ -11,8 +11,10 @@
 //! TypeScript uses the same order for the layers that it has. Conflicting
 //! access policies are refused instead of combined.
 use anyhow::{Context, Result, ensure};
+mod approvals;
 mod environment;
 mod project;
+pub use approvals::{Approvals, FOLDER as PACKAGES_FOLDER, project_catalog};
 pub(crate) use project::FILE as PROJECT_FILE;
 #[cfg(test)]
 mod tests;
@@ -67,6 +69,9 @@ pub struct Config {
     pub workflow_access: std::collections::BTreeMap<String, ph_workflow::pieces::Grant>,
     pub workflow_limits: ph_workflow::Limits,
     pub peers: Vec<Peer>,
+    /// Where an administrator can load newly approved packages from.
+    #[serde(skip)]
+    pub approvals: Approvals,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -97,6 +102,7 @@ impl Default for Config {
             workflow_access: Default::default(),
             workflow_limits: Default::default(),
             peers: vec![],
+            approvals: Default::default(),
         }
     }
 }
@@ -144,7 +150,9 @@ impl ConfigFile {
     /// Read server settings. Relative paths resolve from the file.
     pub fn read(path: &Path) -> Result<Self> {
         let raw = std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
-        let config = serde_json::from_slice(&raw).context("invalid Switchboard configuration")?;
+        let mut config: Config =
+            serde_json::from_slice(&raw).context("invalid Switchboard configuration")?;
+        config.approvals = Approvals::settings(&std::path::absolute(path)?, "/node");
         Self::at(path, config, serde_json::from_slice(&raw)?)
     }
     /// Read runtime settings, which are the `node` part of server settings.
@@ -156,6 +164,7 @@ impl ConfigFile {
         node.examples &= json.get("examples").is_some();
         let config = Config {
             node,
+            approvals: Approvals::settings(&std::path::absolute(path)?, ""),
             ..Default::default()
         };
         Self::at(path, config, serde_json::json!({ "node": json }))
@@ -536,6 +545,7 @@ impl Config {
         set: &dyn Fn(&str) -> bool,
         environment: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Vec<String>> {
+        self.approve_project(folder)?;
         let project = project::Project::read(folder)?;
         let read = |name: &str| {
             environment(name).or_else(|| project.as_ref()?.variable(name, set, environment))

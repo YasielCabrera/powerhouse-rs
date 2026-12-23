@@ -6,6 +6,13 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub enum Package {
+    /// Download a package from a registry and approve it for a server.
+    ///
+    /// The command prepares an exact version with its dependencies and adds it
+    /// to the approved packages of the project in the current folder, or of a
+    /// settings file. No lifecycle script of a package runs. The package code
+    /// itself runs on this computer, so add only packages that you trust.
+    Add(Box<super::approve::Add>),
     /// Archive a portable package and print the independent release digest.
     Pack { manifest: PathBuf, output: PathBuf },
     /// Verify an archive and install it in a new directory without running package code.
@@ -101,6 +108,7 @@ impl Package {
                 let pack = dist.write(output)?;
                 json!({"name":name,"version":version,"directory":output,"manifest":output.join("powerhouse.json"),"digest":pack.digest()?,"models":pack.models().collect::<Vec<_>>(),"cases":cases.len()})
             }
+            Self::Add(add) => add.run().await?,
             Self::Import(config) => config.build().await?,
             Self::Pack { manifest, output } => json!(ph_packages::archive::pack(manifest, output)?),
             Self::Unpack {

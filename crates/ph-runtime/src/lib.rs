@@ -15,7 +15,9 @@ mod registry;
 mod rotation;
 mod storage;
 use anyhow::{Context, Result, ensure};
-pub use management::{Approved, Installed, PackageChange, PackageManager};
+pub use management::{
+    Approval, Approved, Available, Installed, PackageChange, PackageInUse, PackageManager,
+};
 pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachments::{self as attachments, TransferMode};
 use ph_identity::IssuedCredentials;
