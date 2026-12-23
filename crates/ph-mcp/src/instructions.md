@@ -13,6 +13,13 @@ How to work:
 4. `addActions` changes a document. Send many actions in one call. All of them are checked first, and one invalid action refuses the whole call. Afterwards, `success` is false if an action was not applied, and its result has the `error`.
 5. `addDrive` creates a drive, `addRemoteDrive` connects one of another server by its link, such as `https://example.org/d/team`, and `deleteDrive` deletes one. They need an administrator. `deleteDrive` keeps the documents in the drive.
 
+If this server runs workflows, it also has these tools:
+
+1. `listWorkflowCoreBlocks` returns the built-in blocks, the syntax of expressions and the rules for a `powerhouse/workflow` document. Read it before you build one with `createDocument` and `addActions`.
+2. `getConnectors` finds pieces, `getWorkflowPieceBlocks` lists the blocks of a piece, and `getWorkflowBlockConfig` describes the config of one block.
+3. `getConnections` shows which connections miss a value, and `checkConnection` tests one. Never ask for a password or a token, and never put one in a document. A person enters it in the connection editor.
+4. `fireWorkflow` starts a workflow, and `listWorkflowRuns` shows what happened.
+
 The operator can turn off the tools that write. Use only the tools in the list of this server.
 
 A failed call has `_meta.error` with one of these codes:

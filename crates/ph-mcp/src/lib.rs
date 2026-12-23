@@ -6,6 +6,7 @@ mod drives;
 mod error;
 mod schema;
 mod views;
+mod workflows;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
@@ -31,6 +32,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestConte
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
+pub use workflows::Workflows;
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -63,6 +65,7 @@ pub struct Tools {
     options: Options,
     local: Option<Identity>,
     remotes: Option<Remotes>,
+    workflows: Option<Arc<dyn Workflows>>,
     catalog: Arc<Vec<Tool>>,
 }
 
@@ -70,11 +73,13 @@ pub struct Tools {
 pub const INSTRUCTIONS: &str = include_str!("instructions.md");
 const INSTRUCTIONS_URI: &str = "reactor://instructions";
 /// The tools that change documents, and whether they delete.
-const WRITES: [(&str, bool); 6] = [
+const WRITES: [(&str, bool); 8] = [
     ("createDocument", false),
     ("addActions", false),
     ("addDrive", false),
     ("addRemoteDrive", false),
+    ("checkConnection", false),
+    ("fireWorkflow", false),
     ("deleteDocument", true),
     ("deleteDrive", true),
 ];
@@ -92,13 +97,13 @@ fn tool(
             .read_only(!mutates)
             .destructive(matches!(
                 name,
-                "deleteDocument" | "deleteDrive" | "addActions"
+                "deleteDocument" | "deleteDrive" | "addActions" | "fireWorkflow"
             ))
             .open_world(name == "addRemoteDrive"),
     )
 }
 
-fn catalog(options: &Options, remotes: bool) -> Vec<Tool> {
+fn catalog(options: &Options, remotes: bool, workflows: bool) -> Vec<Tool> {
     let s = json!({"type":"string","minLength":1});
     let b = json!({"type":"boolean"});
     let mut list = vec![
@@ -139,6 +144,9 @@ fn catalog(options: &Options, remotes: bool) -> Vec<Tool> {
             false,
         ),
     ];
+    if workflows {
+        list.extend(workflows::tools(options.writes()));
+    }
     if options.writes() {
         list.push(tool(
             "createDocument",
@@ -215,6 +223,11 @@ fn validate(tool: &Tool, args: &Value) -> Result<()> {
             match kind.as_str() {
                 Some("string") => text(expected["minLength"] == 1),
                 Some("boolean") => value.is_boolean(),
+                Some("integer") => value.as_i64().is_some_and(|n| {
+                    let bound = |name: &str| expected[name].as_i64();
+                    bound("minimum").is_none_or(|least| n >= least)
+                        && bound("maximum").is_none_or(|most| n <= most)
+                }),
                 Some("array") => value.is_array(),
                 Some("object") => value.is_object(),
                 _ if kind.is_array() => value.is_null() || text(false),
@@ -263,26 +276,30 @@ pub(crate) fn not_a_drive(doc: &Document) -> ToolError {
 impl Tools {
     /// A stdio service uses a single explicitly selected caller.
     pub fn local(host: Host, identity: Identity, options: Options) -> Self {
-        Self::new(host, Some(identity), options, None)
+        Self::new(host, Some(identity), options, None, None)
     }
     fn new(
         host: Host,
         local: Option<Identity>,
         options: Options,
         remotes: Option<Remotes>,
+        workflows: Option<Arc<dyn Workflows>>,
     ) -> Self {
-        let catalog = Arc::new(catalog(&options, remotes.is_some()));
+        let catalog = catalog(&options, remotes.is_some(), workflows.is_some());
         Self {
             host,
             local,
             options,
             remotes,
-            catalog,
+            workflows,
+            catalog: Arc::new(catalog),
         }
     }
     /// Why a tool is not in the list.
     fn missing(&self, name: &str) -> ToolError {
-        let Some((_, deletes)) = WRITES.iter().find(|(known, _)| *known == name) else {
+        let absent = self.workflows.is_none() && workflows::NAMES.contains(&name);
+        let mut writes = WRITES.iter().filter(|_| !absent);
+        let Some((_, deletes)) = writes.find(|(known, _)| *known == name) else {
             let known: Vec<_> = self.catalog.iter().map(|t| &*t.name).collect();
             return ToolError::not_found(format!(
                 "Unknown tool \"{name}\". Known tools: {}",
@@ -389,6 +406,10 @@ impl Tools {
             "addRemoteDrive" => {
                 let remotes = self.remotes.as_ref().context("no remote drives")?;
                 drives::connect(&ctx, remotes, &args).await?
+            }
+            name if workflows::NAMES.contains(&name) => {
+                let workflows = self.workflows.as_ref().context("no workflows")?;
+                workflows.call(&ctx, name, &args).await?
             }
             _ => bail!("unknown tool"),
         };
@@ -532,8 +553,13 @@ async fn explain(response: Response) -> Response {
 /// Mount a stateless MCP endpoint for the callers of GraphQL. The origin check
 /// of the server applies in addition to its per-document policy. Serve this
 /// behind `Trust::protect`, which checks the host name. Without `remotes`,
-/// there is no `addRemoteDrive`.
-pub fn router(host: Host, options: Options, remotes: Option<Remotes>) -> Router {
+/// there is no `addRemoteDrive`, and without `workflows` no tool for them.
+pub fn router(
+    host: Host,
+    options: Options,
+    remotes: Option<Remotes>,
+    workflows: Option<Arc<dyn Workflows>>,
+) -> Router {
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
@@ -547,7 +573,7 @@ pub fn router(host: Host, options: Options, remotes: Option<Remotes>) -> Router 
     if !options.allowed_hosts.is_empty() {
         config = config.with_allowed_hosts(options.allowed_hosts.clone())
     }
-    let handler = Tools::new(host.clone(), None, options, remotes);
+    let handler = Tools::new(host.clone(), None, options, remotes, workflows);
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(LocalSessionManager::default()),

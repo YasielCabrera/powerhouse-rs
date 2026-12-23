@@ -2,7 +2,22 @@ use anyhow::{Result, ensure};
 use ph_attachments::{Options, Service, parse_ref};
 use ph_extensions::async_trait;
 use ph_sdk::Subject;
-use ph_workflow::{File, Files};
+use ph_workflow::{File, Files, RuntimeGraph};
+use serde_json::Value;
+
+/// The workflow tools of MCP answer like the graph of the workflows.
+pub(crate) struct Tools(pub RuntimeGraph);
+#[async_trait]
+impl ph_mcp::Workflows for Tools {
+    async fn call(
+        &self,
+        ctx: &ph_api::RequestContext,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Value> {
+        self.0.tool(ctx, tool, arguments).await
+    }
+}
 
 /// Files that workflow steps write are ordinary attachments, uploaded by the
 /// server's own account. The engine decides which run may read one back.
