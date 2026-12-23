@@ -1209,19 +1209,31 @@ impl Engine {
     }
     /// Apart from `work`, because requests wait for the runs that it starts.
     async fn clean(&self, stop: &CancellationToken) {
-        let mut retention = tokio::time::interval(Duration::from_secs(3600));
-        loop {
+        let mut failures = 0;
+        while !stop.is_cancelled() {
+            let next = match self.retain(stop).await {
+                Ok(()) => {
+                    failures = 0;
+                    Duration::from_secs(3600)
+                }
+                Err(error) => {
+                    failures += 1;
+                    tracing::warn!(%error, "old workflow runs could not be removed");
+                    pause(failures)
+                }
+            };
             tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = retention.tick() => {}
-            }
-            if let Err(error) = self.retain().await {
-                tracing::warn!(%error, "old workflow runs could not be removed");
+                _ = stop.cancelled() => {}
+                _ = tokio::time::sleep(next) => {}
             }
         }
     }
-    async fn retain(&self) -> Result<()> {
+    async fn retain(&self, stop: &CancellationToken) -> Result<()> {
         self.tidy().await?;
+        self.index_runs(stop).await?;
+        if stop.is_cancelled() {
+            return Ok(());
+        }
         if let Some(days) = self.limits.retention_days.filter(|n| *n > 0) {
             let now = self.store.now_ms().await?;
             self.expire(now.saturating_sub(u64::from(days) * 86_400_000))

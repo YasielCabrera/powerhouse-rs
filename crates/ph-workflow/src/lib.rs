@@ -17,6 +17,7 @@ mod events;
 mod graph;
 mod history;
 mod http;
+mod index;
 mod journal;
 mod links;
 mod manual;

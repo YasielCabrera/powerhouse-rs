@@ -5,6 +5,7 @@ use crate::{
     definitions::DEFINITIONS,
     digest,
     history::{Kept, Listed},
+    index::{List, Place},
     json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
     observe::Leg,
@@ -40,6 +41,10 @@ pub(crate) struct Pool {
     /// The revision that failed. Earlier versions did not record it.
     #[serde(default)]
     parked_revisions: BTreeMap<String, String>,
+    /// The lists of runs have a row for each run. An earlier version drops this
+    /// when it starts a run, because it writes no such row.
+    #[serde(default)]
+    pub indexed: bool,
 }
 /// What it means that a delivery already has a run.
 #[derive(Clone, Copy)]
@@ -220,7 +225,11 @@ impl Engine {
             row.value
                 .map(serde_json::from_value)
                 .transpose()?
-                .unwrap_or_default(),
+                // No run has started yet.
+                .unwrap_or(Pool {
+                    indexed: true,
+                    ..Pool::default()
+                }),
         ))
     }
     /// A run as its history shows it, without secrets.
@@ -915,21 +924,34 @@ impl Engine {
     /// chooses the deduplication horizon through the retention cutoff.
     pub async fn expire(&self, before: u64) -> Result<usize> {
         self.clear_removed().await?;
-        let mut after = None;
         let mut count = 0;
+        // A run that ended before this time also started before it.
+        let runs = self.groups(List::All, None).await?;
+        let mut runs = runs.feed(Some((before, String::new()))).await?;
         loop {
-            let listed = self.listed(after.as_deref(), 256).await?;
-            let last = listed.len() < 256;
+            let mut places = vec![];
+            while places.len() < 256
+                && let Some(place) = runs.next().await?
+            {
+                places.push(place);
+            }
+            let last = places.len() < 256;
+            let ids: Vec<_> = places.iter().map(|place| place.id.as_str()).collect();
             let mut batch = Commit::default();
-            for job in listed {
+            let rows = self.store.lookup(RUNS, &ids).await?;
+            let found: BTreeSet<_> = rows.iter().map(|row| row.key.as_str()).collect();
+            let gone = |place: &&Place| !found.contains(place.id.as_str());
+            let gone: Vec<_> = places.iter().filter(gone).collect();
+            self.unlist(&gone, &mut batch).await?;
+            for row in rows {
+                let job = Listed::decode(row.value, row.revision)?;
                 let run = &job.run;
                 if run.finished_at.is_some_and(|t| t < before) && run.status.terminal() {
                     self.remove_links(&run.id, &mut batch).await?;
                     self.release_claim(&job, &mut batch).await?;
-                    Self::remove_run(&mut batch, &run.id, job.revision);
+                    Self::remove_run(&mut batch, &job)?;
                     count += 1;
                 }
-                after = Some(run.id.clone());
             }
             if !batch.changes.is_empty() {
                 self.store.commit(batch).await?;

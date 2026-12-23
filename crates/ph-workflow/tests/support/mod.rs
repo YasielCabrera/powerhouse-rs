@@ -1,7 +1,7 @@
 //! A running engine for tests: routes, scheduler and a way to wait for it.
 use anyhow::{Context, Result};
 use ph_extensions::{CancellationToken, Task};
-use ph_store::{MemoryStore, Store};
+use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
 use std::{sync::Arc, time::Duration};
 
@@ -26,6 +26,17 @@ pub fn flow(id: &str, trigger: Value, steps: Vec<Value>) -> Result<Workflow> {
 }
 pub fn memory() -> Arc<dyn Store> {
     Arc::new(MemoryStore::default())
+}
+/// Add to `batch` what says that the lists of runs do not have each run. A test
+/// that writes the row of a run needs it, as for a run of an earlier version.
+pub async fn unlisted(store: &Arc<dyn Store>, batch: &mut Commit) -> Result<()> {
+    let slots = store.get("workflow.scheduler", "slots").await?;
+    let mut pool = slots
+        .value
+        .unwrap_or_else(|| json!({"pending":[],"active":{},"waiting":{},"parked":[]}));
+    pool.as_object_mut().context("slots")?.remove("indexed");
+    batch.put("workflow.scheduler", "slots", pool);
+    Ok(())
 }
 pub struct Server {
     pub http: ph_api::Server,

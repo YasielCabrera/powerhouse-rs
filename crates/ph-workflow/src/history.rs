@@ -3,7 +3,7 @@
 //! each wait that ended. A save writes only what changed, so the last step of
 //! a long loop costs as much as the first one.
 use crate::{
-    Engine, Journal, Result, Run, StepRecord, StepStatus, Value, Waitpoint,
+    Engine, Journal, Result, Run, StepRecord, StepStatus, Value, Waitpoint, index,
     journal::{Job, RUNS},
     json,
     redact::{Known, is_marked},
@@ -371,6 +371,7 @@ impl Job {
             row["run"]["trigger"] = copy.clone();
             self.copy = self.real.then_some(copy);
             rows.changes.insert(0, (RUNS.into(), id.clone(), Some(row)));
+            index::follow(&mut rows, &self.state["run"], run)?;
             self.next = Some(state);
         }
         rows.guard(PROGRESS, &id, self.progressed)
@@ -752,12 +753,14 @@ impl Engine {
     }
     /// Take a run out of the store. The caller commits `batch` and then calls
     /// [`Self::clear_removed`].
-    pub(crate) fn remove_run(batch: &mut Commit, id: &str, revision: u64) {
+    pub(crate) fn remove_run(batch: &mut Commit, job: &Listed) -> Result<()> {
+        let id = &job.run.id;
         batch
-            .guard(RUNS, id, revision)
+            .guard(RUNS, id, job.revision)
             .delete(RUNS, id)
             .delete(PROGRESS, id)
             .put(REMOVED, id, json!(true));
+        index::remove(batch, &job.run)
     }
     /// Delete the other rows of removed runs, also after an interruption.
     pub(crate) async fn clear_removed(&self) -> Result<()> {

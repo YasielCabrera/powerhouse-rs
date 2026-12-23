@@ -20,7 +20,7 @@ use std::{
 };
 #[allow(dead_code)]
 mod support;
-use support::{ended, flow, until};
+use support::{ended, flow, unlisted, until};
 
 const PIECE: &str = "@activepieces/piece-subflows";
 const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
@@ -463,6 +463,7 @@ async fn a_piece_in_a_loop_of_an_earlier_version_hides_the_run() -> Result<()> {
         }
         let mut change = Commit::default();
         change.put("workflow.runs", id, old);
+        unlisted(&s.store, &mut change).await?;
         s.store.commit(change).await?;
         let query = format!(r#"{{workflowRuntime{{run(id:"{id}"){{status}}}}}}"#);
         let found = s.call(&s.reader, &query).await?;
@@ -599,6 +600,9 @@ async fn a_purge_deletes_the_runs_with_data_of_the_document() -> Result<()> {
             let of = gone.iter().find(|id| row.key.starts_with(id.as_str()));
             assert!(of.is_none(), "{namespace} {}", row.key);
         }
+    }
+    for row in s.store.scan("workflow.index", "", None, 256).await? {
+        assert!(!gone.iter().any(|id| row.value["id"] == *id));
     }
     s.stop().await
 }
