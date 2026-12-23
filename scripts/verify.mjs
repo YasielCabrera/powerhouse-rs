@@ -384,6 +384,7 @@ if (source) {
   add("Workflow input contract", node, ["interop/piece-props-contract.mjs"]);
   add("Workflow block forms", node, ["interop/block-forms.mjs"]);
   add("Workflow documents", node, ["interop/workflow-documents.mjs"]);
+  add("Workflow rules", node, ["interop/workflow-rules.mjs"]);
   if (!ignored)
     cargo(
       "Published Activepieces packages",

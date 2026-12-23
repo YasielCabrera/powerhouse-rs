@@ -2,11 +2,14 @@
 //! and scoped connection providers. A definition can only select registered
 //! blocks, never executable paths or environment variables.
 mod blocks;
+mod conditions;
 mod connections;
 mod dag;
+mod dates;
 mod definitions;
 mod documents;
 mod dynamic;
+mod ecma;
 mod engine;
 mod events;
 mod graph;
@@ -18,6 +21,8 @@ pub mod oauth;
 mod observe;
 pub mod pieces;
 mod replay;
+#[cfg(test)]
+mod rules;
 mod services;
 mod sources;
 mod subflows;

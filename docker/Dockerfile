@@ -21,9 +21,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/ph-switchboard /ph-switchboard
 
 FROM node:24-trixie-slim
-# Without certificates the server cannot start a client for HTTP or HTTPS.
+# Without certificates the server cannot start a client for HTTP or HTTPS. TZ needs tzdata.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /ph-switchboard /usr/local/bin/ph-switchboard
 COPY docker/healthcheck.mjs /usr/local/lib/powerhouse/healthcheck.mjs

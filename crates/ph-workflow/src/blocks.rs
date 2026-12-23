@@ -1,4 +1,7 @@
-use crate::{Result, RunResponse, Services, Value, WaitKind, WaitRequest, async_trait, json};
+use crate::{
+    Result, RunResponse, Services, Value, WaitKind, WaitRequest, async_trait, conditions, ecma,
+    json,
+};
 use anyhow::{Context, bail, ensure};
 use ph_extensions::{NodeOptions, Output, PieceProcess, execute_package};
 use serde::{Deserialize, Serialize};
@@ -325,7 +328,11 @@ impl Action for Core {
                 .await
                 .map_err(|e| Failure::new("CoreActionError", e.to_string()));
         }
-        builtin(&self.0, c).map_err(|e| Failure::new("CoreActionError", e.to_string()))
+        match self.0.as_str() {
+            "branch" => conditions::branch(c.input),
+            "router" => conditions::router(c.input),
+            name => builtin(name, c).map_err(|e| Failure::new("CoreActionError", e.to_string())),
+        }
     }
 }
 
@@ -340,75 +347,6 @@ fn number(v: &Value) -> Result<f64> {
     let x = scalar(v)?.trim().parse::<f64>()?;
     ensure!(x.is_finite(), "expected a finite number");
     Ok(x)
-}
-fn date(v: &Value) -> Result<i64> {
-    if let Some(n) = v.as_i64() {
-        return Ok(n);
-    }
-    let text = v.as_str().context("expected date")?;
-    if let Ok(dt) = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        return Ok(dt
-            .and_time(chrono::NaiveTime::MIN)
-            .and_utc()
-            .timestamp_millis());
-    }
-    Ok(chrono::DateTime::parse_from_rfc3339(text)?.timestamp_millis())
-}
-
-fn branch(v: &Value) -> Result<Value> {
-    let (l, r) = (&v["left"], &v["right"]);
-    let op = v["operator"].as_str().context("missing operator")?;
-    let mut binary = true;
-    let result = match op {
-        op if op.starts_with("TEXT_") => {
-            let sensitive = v
-                .get("caseSensitive")
-                .map(|x| x.as_bool().context("expected caseSensitive boolean"))
-                .transpose()?
-                .unwrap_or(false);
-            let str_value =
-                |v: &Value| scalar(v).map(|t| if sensitive { t } else { t.to_lowercase() });
-            let a = str_value(l)?;
-            let b = str_value(r)?;
-            match op {
-                "TEXT_EXACTLY_MATCHES" => a == b,
-                "TEXT_DOES_NOT_EXACTLY_MATCH" => a != b,
-                "TEXT_CONTAINS" => a.contains(&b),
-                "TEXT_DOES_NOT_CONTAIN" => !a.contains(&b),
-                "TEXT_STARTS_WITH" => a.starts_with(&b),
-                "TEXT_DOES_NOT_START_WITH" => !a.starts_with(&b),
-                "TEXT_ENDS_WITH" => a.ends_with(&b),
-                "TEXT_DOES_NOT_END_WITH" => !a.ends_with(&b),
-                _ => bail!("unknown text operator"),
-            }
-        }
-        "NUMBER_IS_GREATER_THAN" => number(l)? > number(r)?,
-        "NUMBER_IS_LESS_THAN" => number(l)? < number(r)?,
-        "DATE_IS_BEFORE" => date(l)? < date(r)?,
-        "DATE_IS_EQUAL" => date(l)? == date(r)?,
-        "DATE_IS_AFTER" => date(l)? > date(r)?,
-        "BOOLEAN_IS_TRUE" | "BOOLEAN_IS_FALSE" => {
-            binary = false;
-            scalar(l)?.parse::<bool>()? == (op == "BOOLEAN_IS_TRUE")
-        }
-        "LIST_CONTAINS" | "LIST_DOES_NOT_CONTAIN" => {
-            l.as_array().context("expected list")?.contains(r) == (op == "LIST_CONTAINS")
-        }
-        "LIST_IS_EMPTY" | "LIST_IS_NOT_EMPTY" => {
-            binary = false;
-            l.as_array().context("expected list")?.is_empty() == (op == "LIST_IS_EMPTY")
-        }
-        "EXISTS" | "DOES_NOT_EXIST" => {
-            binary = false;
-            (l.is_null() || l == "") == (op == "DOES_NOT_EXIST")
-        }
-        _ => bail!("unknown operator"),
-    };
-    let mut output = json!({"operator":op,"left":l,"result":result});
-    if binary {
-        output["right"] = r.clone()
-    }
-    Ok(output)
 }
 
 const RESUME_URL_HEADER: &str = "x-resume-webhook-url";
@@ -508,40 +446,6 @@ async fn wait_for_webhook(c: Call<'_>) -> Result<Outcome> {
 fn builtin(name: &str, c: Call<'_>) -> Result<Outcome> {
     let v = c.input;
     Ok(match name {
-        "branch" => {
-            let out = branch(v)?;
-            Outcome::port(
-                if out["result"] == true {
-                    "true"
-                } else {
-                    "false"
-                },
-                out,
-            )
-        }
-        "router" => {
-            for (i, item) in v["branches"]
-                .as_array()
-                .context("expected branches")?
-                .iter()
-                .enumerate()
-            {
-                if branch(item)?["result"] == true {
-                    let idx = i + 1;
-                    let name = item["name"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Branch {idx}"));
-                    return Ok(Outcome::port(
-                        &format!("branch_{idx}"),
-                        json!({"branch":name,"index":idx}),
-                    ));
-                }
-            }
-            Outcome::port("otherwise", json!({"branch":null,"index":null}))
-        }
         "assert" => {
             let raw = &v["value"];
             let text = if raw.is_null() {
@@ -585,7 +489,10 @@ fn builtin(name: &str, c: Call<'_>) -> Result<Outcome> {
         },
         "delay" => {
             let until = if v["mode"] == "until" {
-                date(&v["until"])?.max(0) as u64
+                let until = v["until"].as_str().and_then(crate::dates::parse);
+                let text = v.get("until").map_or("nothing".into(), ecma::json);
+                let until = until.with_context(|| format!("Delay: {text} is not a date and time"));
+                until?.max(0) as u64
             } else {
                 let unit = match v["unit"].as_str() {
                     Some("seconds") => 1,

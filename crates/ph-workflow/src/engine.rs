@@ -6,7 +6,7 @@ use crate::{
     documents::Documents,
     journal::{Job, PARKED, PARKED_NAME, Slot},
     observe::Leg,
-    resolve,
+    template::step_input,
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::{CancellationToken, Task, async_trait};
@@ -675,14 +675,14 @@ impl Engine {
             let mut input = Value::Null;
             let mut refused = None;
             if !skip {
-                match resolve(&current.scope, &step.config) {
+                match step_input(&current.scope, step) {
                     Ok(value) => {
                         refused = crate::dynamic::check(&value, step.property_settings.as_deref())
                             .and_then(|()| crate::waits::check(step, &value, now))
                             .err();
                         input = value;
                     }
-                    Err(e) => refused = Some(Failure::new("ExpressionError", e.to_string())),
+                    Err(failure) => refused = Some(failure),
                 }
             }
             let effect = if skip {

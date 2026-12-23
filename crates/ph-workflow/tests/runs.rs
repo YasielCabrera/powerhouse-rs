@@ -234,7 +234,10 @@ async fn queue_deadlines_and_failure_edges() -> Result<()> {
     let r = w.drive(&first.id).await?;
     assert_eq!(r.status, Status::Succeeded);
     assert_eq!(r.steps[0].attempts, 0);
-    assert_eq!(r.steps[0].error_name.as_deref(), Some("ExpressionError"));
+    assert_eq!(
+        r.steps[0].error_name.as_deref(),
+        Some("UnresolvedReferenceError")
+    );
     assert_eq!(w.drive(&next.id).await?.status, Status::Succeeded);
     let pending = w.fire("flow", "third", Value::Null).await?;
     w.cancel(&pending.id).await?;

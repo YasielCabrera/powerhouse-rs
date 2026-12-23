@@ -1,6 +1,17 @@
 //! Data-only workflow expressions. No JavaScript execution or host globals.
+use crate::{Failure, Step, conditions::asks_existence};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+/// The value that a path names does not exist.
+#[derive(Debug)]
+struct Unresolved(String);
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Unresolved reference {{{{{}}}}}", self.0)
+    }
+}
+impl std::error::Error for Unresolved {}
 
 fn alternatives(s: &str) -> Result<Vec<&str>> {
     let mut result = vec![];
@@ -122,7 +133,8 @@ fn eval(scope: &Value, s: &str) -> Result<Value> {
             return Ok(value);
         }
     }
-    bail!("Unresolved reference {{{{{s}}}}}")
+    // Only the last one has to exist.
+    bail!(Unresolved(terms.last().copied().unwrap_or(s).to_owned()))
 }
 fn template(scope: &Value, s: &str) -> Result<Value> {
     let mut out = String::new();
@@ -180,6 +192,56 @@ pub fn resolve(scope: &Value, config: &Value) -> Result<Value> {
         })
     }
     walk(scope, config, 0, &mut 1_048_576)
+}
+/// The configuration of a step with the values of its expressions. In a
+/// condition that asks whether a value exists, that value can be missing.
+pub(crate) fn step_input(scope: &Value, step: &Step) -> std::result::Result<Value, Failure> {
+    let input = match &step.config {
+        Value::Object(config) if step.is_core("branch") => resolve_condition(scope, config),
+        Value::Object(config)
+            if step.is_core("router") && config.get("branches").is_some_and(Value::is_array) =>
+        {
+            resolve_router(scope, config)
+        }
+        config => resolve(scope, config),
+    };
+    input.map_err(|error| {
+        let missing = error.is::<Unresolved>();
+        let name = if missing {
+            "UnresolvedReferenceError"
+        } else {
+            "ExpressionError"
+        };
+        Failure::new(name, error.to_string())
+    })
+}
+fn resolve_router(scope: &Value, config: &Map<String, Value>) -> Result<Value> {
+    let mut rest = config.clone();
+    let branches = rest.remove("branches").unwrap_or_default();
+    let mut input = resolve(scope, &Value::Object(rest))?;
+    let branches = branches.as_array().into_iter().flatten();
+    input["branches"] = branches
+        .map(|branch| match branch {
+            Value::Object(branch) => resolve_condition(scope, branch),
+            branch => resolve(scope, branch),
+        })
+        .collect::<Result<_>>()?;
+    Ok(input)
+}
+fn resolve_condition(scope: &Value, config: &Map<String, Value>) -> Result<Value> {
+    let mut rest = config.clone();
+    let operator = resolve(scope, config.get("operator").unwrap_or(&Value::Null))?;
+    let left = rest.remove("left").filter(|_| asks_existence(&operator));
+    let Some(left) = left else {
+        return resolve(scope, &Value::Object(config.clone()));
+    };
+    let mut input = resolve(scope, &Value::Object(rest))?;
+    match resolve(scope, &left) {
+        Ok(value) => input["left"] = value,
+        Err(error) if error.is::<Unresolved>() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(input)
 }
 pub fn condition(scope: &Value, s: &str) -> Result<bool> {
     let v = template(scope, s)?;
