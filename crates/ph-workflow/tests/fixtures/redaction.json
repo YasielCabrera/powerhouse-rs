@@ -1,0 +1,432 @@
+{
+  "source": "packages/reactor-workflow/test/pieces/activepieces/redact.test.ts and src/reactor/store.redaction.test.ts, with some more texts",
+  "texts": [
+    {
+      "text": "POST failed, sent token ghp_9fA3kQ2xZ7rT1nP0bV6mL4sD8wJ5cH to the API",
+      "expected": "POST failed, sent token [redacted:secret] to the API",
+      "values": ["ghp_9fA3kQ2xZ7rT1nP0bV6mL4sD8wJ5cH"]
+    },
+    {
+      "text": "https://api.example.com/x?t=p%40ssw0rd%2Fwith%2Bchars",
+      "expected": "https://api.example.com/x?t=[redacted:secret]",
+      "values": ["p@ssw0rd/with+chars"]
+    },
+    {
+      "text": "Request failed: header was Bearer eyJhbGciOiJIUzI1NiJ9",
+      "expected": "Request failed: header was Bearer [redacted:bearer]"
+    },
+    {
+      "text": "GET https://api.example.com/v1/items?page=2&api_key=abcd1234efgh failed with 401",
+      "expected": "GET https://api.example.com/v1/items?page=2&api_key=[redacted:api_key] failed with 401"
+    },
+    {
+      "text": "sent {\"authorization\": \"Token abcdefgh12345\"}",
+      "expected": "sent {\"authorization\": \"[redacted:authorization]\"}"
+    },
+    {
+      "text": "x-hub-signature-256: sha256=deadbeefcafe",
+      "expected": "x-hub-signature-256: [redacted:x-hub-signature-256]"
+    },
+    {
+      "text": "Rejected: stripe-signature=t=1,v1=abc",
+      "expected": "Rejected: stripe-signature=[redacted:stripe-signature],v1=abc"
+    },
+    {
+      "text": "login with hunter2 failed",
+      "expected": "login with [redacted:secret] failed",
+      "values": ["hunter2"]
+    },
+    {
+      "text": "login with s3cr3t! failed",
+      "expected": "login with [redacted:secret] failed",
+      "values": ["s3cr3t!"]
+    },
+    {
+      "text": "login with aabbccdd failed",
+      "expected": "login with [redacted:secret] failed",
+      "values": ["aabbccdd"]
+    },
+    {
+      "text": "authorization: Bearer abc12345",
+      "expected": "authorization: [redacted:authorization]"
+    },
+    {
+      "text": "proxy-authorization=abc12345",
+      "expected": "proxy-authorization=[redacted:proxy-authorization]"
+    },
+    {
+      "text": "api-key=abc12345",
+      "expected": "api-key=[redacted:api-key]"
+    },
+    {
+      "text": "api_key: abc12345",
+      "expected": "api_key: [redacted:api_key]"
+    },
+    {
+      "text": "apikey=abc12345",
+      "expected": "apikey=[redacted:apikey]"
+    },
+    {
+      "text": "x-api-key: abc12345",
+      "expected": "x-api-key: [redacted:x-api-key]"
+    },
+    {
+      "text": "access_token=abc12345",
+      "expected": "access_token=[redacted:access_token]"
+    },
+    {
+      "text": "refresh-token=abc12345",
+      "expected": "refresh-token=[redacted:refresh-token]"
+    },
+    {
+      "text": "client_secret=abc12345",
+      "expected": "client_secret=[redacted:client_secret]"
+    },
+    {
+      "text": "set-cookie: session=1",
+      "expected": "set-cookie: [redacted:set-cookie]"
+    },
+    {
+      "text": "cookie: session=1",
+      "expected": "cookie: [redacted:cookie]"
+    },
+    {
+      "text": "password=hunter22",
+      "expected": "password=[redacted:password]"
+    },
+    {
+      "text": "secret: abc12345",
+      "expected": "secret: [redacted:secret]"
+    },
+    {
+      "text": "token = abc12345",
+      "expected": "token = [redacted:token]"
+    },
+    {
+      "text": "\"token\": \"abc12345\"",
+      "expected": "\"token\": \"[redacted:token]\""
+    },
+    {
+      "text": "'secret'= 'abc12345'",
+      "expected": "'secret'= '[redacted:secret]'"
+    },
+    {
+      "text": "token: Bearer abc12345",
+      "expected": "token: [redacted:token]"
+    },
+    {
+      "text": "signature=abc12345",
+      "expected": "signature=[redacted:signature]"
+    },
+    {
+      "text": "SIGNATURE=abc12345",
+      "expected": "SIGNATURE=[redacted:signature]"
+    },
+    {
+      "text": "x-hub-signature-256: sha256=deadbeef",
+      "expected": "x-hub-signature-256: [redacted:x-hub-signature-256]"
+    },
+    {
+      "text": "X-HUB-SIGNATURE-256=deadbeef",
+      "expected": "X-HUB-SIGNATURE-256=[redacted:x-hub-signature-256]"
+    },
+    {
+      "text": "webhook_signature: abc",
+      "expected": "webhook_signature: [redacted:webhook_signature]"
+    },
+    {
+      "text": "signature_v2=abc",
+      "expected": "signature_v2=[redacted:signature_v2]"
+    },
+    {
+      "text": "sha256-signature=abc",
+      "expected": "sha256-signature=[redacted:sha256-signature]"
+    },
+    {
+      "text": "a9_foo_signature=abc",
+      "expected": "a9_foo_signature=[redacted:a9_foo_signature]"
+    },
+    {
+      "text": "Ü_b-signature=abc",
+      "expected": "Ü_b-signature=[redacted:signature]"
+    },
+    {
+      "text": "https://alice:s3cret@host/api",
+      "expected": "https://alice:[redacted:password]@host/api"
+    },
+    {
+      "text": "HTTP://User:Pass@Host",
+      "expected": "HTTP://User:[redacted:password]@Host"
+    },
+    {
+      "text": "ftp+x.y://u:pass@h",
+      "expected": "ftp+x.y://u:[redacted:password]@h"
+    },
+    {
+      "text": "9http://user:pass@host",
+      "expected": "9http://user:[redacted:password]@host"
+    },
+    {
+      "text": "GET /v1/items?token=abc123XYZ&user=bob&limit=10 failed with 500",
+      "expected": "GET /v1/items?token=[redacted:token]&user=bob&limit=10 failed with 500"
+    },
+    {
+      "text": "body was client_secret=s3cret&grant_type=code",
+      "expected": "body was client_secret=[redacted:client_secret]&grant_type=code"
+    },
+    {
+      "text": "401 for https://alice:s3cretpassword@host/api",
+      "expected": "401 for https://alice:[redacted:password]@host/api"
+    },
+    {
+      "text": "token='it's' and 'more'",
+      "expected": "token='[redacted:token]' and 'more'"
+    },
+    {
+      "text": "token: 'abc",
+      "expected": "token: [redacted:token]"
+    },
+    {
+      "text": "token: \"a b\"",
+      "expected": "token: \"a b\""
+    },
+    {
+      "text": "password: 'Bearer abc' x",
+      "expected": "password: '[redacted:password]' x"
+    },
+    {
+      "text": "token: Bearer, next",
+      "expected": "token: [redacted:token], next"
+    },
+    {
+      "text": "Bearer Bearer abcdefgh1",
+      "expected": "Bearer Bearer [redacted:bearer]"
+    },
+    {
+      "text": "my_token=abc my-token=abc",
+      "expected": "my_token=abc my-token=[redacted:token]"
+    },
+    {
+      "text": "?a=1?token=abcdef&t%6Fken=abcdef",
+      "expected": "?a=1?token=[redacted:token]&t%6Fken=[redacted:t%6fken]"
+    },
+    {
+      "text": "a://b://u:p@h://v:w@i",
+      "expected": "a://b://u:[redacted:password]@h://v:[redacted:password]@i"
+    },
+    {
+      "text": "x-signature-token: abc; signature--x=1",
+      "expected": "x-signature-token: [redacted:x-signature-token]; signature--x=1"
+    },
+    {
+      "text": "{'token':'a','b':'c'}",
+      "expected": "{'token':'[redacted:token]','b':'c'}"
+    },
+    {
+      "text": "secret : = x",
+      "expected": "secret : [redacted:secret] x"
+    },
+    {
+      "text": "TOKEN = abc",
+      "expected": "TOKEN = [redacted:token]"
+    },
+    {
+      "text": "cookie=[redacted:cookie] token=abc",
+      "expected": "cookie=[redacted:cookie] token=[redacted:token]"
+    }
+  ],
+  "unchanged": [
+    "Request to https://api.example.com/v1/items?page=2 failed with 500: upstream unavailable",
+    "presignature=abc12345",
+    "signaturepost=abc12345",
+    "pre-signaturepost=abc12345",
+    "__signature=abc12345",
+    "1://user:pass@host",
+    "://user:pass@host",
+    "my signature is nice"
+  ],
+  "objects": [
+    {
+      "value": {
+        "config": {
+          "url": "https://api.example.com/v1/items",
+          "headers": {
+            "Authorization": "Bearer piece-fetched-token-1234",
+            "X-Api-Key": "hardcoded-key",
+            "content-type": "application/json"
+          }
+        },
+        "response": {
+          "status": 401,
+          "data": {
+            "message": "unauthorized"
+          }
+        }
+      },
+      "expected": {
+        "config": {
+          "url": "https://api.example.com/v1/items",
+          "headers": {
+            "Authorization": "[redacted:authorization]",
+            "X-Api-Key": "[redacted:x-api-key]",
+            "content-type": "application/json"
+          }
+        },
+        "response": {
+          "status": 401,
+          "data": {
+            "message": "unauthorized"
+          }
+        }
+      }
+    },
+    {
+      "value": {
+        "tries": [
+          {
+            "password": "a"
+          },
+          {
+            "ok": true
+          }
+        ]
+      },
+      "expected": {
+        "tries": [
+          {
+            "password": "[redacted:password]"
+          },
+          {
+            "ok": true
+          }
+        ]
+      }
+    },
+    {
+      "value": {
+        "$documentRef": {
+          "documentId": "doc-1",
+          "documentType": "acme/invoice",
+          "branch": "main",
+          "revision": {
+            "global": 2,
+            "auth": 1
+          }
+        }
+      },
+      "expected": {
+        "$documentRef": {
+          "documentId": "doc-1",
+          "documentType": "acme/invoice",
+          "branch": "main",
+          "revision": {
+            "global": 2,
+            "auth": 1
+          }
+        }
+      }
+    },
+    {
+      "value": {
+        "documentType": "x",
+        "revision": {
+          "auth": "Bearer abc"
+        }
+      },
+      "expected": {
+        "documentType": "x",
+        "revision": {
+          "auth": "[redacted:auth]"
+        }
+      }
+    },
+    {
+      "value": {
+        "revision": {
+          "auth": 1
+        }
+      },
+      "expected": {
+        "revision": {
+          "auth": "[redacted:auth]"
+        }
+      }
+    },
+    {
+      "value": {
+        "access_token": "ghp_9fA3kQ2xZ7rT1nP0bV6mL4sD8wJ5cH",
+        "note": "auth used ghp_9fA3kQ2xZ7rT1nP0bV6mL4sD8wJ5cH"
+      },
+      "values": ["ghp_9fA3kQ2xZ7rT1nP0bV6mL4sD8wJ5cH"],
+      "expected": {
+        "access_token": "[redacted:access_token]",
+        "note": "auth used [redacted:secret]"
+      }
+    },
+    {
+      "value": {
+        "url": "https://api.example.com",
+        "apiKey": "literal-key"
+      },
+      "expected": {
+        "url": "https://api.example.com",
+        "apiKey": "[redacted:apikey]"
+      }
+    },
+    {
+      "value": {
+        "password": {
+          "nested": ["a"]
+        },
+        "token": null
+      },
+      "expected": {
+        "password": "[redacted:password]",
+        "token": "[redacted:token]"
+      }
+    }
+  ],
+  "names": {
+    "Authorization": true,
+    "x-api-key": true,
+    "X_API_KEY": true,
+    "apiKey": true,
+    "set-cookie": true,
+    "client_secret": true,
+    "refreshToken": true,
+    "githubToken": true,
+    "tokens": false,
+    "maxTokens": false,
+    "author": false,
+    "statusCode": false,
+    "url": false
+  },
+  "marked": [
+    [
+      {
+        "a": [
+          {
+            "b": "[redacted:token]"
+          }
+        ]
+      },
+      true
+    ],
+    [
+      {
+        "a": [
+          {
+            "b": "fine"
+          }
+        ]
+      },
+      false
+    ],
+    [
+      {
+        "note": "the log was [truncated] by the shell"
+      },
+      false
+    ]
+  ]
+}

@@ -7,9 +7,11 @@ use ph_workflow::*;
 use std::sync::{Arc, Mutex};
 #[allow(dead_code)]
 mod support;
-use support::{Log, flow, until};
+use support::{Log, ended, flow, until};
 
 const PASSWORD: &str = "correct-horse-battery";
+const TOKEN: &str = "tok-fetched-at-runtime-123456";
+const KEY: &str = "key-of-the-sender-7890";
 
 /// Without a vault, nothing can encrypt what a run needs later.
 struct Keys(Option<Vault>);
@@ -40,7 +42,8 @@ impl Action for Login {
         let secret = call.credential.map(Secret::expose).unwrap_or("{}");
         let secret: Value = serde_json::from_str(secret).unwrap_or_default();
         Ok(Outcome::next(
-            json!({"user":secret["username"],"echo":format!("got {PASSWORD}")}),
+            json!({"user":secret["username"],"echo":format!("got {PASSWORD}"),"access_token":TOKEN,
+            "sessions":[{"token":TOKEN},{"token":"tok-of-another-session-1"}]}),
         ))
     }
 }
@@ -97,8 +100,10 @@ impl Setup {
     async fn assert_hidden(&self, run: &Run) -> Result<()> {
         let stored = serde_json::to_string(&self.store.export().await?)?;
         let shown = serde_json::to_string(run)?;
-        assert!(!stored.contains(PASSWORD), "the store has it");
-        assert!(!shown.contains(PASSWORD), "{shown}");
+        for secret in [PASSWORD, TOKEN, KEY] {
+            assert!(!stored.contains(secret), "the store has {secret}");
+            assert!(!shown.contains(secret), "{shown}");
+        }
         Ok(())
     }
 }
@@ -114,7 +119,8 @@ fn login() -> Value {
     login
 }
 fn uses() -> Value {
-    let config = json!({"user":"{{steps.login.output.user}}","echo":"{{steps.login.output.echo}}"});
+    let config = json!({"user":"{{steps.login.output.user}}","echo":"{{steps.login.output.echo}}",
+        "headers":{"authorization":"Bearer {{steps.login.output.access_token}}"}});
     step("send", "send", config)
 }
 fn pause() -> Value {
@@ -127,7 +133,8 @@ async fn approve(engine: &Engine, run: &Run) -> Result<Run> {
     engine.drive(&run.id).await
 }
 fn real() -> Value {
-    json!({"user":"service-account","echo":format!("got {PASSWORD}")})
+    json!({"user":"service-account","echo":format!("got {PASSWORD}"),
+        "headers":{"authorization":format!("Bearer {TOKEN}")}})
 }
 
 #[tokio::test]
@@ -141,9 +148,65 @@ async fn the_next_step_gets_the_real_values_and_the_history_does_not() -> Result
         let output = &run.steps[0].output;
         assert_eq!(output["user"], "service-account");
         assert_eq!(output["echo"], "got [redacted:secret]");
+        assert_eq!(output["access_token"], "[redacted:access_token]");
         s.assert_hidden(&run).await?;
         assert_eq!(s.sealed().await?, 0, "the run ended");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_goes_on_with_the_real_values_after_a_restart() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let check = json!({"left":"{{steps.login.output.echo}}","operator":"TEXT_STARTS_WITH","right":"got correct"});
+    let each = core(
+        "each",
+        "loop",
+        json!({"items":"{{steps.login.output.sessions}}"}),
+    );
+    let body = step(
+        "item",
+        "send",
+        json!({"token":"{{steps.each.output.item.token}}"}),
+    );
+    let mut flow = flow(
+        "flow",
+        Value::Null,
+        vec![login(), pause(), core("check", "branch", check), uses()],
+    )?;
+    flow.definition
+        .steps
+        .extend([serde_json::from_value(each)?, serde_json::from_value(body)?]);
+    flow.definition.edges[3].port = "true".into();
+    for (from, port, to) in [("send", "next", "each"), ("each", "each", "item")] {
+        let edge = json!({"id":format!("{from}-{to}"),"from":from,"port":port,"to":to});
+        flow.definition.edges.push(serde_json::from_value(edge)?);
+    }
+    let payload = json!({"apiKey":KEY});
+    let run = s.engine(&flow)?.run("flow", "1", payload.clone()).await?;
+    assert_eq!(run.status, Status::Waiting, "{run:?}");
+    assert_eq!(run.trigger["apiKey"], "[redacted:apikey]");
+    s.assert_hidden(&run).await?;
+    assert!(s.sealed().await? > 0);
+
+    let engine = s.engine(&flow)?;
+    // The same delivery is still the same run.
+    assert_eq!(engine.fire("flow", "1", payload).await?.id, run.id);
+    assert!(
+        engine
+            .fire("flow", "1", json!({"apiKey":KEY,"n":1}))
+            .await
+            .is_err()
+    );
+    let run = approve(&engine, &run).await?;
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
+    let items = [
+        json!({"token":TOKEN}),
+        json!({"token":"tok-of-another-session-1"}),
+    ];
+    assert_eq!(s.sent(), [vec![real()], items.to_vec()].concat());
+    s.assert_hidden(&run).await?;
+    assert_eq!(s.sealed().await?, 0, "the run ended");
     Ok(())
 }
 
@@ -173,9 +236,53 @@ async fn without_a_key_a_step_fails_after_a_restart_and_gets_no_mark() -> Result
     Ok(())
 }
 
-/// An earlier version stored a run in one row, or in one for each step.
 #[tokio::test]
-async fn a_run_of_an_earlier_version_does_not_pass_on_its_mark() -> Result<()> {
+async fn a_condition_and_an_alternative_do_not_read_a_mark() -> Result<()> {
+    let value = "{{steps.login.output.access_token}}";
+    for config in [
+        json!({"left":value,"operator":"EXISTS"}),
+        json!({"left":"{{steps.login.output.access_token || 'none'}}","operator":"TEXT_CONTAINS","right":"redacted"}),
+    ] {
+        let s = Setup::new(false).await?;
+        let steps = vec![login(), pause(), core("check", "branch", config)];
+        let flow = flow("flow", Value::Null, steps)?;
+        let run = s.engine(&flow)?.run("flow", "1", json!({})).await?;
+        let run = approve(&s.engine(&flow)?, &run).await?;
+        assert_eq!(run.status, Status::Failed, "{run:?}");
+        let error = run.error.clone().context("error")?;
+        assert!(error.contains("is unavailable"), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rerun_does_not_repeat_with_redacted_data() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let fails = core("fails", "assert", json!({"value":""}));
+    let flow = flow("flow", Value::Null, vec![login(), fails])?;
+    let engine = s.engine(&flow)?;
+    let run = engine.run("flow", "1", json!({"password":KEY})).await?;
+    let error = engine.rerun(&run.id, "2").await.unwrap_err().to_string();
+    let refusal =
+        "was redacted and cannot be replayed; fire the workflow again instead of rerunning it";
+    assert_eq!(
+        error,
+        format!("Trigger payload of run \"{}\" {refusal}", run.id)
+    );
+
+    let run = engine.run("flow", "3", json!({})).await?;
+    assert_eq!(run.status, Status::Failed);
+    let rerun = engine.rerun(&run.id, "4").await?;
+    let rerun = engine.drive(&rerun.id).await?;
+    let error = rerun.error.clone().context("error")?;
+    assert!(error.ends_with(refusal), "{error}");
+    s.assert_hidden(&rerun).await
+}
+
+/// A run that an earlier version stored has its secrets in clear text, in
+/// one row or in one for each step.
+#[tokio::test]
+async fn a_run_of_an_earlier_version_hides_what_it_stored() -> Result<()> {
     for one_row in [false, true] {
         let mut s = Setup::new(true).await?;
         let flow = flow("flow", Value::Null, vec![login(), pause(), uses()])?;
@@ -185,7 +292,8 @@ async fn a_run_of_an_earlier_version_does_not_pass_on_its_mark() -> Result<()> {
         for row in s.store.scan("workflow.steps", "", None, 100).await? {
             let mut step = row.value;
             if step["key"] == "login" {
-                step["output"] = json!({"user":"service-account","echo":"got [REDACTED]"});
+                step["output"] =
+                    json!({"user":"service-account","access_token":TOKEN,"echo":"got [REDACTED]"});
             }
             steps.push(step.clone());
             change.put("workflow.steps", row.key, step);
@@ -219,6 +327,8 @@ async fn a_run_of_an_earlier_version_does_not_pass_on_its_mark() -> Result<()> {
         s.store.commit(change).await?;
 
         let engine = s.engine(&flow)?;
+        let shown = serde_json::to_string(&engine.get(&run.id).await?)?;
+        assert!(!shown.contains(TOKEN), "{shown}");
         // The text of an earlier version is no value either.
         let run = approve(&engine, &run).await?;
         assert_eq!(run.status, Status::Failed, "{one_row} {run:?}");
@@ -240,7 +350,7 @@ async fn a_sample_of_an_earlier_version_is_no_input() -> Result<()> {
         panic!("{samples:?}")
     };
     let mut old = row.value.clone();
-    old["output"] = json!({"user":"[REDACTED]","echo":"x"});
+    old["output"] = json!({"user":"[REDACTED]","access_token":"[REDACTED]","echo":"x"});
     let mut change = Commit::default();
     change.put("workflow.test.samples", &row.key, old);
     s.store.commit(change).await?;
@@ -264,6 +374,34 @@ async fn a_question_that_showed_a_secret_can_be_answered_after_a_restart() -> Re
     let run = approve(&s.engine(&flow)?, &run).await?;
     assert_eq!(run.status, Status::Succeeded, "{run:?}");
     s.assert_hidden(&run).await
+}
+#[tokio::test]
+async fn a_loop_goes_on_with_the_real_items_after_each_restart() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let items = json!({"items":"{{steps.login.output.sessions}}"});
+    let mut flow = flow(
+        "flow",
+        Value::Null,
+        vec![login(), core("each", "loop", items)],
+    )?;
+    let token = json!({"token":"{{steps.each.output.item.token}}"});
+    for step in [pause(), step("item", "send", token)] {
+        flow.definition.steps.push(serde_json::from_value(step)?);
+    }
+    for (from, port, to) in [("each", "each", "ask"), ("ask", "next", "item")] {
+        let edge = json!({"id":format!("{from}-{to}"),"from":from,"port":port,"to":to});
+        flow.definition.edges.push(serde_json::from_value(edge)?);
+    }
+    let mut run = s.engine(&flow)?.run("flow", "1", json!({})).await?;
+    for token in [TOKEN, "tok-of-another-session-1"] {
+        s.assert_hidden(&run).await?;
+        run = approve(&s.engine(&flow)?, &run).await?;
+        assert_eq!(s.sent(), [json!({"token":token})], "{run:?}");
+    }
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
+    s.assert_hidden(&run).await?;
+    assert_eq!(s.sealed().await?, 0);
+    Ok(())
 }
 #[tokio::test]
 async fn a_start_deletes_the_values_that_no_run_needs() -> Result<()> {
@@ -305,11 +443,43 @@ async fn the_log_of_a_failed_run_has_no_secret() -> Result<()> {
     flow.policy = serde_json::from_value(json!({"onFailure":"NOTIFY"}))?;
     // An operator already sees a run that a person started.
     let engine = s.engine(&flow)?;
-    let run = engine.run("flow", "webhook/1", json!({}));
+    let run = engine.run("flow", "webhook/1", json!({"password":KEY}));
     assert_eq!(run.await?.status, Status::Failed);
     assert_eq!(s.sent()[0]["headers"]["x-key"], real()["echo"]);
     let log = log.text();
     assert!(log.contains("401 for"), "{log}");
-    assert!(!log.contains(PASSWORD), "{log}");
+    for secret in [PASSWORD, TOKEN, KEY] {
+        assert!(!log.contains(secret), "{log}");
+    }
     Ok(())
+}
+
+/// The sender waits in the same process, so it gets the answer as it is.
+#[tokio::test]
+async fn the_sender_of_a_webhook_gets_the_real_answer() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let hook = json!({"id":"start","pieceName":CORE,"pieceVersion":"1","triggerName":"webhook",
+        "config":{"scheme":"none","responseMode":"sync"}});
+    let stop = core(
+        "stop",
+        "stop",
+        json!({"responseType":"json","status":201,"body":{"token":"{{steps.login.output.access_token}}"}}),
+    );
+    let flow = flow("flow", hook, vec![login(), stop])?;
+    let builder = Builder::new(s.store.clone())
+        .secrets(Keys(s.vault.clone()))
+        .action("test", "1", "login", Login)?
+        .workflow(flow)?;
+    let (engine, server) = support::serve(builder).await?;
+    let address = engine.webhook_address("flow").await?.context("address")?;
+    let answer = reqwest::Client::new().post(address).json(&json!({}));
+    let answer = answer.send().await?;
+    assert_eq!(answer.status(), 201);
+    assert_eq!(answer.json::<Value>().await?, json!({"token":TOKEN}));
+    let run = until("the run", async || Ok(engine.list(None, 1).await?.pop())).await?;
+    let run = ended(&engine, &run.id).await?;
+    let body = &run.response.as_ref().context("response")?.body;
+    assert_eq!(*body, json!({"token":"[redacted:token]"}));
+    s.assert_hidden(&run).await?;
+    server.stop().await
 }

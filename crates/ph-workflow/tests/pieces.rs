@@ -527,6 +527,36 @@ async fn a_trigger_in_rust_polls_and_gets_deliveries() -> Result<()> {
     Ok(())
 }
 
+/// The steps read the token that a sender put into the body of its request.
+#[tokio::test]
+async fn a_piece_trigger_hands_on_what_the_history_hides() -> Result<()> {
+    let store = memory();
+    let name = json!({"name":"{{trigger.payload.body.token}}"});
+    let hook = flow(
+        "hook",
+        trigger("hook", json!({})),
+        vec![step("a", "props", name)],
+    )?;
+    let (engine, server) = serve(builder(store.clone()).await?.workflow(hook)?).await?;
+    let address = until("the registration", async || {
+        let stored = engine.shared_value("address").await?;
+        Ok(stored.and_then(|v| v.as_str().map(str::to_owned)))
+    })
+    .await?;
+    let sent = reqwest::Client::new()
+        .post(&address)
+        .header("x-signature", "right-signature")
+        .json(&json!({"token":"tok-1"}))
+        .send()
+        .await?;
+    assert_eq!(sent.status(), 200);
+    let run = until("the run", async || Ok(engine.list(None, 1).await?.pop())).await?;
+    let run = ended(&engine, &run.id).await?;
+    assert_eq!(run.trigger["body"]["token"], "[redacted:token]");
+    assert_eq!(run.steps[0].output["name"], "tok-1");
+    server.stop().await
+}
+
 #[tokio::test]
 async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> {
     let store = memory();
@@ -568,7 +598,10 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
     .await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     assert_eq!(run.trigger["body"]["n"], 2);
-    assert_eq!(run.trigger["headers"]["authorization"], "[redacted:secret]");
+    assert_eq!(
+        run.trigger["headers"]["authorization"],
+        "[redacted:authorization]"
+    );
     assert_eq!(
         engine.stored_value("hook", "started").await?,
         Some(json!([run.id, 2]))

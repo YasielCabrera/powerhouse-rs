@@ -1471,9 +1471,11 @@ An answer of GraphQL does not have every step of a long loop. `run`, `fire`, `re
 
 | What is replaced | Mark in the copy |
 | --- | --- |
+| A field or header with a name such as `password`, `access_token`, `apiKey`, `authorization` or `cookie` | `[redacted:access_token]`, with the name in lower case |
+| Credentials in the address or the query of a URL, a `Bearer`, `Basic` or `Token` value, and a text such as `password=...` | The same, with the name in the text |
 | Every secret part of a connection that the run used, in any field or text | `[redacted:secret]` |
 
-The user name of a `BASIC_AUTH` connection is no secret, and neither is a URL in the settings of a connection. Values shorter than four characters are not searched for. The text of an error is always the copy, also for a step that reads `{{steps.key.error}}`.
+The rules are those of TypeScript. The user name of a `BASIC_AUTH` connection is no secret, and neither is a URL in the settings of a connection. Values shorter than four characters are not searched for. A token that a step fetched is recognized only by its name or its form. If you copy it into a field with another name, such as `value`, the history shows it. The text of an error is always the copy, also for a step that reads `{{steps.key.error}}`.
 
 A webhook delivery for a piece trigger waits in the database as it came, until the trigger has processed it or has failed several times. So the database can have the credentials in its headers in clear text for this time.
 
