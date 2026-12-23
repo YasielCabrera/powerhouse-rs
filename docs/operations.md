@@ -1460,6 +1460,17 @@ An `approval` step waits for a decision with `resolveWaitpoint`. Everyone with `
 
 An approver also needs `WRITE`. If the setting has a value but gives no address, for example because the expression is empty, the step fails. If such a step waits since an earlier version, nobody can decide it, so cancel the run. `reasonRequiredOn` is `none`, `reject` or `both`, and any other value counts as `none`.
 
+### Conditions and dates
+
+The `branch` and `router` steps give the results and errors of TypeScript:
+
+- `EXISTS` and `DOES_NOT_EXIST` accept a value that is missing, for example `{{trigger.payload.reviewer}}` of a payload without a reviewer. With every other operator a missing value fails the step.
+- A value of the wrong type fails the step. The text `"7"` is a number for the `NUMBER` operators, and `"yes"` is not true or false.
+
+A date with a time but without a time zone, such as `2026-03-29T09:00:00`, is a local time of the server. Set the `TZ` variable of the server, or write the zone into the date: `2026-03-29T09:00:00+02:00`. A date without a time, `2026-03-29`, starts at midnight UTC. These rules apply to the `DATE` operators and the `until` setting of `delay`.
+
+A run that started before the upgrade goes on with these rules. A condition can therefore have another result than before.
+
 ### Workflow limits and addresses
 
 `workflowLimits` in the Switchboard settings holds the limits. The TypeScript names set the same values:
