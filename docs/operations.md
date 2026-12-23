@@ -33,16 +33,17 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 
 ## Run a host
 
-Use a `ph-host-export` version 1 JSON file to transfer a host definition without executing project JavaScript. Exporting a named host executes the project's trusted `host.js` with the original TypeScript exporter. Keep that step on a prepared build machine. The following uses a project with a host named `desktop`.
+Use a `ph-host-export` version 1 JSON file to transfer a host definition without executing project JavaScript. Exporting a named host executes the project's trusted `host.js` with the original TypeScript exporter. Both run with your rights, so do this only in a project that you trust, and keep that step on a build machine. The following uses a project with a host named `desktop` and its installed npm packages.
 
 ```sh
 export PROJECT=/absolute/path/to/my-project
-export PH_TS_SOURCE=/absolute/path/to/prepared/powerhouse-cf
 ph-rs host export desktop --project "$PROJECT" -o desktop.json
 ph-rs host inspect desktop.json --project-root "$PROJECT"
 ph-rs host import desktop.json --project-root "$PROJECT" \
   --user-data "$PWD/profiles" -o deployment
 ```
+
+The exporter is the package `@powerhousedao/host-core` that Node finds from the project, or else from its `@powerhousedao/ph-cli`. This works with npm and pnpm. `--source PATH` or `PH_TS_SOURCE` names a prepared TypeScript checkout instead and always wins. `ph-rs run NAME` and `ph-rs dev NAME` use the same exporter.
 
 Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--outputs producers.json` for consumer inputs. `ph-rs host resolve expression.json` resolves a token template independently. Neither command installs packages. [Supply the models and packages](#models-and-packages-of-a-host) of the project with `--package`.
 
