@@ -371,7 +371,18 @@ For a trusted plugin with a `default` export, use `ph-rs package import SOURCE O
 
 The [plugin adapter](../crates/ph-extensions/plugin.mjs) composes contributions and handles `transformServerOptions`, `onReadModelsRegistering`, `onHttpMounting`, `onReactorReady`, `onSubgraphsRegistering`, `onDrivesReady` and `onShutdown`. A transform can select public fields such as port, model subgraphs, inspection, metrics, MCP and analytics. Unsupported changes fail startup. Register Fetch handlers under the package prefix, use the supplied clients for authorized operations and register late graphs through the graph manager. See [the real host-core comparison](../interop/plugins.mjs) and the [Rust trait](../crates/ph-switchboard/src/plugins.rs).
 
-A trusted Node module still runs as an operating-system process with the permissions of its account. The service adapters restrict exposed host operations. They do not sandbox arbitrary imports or isolate a malicious module from its environment. Keep private credentials and files away from untrusted code and do not enable automatic installation from a peer. Code requiring an Express application, an internal TypeScript database handle, native add-ons or an undeclared service needs an appropriate host or adapter. Running a package's CLI is a separate capability from hosting every extension in that package.
+### Trust the packages that you install
+
+**A package can do everything that the system user of the server can do.** Its Node process can read the signing key, the credentials, the secrets key and the database, and it can use the network. This is the same in TypeScript, where a package runs inside the server. There is no restricted mode. The separate process, its limits and the [list of variables](#environment-logs-and-limits) protect the server from mistakes in a package, not from an author with bad intentions.
+
+As an operator:
+
+- **Install only packages of authors that you trust**, and review an update like a new package. The manifest pins the files, so the code cannot change after your review.
+- **Give each server a system user of its own**, without other files or rights. A package can then only reach what belongs to that server.
+- **Or run the server in a container**, with only its own data mounted. See the [deployment guide](deployment.md).
+- Keep wallets and the keys of other services away from that user.
+
+Do not enable automatic installation from a peer. Code that needs an Express application, an internal TypeScript database handle, native add-ons or an undeclared service needs an appropriate host or adapter. Running a package's CLI is a separate capability from hosting every extension in that package.
 
 ## Other JavaScript entry points
 
