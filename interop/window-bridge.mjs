@@ -3,7 +3,14 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { list, runWindow } from "./window-run.mjs";
@@ -14,6 +21,7 @@ const program = resolve(
   "ph-window" + suffix,
 );
 const root = mkdtempSync(join(tmpdir(), "ph-window-bridge-"));
+const large = Buffer.alloc(3 << 20, "powerhouse");
 
 const listen = async (handler) => {
   const server = createServer(handler).listen(0, "127.0.0.1");
@@ -40,6 +48,18 @@ const [other, foreign] = await listen((req, res) => {
 const [site, address] = await listen((req, res) => {
   if (req.url === "/frame") {
     res.setHeader("content-type", "text/html").end(forge);
+  } else if (req.url === "/large.bin") {
+    res
+      .setHeader("content-disposition", 'attachment; filename="large.bin"')
+      .end(large);
+  } else if (req.url === "/broken.bin") {
+    res.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-disposition": 'attachment; filename="broken.bin"',
+      "content-length": large.length,
+    });
+    res.write(large.subarray(0, 1 << 16));
+    setTimeout(() => res.destroy(), 200);
   } else {
     // Stand in for the client of Connect that the acceptance run waits for.
     res
@@ -71,6 +91,11 @@ const helpers = String.raw`
     change(node);
     document.body.append(node);
     return node;
+  };
+  const download = (name, text, now = false) => {
+    const url = URL.createObjectURL(new Blob([text]));
+    link(url, (node) => (node.download = name)).click();
+    if (now) URL.revokeObjectURL(url);
   };
 `;
 const run = async (name, script, ...args) => {
@@ -238,6 +263,72 @@ try {
   assert.equal(list(links.events, "message").length, 9);
   console.log(
     `PASS  One page for each click, nine refused addresses, and no access from a frame (another site: ${framed ? "loaded" : "refused"})`,
+  );
+
+  const folder = join(root, "saved");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "Notes.sprint.phd"), "x".repeat(4096));
+  const saved = await run(
+    "save",
+    `
+    link("#picker").click();
+    download("Notes.sprint.phd", "exported");
+    await until(() => count("saved") === 1, "document");
+    download("Research.zip", "folder");
+    await until(() => count("saved") === 2, "folder");
+    // The attachment client revokes its address after the click.
+    download("Blue Hill.dat", "attachment", true);
+    await until(() => count("saved") === 3, "attachment");
+    link("/large.bin").click();
+    await until(() => count("saved") === 4, "large file");
+    link("/broken.bin").click();
+    await until(() => count("message") === 1, "failure");
+    return { picker: "showSaveFilePicker" in window };
+    `,
+    "--probe-save",
+    folder,
+  );
+  assert.equal(saved.report.result.picker, false);
+  assert.deepEqual(list(saved.events, "message"), [
+    "The download of broken.bin failed",
+  ]);
+  const files = Object.fromEntries(
+    readdirSync(folder).map((name) => [name, readFileSync(join(folder, name))]),
+  );
+  assert.deepEqual(Object.keys(files).sort(), [
+    "Blue Hill.dat",
+    "Notes.sprint.phd",
+    "Research.zip",
+    "large.bin",
+  ]);
+  assert.equal(files["Notes.sprint.phd"].toString(), "exported");
+  assert.equal(files["Research.zip"].toString(), "folder");
+  assert.equal(files["Blue Hill.dat"].toString(), "attachment");
+  assert(files["large.bin"].equals(large));
+
+  const cancelled = await run(
+    "cancel",
+    `
+    download("Notes.sprint.phd", "again");
+    await until(() => count("cancelled") === 1, "cancelled dialog");
+    `,
+  );
+  assert.deepEqual(cancelled.events, [{ cancelled: "Notes.sprint.phd" }]);
+  const refused = await run(
+    "refuse",
+    `
+    download("Notes.sprint.phd", "again");
+    await until(() => count("message") === 1, "failure");
+    `,
+    "--probe-save",
+    join(root, "missing"),
+  );
+  assert.match(
+    list(refused.events, "message")[0],
+    /^Could not save Notes\.sprint\.phd: /,
+  );
+  console.log(
+    "PASS  Exports, a replaced file, an attachment and a large download, with no file after a cancel or a failure",
   );
 } finally {
   for (const server of [site, other]) {

@@ -52,6 +52,10 @@ struct Options {
     /// Run the steps in this JavaScript file after Connect is ready.
     #[arg(long, requires = "probe")]
     probe_script: Option<PathBuf>,
+    /// Save each file in this folder. Without it, each save dialog is
+    /// cancelled.
+    #[arg(long, requires = "probe")]
+    probe_save: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -259,6 +263,7 @@ fn run(args: Options) -> Result<()> {
             read: args.probe_read,
             capture: args.capture,
             script,
+            save: args.probe_save,
         }),
     }
     .run(stop);

@@ -9,7 +9,7 @@ use ph_sdk::CancellationToken;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
     sync::mpsc,
@@ -23,12 +23,14 @@ use wry::{
 
 pub use ph_host::window::Window;
 
+mod download;
 mod external;
+use download::Downloads;
 
 /// Optional acceptance run. Invoked explicitly against an isolated profile.
-/// A normal session has no probe script. A run never opens the browser. It
-/// prints each such request to stdout as JSON, and the page receives it as a
-/// `ph-probe` event.
+/// A normal session has no probe script. A run never opens the browser or a
+/// dialog of the system. It prints each such request to stdout as JSON, and
+/// the page receives it as a `ph-probe` event.
 #[derive(Default, Debug)]
 pub struct Probe {
     pub create: Option<String>,
@@ -37,12 +39,17 @@ pub struct Probe {
     /// The body of an async function that uses Connect. The report has its
     /// result.
     pub script: Option<String>,
+    /// The folder that the user selects in each save dialog. Without it, the
+    /// user cancels.
+    pub save: Option<PathBuf>,
 }
 
-/// What the window reports about the system browser.
+/// What the window reports about the browser and the files of the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
     Opened(String),
+    Saved(PathBuf),
+    Cancelled(String),
     /// A message for the user.
     Failed(String),
 }
@@ -50,6 +57,8 @@ impl Event {
     fn to_json(&self) -> Value {
         match self {
             Self::Opened(url) => json!({"opened":url}),
+            Self::Saved(path) => json!({"saved":path}),
+            Self::Cancelled(name) => json!({"cancelled":name}),
             Self::Failed(message) => json!({"message":message}),
         }
     }
@@ -66,6 +75,9 @@ impl Events {
     }
     fn send(&self, event: Event) {
         let _ = self.sender.send(event);
+        self.wake();
+    }
+    fn wake(&self) {
         self.context.request_repaint();
     }
 }
@@ -199,6 +211,7 @@ impl WebWindow {
             Box::new(move |cc| {
                 let (events, received) = Events::new(cc.egui_ctx.clone());
                 Ok(Box::new(Shell {
+                    downloads: Rc::new(RefCell::new(Downloads::new(events.clone())?)),
                     events,
                     received,
                     notice: None,
@@ -234,6 +247,7 @@ struct Shell {
     stop: CancellationToken,
     result: Option<mpsc::Sender<Result<Option<Value>>>>,
     child: Option<Child>,
+    downloads: Rc<RefCell<Downloads>>,
     events: Events,
     received: mpsc::Receiver<Event>,
     /// A failure that the user has not closed yet.
@@ -249,6 +263,8 @@ impl Shell {
         crate::web::init_gtk()?;
         let allowed = origin(&self.config.url)?;
         let site = allowed.clone();
+        let started = self.downloads.clone();
+        let ended = self.downloads.clone();
         let mut context = WebContext::new(Some(self.config.profile.clone()));
         let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(&self.config.url)
@@ -258,7 +274,14 @@ impl Shell {
             .with_devtools(false)
             .with_bounds(bounds)
             .with_navigation_handler(move |address| origin(&address).is_ok_and(|o| o == allowed))
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .with_download_started_handler(move |address, path| {
+                started.borrow_mut().start(address, path);
+                true
+            })
+            .with_download_completed_handler(move |address, _, success| {
+                ended.borrow_mut().end(&address, success);
+            });
         #[cfg(target_os = "macos")]
         let builder = {
             use wry::WebViewBuilderExtDarwin;
@@ -398,6 +421,15 @@ impl Shell {
         }
         #[cfg(target_os = "linux")]
         crate::web::pump_gtk(ctx);
+        self.downloads
+            .borrow_mut()
+            .step(|name| match &self.config.probe {
+                Some(probe) => {
+                    let answer = probe.save.as_ref().map(|folder| folder.join(name));
+                    Box::pin(std::future::ready(Ok(answer)))
+                }
+                None => download::dialog(name, frame),
+            });
         while let Ok(event) = self.received.try_recv() {
             if self.config.probe.is_some() {
                 let report = event.to_json();
@@ -478,6 +510,14 @@ impl eframe::App for Shell {
         }
         self.child.take();
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.downloads.borrow_mut().close();
+        while let Ok(event) = self.received.try_recv() {
+            if let Event::Failed(message) = event {
+                eprintln!("{message}");
+            }
+        }
     }
 }
 

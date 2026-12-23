@@ -83,6 +83,19 @@ pub(crate) async fn stream<B: AsRef<[u8]>>(
     new.finish()
 }
 
+/// Copy a finished file. The system keeps its marks, such as the origin of a
+/// download.
+#[cfg(feature = "webview")]
+pub(crate) fn copy(source: &Path, path: &Path) -> Result<()> {
+    let new = Replacement::new(path, Access::Usual)?;
+    std::fs::copy(source, &new.temp)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&new.temp)?
+        .sync_all()?;
+    new.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
