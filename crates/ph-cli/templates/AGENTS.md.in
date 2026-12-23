@@ -1,0 +1,28 @@
+# @PROJECT@
+
+A Powerhouse application in Rust. `README.md` describes the folders and how to run the apps.
+
+## Check a change
+
+Run the commands of `.github/workflows/ci.yml` before you finish. They are:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo build --locked --lib --no-default-features --target wasm32-unknown-unknown
+cargo build --locked --package @PROJECT@-web --target wasm32-unknown-unknown
+```
+
+After a change of a model, also run `ph-rs model check`. It runs the cases in `cases/` against the WebAssembly build, and loads the package as a server does.
+
+## Rules
+
+- **A reducer is deterministic.** Every device replays the same operations and must get the same state. Take IDs and times from the input of the action. Read no clock, random number, file, network or global state.
+- **Do not change a model version that has documents.** Add a new version with an upgrade from the one before. This also applies to a new required field, another default and another error.
+- **Report a refused edit with a typed error** of the operation. Do not panic.
+- **Add a case to `cases/` for each new operation and each error.** Do not change an expected value to make a test pass.
+- **Check the access of the caller in a subgraph.** Read documents with the context of the request, and not with the one of the server.
+- `ph-rs generate` adds a model, editor, subgraph, processor or piece. It also writes the `mod.rs` files in the folders of these modules, so do not edit those by hand.
+- `ph-rs use` and `ph-rs use-local` change the version of the SDK. All `ph-*` crates must come from the same one.
+- The folders of local data, such as `.server`, hold signing keys. Never commit or copy them.

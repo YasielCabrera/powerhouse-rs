@@ -59,6 +59,36 @@ A drive created locally in Connect has its own history. Use the shared drive
 to see edits from the native app. After the offline cache installs, stop the
 server, edit a card and restart the server with the same settings.
 
+## Move to another computer
+
+The SDK comes from the folder in `Cargo.toml`, which exists only on this
+computer. Select a revision of its public repository before you push the
+project, build an image or work on another computer. Then commit `Cargo.lock`.
+
+```sh
+ph-rs use REVISION
+cargo test --all-features
+```
+
+`REVISION` is a commit or a tag. The same command later changes the version of
+the SDK, and `ph-rs use-local PATH` selects a checkout again.
+
+`.github/workflows/ci.yml` then checks each pull request. `AGENTS.md` lists the
+same commands. `rust-toolchain.toml` pins the compiler. The project has no
+license file, so choose one before you publish it.
+
+## Deploy the server
+
+```sh
+docker build -t @PROJECT@ .
+docker run --init -p 127.0.0.1:4001:4001 -e PH_ALLOW_PUBLIC_OPEN=true -v @PROJECT@:/data @PROJECT@
+```
+
+The volume keeps the documents and the signing key. `PH_ALLOW_PUBLIC_OPEN` lets
+everybody who reaches the port read and write, and the command opens the port on
+this computer only. Configure authentication before you open it to others. The
+address `/health` tells whether the server runs.
+
 ## Make it yours
 
 Run `cargo test --all-features` after editing the model. The portable cases in `cases/board.json` cover ordering, duplicate IDs, invalid positioning and removal. Run the same cases through the Wasm adapter when shipping your model for TypeScript.
@@ -87,8 +117,7 @@ Install the resulting archive and its declared peers in the TypeScript app.
 Import `ProjectBoardV1` from `@PROJECT@/document-models` or the full
 `documentModels` and `upgradeManifests` collections from `@PROJECT@`.
 
-Cargo dependencies point at the local SDK checkout. Keep that checkout available
-and pin both repositories in CI. Never commit data directories, credentials or keys.
+Never commit data directories, credentials or keys.
 
 ## License
 

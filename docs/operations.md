@@ -465,7 +465,7 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `import-desktop` | The settings file, `--package`, `--examples` and `--no-examples`. The command chooses the database. See [Replace a TypeScript desktop app](desktop.md#replace-a-typescript-desktop-app) |
 | `connect build`, `host inspect`, `host import` | `--package` |
 | `run HOST build`, `bundle` | `--package` and `--no-examples` |
-| `init`, `generate`, `build`, `model check`, `list`, `inspect`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |
+| `init`, `use`, `use-local`, `generate`, `build`, `model check`, `list`, `inspect`, `ps`, `stop`, `worker`, `package`, `registry`, and the other `connect` and `host` commands | None |
 
 The settings file is `--config` or `--switchboard-config`. Repeat `--package` on one side of the command name. Values on both sides are not combined, and the later side counts.
 
