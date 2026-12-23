@@ -1,7 +1,7 @@
 //! Workflows that are documents. The Reactor store is their only source, so a
 //! new start and a server that takes over know the same workflows. A server
 //! reads all of them once and then follows the log.
-use crate::{Definition, Engine, Policy, Result, Run, Value, Variable, Workflow, digest, json};
+use crate::{Definition, Engine, Policy, Result, Run, Value, Workflow, digest, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{Host, RequestContext};
 use ph_sdk::{
@@ -347,44 +347,6 @@ fn matters(event: &ph_store::Event) -> Result<bool> {
 fn limit(value: &mut Value) {
     let number = value.as_f64().filter(|n| *n > 0.);
     *value = number.map_or(Value::Null, |n| json!(n.ceil() as u64));
-}
-/// The value in the type of the variable, as when TypeScript starts a run.
-fn typed(variable: &Variable) -> Result<Value> {
-    let (key, value) = (&variable.key, &variable.value);
-    let text = value.as_str().map(str::trim);
-    let kind = variable.kind.as_deref().unwrap_or_default();
-    let unset = value.is_null() || value == "";
-    let typed = match kind {
-        "TEXT" if value.is_null() || value.is_string() => Some(value.clone()),
-        "TEXT" => Some(json!(value.to_string())),
-        "NUMBER" | "BOOLEAN" if unset => Some(Value::Null),
-        "NUMBER" if value.is_number() => Some(value.clone()),
-        "NUMBER" => match text {
-            Some("") => Some(json!(0)),
-            // A whole number stays one.
-            Some(text) => text.parse::<i64>().map(Value::from).ok().or_else(|| {
-                let number = text.parse::<f64>().ok();
-                number.filter(|n| n.is_finite()).map(Value::from)
-            }),
-            None => value.as_bool().map(|on| json!(u8::from(on))),
-        },
-        "BOOLEAN" => match text.map(str::to_ascii_lowercase).as_deref() {
-            Some("true" | "1") => Some(json!(true)),
-            Some("false" | "0") => Some(json!(false)),
-            Some(_) => None,
-            None => value
-                .as_bool()
-                .or_else(|| value.as_f64().map(|n| n != 0.))
-                .map(Value::from),
-        },
-        "JSON" => match text {
-            Some("") => Some(Value::Null),
-            Some(text) => serde_json::from_str(text).ok(),
-            None => Some(value.clone()),
-        },
-        _ => Some(value.clone()),
-    };
-    typed.with_context(|| format!("Variable \"{key}\" has the type {kind}, but its value has not"))
 }
 fn published(id: &str, state: &Value) -> Result<Option<Workflow>> {
     let mut version = state["published"].clone();
@@ -732,9 +694,7 @@ impl Engine {
         match published(id, state) {
             Ok(None) => {}
             Ok(Some(mut flow)) => {
-                let mut variables = flow.definition.variables.iter_mut();
-                let types = variables
-                    .try_for_each(|variable| typed(variable).map(|value| variable.value = value));
+                let types = flow.definition.convert();
                 entry.generation = digest(&(&ids, entry.status_text(), digest(&flow)?))?;
                 entry.problem = types
                     .and_then(|()| self.check_flow(&flow))
@@ -747,34 +707,5 @@ impl Engine {
             }
         }
         Ok(entry)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_variable_has_the_value_of_its_type() {
-        for (kind, value, expected) in [
-            ("TEXT", json!(5), Some(json!("5"))),
-            ("TEXT", json!({"a":1}), Some(json!("{\"a\":1}"))),
-            ("NUMBER", json!(" 5 "), Some(json!(5))),
-            ("NUMBER", json!("0.5"), Some(json!(0.5))),
-            ("NUMBER", json!(""), Some(Value::Null)),
-            ("NUMBER", json!("many"), None),
-            ("BOOLEAN", json!("TRUE"), Some(json!(true))),
-            ("BOOLEAN", json!(0), Some(json!(false))),
-            ("BOOLEAN", json!("yes"), None),
-            ("JSON", json!("[1]"), Some(json!([1]))),
-            ("JSON", json!("["), None),
-            ("", json!("5"), Some(json!("5"))),
-        ] {
-            let variable = Variable {
-                key: "v".into(),
-                value,
-                kind: Some(kind.into()),
-            };
-            assert_eq!(typed(&variable).ok(), expected, "{variable:?}");
-        }
     }
 }

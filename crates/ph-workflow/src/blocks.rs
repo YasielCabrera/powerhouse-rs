@@ -268,7 +268,8 @@ impl Action for NodeAction {
             "runId":c.run_id,"stepPath":c.path,"attempt":c.attempt,"idempotencyKey":c.idempotency_key,
             "executionType":if c.resume.is_some(){"RESUME"}else{"BEGIN"},"resumePayload":c.resume});
         let mut options = self.options.clone();
-        if c.credential.is_some() {
+        // A package can print what it gets.
+        if c.credential.is_some() || c.services.known.values().next().is_some() {
             options.output = Output::Discard;
         }
         execute_package(&self.specifier, &self.export, vec![arg], options)
