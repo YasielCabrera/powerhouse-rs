@@ -417,6 +417,12 @@ if (profiles.has("browser")) {
   if (!values["no-build"]) {
     js("Rust browser worker", "crates/ph-connect-worker/js/build.mjs");
     js(
+      "Rust browser worker with workflows",
+      "crates/ph-connect-worker/js/build.mjs",
+      "--runtime-only",
+      "--workflows",
+    );
+    js(
       "Original Connect tab and reference worker",
       "crates/ph-connect-worker/tests/connect/build.mjs",
     );
@@ -493,6 +499,12 @@ if (profiles.has("browser")) {
       browser + " site settings",
       node,
       ["crates/ph-connect/tests/settings.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " workflow screens",
+      node,
+      ["crates/ph-connect/tests/workflows.mjs"],
       { PH_BROWSER: browser },
     );
     add(
