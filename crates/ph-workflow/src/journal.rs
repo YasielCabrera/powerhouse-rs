@@ -10,7 +10,10 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use uuid::Uuid;
 pub(crate) const POOL: &str = "workflow.scheduler";
 pub(crate) const RUNS: &str = "workflow.runs";
@@ -27,6 +30,14 @@ pub(crate) struct Pool {
     /// The revision that failed. Earlier versions did not record it.
     #[serde(default)]
     parked_revisions: BTreeMap<String, String>,
+}
+/// What it means that a delivery already has a run.
+#[derive(Clone, Copy)]
+enum Known {
+    /// The same request again. It gets that run.
+    Same,
+    /// A repeated event, for this many milliseconds.
+    For(u64),
 }
 pub(crate) enum Slot {
     Taken,
@@ -89,10 +100,10 @@ impl Engine {
                     pool.remove(&row.key);
                     self.remove_links(&row.key, &mut batch).await?;
                     self.clear_run(&row.key).await?;
+                    self.release_claim(&job, &mut batch).await?;
                     batch
                         .guard(RUNS, &row.key, row.revision)
                         .delete(RUNS, &row.key)
-                        .delete(CLAIMS, &job.claim)
                         .delete(CANCEL, &row.key);
                 }
             }
@@ -107,6 +118,16 @@ impl Engine {
             }
         }
         self.discard_samples(flow, document).await
+    }
+    /// The claim goes with its run, unless a later run has it by now.
+    async fn release_claim(&self, job: &Journal, batch: &mut Commit) -> Result<()> {
+        let claim = self.store.get(CLAIMS, &job.claim).await?;
+        if claim.value.is_some_and(|run| run == job.run.id.as_str()) {
+            batch
+                .guard(CLAIMS, &job.claim, claim.revision)
+                .delete(CLAIMS, &job.claim);
+        }
+        Ok(())
     }
     /// Without the parked state of workflows that changed since.
     pub(crate) async fn pool(&self) -> Result<(u64, Pool)> {
@@ -202,6 +223,19 @@ impl Engine {
     pub async fn fire(&self, id: &str, delivery: &str, payload: Value) -> Result<Run> {
         self.admit(id, delivery, payload, None, None, None).await
     }
+    /// Start a run unless this delivery started one within `ttl`. What it
+    /// brings does not matter then.
+    pub(crate) async fn fire_once(
+        &self,
+        id: &str,
+        delivery: &str,
+        ttl: Duration,
+        payload: Value,
+    ) -> Result<Option<Run>> {
+        let known = Known::For(ttl.as_millis() as u64);
+        self.admit_as(id, delivery, payload, None, None, None, known)
+            .await
+    }
     pub(crate) async fn preview(
         &self,
         id: &str,
@@ -253,6 +287,22 @@ impl Engine {
         test: Option<(&str, Value, Option<BTreeSet<String>>)>,
         parent: Option<Parent>,
     ) -> Result<Run> {
+        self.admit_as(id, delivery, payload, previous, test, parent, Known::Same)
+            .await?
+            .context("a delivery without a run")
+    }
+    /// None only for a delivery that [`Known::For`] refuses.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_as(
+        &self,
+        id: &str,
+        delivery: &str,
+        payload: Value,
+        previous: Option<String>,
+        test: Option<(&str, Value, Option<BTreeSet<String>>)>,
+        parent: Option<Parent>,
+        known: Known,
+    ) -> Result<Option<Run>> {
         ensure!(
             !delivery.trim().is_empty() && delivery.len() <= 2048,
             "missing delivery identifier"
@@ -278,15 +328,24 @@ impl Engine {
         };
         for _ in 0..32 {
             let prior = self.store.get(CLAIMS, &claim).await?;
-            if let Some(v) = prior.value {
-                let stored = self
-                    .get(v.as_str().context("invalid delivery claim")?)
-                    .await?;
-                ensure!(
-                    stored.trigger == payload && stored.previous == previous,
-                    "delivery reused with different input"
-                );
-                return Ok(stored);
+            if let Some(v) = &prior.value {
+                let claimed = v.as_str().context("invalid delivery claim")?;
+                match known {
+                    Known::Same => {
+                        let stored = self.get(claimed).await?;
+                        ensure!(
+                            stored.trigger == payload && stored.previous == previous,
+                            "delivery reused with different input"
+                        );
+                        return Ok(Some(stored));
+                    }
+                    Known::For(ttl) => {
+                        let stored = self.find(claimed).await?;
+                        if stored.is_some_and(|run| now <= run.fired_at.saturating_add(ttl)) {
+                            return Ok(None);
+                        }
+                    }
+                }
             }
             let (revision, mut pool) = self.pool().await?;
             ensure!(
@@ -372,7 +431,7 @@ impl Engine {
                         self.leg_ended(Leg::of(&run), run.status, now);
                     }
                     self.wake.notify_one();
-                    return Ok(run);
+                    return Ok(Some(run));
                 }
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
@@ -720,9 +779,9 @@ impl Engine {
                 if job.run.finished_at.is_some_and(|t| t < before) && job.run.status.terminal() {
                     self.remove_links(&row.key, &mut batch).await?;
                     self.clear_run(&row.key).await?;
+                    self.release_claim(&job, &mut batch).await?;
                     batch
                         .guard(RUNS, &row.key, row.revision)
-                        .delete(CLAIMS, &job.claim)
                         .delete(RUNS, &row.key);
                     count += 1;
                 }

@@ -120,20 +120,15 @@ async fn signed_http_redelivery_and_invalid_signature() -> Result<()> {
         .json::<Value>()
         .await?;
     assert_eq!(actual["status"], "SUCCEEDED");
-    let second = post(sign(t + 1)?)
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
-    assert_eq!(actual["runId"], second["runId"]);
-    assert_eq!(engine.list(None, 10).await?.len(), 1);
+    let second = post(sign(t + 1)?).await?;
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.text().await?, "");
+    let runs = engine.list(None, 10).await?;
+    assert_eq!(runs.len(), 1);
+    let headers = &runs[0].trigger["headers"];
+    assert_eq!(headers["stripe-signature"], "[redacted]");
     let raw = serde_json::to_string(&store.export().await?)?;
-    for s in [
-        TOKEN,
-        "confidential-cookie",
-        "unexpected-auth",
-        "stripe-signature",
-    ] {
+    for s in [TOKEN, "confidential-cookie", "unexpected-auth", "v1="] {
         assert!(!raw.contains(s));
     }
     server.stop().await?;

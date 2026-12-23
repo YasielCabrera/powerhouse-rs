@@ -948,7 +948,19 @@ A workflow webhook needs a signature or token scheme. For a sender that supports
 
 ### Deliveries that start a workflow
 
-Each accepted delivery of a workflow webhook starts a run, also when an equal one came just before. If the sender repeats deliveries, set `dedupeField` of the trigger to the field with the ID of the event. An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or a full queue refuses the run. The run is then `CANCELLED` with the reason.
+Each accepted delivery of a workflow webhook starts a run, also when an equal one came just before. If the sender repeats deliveries, set `dedupeField` of the trigger to the field with the ID of the event:
+
+| `dedupeField` | Where the ID is |
+| --- | --- |
+| `"header:x-github-delivery"` | In a header |
+| `"body:data.object.id"` | In the body, also in a nested object |
+| `"id"` | In the query parameter `id`, or else at the top of the body |
+
+`challengeField` uses the same form. A second delivery with the same ID gets status 200 with an empty body and starts no run, also if its content differs. After `dedupeTtlSeconds`, which is 300 by default, the ID can start a run again. It can also do so when `retentionDays` has removed its run. A delivery without the field starts a run.
+
+The workflow gets all headers with names in lower case, for example `{{trigger.payload.headers.x-github-event}}`. Headers with credentials, such as `authorization`, `cookie` and the signature of the sender, have the value `[redacted]`. The headers that an identity proxy adds with its tokens are left out.
+
+An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run. The run is then `CANCELLED` with the reason. If 1,024 runs of all workflows together wait, the answer is 503 and the sender can repeat the delivery.
 
 ### Wait for a workflow run
 

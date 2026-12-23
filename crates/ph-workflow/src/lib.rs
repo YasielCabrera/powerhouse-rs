@@ -20,7 +20,7 @@ mod sources;
 mod subflows;
 mod template;
 mod triggers;
-pub use triggers::{Schedule, WebhookVerification, webhooks};
+pub use triggers::{Schedule, WebhookVerification, redact_headers, webhooks};
 mod runtime;
 mod types;
 mod unconfirmed;
