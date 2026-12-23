@@ -28,6 +28,12 @@ fn upgrade(url: &str) -> RequestBuilder {
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .header("sec-websocket-protocol", "graphql-transport-ws")
 }
+fn tools(url: &str) -> RequestBuilder {
+    Client::new()
+        .post(format!("{url}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+}
 /// One request for each kind of route, with its answer on a trusted name.
 fn requests(url: &str) -> Vec<(u16, RequestBuilder)> {
     let http = Client::new();
@@ -51,7 +57,7 @@ fn requests(url: &str) -> Vec<(u16, RequestBuilder)> {
                 .json(&json!({"query":"{__typename}"})),
         ),
         (101, upgrade(url)),
-        (401, http.post(format!("{url}/mcp"))),
+        (200, tools(url)),
         (200, http.get(format!("{url}/operations"))),
         (200, http.get(format!("{url}/metrics"))),
         (200, http.get(format!("{url}/explorer"))),
@@ -60,6 +66,10 @@ fn requests(url: &str) -> Vec<(u16, RequestBuilder)> {
     ]
 }
 async fn answers(url: &str, host: &str, refused: bool) -> Result<()> {
+    answers_with(url, host, refused, None).await
+}
+/// `tools` is the only name in `mcp.allowedHosts`.
+async fn answers_with(url: &str, host: &str, refused: bool, tools: Option<&str>) -> Result<()> {
     for (expected, request) in requests(url) {
         let request = request
             .header("host", host)
@@ -69,9 +79,16 @@ async fn answers(url: &str, host: &str, refused: bool) -> Result<()> {
         if refused {
             assert_eq!(status, 403, "{host} {route}");
             let body: Value = response.json().await?;
-            let code = &body["errors"][0]["extensions"]["code"];
+            let code = if route.ends_with("/mcp") {
+                assert_eq!(body["jsonrpc"], "2.0");
+                &body["error"]["data"]["code"]
+            } else {
+                &body["errors"][0]["extensions"]["code"]
+            };
             assert_eq!(code, "HOST_NOT_ALLOWED", "{route}");
         } else {
+            let hidden = route.ends_with("/mcp") && tools.is_some_and(|name| name != host);
+            let expected = if hidden { 403 } else { expected };
             assert_eq!(status.as_u16(), expected, "{host} {route}");
         }
     }
@@ -102,7 +119,7 @@ async fn an_open_server_refuses_names_that_it_does_not_know() -> Result<()> {
         "sb.example.org",
         "tools.example.org",
     ] {
-        answers(&url, host, false).await?;
+        answers_with(&url, host, false, Some("tools.example.org")).await?;
     }
     let drives =
         json!({"query":format!(r#"{{findDocuments(search:{{type:"{DRIVE}"}}){{items{{id}}}}}}"#)});
@@ -185,7 +202,6 @@ async fn allowed_pages_use_every_transport() -> Result<()> {
     for origins in [vec![], vec![PAGE], vec!["*"]] {
         let mut config = memory();
         config.server.origins = origins.iter().map(|&s| s.to_owned()).collect();
-        config.mcp = Some(Default::default());
         let server = Switchboard::start(config).await?;
         let url = server.url();
         for page in [PAGE, "https://other.example"] {
@@ -220,10 +236,15 @@ async fn allowed_pages_use_every_transport() -> Result<()> {
             let socket = from(upgrade(&url)).await?.status();
             let socket_expected = if expected.is_some() { 101 } else { 403 };
             assert_eq!(socket.as_u16(), socket_expected, "{origins:?} {page}");
-            // MCP asks an allowed page for its token.
-            let tools = from(Client::new().post(format!("{url}/mcp"))).await?;
-            let tools_expected = if expected.is_some() { 401 } else { 403 };
+            let tools = from(tools(&url)).await?;
+            let tools_expected = if expected.is_some() { 200 } else { 403 };
             assert_eq!(tools.status().as_u16(), tools_expected);
+            if expected.is_none() {
+                let body: Value = tools.json().await?;
+                assert_eq!(body["error"]["data"]["code"], "ORIGIN_NOT_ALLOWED");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains("PH_SWITCHBOARD_ORIGINS"), "{message}");
+            }
         }
         server.stop().await?;
     }

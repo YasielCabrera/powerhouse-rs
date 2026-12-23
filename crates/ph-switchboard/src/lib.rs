@@ -908,8 +908,8 @@ impl Installation {
             hooks,
             scopes,
         )?);
-        if let Some(options) = &config.mcp {
-            router = router.merge(mcp::router(host.clone(), options.clone()));
+        if let Some(options) = config.tools() {
+            router = router.merge(mcp::router(host.clone(), options));
         }
         if let Some(hooks) = workflow_routes {
             router = router.merge(hooks);

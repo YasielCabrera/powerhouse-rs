@@ -1,18 +1,23 @@
 //! The Rust MCP server is a transport over the authorized Reactor API.
-//! Stdio has a fixed local identity. HTTP authenticates every request and
-//! binds the caller to just that request, including stateless tool calls.
+//! Stdio has a fixed local identity. HTTP admits the callers that GraphQL
+//! admits and binds each one to just that request.
 mod actions;
 mod schema;
 mod views;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
+    body::to_bytes,
     extract::{Request, State},
-    http::{StatusCode, header::AUTHORIZATION, request::Parts},
+    http::{
+        StatusCode,
+        header::{ALLOW, AUTHORIZATION, CONTENT_TYPE},
+        request::Parts,
+    },
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
 };
-use ph_api::{Host, Identity};
+use ph_api::{Host, Identity, authorization, rpc_failure};
 use ph_sdk::{DocumentKey, Filter, system_models::DRIVE};
 pub use rmcp;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
@@ -23,10 +28,22 @@ use std::{collections::BTreeSet, sync::Arc};
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
-    pub allow_writes: bool,
-    pub allow_delete: bool,
+    /// Offer the tools that change documents. A server that leaves this out
+    /// offers them only on a loopback address, and [`router`] alone never does.
+    pub allow_writes: Option<bool>,
+    /// `false` leaves out the tools that delete. Otherwise they follow
+    /// `allow_writes`.
+    pub allow_delete: Option<bool>,
     pub allowed_action_types: Option<BTreeSet<String>>,
     pub allowed_hosts: Vec<String>,
+}
+impl Options {
+    pub fn writes(&self) -> bool {
+        self.allow_writes == Some(true)
+    }
+    pub fn deletes(&self) -> bool {
+        self.writes() && self.allow_delete != Some(false)
+    }
 }
 
 #[derive(Clone)]
@@ -94,7 +111,7 @@ fn catalog(options: &Options) -> Vec<Tool> {
             false,
         ),
     ];
-    if options.allow_writes {
+    if options.writes() {
         list.push(tool(
             "createDocument",
             "Create a document and optionally add it to a drive folder.",
@@ -103,7 +120,7 @@ fn catalog(options: &Options) -> Vec<Tool> {
             true,
         ));
         list.push(tool("addActions","Validate all actions first, then submit one batch. Inspect per-action results for reducer errors.",json!({"documentId":s,"id":s,"actions":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"type":s,"scope":s,"input":{}},"required":["type"],"additionalProperties":false}}}),&["actions"],true));
-        if options.allow_delete {
+        if options.deletes() {
             list.push(tool(
                 "deleteDocument",
                 "Delete a document and unlink its parents. Descendants are retained.",
@@ -275,29 +292,74 @@ impl ServerHandler for Tools {
     }
 }
 
+/// Admit the callers that GraphQL admits, also without a token when the
+/// server takes one from nobody. The tools then apply the permissions.
 async fn authenticate(State(host): State<Host>, mut request: Request, next: Next) -> Response {
-    if !host.trust.allows_page(request.headers()) {
-        return StatusCode::FORBIDDEN.into_response();
+    let headers = request.headers().clone();
+    if !host.trust.allows_page(&headers) {
+        return rpc_failure(
+            StatusCode::FORBIDDEN,
+            "ORIGIN_NOT_ALLOWED",
+            "This server does not accept requests of this web page. Add its origin to server.origins or PH_SWITCHBOARD_ORIGINS, if you trust it.",
+        );
     }
-    let auth = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    let Ok(identity) = host.authenticate_request(auth).await else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let identity = async {
+        let identity = host.authenticate_request(authorization(&headers)?).await?;
+        host.admit(&identity).await?;
+        anyhow::Ok(identity)
     };
-    if identity.claims().is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if host.admit(&identity).await.is_err() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    request.extensions_mut().insert(identity);
-    next.run(request).await
+    match identity.await {
+        Ok(identity) => request.extensions_mut().insert(identity),
+        Err(error) if error.to_string() == ph_api::gate::NO_LICENCE => {
+            return rpc_failure(StatusCode::FORBIDDEN, "FORBIDDEN", ph_api::gate::NO_LICENCE);
+        }
+        Err(_) => {
+            let message = if headers.contains_key(AUTHORIZATION) {
+                "Authentication failed. The token is invalid, expired or for another server. `ph-rs token` prints a new one."
+            } else {
+                "Authentication required. Send a token in the Authorization header. `ph-rs token` prints one."
+            };
+            return rpc_failure(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", message);
+        }
+    };
+    explain(next.run(request).await).await
 }
 
-/// Mount an authenticated stateless MCP endpoint. The origin check of the server
-/// applies in addition to its bearer-token and per-document policy. Serve this
+/// The transport refuses some requests with plain text. An MCP client expects
+/// a JSON-RPC error, which TypeScript sends in these cases too.
+async fn explain(response: Response) -> Response {
+    let json = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    let status = response.status();
+    if json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let text = to_bytes(body, 4096).await.unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let (code, message) = match status {
+        StatusCode::METHOD_NOT_ALLOWED => ("METHOD_NOT_ALLOWED", "Method not allowed."),
+        StatusCode::FORBIDDEN => (
+            "HOST_NOT_ALLOWED",
+            "MCP does not accept this host name. Add it to mcp.allowedHosts, if you trust it.",
+        ),
+        _ => ("INVALID_REQUEST", text.trim()),
+    };
+    let message = match message {
+        "" => status.canonical_reason().unwrap_or("request refused"),
+        text => text,
+    };
+    let mut answer = rpc_failure(status, code, message);
+    if let Some(allow) = parts.headers.get(ALLOW) {
+        answer.headers_mut().insert(ALLOW, allow.clone());
+    }
+    answer
+}
+
+/// Mount a stateless MCP endpoint for the callers of GraphQL. The origin check
+/// of the server applies in addition to its per-document policy. Serve this
 /// behind `Trust::protect`, which checks the host name.
 pub fn router(host: Host, options: Options) -> Router {
     use rmcp::transport::streamable_http_server::{

@@ -327,7 +327,7 @@ fn model_limits(limits: &mut ph_runtime::ModelLimits, read: Read<'_>) -> Result<
     Ok(())
 }
 
-pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
+pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<String>) -> Result<()> {
     // The name before PH_WORKFLOWS_SECRETS_MASTER_KEY. Without this check the
     // server would encrypt secrets with a key that the operator did not choose.
     ensure!(
@@ -373,12 +373,20 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
         config.analytics = Some(enabled);
     }
     match boolean(read, "MCP_ENABLED")? {
-        // Tools stay read-only until the configuration allows writes.
-        Some(true) => {
-            config.mcp.get_or_insert_default();
+        Some(true) if config.mcp.is_none() => {
+            notices.push("MCP_ENABLED=true has no effect, because the setting mcp turns MCP off. Remove that setting to turn it on.".into());
         }
         Some(false) => config.mcp = None,
-        None => {}
+        _ => {}
+    }
+    if let Some(allowed) = boolean(read, "PH_MCP_ALLOW_WRITES")? {
+        match &mut config.mcp {
+            Some(mcp) => mcp.allow_writes = Some(allowed),
+            None if allowed => {
+                notices.push("PH_MCP_ALLOW_WRITES=true has no effect, because MCP is off.".into())
+            }
+            None => {}
+        }
     }
     if let Some(storage) = read("PH_ATTACHMENT_STORAGE") {
         let settings = &mut config.attachments;

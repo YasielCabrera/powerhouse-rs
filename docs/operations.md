@@ -179,6 +179,7 @@ A restricted policy protects documents. It does not hide which software runs, be
 | Installed packages: name, version, document types, registry and time | Yes | Yes | Yes | No |
 | Version and Git commit, storage engine, number of sync channels, and defaults for new documents | Yes | Yes | Yes | No |
 | Whether workflows run | Yes | Yes | Yes | No |
+| The names and descriptions of the [MCP tools](#mcp-tools) | Yes | Yes | Yes | No |
 | The address and key that sign for workflows | No | No | No | No |
 | Credentials and profiles in the graph of `node.renownDirectory` | Yes | Yes | Yes | No |
 | Analytics: metrics, currencies, dimensions and series | Yes | No | No | No |
@@ -783,7 +784,8 @@ More TypeScript names map onto a Rust option:
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
 | `PH_WORKFLOWS_*` | [`workflowLimits`](#workflow-limits-and-addresses) |
 | `PH_ANALYTICS_ENABLED` | `analytics`, only in this port. See [analytics](#analytics) |
-| `MCP_ENABLED` | Turns on `mcp`. The tools stay read-only until `mcp.allowWrites` is set |
+| `MCP_ENABLED` | `false` turns `mcp` off. MCP is on without it, as in TypeScript. See [MCP tools](#mcp-tools) |
+| `PH_MCP_ALLOW_WRITES` | `mcp.allowWrites`, only in this port. See [MCP tools](#mcp-tools) |
 | `PH_INSPECTION_CALLS_PER_MINUTE` | `server.inspectionCallsPerMinute` (default 6). Operators have no limit |
 | `RENOWN_URL`, `SWITCHBOARD_URL` | `node.renown`. `SWITCHBOARD_URL` wins when both are set |
 | `PH_RENOWN_PRIVATE_KEY` | The application key, as a JSON Web Key pair. It replaces the key file in `node.dataDir` |
@@ -957,6 +959,24 @@ A server has the `analytics` query and the `analyticsStore` of packages, as in T
 - `dimensions` lists each path with a slash at the end, as TypeScript does. Its `label`, `description` and `icon` are `null` until a package sets one of them. A label counts for all sources, and for each dimension that has the path at that time. The last label replaces the one before it.
 - The store of a server that had analytics before is [converted at the first start](#storage-growth-and-cleanup).
 
+### MCP tools
+
+A server offers its documents to MCP clients at `/mcp`, as in TypeScript. **It admits the callers that GraphQL admits, with the same permissions.** On an `OPEN` server a client needs no token. With another policy, a client without a token can call the tools, but it gets only what GraphQL gives it. With `authorization.requireAuthenticatedCaller`, it gets status 401. A client sends its token as `Authorization: Bearer …`, and `ph-rs token` prints one.
+
+`mcp` in the `--config` file controls the endpoint:
+
+| Setting | Variable | Default | Effect |
+| --- | --- | --- | --- |
+| `mcp: false` | `MCP_ENABLED=false` | On | Turns MCP off. If either one says so, MCP stays off, and `MCP_ENABLED=true` then logs a warning |
+| `mcp.allowWrites` | `PH_MCP_ALLOW_WRITES` | `true` if the server listens on a loopback address, otherwise `false` | Offers the tools that change documents. The variable wins over the setting. TypeScript always offers these tools |
+| `mcp.allowDelete` | None | As `allowWrites` | `false` leaves out the tools that delete. Earlier versions left them out by default |
+| `mcp.allowedActionTypes` | None | Every type | The action types that `addActions` accepts |
+| `mcp.allowedHosts` | None | The [names of the server](#addresses-browsers-and-proxies) | `/mcp` then answers only to these names, not even to `localhost` |
+
+- The [host and origin rules](#addresses-browsers-and-proxies) apply to `/mcp` too.
+- A proxy on the same computer reaches a loopback server from everywhere. Set `mcp.allowWrites` to `false` there if its clients must not write with tools. GraphQL still lets them write what the policy allows.
+- A refused request gets a JSON-RPC error with the code `-32000` and `id: null`, as in TypeScript. This port adds a hint to the message and a name in `error.data.code`, such as `UNAUTHENTICATED`, `ORIGIN_NOT_ALLOWED` or `HOST_NOT_ALLOWED`.
+
 ### Additional services
 
 | Optional capability | Enable and verify |
@@ -966,7 +986,7 @@ A server has the `analytics` query and the `analyticsStore` of packages, as in T
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
 | Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. See [an erasure that does not finish](#an-erasure-that-does-not-finish). |
 | Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [run the first workflow](#run-the-first-workflow) and [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
-| MCP | Configure `mcp`. The `/mcp` endpoint authenticates each request and follows the [host and origin rules](#addresses-browsers-and-proxies) of the server. If `mcp.allowedHosts` is set, `/mcp` answers only to those names, not even to `localhost`. Writes, deletion and action filters have separate controls. For a single-user stdio application run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
+| MCP | On by default at `/mcp`. See [MCP tools](#mcp-tools). For a single-user stdio application on a store that no server uses, run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
 
 Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections. To change it, read [Replace a leaked key](#replace-a-leaked-key).

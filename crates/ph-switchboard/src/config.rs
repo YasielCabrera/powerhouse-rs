@@ -38,6 +38,9 @@ pub struct Config {
     pub authorization: Access,
     pub attachments: Attachments,
     pub privacy: Option<ph_privacy::Options>,
+    /// The tools for MCP clients at `/mcp`, which a server has unless this is
+    /// `false`. `true` takes the defaults of an absent setting.
+    #[serde(with = "tools")]
     pub mcp: Option<ph_mcp::Options>,
     /// The analytics graph and the `analyticsStore` of packages, which a
     /// server has unless this is false. `true` also adds a `Count` row for
@@ -88,7 +91,7 @@ impl Default for Config {
             authorization: Default::default(),
             attachments: Default::default(),
             privacy: None,
-            mcp: None,
+            mcp: Some(Default::default()),
             analytics: None,
             ai: None,
             telemetry: None,
@@ -109,6 +112,32 @@ impl Default for Config {
         }
     }
 }
+/// MCP settings in a file: `false`, `true` or an object.
+mod tools {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        mcp: &Option<ph_mcp::Options>,
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        match mcp {
+            Some(options) => options.serialize(out),
+            None => out.serialize_bool(false),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<Option<ph_mcp::Options>, D::Error> {
+        match Value::deserialize(input)? {
+            // An earlier version wrote null for a server without MCP.
+            Value::Bool(false) | Value::Null => Ok(None),
+            Value::Bool(true) => Ok(Some(Default::default())),
+            value => serde_json::from_value(value)
+                .map(Some)
+                .map_err(D::Error::custom),
+        }
+    }
+}
+
 /// The example models are for tutorials. A server offers them only on request,
 /// so an absent key does not take the default of the local tools.
 fn server_node<'de, D: Deserializer<'de>>(input: D) -> Result<NodeConfig, D::Error> {
@@ -583,7 +612,9 @@ impl Config {
     /// without a token, and the names of the network are unknown here.
     pub fn trust(&self) -> Result<ph_api::Trust> {
         let s = &self.server;
-        let mut trust = ph_api::Trust::default().forwarded_headers(s.trust_forwarded_headers);
+        let mut trust = ph_api::Trust::default()
+            .forwarded_headers(s.trust_forwarded_headers)
+            .rpc_path("/mcp");
         if let Some(origin) = &s.public_url {
             trust = trust
                 .public_origin(origin)
@@ -612,6 +643,15 @@ impl Config {
             trust = trust.allow_host(ph_api::ANY)?;
         }
         Ok(trust)
+    }
+    /// The MCP settings in use. Without a choice, the tools can write only
+    /// where other computers do not reach this server directly.
+    pub fn tools(&self) -> Option<ph_mcp::Options> {
+        let mut options = self.mcp.clone()?;
+        options
+            .allow_writes
+            .get_or_insert(self.server.host.is_loopback());
+        Some(options)
     }
     pub fn drain(&self) -> Duration {
         Duration::from_secs(self.server.drain_seconds)
@@ -979,11 +1019,14 @@ impl Config {
         {
             options.cache_ttl_ms = value.parse()?;
         }
-        environment::apply(self, read)?;
-        Ok(environment::ignored(read)
-            .into_iter()
-            .map(|(name, advice)| format!("{name} has no effect on this server: {advice}"))
-            .collect())
+        let mut notices = vec![];
+        environment::apply(self, read, &mut notices)?;
+        notices.extend(
+            environment::ignored(read)
+                .into_iter()
+                .map(|(name, advice)| format!("{name} has no effect on this server: {advice}")),
+        );
+        Ok(notices)
     }
 }
 

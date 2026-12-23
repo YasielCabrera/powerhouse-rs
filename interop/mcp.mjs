@@ -132,7 +132,12 @@ console.log(
 );
 await withSwitchboard(async ({ url, authorization, revoke }) => {
   const endpoint = new URL(url + "/mcp");
-  assert.equal((await fetch(endpoint, { method: "POST" })).status, 401);
+  const refused = await fetch(endpoint, {
+    method: "POST",
+    headers: { authorization: "Bearer unknown" },
+  });
+  assert.equal(refused.status, 401);
+  assert.equal((await refused.json()).error.code, -32000);
   assert.equal(
     (
       await fetch(endpoint, {
@@ -141,6 +146,15 @@ await withSwitchboard(async ({ url, authorization, revoke }) => {
       })
     ).status,
     403,
+  );
+  // This server hides its documents from callers without a token.
+  await connect(
+    new StreamableHTTPClientTransport(endpoint),
+    async (client, call) => {
+      assert.equal((await client.listTools()).tools.length, 9);
+      assert.deepEqual(await call("getDrives"), { drives: [] });
+      await call("createDocument", { documentType: "lab/sprint" }, true);
+    },
   );
   const transport = new StreamableHTTPClientTransport(endpoint, {
     requestInit: { headers: { authorization } },
@@ -156,5 +170,5 @@ await withSwitchboard(async ({ url, authorization, revoke }) => {
   });
 });
 console.log(
-  "PASS  TypeScript MCP over authenticated HTTP, wrong origin, missing token and in-flight credential revocation",
+  "PASS  TypeScript MCP over HTTP with and without a token, wrong origin, invalid token and in-flight credential revocation",
 );
