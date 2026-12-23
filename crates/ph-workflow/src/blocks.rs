@@ -1,6 +1,6 @@
 use crate::{Result, RunResponse, Services, Value, WaitKind, WaitRequest, async_trait, json};
 use anyhow::{Context, bail, ensure};
-use ph_extensions::{NodeOptions, Output, execute_package};
+use ph_extensions::{NodeOptions, Output, PieceProcess, execute_package};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use zeroize::Zeroizing;
@@ -133,6 +133,8 @@ pub struct Call<'a> {
     pub now_ms: u64,
     pub timeout: Duration,
     pub services: &'a Services<'a>,
+    /// What [`Action::prepare`] gave for this call.
+    pub process: Option<PieceProcess>,
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -261,8 +263,8 @@ pub trait Action: Send + Sync + 'static {
     }
     /// Get ready for a call. This has no outcome that could be lost, and it
     /// does not count towards the timeout of the step.
-    async fn prepare(&self) -> Result<()> {
-        Ok(())
+    async fn prepare(&self) -> Result<Option<PieceProcess>> {
+        Ok(None)
     }
     async fn execute(&self, call: Call<'_>) -> std::result::Result<Outcome, Failure>;
 }

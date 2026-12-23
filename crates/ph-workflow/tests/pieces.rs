@@ -556,6 +556,39 @@ async fn only_a_request_that_is_safe_to_repeat_is_sent_again() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_call_that_times_out_ends_alone() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("trace");
+    let nap = |id: &str, ms: u32| flow(id, Value::Null, vec![step("a", "nap", json!({"ms":ms}))]);
+    let haunt = step("a", "haunt", json!({"file":file}));
+    let engine = builder(memory())
+        .await?
+        .workflow(nap("long", 5_000)?)?
+        .workflow(nap("short", 0)?)?
+        .workflow(flow("haunt", Value::Null, vec![haunt])?)?
+        .build()?;
+    let (long, late) = tokio::try_join!(
+        engine.run("long", "1", json!({})),
+        engine.run("haunt", "1", json!({})),
+    )?;
+    assert_eq!(late.steps[0].status, StepStatus::Indeterminate, "{late:?}");
+    assert_eq!(long.status, Status::Succeeded, "{:?}", long.error);
+    // The late call is over, so it does nothing more behind its outcome.
+    let size = || std::fs::metadata(&file).map(|file| file.len());
+    let before = size().context("the call did nothing")?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(size()?, before);
+    // Calls that follow each other share one process.
+    let mut processes = std::collections::BTreeSet::new();
+    for delivery in ["1", "2", "3"] {
+        let run = engine.run("short", delivery, json!({})).await?;
+        processes.insert(run.steps[0].output["process"].to_string());
+    }
+    assert_eq!(processes.len(), 1, "{processes:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Result<()> {
     let once = json!({"maxAttempts":1});
     let twice = json!({"maxAttempts":2});

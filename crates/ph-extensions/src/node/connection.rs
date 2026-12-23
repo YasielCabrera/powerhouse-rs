@@ -322,11 +322,14 @@ impl Connection {
     pub(super) fn alive(&self) -> bool {
         !self.stop.is_cancelled() && !self.writer.is_closed()
     }
-    /// Whether it works on a call that nobody waits for any more.
-    pub(super) fn ending(&self) -> bool {
-        let routes = lock(&self.routes);
-        let mut calls = routes.values().filter(|route| !route.stream);
-        self.alive() && calls.any(|route| route.packets.is_closed())
+    /// Whether it runs and works on nothing.
+    pub(super) fn idle(&self) -> bool {
+        self.alive() && lock(&self.routes).is_empty()
+    }
+    /// End the process now. The token says when it has ended.
+    pub(super) fn end(&self) -> CancellationToken {
+        self.stop.cancel();
+        self.ended.clone()
     }
     /// The end of the process is no fault from now on.
     pub(super) fn closing(&self) {

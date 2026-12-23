@@ -1,5 +1,7 @@
 // A workflow piece in the shape Activepieces publishes. Each block exercises
 // one part of the context that the host provides.
+import { appendFileSync } from "node:fs";
+
 const text = (required = false, extra = {}) => ({
   type: "SHORT_TEXT",
   displayName: "Text",
@@ -141,6 +143,23 @@ const actions = {
     "sluggish",
     {},
     () => new Promise((resolve) => setTimeout(resolve, 20_000)),
+    { defaultTimeoutSeconds: 1 },
+  ),
+  // Describes itself differently in each process.
+  nap: block(
+    "nap",
+    { ms: { ...number, defaultValue: process.pid } },
+    async ({ propsValue: { ms } }) => {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return { process: process.pid };
+    },
+  ),
+  // Never ends, and leaves a trace for as long as it works.
+  haunt: block(
+    "haunt",
+    { file: text(true) },
+    ({ propsValue: { file } }) =>
+      new Promise(() => setInterval(() => appendFileSync(file, "."), 20)),
     { defaultTimeoutSeconds: 1 },
   ),
   // The name of the published HTTP piece's action.

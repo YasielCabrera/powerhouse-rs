@@ -481,7 +481,7 @@ The log has what package code writes to its console, line by line:
 
 ### Limit the code of packages
 
-Each export of a package runs in its own Node process, which also runs all of its subscriptions. TypeScript has no limits for this code. Set the limits of each process in `extensionLimits`, or with a variable:
+Each export of a package runs in its own Node process, which also runs all of its subscriptions. A workflow piece has [one process for each call](#settle-a-step-whose-outcome-is-unknown). TypeScript has no limits for this code. Set the limits of each process in `extensionLimits`, or with a variable:
 
 | `extensionLimits` | Variable | Default | Applies to |
 | --- | --- | --- | --- |
@@ -994,7 +994,7 @@ A step that is safe to repeat never gets this state. It fails like any other ste
 
 Every other action of a piece counts as `EXTERNAL`. At a start, the log names each such step that has a retry or an `error` branch.
 
-All calls of one piece share a worker. A call that times out ends this worker, and with it the other calls that are at work there.
+A piece has one Node process for each call that is at work, as in TypeScript. A call that times out ends its own process, and the other calls continue. One process of each piece keeps running for the next call. The others end about a minute after a busy time. Each needs its own memory, so lower `maxParallel` in `workflowLimits` if the server has little. Calls outside a run, for example for the options of a field in the editor, use at most four more processes of each piece.
 
 To go on after an `INDETERMINATE` step, first look at the target, for example the list of payments. Then an administrator uses `/graphql/workflows`. `path` is the `path` of the step in the run, or its `stepId` if `path` is empty.
 

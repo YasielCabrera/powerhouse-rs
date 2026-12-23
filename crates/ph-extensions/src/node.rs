@@ -1,6 +1,7 @@
 mod connection;
 pub(crate) use connection::forward;
 mod http;
+mod pool;
 mod streams;
 use crate::{Database, Result, Value, json};
 use anyhow::{Context, bail, ensure};
@@ -9,6 +10,7 @@ pub use http::{ByteStream, HttpReply};
 use ph_api::RequestContext;
 pub use ph_model_js::{NodeOptions, Output};
 use ph_packages::VerifiedPackage;
+pub use pool::PieceProcess;
 use std::{collections::BTreeSet, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -33,6 +35,8 @@ pub struct PieceCall<'a> {
     pub write: bool,
     pub host: Option<&'a dyn PieceHost>,
     pub timeout: Option<Duration>,
+    /// From [`Node::reserve`]. Without it, a process may have to start first.
+    pub process: Option<PieceProcess>,
 }
 /// What a single request may reach while it runs.
 #[derive(Default)]
@@ -272,6 +276,8 @@ struct Worker {
     options: NodeOptions,
     description: Value,
     live: Mutex<Option<Arc<Connection>>>,
+    /// The processes of a piece, which has none in `live`.
+    pool: pool::Pool,
     closing: ph_sdk::CancellationToken,
 }
 #[derive(Clone)]
@@ -287,12 +293,17 @@ impl Node {
     ) -> Result<Self> {
         let (session, description) =
             Connection::start_in_time(&entry, &options, setup.as_ref()).await?;
+        let (live, idle) = match entry.kind() {
+            "piece" => (None, Some(session)),
+            _ => (Some(session), None),
+        };
         Ok(Self(Arc::new(Worker {
             setup,
             entry,
             options,
             description,
-            live: Mutex::new(Some(session)),
+            live: Mutex::new(live),
+            pool: pool::Pool::new(idle),
             closing: Default::default(),
         })))
     }
@@ -316,12 +327,16 @@ impl Node {
             piece: call.host,
             ..Default::default()
         };
-        self.request_in(
-            request,
-            scope,
-            call.timeout.unwrap_or(self.0.options.timeout),
-        )
-        .await
+        let (_turn, process) = match call.process {
+            Some(process) => (None, process),
+            None => {
+                let turn = self.0.pool.turn().await?;
+                (Some(turn), self.reserve().await?)
+            }
+        };
+        let timeout = call.timeout.unwrap_or(self.0.options.timeout);
+        self.exchange_with(process.connection(), request, scope, timeout)
+            .await
     }
     pub fn package(&self) -> Option<&str> {
         self.0.entry.package.as_ref().map(|p| p.name.as_str())
@@ -377,21 +392,14 @@ impl Node {
             self.0.entry.kind() != "plugin",
             "lifecycle plugin stopped, restart the host"
         );
-        let (connection, desc) =
-            Connection::start_in_time(&self.0.entry, &self.0.options, self.0.setup.as_ref())
-                .await?;
+        let (connection, desc) = self.restart().await?;
         ensure!(desc == self.0.description, "extension changed on restart");
         *live = Some(connection.clone());
         Ok(connection)
     }
-    /// Start the process if it does not run, before the time of a call counts.
-    /// A call that the host ended can still work until its process ends, so the
-    /// next try must neither run beside it nor end with it.
-    pub async fn ready(&self) -> Result<()> {
-        while self.connection().await?.ending() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok(())
+    /// Another process of the same package, and how it describes itself.
+    async fn restart(&self) -> Result<(Arc<Connection>, Value)> {
+        Connection::start_in_time(&self.0.entry, &self.0.options, self.0.setup.as_ref()).await
     }
     /// Start the process if it does not run.
     pub(crate) async fn start(&self) -> Result<()> {
@@ -446,6 +454,15 @@ impl Node {
     ) -> Result<Value> {
         // A new process must not lose its start to the limit of one call.
         let worker = self.connection().await?;
+        self.exchange_with(&worker, request, scope, timeout).await
+    }
+    async fn exchange_with(
+        &self,
+        worker: &Connection,
+        request: Value,
+        scope: Scope<'_>,
+        timeout: Duration,
+    ) -> Result<Value> {
         tokio::time::timeout(timeout, async {
             tokio::select! {
                 result=worker.exchange_in(request,scope)=>result,
@@ -460,17 +477,19 @@ impl Node {
     }
     pub async fn close(&self) -> Result<()> {
         self.0.closing.cancel();
-        let mut live = self.0.live.lock().await;
-        if let Some(session) = live.take().filter(|s| s.alive()) {
+        let mut sessions = self.0.pool.drain();
+        sessions.extend(self.0.live.lock().await.take());
+        let limit = self.0.options.timeout.min(Duration::from_secs(5));
+        let closed = sessions.iter().filter(|s| s.alive()).map(|session| async {
             session.closing();
-            let result = tokio::time::timeout(
-                self.0.options.timeout.min(Duration::from_secs(5)),
-                session.exchange(json!({"method":"close"}), None, false, None),
-            )
-            .await;
+            let request = json!({"method":"close"});
+            let work = session.exchange(request, None, false, None);
+            let result = tokio::time::timeout(limit, work).await;
             session.finish().await;
             result.context("extension did not drain")??;
-        }
-        Ok(())
+            anyhow::Ok(())
+        });
+        let closed = futures::future::join_all(closed).await;
+        closed.into_iter().collect()
     }
 }

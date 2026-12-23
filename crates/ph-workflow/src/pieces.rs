@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use ph_api::{Api, RequestContext, WeakApi};
-use ph_extensions::{Node, NodeOptions, Output, PackageEntry, PieceCall};
+use ph_extensions::{Node, NodeOptions, Output, PackageEntry, PieceCall, PieceProcess};
 use ph_sdk::reactor::Observation;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -159,6 +159,7 @@ impl Block {
         property: Option<&str>,
         services: Option<&Services<'_>>,
         timeout: Option<Duration>,
+        process: Option<PieceProcess>,
     ) -> std::result::Result<Reply, Failure> {
         let write = task == "run" && self.declaration() == Some("write");
         let ctx = if self.declaration().is_some() && task != "onDisable" {
@@ -179,6 +180,7 @@ impl Block {
                 write,
                 host: services.map(|s| s as &dyn ph_extensions::PieceHost),
                 timeout,
+                process,
             })
             .await
             .map_err(|error| {
@@ -234,8 +236,8 @@ impl Action for Block {
             self.effect
         }
     }
-    async fn prepare(&self) -> Result<()> {
-        self.node.ready().await
+    async fn prepare(&self) -> Result<Option<PieceProcess>> {
+        self.node.reserve().await.map(Some)
     }
     async fn options_for(
         &self,
@@ -248,7 +250,7 @@ impl Action for Block {
         let context = json!({"workflowId":workflow,"propsValue":input,"searchValue":search,
             "credential":secret.map(crate::Secret::expose)});
         match self
-            .invoke("options", context, Some(property), None, None)
+            .invoke("options", context, Some(property), None, None, None)
             .await
         {
             Ok(mut reply) => {
@@ -305,7 +307,14 @@ impl Action for Block {
         // rather than left running behind a step that has already failed.
         let started = std::time::Instant::now();
         let reply = self
-            .invoke(task, message, None, Some(c.services), Some(c.timeout))
+            .invoke(
+                task,
+                message,
+                None,
+                Some(c.services),
+                Some(c.timeout),
+                c.process,
+            )
             .await;
         c.services.engine.observe(Observation::WorkflowPhase {
             phase: "worker.run",
