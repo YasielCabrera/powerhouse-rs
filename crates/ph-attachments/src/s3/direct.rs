@@ -8,22 +8,85 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::http::{Method, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hmac::{Hmac, Mac};
 use object_store::{
     ObjectStoreExt,
     aws::{AmazonS3, AmazonS3Builder},
     prefix::PrefixStore,
-    signer::{SignedUrlOptions, Signer},
+    signer::Signer,
 };
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use ph_store::Commit;
 use ph_wire::{millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use url::{Position, Url};
 
+const CHECKSUM: &str = "x-amz-checksum-sha256";
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 pub(crate) const CLEANUP: &str = "attachments.incoming";
 #[derive(Clone)]
 pub(crate) struct Direct {
     store: AmazonS3,
     prefix: String,
+}
+/// Sign an address that has the other parameters of AWS Signature Version 4
+/// again, with these headers next to its host.
+fn sign(
+    method: &Method,
+    mut url: Url,
+    headers: &BTreeMap<&str, String>,
+    secret: &str,
+) -> Result<Url> {
+    let host = url[Position::BeforeHost..Position::AfterPort].to_owned();
+    let mut headers = headers.clone();
+    headers.insert("host", host);
+    let names = headers.keys().copied().collect::<Vec<_>>().join(";");
+    let mut query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+    query.remove("X-Amz-Signature");
+    query.insert("X-Amz-SignedHeaders".into(), names.clone());
+    let part = |name: &str| query.get(name).context("incomplete S3 address");
+    let date = part("X-Amz-Date")?;
+    let scope = part("X-Amz-Credential")?;
+    let (_, scope) = scope.split_once('/').context("invalid S3 credential")?;
+
+    let encoded = |text: &str| utf8_percent_encode(text, UNRESERVED).to_string();
+    let parameters: Vec<_> = query
+        .iter()
+        .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)))
+        .collect();
+    let parameters = parameters.join("&");
+    let lines: String = headers
+        .iter()
+        .map(|(name, value)| {
+            let words: Vec<_> = value.split_whitespace().collect();
+            format!("{name}:{}\n", words.join(" "))
+        })
+        .collect();
+    let request = format!(
+        "{method}\n{}\n{parameters}\n{lines}\n{names}\nUNSIGNED-PAYLOAD",
+        url.path()
+    );
+    let request = hex::encode(Sha256::digest(request));
+    let text = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{request}");
+    let mac = |key: &[u8], text: &str| -> Result<Vec<u8>> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
+        mac.update(text.as_bytes());
+        Ok(mac.finalize().into_bytes().to_vec())
+    };
+    let mut key = format!("AWS4{secret}").into_bytes();
+    // The day, the region, the service and the end of the scope.
+    for part in scope.split('/') {
+        key = mac(&key, part)?;
+    }
+    let signature = hex::encode(mac(&key, &text)?);
+    url.set_query(Some(&format!("{parameters}&X-Amz-Signature={signature}")));
+    Ok(url)
 }
 fn incoming(id: &str) -> Path {
     Path::from(format!("incoming/{id}"))
@@ -40,26 +103,35 @@ impl Direct {
             .as_deref()
             .context("missing S3 checksum")?;
         let checksum = STANDARD.encode(hex::decode(hash)?);
+        let size = r.options.size_bytes.context("missing S3 upload size")?;
         let mime = &r.options.mime_type;
-        let options = SignedUrlOptions::new()
-            .with_signed_header(header::CONTENT_TYPE, mime.parse()?)
-            .with_signed_header(
-                header::HeaderName::from_static("x-amz-checksum-sha256"),
-                checksum.parse()?,
-            );
+        // Without the length, the address would take any file with this digest.
+        let headers = BTreeMap::from([
+            (header::CONTENT_LENGTH.as_str(), size.to_string()),
+            (header::CONTENT_TYPE.as_str(), mime.clone()),
+            (CHECKSUM, checksum.clone()),
+        ]);
         let url = self
-            .store
-            .signed_url_opts(
-                Method::PUT,
-                &self.key(&incoming(&r.reservation_id)),
-                Duration::from_secs(ttl.into()),
-                &options,
-            )
+            .signed_put(&self.key(&incoming(&r.reservation_id)), ttl, &headers)
             .await
             .map_err(|_| anyhow::anyhow!("could not sign S3 upload"))?;
+        // Every HTTP client sends the length itself, and a page may not set it.
         Ok(
-            json!({"kind":"presigned-put","method":"PUT","headers":{"content-type":mime,"x-amz-checksum-sha256":checksum},"url":url.as_str(),"expiresAtUtc":r.expires_at_utc}),
+            json!({"kind":"presigned-put","method":"PUT","headers":{"content-type":mime,CHECKSUM:checksum},"url":url.as_str(),"expiresAtUtc":r.expires_at_utc}),
         )
+    }
+    /// The object store knows the address and the credentials, but it refuses
+    /// to sign a length.
+    async fn signed_put(
+        &self,
+        key: &Path,
+        ttl: u32,
+        headers: &BTreeMap<&str, String>,
+    ) -> Result<Url> {
+        let ttl = Duration::from_secs(ttl.into());
+        let url = self.store.signed_url(Method::PUT, key, ttl).await?;
+        let credential = self.store.credentials().get_credential().await?;
+        sign(&Method::PUT, url, headers, &credential.secret_key)
     }
     pub(crate) async fn download(&self, path: &Path, ttl: u64) -> Result<Value> {
         let expires = millis_iso(parse_millis(&timestamp())? + i64::try_from(ttl)? * 1000)?;
@@ -203,5 +275,88 @@ impl Service {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Options;
+    use object_store::signer::SignedUrlOptions;
+
+    fn direct(endpoint: &str) -> Result<Direct> {
+        let store = AmazonS3Builder::new()
+            .with_region("us-east-1")
+            .with_bucket_name("files")
+            .with_access_key_id("local")
+            .with_secret_access_key("test/secret+key")
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .build()?;
+        Ok(Direct {
+            store,
+            prefix: "tenant/a_b.c~d".into(),
+        })
+    }
+    fn parameter(url: &Url, name: &str) -> Option<String> {
+        let mut pairs = url.query_pairs();
+        pairs.find(|(key, _)| key == name).map(|(_, v)| v.into())
+    }
+
+    /// The signature over the length keeps a client from storing more bytes
+    /// than it announced.
+    #[tokio::test]
+    async fn an_upload_address_is_only_good_for_the_announced_size() -> Result<()> {
+        let direct = direct("https://s3.example.org")?;
+        let reservation = Reservation {
+            reservation_id: "one".into(),
+            options: Options::new("a.txt", "text/plain").hash_first(&crate::hash(b"abc"), 3),
+            created_at_utc: timestamp(),
+            expires_at_utc: timestamp(),
+            reference: None,
+        };
+        let target = direct.upload(&reservation, 60).await?;
+        let url = Url::parse(target["url"].as_str().context("url")?)?;
+        assert_eq!(
+            parameter(&url, "X-Amz-SignedHeaders").as_deref(),
+            Some("content-length;content-type;host;x-amz-checksum-sha256")
+        );
+        assert_eq!(parameter(&url, "X-Amz-Expires").as_deref(), Some("60"));
+        assert!(target["headers"].get("content-length").is_none());
+        Ok(())
+    }
+
+    /// For the headers that both can sign, the result is that of the library.
+    #[tokio::test]
+    async fn signatures_agree_with_the_object_store() -> Result<()> {
+        for endpoint in ["https://s3.example.org", "http://127.0.0.1:9000/base"] {
+            let direct = direct(endpoint)?;
+            let headers = BTreeMap::from([
+                ("content-type", " text/plain;  charset=utf-8".to_owned()),
+                (
+                    CHECKSUM,
+                    "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=".to_owned(),
+                ),
+            ]);
+            let options =
+                headers
+                    .iter()
+                    .try_fold(SignedUrlOptions::new(), |options, (name, value)| {
+                        let name = header::HeaderName::try_from(*name)?;
+                        anyhow::Ok(options.with_signed_header(name, value.parse()?))
+                    })?;
+            let key = direct.key(&incoming("one"));
+            let ttl = Duration::from_secs(60);
+            let expected = direct
+                .store
+                .signed_url_opts(Method::PUT, &key, ttl, &options)
+                .await?;
+            let signed = sign(&Method::PUT, expected.clone(), &headers, "test/secret+key")?;
+            assert_eq!(signed.path(), expected.path());
+            for name in ["X-Amz-SignedHeaders", "X-Amz-Date", "X-Amz-Signature"] {
+                assert_eq!(parameter(&signed, name), parameter(&expected, name));
+            }
+        }
+        Ok(())
     }
 }
