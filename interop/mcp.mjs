@@ -1,7 +1,10 @@
 // The real JS MCP client talks to both Rust transports. Then the same calls go
 // to the TypeScript endpoint, to compare the tools and the error codes.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  StdioClientTransport,
+  getDefaultEnvironment,
+} from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { setupMcpServer } from "@powerhousedao/reactor-mcp";
 import { driveDocumentModelModule } from "@powerhousedao/shared/document-drive";
@@ -15,6 +18,17 @@ function stdio(...args) {
   return new StdioClientTransport({
     command: process.env.PH_MCP ?? "target/debug/ph-mcp",
     args: ["--memory", ...args],
+  });
+}
+
+/** `ph-rs mcp` passes the messages of a stdio client to a running server. */
+function bridge(url, token) {
+  const args = ["mcp", "--url", url];
+  if (token) args.push("--token-env", "TEAM_TOKEN");
+  return new StdioClientTransport({
+    command: "target/debug/ph-rs",
+    args,
+    env: { ...getDefaultEnvironment(), TEAM_TOKEN: token ?? "" },
   });
 }
 
@@ -162,6 +176,18 @@ await withSwitchboard(async ({ url, authorization, revoke }) => {
       await call("createDocument", { documentType: "lab/sprint" }, true);
     },
   );
+  await connect(bridge(url, authorization), async (client, call) => {
+    assert.equal((await client.listTools()).tools.length, 12);
+    const type = { documentType: "lab/sprint" };
+    const { documentId } = await call("createDocument", type);
+    await call("getDocument", { documentId });
+    await call("deleteDocument", { documentId });
+    await call("getDocument", { documentId }, true);
+  });
+  await assert.rejects(
+    connect(bridge(url, "unknown"), () => {}),
+    /refused the token/,
+  );
   const transport = new StreamableHTTPClientTransport(endpoint, {
     requestInit: { headers: { authorization } },
   });
@@ -176,7 +202,7 @@ await withSwitchboard(async ({ url, authorization, revoke }) => {
   });
 });
 console.log(
-  "PASS  TypeScript MCP over HTTP with and without a token, wrong origin, invalid token and in-flight credential revocation",
+  "PASS  TypeScript MCP over HTTP with and without a token, wrong origin, invalid token, stdio bridge and in-flight credential revocation",
 );
 
 /** Accepted differences. docs/qualification.md explains each one. */
@@ -390,6 +416,11 @@ try {
     site.url,
   );
   const refused = await refusals(typescript.url, "refused");
+  await connect(bridge(typescript.url), async (client, call) => {
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map((t) => t.name).sort(), expected.names);
+    await call("getDrives");
+  });
   await withSwitchboard(async ({ url, authorization }) => {
     const endpoint = url + "/mcp";
     const found = await answers(

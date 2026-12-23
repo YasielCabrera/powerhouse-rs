@@ -48,10 +48,14 @@ fn explained(status: http::StatusCode) -> bool {
     status.is_success() || matches!(status.as_u16(), 400 | 421)
 }
 
-fn is_insecure(url: &Url) -> bool {
+/// Whether the address names this computer.
+pub fn is_loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
-    url.scheme() == "http" && host != "localhost" && !address.is_ok_and(|ip| ip.is_loopback())
+    host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
+}
+fn is_insecure(url: &Url) -> bool {
+    url.scheme() == "http" && !is_loopback(url)
 }
 
 #[derive(Clone)]
@@ -120,9 +124,14 @@ impl Graphql {
     }
     fn open(url: Url, timeout: Duration) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
-        let builder = Client::builder()
+        let mut builder = Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
+        // A proxy from the environment would get the token in plain text.
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_loopback(&url) {
+            builder = builder.no_proxy();
+        }
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
             client: builder.build()?,

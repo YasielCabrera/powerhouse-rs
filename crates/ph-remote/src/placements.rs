@@ -208,6 +208,24 @@ impl Drive {
             .await?;
         self.lookup(&key, &id).await
     }
+    /// Create an empty document and file it. The server creates it only if the
+    /// caller may change the drive.
+    pub async fn create(&self, model: &str, name: &str, folder: Option<&str>) -> Result<Document> {
+        ensure!(!name.trim().is_empty(), "missing document name");
+        let (key, _) = self.layout().await?;
+        self.parent(&key, folder).await?;
+        let client = &self.writer.client;
+        let id = client.create_empty(model, Some(&key.document_id)).await?.id;
+        let place = async {
+            self.rename(&id, name).await?;
+            if folder.is_some() {
+                self.move_node(&id, folder).await?;
+            }
+            client.get(&DocumentKey::main(&id)).await
+        };
+        let incomplete = || format!("document {id} exists, but its name or folder is incomplete");
+        place.await.with_context(incomplete)
+    }
     /// Link an existing readable file. This can also repair a structured
     /// drive whose file record was interrupted after child creation.
     pub async fn add(&self, id: &str, parent: Option<&str>) -> Result<drive::Node> {

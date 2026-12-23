@@ -1,0 +1,493 @@
+//! Commands and agents beside a running server that has the store.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Child, ChildStdout, Command, Output, Stdio},
+    sync::mpsc,
+};
+
+const TOKEN: &str = "TEAM_TOKEN";
+
+fn command(folder: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ph-rs"));
+    // Nothing of the developer's own environment may decide the result.
+    let system = ["PATH", "SystemRoot", "TEMP"];
+    let system = system
+        .iter()
+        .filter_map(|name| Some((name, std::env::var_os(name)?)));
+    command
+        .current_dir(folder)
+        .env_clear()
+        .envs(system)
+        .args(args);
+    command
+}
+fn error(output: &Output) -> String {
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+fn json(command: &mut Command) -> Value {
+    let output = command.output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+struct Server {
+    child: Child,
+    url: String,
+    // It stops when nobody can read its output.
+    _output: BufReader<ChildStdout>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Server {
+    /// A server whose administrator is the key of its own folder.
+    fn start(folder: &Path, settings: Value) -> Self {
+        fs::write(folder.join("server.json"), settings.to_string()).unwrap();
+        let args = ["--switchboard-config", "server.json", "--data-dir", "data"];
+        let args = [&args[..], &["serve", "--port", "0"]].concat();
+        let mut child = command(folder, &args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let url = (&mut output).lines().find_map(|line| {
+            let line = line.unwrap();
+            let (_, rest) = line.split_once("\"http://")?;
+            Some(format!("http://{}", rest.split('"').next()?))
+        });
+        Self {
+            child,
+            url: url.expect("the server prints its address"),
+            _output: output,
+        }
+    }
+    fn token(folder: &Path) -> String {
+        let args = ["--data-dir", "data", "token", "--seconds", "3600"];
+        let token = json(&mut command(folder, &args));
+        token["token"].as_str().unwrap().to_owned()
+    }
+}
+
+fn open() -> Value {
+    json!({"node":{"examples":true}})
+}
+/// A new account for this folder, and settings that admit only this account.
+fn private(folder: &Path) -> Value {
+    let identity = |args: &[&str]| {
+        let args = [&["--data-dir", "data", "identity"], args].concat();
+        let mut child = command(folder, &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Only one of the two commands reads it.
+        let _ = writeln!(child.stdin.take().unwrap(), "a password");
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let created = identity(&["create", "--password-stdin"]);
+    // The server then needs no authority on the network for the account.
+    identity(&["grant"]);
+    json!({"node":{"examples":true},"authorization":{
+        "policy":"ADMIN_ONLY",
+        "requireAuthenticatedCaller":true,
+        "admins":[created["account"]["address"]],
+    }})
+}
+
+#[test]
+fn a_command_without_the_store_names_its_owner_and_the_url() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let server = Server::start(folder, open());
+    let owner = format!("Process {}", server.child.id());
+
+    let listed = command(folder, &["--data-dir", "data", "list"]).output();
+    let text = error(&listed.unwrap());
+    assert!(text.contains(&owner) && text.contains("--url"), "{text}");
+    // A server cannot do these.
+    for line in [&["duplicate", "x", "y"][..], &["list", "--deleted"]] {
+        let args = [&["--data-dir", "data"], line].concat();
+        let text = error(&command(folder, &args).output().unwrap());
+        assert!(text.contains(&owner) && text.contains("Stop"), "{text}");
+    }
+}
+
+#[test]
+fn the_server_accepts_a_token_made_while_it_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let server = Server::start(folder, private(folder));
+    let token = Server::token(folder);
+    let list = |args: &[&str], value: &str| {
+        let args = [&["list", "--url", &server.url], args].concat();
+        command(folder, &args).env(TOKEN, value).output().unwrap()
+    };
+    let named = ["--token-env", TOKEN];
+
+    assert!(token.starts_with("Bearer "));
+    for value in [&token, &token["Bearer ".len()..]] {
+        let output = list(&named, value);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        assert_eq!(output.stdout, b"[]\n");
+    }
+    let text = error(&list(&[], &token));
+    assert!(text.contains("--token-env"), "{text}");
+    let text = error(&list(&named, "Bearer wrong"));
+    assert!(
+        text.contains("refused the token") && !text.contains("wrong"),
+        "{text}"
+    );
+    let text = error(&list(&named, " "));
+    assert!(text.contains("no value"), "{text}");
+    // A token in the place of the name does not reach the terminal.
+    let raw = &token["Bearer ".len()..];
+    let text = error(&list(&["--token-env", raw], ""));
+    assert!(
+        text.contains("not a token") && !text.contains(raw),
+        "{text}"
+    );
+}
+
+#[test]
+fn document_commands_change_a_running_server() {
+    // Commands with a server must not open a store of this folder.
+    let elsewhere = tempfile::tempdir().unwrap();
+    for authenticated in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let settings = if authenticated {
+            private(folder)
+        } else {
+            open()
+        };
+        let server = Server::start(folder, settings);
+        let token = Server::token(folder);
+        let call = |args: &[&str]| {
+            let mut args = [args, &["--url", &server.url]].concat();
+            if authenticated {
+                args.extend(["--token-env", TOKEN]);
+            }
+            json(command(elsewhere.path(), &args).env(TOKEN, &token))
+        };
+        let id = |value: &Value| value["header"]["id"].as_str().unwrap().to_owned();
+
+        let drive = call(&["drive", "create", "Team"]);
+        assert_eq!(drive["header"]["name"], "Team");
+        let drive = id(&drive);
+        let plans = call(&["drive", "mkdir", &drive, "Plans"]);
+        let plans = plans["id"].as_str().unwrap();
+        let create = ["create", "lab/sprint", "Winter", "--drive", &drive];
+        let sprint = call(&[&create[..], &["--folder", plans]].concat());
+        assert_eq!(sprint["header"]["name"], "Winter");
+        let sprint = id(&sprint);
+        let files = call(&["drive", "list", &drive, "--folder", plans]);
+        let file = json!([{"id":sprint,"name":"Winter","driveId":drive,"kind":"file","parentFolder":plans,"documentType":"lab/sprint"}]);
+        assert_eq!(files, file);
+        let archive = call(&["drive", "mkdir", &drive, "Archive"]);
+        let archive = archive["id"].as_str().unwrap();
+        let moved = call(&["drive", "move", &drive, &sprint, "--folder", archive]);
+        assert_eq!(moved["parentFolder"], archive);
+        let renamed = call(&["drive", "rename", &drive, &sprint, "Spring"]);
+        assert_eq!(renamed["name"], "Spring");
+
+        let applied = call(&["apply", &sprint, "SET_NAME", r#"{"name":"Summer"}"#]);
+        assert_eq!(applied["header"]["name"], "Summer");
+        assert_eq!(
+            call(&["rename", &sprint, "Autumn"])["header"]["name"],
+            "Autumn"
+        );
+        let got = call(&["get", &sprint]);
+        assert_eq!(got["header"]["name"], "Autumn");
+        assert!(got["state"]["global"].is_object());
+        let goal = call(&["apply", &sprint, "SET_GOAL", r#"{"goal":"Ship"}"#]);
+        assert_eq!(goal["state"]["global"]["goal"], "Ship");
+        let undone = call(&["undo", &sprint]);
+        assert_eq!(undone["state"]["global"]["goal"], "");
+        let redone = call(&["redo", &sprint]);
+        assert_eq!(redone["state"]["global"]["goal"], "Ship");
+        let version = redone["state"]["document"]["version"].to_string();
+        let same = call(&["upgrade", &sprint, &version]);
+        assert_eq!(same["header"]["revision"], redone["header"]["revision"]);
+        let history = call(&["history", &sprint]);
+        let names = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["action"]["type"] == "SET_NAME");
+        assert!(names.count() >= 4, "{history}");
+
+        let child = call(&["list", "--parent", &drive]);
+        assert_eq!(child[0]["id"], sprint);
+        assert_eq!(child[0]["documentType"], "lab/sprint");
+        let all = call(&["list"]);
+        let all = all.as_array().unwrap().iter().map(|header| &header["id"]);
+        let all: Vec<_> = all.collect();
+        assert!(all.len() == 2 && all.contains(&&json!(sprint)), "{all:?}");
+        assert_eq!(
+            call(&["drive", "remove", &drive, &sprint]),
+            json!({"removed":1})
+        );
+        assert_eq!(call(&["drive", "add", &drive, &sprint])["name"], "Autumn");
+        assert_eq!(call(&["delete", &sprint]), json!({"deleted":true}));
+        assert_eq!(call(&["list", "--model", "lab/sprint"]), json!([]));
+        assert!(!elsewhere.path().join(".powerhouse").exists());
+    }
+}
+
+#[test]
+fn options_of_the_local_store_do_not_reach_a_server() {
+    let folder = tempfile::tempdir().unwrap();
+    // Nothing listens there, so an accepted option gives another error.
+    let url = "http://127.0.0.1:1";
+    for (line, option) in [
+        (
+            &["create", "lab/sprint", "x", "--protected"][..],
+            "--protected",
+        ),
+        (
+            &["create", "lab/sprint", "x", "--version", "1"],
+            "--version",
+        ),
+        (&["list", "--deleted"], "--deleted"),
+        (&["apply", "x", "Y", "--group"], "--group"),
+        (&["history", "x", "--effective"], "--effective"),
+        (&["delete", "x", "--cascade-files"], "--cascade-files"),
+        (&["delete", "x", "--keep-slug"], "--keep-slug"),
+        (&["delete", "x", "--branch", "draft"], "main"),
+        (&["drive", "copy", "x", "y"], "drive copy"),
+        (
+            &["drive", "remove", "x", "y", "--delete-files"],
+            "--delete-files",
+        ),
+    ] {
+        let args = [line, &["--url", url]].concat();
+        let output = command(folder.path(), &args).output();
+        let text = error(&output.unwrap());
+        assert!(text.contains(option) && text.contains("--url"), "{text}");
+    }
+}
+
+/// Reads one HTTP request and answers it.
+fn answer(stream: &mut TcpStream, head: &str) -> String {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request = String::new();
+    let mut length = 0;
+    loop {
+        let start = request.len();
+        reader.read_line(&mut request).unwrap();
+        let line = request[start..].trim().to_ascii_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+        if line.is_empty() {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    request
+}
+
+#[test]
+fn a_token_goes_only_to_the_address_of_the_caller() {
+    let folder = tempfile::tempdir().unwrap();
+    let secret = "eyJ0.eyJz.c2ln";
+    let run = |url: &str, args: &[&str], proxy: &str| {
+        let args = [args, &["--url", url, "--token-env", TOKEN]].concat();
+        let mut command = command(folder.path(), &args);
+        command
+            .env(TOKEN, secret)
+            .env("HTTP_PROXY", proxy)
+            .env("http_proxy", proxy);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        // Only the bridge reads it.
+        let _ = writeln!(child.stdin.take().unwrap(), "{ping}");
+        let output = child.wait_with_output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        text
+    };
+    for args in [&["list"][..], &["mcp"]] {
+        for url in [
+            "http://example.org",
+            "http://192.0.2.1:4001",
+            "http://localhost.example.org",
+        ] {
+            let text = run(url, args, "");
+            assert!(text.contains("https"), "{text}");
+        }
+        let text = run("https://user:password@example.org", args, "");
+        assert!(!text.contains("password"), "{text}");
+
+        // Neither the target of the redirect nor the proxy gets a request.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let elsewhere = format!("http://{}", other.local_addr().unwrap());
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let (sender, requests) = mpsc::channel();
+        let target = format!("307 Temporary Redirect\r\nLocation: {elsewhere}/");
+        std::thread::spawn(move || {
+            let mut stream = server.accept().unwrap().0;
+            sender.send(answer(&mut stream, &target)).unwrap();
+        });
+        let text = run(&url, args, &elsewhere);
+        assert!(text.contains("redirect"), "{text}");
+        let request = requests.recv().unwrap().to_ascii_lowercase();
+        let sent = format!("authorization: bearer {}", secret.to_ascii_lowercase());
+        assert!(request.contains(&sent), "the server did not get the token");
+        let refused = other.accept().unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
+/// An MCP client that starts the bridge as its stdio server.
+struct Agent {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Agent {
+    fn start(folder: &Path, args: &[&str], token: &str) -> Self {
+        let args = [&["mcp"], args].concat();
+        let mut command = command(folder, &args);
+        command
+            .env(TOKEN, token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Self { child, output }
+    }
+    fn send(&mut self, line: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+    fn receive(&mut self) -> Value {
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn ask(&mut self, id: &str, method: &str, params: Value) -> Value {
+        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string());
+        let answer = self.receive();
+        assert_eq!(answer["id"], id, "{answer}");
+        answer
+    }
+    fn hello(&mut self) -> Value {
+        let client = json!({"name":"agent","version":"1"});
+        let params = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":client});
+        self.ask("hello", "initialize", params)
+    }
+}
+
+#[test]
+fn an_agent_over_stdio_uses_the_documents_of_a_running_server() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let server = Server::start(folder, private(folder));
+    let token = Server::token(folder);
+    let mut agent = Agent::start(
+        folder,
+        &["--url", &server.url, "--token-env", TOKEN],
+        &token,
+    );
+
+    let hello = agent.hello();
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+    // It gets no answer, so the next line answers the next request.
+    agent.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let tools = agent.ask("tools", "tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "getDrives"));
+    let mut call = |id: &str, name: &str, arguments: Value| {
+        let answer = agent.ask(id, "tools/call", json!({"name":name,"arguments":arguments}));
+        answer["result"]["structuredContent"].clone()
+    };
+    let added = call(
+        "a",
+        "addDrive",
+        json!({"driveInput":{"global":{"name":"Team"}}}),
+    );
+    let id = added["driveId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_owned();
+    let drives = call("b", "getDrives", json!({}));
+    assert_eq!(drives["drives"][0]["id"], id, "{drives}");
+    let drive = call("c", "getDocument", json!({"id":id}));
+    assert_eq!(drive["document"]["name"], "Team", "{drive}");
+
+    // Later revisions of MCP have no `initialize`.
+    let mut agent = Agent::start(
+        folder,
+        &["--url", &server.url, "--token-env", TOKEN],
+        &token,
+    );
+    let params = json!({"name":"getDrives","arguments":{},"_meta":{
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"agent","version":"1"},
+        "io.modelcontextprotocol/clientCapabilities":{},
+    }});
+    let direct = agent.ask("d", "tools/call", params);
+    let direct = &direct["result"]["structuredContent"]["drives"][0];
+    assert_eq!(direct["id"], id, "{direct}");
+
+    agent.send("not json");
+    assert_eq!(agent.receive()["error"]["code"], -32700);
+    // The end of the input ends the bridge, and the server continues.
+    drop(agent.child.stdin.take());
+    assert!(agent.child.wait().unwrap().success());
+    let list = ["list", "--url", &server.url, "--token-env", TOKEN];
+    let list = json(command(folder, &list).env(TOKEN, &token));
+    assert_eq!(list[0]["id"], id);
+}
+
+#[test]
+fn an_agent_gets_the_refusal_of_the_server_as_an_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let server = Server::start(folder, private(folder));
+    let mut agent = Agent::start(folder, &["--url", &server.url], "");
+    let refused = agent.hello();
+    let text = refused["error"]["message"].as_str().unwrap();
+    assert!(text.contains("--token-env"), "{refused}");
+    assert_eq!(refused["error"]["code"], -32000);
+
+    let mut agent = Agent::start(folder, &["--url", "http://127.0.0.1:1"], "");
+    let missing = agent.hello();
+    let text = missing["error"]["message"].as_str().unwrap();
+    assert!(text.contains("no server answers"), "{missing}");
+
+    // It never opens a store or starts a server by itself.
+    let text = error(&command(folder, &["mcp"]).output().unwrap());
+    assert!(text.contains("--url") && text.contains("ph-mcp"), "{text}");
+}

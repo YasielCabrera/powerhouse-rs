@@ -91,6 +91,7 @@ try {
   assert.equal(restart.state.global.goal, "Ship");
   assert.equal((await ph("doctor")).verifiedDocuments, 1);
   await open(next, async (store) => {
+    await assert.rejects(ph("list"), /--url[^]*has the Hypercore store/);
     const rows = (await store.getSinceId(-1, { limit: 100 })).results;
     assert.equal(rows.length, ops.length + 1);
     assert.deepEqual(

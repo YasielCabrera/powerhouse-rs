@@ -13,8 +13,10 @@ mod generate;
 mod host;
 mod hypercore;
 mod identity;
+mod mcp;
 mod notices;
 mod npmrc;
+mod online;
 mod packages;
 mod processors;
 mod project;
@@ -161,7 +163,7 @@ enum Command {
         #[arg(long, requires = "connect")]
         connect_sha256: Option<String>,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Create {
         model: String,
         name: String,
@@ -178,7 +180,7 @@ enum Command {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         folder: Option<String>,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     List {
         #[arg(long)]
         model: Option<String>,
@@ -188,13 +190,13 @@ enum Command {
         #[arg(long)]
         deleted: bool,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Get {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
     },
     /// Send an action or send a JSON array with --actions.
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Apply {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -209,21 +211,21 @@ enum Command {
         #[arg(long)]
         group: bool,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Undo {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         #[arg(long, default_value = "global")]
         scope: String,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Redo {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         #[arg(long, default_value = "global")]
         scope: String,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     History {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -232,13 +234,13 @@ enum Command {
         #[arg(long)]
         effective: bool,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Upgrade {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
         version: u32,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Rename {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -250,7 +252,7 @@ enum Command {
         id: String,
         name: String,
     },
-    #[command(args = uses(shared::DOCUMENTS))]
+    #[command(args = uses(shared::ONLINE))]
     Delete {
         #[arg(allow_hyphen_values=true,value_parser=crate::document_arg)]
         id: String,
@@ -264,11 +266,14 @@ enum Command {
         #[arg(long)]
         keep_slug: bool,
     },
-    #[command(subcommand, args = uses(shared::DOCUMENTS))]
+    #[command(subcommand, args = uses(shared::ONLINE))]
     Drive(Drive),
     /// Manage document grants, access and group membership.
     #[command(args = uses(shared::DOCUMENTS))]
     Access(access::Access),
+    /// Connect an MCP client over stdio to the running server of --url.
+    #[command(args = uses(shared::REMOTE))]
+    Mcp,
     /// Export a signed document archive to a new file.
     #[command(args = uses(shared::DOCUMENTS))]
     Export {
@@ -566,6 +571,13 @@ async fn execute(options: Options) -> Result<()> {
         Command::Registry(options) => return print(&options.run().await?),
         _ => {}
     }
+    if let Command::Mcp = options.command {
+        return mcp::run(online::Server::for_mcp(&options.shared)?).await;
+    }
+    if let Some(server) = online::Server::selected(&options.shared)? {
+        let run = online::run(&server, options.command, &options.shared.branch);
+        return print(&run.await?);
+    }
     let mut settings = options.config()?;
     let config = settings.node.clone();
     match &options.command {
@@ -647,7 +659,17 @@ async fn execute(options: Options) -> Result<()> {
         Command::ImportServer(import) => return print(&import.run(&settings).await?),
         _ => {}
     }
-    let runtime = Runtime::open(config).await?;
+    let online = online::check(&options.command, &options.shared.branch).is_ok();
+    let runtime = Runtime::open(config).await.map_err(|error| {
+        if !error.is::<ph_runtime::StoreInUse>() {
+            return error;
+        }
+        error.context(if online {
+            "another process uses this store. If it is a server, add `--url` with its address, such as `--url http://localhost:4001`, to send this command to it"
+        } else {
+            "another process uses this store, and this command needs the store for itself. Stop that process first. Commands such as `ph-rs list` can use a running server with `--url`"
+        })
+    })?;
     let result = run(
         &runtime,
         options.command,
@@ -677,6 +699,22 @@ fn action(v: Value, scope: &str) -> Result<Action> {
     }
     action.validate()?;
     Ok(action)
+}
+/// The actions of `ph-rs apply`: the array, or the one that the arguments name.
+fn batch(
+    kind: Option<String>,
+    input: Option<Value>,
+    scope: &str,
+    actions: Option<Value>,
+) -> Result<Vec<Action>> {
+    let Some(actions) = actions else {
+        let kind = kind.context("missing action type")?;
+        let input = input.unwrap_or_else(|| json!({}));
+        return Ok(vec![Action::scoped(scope, &kind, input)]);
+    };
+    let actions = actions.as_array().context("expected an array of actions")?;
+    let actions = actions.iter().cloned();
+    actions.map(|value| action(value, scope)).collect()
 }
 async fn run(
     runtime: &Runtime,
@@ -762,21 +800,7 @@ async fn run(
             actions,
             group,
         } => {
-            let actions = if let Some(actions) = actions {
-                actions
-                    .as_array()
-                    .context("expected an array of actions")?
-                    .iter()
-                    .cloned()
-                    .map(|v| action(v, &scope))
-                    .collect::<Result<_>>()?
-            } else {
-                vec![Action::scoped(
-                    &scope,
-                    &kind.context("missing action type")?,
-                    input.unwrap_or_else(|| json!({})),
-                )]
-            };
+            let actions = batch(kind, input, &scope, actions)?;
             let handle = if group {
                 c.group(&key(&id), actions).await?
             } else {

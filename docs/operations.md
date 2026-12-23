@@ -358,7 +358,7 @@ The metrics that OTLP export sends have the names, units and labels of the TypeS
 
 One process at a time writes to a store. It holds a lease in the database and renews it while it runs. `node.leaseMs` sets the length, 30 seconds by default. Use the same length for all servers of a store. The database checks the lease inside each write, so two processes never both write. Never delete the lease record to take over from a running server.
 
-**A server waits for the lease of another one.** `ph-switchboard`, `ph-rs serve`, `ph-rs run` and `ph-rs dev` wait 5 seconds longer than their lease, so one start succeeds after a crash. Set another time with `server.leaseWaitMs` or `PH_LEASE_WAIT_MS`. `0` turns the wait off. During the wait, `/health` answers 200 and everything else answers 503. The log names the process that has the lease and the time left. `--check` and the other `ph-rs` commands do not wait. Their error names the same things.
+**A server waits for the lease of another one.** `ph-switchboard`, `ph-rs serve`, `ph-rs run` and `ph-rs dev` wait 5 seconds longer than their lease, so one start succeeds after a crash. Set another time with `server.leaseWaitMs` or `PH_LEASE_WAIT_MS`. `0` turns the wait off. During the wait, `/health` answers 200 and everything else answers 503. The log names the process that has the lease and the time left. `--check` and the other `ph-rs` commands do not wait. Their error names the same things, and what to do instead. See [work with a running server](#work-with-a-running-server).
 
 - **To replace a server with the same version**, start the new one and stop the old one. The new server becomes ready within a few seconds after a clean stop. If both use the same address, the new one answers health checks only after the old one has stopped.
 - **For an upgrade**, stop the old server first. The start of a new version can change the tables before it waits, and the old server cannot write to them after that.
@@ -368,6 +368,35 @@ One process at a time writes to a store. It holds a lease in the database and re
 **A server survives an outage of its database.** A GraphQL request that needs the database then gets status 503 and the code `STORE_UNAVAILABLE`, so that sync clients of Rust and TypeScript try again. When the lease ends during the outage, the server refuses every write at once in the same way. An MCP tool reports the reason as a tool error. After the database returns, the server takes the lease again and finishes the jobs that it had accepted. If another process had the lease in between, the server stops with an error and never writes again.
 
 **Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a healthy server during every outage of the database.
+
+### Work with a running server
+
+A server keeps its store for itself, so most `ph-rs` commands cannot open that store at the same time. **Add `--url` to send a document command to the server instead**:
+
+```sh
+ph-rs list --url http://localhost:4001
+export TEAM_TOKEN="$(ph-rs --data-dir client token --seconds 3600 | jq -r .token)"
+ph-rs drive list team --url https://docs.example.org --token-env TEAM_TOKEN
+```
+
+| Command | With `--url` |
+| --- | --- |
+| `create`, `list`, `get`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename`, `delete` | Yes |
+| `drive create`, `list`, `mkdir`, `add`, `move`, `rename` and `remove` | Yes |
+| `mcp` | Always. It [connects an MCP client](#connect-an-mcp-client-over-stdio) |
+| `duplicate`, `drive copy`, `access`, `export`, `import`, `sync`, and the commands for the store | No. Stop the server first |
+| `token`, `identity status`, `models` | They never open the store |
+
+- The address can have the prefix of the server, or end in `/graphql`, `/graphql/r` or `/mcp`. It must use HTTPS. Plain HTTP works only on the same computer.
+- `--token-env` takes the **name** of an environment variable, never the token, because every user of the computer can read the arguments of a process. The value works with and without `Bearer`. An `OPEN` server needs no token.
+- The token goes only to the address in `--url`. No command follows a redirect. A connection to the same computer uses no proxy from the environment.
+- The server checks the permissions and signs the changes with its own key. A [protected document](#choose-the-trust-boundary) that needs your signature must be changed with a local store.
+- The output is smaller: a document has `header` and `state`, and `delete` prints `true` in the place of a number.
+- Options that select a store or its models cannot be used with `--url`. Neither can `--protected`, `--version`, `--group`, `--deleted`, `--effective`, `--cascade-files`, `--keep-slug` and `--delete-files`. `create`, `delete` and `drive` use the branch `main`.
+- `list` without `--model` and `--parent` asks for the types that the server has models for. It leaves out a document whose model is not installed. A local `list` shows it.
+- `create` needs more than one request. If one fails after the first, the error has the ID of the new document.
+
+No command starts a server by itself.
 
 ### Move the documents of a TypeScript server
 
@@ -1003,6 +1032,25 @@ A failed call reports a code of TypeScript in `_meta.error`, and this port repea
 
 `addActions` checks the whole batch first. It then returns a result for each action, and `success` is false if the model or the permissions refused one. Some answers [differ from TypeScript](qualification.md#mcp-tools-that-differ).
 
+#### Connect an MCP client over stdio
+
+A client that starts its servers as a program can use a running server through `ph-rs mcp`:
+
+```json
+{
+  "mcpServers": {
+    "powerhouse": {
+      "command": "ph-rs",
+      "args": ["mcp", "--url", "http://localhost:4001"]
+    }
+  }
+}
+```
+
+It sends each message to `/mcp` of that server and prints the answer, so the tools and the permissions are those of the server. For a server that needs a token, add `"--token-env", "TEAM_TOKEN"` to `args` and give the variable to the client. The command reads the variable once, so the client must start it again when the token has ended. The [rules for `--url` and `--token-env`](#work-with-a-running-server) apply. `ph mcp` of TypeScript finds the server of the project, or starts one. This command never does.
+
+For a store that no server uses, `ph-mcp` opens the store itself. `cargo run -p ph-mcp -- --data-dir .local-agent` starts it from this repository.
+
 ### Additional services
 
 | Optional capability | Enable and verify |
@@ -1012,7 +1060,7 @@ A failed call reports a code of TypeScript in `_meta.error`, and this port repea
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
 | Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. See [an erasure that does not finish](#an-erasure-that-does-not-finish). |
 | Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [run the first workflow](#run-the-first-workflow) and [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |
-| MCP | On by default at `/mcp`. See [MCP tools](#mcp-tools). For a single-user stdio application on a store that no server uses, run `cargo run -p ph-mcp -- --data-dir .local-agent`. |
+| MCP | On by default at `/mcp`. See [MCP tools](#mcp-tools) and [clients over stdio](#connect-an-mcp-client-over-stdio). |
 | AI gateway | Configure `ai` with an approved upstream. The package routes live under `/api/@powerhousedao/switchboard/ai`. Set per-user credentials and model choices before using `/v1/chat/completions` under that path. See the [local upstream test](../crates/ph-switchboard/tests/ai.rs). |
 
 Workflows and the AI gateway use an encrypted credential store. Provide `PH_WORKFLOWS_SECRETS_MASTER_KEY` as 64 hex characters through the deployment secret manager. A persistent SQLite host can generate a local `secrets.key` instead. Preserve this key separately. A lost key prevents the service from decrypting stored connections. To change it, read [Replace a leaked key](#replace-a-leaked-key).

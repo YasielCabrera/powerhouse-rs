@@ -28,6 +28,11 @@ const NAME: &str = "runtime/writer";
 /// The pause between two attempts to get a lease.
 const RETRY: Duration = Duration::from_millis(500);
 
+/// Another process writes to the store. That is usually a running server.
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
+pub struct StoreInUse(pub(crate) String);
+
 fn lost() -> StoreError {
     StoreError::LeaseLost(NAME.into())
 }
@@ -328,10 +333,10 @@ impl Owner {
                     0 => String::new(),
                     n => format!(" after {n} seconds"),
                 };
-                bail!(
+                bail!(StoreInUse(format!(
                     "could not acquire the writer lease of {name}{after}. {} has it. The lease ends in {left} seconds if that process does not renew it",
                     held.owner
-                );
+                )));
             }
             if seen.as_ref() != Some(&held.owner) {
                 tracing::warn!(

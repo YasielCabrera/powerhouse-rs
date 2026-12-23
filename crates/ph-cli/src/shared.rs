@@ -5,7 +5,7 @@ use clap::{
     Arg, ArgMatches, Args, Command, CommandFactory, FromArgMatches, error::ErrorKind,
     parser::ValueSource,
 };
-use std::{ffi::OsString, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 #[derive(Args)]
 #[command(next_help_heading = "Runtime options, for the commands that use them")]
@@ -40,12 +40,20 @@ pub struct Shared {
     pub confirm_open: bool,
     #[arg(long, default_value = "main")]
     pub branch: String,
+    /// Use this running server instead of a store, such as http://localhost:4001.
+    #[arg(long = "url", value_name = "URL")]
+    pub server_url: Option<String>,
+    /// Send the token in this environment variable to the server of --url.
+    // The registry has a `token_env` of its own.
+    #[arg(long = "token-env", value_name = "VARIABLE")]
+    pub server_token_env: Option<String>,
 }
 
 type Names = &'static [&'static str];
 const SETTINGS: Names = &["config", "switchboard_config"];
 const MODELS: Names = &["package", "examples", "no_examples"];
 const STORAGE: Names = &["data_dir", "postgres_env", "hypercore"];
+const CONNECTION: Names = &["server_url", "server_token_env"];
 
 /// The app key and the credentials, without documents.
 pub const IDENTITY: &[Names] = &[SETTINGS, &["data_dir"]];
@@ -63,6 +71,9 @@ pub const REPLACE: &[Names] = &[SETTINGS, MODELS];
 pub const PERSISTENT: &[Names] = &[SETTINGS, MODELS, STORAGE];
 pub const RUNTIME: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"]];
 pub const DOCUMENTS: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory", "branch"]];
+/// The store, or a running server that has it.
+pub const ONLINE: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory", "branch"], CONNECTION];
+pub const REMOTE: &[Names] = &[CONNECTION];
 pub const SERVER: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory", "confirm_open"]];
 /// A host file takes the place of the settings file.
 pub const HOST: &[Names] = &[MODELS, STORAGE, &["memory", "confirm_open"]];
@@ -102,6 +113,7 @@ impl Options {
         let matches = root.try_get_matches_from_mut(line)?;
         let shared = Shared::augment_args(Command::new("shared"));
         let mut unused = Vec::<Arg>::new();
+        let mut given = BTreeMap::<String, Arg>::new();
         let (mut command, mut found): (_, &ArgMatches) = (&mut root, &matches);
         loop {
             for arg in command.get_arguments() {
@@ -109,10 +121,14 @@ impl Options {
                 if shared.get_arguments().all(|a| a.get_id() != id) {
                     continue;
                 }
+                let typed = found.value_source(id.as_str()) == Some(ValueSource::CommandLine);
+                if typed {
+                    given.insert(id.to_string(), arg.clone());
+                }
                 // A command that uses an option passes it on. The others only read it.
                 if arg.is_global_set() {
                     unused.retain(|a| a.get_id() != id);
-                } else if found.value_source(id.as_str()) == Some(ValueSource::CommandLine) {
+                } else if typed {
                     unused.push(arg.clone());
                 }
             }
@@ -127,6 +143,21 @@ impl Options {
             let message = format!("'{name}' does not use the option '--{option}'");
             return Err(command.error(ErrorKind::UnknownArgument, message));
         }
+        // PH_DATA_DIR in the environment is no choice for this command.
+        let url = given.contains_key("server_url");
+        let local =
+            |id: &&String| !["server_url", "server_token_env", "branch"].contains(&id.as_str());
+        if let Some(option) = given.keys().find(local).filter(|_| url) {
+            let option = given[option].get_long().unwrap_or_default();
+            let message = format!(
+                "the option '--{option}' selects a local store, so it cannot be used with '--url'"
+            );
+            return Err(command.error(ErrorKind::ArgumentConflict, message));
+        }
+        if given.contains_key("server_token_env") && !url {
+            let message = "the option '--token-env' needs '--url'";
+            return Err(command.error(ErrorKind::MissingRequiredArgument, message));
+        }
         Self::from_arg_matches(&matches).map_err(|e| e.format(&mut root))
     }
 }
@@ -135,7 +166,7 @@ impl Options {
 mod tests {
     use super::*;
 
-    const ALL: [&[&str]; 11] = [
+    const ALL: [&[&str]; 12] = [
         &["--config", "x"],
         &["--switchboard-config", "x"],
         &["--data-dir", "x"],
@@ -147,64 +178,66 @@ mod tests {
         &["--no-examples"],
         &["--confirm-open"],
         &["--branch", "x"],
+        &["--url=http://x"],
     ];
 
     #[test]
     fn a_command_accepts_only_the_options_it_uses_before_and_after_it() {
         // Each letter stands for the option at that position in ALL.
         for (used, line) in [
-            ("-----------", "new app"),
-            ("-----------", "generate index"),
-            ("-----------", "licenses a.json app out"),
-            ("-----------", "ps"),
-            ("-----------", "stop host"),
-            ("-----------", "worker entry -o out"),
-            ("-----------", "registry search"),
-            ("-----------", "package verify x.json"),
-            ("-----------", "host inspect x.json"),
-            ("-----------", "host protocol x.json"),
-            ("-----------", "connect pack site -o x.zip"),
-            ("----p------", "host import x.json -o out"),
-            ("----p------", "connect build app -o x.zip"),
-            ("----p---n--", "bundle"),
-            ("----p---n--", "build host"),
-            ("--dmpgheno-", "run host"),
-            ("--dmpgheno-", "dev host"),
-            ("csdmpgheno-", "serve"),
-            ("csd--------", "identity status"),
-            ("csd--gh----", "identity rotate"),
-            ("csd--gh----", "workflow secrets rotate"),
-            ("cs--p--en--", "models"),
-            ("cs--p--en--", "inspect lab/sprint"),
-            ("cs--p--en--", "bindings lab/sprint"),
-            ("cs--p--en--", "cases x.json"),
-            ("csdmp--en--", "hypercore check x"),
-            ("csd-pghen--", "hypercore import x"),
-            ("csd-pghen--", "restore x"),
-            ("csd-pghen--", "import-server --from x"),
-            ("csdmpghen--", "doctor"),
-            ("csdmpghen--", "import x"),
-            ("csdmpghen--", "backup x"),
-            ("csdmpghen--", "channels"),
-            ("csdmpghen--", "rebuild"),
-            ("csdmpghen--", "compact"),
-            ("csdmpghen--", "processors list"),
-            ("csdmpghen--", "token"),
-            ("csdmpghen-b", "create lab/sprint x"),
-            ("csdmpghen-b", "list"),
-            ("csdmpghen-b", "get x"),
-            ("csdmpghen-b", "apply x SET_NAME"),
-            ("csdmpghen-b", "undo x"),
-            ("csdmpghen-b", "redo x"),
-            ("csdmpghen-b", "history x"),
-            ("csdmpghen-b", "upgrade x 2"),
-            ("csdmpghen-b", "rename x y"),
-            ("csdmpghen-b", "duplicate x y"),
-            ("csdmpghen-b", "delete x"),
-            ("csdmpghen-b", "drive create x"),
-            ("csdmpghen-b", "access x show"),
-            ("csdmpghen-b", "export x y"),
-            ("csdmpghen-b", "sync http://x"),
+            ("------------", "new app"),
+            ("------------", "generate index"),
+            ("------------", "licenses a.json app out"),
+            ("------------", "ps"),
+            ("------------", "stop host"),
+            ("------------", "worker entry -o out"),
+            ("------------", "registry search"),
+            ("------------", "package verify x.json"),
+            ("------------", "host inspect x.json"),
+            ("------------", "host protocol x.json"),
+            ("------------", "connect pack site -o x.zip"),
+            ("-----------u", "mcp"),
+            ("----p-------", "host import x.json -o out"),
+            ("----p-------", "connect build app -o x.zip"),
+            ("----p---n---", "bundle"),
+            ("----p---n---", "build host"),
+            ("--dmpgheno--", "run host"),
+            ("--dmpgheno--", "dev host"),
+            ("csdmpgheno--", "serve"),
+            ("csd---------", "identity status"),
+            ("csd--gh-----", "identity rotate"),
+            ("csd--gh-----", "workflow secrets rotate"),
+            ("cs--p--en---", "models"),
+            ("cs--p--en---", "inspect lab/sprint"),
+            ("cs--p--en---", "bindings lab/sprint"),
+            ("cs--p--en---", "cases x.json"),
+            ("csdmp--en---", "hypercore check x"),
+            ("csd-pghen---", "hypercore import x"),
+            ("csd-pghen---", "restore x"),
+            ("csd-pghen---", "import-server --from x"),
+            ("csdmpghen---", "doctor"),
+            ("csdmpghen---", "import x"),
+            ("csdmpghen---", "backup x"),
+            ("csdmpghen---", "channels"),
+            ("csdmpghen---", "rebuild"),
+            ("csdmpghen---", "compact"),
+            ("csdmpghen---", "processors list"),
+            ("csdmpghen---", "token"),
+            ("csdmpghen-bu", "create lab/sprint x"),
+            ("csdmpghen-bu", "list"),
+            ("csdmpghen-bu", "get x"),
+            ("csdmpghen-bu", "apply x SET_NAME"),
+            ("csdmpghen-bu", "undo x"),
+            ("csdmpghen-bu", "redo x"),
+            ("csdmpghen-bu", "history x"),
+            ("csdmpghen-bu", "upgrade x 2"),
+            ("csdmpghen-bu", "rename x y"),
+            ("csdmpghen-b-", "duplicate x y"),
+            ("csdmpghen-bu", "delete x"),
+            ("csdmpghen-bu", "drive create x"),
+            ("csdmpghen-b-", "access x show"),
+            ("csdmpghen-b-", "export x y"),
+            ("csdmpghen-b-", "sync http://x"),
         ] {
             let line: Vec<_> = line.split(' ').collect();
             Options::read([&["ph-rs"], &line[..]].concat()).unwrap_or_else(|e| panic!("{e}"));
@@ -219,11 +252,44 @@ mod tests {
                     let result = Options::read(&args);
                     assert_eq!(result.is_ok(), used != '-', "{args:?}");
                     if let Err(error) = result {
-                        assert!(error.to_string().contains(option[0]), "{error}");
+                        let name = option[0].split('=').next().unwrap();
+                        assert!(error.to_string().contains(name), "{error}");
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_server_replaces_the_options_of_a_local_store() {
+        let read = |line: &str| Options::read(line.split(' ')).map(|options| options.shared);
+        for line in [
+            "ph-rs --url http://x --token-env X list",
+            "ph-rs --token-env X list --url http://x",
+            "ph-rs drive --url http://x list x --token-env X --branch draft",
+        ] {
+            let shared = read(line).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(shared.server_url.as_deref(), Some("http://x"), "{line}");
+            assert_eq!(shared.server_token_env.as_deref(), Some("X"), "{line}");
+        }
+        for option in ["--data-dir x", "--memory", "--postgres-env X", "--config x"] {
+            for line in [
+                format!("ph-rs {option} list --url http://x"),
+                format!("ph-rs list --url http://x {option}"),
+            ] {
+                let error = read(&line).err().expect(&line).to_string();
+                let option = option.split(' ').next().unwrap();
+                assert!(error.contains(option) && error.contains("--url"), "{error}");
+            }
+        }
+        for line in [
+            "ph-rs registry --token-env X whoami",
+            "ph-rs registry whoami --token-env X",
+        ] {
+            read(line).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let error = read("ph-rs list --token-env X").err().unwrap().to_string();
+        assert!(error.contains("--url"), "{error}");
     }
 
     #[test]
