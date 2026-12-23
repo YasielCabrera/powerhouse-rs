@@ -74,6 +74,15 @@ async fn a_failed_login_database_and_migration_differ() {
         assert!(!error.contains(&login), "{error}");
         assert!(!error.contains("connection was refused"), "{error}");
     }
-    let store = Source::parse(&pg.url()).unwrap().open(limits()).await;
+    let source = Source::parse(&pg.url()).unwrap();
+    for _ in 0..2 {
+        let empty = source.schema(limits()).await.unwrap();
+        assert_eq!((empty.version, empty.pending[0]), (0, "0001_store"));
+    }
+    let store = source.open(limits()).await;
     assert_eq!(store.unwrap().head().await.unwrap(), 0);
+    pg.sql("postgres", "UPDATE ph_store_clock SET version=3");
+    let earlier = source.schema(limits()).await.unwrap();
+    assert_eq!(earlier.version, 3);
+    assert_eq!(earlier.pending, ["0004_analytics_rows"]);
 }

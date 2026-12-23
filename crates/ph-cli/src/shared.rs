@@ -58,6 +58,8 @@ const CONNECTION: Names = &["server_url", "server_token_env"];
 
 /// The app key and the credentials, without documents.
 pub const IDENTITY: &[Names] = &[SETTINGS, &["data_dir"]];
+/// The account that administers a running server.
+pub const ADMIN: &[Names] = &[SETTINGS, &["data_dir"], CONNECTION];
 /// A database that is not in the data folder.
 pub const OTHER_STORAGE: &[Names] = &[&["postgres_env", "hypercore"]];
 /// The database, without its models.
@@ -180,16 +182,18 @@ impl Options {
         }
         // PH_DATA_DIR in the environment is no choice for this command.
         let url = given.contains_key("server_url");
+        // There these options select the account, and the address has a default.
+        let admin = path == ["keyframes"];
         let local =
             |id: &&String| !["server_url", "server_token_env", "branch"].contains(&id.as_str());
-        if let Some(option) = given.keys().find(local).filter(|_| url) {
+        if let Some(option) = given.keys().find(local).filter(|_| url && !admin) {
             let option = given[option].get_long().unwrap_or_default();
             let message = format!(
                 "the option '--{option}' selects a local store, so it cannot be used with '--url'"
             );
             return Err(command.error(ErrorKind::ArgumentConflict, message));
         }
-        if given.contains_key("server_token_env") && !url {
+        if given.contains_key("server_token_env") && !url && !admin {
             let message = "the option '--token-env' needs '--url'";
             return Err(command.error(ErrorKind::MissingRequiredArgument, message));
         }
@@ -262,6 +266,7 @@ mod tests {
             ("csd---------", "identity token"),
             ("csd---------", "login"),
             ("csd---------", "logout"),
+            ("csd--------u", "keyframes preview"),
             ("------------", "build"),
             ("------------", "model check"),
             ("------------", "list"),

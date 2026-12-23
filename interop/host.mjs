@@ -245,16 +245,29 @@ try {
   assert.deepEqual(report.files, ["switchboard.json", "desktop.json"]);
   assert.match(fail("host", "import", path, "-o", out), /already exists/);
   const sb = ["--switchboard-config", join(out, "switchboard.json")];
+  // `doctor` creates no store, so the server starts once before it.
+  assert.match(fail(...sb, "doctor"), /does not exist/);
+  const first = JSON.parse(
+    execFileSync(
+      resolve("target/debug/ph-switchboard"),
+      ["--config", sb[1], "--check"],
+      { encoding: "utf8", env, timeout: 30000 },
+    ),
+  );
+  assert.deepEqual(first.drives.created, ["powerhouse", "workflows"]);
   const a = ph(...sb, "doctor");
-  assert.deepEqual(a.drives.created, ["powerhouse", "workflows"]);
   assert.equal(a.replayFingerprint, "");
+  assert.deepEqual(a.pendingMigrations, []);
   const b = ph(...sb, "doctor");
-  assert.deepEqual(b.drives.ids, a.drives.ids);
-  assert.deepEqual(b.drives.existing, a.drives.created);
+  assert.deepEqual(b.drives.ids, first.drives.ids);
+  assert.deepEqual(b.drives.existing, first.drives.created);
   assert.equal(a.head, b.head);
-  const c = ph("--config", join(out, "desktop.json"), "doctor");
+  // The profile of a desktop app has no server to start.
+  const app = ["--config", join(out, "desktop.json")];
+  ph(...app, "document", "list");
+  const c = ph(...app, "doctor");
   assert.notEqual(c.key, b.key);
-  assert.deepEqual(c.drives.created, a.drives.created);
+  assert.deepEqual(c.drives.existing, first.drives.created);
   assert.notEqual(c.drives.ids.powerhouse, b.drives.ids.powerhouse);
   console.log(
     "PASS host.js → original exporter → native server and desktop profiles with independent keys and idempotent startup",

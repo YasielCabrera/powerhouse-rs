@@ -45,7 +45,7 @@ struct Missing(&'static str, &'static [&'static str], Reason, &'static str);
 
 const SDK: &str = "The SDK crates in Cargo.toml decide the version of a project";
 /// Commands of the TypeScript CLI.
-const TYPESCRIPT: [Missing; 22] = [
+const TYPESCRIPT: [Missing; 21] = [
     Missing(
         "generate all",
         &[],
@@ -112,12 +112,6 @@ const TYPESCRIPT: [Missing; 22] = [
         &[],
         NotYet,
         "Use `npm login`, or name a variable with a token in `ph-rs registry --token-env`",
-    ),
-    Missing(
-        "keyframes",
-        &[],
-        NotYet,
-        "`node.keyframes` in the settings of a server configures them",
     ),
     Missing("migrate", &[], NotHere, SDK),
     Missing(

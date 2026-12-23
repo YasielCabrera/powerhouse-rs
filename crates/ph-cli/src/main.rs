@@ -15,6 +15,7 @@ mod guest;
 mod host;
 mod hypercore;
 mod identity;
+mod keyframes;
 mod mcp;
 mod names;
 mod notices;
@@ -125,6 +126,9 @@ enum Command {
     /// Print a token of the signed-in account for the API of a server.
     #[command(args = uses(shared::IDENTITY))]
     AccessToken(identity::Token),
+    /// Report on and clean up the keyframes of a running server.
+    #[command(args = uses(shared::ADMIN))]
+    Keyframes(keyframes::Keyframes),
     /// Manage the app DID, local wallet and signed Renown credentials.
     #[command(subcommand, args = shared::identity())]
     Identity(identity::Command),
@@ -173,7 +177,8 @@ enum Command {
     /// Move the documents of a stopped TypeScript server to the store of this one.
     #[command(args = uses(shared::PERSISTENT))]
     ImportServer(server_import::Options),
-    /// Open, migrate, recover and verify projections against a fresh replay.
+    /// Print the schema version of a store, and check its documents against a
+    /// fresh replay. It runs no migration.
     #[command(args = uses(shared::RUNTIME))]
     Doctor,
     /// Show model IDs and pinned versions.
@@ -623,6 +628,12 @@ async fn execute(options: Options) -> Result<()> {
     if let Command::Mcp = options.command {
         return mcp::run(online::Server::for_mcp(&options.shared)?).await;
     }
+    if let Command::Keyframes(keyframes) = &options.command {
+        return match keyframes.run(&options.config()?, &options.shared).await? {
+            0 => Ok(()),
+            code => std::process::exit(code.into()),
+        };
+    }
     if let Some(server) = online::Server::selected(&options.shared)? {
         let run = online::run(&server, options.command, &options.shared.branch);
         return print(&run.await?);
@@ -701,6 +712,21 @@ async fn execute(options: Options) -> Result<()> {
         Command::ImportServer(import) => return print(&import.run(&settings).await?),
         _ => {}
     }
+    let schema = match options.command {
+        Command::Doctor => config.schema().await?,
+        _ => None,
+    };
+    let schema = schema.map(|found| {
+        let report = json!({"schemaVersion":found.version,"pendingMigrations":found.pending});
+        (report, found.pending.len())
+    });
+    if let Some((report, pending @ 1..)) = &schema {
+        print(report)?;
+        anyhow::bail!(
+            "the documents were not checked. The store needs {pending} migration{}. The next start of the server runs what is missing, and this command does not",
+            if *pending == 1 { "" } else { "s" }
+        );
+    }
     let online = online::check(&options.command, &options.shared.branch).is_ok();
     let runtime = Runtime::open(config).await.map_err(|error| {
         if !error.is::<ph_runtime::StoreInUse>() {
@@ -720,8 +746,14 @@ async fn execute(options: Options) -> Result<()> {
     )
     .await;
     let closed = runtime.close().await;
-    let value = result?;
+    let mut value = result?;
     closed?;
+    if let Some((Value::Object(report), _)) = schema {
+        value
+            .as_object_mut()
+            .context("the report of doctor")?
+            .extend(report);
+    }
     print(&value)
 }
 fn json_arg(input: &str) -> serde_json::Result<Value> {

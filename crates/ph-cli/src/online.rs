@@ -29,7 +29,7 @@ impl Server {
     pub fn for_mcp(shared: &Shared) -> Result<Self> {
         Self::selected(shared)?.context("name the running server with `--url`, such as `ph-rs mcp --url http://localhost:4001`. For a store that no server uses, run `ph-mcp`")
     }
-    fn new(url: &str, token_env: Option<&str>) -> Result<Self> {
+    pub fn new(url: &str, token_env: Option<&str>) -> Result<Self> {
         let peer = Graphql::for_peer(url, true).context("`--url` needs the address of a server")?;
         ensure!(!peer.is_insecure(), PLAIN);
         let mut base = Url::parse(peer.endpoint())?;
@@ -45,7 +45,7 @@ impl Server {
             authorization,
         })
     }
-    fn endpoint(&self, path: &str) -> Url {
+    pub fn endpoint(&self, path: &str) -> Url {
         let mut url = self.base.clone();
         url.set_path(&format!("{}{path}", self.base.path().trim_end_matches('/')));
         url
