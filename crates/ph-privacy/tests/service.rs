@@ -1,12 +1,16 @@
 use anyhow::Result;
 use ph_api::{ApiBuilder, Host, Identity};
-use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_identity::{
+    AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
+};
 use ph_privacy::{ItemStatus, Options, Privacy, RequestStatus, Secret};
-use ph_sdk::{Client, Propagation, Reactor};
+use ph_sdk::{Client, Propagation, Reactor, Subject};
+use ph_sync::{LocalChannel, Remote, SyncManager};
+use serde_json::json;
 use std::{
     path::Path,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
 fn key() -> Secret {
@@ -111,6 +115,122 @@ async fn open_policy_refused_and_disclosure_rechecks_admin_status() -> Result<()
     );
     Ok(())
 }
+/// Each table of the report as TypeScript fills it, for one person at a time.
+#[tokio::test]
+async fn a_disclosure_names_channels_and_permission_rows_as_typescript_does() -> Result<()> {
+    const GIVER: &str = "0x000000000000000000000000000000000000bbbb";
+    const TAKER: &str = "0x000000000000000000000000000000000000cccc";
+    let host = host(Reactor::memory(ph_examples::registry()?)?);
+    let service = Privacy::new(host.clone(), key(), Options::default())?;
+    let drive = Client::new(host.reactor.clone())
+        .create_named(ph_examples::DRIVE, "Hub")
+        .await?
+        .header
+        .id;
+    let at = "2026-01-01T00:00:00.000Z";
+    host.edit_permissions(|p| {
+        p.set_owner(&drive, ADMIN);
+        p.grant_by(&drive, TAKER, PermissionLevel::Write, GIVER, at);
+        p.grant_operation_by(&drive, "SET_GOAL", TAKER, GIVER, at);
+    })
+    .await?;
+
+    let other = Reactor::memory(ph_examples::registry()?)?;
+    let app = other.identity().did().to_owned();
+    let peer = SyncManager::new(other);
+    let remote = Remote::drive("polling-channel", &drive);
+    let caller = Subject {
+        address: Some(TAKER.into()),
+        ..Default::default()
+    };
+    let before = chrono::Utc::now().timestamp_millis();
+    host.edit_permissions(|p| p.grant_by(&drive, TAKER, PermissionLevel::Admin, GIVER, at))
+        .await?;
+    peer.sync(&remote, &host.sync.peer(caller), Duration::from_secs(10))
+        .await?;
+
+    let taker = service.disclose(TAKER).await?;
+    assert_eq!(
+        taker["boundSyncRemotes"],
+        json!([{"name":remote.name,"collectionId":remote.collection_id,"channelType":"polling"}])
+    );
+    let row = |table: &str, column: &str, detail: &str| json!({"table":table,"column":column,"documentId":drive,"detail":detail});
+    assert_eq!(
+        taker["permissions"],
+        json!([
+            row(
+                "DocumentPermission",
+                "userAddress",
+                r#"{"permission":"ADMIN"}"#
+            ),
+            row(
+                "OperationUserPermission",
+                "userAddress",
+                r#"{"operationType":"SET_GOAL"}"#
+            ),
+        ])
+    );
+    assert!(!taker.to_string().contains(GIVER));
+    let giver = service
+        .disclose(&GIVER.to_uppercase().replace("0X", "0x"))
+        .await?;
+    assert_eq!(
+        giver["permissions"],
+        json!([
+            row(
+                "DocumentPermission",
+                "grantedBy",
+                r#"{"permission":"ADMIN"}"#
+            ),
+            row(
+                "OperationUserPermission",
+                "grantedBy",
+                r#"{"operationType":"SET_GOAL"}"#
+            ),
+        ])
+    );
+    assert!(!giver.to_string().contains(TAKER));
+    assert_eq!(giver["notCovered"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        service.disclose(ADMIN).await?["permissions"],
+        json!([{"table":"DocumentProtection","column":"ownerAddress","documentId":drive,"detail":null}])
+    );
+
+    let heard = service.disclose(&app).await?;
+    assert_eq!(heard["peerManifests"][0]["remoteName"], remote.name);
+    let at = heard["peerManifests"][0]["heardAtUtcMs"].as_i64().unwrap();
+    assert!((before..=chrono::Utc::now().timestamp_millis()).contains(&at));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disclosure_tells_local_and_remote_channels_apart() -> Result<()> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let person = reactor.identity().user().address.clone();
+    let host = host(reactor);
+    let service = Privacy::new(host.clone(), key(), Options::default())?;
+    let far = Remote::drive("b-far", "drive");
+    let near = Remote::drive("a-near", "drive");
+    host.sync.register(&far, None).await?;
+    LocalChannel::open(&host.sync, &near, "other-tab", "link").await?;
+    let report = service.disclose(&person).await?;
+    let mut expected = [(near.name, "local"), (far.name, "gql")];
+    expected.sort();
+    let found: Vec<_> = report["boundSyncRemotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap(),
+                r["channelType"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(found, expected.each_ref().map(|(n, t)| (n.as_str(), *t)));
+    Ok(())
+}
+
 #[tokio::test]
 async fn recover_after_every_stage_erase_members_first_and_redact_audit() -> Result<()> {
     let temp = tempfile::tempdir()?;
