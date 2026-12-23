@@ -280,7 +280,9 @@ pub fn combine(
 
 /// Match the versioned TypeScript graph. Its vector operator currently returns
 /// the last converted vector and marks the sum as -1. Use `combine` for explicit
-/// native vector arithmetic. Never fabricate a rate for a missing period.
+/// native vector arithmetic. A period that the prices do not have gives NaN, which
+/// JSON shows as null. With a `start`, the prices have each period of the query,
+/// and the rate is 0 before the first price.
 pub fn multi_currency(series: &[Series], filter: &Filter) -> Result<Vec<Period>> {
     let mut result = query(series, filter, Calendar::Powerhouse)?;
     for conversion in &filter.conversions {
@@ -300,10 +302,14 @@ pub fn multi_currency(series: &[Series], filter: &Filter) -> Result<Vec<Period>>
             .collect();
         result = query(series, &source, Calendar::Powerhouse)?;
         for p in &mut result {
-            let rate = rates.get(&p.period).context("missing conversion metric")?;
+            // A period without a price has no value, not a wrong one.
+            let rate = rates.get(&p.period).copied().unwrap_or(f64::NAN);
             for row in &mut p.rows {
                 row.value *= rate;
-                ensure!(row.value.is_finite(), "non-finite converted value");
+                ensure!(
+                    row.value.is_finite() || rate.is_nan(),
+                    "non-finite converted value"
+                );
                 row.sum = -1.;
                 if filter.currency.is_some() {
                     row.unit = filter.currency.clone()
