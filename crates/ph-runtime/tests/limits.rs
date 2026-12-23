@@ -82,6 +82,8 @@ async fn job_limits_follow_the_settings_and_errors_name_them() -> Result<()> {
         .create_named(ph_examples::SPRINT, "Queue")
         .await?;
     node.reactor().pause_queue();
+    // A turn that began before the pause can still take a job, so let it end.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let first = node
         .reactor()
         .submit(&document.key(), vec![short()])
