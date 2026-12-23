@@ -88,6 +88,7 @@
     "test:versions": "node scripts/verify.mjs versions",
     "test:bundles": "node scripts/verify-bundles.mjs",
     "test:window": "node interop/window.mjs",
+    "test:window:bridge": "node interop/window-bridge.mjs",
     "test:window:bundle": "node interop/window.mjs --installer",
     "test:tauri": "node scripts/verify-tauri.mjs",
     "test:s3": "uv run --no-config scripts/verify-s3.py"

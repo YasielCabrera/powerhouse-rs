@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:net";
+import { createServer as createSite } from "node:http";
 import { execFileSync, spawn } from "node:child_process";
 import {
   mkdtempSync,
@@ -18,6 +19,9 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
+import { SwitchboardClient, buildAndSignCredential } from "@renown/sdk";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { list, runWindow, script } from "./window-run.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "ph-window-"));
 const profile = join(root, "profile");
@@ -109,6 +113,144 @@ async function verifyProfile(program, args) {
     assert.equal(next[key], first[key], key);
   console.log(
     "PASS  Desktop Connect, signed code-first document, occupied port refusal, persistent origin and identity",
+  );
+}
+
+// Stand in for the Renown website. The person signs in as soon as the browser
+// opens the page, and the site stores the credential at the authority.
+async function startRenown(authority) {
+  const wallet = privateKeyToAccount(generatePrivateKey());
+  const sessions = new Map();
+  let port;
+  const server = createSite(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1:" + port);
+    const reply = (status, value) =>
+      res
+        .writeHead(status, {
+          "content-type": "application/json",
+          "access-control-allow-origin": "*",
+        })
+        .end(JSON.stringify(value));
+    if (url.pathname === "/console") {
+      const app = url.searchParams.get("app");
+      const credential = await buildAndSignCredential({
+        signTypedData: (args) => wallet.signTypedData(args),
+        address: wallet.address,
+        chainId: 1,
+        app: "Field Notes",
+        appId: app,
+      });
+      await new SwitchboardClient(authority()).issueCredential(credential);
+      sessions.set(url.searchParams.get("session"), {
+        status: "ready",
+        address: wallet.address,
+        chainId: 1,
+        did: credential.issuer.id,
+        credentialId: credential.id,
+        userDocumentId: "profile",
+      });
+      return reply(200, {});
+    }
+    const session = url.pathname.match(/^\/api\/console\/session\/(.+)$/);
+    if (session)
+      return reply(200, {
+        sessionId: session[1],
+        status: "pending",
+        ...sessions.get(session[1]),
+      });
+    reply(404, {});
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = server.address().port;
+  return { server, wallet, url: "http://127.0.0.1:" + port };
+}
+
+async function verifyConnect(renown, settings) {
+  const services = join(root, "services.json");
+  writeFileSync(services, JSON.stringify(settings));
+  const program = bin("ph-window");
+  const run = (name, action, onEvent) => {
+    const file = join(root, name + ".js");
+    writeFileSync(file, script(action));
+    return runWindow(
+      program,
+      [
+        "--connect",
+        site,
+        "--services",
+        services,
+        "--window",
+        windowConfig,
+        "--data-dir",
+        join(root, "account"),
+        "--probe",
+        "--probe-script",
+        file,
+      ],
+      { cwd: root, env, onEvent },
+    );
+  };
+
+  const signed = await run(
+    "sign-in",
+    async ({ click, until }) => {
+      if (!window.ph.renown.user) {
+        await click("button", "Open Account");
+        await click("span", "Connect");
+        // The page loads again with the documents of the account.
+        await until(() => false, "account", 60000);
+      }
+      return window.ph.renown.user.address;
+    },
+    // The system browser of the person.
+    async ({ opened }) => {
+      assert((await fetch(opened)).ok);
+    },
+  );
+  const [page, ...more] = list(signed.events, "opened").map((x) => new URL(x));
+  assert.deepEqual(more, []);
+  assert.equal(page.origin + page.pathname, renown.url + "/console");
+  assert.equal(page.searchParams.get("app"), signed.report.did);
+  assert.equal(signed.report.result, renown.wallet.address);
+
+  const work = await run("work", async (tools) => {
+    const { click, count, enter, fill, find, until } = tools;
+    const account = window.ph.renown.user?.address;
+    const create = async (name, type) => {
+      await click("button", "Create New Document");
+      await fill('input[placeholder="Document name"]', name);
+      await click("p", "Select document type…");
+      await click("p", type);
+      await click("button", "Create");
+    };
+    await click("button", "Create New Drive");
+    await fill('input[placeholder="Drive name"]', "Research");
+    await click("button", "Create new drive");
+    await click("button", "Add new");
+    await enter('input[placeholder="New Folder"]', "Expedition");
+    await find("a", "Expedition");
+    await create("Rainfall log", "Sprint");
+    await fill('input[aria-label="New task"]', "Record first sample");
+    await click("button", "Add task");
+    const task = await find("span,p,label,li,div", "Record first sample");
+    // A link in the document leaves the window through the browser.
+    const link = document.createElement("a");
+    link.href = "https://example.org/samples?set=1#first";
+    link.textContent = "Samples";
+    task.append(link);
+    link.click();
+    await until(() => count("opened"), "page in the browser");
+    link.remove();
+    return { account };
+  });
+  assert.equal(work.report.result.account, renown.wallet.address);
+  assert.equal(work.report.did, signed.report.did);
+  assert.deepEqual(list(work.events, "opened"), [
+    "https://example.org/samples?set=1#first",
+  ]);
+  assert.deepEqual(list(work.events, "message"), []);
+  console.log(
+    "PASS  Renown sign-in through the system browser that survives a restart and a link in a document",
   );
 }
 
@@ -227,17 +369,38 @@ try {
     // The window finds the key worker of a site below a base path.
     const config = readFileSync(join(app, "powerhouse.config.json"));
     const settings = JSON.parse(config);
+    const renown = await startRenown(() => {
+      const port = readFileSync(join(root, "account/port"), "utf8").trim();
+      return `http://127.0.0.1:${port}/graphql/renown`;
+    });
+    settings.connect.renown = {
+      url: renown.url,
+      switchboardUrl: "${origin}/graphql/renown",
+      chainId: 1,
+      networkId: "eip155",
+    };
+    settings.rustRenown = { offlineSeconds: 3600 };
     settings.connect.app = { ...settings.connect.app, basePath: "/notes" };
     const file = join(root, "site.json");
     writeFileSync(file, JSON.stringify(settings));
     const from = ["--settings", file, "--no-build", "--output", site];
     ph("connect", "build", app, ...from);
-    await verifyProfile(bin("ph-window"), [
-      "--connect",
-      site,
-      "--window",
-      windowConfig,
-    ]);
+    try {
+      await verifyProfile(bin("ph-window"), [
+        "--connect",
+        site,
+        "--window",
+        windowConfig,
+      ]);
+      await verifyConnect(renown, {
+        node: {
+          renownDirectory: { chainId: 1, accounts: [renown.wallet.address] },
+        },
+      });
+    } finally {
+      renown.server.closeAllConnections();
+      renown.server.close();
+    }
     await verifyHost();
   }
 } finally {

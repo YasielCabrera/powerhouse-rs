@@ -1,13 +1,17 @@
 //! Host a locally served Connect site in the OS browser engine.
 //!
-//! The view has no native command bridge. The page gets the same network,
-//! storage, worker and credential interfaces that it uses in a browser.
-use crate::egui;
+//! The page gets the same network, storage, worker and credential interfaces
+//! that it uses in a browser. The only native command is
+//! `phDesktop.openExternal`, which opens a web page in the system browser.
+use crate::{egui, theme};
 use anyhow::{Context, Result, bail, ensure};
 use ph_sdk::CancellationToken;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::OnceCell,
     path::PathBuf,
+    rc::{Rc, Weak},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -19,13 +23,87 @@ use wry::{
 
 pub use ph_host::window::Window;
 
+mod external;
+
 /// Optional acceptance run. Invoked explicitly against an isolated profile.
-/// No probe script or IPC listener is installed in a normal session.
+/// A normal session has no probe script. A run never opens the browser. It
+/// prints each such request to stdout as JSON, and the page receives it as a
+/// `ph-probe` event.
 #[derive(Default, Debug)]
 pub struct Probe {
     pub create: Option<String>,
     pub read: Option<String>,
     pub capture: Option<PathBuf>,
+    /// The body of an async function that uses Connect. The report has its
+    /// result.
+    pub script: Option<String>,
+}
+
+/// What the window reports about the system browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Opened(String),
+    /// A message for the user.
+    Failed(String),
+}
+impl Event {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Opened(url) => json!({"opened":url}),
+            Self::Failed(message) => json!({"message":message}),
+        }
+    }
+}
+#[derive(Clone)]
+struct Events {
+    context: egui::Context,
+    sender: mpsc::Sender<Event>,
+}
+impl Events {
+    fn new(context: egui::Context) -> (Self, mpsc::Receiver<Event>) {
+        let (sender, events) = mpsc::channel();
+        (Self { context, sender }, events)
+    }
+    fn send(&self, event: Event) {
+        let _ = self.sender.send(event);
+        self.context.request_repaint();
+    }
+}
+
+/// The message of `bridge.js`. It is the only one that the host acts on.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    token: String,
+    id: String,
+    open: String,
+}
+fn open_external(address: &str, probe: bool, events: &Events) -> Result<()> {
+    let result = external::permit(address).and_then(|url| {
+        if probe {
+            events.send(Event::Opened(url.into()));
+            return Ok(());
+        }
+        let mut browser = external::open(&url)?;
+        let events = events.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            // The process of a browser can also run until the user closes it.
+            if browser.wait().is_ok_and(|status| !status.success())
+                && started.elapsed() < Duration::from_secs(10)
+            {
+                events.send(Event::Failed(
+                    "The system browser did not open the page".into(),
+                ));
+            }
+        });
+        Ok(())
+    });
+    if let Err(error) = &result {
+        let shown: String = address.chars().take(120).collect();
+        events.send(Event::Failed(format!("{error:#}: {shown}")));
+    }
+    result
 }
 
 pub struct WebWindow {
@@ -118,8 +196,12 @@ impl WebWindow {
         eframe::run_native(
             &title,
             options,
-            Box::new(move |_| {
+            Box::new(move |cc| {
+                let (events, received) = Events::new(cc.egui_ctx.clone());
                 Ok(Box::new(Shell {
+                    events,
+                    received,
+                    notice: None,
                     config: self,
                     stop,
                     result: Some(tx),
@@ -142,7 +224,7 @@ impl WebWindow {
 
 // Drop the child before its owning web context.
 struct Child {
-    view: WebView,
+    view: Rc<WebView>,
     _context: WebContext,
     bounds: Rect,
     replies: mpsc::Receiver<String>,
@@ -152,6 +234,10 @@ struct Shell {
     stop: CancellationToken,
     result: Option<mpsc::Sender<Result<Option<Value>>>>,
     child: Option<Child>,
+    events: Events,
+    received: mpsc::Receiver<Event>,
+    /// A failure that the user has not closed yet.
+    notice: Option<String>,
     started: Instant,
     reply: Option<(Instant, Value)>,
     #[cfg(target_os = "macos")]
@@ -162,6 +248,7 @@ impl Shell {
         #[cfg(target_os = "linux")]
         crate::web::init_gtk()?;
         let allowed = origin(&self.config.url)?;
+        let site = allowed.clone();
         let mut context = WebContext::new(Some(self.config.profile.clone()));
         let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(&self.config.url)
@@ -183,22 +270,60 @@ impl Shell {
                     eprintln!("WebKit content process stopped")
                 })
         };
+        // Some systems report the address of the window for a message from a
+        // frame. Only the script in the top frame knows the token.
+        let token = uuid::Uuid::new_v4().to_string();
+        let bridge = include_str!("window/bridge.js")
+            .replace(
+                "__PH_ORIGIN__",
+                &serde_json::to_string(&site.ascii_serialization())?,
+            )
+            .replace("__PH_TOKEN__", &serde_json::to_string(&token)?);
         let (tx, replies) = mpsc::sync_channel(1);
+        let probe = self.config.probe.is_some();
+        let events = self.events.clone();
+        let page = Rc::new(OnceCell::<Weak<WebView>>::new());
+        let caller = page.clone();
+        let builder = builder
+            .with_initialization_script_for_main_only(bridge, true)
+            .with_ipc_handler(move |message| {
+                // The longest address, with each character escaped, fits.
+                if message.body().len() > 65536
+                    || !origin(&message.uri().to_string()).is_ok_and(|o| o == site)
+                {
+                    return;
+                }
+                let call = serde_json::from_str::<Call>(message.body());
+                let Some(call) = call.ok().filter(|call| call.token == token) else {
+                    let report = serde_json::from_str::<Value>(message.body());
+                    if probe && report.is_ok_and(|r| r["ready"].is_boolean()) {
+                        let _ = tx.try_send(message.into_body());
+                    }
+                    return;
+                };
+                // Answer now. A window behind the browser gets no new frames.
+                let error = open_external(&call.open, probe, &events)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                if let Some(view) = caller.get().and_then(Weak::upgrade) {
+                    let _ = view.evaluate_script(&format!(
+                        "__phDesktopReply({},{})",
+                        json!(call.id),
+                        json!(error)
+                    ));
+                }
+            });
         let builder = if let Some(probe) = self.config.probe.as_ref() {
             let args = json!({"create":probe.create,"read":probe.read});
-            let script =
-                include_str!("window/probe.js").replace("__PH_WINDOW_OPTIONS__", &args.to_string());
-            builder
-                .with_initialization_script_for_main_only(script, true)
-                .with_ipc_handler(move |event| {
-                    if event.body().len() <= 16384 {
-                        let _ = tx.try_send(event.into_body());
-                    }
-                })
+            let script = include_str!("window/probe.js")
+                .replace("__PH_WINDOW_OPTIONS__", &args.to_string())
+                .replace("__PH_SCRIPT__", probe.script.as_deref().unwrap_or_default());
+            builder.with_initialization_script_for_main_only(script, true)
         } else {
             builder
         };
-        let view = builder.build_as_child(frame)?;
+        let view = Rc::new(builder.build_as_child(frame)?);
+        let _ = page.set(Rc::downgrade(&view));
         view.set_visible(true)?;
         view.focus()?;
         Ok(Child {
@@ -209,19 +334,52 @@ impl Shell {
         })
     }
 
-    fn tick(&mut self, ui: &egui::Ui, frame: &eframe::Frame) -> Result<Option<Value>> {
-        let ctx = ui.ctx();
+    /// The browser child covers the window, so keep a strip free for a message.
+    /// This needs no dialog, which a system can fail to show.
+    fn show_notice(&mut self, ui: &mut egui::Ui) -> f32 {
+        const HEIGHT: f32 = 58.;
+        let Some(message) = &self.notice else {
+            return 0.;
+        };
+        let mut close = false;
+        egui::Panel::bottom("notice")
+            .exact_size(HEIGHT)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::WHITE)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = theme::secondary(ui, "Close").clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let message = theme::text(message, 13.5, theme::WARN);
+                        ui.add(egui::Label::new(message).wrap());
+                    });
+                });
+            });
+        if close {
+            self.notice = None;
+            ui.ctx().request_repaint();
+        }
+        HEIGHT
+    }
+
+    fn tick(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> Result<Option<Value>> {
+        let ctx = &ui.ctx().clone();
         if self.stop.is_cancelled() {
             ensure!(self.config.probe.is_none(), "probe cancelled");
             return Ok(Some(Value::Null));
         }
         let rect = ctx.viewport_rect();
+        let notice = self.show_notice(ui);
         let zoom = ctx.zoom_factor() as f64;
         let bounds = Rect {
             position: LogicalPosition::new(0., 0.).into(),
             size: LogicalSize::new(
                 rect.width().max(1.) as f64 * zoom,
-                rect.height().max(1.) as f64 * zoom,
+                (rect.height() - notice).max(1.) as f64 * zoom,
             )
             .into(),
         };
@@ -240,6 +398,20 @@ impl Shell {
         }
         #[cfg(target_os = "linux")]
         crate::web::pump_gtk(ctx);
+        while let Ok(event) = self.received.try_recv() {
+            if self.config.probe.is_some() {
+                let report = event.to_json();
+                println!("{report}");
+                child.view.evaluate_script(&format!(
+                    "dispatchEvent(new CustomEvent('ph-probe',{{detail:{report}}}))"
+                ))?;
+            }
+            if let Event::Failed(message) = event {
+                eprintln!("{message}");
+                self.notice = Some(message);
+                ctx.request_repaint();
+            }
+        }
         let Some(probe) = &self.config.probe else {
             ctx.request_repaint_after(Duration::from_millis(200));
             return Ok(None);

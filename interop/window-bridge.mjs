@@ -1,0 +1,248 @@
+// What a page in the desktop window can ask of the system: one page in the
+// system browser for each click, and one save dialog for each download.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { list, runWindow } from "./window-run.mjs";
+
+const suffix = process.platform === "win32" ? ".exe" : "";
+const program = resolve(
+  process.env.PH_WINDOW_TEST_BIN ?? "target/debug",
+  "ph-window" + suffix,
+);
+const root = mkdtempSync(join(tmpdir(), "ph-window-bridge-"));
+
+const listen = async (handler) => {
+  const server = createServer(handler).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return [server, "http://127.0.0.1:" + server.address().port];
+};
+let framed = 0;
+const forge = `<script>
+  const ask = JSON.stringify({ token: "guess", id: "1", open: "https://frame.example/" });
+  for (const attempt of [
+    () => top.phDesktop.openExternal("https://frame.example/"),
+    () => window.phDesktop.openExternal("https://frame.example/"),
+    () => window.ipc.postMessage(ask),
+    () => window.webkit.messageHandlers.ipc.postMessage(ask),
+    () => window.chrome.webview.postMessage(ask),
+    () => window.open("https://frame.example/"),
+  ]) try { attempt(); } catch {}
+  parent.postMessage("tried " + location.href, "*");
+</script>`;
+const [other, foreign] = await listen((req, res) => {
+  framed++;
+  res.setHeader("content-type", "text/html").end(forge);
+});
+const [site, address] = await listen((req, res) => {
+  if (req.url === "/frame") {
+    res.setHeader("content-type", "text/html").end(forge);
+  } else {
+    // Stand in for the client of Connect that the acceptance run waits for.
+    res
+      .setHeader("content-type", "text/html")
+      .end(
+        `<!doctype html><title>Bridge</title><body><script>window.ph={reactorClient:{read:{},write:{}}}</script>`,
+      );
+  }
+});
+
+// These functions run in the page.
+const helpers = String.raw`
+  const events = [];
+  addEventListener("ph-probe", (event) => events.push(event.detail));
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+  const until = async (check, what) => {
+    const end = Date.now() + 15000;
+    while (Date.now() < end) {
+      if (check()) return;
+      await pause(25);
+    }
+    throw new Error("Missing " + what + " in " + JSON.stringify(events));
+  };
+  const count = (kind) => events.filter((event) => kind in event).length;
+  const link = (href, change = () => {}) => {
+    const node = document.createElement("a");
+    node.href = href;
+    node.textContent = "link";
+    change(node);
+    document.body.append(node);
+    return node;
+  };
+`;
+const run = async (name, script, ...args) => {
+  const file = join(root, name + ".js");
+  writeFileSync(file, helpers + script);
+  return runWindow(
+    program,
+    [
+      "--url",
+      address + "/",
+      "--data-dir",
+      join(root, "profile"),
+      "--probe",
+      "--probe-script",
+      file,
+      ...args,
+    ],
+    { timeout: 45000 },
+  );
+};
+
+try {
+  const links = await run(
+    "links",
+    `
+    // A frame can neither use the function nor forge a message. A system can
+    // refuse the frame of another site, but the sandboxed page of this site
+    // always runs, and there only the token stops a message.
+    const tried = [];
+    addEventListener("message", (event) => tried.push(event.data));
+    for (const change of [
+      (frame) => {
+        frame.sandbox = "allow-scripts";
+        frame.src = "/frame";
+      },
+      (frame) => (frame.src = ${JSON.stringify(foreign)}),
+      (frame) => {
+        frame.sandbox = "allow-scripts allow-popups";
+        frame.srcdoc = ${JSON.stringify(forge).replaceAll("</script>", "<\\/script>")};
+      },
+    ]) {
+      const frame = document.createElement("iframe");
+      change(frame);
+      document.body.append(frame);
+    }
+    window.ipc.postMessage(JSON.stringify({ token: "guess", id: "1", open: "https://forged.example/" }));
+    await until(() => tried.includes("tried " + location.origin + "/frame"), "frame");
+    await pause(500);
+
+    let step = 0;
+    const opens = async (action) => {
+      action();
+      step++;
+      await until(() => count("opened") >= step, "page " + step);
+    };
+    await opens(() => link("https://example.org/plain").click());
+    await opens(() => link("https://example.org/blank", (a) => (a.target = "_blank")).click());
+    await opens(() => link("https://example.org/stopped", (a) => (a.onclick = (e) => e.stopPropagation())).click());
+    // The handler of the page and the link both name the page.
+    await opens(() =>
+      link("https://example.org/both", (a) => {
+        a.target = "_blank";
+        a.onclick = () => {
+          void window.phDesktop.openExternal(a.href);
+          window.open(a.href);
+        };
+      }).click(),
+    );
+    await opens(() => {
+      const outer = link("https://example.org/inner");
+      const inner = document.createElement("b");
+      outer.append(inner);
+      inner.click();
+    });
+    link("https://example.org/handled", (a) => (a.onclick = (e) => e.preventDefault())).click();
+    await opens(() => {
+      link("#own").click();
+      if (window.open("https://example.org/window") !== null) throw new Error("unexpected window");
+    });
+    // A key counts as well, and so does the middle button. A click that ends
+    // the same action opens nothing more.
+    const press = (type, Kind) =>
+      document.body.dispatchEvent(new Kind(type, { bubbles: true, key: "o" }));
+    for (const page of ["key", "other-key"])
+      await opens(() => {
+        press("keydown", KeyboardEvent);
+        window.open("https://example.org/" + page);
+      });
+    await opens(() => {
+      press("pointerdown", PointerEvent);
+      window.open("https://example.org/press");
+      link("https://example.org/release").click();
+    });
+    await opens(() =>
+      link("https://example.org/middle").dispatchEvent(
+        new MouseEvent("auxclick", { bubbles: true, composed: true, cancelable: true, button: 1 }),
+      ),
+    );
+    // A second page needs a second click.
+    let second;
+    await opens(() =>
+      link("#two", (a) => {
+        a.onclick = () => {
+          void window.phDesktop.openExternal("http://127.0.0.1:9/first");
+          second = window.phDesktop.openExternal("https://example.org/second");
+        };
+      }).click(),
+    );
+    const blocked = await second.then(() => null, (e) => e.message);
+
+    const refused = {};
+    for (const url of [
+      "file:///etc/hosts",
+      "ph-test-scheme:run",
+      "http://192.0.2.1/",
+      "https://user:secret@example.org/",
+      "not an address",
+      "https://example.org/" + "\u0001".repeat(20000),
+    ]) {
+      const before = count("message");
+      document.body.click();
+      refused[url.slice(0, 30)] = await window.phDesktop.openExternal(url).then(() => null, (e) => e.message);
+      await until(() => count("message") > before, "message for " + url);
+    }
+    for (const url of ["file:///etc/hosts", "ph-test-scheme:run", "mailto:a@example.org"]) {
+      const before = count("message");
+      link(url).click();
+      await until(() => count("message") > before, "message for the link " + url);
+    }
+    // Only a click opens the browser. The page itself cannot leave the window.
+    location.href = "https://example.org/script";
+    await pause(500);
+    return { blocked, refused, keys: Object.keys(window.phDesktop), at: location.pathname };
+    `,
+  );
+  assert.deepEqual(list(links.events, "opened"), [
+    ...[
+      "plain",
+      "blank",
+      "stopped",
+      "both",
+      "inner",
+      "window",
+      "key",
+      "other-key",
+      "press",
+      "middle",
+    ].map((path) => "https://example.org/" + path),
+    "http://127.0.0.1:9/first",
+  ]);
+  const { result } = links.report;
+  assert.match(result.blocked, /already opened/);
+  assert.deepEqual(result.keys, ["openExternal"]);
+  assert.equal(result.at, "/");
+  for (const [url, message] of Object.entries(result.refused))
+    assert.match(
+      message ?? "",
+      url.startsWith("https://user")
+        ? /user name or a password/
+        : url.startsWith("not") || url.includes("\u0001")
+          ? /not valid/
+          : /only https pages/,
+      url,
+    );
+  assert.equal(list(links.events, "message").length, 9);
+  console.log(
+    `PASS  One page for each click, nine refused addresses, and no access from a frame (another site: ${framed ? "loaded" : "refused"})`,
+  );
+} finally {
+  for (const server of [site, other]) {
+    server.closeAllConnections();
+    server.close();
+  }
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+}
