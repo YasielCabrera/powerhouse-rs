@@ -106,7 +106,7 @@ impl Service {
                 self.sync.recover().await?;
                 Value::Null
             }
-            "register" | "exchange" => {
+            "register" | "greet" | "exchange" => {
                 let target = remote(config)?;
                 let mut peer = Graphql::new(text(&config["url"])?)?;
                 if let Some(auth) = args[1].as_str() {
@@ -115,6 +115,9 @@ impl Service {
                 }
                 if name == "register" {
                     json!(self.sync.register(&target, peer.source()).await?.info())
+                } else if name == "greet" {
+                    self.sync.greet(&target, &peer).await?;
+                    Value::Null
                 } else {
                     let limit = Duration::from_secs(20);
                     if args[2] == true {

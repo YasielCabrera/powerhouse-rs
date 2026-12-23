@@ -1,6 +1,7 @@
 // What the tab does when its worker cannot continue. Connect already limits
 // the reloads for another build or a damaged store and shows its own banner.
 // Every other case must end in a message too, not in an endless reload.
+import { showPHModal } from "@powerhousedao/reactor-browser";
 import { isFingerprintMismatchReload } from "@powerhousedao/reactor-browser/rpc";
 import { showNotice, showProblem } from "./problem.mjs";
 import { POISONED } from "../../ph-connect-worker/js/retirement.mjs";
@@ -11,7 +12,9 @@ const QUIET_MS = 60000;
 // The refusals of the inspector, Settings and a new drive. Connect only logs
 // them.
 const refused =
-  /^(AdminDeniedError|QueryNotApprovedError|InspectorUnsupportedError|RemoteDenied)/;
+  /^(AdminDeniedError|QueryNotApprovedError|InspectorUnsupportedError|RemoteDenied|RemoteRefusedError)/;
+// Connect knows a refused account only by the classes of the TypeScript worker.
+const signIn = /^RemoteAccessError/;
 
 function claimReload() {
   try {
@@ -76,7 +79,11 @@ export function guard(router, reload, rejected) {
   router.request = (...args) => {
     const result = request(...args);
     result.catch((error) => {
-      if (refused.test(error?.message ?? "")) showNotice(error.message);
+      const message = error?.message ?? "";
+      if (refused.test(message)) showNotice(message);
+      // The dialog for a new drive closes itself first, and any other with it.
+      if (signIn.test(message))
+        setTimeout(() => showPHModal({ type: "driveAuthRequired" }));
     });
     return result;
   };

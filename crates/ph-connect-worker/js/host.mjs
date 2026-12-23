@@ -207,7 +207,8 @@ export class ReactorHost {
   async call(id, method, args) {
     if (!this.instance || this.closed)
       throw new Error("WorkerUnavailableError");
-    if (id !== "network" || method === "sync.exchange") this.authorize();
+    if (id !== "network" || /^sync\.(exchange|greet)$/.test(method))
+      this.authorize();
     const job = this.instance.call(
       id,
       method,
@@ -1000,12 +1001,17 @@ export class Connection {
         "adopt-sync-peer",
         "remove-sync-peer",
       ].includes(k);
-    const task =
+    const started =
       this.processor || own
         ? work()
         : exclusive
           ? this.host.serial(work)
           : this.host.tasks.then(work);
+    // Other calls must not wait for the server of a new remote.
+    const added = k === "sync-op" && msg.method === "add";
+    const task = added
+      ? started.then((entry) => host.network.welcome(entry))
+      : started;
     if (!["hello", "identity", "admin"].includes(k)) {
       host.accepted.add(task);
       const done = () => host.accepted.delete(task);

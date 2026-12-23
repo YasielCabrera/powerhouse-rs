@@ -712,3 +712,48 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_refused_channel_has_the_answer_of_typescript() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = Config::default();
+    cfg.node.data_dir = tmp.path().into();
+    cfg.server.port = 0;
+    cfg.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    cfg.authorization.audience = Some("test".into());
+    let account = |address: &str| -> Result<String> {
+        let app = AppKey::generate();
+        let claims = Claims {
+            address: address.into(),
+            app_key: app.did().into(),
+            network_id: "eip155".into(),
+            chain_id: 1,
+            expires_at: None,
+        };
+        cfg.node.credentials()?.grant(&claims, None)?;
+        Ok(app.bearer(address, "eip155", 1, now(), 60, Some("test"))?)
+    };
+    let owner = account("0x0000000000000000000000000000000000001234")?;
+    let stranger = account("0x0000000000000000000000000000000000005678")?;
+    let sb = Switchboard::start(cfg).await?;
+    let create = r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;
+    let drive = graphql(&sb.url(), create, Some(&owner)).await?;
+    let drive = drive["data"]["createEmptyDocument"]["id"].as_str().unwrap();
+    let touch = |id: &str| {
+        format!(
+            r#"mutation{{touchChannel(input:{{id:"{id}",name:"{id}",collectionId:"drive.main.{drive}",filter:{{documentId:[],scope:[],branch:"main"}},sinceTimestampUtcMs:"0"}}){{success}}}}"#
+        )
+    };
+    for caller in [None, Some(stranger.as_str())] {
+        let refused = graphql(&sb.url(), &touch("refused"), caller).await?;
+        let error = &refused["errors"][0];
+        assert_eq!(
+            error["message"], "Forbidden: insufficient permissions to read this document",
+            "{refused}"
+        );
+        assert_eq!(error["extensions"]["code"], "FORBIDDEN");
+    }
+    let accepted = graphql(&sb.url(), &touch("own"), Some(&owner)).await?;
+    assert_eq!(accepted["data"]["touchChannel"]["success"], true);
+    sb.stop().await
+}
