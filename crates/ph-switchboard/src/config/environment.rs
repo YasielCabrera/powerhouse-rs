@@ -144,7 +144,7 @@ const IGNORED: &[(&[&str], &str)] = &[
     ),
     (
         &["ALLOW_INSECURE_SKIP_CREDENTIAL_VERIFICATION"],
-        "credentials are always verified",
+        "credentials are always verified. For development, approve your own identity with `ph-rs identity grant`",
     ),
     (
         &["PH_SECRETS_MASTER_KEY"],
@@ -198,7 +198,13 @@ pub(super) fn ignored(read: Read<'_>) -> Vec<(&'static str, &'static str)> {
 
 /// `RENOWN_SOURCE` chooses who vouches for credentials. The other two names
 /// only say where that source lives.
-pub(super) fn renown(read: Read<'_>) -> Result<(Option<String>, Option<String>)> {
+///
+/// `hosted` is true when this server has a directory of its own. That is what
+/// `self` asks for, but the directory also needs its accounts, which no
+/// TypeScript setting has.
+pub(super) fn renown(read: Read<'_>, hosted: bool) -> Result<(Option<String>, Option<String>)> {
+    const GUIDE: &str =
+        "Read \"Move the credential checks of a TypeScript server\" in docs/operations.md";
     let source = read("RENOWN_SOURCE").map(|s| s.trim().to_owned());
     let url = |name: &str| {
         read(name)
@@ -211,8 +217,15 @@ pub(super) fn renown(read: Read<'_>) -> Result<(Option<String>, Option<String>)>
             Some(graphql) => Ok((None, Some(graphql))),
             None => Ok((url("RENOWN_URL"), None)),
         },
+        "self" if hosted => Ok((None, None)),
+        "self" => anyhow::bail!(
+            "RENOWN_SOURCE=self, or auth.renown.source in powerhouse.config.json, needs node.renownDirectory with the accounts that may sign in. {GUIDE}"
+        ),
+        "kept" => anyhow::bail!(
+            "RENOWN_SOURCE=kept, or auth.renown.source in powerhouse.config.json, is not supported. Remove it, and approve each credential with `ph-rs identity grant`. {GUIDE}"
+        ),
         other => anyhow::bail!(
-            "RENOWN_SOURCE={other} is unsupported here, also as auth.renown.source in powerhouse.config.json. Set node.renownDirectory to host credentials on this server"
+            "RENOWN_SOURCE={other}, or auth.renown.source in powerhouse.config.json, is not a source. A TypeScript server ignores this value and asks the remote Renown service. Use remote for that. To host credentials on this server, use self with node.renownDirectory. {GUIDE}"
         ),
     }
 }
@@ -548,7 +561,7 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
     let documents = boolean(read, "DOCUMENT_PERMISSIONS_ENABLED")?;
     ensure!(
         boolean(read, "SKIP_CREDENTIAL_VERIFICATION")? != Some(true),
-        "SKIP_CREDENTIAL_VERIFICATION is incompatible with this credential verifier"
+        "SKIP_CREDENTIAL_VERIFICATION=true is not supported, because this server always checks credentials. For development, remove it and approve your own identity once with `ph-rs identity create` and `ph-rs identity grant`, or run without AUTH_ENABLED on a loopback address"
     );
     ensure!(
         enabled != Some(false) || licensed || current == Policy::Open,

@@ -585,6 +585,57 @@ If the script stops with an error, restore the backup before you run it again. O
 
 **A folder can have both formats**, because earlier versions of this server did not check it. It then has `PG_VERSION` and `reactor.sqlite3`. Stop both servers and move the files of this server to a new folder: `reactor.sqlite3` with its `-wal` and `-shm` files, `app-key.der`, `credentials.json` and, if they exist, `member.json`, `attachments` and `package-databases`. Then set `node.dataDir` to the new folder.
 
+### Move the credential checks of a TypeScript server
+
+A TypeScript server chooses with `RENOWN_SOURCE`, or `auth.renown.source` in `powerhouse.config.json`, who confirms that a wallet still trusts an app key. `remote` works here without a change. For the other values, and for `SKIP_CREDENTIAL_VERIFICATION`, do the steps of the table before the first start. The server refuses to start until then.
+
+| Setting of the TypeScript server | What it did | What to do here |
+| --- | --- | --- |
+| `RENOWN_SOURCE=self` | Read the credentials that this server stored itself, in the documents of the Renown package | Set up [a directory on this server](#move-the-credentials-of-a-server-that-hosts-them) |
+| `RENOWN_SOURCE=local` | Nothing of its own. TypeScript has no such source, logs a warning and asks the remote service | Remove it or set `remote`. If you meant credentials on this server, follow the steps for `self` |
+| `RENOWN_SOURCE=kept` | Read only the file `.ph/.credentials.json`, and asked nobody | Remove it. Save each credential of that file in a file of its own, and approve it with `ph-rs --data-dir data identity grant credential.json` |
+| `SKIP_CREDENTIAL_VERIFICATION=true` | Believed the account that a token names | Remove it, and [approve the identities that you develop with](#develop-without-a-renown-service) |
+
+#### Move the credentials of a server that hosts them
+
+`RENOWN_SOURCE=self` works here together with `node.renownDirectory`. The variable alone is not enough. The Renown package of TypeScript lets every wallet store a credential, and this server only takes them from the accounts that you list. The addresses in `RENOWN_URL` and `SWITCHBOARD_URL` have no effect with `self`, as in TypeScript.
+
+1. Add the directory to the `--config` file. List every wallet that may sign in:
+
+   ```json
+   { "node": { "renownDirectory": { "chainId": 1, "accounts": ["<wallet address>"] } } }
+   ```
+
+2. Exempt its graph if all callers must identify themselves: `"requireAuthenticatedCallerExemptPaths": ["/graphql/renown"]` in `authorization`.
+3. Start this server. Clients of the Renown SDK now use `<address>/graphql/renown` as their `switchboardUrl`.
+4. Let each user sign in again with their wallet, which stores a new credential here. To keep the credentials that the old server issued, copy each one with the SDK while both servers run. `appDid` is the app key of the client. `ph login --show-did` prints it for the TypeScript command line.
+
+   ```js
+   import { SwitchboardClient } from "@renown/sdk";
+
+   const from = new SwitchboardClient("http://localhost:4001/graphql/renown-read-model");
+   const to = new SwitchboardClient("http://localhost:4002/graphql/renown");
+   const credential = await from.getCredential({ address, chainId: 1, appDid });
+   if (credential) await to.issueCredential(credential);
+   ```
+
+A copied credential stays valid until its own end, and its user does not sign in again. `getCredential` returns only a credential that is active, so a revoked one stays behind. Do not copy the result of `getIssuedCredentials`, because it also has the revoked ones. [A test](../interop/credential-move.mjs) moves a credential of the TypeScript SDK in this way.
+
+#### Develop without a Renown service
+
+This server always checks credentials, because with `SKIP_CREDENTIAL_VERIFICATION=true` everybody can name the address of an administrator. Two setups need no network:
+
+- **Without a sign-in.** Leave out `AUTH_ENABLED`. The policy is then `OPEN`, and the server only listens on a loopback address.
+- **With a sign-in.** Create an identity, approve it once, and make it an administrator. Its tokens then work on this server only:
+
+  ```sh
+  ph-rs --data-dir data identity create
+  ph-rs --data-dir data identity grant
+  ph-rs --data-dir data token --seconds 3600
+  ```
+
+  To approve the identity of the TypeScript command line, save the value of `user.credential` in `.ph/.renown.json` as a file, and name that file after `identity grant`.
+
 ### Storage growth and cleanup
 
 The operation log keeps every signed operation. The records beside it stay small: the record of the current state follows the size of the document, not the number of edits. Only a rename, a change of folders and a move in a drive add a few bytes for good, because the listing of a drive needs their times. The state is also saved after every 10 operations of a scope, so that a read of an old version need not start at the first operation. For documents with a large state, set a longer `interval` or a limit `keep` in `node.keyframes`. The defaults are those of TypeScript, which keeps all saved states.
@@ -918,8 +969,8 @@ A TypeScript setting with no Rust counterpart logs a warning at startup that nam
 
 Some settings stop startup instead, because continuing would be unsafe:
 
-- `RENOWN_SOURCE` with a value other than `remote`.
-- `SKIP_CREDENTIAL_VERIFICATION=true`.
+- `RENOWN_SOURCE` with a value other than `remote`, except `self` with `node.renownDirectory`. See [the credential checks of a TypeScript server](#move-the-credential-checks-of-a-typescript-server).
+- `SKIP_CREDENTIAL_VERIFICATION=true`. See [develop without a Renown service](#develop-without-a-renown-service).
 - `RESOLVE_CALLER_IDENTITY=false` when the server needs to know its callers, which is every case except an `OPEN` policy.
 - `PH_SECRETS_MASTER_KEY` without its new name `PH_WORKFLOWS_SECRETS_MASTER_KEY`.
 
