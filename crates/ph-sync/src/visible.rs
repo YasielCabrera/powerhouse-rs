@@ -26,8 +26,8 @@ struct Stored {
 /// documents.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Basis {
-    /// The last event. Each change of a document or a purge adds one.
-    head: u64,
+    /// The last event that can change the answer, see `Reactor::structure`.
+    structure: u64,
     /// A group can change what another document accepts without an event.
     rebuilds: u64,
     /// The rules of the host, including the parents that pass on a grant.
@@ -65,11 +65,10 @@ impl SyncManager {
         let Some(access) = access else {
             return Ok(None);
         };
-        let store = self.reactor.store();
         let rejected = ch.rejected.keys().filter(|id| ch.is_rejected(id));
         Ok(Some(Basis {
             rebuilds: self.reactor.rebuilds().await?,
-            head: store.head().await?,
+            structure: self.reactor.structure().await?,
             access,
             peer: ch.peer.clone(),
             refused: ch.refused.clone(),

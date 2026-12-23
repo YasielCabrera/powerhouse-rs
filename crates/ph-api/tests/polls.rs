@@ -241,6 +241,28 @@ async fn each_change_of_a_document_policy_takes_effect_on_the_next_poll() -> Res
     assert!(shared().await?, "a new member");
     server.roster(&group).remove(BOB).await?;
     assert!(!shared().await?, "a removed member");
+
+    // This grant depends on the content, so an ordinary edit changes it.
+    let published = json!({"eq":[{"attr":"doc.global.goal"},{"lit":"public"}]});
+    for scope in [GLOBAL, sdk::LOCAL, sdk::AUTH, "document"] {
+        let grant = Grant::read(
+            &format!("goal-{scope}"),
+            Principal::Address(BOB.into()),
+            scope,
+        );
+        let grant = if scope == GLOBAL {
+            grant.when(published.clone())
+        } else {
+            grant
+        };
+        policy.set(grant).await?;
+    }
+    assert!(!shared().await?, "another goal");
+    let goal = |goal: &str| server.apply(&file, Action::new("SET_GOAL", json!({"goal":goal})));
+    goal("public").await?;
+    assert!(shared().await?, "the goal of the condition");
+    goal("private").await?;
+    assert!(!shared().await?, "again another goal");
     Ok(())
 }
 
@@ -326,6 +348,40 @@ async fn the_work_of_an_idle_poll_does_not_grow_with_the_drive() -> Result<()> {
     }
     assert_eq!(work[0], work[1]);
     Ok(())
+}
+
+/// Every client polls all the time, and one of them always edits something.
+#[tokio::test]
+async fn an_edit_elsewhere_costs_a_poll_the_same_in_each_drive() -> Result<()> {
+    // With document permissions, the host also follows the links of documents.
+    let inherited = AuthorizationPolicy::DocumentPermissions;
+    for policy in [AuthorizationPolicy::Open, inherited] {
+        let few = work_after_an_edit_elsewhere(policy, 5).await?;
+        let many = work_after_an_edit_elsewhere(policy, 60).await?;
+        assert_eq!(few, many);
+        assert_eq!(few.1, 0, "nothing changed for this channel");
+    }
+    Ok(())
+}
+/// The records that one poll reads and writes.
+async fn work_after_an_edit_elsewhere(
+    policy: AuthorizationPolicy,
+    files: usize,
+) -> Result<(usize, usize)> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let peers = Peers::open(store.clone(), policy).await?;
+    for n in 0..files {
+        let file = peers.file(&format!("File {n}")).await?;
+        peers.grant(&file).await?;
+    }
+    let elsewhere = peers.server.create_named(SPRINT, "Elsewhere").await?.key();
+    assert_eq!(peers.polled().await?.len(), files + 1);
+    let edit = Action::new("SET_GOAL", json!({"goal":"Ship"}));
+    peers.server.apply(&elsewhere, edit).await?;
+    store.take();
+    peers.poll().await?;
+    let polled = store.take();
+    Ok((polled.read, polled.written))
 }
 
 #[tokio::test]

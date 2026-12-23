@@ -52,6 +52,7 @@ struct State {
     sources: BTreeMap<String, Image>,
     links: Links,
     pending: BTreeMap<String, usize>,
+    /// Moves with `links` and `pending`. Most commits change neither.
     version: u64,
 }
 impl State {
@@ -63,16 +64,16 @@ impl State {
         {
             return;
         }
-        if let Some(old) = self.sources.remove(&key) {
+        let old = self.sources.remove(&key).unwrap_or_default();
+        if !old.children().eq(next.children()) || (old.id != next.id && !next.targets.is_empty()) {
+            self.version += 1;
             for child in old.children() {
                 self.unlink(child, &old.id);
             }
-        }
-        for child in next.children() {
-            self.links
-                .entry(child.clone())
-                .or_default()
-                .insert(next.id.clone());
+            for child in next.children() {
+                let parents = self.links.entry(child.clone()).or_default();
+                parents.insert(next.id.clone());
+            }
         }
         next.revision = revision;
         self.sources.insert(key, next);
@@ -102,6 +103,7 @@ impl State {
                     image.targets.remove(child);
                     self.unlink(child, &image.id);
                 }
+                self.version += 1;
             }
             image.revision = revision;
         }
@@ -133,14 +135,13 @@ impl State {
 pub struct ParentIndex(Arc<RwLock<State>>);
 impl ParentIndex {
     fn edit(&self) -> ph_store::Result<RwLockWriteGuard<'_, State>> {
-        let mut state = self.0.write().map_err(|_| unavailable())?;
-        state.version += 1;
-        Ok(state)
+        self.0.write().map_err(|_| unavailable())
     }
     /// A commit no longer changes the parents of these documents.
     fn release(&self, touched: &BTreeSet<String>) -> ph_store::Result<()> {
         let mut state = self.edit()?;
         for child in touched {
+            state.version += 1;
             if let Some(count) = state.pending.get_mut(child) {
                 *count -= 1;
                 if *count == 0 {
@@ -325,6 +326,7 @@ impl Reactor {
                     }
                 }
                 for child in &touched {
+                    state.version += 1;
                     *state.pending.entry(child.clone()).or_default() += 1;
                 }
                 touched

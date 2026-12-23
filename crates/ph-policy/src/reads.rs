@@ -24,6 +24,15 @@ pub fn domain_scopes(state: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn reads_state(node: &Value, scope: &str) -> bool {
+    reads(node, |read| read == scope)
+}
+
+/// Whether a grant of these rules depends on the content of the document.
+pub fn reads_on_state(auth: &Value) -> bool {
+    reads(&auth["grants"], |_| true)
+}
+
+fn reads(node: &Value, wanted: impl Fn(&str) -> bool) -> bool {
     let mut pending = vec![node];
     while let Some(next) = pending.pop() {
         match next {
@@ -33,7 +42,7 @@ fn reads_state(node: &Value, scope: &str) -> bool {
                     if path
                         .strip_prefix("doc.")
                         .and_then(|suffix| suffix.split('.').next())
-                        == Some(scope)
+                        .is_some_and(&wanted)
                     {
                         return true;
                     }
