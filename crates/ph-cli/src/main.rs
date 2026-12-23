@@ -95,6 +95,13 @@ enum Command {
     /// Build a native desktop distributable with cargo-packager.
     #[command(args = uses(shared::INSTALLER))]
     Bundle(bundle::Options),
+    /// Sign an app before it becomes a part of a disk image.
+    #[command(hide = true)]
+    SignApp {
+        app: PathBuf,
+        #[arg(long)]
+        debug: bool,
+    },
     /// Write the license notices of a Cargo project. The Tauri build uses it.
     #[command(hide = true)]
     Licenses {
@@ -637,6 +644,10 @@ async fn execute(options: Options) -> Result<()> {
         Command::Outline(outline) => return print(&outline.run()?),
         Command::Bundle(bundle) => {
             return print(&bundle.build(&options.shared.package, options.shared.no_examples)?);
+        }
+        Command::SignApp { app, debug } => {
+            let signer = bundle::Signer::from_env(*debug)?;
+            return signer.context("missing certificate")?.app(app);
         }
         Command::Licenses {
             record,

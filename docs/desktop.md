@@ -325,7 +325,71 @@ The application embeds the receipts for the approved package archives and option
 | Linux | `deb` | `appimage`, `pacman` | Debian 12 arm64, X11, native tracker and workspace with React editor |
 | Windows | `nsis` | `wix` | Requires testing on the target system |
 
-The macOS bundle uses an ad hoc signature for local use. Public release requires the publisher's [distribution signing and notarization](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac) and dependency license review. The CLI neither publishes the installer nor supplies a signing identity. Run `npm run test:bundles` on macOS with the packaging tools available. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.
+Without a certificate the macOS bundle has an ad hoc signature, which is for local use, and the Windows installer has none. [Sign the installer](#sign-an-installer) before you give it to other people, and review the licenses of the dependencies. The CLI does not publish the installer. Run `npm run test:bundles` on macOS with the packaging tools available. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.
+
+### Sign an installer
+
+`ph-rs bundle` and `ph-rs run HOST build`, with and without `--tauri`, sign with the certificate that the environment names. Without these variables the build works as before. An empty variable, and a certificate that is wrong or incomplete, stop the build before it compiles anything. A program without the signature of this certificate stops it at the end. The result names the certificate under `signature`.
+
+This signature is not the one for [updates](#keep-the-powerhouse-shell). An app with updates needs both.
+
+#### macOS
+
+You need a membership in the Apple Developer Program and the command line tools of Xcode.
+
+1. Create a **Developer ID Application** certificate in your [Apple developer account](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/). Export it with its private key from Keychain Access as a `.p12` file with a password.
+2. Create a team key for the App Store Connect API with the role Developer. Download the `.p8` file. Note the key ID and the issuer ID.
+3. Set the variables and build.
+
+   ```sh
+   export APPLE_CERTIFICATE="$(base64 -i certificate.p12)"
+   export APPLE_CERTIFICATE_PASSWORD='password of the .p12 file'
+   export APPLE_API_KEY='key ID'
+   export APPLE_API_ISSUER='issuer ID'
+   export APPLE_API_KEY_PATH=/path/to/AuthKey.p8
+   ph-rs bundle crates/ph-tracker --locked --format dmg -o target/tracker-release
+   ```
+
+4. Open the disk image and check the app in it. The first command must print `source=Notarized Developer ID`.
+
+   ```sh
+   spctl --assess --type execute --verbose=2 "/Volumes/Project Tracker/Project Tracker.app"
+   codesign --verify --deep --strict --verbose=2 "/Volumes/Project Tracker/Project Tracker.app"
+   ```
+
+5. Download the disk image with a browser on a Mac that has never seen the certificate. Open the app there. Only this step shows what your users see.
+
+The variables have the names that Tauri uses:
+
+| Variable | Purpose |
+| --- | --- |
+| `APPLE_SIGNING_IDENTITY` | The name of a certificate in your keychain, or the one to select in `APPLE_CERTIFICATE`. `-` rehearses the same steps with an ad hoc signature |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` | A `.p12` file in Base64, for a computer without the certificate |
+| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | The key for the notary service |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Another way to sign in to the notary service. The password is an [app-specific one](https://support.apple.com/102654) |
+
+- The build imports `APPLE_CERTIFICATE` into a temporary keychain. It does not change your keychains or their settings.
+- The file must contain the certificate chain, or the system keychain must have Apple's Developer ID intermediate certificate. Otherwise `codesign` cannot build the chain.
+- Without a key for the notary service, the app is signed, and a warning says that macOS refuses it on other computers. A key without a certificate stops the build.
+- With `--debug` the app gets no time stamp and is not sent to the notary service.
+- `security` and `notarytool` take passwords as arguments, so another program of the same computer can read them while they run. The API key does not have this problem, because the argument is a path.
+
+The build signs the native modules of packages first, then Node, then the app, then the disk image. It uses the hardened runtime. Only Node has an entitlement, `com.apple.security.cs.allow-jit`, because it compiles JavaScript while it runs. The web view needs none, because it runs in a process of the system. The Tauri tools give the entitlement to all programs of the app. Node then loads only native modules with the same certificate. This applies to a package that the user adds later. Signed native modules change the digest of a package, so `release.json` shows another one than the approved package.
+
+#### Windows
+
+Set `PH_WINDOWS_SIGN_COMMAND` to a program and its arguments, with `%1` in the place of the file. The build runs it for each `.exe`, `.dll` and `.node` file, for the uninstaller and for the installer. The command can call `signtool` or the tool of a signing service. The build splits it at spaces, so put a path with spaces into a script.
+
+```powershell
+$env:PH_WINDOWS_SIGN_COMMAND = "signtool sign /sha1 THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 %1"
+ph-rs bundle crates/ph-tracker --locked -o target/tracker-release
+```
+
+Then check the installer with `signtool verify /pa /v FILE`, or read the publisher in **Properties > Digital Signatures**. With `--tauri`, Node keeps the signature of its publisher if it has one.
+
+#### What is tested
+
+The tests on macOS use ad hoc signatures and a certificate that they create themselves. They check the order, the hardened runtime, the entitlements, `codesign --verify --deep --strict`, a start of the installed app with Node, a refusal by a stand-in for the notary service and that the list of keychains stays the same. Nobody has yet used a certificate from Apple, the notary service, or a certificate for Windows with this build. Intel Macs are also untested.
 
 ### License notices
 

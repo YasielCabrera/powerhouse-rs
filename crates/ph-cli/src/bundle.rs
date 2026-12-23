@@ -6,8 +6,10 @@ use ph_packages::archive::{Application, pack};
 use serde::Deserialize;
 use serde_json::{Value, json};
 mod files;
+mod sign;
 mod tauri;
 use crate::notices::{self, Notices, THIRD_PARTY};
+pub(crate) use sign::Signer;
 use std::{
     collections::BTreeSet,
     fs,
@@ -198,13 +200,19 @@ fn icons(dir: &Path, path: Option<&Path>) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn package(packager: &Path, work: &Path, config: &Value) -> Result<()> {
+fn package(packager: &Path, work: &Path, config: &Value, hook: Option<&Path>) -> Result<()> {
     let command = if packager.components().count() > 1 {
         dunce::canonicalize(packager)?
     } else {
         packager.to_path_buf()
     };
-    let output = Command::new(command)
+    let mut command = Command::new(command);
+    if let Some(app) = hook {
+        command
+            .env("PH_SIGN_PROGRAM", std::env::current_exe()?)
+            .env("PH_SIGN_APP", app);
+    }
+    let output = command
         .current_dir(work)
         .env_remove("CARGO_PACKAGER_SIGN_PRIVATE_KEY")
         .env_remove("CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD")
@@ -344,6 +352,7 @@ impl Options {
                 .context("expected a list of file associations")?;
         }
         files::check(&settings.file_associations, format)?;
+        let signer = Signer::from_env(self.debug)?;
         let output = self
             .output
             .clone()
@@ -396,6 +405,9 @@ impl Options {
             let runtime = work.join(filename);
             fs::copy(source, &runtime)?;
             fs::copy(license, work.join("node-LICENSE"))?;
+            if let Some(signer) = &signer {
+                signer.program(&runtime, true)?;
+            }
             app.node_sha256 = Some(ph_packages::archive::file_digest(&runtime)?);
             resources.extend([json!(filename), json!("node-LICENSE")]);
         }
@@ -405,10 +417,14 @@ impl Options {
             .map(|p| project.join(p))
             .chain(packages.iter().cloned())
         {
-            let receipt = pack(&path, &work.join("next.zip"))?;
+            let next = work.join("next.zip");
+            let receipt = match &signer {
+                Some(signer) => signer.pack(&path, &next, &work)?,
+                None => pack(&path, &next)?,
+            };
             let name = receipt.filename();
             ensure!(files.insert(name.clone()), "duplicate package");
-            fs::rename(work.join("next.zip"), work.join(&name))?;
+            fs::rename(next, work.join(&name))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -434,7 +450,7 @@ impl Options {
         }
         if let Some(shell) = shell {
             licenses.save(&work.join(notices::RECORD))?;
-            return shell.package(self, &work, &output, &app, &executable);
+            return shell.package(self, &work, &output, &app, &executable, signer.as_ref());
         }
         licenses.write(&work, LICENSE)?;
         resources.extend([json!(LICENSE), json!(THIRD_PARTY)]);
@@ -471,7 +487,24 @@ impl Options {
             &work,
             &mut config,
         )?;
-        package(&self.packager, &work, &config)?;
+        // The app in a disk image needs its signature before the image exists.
+        let image = signer.is_some() && format == "dmg";
+        let bundle = dest.join(format!("{}.app", app.product_name));
+        if let Some(signer) = &signer {
+            signer.configure(&mut config);
+        }
+        if image {
+            let debug = if self.debug { " --debug" } else { "" };
+            config["formats"] = json!(["app", "dmg"]);
+            config["beforeEachPackageCommand"] = json!(format!(
+                r#"[ "$CARGO_PACKAGER_FORMAT" != dmg ] || "$PH_SIGN_PROGRAM" sign-app "$PH_SIGN_APP"{debug}"#
+            ));
+        }
+        let hook = image.then_some(bundle.as_path());
+        package(&self.packager, &work, &config, hook)?;
+        if image {
+            fs::remove_dir_all(&bundle)?;
+        }
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(&dest)? {
             let path = entry?.path();
@@ -481,8 +514,15 @@ impl Options {
             if name.starts_with('.') {
                 continue;
             }
+            if let Some(signer) = &signer {
+                if name.ends_with(".app") {
+                    signer.app(&path)?;
+                } else {
+                    signer.installer(&path)?;
+                }
+            }
             #[cfg(target_os = "macos")]
-            if name.ends_with(".app") {
+            if signer.is_none() && name.ends_with(".app") {
                 let status = Command::new("/usr/bin/codesign")
                     .args(["--force", "--sign", "-", "--timestamp=none"])
                     .arg(&path)
@@ -497,7 +537,7 @@ impl Options {
         ensure!(!output.try_exists()?, "output already exists");
         fs::rename(&dest, &output)?;
         Ok(
-            json!({"directory":output,"artifacts":artifacts,"application":app,"version":pkg["version"],"debug":self.debug}),
+            json!({"directory":output,"artifacts":artifacts,"application":app,"version":pkg["version"],"debug":self.debug,"signature":signer.as_ref().map(Signer::describe)}),
         )
     }
 }

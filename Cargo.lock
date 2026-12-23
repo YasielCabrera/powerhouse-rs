@@ -5598,6 +5598,7 @@ dependencies = [
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",
  "url",
+ "uuid",
  "zeroize",
 ]
 

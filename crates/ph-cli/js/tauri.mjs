@@ -95,6 +95,8 @@ if (!app.signIn) {
   cfg.app.windows[0].url = "loading.html";
 }
 cfg.bundle.externalBin.push("binaries/ph-stack");
+for (const [system, settings] of Object.entries(spec.signing ?? {}))
+  cfg.bundle[system] = { ...cfg.bundle[system], ...settings };
 write(shell("tauri.conf.json"), cfg);
 let manifest = readFileSync(shell("Cargo.toml"), "utf8");
 // Keep the generated crate independent of the application's workspace.
