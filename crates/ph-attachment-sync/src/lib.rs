@@ -139,6 +139,11 @@ pub async fn reconcile(
     if types.is_empty() {
         return Ok(report);
     }
+    // A local port gets a new channel id in each session.
+    let peer = match channel.local_peer() {
+        Some(peer) => (peer, ""),
+        None => (transport.origin(), channel.id.as_str()),
+    };
     let mut requests = 0;
     let mut completed = BTreeSet::new();
     for (id, allowed) in channel.candidates() {
@@ -176,8 +181,8 @@ pub async fn reconcile(
             let store = reactor.store();
             let now = store.now_ms().await?;
             let slot = hash(&serde_json::to_vec(&(
-                transport.origin(),
-                &channel.id,
+                peer.0,
+                peer.1,
                 &channel.owner,
                 id,
                 &digest,

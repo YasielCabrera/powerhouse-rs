@@ -387,7 +387,7 @@ impl WorkerReactor {
     pub async fn transfer(
         &self,
         channel_id: &str,
-        url: &str,
+        url: Option<String>,
         authenticated: bool,
         mode: &str,
         callback: Function,
@@ -395,7 +395,7 @@ impl WorkerReactor {
         files::transfer(
             &self.service,
             channel_id,
-            url,
+            url.as_deref(),
             authenticated,
             mode,
             callback,

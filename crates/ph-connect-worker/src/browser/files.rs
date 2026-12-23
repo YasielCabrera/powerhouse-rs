@@ -51,7 +51,7 @@ impl Transport for Browser {
 pub(super) async fn transfer(
     service: &Service,
     id: &str,
-    url: &str,
+    url: Option<&str>,
     authenticated: bool,
     mode: &str,
     callback: Function,
@@ -60,14 +60,14 @@ pub(super) async fn transfer(
     r.check_author()?;
     let channel = service.sync.load(ph_sync::Role::Request, id).await?;
     ensure!(
-        channel.matches_source(url) && !channel.is_local_port(),
+        service.reaches(&channel, url)?,
         "unexpected attachment endpoint"
     );
     let mode: TransferMode = serde_json::from_value(json!(mode))?;
     let transport = Browser {
         callback,
         authenticated,
-        endpoint: url.into(),
+        endpoint: url.unwrap_or_default().into(),
     };
     let report = ph_attachment_sync::reconcile(r, &channel, &transport, mode, 8).await?;
     Ok(json!(report))

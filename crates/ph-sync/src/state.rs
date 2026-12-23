@@ -197,6 +197,11 @@ impl Channel {
     pub fn is_local_port(&self) -> bool {
         self.role == Role::Request && self.source.as_ref().is_some_and(|s| s.starts_with("port:"))
     }
+    /// The peer behind a local port. It stays the same when a new session
+    /// opens the port again under another channel id.
+    pub fn local_peer(&self) -> Option<&str> {
+        self.source.as_deref().filter(|_| self.is_local_port())
+    }
     /// Check a persisted channel's endpoint without exposing it in reports.
     pub fn matches_source(&self, source: &str) -> bool {
         self.role == Role::Request && self.source.as_deref() == Some(source)
