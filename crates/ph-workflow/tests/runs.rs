@@ -535,6 +535,69 @@ async fn a_full_queue_does_not_stop_a_cancellation() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), ended).await??;
     scheduler.stop().await
 }
+#[tokio::test]
+async fn a_damaged_schedule_or_callback_does_not_hold_up_the_others() -> Result<()> {
+    let store = memory();
+    let mut builder = Builder::new(store.clone());
+    for id in ["a", "b"] {
+        let mut timed = flow(vec![step("a", "stop", json!({}))], vec![], json!({}));
+        timed.id = id.into();
+        timed.definition.trigger = Some(serde_json::from_value(
+            json!({"id":"t","triggerName":"schedule","pieceName":CORE,"pieceVersion":"1","config":{"mode":"interval","every":1,"unit":"minutes"}}),
+        )?);
+        builder = builder.workflow(timed)?;
+    }
+    let engine = builder.build()?;
+    engine.tick().await?;
+    let due = async |time: usize| -> Result<()> {
+        let slot = store.get("workflow.schedules", "b").await?.value;
+        let mut slot = slot.context("schedule")?;
+        slot["next"] = json!(time);
+        let mut batch = ph_store::Commit::default();
+        let callback = json!({"run":"gone","waitpoint":"gone","payload":{}});
+        batch
+            .put("workflow.schedules", "a", json!("damaged"))
+            .put("workflow.schedules", "b", slot)
+            .put("workflow.callbacks", "0", json!({}))
+            .put("workflow.callbacks", "1", callback);
+        store.commit(batch).await?;
+        Ok(())
+    };
+    let reported = async || -> Result<bool> {
+        let rows = store.scan("workflow.callbacks", "", None, 10).await?;
+        Ok(rows.len() == 1 && rows[0].key == "0")
+    };
+    due(1).await?;
+    // A host that calls this itself still learns of the failure.
+    assert!(engine.tick().await.is_err());
+    assert!(reported().await?);
+    let run = engine.list(None, 10).await?.remove(0);
+    assert_eq!(
+        (run.workflow_id.as_str(), run.status),
+        ("b", Status::Succeeded)
+    );
+
+    let log = Log::of(tracing::Level::WARN);
+    let guard = tracing::subscriber::set_default(log.clone());
+    let scheduler = Scheduler::start(&engine);
+    until("the failures", async || {
+        Ok(log.text().contains("schedule").then_some(()))
+    })
+    .await?;
+    // The scheduler goes on at its usual pace, and tries the damaged ones less.
+    for expected in 2..=5 {
+        due(expected).await?;
+        until("the next run", async || {
+            let runs = engine.list(None, 10).await?;
+            let done = runs.iter().filter(|run| run.status.terminal()).count();
+            Ok((done == expected && reported().await?).then_some(()))
+        })
+        .await?;
+    }
+    scheduler.stop().await?;
+    drop(guard);
+    Ok(())
+}
 /// An approval, then a step that shows which definition it came from.
 fn approval(result: &str, policy: Value) -> Workflow {
     let steps = vec![

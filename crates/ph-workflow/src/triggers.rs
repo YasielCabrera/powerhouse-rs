@@ -1,4 +1,4 @@
-use crate::{CORE, Engine, Result, Run, Trigger, Value, digest, json};
+use crate::{CORE, Engine, Result, Run, Trigger, Value, digest, engine::Results, json};
 use anyhow::{Context, bail, ensure};
 use axum::{
     Json, Router,
@@ -121,8 +121,11 @@ pub(crate) fn validate(trigger: &Option<Trigger>) -> Result<()> {
     Ok(())
 }
 impl Engine {
-    pub(crate) async fn schedules(&self) -> Result<()> {
+    /// Start the runs that are due. One schedule that fails must not hold up
+    /// the others, so each has its own result. `rests` names those to skip.
+    pub(crate) async fn schedules(&self, rests: impl Fn(&str) -> bool) -> Result<Results> {
         let parked = self.parked().await?;
+        let mut results = vec![];
         for flow in self.flows.values() {
             let Some(t) = flow
                 .definition
@@ -132,52 +135,54 @@ impl Engine {
             else {
                 continue;
             };
-            if parked.contains(&flow.id) {
+            let name = format!("schedule {}", flow.id);
+            if parked.contains(&flow.id) || rests(&name) {
                 continue;
             }
-            let s = Schedule::parse(&t.config)?;
-            let version = digest(t)?;
-            // Persist the exact payload time before delivery. Recovery can
-            // always reconstruct the same request for an already claimed slot.
-            for _ in 0..4 {
-                let row = self.store.get(SCHEDULES, &flow.id).await?;
-                let prior: Option<Slot> = row.value.map(serde_json::from_value).transpose()?;
-                let now = self.store.now_ms().await?;
-                let mut repeat = false;
-                let next = if let Some(mut slot) = prior.filter(|p| p.version == version) {
-                    if slot.next > now {
-                        break;
-                    }
-                    if let Some(fired) = slot.started {
-                        let id = format!("schedule/{version}/{}", slot.next);
-                        self.fire(&flow.id, &id, s.payload(slot.next, fired)?)
-                            .await?;
-                        slot.next = s.after(slot.next, now)?;
-                        slot.started = None;
-                    } else {
-                        slot.started = Some(now);
-                        repeat = true;
-                    }
-                    slot
-                } else {
-                    Slot {
-                        version: version.clone(),
-                        next: s.next(now)?,
-                        started: None,
-                    }
-                };
-                let mut change = Commit::default();
-                change.guard(SCHEDULES, &flow.id, row.revision).put(
-                    SCHEDULES,
-                    &flow.id,
-                    json!(next),
-                );
-                match self.store.commit(change).await {
-                    Ok(_) if !repeat => break,
-                    Ok(_) => {}
-                    Err(e) if e.is_conflict() => continue,
-                    Err(e) => return Err(e.into()),
+            results.push((name, self.schedule(&flow.id, t).await));
+        }
+        Ok(results)
+    }
+    async fn schedule(&self, flow: &str, t: &Trigger) -> Result<()> {
+        let s = Schedule::parse(&t.config)?;
+        let version = digest(t)?;
+        // Persist the exact payload time before delivery. Recovery can
+        // always reconstruct the same request for an already claimed slot.
+        for _ in 0..4 {
+            let row = self.store.get(SCHEDULES, flow).await?;
+            let prior: Option<Slot> = row.value.map(serde_json::from_value).transpose()?;
+            let now = self.store.now_ms().await?;
+            let mut repeat = false;
+            let next = if let Some(mut slot) = prior.filter(|p| p.version == version) {
+                if slot.next > now {
+                    break;
                 }
+                if let Some(fired) = slot.started {
+                    let id = format!("schedule/{version}/{}", slot.next);
+                    self.fire(flow, &id, s.payload(slot.next, fired)?).await?;
+                    slot.next = s.after(slot.next, now)?;
+                    slot.started = None;
+                } else {
+                    slot.started = Some(now);
+                    repeat = true;
+                }
+                slot
+            } else {
+                Slot {
+                    version: version.clone(),
+                    next: s.next(now)?,
+                    started: None,
+                }
+            };
+            let mut change = Commit::default();
+            change
+                .guard(SCHEDULES, flow, row.revision)
+                .put(SCHEDULES, flow, json!(next));
+            match self.store.commit(change).await {
+                Ok(_) if !repeat => break,
+                Ok(_) => {}
+                Err(e) if e.is_conflict() => continue,
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
