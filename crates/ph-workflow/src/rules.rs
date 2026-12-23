@@ -5,6 +5,21 @@ use crate::{Failure, Outcome, Result, Step, Value, conditions, json, template::s
 fn record() -> Value {
     serde_json::from_str(include_str!("../../../interop/workflow-rules.json")).unwrap()
 }
+/// Equal numbers can be written in two ways.
+fn same(ours: &Value, theirs: &Value) -> bool {
+    match (ours, theirs) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
+        }
+        _ => ours == theirs,
+    }
+}
 fn run(action: &str, config: &Value, payload: &Value) -> Result<Outcome, Failure> {
     let step: Step = serde_json::from_value(json!({"id":"s","key":"s","pieceName":crate::CORE,
         "pieceVersion":"1","actionName":action,"config":config}))
@@ -13,7 +28,9 @@ fn run(action: &str, config: &Value, payload: &Value) -> Result<Outcome, Failure
     let input = step_input(&scope, &step)?;
     match action {
         "branch" => conditions::branch(&input),
-        _ => conditions::router(&input),
+        "router" => conditions::router(&input),
+        "assert" => conditions::assert(&input),
+        _ => conditions::loop_items(&input),
     }
 }
 
@@ -49,5 +66,24 @@ fn every_operator_gives_the_result_of_typescript() {
             };
             assert_eq!(found, case[2], "{operator} {case}");
         }
+    }
+}
+
+#[test]
+fn core_steps_give_the_output_of_typescript() {
+    let record = record();
+    for case in record["steps"].as_array().unwrap() {
+        let action = case[0].as_str().unwrap();
+        let found = match run(action, &case[1], &record["values"]) {
+            Ok(Outcome::Output { port, value }) => json!({"port":port,"output":value}),
+            Ok(Outcome::Loop) => {
+                let items = &case[2]["items"];
+                assert!(items.is_number(), "{case}");
+                json!({"items":items})
+            }
+            Ok(_) => panic!("{case}"),
+            Err(error) => json!({"name":error.name,"message":error.message}),
+        };
+        assert!(same(&found, &case[2]), "{case}\nfound {found}");
     }
 }
