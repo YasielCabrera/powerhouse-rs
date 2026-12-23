@@ -1,119 +1,3 @@
-// Activepieces and Powerhouse both publish Piece objects with actions(),
-// triggers() and a block lookup. Keep callbacks on the JavaScript side.
-function pieceBlocks(piece, kind) {
-  const key = kind === "action" ? "actions" : "triggers";
-  const value = typeof piece[key] === "function" ? piece[key]() : piece[key];
-  return Array.isArray(value)
-    ? Object.fromEntries(value.map((block) => [block.name, block]))
-    : (value ?? {});
-}
-
-// The timeout and retry of a step that sets none, as TypeScript reads them. A
-// package can hold anything, so only a valid declaration counts.
-function actionDefaults(action) {
-  const { defaultTimeoutSeconds: timeout, defaultRetry: retry } = action;
-  const defaults = {};
-  if (Number.isFinite(timeout) && timeout > 0)
-    defaults.defaultTimeoutSeconds = timeout;
-  if (Number.isInteger(retry?.maxAttempts) && retry.maxAttempts >= 1) {
-    const { maxAttempts, backoff, retryOn } = retry;
-    defaults.defaultRetry = { maxAttempts };
-    if (["FIXED", "EXPONENTIAL"].includes(backoff))
-      defaults.defaultRetry.backoff = backoff;
-    for (const key of ["initialDelaySeconds", "maxDelaySeconds"])
-      if (Number.isFinite(retry[key])) defaults.defaultRetry[key] = retry[key];
-    if (Array.isArray(retryOn))
-      defaults.defaultRetry.retryOn = retryOn.filter(
-        (entry) => typeof entry === "string",
-      );
-  } else if (action.errorHandlingOptions?.retryOnFailure?.defaultValue === true)
-    defaults.defaultRetry = { maxAttempts: 3 };
-  return defaults;
-}
-
-function describePiece(piece) {
-  const fields = [
-    "displayName",
-    "description",
-    "logoUrl",
-    "authors",
-    "categories",
-    "deprecated",
-  ];
-  const meta = Object.fromEntries(
-    fields.filter((k) => piece[k] != null).map((k) => [k, piece[k]]),
-  );
-  function describe(kind) {
-    return Object.entries(pieceBlocks(piece, kind)).map(([name, block]) => {
-      if (!name || typeof block.run !== "function")
-        throw Error("Invalid " + kind + " block");
-      if (
-        block.requireReactor &&
-        !["read", "write"].includes(block.requireReactor)
-      )
-        throw Error("Invalid Reactor declaration");
-      const {
-        props = {},
-        propertyGroups,
-        displayName,
-        description,
-        audience,
-        requireAuth,
-        requireReactor,
-        classification,
-        errorHandlingOptions,
-        sampleData,
-        outputSchema,
-      } = block;
-      const items = Object.fromEntries(
-        Object.entries(props).map(([key, prop]) => [
-          key,
-          {
-            ...prop,
-            hasOptions: typeof prop.options === "function",
-            hasDynamicProps: typeof prop.props === "function",
-          },
-        ]),
-      );
-      return {
-        name,
-        kind,
-        displayName,
-        description,
-        audience,
-        requireAuth,
-        requireReactor,
-        classification,
-        errorHandlingOptions,
-        ...(kind === "action" ? actionDefaults(block) : {}),
-        props: items,
-        propertyGroups,
-        sampleData,
-        outputSchema,
-        strategy: block.type,
-        unsupported: unsupportedBlock(piece, block, kind),
-        ...(kind === "trigger"
-          ? {
-              handshake: block.handshakeConfiguration,
-              renew:
-                block.renewConfiguration?.strategy === "CRON"
-                  ? block.renewConfiguration.cronExpression
-                  : undefined,
-              hooks: TRIGGER_HOOKS.filter((hook) => declaredHook(block[hook])),
-            }
-          : {}),
-        pieceDisplayName: piece.displayName,
-        logoUrl: piece.logoUrl,
-      };
-    });
-  }
-  const actions = describe("action"),
-    triggers = describe("trigger");
-  if (!actions.length && !triggers.length)
-    throw Error("A workflow piece has no actions or triggers");
-  return { ...meta, actions, triggers, auth: piece.auth };
-}
-
 function pieceClient(writable) {
   const facade = fullClient();
   const client = {
@@ -190,37 +74,6 @@ function pieceAuth(piece, credential, props) {
   }
   return credential;
 }
-const TRIGGER_HOOKS = [
-  "onEnable",
-  "onDisable",
-  "onRenew",
-  "onStart",
-  "onHandshake",
-];
-// createTrigger fills in hooks a piece leaves out. Calling those is a wasted
-// round trip for every run.
-const declaredHook = (fn) =>
-  typeof fn === "function" &&
-  !/^(async\s*)?(\w+|\([^)]*\))\s*=>\s*(Promise\.resolve\(\)|\{\s*\})$/.test(
-    Function.prototype.toString.call(fn),
-  );
-function unsupportedBlock(piece, block, kind) {
-  const methods = [piece.auth].flat().filter(Boolean);
-  const refused = methods.map((m) =>
-    m.type === "OIDC"
-      ? "OIDC auth"
-      : m.type === "CUSTOM_AUTH" && typeof m.refresh === "function"
-        ? "CustomAuth refresh"
-        : undefined,
-  );
-  if (refused.length && refused.every(Boolean)) return refused[0];
-  if (kind !== "trigger") return undefined;
-  if (!["POLLING", "WEBHOOK"].includes(block.type))
-    return "TriggerStrategy " + block.type;
-  const renew = block.renewConfiguration?.strategy;
-  if (renew && !["NONE", "CRON"].includes(renew)) return "renewConfiguration";
-  return undefined;
-}
 // Report a failure as data. The host can then tell a piece that said no from
 // a worker that never answered, and only the second has an unknown outcome.
 function pieceError(error) {
@@ -258,9 +111,11 @@ async function invokePiece(piece, q, writable) {
   }
 }
 async function runPiece(piece, block, q, args, writable) {
-  const reason = unsupportedBlock(piece, block, q.kind);
-  if (reason && q.task !== "onDisable")
-    throw new Error(reason + " is not supported by this host");
+  const refused =
+    unsupportedAuth(piece.auth) ??
+    (q.kind === "trigger" ? unsupportedTrigger(block) : undefined);
+  if (refused && q.task !== "onDisable")
+    throw new UnsupportedPieceFeatureError(refused.reason);
   const auth = pieceAuth(piece, args.credential, args.authProps);
   const inRun = q.task === "run" || TRIGGER_HOOKS.includes(q.task);
   if (inRun && piece.auth && block.requireAuth !== false && auth == null)
@@ -278,12 +133,9 @@ async function runPiece(piece, block, q, args, writable) {
       searchValue: args.searchValue,
       ...(reactor ? { reactor } : {}),
     };
-    return {
-      value:
-        typeof options === "function"
-          ? await options({ ...ctx.propsValue, auth }, ctx)
-          : (options ?? null),
-    };
+    if (typeof options !== "function") return { value: options ?? null };
+    const value = await options({ ...ctx.propsValue, auth }, ctx);
+    return { value: prop.options ? value : describeProperties(value) };
   }
   if (block.requireReactor && !reactor && q.task !== "onDisable")
     throw Error("No authorized Reactor connection");

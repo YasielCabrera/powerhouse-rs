@@ -228,7 +228,9 @@ pub trait Action: Send + Sync + 'static {
     ) -> Result<Option<Value>> {
         self.options(property, input, search).await
     }
-    /// Public editor metadata, without runtime credentials.
+    /// What the editor of TypeScript reads about this action, without runtime
+    /// credentials: `displayName`, `description`, `requireAuth`, `ports` and
+    /// `props`, a list of fields with a `name` and a `type`.
     fn descriptor(&self) -> Value {
         json!({})
     }

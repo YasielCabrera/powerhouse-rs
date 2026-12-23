@@ -503,7 +503,7 @@ async function initialize(req) {
     if (config.guardNetwork !== false)
       guardNetwork(config.allowAddresses ?? []);
     installHostFetch();
-    return describePiece(component);
+    return describePiece(component, config);
   }
   if (req.kind === "plugin") return openPlugin(req);
   httpScope = createScope(req);

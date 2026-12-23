@@ -105,6 +105,8 @@ impl Setup {
         );
         let after = json!({"id":"after","key":"after","pieceName":CORE,"pieceVersion":"1","actionName":"assert",
             "config":{"value":"{{steps.get.output.goal}}"}});
+        let renews =
+            json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":"renews"});
         for workflow in [
             flow("read", Value::Null, vec![read(), after])?,
             flow(
@@ -119,6 +121,7 @@ impl Setup {
             )?,
             flow("owned", Value::Null, vec![])?,
             flow("plain", Value::Null, vec![])?,
+            flow("renews", renews, vec![])?,
         ] {
             builder = builder.workflow(workflow)?;
         }
@@ -169,6 +172,17 @@ impl Setup {
         }
         names.sort();
         Ok(names)
+    }
+    /// Callers of another workflow can only start it when its trigger is ready.
+    async fn enabled(&self, flow: &str) -> Result<()> {
+        until("the trigger", async || {
+            let states = "{workflowRuntime{triggerStates{workflowId status}}}";
+            let found = self.call(&self.admin, states).await?;
+            let on = json!({"workflowId":flow,"status":"ENABLED"});
+            let states = found["triggerStates"].as_array().context("states")?;
+            Ok(states.contains(&on).then_some(()))
+        })
+        .await
     }
     async fn stop(self) -> Result<()> {
         self.stop.cancel();
@@ -238,12 +252,7 @@ async fn the_signed_policy_of_a_document_also_hides_its_runs() -> Result<()> {
 async fn the_answer_of_a_called_workflow_stays_with_its_documents() -> Result<()> {
     let s = Setup::start().await?;
     // The callable trigger must be on before anybody can call it.
-    until("the trigger", async || {
-        let states = "{workflowRuntime{triggerStates{workflowId status}}}";
-        let found = s.call(&s.admin, states).await?.to_string();
-        Ok(found.contains("ENABLED").then_some(()))
-    })
-    .await?;
+    s.enabled("child").await?;
     let run = s.engine.fire("parent", "1", json!({})).await?;
     let run = ended(&s.engine, &run.id).await?;
     assert_eq!(run.status, Status::Succeeded, "{run:?}");
@@ -316,6 +325,60 @@ async fn options_of_a_piece_need_a_workflow_that_the_caller_may_start() -> Resul
     }
     assert!(s.call(&s.admin, &options("choose", "")).await.is_ok());
     assert!(s.call(&s.admin, &options("pick", own)).await.is_ok());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn an_editor_gets_the_form_of_a_piece_block() -> Result<()> {
+    let s = Setup::start().await?;
+    let form = |name: &str, kind: &str, version: &str| {
+        format!(
+            r#"{{workflowRuntime{{blockDescriptor(block:{{pieceName:"{PIECE}",pieceVersion:"{version}",name:"{name}",kind:"{kind}"}}) pieceCatalog}}}}"#
+        )
+    };
+    let reply = s.call(&s.reader, &form("pick", "action", "1")).await?;
+    let action = &reply["blockDescriptor"]["action"];
+    assert_eq!(action["requireReactor"], "read");
+    assert_eq!(action["ports"], json!(["next", "error"]));
+    let prop = json!({"name":"id","displayName":"Text","type":"DROPDOWN","required":false,
+        "hasDynamicResolver":true,"dynamicResolverId":format!("activepieces:{PIECE}#pick.id")});
+    assert_eq!(action["props"], json!([prop]));
+    let catalog = reply["pieceCatalog"].as_array();
+    let listed = catalog
+        .context("catalog")?
+        .iter()
+        .find(|p| p["name"] == PIECE);
+    let listed = listed.context("piece")?;
+    assert_eq!(
+        (&listed["actionCount"], &listed["triggerCount"]),
+        (&json!(5), &json!(3))
+    );
+
+    let started = s
+        .call(&s.reader, &form("callableFlow", "trigger", "1"))
+        .await?;
+    let trigger = &started["blockDescriptor"]["trigger"];
+    assert_eq!(trigger["strategy"], "WEBHOOK");
+    for (name, version) in [("missing", "1"), ("callableFlow", "2")] {
+        let reply = s.call(&s.reader, &form(name, "trigger", version)).await?;
+        assert_eq!(reply["blockDescriptor"], Value::Null);
+    }
+    // It cannot run, so the editor shows the reason and no form.
+    for (name, reason) in [("app", "APP_WEBHOOK"), ("renews", "is invalid")] {
+        let refused = s.call(&s.reader, &form(name, "trigger", "1")).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(reason), "{refused}");
+    }
+    // The server does not register it at a provider either.
+    let error = until("the refused trigger", async || {
+        let states = "{workflowRuntime{triggerStates{workflowId lastError}}}";
+        let found = s.call(&s.admin, states).await?;
+        let mut states = found["triggerStates"].as_array().context("states")?.iter();
+        let state = states.find(|state| state["workflowId"] == "renews");
+        Ok(state.and_then(|state| state["lastError"].as_str().map(str::to_owned)))
+    })
+    .await?;
+    assert!(error.contains("cron \"bad\" is invalid"), "{error}");
     s.stop().await
 }
 

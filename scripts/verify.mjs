@@ -365,6 +365,7 @@ if (source) {
       "--ignored",
     );
   add("Workflow input contract", node, ["interop/piece-props-contract.mjs"]);
+  add("Workflow block forms", node, ["interop/block-forms.mjs"]);
   if (!ignored)
     cargo(
       "Published Activepieces packages",
