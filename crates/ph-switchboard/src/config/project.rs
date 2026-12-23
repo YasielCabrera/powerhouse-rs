@@ -189,16 +189,28 @@ impl Project {
                 }
             }
         }
-        for key in ["packageRegistryUrl", "packages"] {
-            let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty);
+        // `ph-rs install` names a package here and approves it for this server.
+        let node = &config.node;
+        let catalog = node.catalog.iter().map(|entry| &entry.manifest);
+        let approved = node.packages.iter().chain(catalog);
+        let approved = approved.filter_map(|path| ph_packages::PackageManifest::read(path).ok());
+        let approved: Vec<_> = approved.map(|manifest| manifest.name).collect();
+        let named = self.get("/packages").and_then(Value::as_array);
+        let mut names = named
+            .into_iter()
+            .flatten()
+            .map(|p| p["packageName"].as_str());
+        let served = names.all(|name| approved.iter().any(|own| Some(&**own) == name));
+        let keys_of_packages = ["packageRegistryUrl", "packages"];
+        for key in keys_of_packages.into_iter().filter(|_| !served) {
             let pointer = format!("/{key}");
-            if !set(&pointer) && self.get(&pointer).is_some_and(|v| !empty(v)) {
+            if !set(&pointer) && self.get(&pointer).is_some() {
                 keys.push(key.to_owned());
             }
         }
         (!keys.is_empty()).then(|| {
             format!(
-                "{} has keys with no effect on this server: {}. Add packages with `ph-rs package add NAME --at-start` and list OAuth apps in workflowOauth",
+                "{} has keys with no effect on this server: {}. Add packages with `ph-rs install NAME` and list OAuth apps in workflowOauth",
                 self.name,
                 keys.join(", ")
             )

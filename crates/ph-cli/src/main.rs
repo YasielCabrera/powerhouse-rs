@@ -16,6 +16,7 @@ mod guest;
 mod host;
 mod hypercore;
 mod identity;
+mod install;
 mod keyframes;
 mod mcp;
 mod names;
@@ -167,6 +168,16 @@ enum Command {
     /// Add, verify and archive packages.
     #[command(subcommand)]
     Package(packages::Package),
+    /// Add published packages to the project and to its server.
+    ///
+    /// The command shows what a package brings and asks before the code runs.
+    /// Then it prepares the exact version with its dependencies, approves it
+    /// for each start of the server, and names it in powerhouse.config.json.
+    #[command(visible_aliases = ["add", "i"])]
+    Install(Box<install::Install>),
+    /// Remove packages from the project and from its server.
+    #[command(visible_alias = "remove")]
+    Uninstall(install::Uninstall),
     /// Publish the package of `ph-rs build` to a registry.
     ///
     /// The command checks every file of the package, packs it once, and gives
@@ -646,6 +657,8 @@ async fn execute(options: Options) -> Result<()> {
         }
         Command::Host(command) => return print(&command.run(&options.shared.package)?),
         Command::Package(pkg) => return print(&pkg.run().await?),
+        Command::Install(install) => return print(&Box::pin(install.run()).await?),
+        Command::Uninstall(uninstall) => return print(&uninstall.run()?),
         Command::Registry(options) => return print(&options.run().await?),
         _ => {}
     }

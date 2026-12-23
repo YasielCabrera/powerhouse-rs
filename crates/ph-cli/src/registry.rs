@@ -124,7 +124,7 @@ fn selected(project: &Path) -> Result<String> {
         .unwrap_or(DEFAULT_URL)
         .to_owned())
 }
-fn read_lock(path: &Path) -> Result<Release> {
+pub fn read_lock(path: &Path) -> Result<Release> {
     ensure!(
         fs::metadata(path)?.len() <= 1024 * 1024,
         "release lock too large"

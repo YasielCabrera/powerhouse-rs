@@ -32,7 +32,7 @@ const IGNORED: &[(&[&str], &str)] = &[
     ),
     (
         &["PH_REGISTRY_URL"],
-        "this server never downloads packages. Only `ph-rs package add` and `ph-rs registry` read it",
+        "this server never downloads packages. Only the package commands of `ph-rs` read it",
     ),
     (&["PH_DEFAULT_DRIVE_TYPE"], "declare drives in node.drives"),
     (

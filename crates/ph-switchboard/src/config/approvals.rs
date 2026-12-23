@@ -105,7 +105,7 @@ pub fn project_catalog(folder: &Path) -> PathBuf {
     folder.join(FOLDER).join(FILE)
 }
 impl Config {
-    /// Add the packages that `ph-rs package add` approved for the project in
+    /// Add the packages that `ph-rs install` and `ph-rs package add` approved for the project in
     /// this folder. The settings file can name more.
     pub fn approve_project(&mut self, folder: &Path) -> Result<()> {
         // The server can change its folder, and a later reload must not.

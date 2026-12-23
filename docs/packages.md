@@ -18,7 +18,30 @@ export PATH="$PWD/target/debug:$PATH"
 | Rust | Rust | Register the model directly or load a reviewed Wasm package with Wasmi. |
 | Another port | Any | Supply an equivalent executable and compare the model cases and signed traces with the [shared contracts](../contracts/README.md). |
 
+## Install a package in a project
+
+```sh
+ph-rs install @team/boards@1.2.0 --registry https://registry.example.org
+ph-rs list
+ph-rs uninstall @team/boards
+```
+
+Run the commands in a folder with a `powerhouse.config.json`, or name it with `--project`. `install` does two things:
+
+1. It approves the package for each start of the Rust server of the folder, as `ph-rs package add --at-start` does in [the next section](#add-a-published-package-to-a-server). All its options and rules apply, also the ones for a private registry.
+2. It writes the package to `packages` in `powerhouse.config.json`, as the TypeScript CLI does, for the tools of TypeScript. A tag such as `@dev` stays a tag there, and the Rust server keeps the exact version. The command saves the registry too if you name it with `--registry`, or if the file has none.
+
+**Before the code of the package runs**, the command shows the name, the version, the integrity, what the package says about itself, its entry points, and how many other packages come with it. Then it asks. An answer other than `y` or `yes` changes nothing. A script needs `--yes`. A package from TypeScript runs with the rights of the server, so install only what you trust.
+
+`ph-rs list` prints the version and the digest of each approved package. Restart the server after `install` and after `uninstall`. Without a package, the documents of its models stay in the store, and the server only reads them.
+
+`uninstall` removes the approval and the entry, and keeps the files in `ph-packages`. For a package that an administrator installed with `installPackage`, first call `uninstallPackage`. A server does not start without the approval of a package that is installed in it.
+
+**A published version must not change.** If the registry has other files for a version that you approved before, `install` and `package add` refuse it and print both integrities. Ask the publisher. To accept the new files, uninstall the package and delete its folder in `ph-packages`.
+
 ## Add a published package to a server
+
+For a project, use [`ph-rs install`](#install-a-package-in-a-project). `ph-rs package add` also works for a server without `powerhouse.config.json`, does not ask, and by default leaves the installation to an administrator.
 
 A running server never downloads code. An operator approves each package on the machine of the server, with one command in the project folder:
 
