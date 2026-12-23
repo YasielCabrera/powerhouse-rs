@@ -1,7 +1,10 @@
 //! Waitpoints a step creates while it runs, and the public links that resume
 //! them. A link can be used before its step has paused, so a delivery that
 //! comes early is kept and applied when the run starts waiting.
-use crate::{Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest, json};
+use crate::{
+    Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest, engine::Results,
+    json,
+};
 use anyhow::{Context, bail, ensure};
 use ph_store::Commit;
 use serde::{Deserialize, Serialize};
@@ -331,30 +334,50 @@ impl Engine {
         self.store.commit(batch).await?;
         Ok(job.entry.run)
     }
-    /// Tell the caller of a failed workflow. Recorded with the failure itself,
-    /// so a crash in between only delays the message.
-    pub(crate) async fn callbacks(&self) -> Result<()> {
-        for row in self.store.scan(CALLBACKS, "", None, 128).await? {
-            let text = |name: &str| row.value[name].as_str().context("invalid callback");
-            // The message can have data of the failed run.
-            let failed = &row.value["payload"]["body"]["data"]["runId"];
-            if let Some(failed) = failed.as_str()
-                && let Some(failed) = self.find(failed).await?
-            {
-                self.share_documents(&failed, text("run")?).await?;
-            }
-            let answer = self
-                .answer_waitpoint(
-                    text("run")?,
-                    text("waitpoint")?,
-                    row.value["payload"].clone(),
-                )
+    /// Tell the callers of failed workflows. Recorded with the failure itself,
+    /// so a crash in between only delays the message. Each has its own result,
+    /// and `rests` names those to skip.
+    pub(crate) async fn callbacks(&self, rests: impl Fn(&str) -> bool) -> Result<Results> {
+        let mut results = vec![];
+        let mut after = None;
+        loop {
+            let rows = self
+                .store
+                .scan(CALLBACKS, "", after.as_deref(), 128)
                 .await?;
-            tracing::debug!(?answer, "reported a failed workflow call");
-            let mut batch = Commit::default();
-            batch.delete(CALLBACKS, row.key);
-            self.store.commit(batch).await?;
+            let last = rows.len() < 128;
+            for row in rows {
+                after = Some(row.key.clone());
+                let name = format!("callback {}", row.key);
+                if !rests(&name) {
+                    results.push((name, self.callback(row.key, &row.value).await));
+                }
+            }
+            if last {
+                return Ok(results);
+            }
         }
+    }
+    async fn callback(&self, key: String, callback: &Value) -> Result<()> {
+        let text = |name: &str| callback[name].as_str().context("invalid callback");
+        // The message can have data of the failed run.
+        let failed = &callback["payload"]["body"]["data"]["runId"];
+        if let Some(failed) = failed.as_str()
+            && let Some(failed) = self.find(failed).await?
+        {
+            self.share_documents(&failed, text("run")?).await?;
+        }
+        let answer = self
+            .answer_waitpoint(
+                text("run")?,
+                text("waitpoint")?,
+                callback["payload"].clone(),
+            )
+            .await?;
+        tracing::debug!(?answer, "reported a failed workflow call");
+        let mut batch = Commit::default();
+        batch.delete(CALLBACKS, key);
+        self.store.commit(batch).await?;
         Ok(())
     }
 }

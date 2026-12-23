@@ -958,9 +958,9 @@ impl Engine {
     }
     pub async fn tick(&self) -> Result<usize> {
         use futures::{StreamExt, stream};
-        self.schedules().await?;
+        let mut results = self.schedules(|_| false).await?;
         self.sources().await?;
-        self.callbacks().await?;
+        results.extend(self.callbacks(|_| false).await?);
         let due = self.due(&self.cancellations().await?).await?;
         let count = due.len();
         let errors = stream::iter(due)
@@ -969,7 +969,11 @@ impl Engine {
             .filter_map(|r| async move { r.err() })
             .collect::<Vec<_>>()
             .await;
-        if let Some(error) = errors.into_iter().next() {
+        let failed = results.into_iter().filter_map(|(name, result)| {
+            let error = result.err()?;
+            Some(error.context(format!("{name} failed")))
+        });
+        if let Some(error) = failed.chain(errors).next() {
             return Err(error);
         }
         Ok(count)
@@ -996,12 +1000,15 @@ pub(crate) fn pause(failures: u32) -> Duration {
         .saturating_mul(1 << failures.min(8))
         .min(MAX_PAUSE)
 }
+/// What became of each schedule or callback, by its name.
+pub(crate) type Results = Vec<(String, Result<()>)>;
 /// Runs that this process drives. A long step in one never holds up another.
 #[derive(Default)]
 struct Active {
     running: BTreeSet<String>,
     /// Nothing to do until a slot is freed or a second has passed.
     held: BTreeSet<String>,
+    /// Runs, schedules and callbacks, and when to try them again.
     failing: BTreeMap<String, (u32, Instant)>,
 }
 impl Engine {
@@ -1061,18 +1068,17 @@ impl Engine {
     ) -> Result<()> {
         // A run that can't start, for example because the queue is full, must
         // not hold up the others or a cancellation that would make room.
-        let started = self.schedules().await.and(self.callbacks().await);
+        let schedules = self.schedules(|name| active.rests(name)).await;
+        let callbacks = self.callbacks(|name| active.rests(name)).await;
+        let started = active.note(schedules).and(active.note(callbacks));
         let cancelled = self.cancellations().await?;
         for id in self.due(&cancelled).await? {
             // A cancelled run executes nothing, so it needs no free place.
             if active.running.len() >= self.limits.max_parallel && !cancelled.contains(&id) {
                 continue;
             }
-            let backing_off = active
-                .failing
-                .get(&id)
-                .is_some_and(|(_, until)| *until > Instant::now());
-            if backing_off || active.held.contains(&id) || !active.running.insert(id.clone()) {
+            if active.rests(&id) || active.held.contains(&id) || !active.running.insert(id.clone())
+            {
                 continue;
             }
             let (engine, stop) = (self.clone(), stop.clone());
@@ -1085,6 +1091,30 @@ impl Engine {
     }
 }
 impl Active {
+    /// It failed a moment ago.
+    fn rests(&self, name: &str) -> bool {
+        let failed = self.failing.get(name);
+        failed.is_some_and(|(_, until)| *until > Instant::now())
+    }
+    fn failed(&mut self, name: String) {
+        let failures = self.failing.get(&name).map_or(1, |(n, _)| n + 1);
+        self.failing
+            .insert(name, (failures, Instant::now() + pause(failures)));
+    }
+    fn note(&mut self, results: Result<Results>) -> Result<()> {
+        for (name, result) in results? {
+            match result {
+                Ok(()) => {
+                    self.failing.remove(&name);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "workflow {name} failed and is tried again later");
+                    self.failed(name);
+                }
+            }
+        }
+        Ok(())
+    }
     fn finished(
         &mut self,
         done: std::result::Result<(String, Result<Run>), tokio::task::JoinError>,
@@ -1100,10 +1130,8 @@ impl Active {
                         }
                     }
                     Err(error) => {
-                        let failures = self.failing.get(&id).map_or(1, |(n, _)| n + 1);
                         tracing::warn!(run = id, %error, "workflow run could not continue");
-                        self.failing
-                            .insert(id, (failures, Instant::now() + pause(failures)));
+                        self.failed(id);
                     }
                 }
             }
