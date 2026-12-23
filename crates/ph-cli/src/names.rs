@@ -43,25 +43,15 @@ use Reason::{NotHere, NotYet};
 /// The command, its other names, why it is missing, and what to use.
 struct Missing(&'static str, &'static [&'static str], Reason, &'static str);
 
-const PIECES: &str = "A Rust server runs the pieces of npm packages. `ph-rs registry pieces` finds them. Write a piece with the TypeScript tools";
 const SDK: &str = "The SDK crates in Cargo.toml decide the version of a project";
 /// Commands of the TypeScript CLI.
-const TYPESCRIPT: [Missing; 26] = [
+const TYPESCRIPT: [Missing; 22] = [
     Missing(
         "generate all",
         &[],
         NotHere,
         "Each `ph-rs generate` command writes complete code. After you rename or delete a module, run `ph-rs generate index`",
     ),
-    Missing(
-        "generate app",
-        &[],
-        NotYet,
-        "`ph-rs generate editor` adds an editor to the native app, and `ph-rs generate web-editor` adds one to Connect",
-    ),
-    Missing("generate piece", &[], NotYet, PIECES),
-    Missing("generate piece-action", &[], NotYet, PIECES),
-    Missing("generate piece-trigger", &[], NotYet, PIECES),
     Missing(
         "generate migration-file",
         &[],

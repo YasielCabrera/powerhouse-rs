@@ -6,12 +6,14 @@ use crate::{
     Value, async_trait, documents::Documents, json,
 };
 use anyhow::{Context, ensure};
+use futures::FutureExt;
 use ph_api::{Api, RequestContext, WeakApi};
 use ph_extensions::{Node, NodeOptions, Output, PackageEntry, PieceCall, PieceProcess};
 use ph_sdk::reactor::Observation;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    panic::AssertUnwindSafe,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -110,9 +112,56 @@ impl Access {
     }
 }
 
+/// What a hook of a [`PieceTrigger`] works with.
+pub struct TriggerCall<'a> {
+    pub workflow_id: &'a str,
+    /// The settings of the trigger in this workflow.
+    pub input: &'a Value,
+    pub credential: Option<&'a crate::Secret>,
+    /// The request of a delivery, with `body`, `headers` and `queryParams`.
+    /// None for a poll.
+    pub payload: Option<&'a Value>,
+    /// Where the provider sends its events to a webhook trigger.
+    pub webhook_url: Option<&'a str>,
+    pub now_ms: u64,
+    pub services: &'a Services<'a>,
+}
+/// A trigger that the host has in Rust. [`Builder::trigger`] registers it.
+#[async_trait]
+pub trait PieceTrigger: Send + Sync + 'static {
+    /// What the editor reads, as for an [`Action`], with `sampleData`. The
+    /// `strategy` is `POLLING`, or `WEBHOOK` for a trigger that also gets
+    /// deliveries. A trigger in Rust has no `renew` and no `handshake`.
+    fn descriptor(&self) -> Value {
+        json!({})
+    }
+    /// A workflow with this trigger was switched on or changed. Its earlier
+    /// values are gone.
+    async fn enable(&self, _call: TriggerCall<'_>) -> std::result::Result<(), Failure> {
+        Ok(())
+    }
+    /// The workflow was switched off or changed.
+    async fn disable(&self, _call: TriggerCall<'_>) -> std::result::Result<(), Failure> {
+        Ok(())
+    }
+    /// The new items. Each one starts a run. The values that this call sets
+    /// are stored together with the items, or not at all.
+    async fn run(&self, call: TriggerCall<'_>) -> std::result::Result<Vec<Value>, Failure>;
+    /// Items for a test in the editor. It has values of its own.
+    async fn test(&self, call: TriggerCall<'_>) -> std::result::Result<Vec<Value>, Failure> {
+        self.run(call).await
+    }
+}
+
+/// Who answers the calls of a block.
+#[derive(Clone)]
+enum Runner {
+    Node(Node),
+    Rust(Arc<dyn PieceTrigger>),
+}
 #[derive(Clone)]
 pub(crate) struct Block {
-    pub(crate) node: Node,
+    runner: Runner,
     piece: Arc<Value>,
     pub(crate) descriptor: Value,
     /// The hooks that the author of the trigger wrote.
@@ -202,8 +251,10 @@ impl Block {
         let context = json!({"credential":secret.expose()});
         let arguments =
             json!({"task":"connection","kind":self.kind,"name":self.name,"context":context});
-        let reply = self
-            .node
+        let Runner::Node(node) = &self.runner else {
+            return Ok(json!({"ok":true}));
+        };
+        let reply = node
             .piece(PieceCall {
                 arguments,
                 ..Default::default()
@@ -227,6 +278,12 @@ impl Block {
         timeout: Option<Duration>,
         process: Option<PieceProcess>,
     ) -> std::result::Result<Reply, Failure> {
+        let node = match &self.runner {
+            Runner::Node(node) => node,
+            Runner::Rust(trigger) => {
+                return rust(trigger.as_ref(), task, &context, services, timeout).await;
+            }
+        };
         let mut write = task == "run" && self.declaration() == Some("write");
         let ctx = if self.declaration().is_some() && task != "onDisable" {
             let id = context["workflowId"].as_str().ok_or_else(|| {
@@ -242,8 +299,7 @@ impl Block {
             None
         };
         context["version"] = json!(self.version);
-        let reply = self
-            .node
+        let reply = node
             .piece(PieceCall {
                 arguments: json!({"task":task,"kind":self.kind,"name":self.name,"context":context,"property":property}),
                 context: ctx.as_ref(),
@@ -269,6 +325,58 @@ impl Block {
         }
         serde_json::from_value(reply).map_err(|e| Failure::new("InvalidPieceResult", e.to_string()))
     }
+}
+/// Call a trigger of the host, as [`Block::invoke`] calls one of a worker.
+async fn rust(
+    trigger: &dyn PieceTrigger,
+    task: &str,
+    context: &Value,
+    services: Option<&Services<'_>>,
+    timeout: Option<Duration>,
+) -> std::result::Result<Reply, Failure> {
+    let failed = |error: anyhow::Error| Failure::new("WorkerError", error.to_string());
+    let services = services
+        .context("a trigger needs its host")
+        .map_err(failed)?;
+    let now_ms = services.engine.store.now_ms().await;
+    let call = TriggerCall {
+        workflow_id: services.flow,
+        input: &context["propsValue"],
+        credential: services.secret,
+        payload: Some(&context["payload"]).filter(|payload| !payload.is_null()),
+        webhook_url: context["webhookUrl"].as_str(),
+        now_ms: now_ms.map_err(|error| failed(error.into()))?,
+        services,
+    };
+    let work = async {
+        Ok(match task {
+            "onEnable" => trigger.enable(call).await.map(|()| Value::Null)?,
+            "onDisable" => trigger.disable(call).await.map(|()| Value::Null)?,
+            "run" => json!(trigger.run(call).await?),
+            "test" => json!(trigger.test(call).await?),
+            _ => {
+                return Err(Failure::new(
+                    "UnsupportedPieceFeatureError",
+                    format!("a Rust trigger has no {task}"),
+                ));
+            }
+        })
+    };
+    // Other workflows run in the same task. As with a worker that crashes, only
+    // this call fails.
+    let work = AssertUnwindSafe(work).catch_unwind().map(|done| {
+        done.unwrap_or_else(|_| Err(Failure::new("WorkerError", "the trigger crashed")))
+    });
+    let value = match timeout {
+        Some(limit) => tokio::time::timeout(limit, work)
+            .await
+            .unwrap_or_else(|_| Err(Failure::timeout(limit))),
+        None => work.await,
+    }?;
+    Ok(Reply {
+        value,
+        ..Default::default()
+    })
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -307,7 +415,10 @@ impl Action for Block {
         }
     }
     async fn prepare(&self) -> Result<Option<PieceProcess>> {
-        self.node.reserve().await.map(Some)
+        match &self.runner {
+            Runner::Node(node) => node.reserve().await.map(Some),
+            Runner::Rust(_) => Ok(None),
+        }
     }
     async fn options_for(
         &self,
@@ -317,6 +428,9 @@ impl Action for Block {
         search: Option<&str>,
         secret: Option<&crate::Secret>,
     ) -> Result<Option<Value>> {
+        if matches!(self.runner, Runner::Rust(_)) {
+            return Ok(None);
+        }
         let context = json!({"workflowId":workflow,"propsValue":input,"searchValue":search,
             "credential":secret.map(crate::Secret::expose)});
         match self
@@ -429,6 +543,62 @@ struct Package {
     allow_addresses: Vec<String>,
 }
 impl Builder {
+    /// What the editor shows about a piece whose blocks are in Rust, such as
+    /// `displayName`, `description` and `auth`.
+    pub fn describe(mut self, piece: &str, version: &str, descriptor: Value) -> Result<Self> {
+        ensure!(
+            piece != crate::CORE && descriptor.is_object(),
+            "invalid or reserved piece"
+        );
+        let key = (piece.into(), version.into());
+        ensure!(
+            self.0.described.insert(key, descriptor).is_none(),
+            "duplicate piece"
+        );
+        Ok(self)
+    }
+    /// Add a trigger in Rust to a piece.
+    pub fn trigger(
+        mut self,
+        piece: &str,
+        version: &str,
+        name: &str,
+        trigger: impl PieceTrigger,
+    ) -> Result<Self> {
+        let mut descriptor = json!({"strategy":"POLLING"});
+        let own = trigger.descriptor();
+        for (key, value) in own.as_object().into_iter().flatten() {
+            descriptor[key] = value.clone();
+        }
+        ensure!(
+            ["POLLING", "WEBHOOK"].contains(&descriptor["strategy"].as_str().unwrap_or_default()),
+            "the strategy of a trigger is POLLING or WEBHOOK"
+        );
+        for hook in ["renew", "handshake"] {
+            ensure!(
+                descriptor[hook].is_null(),
+                "a trigger in Rust has no {hook}"
+            );
+        }
+        let block = Block {
+            runner: Runner::Rust(Arc::new(trigger)),
+            piece: Default::default(),
+            descriptor,
+            hooks: vec!["onDisable".into()],
+            access: Access::new(Default::default(), || anyhow::bail!("no Reactor grant")),
+            version: version.into(),
+            name: name.into(),
+            kind: "trigger",
+            effect: Effect::External,
+            request: false,
+        };
+        let key = (piece.into(), version.into(), name.into());
+        ensure!(
+            piece != crate::CORE && self.0.piece_triggers.insert(key, block).is_none(),
+            "reserved or duplicate piece trigger"
+        );
+        Ok(self)
+    }
     pub async fn piece(
         mut self,
         entry: PackageEntry,
@@ -472,7 +642,7 @@ impl Builder {
                         _ => Effect::External,
                     });
                 let block = Block {
-                    node: node.clone(),
+                    runner: Runner::Node(node.clone()),
                     piece: piece.clone(),
                     descriptor: item.clone(),
                     hooks: serde_json::from_value(node.description()["hooks"][name].clone())

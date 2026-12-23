@@ -4,6 +4,8 @@ pub mod models;
 
 #[cfg(feature = "desktop")]
 pub mod editors;
+#[cfg(feature = "server")]
+pub mod pieces;
 #[cfg(any(feature = "server", feature = "desktop"))]
 pub mod processors;
 #[cfg(any(feature = "server", feature = "desktop"))]

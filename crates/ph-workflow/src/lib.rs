@@ -37,6 +37,7 @@ pub use definitions::unfinished_runs;
 pub use engine::{Builder, Engine, Limits};
 pub use links::{Answer, CreatedWaitpoint, RunResponse, WaitRequest};
 pub use observe::RunCounts;
+pub use pieces::{PieceTrigger, TriggerCall};
 pub use runtime::{RuntimeGraph, RuntimeOptions};
 pub use serde_json::{Value, json};
 pub use services::{File, Files, Services};

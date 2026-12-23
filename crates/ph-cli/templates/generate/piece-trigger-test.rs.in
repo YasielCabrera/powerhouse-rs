@@ -1,0 +1,17 @@
+
+#[cfg(test)]
+#[tokio::test]
+async fn starts_a_workflow() -> ph_switchboard::workflow::Result<()> {
+    use super::super::{NAME as PIECE, VERSION, install};
+    use ph_switchboard::workflow::{Builder, Workflow};
+    use serde::Deserialize;
+
+    let config = ph_runtime::Config::in_memory();
+    let runtime = ph_runtime::Builder::new(config).open().await?;
+    let flow = Workflow::deserialize(json!({"id": "example", "definition": {
+        "trigger": {"id": "start", "pieceName": PIECE, "pieceVersion": VERSION, "triggerName": NAME},
+        "steps": [],
+        "edges": [],
+    }}))?;
+    let setup = Builder::new(runtime.reactor().store().clone()).public_url("http://127.0.0.1")?;
+    let engine = install(setup)?.workflow(flow)?.build()?;

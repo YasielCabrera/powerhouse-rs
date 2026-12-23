@@ -111,6 +111,7 @@ try {
   add("web-editor", "files", "files.rs", "--model", "files");
   add("web-editor", "home", "home.rs", "--model", "note");
   add("web-editor", "task", "plain.rs", "--model", "task");
+  ph("generate", "app", "overview", "--project", project);
   const manifest = join(project, "web/Cargo.toml");
   writeFileSync(
     manifest,
@@ -384,6 +385,19 @@ try {
     assert.equal(await input.isEditable(), false);
     await allow(undefined);
     await until(() => button("Unpin").isEnabled(), "the editor stayed closed");
+
+    // A generated app works as it is.
+    await prefer("team-notes-overview");
+    await page
+      .getByRole("link", { name: "Notebook", exact: true })
+      .first()
+      .click();
+    await page
+      .getByRole("heading", { name: "Overview of Notebook", exact: true })
+      .waitFor();
+    await button("Meeting agenda").click();
+    await value("");
+    console.log("PASS", engine, "generated Rust drive app opened a note");
 
     // Connect shows the app of the drive in place of its explorer.
     await prefer("team-home");

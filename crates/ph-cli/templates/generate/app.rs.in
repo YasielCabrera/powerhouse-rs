@@ -1,0 +1,45 @@
+use ph_web::{EditorProps, Node, NodeKind};
+use yew::prelude::*;
+
+/// Connect offers this component for a drive, in place of its own explorer.
+pub const TYPE: &str = ph_web::DRIVE;
+/// Drives remember which app to open by this id.
+pub const ID: &str = "@PROJECT@-@FILE@";
+pub const NAME: &str = "@TITLE@";
+
+// The context has the open drive and folder, the user and the theme. It reads
+// a document of the drive with context.read(&id).await.
+#[function_component]
+pub fn Editor(props: &EditorProps) -> Html {
+    let failure = use_state(String::new);
+    let Some(context) = props.context.clone() else {
+        return html! { <p role="alert">{"This page has no drive"}</p> };
+    };
+    let page = context.state();
+    let name = page.drive.as_ref().map_or("", |drive| &drive.name);
+    let nodes = context.nodes();
+    let row = |node: &Node| {
+        let open = {
+            let (context, failure, id) = (context.clone(), failure.clone(), node.id.clone());
+            move |_| {
+                if let Err(error) = context.open(&id) {
+                    failure.set(error);
+                }
+            }
+        };
+        html! {
+            <li key={node.id.clone()}>
+                <button onclick={open}>{&node.name}</button>
+            </li>
+        }
+    };
+    let documents = nodes.as_ref().iter().flatten();
+    let documents = documents.filter(|node| node.kind == NodeKind::File);
+    html! {
+        <section>
+            <h2>{format!("@TITLE@ of {name}")}</h2>
+            <ul>{for documents.map(row)}</ul>
+            <p role="status">{(*failure).clone()}</p>
+        </section>
+    }
+}

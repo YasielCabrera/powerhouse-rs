@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import {
@@ -31,6 +32,109 @@ const exe = (name) =>
 const env = { ...process.env, CARGO_TARGET_DIR: target };
 const app = ["switchboard", "--project", project];
 let server, closed;
+/// Start the app of the project. Returns the first line that it prints.
+async function start(...args) {
+  server = spawn(exe("ph-rs"), ["run", ...app, ...args, "--port", "0"], {
+    stdio: ["ignore", "pipe", "inherit"],
+    env,
+    detached: process.platform !== "win32",
+  });
+  closed = once(server, "exit");
+  const lines = createInterface({ input: server.stdout });
+  const [ready] = await Promise.race([
+    once(lines, "line", { signal: AbortSignal.timeout(300000) }),
+    closed.then(() => {
+      throw new Error("Generated server did not start");
+    }),
+  ]);
+  return ready.split(" ")[1];
+}
+/// A step and a trigger of a generated piece work in the server of the project.
+async function workflow() {
+  for (const args of [
+    ["piece", "help-desk", "--description", "Requests of customers"],
+    ["piece-action", "tidy"],
+    ["piece-trigger", "minute"],
+    ["piece-trigger", "answered", "--strategy", "webhook"],
+  ])
+    execFileSync(exe("ph-rs"), ["generate", ...args, "--project", project], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  cargo("fmt", "--all", "--check");
+  cargo("test", "--all-features", "pieces");
+  const ph = (...args) =>
+    execFileSync(exe("ph-rs"), ["--data-dir", ".server", ...args], {
+      cwd: project,
+      encoding: "utf8",
+      input: randomBytes(24).toString("hex") + "\n",
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+  const { account } = JSON.parse(ph("identity", "create", "--password-stdin"));
+  ph("identity", "grant");
+  const token = ph("access-token", "--expiry", "3600s").trimEnd();
+  const block = {
+    pieceName: "@team-notes/piece-help-desk",
+    pieceVersion: "0.1.0",
+  };
+  const step = {
+    ...block,
+    id: "tidy",
+    key: "tidy",
+    actionName: "tidy",
+    config: { text: "  {{trigger.payload.until}} is late  " },
+  };
+  const trigger = {
+    ...block,
+    id: "start",
+    triggerName: "minute",
+    config: { pollEverySeconds: 1 },
+  };
+  const edges = [{ id: "1", from: "start", to: "tidy", port: "next" }];
+  writeFileSync(
+    join(project, "server.json"),
+    JSON.stringify({
+      node: { dataDir: ".server", examples: false },
+      authorization: { policy: "ADMIN_ONLY", admins: [account.address] },
+      workflows: [
+        { id: "requests", definition: { trigger, steps: [step], edges } },
+      ],
+    }),
+  );
+  const origin = new URL(await start("--config", "server.json")).origin;
+  const ask = async (query) => {
+    const answer = await fetch(origin + "/graphql/workflow-runtime", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + token,
+      },
+      body: JSON.stringify({ query }),
+      signal: AbortSignal.timeout(6000),
+    });
+    const { data, errors } = await answer.json();
+    assert.equal(errors, undefined, JSON.stringify(errors));
+    return data.workflowRuntime;
+  };
+  const deadline = Date.now() + 60000;
+  for (;;) {
+    const { runs } = await ask(
+      `{workflowRuntime{runs(workflowId:"requests",limit:1){status triggerKind error steps{status output}}}}`,
+    );
+    if (runs[0]?.status === "SUCCEEDED") {
+      assert.equal(runs[0].triggerKind, "piece");
+      assert.match(runs[0].steps[0].output.text, /^\d+ is late$/);
+      break;
+    }
+    assert(Date.now() < deadline, "no run: " + JSON.stringify(runs));
+    await new Promise((done) => setTimeout(done, 200));
+  }
+  // The editor of workflows shows the piece with its texts.
+  const catalog = JSON.stringify(await ask("{workflowRuntime{pieceCatalog}}"));
+  assert.match(catalog, /Requests of customers/);
+  execFileSync(exe("ph-rs"), ["stop", ...app], { stdio: "ignore" });
+  await closed;
+  console.log("PASS a workflow used the blocks of a generated Rust piece");
+}
 try {
   if (!process.env.PH_STARTER_BUILT) {
     execFileSync(exe("ph-rs"), ["init", project], { stdio: "inherit" });
@@ -154,20 +258,7 @@ try {
     () => stateReducerOf(model.reducer),
   );
   assert.equal(doc.state.global.text, "A cross-language note");
-  server = spawn(exe("ph-rs"), ["run", ...app, "--watch", "--port", "0"], {
-    stdio: ["ignore", "pipe", "inherit"],
-    env,
-    detached: process.platform !== "win32",
-  });
-  closed = once(server, "exit");
-  const lines = createInterface({ input: server.stdout });
-  const [ready] = await Promise.race([
-    once(lines, "line", { signal: AbortSignal.timeout(12000) }),
-    closed.then(() => {
-      throw new Error("Generated server did not start");
-    }),
-  ]);
-  const url = ready.split(" ")[1];
+  const url = await start("--watch");
   async function query(text, route = "") {
     const result = await fetch(url + route, {
       method: "POST",
@@ -249,6 +340,10 @@ try {
   });
   assert(refused.status > 0, "the generated server ignored its .env");
   assert.match(refused.stderr, /ADMINS/);
+  if (!process.env.PH_STARTER_BUILT) {
+    rmSync(join(project, ".env"));
+    await workflow();
+  }
   console.log(
     "PASS generated app · native Switchboard · custom and generated GraphQL · TypeScript consumer of Rust Wasm",
   );

@@ -1,0 +1,40 @@
+use ph_switchboard::workflow::{
+    Failure, PieceTrigger, TriggerCall, Value, async_trait, json,
+};
+
+pub const NAME: &str = "@FILE@";
+
+pub struct Block;
+
+#[async_trait]
+impl PieceTrigger for Block {
+    // Each entry of `props` is a field that a person fills in on the trigger.
+    fn descriptor(&self) -> Value {
+        json!({
+            "displayName": "@TITLE@",
+            "description": "",
+            "strategy": "WEBHOOK",
+            "props": [],
+            "sampleData": {},
+        })
+    }
+
+    // A person switched the workflow on. Register call.webhook_url with your
+    // service here, and remove it in `disable`.
+    async fn enable(&self, _call: TriggerCall<'_>) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    // Each value that this returns starts one run. The payload is a request of
+    // your service. Check its signature here. Without a payload, the server
+    // asks for what a lost request would have said.
+    async fn run(&self, call: TriggerCall<'_>) -> Result<Vec<Value>, Failure> {
+        let body = call.payload.map(|request| request["body"].clone());
+        Ok(body.into_iter().collect())
+    }
+}
+@TEST@
+    engine.poll_now("example").await?;
+    assert!(engine.list(None, 10).await?.is_empty());
+    runtime.close().await
+}

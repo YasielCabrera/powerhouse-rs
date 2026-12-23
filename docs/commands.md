@@ -20,12 +20,12 @@ An option that Rust does not have is an error.
 | `generate all` | Not applicable | Each command writes complete code. `ph-rs generate index` refreshes the indexes after you rename a module |
 | `generate document-model` | Different | Also `generate doc`. It writes the Rust source of a model and its cases. It reads no `.phdm` file. `--type` sets the document type |
 | `generate editor` | Different | It adds an editor to the native app. `ph-rs generate web-editor` adds one to Connect |
-| `generate app` | Not yet available | Use `ph-rs generate editor` or `web-editor` |
+| `generate app` | Different | It writes a drive app for Connect in Rust, with Yew, that lists the documents of the drive and opens them. An app has no settings such as `--document-types` |
 | `generate processor` | Different | It keeps one row for each document of a model |
 | `generate subgraph` | Different | It counts the documents of a model |
-| `generate piece` | Not yet available | A Rust server runs the pieces of npm packages |
-| `generate piece-action` | Not yet available | The same |
-| `generate piece-trigger` | Not yet available | The same |
+| `generate piece` | Different | It writes a piece in Rust, which the server of the project installs. There is no `--auth`. See [Pieces](applications.md#add-a-piece-for-workflows) |
+| `generate piece-action` | Different | `--piece` selects the piece. Set the timeout, the retries and the effect in the code |
+| `generate piece-trigger` | Different | `--piece` selects the piece, and `--strategy` is `polling` or `webhook` |
 | `generate migration-file` | Not applicable | A generated processor keeps its rows without a migration file |
 | `generate connect-routes` | Not applicable | `ph-rs connect build` makes the routes |
 | `generate desktop-shell` | Not applicable | A new project has a desktop app. `ph-rs bundle` packages it |

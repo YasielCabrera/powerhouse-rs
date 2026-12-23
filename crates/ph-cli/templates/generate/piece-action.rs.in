@@ -1,0 +1,62 @@
+use ph_switchboard::workflow::{
+    Action, Call, Effect, Failure, Outcome, Value, async_trait, json,
+};
+
+pub const NAME: &str = "@FILE@";
+
+pub struct Block;
+
+#[async_trait]
+impl Action for Block {
+    // Each entry of `props` is a field that a person fills in on the step.
+    fn descriptor(&self) -> Value {
+        json!({
+            "displayName": "@TITLE@",
+            "description": "",
+            "props": [{
+                "name": "text",
+                "displayName": "Text",
+                "type": "SHORT_TEXT",
+                "required": true,
+            }],
+        })
+    }
+
+    // Whether the server may repeat a call after a crash. Return
+    // Effect::External when a second call would do something twice.
+    fn effect(&self) -> Effect {
+        Effect::Pure
+    }
+
+    // The value is the output of the step, and later steps can use it. Get the
+    // secret of the connection of the step from call.credential.
+    async fn execute(&self, call: Call<'_>) -> Result<Outcome, Failure> {
+        let text = call.input["text"]
+            .as_str()
+            .ok_or_else(|| Failure::new("InvalidInput", "text is missing"))?;
+        Ok(Outcome::next(json!({"text": text.trim()})))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn runs_in_a_workflow() -> ph_switchboard::workflow::Result<()> {
+    use super::super::{NAME as PIECE, VERSION, install};
+    use ph_switchboard::workflow::{Builder, Status, Workflow};
+    use serde::Deserialize;
+
+    let config = ph_runtime::Config::in_memory();
+    let runtime = ph_runtime::Builder::new(config).open().await?;
+    let flow = Workflow::deserialize(json!({"id": "example", "definition": {
+        "trigger": {"id": "start", "pieceName": ph_switchboard::workflow::CORE, "pieceVersion": "1", "triggerName": "manual"},
+        "steps": [{"id": "step", "key": "step", "pieceName": PIECE, "pieceVersion": VERSION, "actionName": NAME,
+            "config": {"text": "{{trigger.payload.text}}"}}],
+        "edges": [{"id": "1", "from": "start", "to": "step", "port": "next"}],
+    }}))?;
+    let setup = Builder::new(runtime.reactor().store().clone());
+    let engine = install(setup)?.workflow(flow)?.build()?;
+    let run = engine.run("example", "first", json!({"text": " Hello "})).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    assert_eq!(run.steps[0].output, json!({"text": "Hello"}));
+    runtime.close().await
+}

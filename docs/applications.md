@@ -97,20 +97,65 @@ ph-rs generate editor task --model task
 ph-rs generate web-editor task --model task
 ph-rs generate subgraph task-stats --model task
 ph-rs generate processor task-index --model task
+ph-rs generate app overview
+ph-rs generate piece help-desk
+ph-rs generate piece-action send --piece help-desk
+ph-rs generate piece-trigger answered --piece help-desk
 cargo test --all-features
 ```
 
 | Kind | Starting point |
 | --- | --- |
-| `model` | A titled document with one operation, a domain error and portable cases in `cases/task.json`. Set the document type with `--type team/task`. The default is `PROJECT/task`. |
+| `document-model` | A titled document with one operation, a domain error and portable cases in `cases/task.json`. Set the document type with `--type team/task`. The default is `PROJECT/task`. |
 | `editor` | A native view of the document's state |
 | `web-editor` | A Yew view of the document's state for Connect, in `web/src/editors` |
 | `subgraph` | A count of the documents the caller can read, with a server test |
 | `processor` | One stored row per document, with a test that runs it in a server |
+| `app` | A Yew app for a drive in Connect, in `web/src/editors`. It lists the documents of the drive and opens them. Connect offers it in **Create New Drive**, and [uses it](connect.md#a-yew-editor) for each drive that prefers it |
+| `piece` | A [piece for workflows](#add-a-piece-for-workflows) without blocks. `--id` sets its name in a workflow, and `--description` its text in the workflow editor |
+| `piece-action` | A step of a workflow that trims a text, with a test that runs it in a workflow |
+| `piece-trigger` | A trigger that asks for news on a schedule, or with `--strategy webhook` one that gets requests, with a test |
 
-Every kind has its own directory in `src`, except `web-editor`, which writes to the `web` crate. The `mod.rs` there is an index of the files beside it, and the binaries install the whole index. The command never overwrites a module. It also refuses to change an index without its first-line marker, so a hand-written index stays yours. Run `ph-rs generate index` after you delete or rename a module.
+Every kind has its own directory in `src`, except `web-editor` and `app`, which write to the `web` crate. The `mod.rs` there is an index of the files beside it, and the binaries install the whole index. The command never overwrites a module. It also refuses to change an index without its first-line marker, so a hand-written index stays yours. Run `ph-rs generate index` after you delete or rename a module.
 
 `--model` can be left out while the project has one model. The `editor` kind covers the native desktop app and `web-editor` covers Connect. A model needs one of each to open in both. The index in `web/src/editors` calls `export_editors!`. If your `web/src/lib.rs` already calls it, the command refuses to add a second call. A tracker project starts without these directories. The first `ph-rs generate` there creates one and prints the line to add to `src/lib.rs`.
+
+### Add a piece for workflows
+
+A piece holds the actions and triggers that the [workflows](operations.md#run-the-first-workflow) of a server use for one service. `ph-rs generate piece` writes a piece in Rust, and the server of the project runs it without Node. This replaces a TypeScript piece for your own blocks. For a published npm piece, see [Use a published workflow piece](packages.md#use-a-published-workflow-piece).
+
+- **An action** gets the settings of the step in `call.input`, and the secret of the selected connection in `call.credential`. It returns the output of the step, or a `Failure`.
+- **A polling trigger** runs each minute, or as `pollEverySeconds` in the workflow says. Each value that `run` returns starts one run. `call.services` stores a value for each workflow, such as the time of the last poll.
+- **A webhook trigger** gives `call.webhook_url` to the service in `enable`, and gets each request in `call.payload`. The server knows this address only when `server.publicUrl` or `PH_SWITCHBOARD_PUBLIC_URL` is set. Without it, the trigger does not start.
+
+A workflow in the settings of the server, or in a [workflow document](operations.md#run-workflow-documents), names the piece, its version and the block, as in this definition.
+
+```json
+{
+  "trigger": {
+    "id": "start",
+    "pieceName": "@team-notes/piece-help-desk",
+    "pieceVersion": "0.1.0",
+    "triggerName": "answered",
+    "config": { "pollEverySeconds": 60 }
+  },
+  "steps": [
+    {
+      "id": "send",
+      "key": "send",
+      "pieceName": "@team-notes/piece-help-desk",
+      "pieceVersion": "0.1.0",
+      "actionName": "send",
+      "config": { "text": "{{trigger.payload.until}}" }
+    }
+  ],
+  "edges": [{ "id": "1", "from": "start", "to": "send", "port": "next" }]
+}
+```
+
+A server with a piece needs an administrator and a policy other than `OPEN`. Without them it does not start, and it prints [the steps](operations.md#run-the-first-workflow) to set them. The desktop app does not install pieces, because it has no administrator.
+
+Keep `NAME` and `VERSION` of a piece, and the names of its blocks, while a workflow uses them. A server has one set of workflow blocks, so a project that calls `workflows` on its builder itself installs each piece there: `help_desk::install(setup)`. A project from an earlier version adds `pub mod pieces;` to `src/lib.rs` and calls `pieces::install(builder)` in its server. The command prints both.
 
 ## Model an edit
 
