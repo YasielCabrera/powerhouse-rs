@@ -598,6 +598,7 @@ impl Installation {
         }
         let mut workflow_routes = None;
         let mut workflow_engine = None;
+        let mut workflow_tools = None;
         let piece_access = workflow::pieces::Access::new(
             config.workflow_access.clone(),
             runtime.token_provider(60, host.tokens.audience.clone()),
@@ -731,7 +732,7 @@ impl Installation {
             workflow_engine = Some(engine.clone());
             workflow_nodes.extend(engine.piece_workers());
             processors.extend(engine.document_triggers().await?);
-            builder.mount(Arc::new(workflow::RuntimeGraph::new(
+            let graph = workflow::RuntimeGraph::new(
                 engine.clone(),
                 vault,
                 workflow::RuntimeOptions {
@@ -746,7 +747,10 @@ impl Installation {
                     wait_limit: Some(config.server.answer_time()),
                     shutdown: host.shutdown.clone(),
                 },
-            )))?;
+            );
+            let tools = workflows::Tools(graph.clone());
+            workflow_tools = Some(Arc::new(tools) as Arc<dyn mcp::Workflows>);
+            builder.mount(Arc::new(graph))?;
             let routes = workflow::webhooks(engine.clone());
             let callback = workflow::oauth::router(engine.clone());
             workflow_routes = Some(routes.merge(callback));
@@ -987,7 +991,7 @@ impl Installation {
                 drives,
                 local: config.server.host.is_loopback(),
             });
-            router = router.merge(mcp::router(host.clone(), options, remotes));
+            router = router.merge(mcp::router(host.clone(), options, remotes, workflow_tools));
         }
         tasks.push(Arc::new(background::Resume {
             host: host.clone(),

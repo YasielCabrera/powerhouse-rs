@@ -5,6 +5,7 @@ mod conceal;
 mod drafts;
 mod editor;
 mod runs;
+mod tools;
 use crate::{Engine, Result, Run, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
 pub(crate) use editor::Previews;

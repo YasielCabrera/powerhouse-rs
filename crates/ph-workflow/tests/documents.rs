@@ -25,6 +25,8 @@ mod drafts;
 mod sign_in;
 #[allow(dead_code)]
 mod support;
+#[path = "documents/tools.rs"]
+mod tools;
 use support::{ended, flow, until};
 
 const PIECE: &str = "@activepieces/piece-subflows";
@@ -84,6 +86,7 @@ struct World {
 }
 struct Server {
     api: Api,
+    graph: RuntimeGraph,
     engine: Engine,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<Result<()>>,
@@ -176,10 +179,11 @@ impl World {
             ..Default::default()
         };
         let graph = RuntimeGraph::new(engine.clone(), self.vault.clone(), options);
-        let api = ApiBuilder::new(host).graph(graph)?.build()?;
+        let api = ApiBuilder::new(host).graph(graph.clone())?.build()?;
         access.attach(&api)?;
         Ok(Server {
             api,
+            graph,
             engine,
             stop,
             task,

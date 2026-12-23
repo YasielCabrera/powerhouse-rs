@@ -253,7 +253,7 @@ impl RuntimeGraph {
         pieces
     }
     /// The newest installed version of a piece.
-    fn latest(&self, piece: &str) -> Option<&str> {
+    pub(super) fn latest(&self, piece: &str) -> Option<&str> {
         let versions = self.pieces.keys().filter(|(name, _)| name == piece);
         let versions = versions.map(|(_, version)| version.as_str());
         // Without a valid version it is no candidate, as in TypeScript.

@@ -70,6 +70,18 @@ fn message(result: &Value) -> &str {
     let message = &result["_meta"]["error"]["message"];
     message.as_str().unwrap_or_default()
 }
+fn sign_in(server: &Switchboard, address: &str) -> Result<String> {
+    let key = AppKey::generate();
+    let account = Claims {
+        address: address.into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        app_key: key.did().into(),
+        expires_at: None,
+    };
+    server.app.api.host.credentials.grant(&account, None)?;
+    Ok(key.bearer(address, "eip155", 1, now(), 3600, None)?)
+}
 /// A server that hides documents, with tokens of an administrator and of
 /// another account.
 async fn restricted() -> Result<(Switchboard, String, String)> {
@@ -78,19 +90,7 @@ async fn restricted() -> Result<(Switchboard, String, String)> {
     config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
     config.authorization.admins = vec![ADMIN.into()];
     let server = Switchboard::start(config).await?;
-    let sign_in = |address: &str| -> Result<String> {
-        let key = AppKey::generate();
-        let account = Claims {
-            address: address.into(),
-            chain_id: 1,
-            network_id: "eip155".into(),
-            app_key: key.did().into(),
-            expires_at: None,
-        };
-        server.app.api.host.credentials.grant(&account, None)?;
-        Ok(key.bearer(address, "eip155", 1, now(), 3600, None)?)
-    };
-    let (admin, guest) = (sign_in(ADMIN)?, sign_in(GUEST)?);
+    let (admin, guest) = (sign_in(&server, ADMIN)?, sign_in(&server, GUEST)?);
     Ok((server, admin, guest))
 }
 
@@ -589,4 +589,89 @@ async fn a_remote_drive_follows_the_address_rules_of_peers() -> Result<()> {
     assert_eq!(code(&answer["result"]), "FORBIDDEN", "{answer}");
     server.stop().await?;
     site.stop().await
+}
+
+#[tokio::test]
+async fn only_a_server_with_workflows_offers_their_tools() -> Result<()> {
+    let start = |documents: bool, allow_writes: Option<bool>| async move {
+        let mut config = memory();
+        config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+        config.authorization.admins = vec![ADMIN.into()];
+        config.workflow_documents = documents;
+        config.mcp = Some(mcp::Options {
+            allow_writes,
+            ..Default::default()
+        });
+        Switchboard::start(config).await
+    };
+    let has = |names: &[String], tool: &str| names.iter().any(|name| name == tool);
+    let server = start(false, None).await?;
+    let offered = names(&server).await?;
+    assert!(!has(&offered, "getConnectors") && !has(&offered, "fireWorkflow"));
+    let unknown = call(&server, "fireWorkflow", json!({"workflowId":"any"})).await?;
+    assert_eq!(code(&unknown), "NOT_FOUND");
+    server.stop().await?;
+
+    let server = start(true, Some(false)).await?;
+    let offered = names(&server).await?;
+    assert!(has(&offered, "getConnectors") && has(&offered, "listWorkflowRuns"));
+    // A check writes its result to the connection, so it is a write too.
+    for tool in ["fireWorkflow", "checkConnection"] {
+        assert!(!has(&offered, tool), "{offered:?}");
+        let off = call(&server, tool, json!({})).await?;
+        assert_eq!(code(&off), "FORBIDDEN");
+        assert!(message(&off).contains("mcp.allowWrites"), "{off}");
+    }
+    server.stop().await?;
+
+    let server = start(true, None).await?;
+    let [admin, guest] = [ADMIN, GUEST].map(|address| sign_in(&server, address));
+    let (admin, guest) = (admin?, guest?);
+    let offered = names(&server).await?;
+    assert!(has(&offered, "fireWorkflow") && has(&offered, "checkConnection"));
+    let blocks = call_as(&server, Some(&guest), "listWorkflowCoreBlocks", json!({})).await?;
+    let found = blocks["structuredContent"]["blocks"].as_array();
+    assert!(found.is_some_and(|blocks| !blocks.is_empty()), "{blocks}");
+    let nobody = call(&server, "listWorkflowCoreBlocks", json!({})).await?;
+    assert_eq!(code(&nobody), "FORBIDDEN");
+    for limit in [json!(0), json!(101), json!("5"), json!(1.5)] {
+        let wrong = call_as(
+            &server,
+            Some(&admin),
+            "listWorkflowRuns",
+            json!({"limit":limit}),
+        );
+        assert_eq!(code(&wrong.await?), "INVALID_ACTION");
+    }
+    let runs = call_as(
+        &server,
+        Some(&admin),
+        "listWorkflowRuns",
+        json!({"limit":5}),
+    )
+    .await?;
+    assert_eq!(runs["structuredContent"]["runs"], json!([]), "{runs}");
+
+    let named = json!({"documentType":"powerhouse/workflow","name":"Greeting"});
+    let made = call_as(&server, Some(&admin), "createDocument", named).await?;
+    let id = made["structuredContent"]["documentId"].clone();
+    let core = "@powerhousedao/piece-core";
+    let actions = json!([
+        {"type":"SET_TRIGGER","input":{"id":"start","pieceName":core,"pieceVersion":"1.0.0",
+            "triggerName":"manual","config":{}}},
+        {"type":"ADD_STEP","input":{"id":"say","key":"say","name":"say","pieceName":core,
+            "pieceVersion":"1.0.0","actionName":"assert","config":{"value":"hello"}}},
+        {"type":"ADD_EDGE","input":{"id":"go","from":"start","to":"say","port":"next"}},
+        {"type":"PUBLISH_WORKFLOW","input":{"publishedAt":"2026-01-01T00:00:00.000Z"}},
+        {"type":"SET_WORKFLOW_STATUS","input":{"status":"ENABLED"}},
+    ]);
+    let edit = json!({"documentId":id,"actions":actions});
+    let edited = call_as(&server, Some(&admin), "addActions", edit).await?;
+    assert_eq!(edited["structuredContent"]["success"], true, "{edited}");
+    let fire = json!({"workflowId":id});
+    let run = call_as(&server, Some(&admin), "fireWorkflow", fire.clone()).await?;
+    assert_eq!(run["structuredContent"]["status"], "SUCCEEDED", "{run}");
+    let refused = call_as(&server, Some(&guest), "fireWorkflow", fire).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    server.stop().await
 }

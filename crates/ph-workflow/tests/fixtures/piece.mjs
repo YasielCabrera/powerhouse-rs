@@ -282,7 +282,14 @@ export const piece = {
   auth: {
     type: "CUSTOM_AUTH",
     required: true,
-    props: {},
+    props: {
+      user: { type: "SHORT_TEXT", displayName: "User", required: true },
+      password: {
+        type: "SECRET_TEXT",
+        displayName: "Password",
+        required: true,
+      },
+    },
     validate: async ({ auth }) =>
       auth.password === "hunter2-secret"
         ? { valid: true }

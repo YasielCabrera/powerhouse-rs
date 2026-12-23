@@ -3,7 +3,7 @@ use super::{drafts::says_why, *};
 
 impl Server {
     /// A connection to the piece of the tests, with this password.
-    async fn account(&self, me: &Person, password: &str) -> Result<DocumentKey> {
+    pub(super) async fn account(&self, me: &Person, password: &str) -> Result<DocumentKey> {
         let connection = self.create(me, CONNECTION, "Account").await?;
         let input = json!({"connectorId":"piece-test#test","authType":"CUSTOM_AUTH"});
         let edits = vec![

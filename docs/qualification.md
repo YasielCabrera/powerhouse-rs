@@ -195,6 +195,7 @@ The `analyticsStore` of a package differs too:
 
 These differences are on purpose too:
 
+- The [tools for workflows](operations.md#mcp-tools-for-workflows) belong to `/mcp` here, and to the assistant of Connect in TypeScript. They have no `switchboard` argument or field, because the client already chose the server. `getConnectors` finds words in any order and does not forgive typos. `checkConnection` counts as a tool that writes. A connection of the settings has a status, but no list of missing values.
 - Only an administrator can use `addDrive` and `deleteDrive`. TypeScript asks for the permission to create a document or to write to the drive.
 - `addDrive` creates a `powerhouse/reactor-drive`, and TypeScript a `powerhouse/document-drive`. `getDrives` of Rust lists both types.
 - Rust offers `addRemoteDrive` with the [address rules of peers](operations.md#mcp-tools). A TypeScript server leaves it out unless its host lists the allowed addresses.

@@ -1245,6 +1245,7 @@ These tools change data. Without `allowWrites`, a server does not list them, and
 | `createDocument`, `addActions`, `deleteDocument` | Everybody whom the policy lets do the same over GraphQL |
 | `addDrive`, `deleteDrive` | An administrator. On an `OPEN` server that is everybody |
 | `addRemoteDrive` | An administrator, but nobody on an `OPEN` server with a network address, because it would fetch addresses for everybody. Use `peers` there |
+| `checkConnection`, `fireWorkflow` | See [tools for workflows](#mcp-tools-for-workflows) |
 
 - `addDrive` creates a `powerhouse/reactor-drive`. `deleteDrive` deletes a drive of either type and keeps its documents.
 - `addRemoteDrive` connects a drive of another server by its link, such as `https://example.org/d/team`. The [rules for the address of a peer](#enroll-a-client-and-synchronize-a-private-drive) apply: HTTPS, or plain HTTP on the same computer. The server follows no redirect, and the sync address must have the origin of the link.
@@ -1263,6 +1264,23 @@ A failed call reports a code of TypeScript in `_meta.error`, and this port repea
 | `CONFLICT` | Another change came first, or another server refused the connection |
 
 `addActions` checks the whole batch first. It then returns a result for each action, and `success` is false if the model or the permissions refused one. Some answers [differ from TypeScript](qualification.md#mcp-tools-that-differ).
+
+#### MCP tools for workflows
+
+A server that runs workflows also offers the tools with which an assistant builds them. TypeScript has the same tools in the assistant of Connect. They need a signed-in caller, also on an `OPEN` server, and give the answers of the [`workflow-runtime` graph](#who-may-use-a-workflow) with the permissions of this caller.
+
+| Tool | Result |
+| --- | --- |
+| `getConnectors` | The installed pieces with their sign-in fields, actions and triggers. `query` searches for words in any order. At most 20 pieces |
+| `getWorkflowPieceBlocks` | The actions and triggers of one piece, with the version to use |
+| `getWorkflowBlockConfig` | The fields and ports of one block, and which connections it needs |
+| `listWorkflowCoreBlocks` | The built-in blocks, the syntax of expressions and the rules for a workflow document |
+| `getConnections` | The connections that the caller can read, and the names of the required values that are missing. Never a secret |
+| `listWorkflowRuns` | The last runs of a workflow or a drive, 10 or up to 100, with the result of each step |
+| `checkConnection` | Whether the piece accepts a connection. It needs `allowWrites`, because it [writes the result to the document](#check-a-connection) |
+| `fireWorkflow` | Starts an enabled workflow. It needs `allowWrites`. The call waits for the end of the run, but not longer than the server may take for an answer |
+
+An assistant creates and changes the document of a workflow with `createDocument` and `addActions`.
 
 #### Connect an MCP client over stdio
 
