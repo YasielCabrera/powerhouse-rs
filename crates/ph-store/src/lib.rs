@@ -22,7 +22,7 @@ pub const MAX_JSON_DEPTH: u8 = 120;
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum StoreError {
     #[error("optimistic concurrency conflict on {0}")]
     Conflict(String),

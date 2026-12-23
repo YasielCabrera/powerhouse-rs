@@ -28,5 +28,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 tokio.workspace = true
 ph-examples = { path = "../ph-examples" }

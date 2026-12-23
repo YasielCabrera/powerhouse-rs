@@ -34,6 +34,8 @@ pub struct Watched {
     /// The namespace and key of a row that another task changes just before the
     /// next commit that guards it.
     pub rival: Mutex<Option<(String, String)>>,
+    /// While true, the read of a record takes a moment, as from a disk.
+    pub slow: AtomicBool,
     /// How many milliseconds the clock of the store is late.
     pub late: AtomicU64,
 }
@@ -59,6 +61,7 @@ impl Watched {
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             page: AtomicU32::new(u32::MAX),
+            slow: AtomicBool::new(false),
             late: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             unreadable: AtomicU64::new(0),
@@ -91,6 +94,9 @@ impl Watched {
 #[async_trait]
 impl Store for Watched {
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
+        if self.slow.load(SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         self.read.fetch_add(1, SeqCst);
         if namespace == "reactor.head" && self.broken.swap(false, SeqCst) {
             return Err(StoreError::Backend("the connection broke".into()));
