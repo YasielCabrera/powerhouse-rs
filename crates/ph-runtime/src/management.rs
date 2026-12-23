@@ -159,6 +159,18 @@ pub struct PackageChange {
     pub info: Installed,
 }
 
+/// TypeScript logs at each start which parts of a package do not load.
+fn name_missing(package: &VerifiedPackage) {
+    for missing in package.missing() {
+        tracing::warn!(
+            "the package {} runs without its {}: {}",
+            package.name,
+            missing.part,
+            missing.reason
+        );
+    }
+}
+
 fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<Sources> {
     let mut sources = Sources::new();
     for source in approved {
@@ -287,6 +299,9 @@ impl PackageManager {
             Ok::<_, anyhow::Error>((allowed, catalog, records, changed))
         })
         .await??;
+        for package in &catalog.packages {
+            name_missing(package);
+        }
         let mut revision = record.revision;
         if changed {
             let mut batch = Commit::default();
@@ -516,6 +531,7 @@ impl PackageManager {
                 Ok::<_, anyhow::Error>(registry)
             })
             .await??;
+            name_missing(package);
             next.packages.push(package.clone());
             next.records.insert(info.name.clone(), info.clone());
         } else {

@@ -3,7 +3,7 @@
 mod registry;
 
 use anyhow::{Context, Result, ensure};
-use registry::{ADMIN, Project, Server, registry};
+use registry::{Project, Server, registry};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -35,16 +35,6 @@ fn config(project: &Project) -> Result<Value> {
     Ok(serde_json::from_slice(&text)?)
 }
 /// Start the server of the project. Its settings do not name a package.
-fn serve(project: &Project) -> Result<Server> {
-    let settings = json!({
-        "server": {"port": 0},
-        "node": {"dataDir": "data", "examples": false},
-        "authorization": {"policy": "ADMIN_ONLY", "admins": [ADMIN]},
-    });
-    project.save("server.json", &settings.to_string())?;
-    Server::open(project, "server.json")
-}
-
 #[tokio::test]
 async fn an_installed_package_is_in_the_server_until_it_is_uninstalled() -> Result<()> {
     let registry = registry()?;
@@ -79,7 +69,7 @@ async fn an_installed_package_is_in_the_server_until_it_is_uninstalled() -> Resu
     assert_eq!(list[0]["approved"], true);
     ensure!(added["digest"].is_string(), "{added}");
 
-    let server = serve(&project)?;
+    let server = Server::open_project(&project)?;
     let created = server.create().await?;
     let text = &created["data"]["Notes"]["createDocument"]["state"]["global"]["text"];
     ensure!(text == "first", "{created}");
@@ -94,7 +84,7 @@ async fn an_installed_package_is_in_the_server_until_it_is_uninstalled() -> Resu
     assert_eq!(config(&project)?["packages"], json!([]));
     assert_eq!(project.catalog()?["packages"], json!([]));
     assert_eq!(done(&project, &["l"])?, json!([]));
-    let server = serve(&project)?;
+    let server = Server::open_project(&project)?;
     let created = server.create().await?;
     ensure!(created["errors"].is_array(), "still there: {created}");
     Ok(())

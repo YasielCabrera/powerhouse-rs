@@ -138,11 +138,13 @@ impl Task<'_> {
             false => {
                 // The import runs inside this folder, so Node finds the modules.
                 let project = stage.path();
-                self.dependencies(&fetched, project, &release, token)
+                let conflicts = self
+                    .dependencies(&fetched, project, &release, token)
                     .await?;
                 self.review(&release, &fetched, Some(project))?;
                 let output = project.join("package");
-                self.build(&fetched, project, &output, &release).await?;
+                self.build(&fetched, project, &output, &release, conflicts)
+                    .await?;
                 output
             }
         };
@@ -238,14 +240,15 @@ impl Task<'_> {
     }
 
     /// Install what the package depends on into a project of its own. npm
-    /// locks the versions, and no lifecycle script of any package runs.
+    /// locks the versions, and no lifecycle script of any package runs. The
+    /// answer says if npm had to accept peers that do not match.
     async fn dependencies(
         &self,
         package: &Path,
         project: &Path,
         release: &Release,
         token: Option<Zeroizing<String>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let sdk = crate::sdk::root(self.source.sdk.as_deref())?;
         let read = |folder: &Path| -> Result<Value> {
             let bytes = fs::read(folder.join("package.json")).context("missing package.json")?;
@@ -259,41 +262,68 @@ impl Task<'_> {
         // Packages of the same scope are usually in the same registry.
         let scope = release.name.split_once('/');
         let scope = scope.map(|(scope, _)| format!("{scope}:registry={}\n", release.registry));
-        let token = token.as_ref().map(|t| (&release.registry, t.as_str()));
+        let secret = token.as_ref().map(|t| t.as_str());
+        let token = secret.map(|t| (&release.registry, t));
         // The file of the project has a higher rank than the one of the user,
         // so npm must also read it here.
         let own = [self.project.join(".npmrc")];
-        let mut npm = npm::command(project, &own, &scope.unwrap_or_default(), token)?;
-        let status = npm
-            // A dependency from Git can choose the program that fetches it.
-            .env("npm_config_allow_git", "none")
-            // The import can install the same files again from here.
-            .env("npm_config_cache", project.join(CACHE))
-            .args([
-                "install",
-                "--ignore-scripts",
-                // The import takes the folders as they are.
-                "--install-strategy=hoisted",
-                // The import needs the lock, also if npm is set to write none.
-                "--save",
-                "--package-lock",
-                "--no-bin-links",
-                "--no-audit",
-                "--no-fund",
-                "--no-update-notifier",
-                "--no-progress",
-                "--loglevel=error",
-            ])
-            .stdout(Stdio::null())
-            .status()
-            .await
-            .context("the command needs npm")?;
-        ensure!(
-            status.success(),
-            "npm could not install the dependencies of {}",
-            release.name
-        );
-        Ok(())
+        let scope = scope.unwrap_or_default();
+        let install = async |lenient: bool| -> Result<Result<(), npm::Failure>> {
+            let mut npm = npm::command(project, &own, &scope, token)?;
+            npm
+                // A dependency from Git can choose the program that fetches it.
+                .env("npm_config_allow_git", "none")
+                // The import can install the same files again from here.
+                .env("npm_config_cache", project.join(CACHE))
+                .args([
+                    "install",
+                    "--ignore-scripts",
+                    // The import takes the folders as they are.
+                    "--install-strategy=hoisted",
+                    // The import needs the lock, also if npm is set to write none.
+                    "--save",
+                    "--package-lock",
+                    "--no-bin-links",
+                    "--no-audit",
+                    "--no-fund",
+                    "--no-update-notifier",
+                    "--no-progress",
+                    "--loglevel=error",
+                ])
+                .args(lenient.then_some("--force"))
+                .stdout(Stdio::null());
+            let output = npm.output().await.context("the command needs npm")?;
+            let text = String::from_utf8_lossy(&output.stderr);
+            Ok(match output.status.success() {
+                true => Ok(()),
+                false => Err(npm::Failure::read(&text, secret)),
+            })
+        };
+        let failed = |failure: npm::Failure| {
+            anyhow::anyhow!(
+                "npm could not install the dependencies of {}: {} {}",
+                release.name,
+                failure.code,
+                failure.text
+            )
+        };
+        match install(false).await? {
+            Ok(()) => Ok(false),
+            // pnpm, which most TypeScript projects use, only warns about this.
+            // In npm --force does the same. It still checks each integrity.
+            Err(conflict) if conflict.peers_conflict() => {
+                // The rest is advice for somebody who runs npm.
+                let text = conflict.text.split("Fix the upstream").next();
+                eprintln!(
+                    "warning: dependencies of {} want different versions of the same package. npm installs them with --force. pnpm also only warns about this:\n{}",
+                    release.name,
+                    text.unwrap_or_default().trim_end()
+                );
+                install(true).await?.map_err(failed)?;
+                Ok(true)
+            }
+            Err(failure) => Err(failed(failure)),
+        }
     }
 
     async fn build(
@@ -302,6 +332,7 @@ impl Task<'_> {
         project: &Path,
         output: &Path,
         release: &Release,
+        peer_conflicts: bool,
     ) -> Result<()> {
         let extra = |kind: &str, exports: &[String]| -> Vec<(String, String)> {
             let exports = exports.iter();
@@ -313,6 +344,7 @@ impl Task<'_> {
             name: release.name.clone(),
             project: project.to_owned(),
             cache: project.join(CACHE),
+            peer_conflicts,
             recipe: self.source.recipe.clone(),
             sdk: self.source.sdk.clone(),
             exports: [
@@ -371,6 +403,12 @@ impl Task<'_> {
                 "restart the server or call reloadPackages as an administrator. Then call installPackage"
             }
         };
+        for missing in package.missing() {
+            eprintln!(
+                "warning: {} is approved without its {}: {}",
+                release.name, missing.part, missing.reason
+            );
+        }
         Ok(json!({
             "name": release.name,
             "version": release.version,
@@ -380,6 +418,7 @@ impl Task<'_> {
             "manifest": entry.manifest,
             "models": package.models().map(|m| json!({"id":m.id,"version":m.version})).collect::<Vec<_>>(),
             "extensions": package.extensions.iter().map(|e| json!({"kind":e.kind,"export":e.export})).collect::<Vec<_>>(),
+            "missing": package.missing(),
             "approvedIn": list.file,
             "atStart": at_start,
             "next": next,

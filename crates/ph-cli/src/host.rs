@@ -338,7 +338,7 @@ fn export_host(name: &str, project: &Path, source: Option<&Path>) -> Result<Expo
         .args([
             "--input-type=module",
             "--eval",
-            include_str!("../js/host.mjs"),
+            const { ph_model_js::inline_script(include_str!("../js/host.mjs")) },
             "--",
         ])
         .arg(entry.unwrap_or_default())

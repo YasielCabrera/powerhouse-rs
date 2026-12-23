@@ -235,6 +235,16 @@ impl Server {
         fs::write(&file, settings.to_string())?;
         Self::open(project, "server.json")
     }
+    /// The server that loads the packages of the project at its start.
+    pub fn open_project(project: &Project) -> Result<Self> {
+        let settings = json!({
+            "server": {"port": 0},
+            "node": {"dataDir": "data", "examples": false},
+            "authorization": {"policy": "ADMIN_ONLY", "admins": [ADMIN]},
+        });
+        project.save("server.json", &settings.to_string())?;
+        Self::open(project, "server.json")
+    }
     pub fn open(project: &Project, settings: &str) -> Result<Self> {
         let key = AppKey::generate();
         let claims = Claims {

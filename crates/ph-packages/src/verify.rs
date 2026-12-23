@@ -69,6 +69,11 @@ impl VerifiedPackage {
         &self.manifest.models
     }
 
+    /// The parts that the installation left out, because they cannot load.
+    pub fn missing(&self) -> &[crate::MissingPart] {
+        &self.manifest.missing
+    }
+
     pub fn requires(&self) -> &[ModelPin] {
         &self.manifest.requires
     }

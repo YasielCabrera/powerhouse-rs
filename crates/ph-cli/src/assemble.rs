@@ -3,7 +3,7 @@
 //! ancestry. Standalone builds use the local npm cache with scripts disabled.
 use anyhow::{Context, Result, ensure};
 use ph_model_js::NodeOptions;
-use ph_packages::{Artifact, Binding, ExtensionEntry, ModelPin, PackageManifest};
+use ph_packages::{Artifact, Binding, ExtensionEntry, MissingPart, ModelPin, PackageManifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -14,6 +14,19 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
+
+/// One module of several files. It uses the constant `request`.
+const IMPORT: &str = concat!(
+    include_str!("../js/import.mjs"),
+    "\n",
+    include_str!("../js/web.mjs"),
+    "\n",
+    include_str!("../js/discovery.mjs"),
+    "\n",
+    include_str!("../js/offline.mjs"),
+    "\n",
+    include_str!("../../ph-extensions/federation.mjs")
+);
 
 #[derive(clap::Args, Default)]
 pub struct Options {
@@ -87,6 +100,12 @@ pub struct Options {
     /// build. The build can take the modules of that project.
     #[arg(skip)]
     npm_cache: Option<PathBuf>,
+    /// Leave out a part that cannot load, and name it.
+    #[arg(skip)]
+    partial: bool,
+    /// The runtime dependency project has peers in versions that do not match.
+    #[arg(skip)]
+    peer_conflicts: bool,
 }
 /// A package from a registry, with its dependencies in an npm project.
 pub struct Published {
@@ -95,6 +114,7 @@ pub struct Published {
     pub name: String,
     pub project: PathBuf,
     pub cache: PathBuf,
+    pub peer_conflicts: bool,
     pub recipe: Option<PathBuf>,
     pub sdk: Option<PathBuf>,
     /// Exports that the package does not list itself, with their kind.
@@ -131,6 +151,7 @@ struct Output {
     models: Vec<Built>,
     extensions: Vec<ExtensionEntry>,
     external: Vec<String>,
+    missing: Vec<MissingPart>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +181,8 @@ impl Options {
             node_project: Some(from.project),
             server: true,
             npm_cache: Some(from.cache),
+            partial: true,
+            peer_conflicts: from.peer_conflicts,
             ..Default::default()
         }
     }
@@ -234,7 +257,8 @@ impl Options {
         let request = json!({"source":self.source,"dir":dir,"sdk":root,"name":self.name,"recipe":recipe,"discover":self.discover,
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),
                 "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development,
-                "takeModules":self.npm_cache.is_some()});
+                "takeModules":self.npm_cache.is_some(),
+                "partial":self.partial,"peerConflicts":self.peer_conflicts});
         let npm_cache = match &self.npm_cache {
             None if self.standalone => crate::npm::cache(dir).await,
             chosen => chosen.clone(),
@@ -261,30 +285,19 @@ impl Options {
             .envs(crate::npm::PLAIN_WRITES)
             .envs(npm_cache.iter().map(|path| ("npm_config_cache", path)))
             .args(self.development.then_some("--enable-source-maps"))
-            .args([
-                "--experimental-import-meta-resolve",
-                "--input-type=module",
-                "--eval",
-                concat!(
-                    include_str!("../js/import.mjs"),
-                    "\n",
-                    include_str!("../js/web.mjs"),
-                    "\n",
-                    include_str!("../js/discovery.mjs"),
-                    "\n",
-                    include_str!("../js/offline.mjs"),
-                    "\n",
-                    include_str!("../../ph-extensions/federation.mjs")
-                ),
-            ])
+            .args(["--experimental-import-meta-resolve", "--input-type=module"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
         let mut stdin = child.stdin.take().context("missing node input pipe")?;
-        let bytes = serde_json::to_vec(&request)?;
+        // A Windows command line cannot hold this script. Node resolves imports
+        // in a module from stdin as in one from --eval. The first line has the
+        // request, so the lines of the script keep their numbers.
+        let request = serde_json::to_string(&request.to_string())?;
+        let script = format!("const request = JSON.parse({request}); {IMPORT}");
         let status = tokio::time::timeout(Duration::from_secs(720), async {
-            stdin.write_all(&bytes).await?;
+            stdin.write_all(script.as_bytes()).await?;
             drop(stdin);
             child.wait().await
         })
@@ -367,6 +380,7 @@ impl Options {
             );
         }
         manifest.extensions = built.extensions;
+        manifest.missing = built.missing;
         let mut bytes = serde_json::to_vec_pretty(&manifest)?;
         bytes.push(b'\n');
         let file = "powerhouse.json";
@@ -392,7 +406,7 @@ impl Options {
         Ok(
             json!({"manifest":path,"name":manifest.name,"version":built.version,"digest":digest,
              "models":approved.models().collect::<Vec<_>>(),"extensions":manifest.extensions,"external":built.external,
-             "nodeTree":manifest.node_tree}),
+             "nodeTree":manifest.node_tree,"missing":manifest.missing}),
         )
     }
 }

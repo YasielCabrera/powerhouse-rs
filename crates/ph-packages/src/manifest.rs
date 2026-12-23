@@ -67,6 +67,15 @@ pub struct ExtensionEntry {
     pub options: Value,
 }
 
+/// A part of a published package that its manifest leaves out.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingPart {
+    /// For example `processors` or `piece @team/mail`.
+    pub part: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PackageManifest {
@@ -84,6 +93,9 @@ pub struct PackageManifest {
     pub models: Vec<Binding>,
     #[serde(default)]
     pub extensions: Vec<ExtensionEntry>,
+    /// What the published package also has, and this host could not load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<MissingPart>,
 }
 
 impl PackageManifest {
@@ -97,6 +109,7 @@ impl PackageManifest {
             requires: vec![],
             models: vec![],
             extensions: vec![],
+            missing: vec![],
         }
     }
 }
