@@ -14,3 +14,11 @@ ph-attachment-core = { path = "../ph-attachment-core" }
 ph-store = { path = "../ph-store" }
 ph-sync = { path = "../ph-sync" }
 ph-sdk = { path = "../ph-sdk" }
+
+[dev-dependencies]
+ph-api = { path = "../ph-api" }
+ph-attachments = { path = "../ph-attachments" }
+ph-examples = { path = "../ph-examples" }
+ph-identity = { path = "../ph-identity" }
+ph-sync-graphql = { path = "../ph-sync-graphql" }
+tokio.workspace = true

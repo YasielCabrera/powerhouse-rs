@@ -5516,12 +5516,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "ph-api",
  "ph-attachment-core",
+ "ph-attachments",
+ "ph-examples",
+ "ph-identity",
  "ph-sdk",
  "ph-store",
  "ph-sync",
+ "ph-sync-graphql",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5910,6 +5916,7 @@ name = "ph-inspector"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "ph-drive",
  "ph-examples",
  "ph-sdk",
@@ -6473,6 +6480,7 @@ dependencies = [
  "futures",
  "http 1.6.0",
  "js-sys",
+ "ph-api",
  "ph-examples",
  "ph-sdk",
  "ph-store-sqlite",
