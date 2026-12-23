@@ -47,7 +47,7 @@ const converted = (filter) => ({
   variables: { filter },
 });
 
-/** A difference that docs/qualification.md lists, with both results. */
+/** A difference that docs/differences.md lists, with both results. */
 const differs = (query, rust, typescript) => ({
   ...query,
   differs: { rust, typescript },
@@ -286,7 +286,7 @@ function check(title, inputs, queries) {
   check("a cleared source with its paths", cleared(true), [PATHS, both]);
 }
 
-// The other differences that docs/qualification.md lists.
+// The other differences that docs/differences.md lists.
 {
   const until = (end, dimensions) =>
     series({

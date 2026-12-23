@@ -2,19 +2,20 @@
 
 You can move one part at a time, because Rust and TypeScript peers synchronize the same documents. **Make a backup first, and try each step with a copy of your data.**
 
-This port follows Powerhouse `6.3.0-dev.30`. It only opens structured, code-first documents. [Boundaries to preserve](qualification.md#boundaries-to-preserve) lists what differs.
+This port follows Powerhouse `6.3.0-dev.30`. It only opens structured, code-first documents. [Differences from TypeScript](differences.md) lists what differs, with its effect and what to do. Read the areas that you use before you start.
 
 ## What stays the same
 
 - Documents keep their IDs, operations, timestamps, hashes and signatures.
 - Clients use the same GraphQL API and sync protocol.
-- Most variables and `powerhouse.config.json` keep their names. A server logs a warning for each one [without an effect](settings.md#typescript-variables-without-an-effect).
+- Most variables and `powerhouse.config.json` keep their names. A server logs a warning for each variable [without an effect](settings.md#typescript-variables-without-an-effect).
 - A TypeScript package can run in a Rust server. Its code does not change.
 
 ## What does not move by itself
 
 - **The store.** Both servers read the same variables for the database but use different formats. The Rust server refuses a TypeScript store, and changes nothing in it.
 - **The key of the server.** A Rust server makes its own key. Policies that name the earlier key do not apply to it.
+- **Models of the earlier format.** A package with only such models does not load. [Convert it](packages.md#convert-models-of-the-earlier-format) with the TypeScript CLI first.
 - **Packages.** A Rust server never downloads code. Approve each package [with one command](packages.md#add-a-published-package-to-a-server).
 
 ## The command line

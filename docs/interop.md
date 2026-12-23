@@ -1,5 +1,7 @@
 # Code-first interop findings
 
+This page has the findings of the [original proof](proof.md), which syncs one document, and a few later results. Its sections about the proof do not describe the Reactor, the server and the clients in `crates/`. For those, read [compatibility and verification](qualification.md) and the [differences from TypeScript](differences.md).
+
 ## Decision
 
 **Proceed with Rust projects. Keep the TypeScript reactor as the reference implementation and collection host for now.** For a new shared model, write the transition once in Rust and compile it for native and Wasm targets. For an existing code-first TypeScript model, start with the Node host. Ship a QuickJS bundle when that model and its dependencies work with the smaller runtime.
@@ -45,11 +47,11 @@ The bridge assumes a deterministic state transition. It creates a per-model temp
 
 ### Unusual reducer results
 
-The Reactor's JavaScript hosts store what a TypeScript Reactor stores when a reducer throws, returns `undefined` or `NaN`, or leaves its state schema. Neither runtime checks the resulting state of a JavaScript model against its schema, for new writes or for replay. Models written in Rust keep that check. The [reducer cases](../interop/reducer-cases.json) hold the rows of a real TypeScript Reactor, and the [comparison](../interop/reducer-cases.mjs) imports its archive and repeats the writes on a Rust server. The Node, QuickJS and browser hosts run the same cases. [Known differences](qualification.md#boundaries-to-preserve) lists what stays different.
+The Reactor's JavaScript hosts store what a TypeScript Reactor stores when a reducer throws, returns `undefined` or `NaN`, or leaves its state schema. Neither runtime checks the resulting state of a JavaScript model against its schema, for new writes or for replay. Models written in Rust keep that check. The [reducer cases](../interop/reducer-cases.json) hold the rows of a real TypeScript Reactor, and the [comparison](../interop/reducer-cases.mjs) imports its archive and repeats the writes on a Rust server. The Node, QuickJS and browser hosts run the same cases. [Differences from TypeScript](differences.md#documents) lists what stays different.
 
 ## Designs of document models
 
-Vetra stores the design of a document model in a document of the type `powerhouse/document-model`. Rust does not support this type, because it describes models in the older stored format and only [code-first models](qualification.md#boundaries-to-preserve) are in scope. Edit these documents in TypeScript.
+Vetra stores the design of a document model in a document of the type `powerhouse/document-model`. Rust does not support this type, because it describes models in the older stored format and only [code-first models](differences.md#documents) are in scope. Edit these documents in TypeScript.
 
 - **Sync:** the other documents of the drive synchronize in both directions. The design waits as a `MODEL_UNAVAILABLE` dead letter of the channel, which names the document and its type. [A test](../interop/design-documents.mjs) covers this with a TypeScript server.
 - **Import:** `import-server` and `import-desktop` skip the design and name it in `skipped`. The other documents of the drive move.

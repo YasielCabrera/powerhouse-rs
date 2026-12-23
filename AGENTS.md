@@ -11,7 +11,7 @@ The upstream repository is the reference. This one reimplements its observable b
 
 1. **Read upstream before you change ported behavior.** Get the source as shown below and find the matching file in the table. Your memory of Powerhouse may describe another version.
 2. **Match what a peer or client can observe:** wire format, canonical bytes, hashes, signatures, operation order, GraphQL schema, errors and permissions. Database layout, scheduling, crate structure and trait names are local choices, so write idiomatic Rust there.
-3. **Treat a difference from upstream as a bug in this port** until upstream source or a test shows that it is intentional. [Boundaries to preserve](docs/qualification.md#boundaries-to-preserve) lists the known limits.
+3. **Treat a difference from upstream as a bug in this port** until upstream source or a test shows that it is intentional. [Differences from TypeScript](docs/differences.md) lists the known ones. Change its row in the same commit when you add or remove a difference.
 4. **Never change an expected value to make a test pass.** Files in `contracts/` are shared evidence that other ports use, and released cases are immutable. If a released case itself disagrees with the pinned upstream, stop and report it. See [contracts/README.md](contracts/README.md).
 5. **Keep the upstream checkout read-only.** All changes and generated files belong in this repository.
 6. **Do not move the pinned version as a side effect.** It appears in `package.json`, `contracts/catalog.json`, Rust source, tests and docs. An upgrade is its own task.

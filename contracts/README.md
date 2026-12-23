@@ -92,7 +92,7 @@ node contracts/operations.mjs --selftest
 node contracts/operations.mjs
 ```
 
-The default drivers are [Rust](../crates/ph-conformance/examples/operations_driver.rs) and [TypeScript](../interop/operations-driver.mjs). The Rust driver runs `lab/reducers` in its Node host, because a reducer in Rust cannot throw a value, and because the result of a Rust model must fit its schema.
+The default drivers are [Rust](../crates/ph-conformance/examples/operations_driver.rs) and [TypeScript](../interop/operations-driver.mjs). The Rust driver runs `lab/reducers` in its Node host, because a reducer in Rust cannot throw a value, and because [the result of a Rust model must fit its schema](../docs/differences.md#documents).
 
 ## Add a case
 

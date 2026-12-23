@@ -508,11 +508,11 @@ The server does not start when a setting is not in the first column or has the w
 
 - **The worker** reads the same settings when it starts. It uses `connect.renown.switchboardUrl` as the authority for accounts, which must then be an HTTPS address without a query, and it [permits the servers that they name](#permit-other-servers) when `worker.mjs` has no `allowRemote` policy. The peers that receive the token of an account are always the ones in `rustRenown`. A changed setting reaches the worker after all tabs of the site are closed or reloaded.
 - **Offline**, a tab sees the settings that it last loaded from the server. The service worker stores them when it installs and with each later visit.
-- `ph-rs host start` accepts the environment variable. A desktop app has no such settings.
+- `ph-rs run` accepts the environment variable for a host. A desktop app has no such settings.
 
 ## Limit what the pages can load
 
-Each page of a site has a `Content-Security-Policy` header. It is on by default, also in a desktop window and with `ph-rs host start`:
+Each page of a site has a `Content-Security-Policy` header. It is on by default, also in a desktop window and for a host that `ph-rs run` starts:
 
 | Rule | Why |
 | --- | --- |

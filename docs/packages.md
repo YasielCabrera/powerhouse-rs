@@ -122,6 +122,20 @@ The importer accepts a source file, directory or installed npm name. For example
 
 By default the bundler compiles local imports and reports external dependencies. Keep the output under a project that can resolve those dependencies at runtime. Preserve the package manager lockfile and the actual installed dependency tree. The default manifest covers listed artifacts. An unlisted dependency is outside that digest. Review and deploy the complete tree read-only.
 
+### Convert models of the earlier format
+
+This port loads only code-first models, which a package makes with `defineDocumentModel`. A package that has only models of the earlier format, with generated code and a JSON file for each model, does not load. The import then stops with `Package has no code-first document-model exports`.
+
+Convert such a package with the TypeScript CLI in its own project, and import the result:
+
+```sh
+ph migrate --document-models
+```
+
+The command keeps the definition, the reducers and the exported names of each model. It names each model that it cannot convert, for example one that was written by hand. Without the source of a package, ask its author for a converted version.
+
+Documents that exist keep their protocol. If they have an earlier one, [copy them](operations.md#copy-documents-of-an-earlier-protocol) too.
+
 ## Move a package to another machine
 
 Use `--standalone` to build a directory that includes the npm dependencies needed by the approved model and server extensions. Start with a reviewed `package.json` and `package-lock.json` and populate the local npm cache with `npm ci --ignore-scripts` in that project. Run from the SDK checkout for this example.
