@@ -1,5 +1,6 @@
 //! Administrative actions on a single durable channel. A repair never changes
 //! the channel owner.
+use crate::quarantine::Rejection;
 use crate::{ChannelInfo, Manifest, Role, SyncManager};
 use anyhow::{Context, Result, bail, ensure};
 use ph_store::Commit;
@@ -40,7 +41,8 @@ impl SyncManager {
                 let letter = letter.context("DeadLetterNotFound")?.clone();
                 let document = letter.document_id.as_str();
                 let retry = matches!(action, Repair::Retry(_));
-                if ch.rejected.get(document).is_some_and(|r| r.job == job) {
+                let refused = |r: &Rejection| r.job == job && !r.reported;
+                if ch.rejected.get(document).is_some_and(refused) {
                     ch.offer_document(document);
                 } else if ch.quarantined.get(document).is_some_and(|q| q.job == job) {
                     if !retry {

@@ -48,6 +48,11 @@ pub(crate) struct Rejection {
     pub open: bool,
     attempts: u32,
     next_attempt: i64,
+    /// The peer keeps the document stopped until somebody repairs it there. A
+    /// TypeScript peer parks everything that arrives for it meanwhile, and then
+    /// confirms no later operation of the channel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reported: bool,
 }
 
 /// The rows of a document that failed, and why.
@@ -77,6 +82,8 @@ pub(crate) fn classify(message: &str) -> &'static str {
         UNSUPPORTED
     } else if message.contains("InvalidSignatureError") {
         SIGNATURE
+    } else if message.contains("ExcessiveReshuffleError") {
+        "EXCESSIVE_SHUFFLE"
     } else if message.contains("Forbidden") {
         "FORBIDDEN"
     } else {
@@ -90,6 +97,23 @@ fn repairable(kind: &str) -> bool {
         kind,
         "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | UNSUPPORTED
     )
+}
+/// Whether the peer holds back everything for this document until somebody
+/// repairs it there. A TypeScript server does, unless later traffic can repair
+/// the failure, and it writes the error in this form. A Rust server takes later
+/// operations and keeps them in order, so they can still be sent.
+fn stops_at_peer(letter: &DeadLetter) -> bool {
+    letter.error.starts_with("ChannelError[")
+        && !matches!(
+            letter.error_type.as_str(),
+            "AUTH_TIMESTAMP_NOT_MONOTONIC"
+                | "UNSUPPORTED_PROTOCOL"
+                | "PEER_PROTOCOL_UNSUPPORTED"
+                | "DOCUMENT_PURGED"
+                | "PURGE_PRECONDITION"
+                | "MARKER_REFUSED"
+                | "MISSING_OPERATIONS"
+        )
 }
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
@@ -405,7 +429,32 @@ impl SyncManager {
         rows: &[Row],
         error: &anyhow::Error,
     ) -> Result<()> {
-        let letter = letter(rows, error)?;
+        self.reject_letter(ch, letter(rows, error)?, false).await
+    }
+    /// The peer stopped these documents. Stop them here too, as a TypeScript
+    /// client does. Returns whether one of them has operations that the peer
+    /// has not confirmed, because it never will.
+    pub(crate) async fn reject_reported(
+        &self,
+        ch: &mut Channel,
+        reported: &[DeadLetter],
+    ) -> Result<bool> {
+        let mut unconfirmed = false;
+        for letter in reported {
+            let id = &letter.document_id;
+            if stops_at_peer(letter) && !ch.is_rejected(id) {
+                unconfirmed |= ch.outbox.iter().any(|p| p.sent && !p.marker && p.id == *id);
+                self.reject_letter(ch, letter.clone(), true).await?;
+            }
+        }
+        Ok(unconfirmed)
+    }
+    async fn reject_letter(
+        &self,
+        ch: &mut Channel,
+        letter: DeadLetter,
+        reported: bool,
+    ) -> Result<()> {
         tracing::error!(
             channel = ch.name,
             document = letter.document_id,
@@ -426,11 +475,14 @@ impl SyncManager {
             open: false,
             attempts,
             next_attempt: parse_millis(&timestamp())? + seconds * 1000,
+            reported,
         };
         if let Some(previous) = previous {
             ch.dead_letters
                 .retain(|d| d.document_id != id || d.job_id != previous.job);
         }
+        ch.dead_letters
+            .retain(|d| d.document_id != id || d.job_id != letter.job_id);
         ch.rejected.insert(id, rejection);
         ch.add_letter(letter);
         self.save(ch, Commit::default()).await
@@ -446,15 +498,25 @@ impl Channel {
     }
     /// Try all documents that the peer refused once more.
     pub(crate) fn offer_again(&mut self) {
-        self.offer(|_| true);
+        self.offer(|r| !r.reported);
         for rejection in self.rejected.values_mut() {
             rejection.attempts = 0;
         }
     }
     pub(crate) fn offer_due(&mut self) -> Result<()> {
         let now = parse_millis(&timestamp())?;
-        self.offer(|r| r.next_attempt <= now);
+        self.offer(|r| !r.reported && r.next_attempt <= now);
         Ok(())
+    }
+    /// The next exchange sends a document again that the peer does not report
+    /// any more.
+    pub(crate) fn note_reports(&mut self, reported: &[DeadLetter]) {
+        for (id, rejection) in &mut self.rejected {
+            if rejection.reported && !reported.iter().any(|d| d.document_id == *id) {
+                rejection.reported = false;
+                rejection.next_attempt = 0;
+            }
+        }
     }
     fn offer(&mut self, due: impl Fn(&Rejection) -> bool) {
         let mut offered = vec![];

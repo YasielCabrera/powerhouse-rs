@@ -12,7 +12,7 @@ use ph_wire::Fault;
 use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, Row, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) const DISPATCH: &str = "reactor.dispatch";
 
@@ -178,6 +178,28 @@ impl Reactor {
                 .put(ACCOUNTS, &slot, json!(accounts));
         }
         Ok(())
+    }
+    /// The operations that first arrived from this peer.
+    async fn rows_from(&self, key: &DocumentKey, peer: &str) -> Result<HashSet<String>> {
+        let (mut first, mut found) = (HashSet::new(), HashSet::new());
+        let mut after = 0;
+        loop {
+            let store = self.store();
+            let rows = store
+                .document(&key.document_id, &key.branch, after, 1024)
+                .await?;
+            let done = rows.len() < 1024;
+            for event in rows {
+                after = event.ordinal;
+                let from_peer = event.source_peer.as_deref() == Some(peer);
+                if first.insert(event.operation_id.clone()) && from_peer {
+                    found.insert(event.operation_id);
+                }
+            }
+            if done {
+                return Ok(found);
+            }
+        }
     }
     async fn read_log(&self, key: &DocumentKey, ordinal: u64) -> Result<Log> {
         self.verify_profile().await?;
@@ -429,7 +451,20 @@ impl Reactor {
             Some(_) => history.without_repeats(key, actions),
             None => actions.to_vec(),
         };
-        let delta = history.plan(key, incoming, self.config().max_rewind)?;
+        let limit = self.config().max_rewind;
+        let delta = match (
+            history.plan(key, incoming.clone(), limit),
+            &input.source_peer,
+        ) {
+            // The peer put its edit before the operations that it sent earlier.
+            // A new replica and an import must get that order as well, so only
+            // the other operations count.
+            (Err(error), Some(peer)) if Fault::EXCESSIVE_RESHUFFLE.caused(&error) => {
+                let shared = self.rows_from(key, peer).await?;
+                history.plan_after(key, incoming, limit, &shared)?
+            }
+            (delta, _) => delta?,
+        };
         // Local commands carry a precondition. Accepted peer history carries
         // an immutable replay boundary which may precede our latest edits.
         if input.source_peer.is_none() {

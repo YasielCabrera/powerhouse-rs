@@ -256,13 +256,11 @@ impl Reactor {
             );
             let (key, mode) = if let Some(load) = &import {
                 let document_type = load.types.get(&key).context("missing import type")?.clone();
-                (
-                    key,
-                    Admission::Peer {
-                        channel: load.channel.clone(),
-                        document_type,
-                    },
-                )
+                let peer = Admission::Peer {
+                    channel: load.channel.clone(),
+                    document_type,
+                };
+                (key, peer)
             } else {
                 (
                     self.resolve(&key).await?,
