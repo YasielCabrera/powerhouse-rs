@@ -619,6 +619,8 @@ impl Refusal {
         let is = |kind: Fault| kind.name() == fault.name();
         let (code, default) = if is(Fault::DOCUMENT_NOT_FOUND) {
             ("NOT_FOUND", "Document not found")
+        } else if is(Fault::REMOTE_NOT_FOUND) {
+            ("NOT_FOUND", "Remote not found")
         } else if is(Fault::REDUCER) {
             ("OPERATION_REJECTED", "Operation rejected")
         } else if is(Fault::ACTION_DENIED) || is(Fault::FORBIDDEN) {

@@ -967,6 +967,16 @@ The inspector does not show a failed transfer of an attachment. Look at the task
 
 The server replaces passwords, tokens, the query of a URL and the values that a parser or a reducer refused with `…`. It recognizes them by their usual forms. A package that puts a secret into the text of its own error can still expose it. A reason has at most about 500 characters.
 
+### View a server in Reactor Monitor
+
+The Reactor Monitor of TypeScript can view a remote Rust server through this inspector. Only this use is in scope. The parts of the monitor that start and configure servers do not work with Rust: the host builder, the routing panel and managed servers.
+
+The answers have the fields of TypeScript, with these differences:
+
+- `drives` lists documents of the types `powerhouse/reactor-drive` and `powerhouse/document-drive`. TypeScript lists only the second type.
+- `unreadableNodeCount` counts the damaged nodes in the state of a `powerhouse/document-drive`. It is always 0 for a `powerhouse/reactor-drive`, which has no such list.
+- An unknown name in `remote` returns the code `NOT_FOUND`. TypeScript returns `INTERNAL_SERVER_ERROR`.
+
 ### An erasure that does not finish
 
 Each document of an erasure request moves on its own. When a step fails, the reason is in `lastError` of that document and in the log, and the other documents and requests continue.

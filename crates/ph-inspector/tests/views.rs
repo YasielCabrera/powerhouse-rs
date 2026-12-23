@@ -70,7 +70,8 @@ async fn a_synchronized_drive_is_connected_and_complete() -> Result<()> {
     assert_eq!(ph_inspector::select(&[channel], NAME)?.name, NAME);
 
     client.create_named(system_models::DRIVE, "Second").await?;
-    let drives = client.read().find(&ph_inspector::drive_filter()).await?;
+    let [filter, _] = ph_inspector::drive_filters();
+    let drives = client.read().find(&filter).await?;
     let first = ph_inspector::drives(drives.clone(), &Value::Null, &json!(1))?;
     let rest = ph_inspector::drives(drives, &first["nextCursor"], &json!(1))?;
     assert_eq!(rest["nextCursor"], Value::Null);
@@ -153,8 +154,49 @@ async fn failures_name_the_remote_the_document_and_the_reason() -> Result<()> {
         ph_inspector::select(&both, &both[1].storage_key())?.role,
         Role::Request
     );
-    assert!(ph_inspector::select(&both, "other").is_err());
+    let refused = ph_inspector::select(&both, "other").unwrap_err();
+    assert_eq!(code(&refused), "RemoteNotFoundError");
     let refused = ph_inspector::page(vec![], &Value::Null, &json!(0)).unwrap_err();
     assert_eq!(code(&refused), "BAD_USER_INPUT");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_document_drive_counts_what_it_cannot_read() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    registry.register(system_models::document_drive::model()?)?;
+    let client: Client = Reactor::memory(registry)?.into();
+    let kind = system_models::document_drive::ID;
+    let key = client.create_named(kind, "Old").await?.key();
+    let mut drive = client.read().require(&key).await?;
+    drive.state["global"]["nodes"] = json!([
+        {"id":"plan","kind":"file","documentType":ph_examples::SPRINT},
+        {"id":"lost","kind":"file","documentType":"acme/unknown"},
+        {"id":"untyped","kind":"file"},
+        {"id":"folder","kind":"folder","name":"Archive"},
+        {"id":"link","kind":"shortcut"},
+        {"id":"half"},
+        null,
+    ]);
+    let page = ph_inspector::drives(vec![drive.clone()], &Value::Null, &Value::Null)?;
+    let row = &page["results"][0];
+    assert_eq!(row["driveId"], key.document_id);
+    assert_eq!(row["documentType"], kind);
+    let counts = [
+        "nodeCount",
+        "fileCount",
+        "folderCount",
+        "otherNodeCount",
+        "unreadableNodeCount",
+    ];
+    assert_eq!(counts.map(|name| row[name].as_u64().unwrap()), [7, 3, 1, 1, 2]);
+
+    let none = async |_| Ok(None);
+    let registry = client.reactor().registry();
+    let report = ph_inspector::integrity(&drive, &registry, none).await?;
+    assert_eq!(report["checkedNodeCount"], 3);
+    assert_eq!(report["missingDocuments"].as_array().unwrap().len(), 3);
+    let unsupported = json!([{"id":"lost","documentType":"acme/unknown"}]);
+    assert_eq!(report["unsupportedTypes"], unsupported);
     Ok(())
 }

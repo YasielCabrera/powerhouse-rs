@@ -16,11 +16,13 @@ impl Service {
         Ok(match method {
             "registry.listDocumentModels" => report::models(&r.registry()),
             "registry.loadsModelsOnDemand" => json!(false),
-            "drives.list" => report::drives(
-                view.find(&report::drive_filter()).await?,
-                &args[0],
-                &args[1],
-            )?,
+            "drives.list" => {
+                let mut drives = vec![];
+                for filter in report::drive_filters() {
+                    drives.extend(view.find(&filter).await?);
+                }
+                report::drives(drives, &args[0], &args[1])?
+            }
             "drives.checkIntegrity" => {
                 let drive = view.require(&key()?).await?;
                 report::integrity(&drive, &r.registry(), |k| {

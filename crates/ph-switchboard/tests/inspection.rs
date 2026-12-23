@@ -304,3 +304,72 @@ async fn online_maintenance_obeys_auth_cancellation_priority_and_retention() -> 
     assert_eq!(r.verify_projections().await?, 2);
     sb.stop().await
 }
+
+/// What Reactor Monitor reads from a server that it does not host.
+#[tokio::test]
+async fn both_kinds_of_drives_are_listed_and_an_unknown_remote_is_not_found() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.examples = true;
+    config.node.document_drive = true;
+    config.node.data_dir = temp.path().into();
+    config.server.port = 0;
+    config.server.inspection_admin = true;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    let address = "0x0000000000000000000000000000000000001234";
+    config.authorization.admins = vec![address.into()];
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: address.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    let bearer = key.bearer(address, "eip155", 1, now(), 3600, None)?;
+    config.node.credentials()?.grant(&claims, None)?;
+    let sb = Switchboard::start(config).await?;
+    let g = Graph {
+        url: sb.url(),
+        bearer,
+    };
+    let client = &sb.app.runtime.client;
+    let new = client
+        .create_named("powerhouse/reactor-drive", "New")
+        .await?;
+    let kind = "powerhouse/document-drive";
+    let mut draft = client.new_document(kind, None, Default::default())?;
+    draft["state"]["global"]["nodes"] =
+        json!([{"id":"folder","name":"Archive","kind":"folder","parentFolder":null}]);
+    let old = client
+        .create_document(&draft)
+        .await?
+        .document()
+        .await?
+        .key();
+    let listed = g
+        .query("{inspection{drives{results{driveId documentType nodeCount folderCount unreadableNodeCount}}}}")
+        .await?;
+    let mut found = listed["inspection"]["drives"]["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    found.sort_by_key(|row| row["documentType"] == kind);
+    assert_eq!(
+        json!(found),
+        json!([
+            {"driveId":new.header.id,"documentType":"powerhouse/reactor-drive",
+             "nodeCount":0,"folderCount":0,"unreadableNodeCount":0},
+            {"driveId":old.document_id,"documentType":kind,
+             "nodeCount":1,"folderCount":1,"unreadableNodeCount":0},
+        ])
+    );
+    let unknown = r#"{inspection{remote(remoteName:"nobody"){remoteName}}}"#;
+    let answer = g.send("", unknown, true).await?;
+    assert_eq!(
+        answer["errors"][0]["extensions"]["code"], "NOT_FOUND",
+        "{answer}"
+    );
+    assert_eq!(answer["errors"][0]["message"], "Remote not found: nobody");
+    sb.stop().await
+}
