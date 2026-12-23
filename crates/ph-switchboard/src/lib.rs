@@ -835,6 +835,7 @@ impl Installation {
         }
         let site = if let Some(site) = config.server.site() {
             let bundle = tokio::task::spawn_blocking(move || site.open()).await??;
+            let bundle = bundle.with_drives(&runtime.drives.ids)?;
             if let Some(catalog) = &bundle.models {
                 if let Some(browser) = &catalog.replay_fingerprint {
                     let server = reactor.config().replay.fingerprint();

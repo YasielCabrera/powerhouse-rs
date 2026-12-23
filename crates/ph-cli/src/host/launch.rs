@@ -310,7 +310,7 @@ impl Run {
                     ..Default::default()
                 };
                 connect.environment(&ph_switchboard::dotenv::variable)?;
-                Some(connect.open()?)
+                Some(connect.open()?.with_drives(&Default::default())?)
             }
             _ => None,
         };

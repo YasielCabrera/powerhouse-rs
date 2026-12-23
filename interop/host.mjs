@@ -180,6 +180,51 @@ try {
   console.log(
     "PASS five original host exports, native projections and the TypeScript Connect runtime schema",
   );
+  // A drive id exists only after the start, and an escape is a plain value.
+  const desktop = get(fixture("desktop"));
+  const [client, other] = ["connect", "switchboard"].map((kind) =>
+    Object.keys(desktop.host.children).find((key) =>
+      desktop.members[desktop.host.children[key].host].runner.module.endsWith(
+        "/runners/" + kind,
+      ),
+    ),
+  );
+  const { host: producer } = desktop.host.children[other];
+  desktop.host.children[client].config = {
+    branding: { appName: { $$: "${projectRoot}" }, icon: { $$: "${origin}" } },
+    drives: {
+      defaultDrives: ["powerhouse", "workflows"].map((slug) => ({
+        url: {
+          $concat: [
+            "${origin}/d/",
+            { $output: { host: producer, path: ["drives", slug, "id"] } },
+          ],
+        },
+      })),
+    },
+  };
+  const file = put("escapes.json", desktop);
+  const inspected = ph("host", "inspect", file, "--project-root", root).connect;
+  connectRuntimeConfigSchema.parse(inspected.connect);
+  assert.deepEqual(inspected.connect.branding, {
+    appName: "${projectRoot}",
+    icon: "${origin}",
+  });
+  const site = join(root, "site");
+  mkdirSync(site);
+  writeFileSync(join(site, "index.html"), "<!doctype html><title>Team</title>");
+  put("site/powerhouse.config.json", inspected);
+  const zip = join(root, "site.zip");
+  ph("connect", "pack", site, "-o", zip);
+  const checked = ph(
+    ...["--memory", "run", file, "--check", "--connect", zip],
+    ...["--project", root, "--project-name", desktop.project.name],
+  );
+  assert.equal(checked.host, desktop.host.name);
+  assert(checked.connect.sha256);
+  console.log(
+    "PASS a desktop host with drive ids from its server and the plain values of escapes",
+  );
   const project = join(root, "hosts", "switchboard");
   mkdirSync(project, { recursive: true });
   put("package.json", { name: "control", type: "module" });

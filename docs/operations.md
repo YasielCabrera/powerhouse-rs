@@ -69,6 +69,12 @@ The launch command publishes a host-core v2 record only after the service starts
 
 `ph-rs` never prints the value of such a variable. The output of `host inspect` and `run`, a notice or an error shows `${NAME}` instead. The files of `host import` contain the values, because a server and a site need them. Treat every value in the configuration of Connect as public. A notice lists the variables whose values it contains. `ph-rs host resolve` is a tool for templates. It reads only the names in `--variables`, and it prints the result.
 
+### Outputs and escapes of a host file
+
+A member can use the outputs of the Switchboard of its host with `$output`, such as `drives.SLUG.url` and `drives.SLUG.id`. A server creates its drives, so nobody knows their ids before the first start. `host inspect` and the files of `host import` have `${drive:SLUG}` instead. The server replaces it when it serves the site, and refuses to start with a site that needs a drive of another server. A drive with a `remote` has no id, as in TypeScript.
+
+`{ $$: VALUE }` protects a value that looks like a token. The settings get `VALUE` as it is.
+
 ### Models and packages of a host
 
 A TypeScript host loads the models in the `documentModelsDir` of its project and the `packages` of `powerhouse.config.json` by itself. A Rust server runs only code that you approved. So `host inspect`, `host import` and `run --check` have a notice for each model folder and each package without an approved manifest, and the notice has the command that makes one. In a project with the model folder `todo` and the package `@team/board`:

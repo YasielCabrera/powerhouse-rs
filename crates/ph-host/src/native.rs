@@ -410,7 +410,8 @@ impl Server {
     }
 
     /// Build-time templates keep their origin symbolic. Only the live
-    /// server knows the final ID of a drive minted from signed genesis.
+    /// server knows the final ID of a drive minted from signed genesis, so
+    /// it replaces `${drive:SLUG}` in the public configuration of its site.
     pub fn outputs(&self) -> Value {
         let mut drives = json!({});
         let prefix = self.environment.get("BASE_PATH");
@@ -431,6 +432,10 @@ impl Server {
                 .map(|r| r.url.clone())
                 .unwrap_or_else(|| format!("{base}{}", Self::path(slug)));
             drives[alias] = json!({"name":d.name,"slug":slug,"url":url});
+            // As in TypeScript, the server has no id for a drive elsewhere.
+            if d.remote.is_none() {
+                drives[alias]["id"] = json!(format!("${{drive:{slug}}}"));
+            }
         }
         json!({"drives":drives,"port":self.port,"url":"${origin}","origin":"${origin}","endpoints":endpoints,"graphqlUrl":graphql})
     }

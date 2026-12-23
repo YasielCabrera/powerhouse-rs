@@ -526,3 +526,35 @@ async fn pages_have_a_security_policy_that_an_operator_can_change() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn a_site_names_the_drives_of_its_server() -> Result<()> {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("site");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("index.html"), "page")?;
+    let packaged = json!({
+        "list": [{"url": "${origin}/d/${drive:one}"}, "${drive:two}-${drive:one}!", 3],
+        "record": {"${drive:two}": true, "plain": "${origin}"},
+    });
+    fs::write(dir.join("powerhouse.config.json"), packaged.to_string())?;
+    let path = temp.path().join("site.zip");
+    pack(&dir, &path)?;
+    let site = |ids: &[(&str, &str)]| {
+        let ids = ids
+            .iter()
+            .map(|(slug, id)| (slug.to_string(), id.to_string()));
+        Bundle::open(&path, None)?.with_drives(&ids.collect::<BTreeMap<_, _>>())
+    };
+    let served = site(&[("one", "id-1"), ("two", "id-2")])?;
+    let expected = json!({
+        "list": [{"url": "${origin}/d/id-1"}, "id-2-id-1!", 3],
+        "record": {"id-2": true, "plain": "${origin}"},
+    });
+    assert_eq!(served.configuration(), Some(expected));
+    let error = site(&[("one", "id-1")]).err().context("accepted")?;
+    assert!(error.to_string().contains("the drive two"), "{error}");
+    Ok(())
+}

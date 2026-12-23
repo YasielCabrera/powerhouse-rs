@@ -59,7 +59,8 @@ impl Service {
             node.packages.is_empty(),
             "server packages require local services"
         );
-        let site = ph_connect::Bundle::open(&path, digest.as_deref())?;
+        let site =
+            ph_connect::Bundle::open(&path, digest.as_deref())?.with_drives(&Default::default())?;
         let router = ph_connect::mount(axum::Router::new(), site);
         Ok(Self::Site(
             api::serve_router(router, SocketAddr::new(host, port)).await?,
