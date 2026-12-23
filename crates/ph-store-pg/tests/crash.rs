@@ -43,7 +43,7 @@ struct Observed<T> {
 impl<T: Backend> Backend for Observed<T> {
     type Db = T::Db;
     const DIALECT: Dialect = T::DIALECT;
-    const MIGRATIONS: &'static [&'static str] = T::MIGRATIONS;
+    const MIGRATIONS: &'static [ph_store::sql::Migration] = T::MIGRATIONS;
     fn pool(&self) -> &Pool<Self::Db> {
         self.inner.pool()
     }

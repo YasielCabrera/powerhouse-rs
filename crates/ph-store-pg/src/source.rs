@@ -2,6 +2,7 @@
 //! failed and where, and leaves out the user and the password.
 use crate::{PgStore, PoolLimits};
 use percent_encoding::percent_decode_str;
+use ph_store::sql::{self, Schema};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::{fmt, io::ErrorKind, str::FromStr, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
@@ -237,6 +238,14 @@ impl Source {
         .map_err(|e| self.failed(&self.describe(&e)))?;
         let _ = db.close().await;
         Ok(found)
+    }
+
+    /// The schema of the store in this database. This changes nothing.
+    pub async fn schema(&self, limits: PoolLimits) -> Result<Schema, OpenError> {
+        let mut db = self.connect(limits.acquire_timeout).await?;
+        let schema = sql::schema::<PgStore, _>(&mut db).await;
+        let _ = db.close().await;
+        schema.map_err(|e| self.failed(&self.secrets.clean(&e.to_string())))
     }
 
     pub async fn open(&self, limits: PoolLimits) -> Result<PgStore, OpenError> {
