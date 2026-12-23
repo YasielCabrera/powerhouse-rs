@@ -22,9 +22,10 @@ pub enum Command {
         name: String,
         #[arg(long, default_value = ".")]
         project: PathBuf,
-        /// Prepared TypeScript checkout, read-only.
+        /// Prepared TypeScript checkout, read-only. The default is the
+        /// host-core package that is installed in the project.
         #[arg(long, env = "PH_TS_SOURCE")]
-        source: PathBuf,
+        source: Option<PathBuf>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -306,12 +307,16 @@ fn configs(mut deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Res
     Ok(summary)
 }
 
-fn export_host(name: &str, project: &Path, source: &Path) -> Result<Export> {
+/// Run the host file of a trusted project. Without a source, the exporter is
+/// the one that the project has installed.
+fn export_host(name: &str, project: &Path, source: Option<&Path>) -> Result<Export> {
     ensure!(
         name != "." && name != ".." && !name.contains(['/', '\\']) && !name.is_empty(),
         "expected a host folder name"
     );
-    let entry = dunce::canonicalize(source.join("packages/host-core/dist/index.mjs"))
+    let entry = source
+        .map(|source| dunce::canonicalize(source.join("packages/host-core/dist/index.mjs")))
+        .transpose()
         .context("prepare the TypeScript host-core package")?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("host.json");
@@ -322,7 +327,7 @@ fn export_host(name: &str, project: &Path, source: &Path) -> Result<Export> {
             include_str!("../js/host.mjs"),
             "--",
         ])
-        .arg(entry)
+        .arg(entry.unwrap_or_default())
         .arg(project_path(project)?)
         .arg(name)
         .arg(&path)
@@ -350,7 +355,7 @@ impl Command {
                 output,
             } => {
                 ensure!(!output.try_exists()?, "host export already exists");
-                let export = export_host(name, project, source)?;
+                let export = export_host(name, project, source.as_deref())?;
                 save(output, &json!(export))?;
                 Ok(
                     json!({"host":name,"output":output,"members":export.members.keys().collect::<Vec<_>>()}),

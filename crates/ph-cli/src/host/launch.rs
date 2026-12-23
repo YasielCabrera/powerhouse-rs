@@ -59,7 +59,8 @@ pub struct Run {
     host: Option<String>,
     #[command(flatten)]
     control: Control,
-    /// Prepared TypeScript checkout for host.js or Connect compilation.
+    /// Prepared TypeScript checkout for Connect compilation. It also runs
+    /// host.js, in place of the host-core package of the project.
     #[arg(long, env = "PH_TS_SOURCE")]
     source: Option<PathBuf>,
     #[arg(long)]
@@ -104,13 +105,7 @@ impl Run {
         let export = if host.ends_with(".json") {
             Export::read(&fs::read(host)?)?
         } else {
-            export_host(
-                host,
-                &root,
-                self.source
-                    .as_deref()
-                    .context("set --source to export a trusted host.js or pass a .json export")?,
-            )?
+            export_host(host, &root, self.source.as_deref())?
         };
         if let Some(name) = &self.control.project_name {
             ensure!(*name == export.project.name, "foreign project export");

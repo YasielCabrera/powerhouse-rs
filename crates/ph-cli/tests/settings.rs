@@ -533,6 +533,88 @@ fn a_host_names_the_models_and_packages_that_it_does_not_have() {
     assert!(status.contains("team/Todo") && status.contains("team/Board"));
 }
 
+/// A host file needs the exporter that the project has installed.
+#[test]
+fn a_host_is_exported_by_the_packages_of_its_project() {
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().join("project");
+    let write = |path: &Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    // The exporter tells which one it is.
+    let core = |place: &Path, name: &str| {
+        let exports = json!({".": {"import": "./dist/index.mjs", "default": "./dist/index.mjs"}});
+        let package = json!({"name": "@powerhousedao/host-core", "exports": exports});
+        write(&place.join("package.json"), &package.to_string());
+        let source = format!(
+            r#"export const exportHost = (project, host) => ({{
+                format: "ph-host-export", version: 1, members: {{}}, name: host,
+                project: {{ name: "{name}", root: project }},
+                host: {{ name: host, runner: {{ module: "@powerhousedao/ph-cli/runners/switchboard" }} }},
+            }});"#
+        );
+        write(&place.join("dist/index.mjs"), &source);
+    };
+    let cli = |place: &Path| {
+        let exports = json!({"./package.json": "./package.json"});
+        let package = json!({"name": "@powerhousedao/ph-cli", "exports": exports});
+        write(&place.join("package.json"), &package.to_string());
+    };
+    let export = |arguments: &[&str]| {
+        let mut args = vec!["host", "export", "switchboard", "-o", "out.json"];
+        args.extend(["--project", "project"].iter().chain(arguments));
+        let (output, error) = outcome(command(folder.path(), &args));
+        let file = folder.path().join("out.json");
+        if output.is_empty() {
+            assert!(!file.exists());
+            return error;
+        }
+        let export: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        fs::remove_file(file).unwrap();
+        export["project"]["name"].as_str().unwrap().to_owned()
+    };
+    write(&project.join("package.json"), r#"{"name": "@team/app"}"#);
+    let error = export(&[]);
+    assert!(error.contains("@powerhousedao/host-core"), "{error}");
+
+    // npm keeps a second version inside the package that needs it.
+    let modules = project.join("node_modules/@powerhousedao");
+    cli(&modules.join("ph-cli"));
+    let nested = modules.join("ph-cli/node_modules/@powerhousedao/host-core");
+    core(&nested, "nested");
+    assert_eq!(export(&[]), "nested");
+
+    // pnpm links to the package beside its dependencies.
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(&modules).unwrap();
+        let store = project.join("node_modules/.pnpm/ph-cli/node_modules/@powerhousedao");
+        cli(&store.join("ph-cli"));
+        core(&store.join("host-core"), "linked");
+        fs::create_dir(&modules).unwrap();
+        std::os::unix::fs::symlink(store.join("ph-cli"), modules.join("ph-cli")).unwrap();
+        assert_eq!(export(&[]), "linked");
+    }
+
+    // The package of the project itself wins, and a checkout wins over it.
+    core(&modules.join("host-core"), "direct");
+    assert_eq!(export(&[]), "direct");
+    core(
+        &folder.path().join("checkout/packages/host-core"),
+        "checkout",
+    );
+    assert_eq!(export(&["--source", "checkout"]), "checkout");
+    let error = export(&["--source", "missing"]);
+    assert!(error.contains("host-core"), "{error}");
+
+    let run = ["--memory", "run", "switchboard", "--project", "project"];
+    let run = [&run[..], &["--check"]].concat();
+    let (output, error) = outcome(command(folder.path(), &run));
+    let status: Value = serde_json::from_str(&output).expect(&error);
+    assert_eq!(status["project"], "direct");
+}
+
 /// The error about workflows without an administrator is a set of instructions.
 /// Follow them literally, in an empty folder.
 #[test]
