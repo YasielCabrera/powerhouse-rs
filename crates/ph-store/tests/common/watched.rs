@@ -3,7 +3,7 @@ use ph_store::{
     Commit, Entry, Event, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 
@@ -31,6 +31,9 @@ pub struct Watched {
     pub lost: AtomicU64,
     /// The ordinal of an event whose text is damaged.
     pub unreadable: AtomicU64,
+    /// The namespace and key of a row that another task changes just before the
+    /// next commit that guards it.
+    pub rival: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,7 @@ impl Watched {
             page: AtomicU32::new(u32::MAX),
             lost: AtomicU64::new(0),
             unreadable: AtomicU64::new(0),
+            rival: Mutex::new(None),
         })
     }
     /// The work since the last call.
@@ -153,6 +157,16 @@ impl Store for Watched {
         let view = |change: &(String, _, _)| change.0 == "reactor.view";
         while self.held.load(SeqCst) && batch.changes.iter().any(view) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let rival = self.rival.lock().unwrap().take_if(|(namespace, key)| {
+            let guards = |(n, k, _): &(String, String, u64)| n == namespace && k == key;
+            batch.guards.iter().any(guards)
+        });
+        if let Some((namespace, key)) = rival {
+            let row = self.inner.get(&namespace, &key).await?;
+            let mut change = Commit::default();
+            change.changes.push((namespace, key, row.value));
+            self.inner.commit(change).await?;
         }
         let left = |left: usize| left.checked_sub(1);
         if self.commits.try_update(SeqCst, SeqCst, left).is_err() {

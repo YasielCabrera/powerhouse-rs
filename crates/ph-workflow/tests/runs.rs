@@ -1429,3 +1429,52 @@ async fn a_settled_step_is_not_repeated_after_a_rerun_that_did_not_reach_it() ->
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
+
+/// Each of these changes a row that a run also changes while it is at work.
+#[tokio::test]
+async fn an_order_of_a_person_is_kept_if_the_run_changes_at_that_moment() -> Result<()> {
+    let store = Watched::new(memory());
+    let rival = |namespace: &str, key: &str| {
+        let row = (namespace.to_owned(), key.to_owned());
+        *store.rival.lock().unwrap() = Some(row);
+    };
+    let came = || store.rival.lock().unwrap().is_none();
+    let ask = step("ask", "approval", json!({"title":"Go"}));
+    let send = step("send", "external", json!({}));
+    let mut other = flow(vec![send], vec![], json!({}));
+    other.id = "other".into();
+    let limits = Limits {
+        step_timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let engine = Builder::new(store.clone())
+        .limits(limits)
+        .action("example", "1", "external", Silent(Default::default(), 9))?
+        .workflow(flow(vec![ask], vec![], json!({})))?
+        .workflow(other)?
+        .build()?;
+
+    let run = engine.run("flow", "1", json!({})).await?;
+    assert_eq!(run.status, Status::Waiting);
+    rival("workflow.runs", &run.id);
+    engine.cancel(&run.id).await.context("cancel")?;
+    assert!(came());
+    assert_eq!(engine.drive(&run.id).await?.status, Status::Cancelled);
+
+    rival("workflow.scheduler", "slots");
+    engine.unpark("flow").await.context("unpark")?;
+    assert!(came());
+
+    let run = engine.run("other", "1", json!({})).await?;
+    assert_eq!(run.steps[0].status, StepStatus::Indeterminate, "{run:?}");
+    rival("workflow.runs", &run.id);
+    let settled = engine.settle_step(&run.id, "send", Settled::Failed, None);
+    let settled = settled.await.context("settle")?;
+    assert!(came());
+    assert_eq!(settled.steps[0].status, StepStatus::Failed);
+    Ok(())
+}
