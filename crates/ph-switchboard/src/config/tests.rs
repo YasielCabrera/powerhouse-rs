@@ -171,6 +171,33 @@ fn unused_project_keys_share_one_warning_without_values() -> Result<()> {
 }
 
 #[test]
+fn an_installed_package_of_the_project_needs_no_warning() -> Result<()> {
+    let named = |names: &[&str]| {
+        let packages: Vec<_> = names.iter().map(|n| json!({"packageName": n})).collect();
+        Folder::new(json!({"packages": packages, "packageRegistryUrl": "https://npm.test"}))
+    };
+    let approve = |folder: &Folder| -> Result<()> {
+        let packages = folder.0.path().join("ph-packages");
+        std::fs::create_dir(&packages)?;
+        let manifest = ph_packages::PackageManifest::new("@team/one");
+        std::fs::write(packages.join("one.json"), serde_json::to_vec(&manifest)?)?;
+        let catalog = json!({"packages": ["one.json"]});
+        Ok(std::fs::write(
+            packages.join("catalog.json"),
+            catalog.to_string(),
+        )?)
+    };
+    for (names, expected) in [(&["@team/one"][..], 0), (&["@team/one", "@team/two"], 1)] {
+        let folder = named(names);
+        assert_eq!(folder.load(None, &[])?.1.len(), 1, "nothing is approved");
+        approve(&folder)?;
+        assert_eq!(folder.load(None, &[])?.1.len(), expected, "{names:?}");
+    }
+    assert_eq!(named(&[]).load(None, &[])?.1.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn an_unset_default_protection_is_reported() -> Result<()> {
     let folder = Folder::new(json!({}));
     let docs = [

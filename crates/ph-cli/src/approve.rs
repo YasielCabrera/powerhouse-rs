@@ -1,8 +1,8 @@
-//! `ph-rs package add`: from the name of a published package to a manifest
-//! that the operator approved. A server never downloads code, so this command
-//! is the only way from a registry to a server. Nothing changes in the catalog
+//! `ph-rs package add` and `ph-rs install`: from the name of a published
+//! package to a manifest that the operator approved. A server never downloads code, so these commands
+//! are the only way from a registry to a server. Nothing changes in the catalog
 //! until the package is complete.
-use crate::{assemble, npm, npmrc, registry};
+use crate::{assemble, npm, npmrc, registry, release::confirm};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use ph_packages::{Binding, VerifiedPackage};
@@ -23,13 +23,10 @@ const STAGING: &str = ".staging-";
 const CACHE: &str = "npm-cache";
 
 #[derive(Args)]
-pub struct Add {
-    /// The npm name, with a version or a tag. The default is latest.
-    #[arg(value_name = "NAME[@VERSION]")]
-    package: String,
+pub struct Source {
     /// Registry base URL, overriding powerhouse.config.json.
     #[arg(long, env = "PH_REGISTRY_URL")]
-    registry: Option<String>,
+    pub registry: Option<String>,
     /// Name of an environment variable with a token for --registry only.
     /// Without it the token comes from the npm configuration.
     #[arg(long)]
@@ -37,14 +34,6 @@ pub struct Add {
     /// Additional public URL prefix approved for tarballs. Never receives the registry token.
     #[arg(long)]
     asset_base: Vec<String>,
-    /// Approve the package in this settings file of the server, instead of
-    /// the project in the current folder.
-    #[arg(long = "switchboard-config", value_name = "FILE")]
-    settings: Option<PathBuf>,
-    /// Load the package at each start of the server, without installPackage.
-    /// A package with a workflow piece or a lifecycle plugin always needs this.
-    #[arg(long)]
-    at_start: bool,
     /// Export of a workflow piece, for a package that does not list its pieces.
     #[arg(long, value_name = "EXPORT")]
     piece: Vec<String>,
@@ -58,28 +47,71 @@ pub struct Add {
     #[arg(long)]
     sdk: Option<PathBuf>,
 }
+impl Source {
+    pub fn registry(&self, project: &Path) -> Result<String> {
+        registry::address(project, self.registry.as_deref())
+    }
+}
 
+#[derive(Args)]
+pub struct Add {
+    /// The npm name, with a version or a tag. The default is latest.
+    #[arg(value_name = "NAME[@VERSION]")]
+    package: String,
+    #[command(flatten)]
+    source: Source,
+    /// Approve the package in this settings file of the server, instead of
+    /// the project in the current folder.
+    #[arg(long = "switchboard-config", value_name = "FILE")]
+    settings: Option<PathBuf>,
+    /// Load the package at each start of the server, without installPackage.
+    /// A package with a workflow piece or a lifecycle plugin always needs this.
+    #[arg(long)]
+    at_start: bool,
+}
 impl Add {
     pub async fn run(&self) -> Result<Value> {
-        let file = match &self.settings {
+        let task = Task {
+            source: &self.source,
+            project: Path::new("."),
+            settings: self.settings.as_deref(),
+            at_start: self.at_start,
+            ask: false,
+        };
+        task.run(&self.package).await
+    }
+}
+
+/// Approve packages for the server of one folder.
+pub struct Task<'a> {
+    pub source: &'a Source,
+    pub project: &'a Path,
+    pub settings: Option<&'a Path>,
+    pub at_start: bool,
+    /// Show the package and wait for a yes before its code runs.
+    pub ask: bool,
+}
+impl Task<'_> {
+    pub async fn run(&self, package: &str) -> Result<Value> {
+        let file = match self.settings {
             Some(path) => dunce::canonicalize(path)
                 .with_context(|| format!("open the settings file {}", path.display()))?,
-            None => std::path::absolute(project_catalog(Path::new(".")))?,
+            None => std::path::absolute(project_catalog(self.project))?,
         };
         let list = List::of(&file, self.settings.is_none());
         // A file that this command cannot change must fail before the download.
         list.read()?;
         let other = self.other(&list)?;
-        let packages = match &self.settings {
+        let packages = match self.settings {
             Some(_) => file.with_file_name(PACKAGES_FOLDER),
             None => file.parent().context("missing folder")?.to_owned(),
         };
         fs::create_dir_all(&packages)?;
         let _lock = exclusive(&packages)?;
 
-        let address = registry::address(Path::new("."), self.registry.as_deref())?;
+        let address = self.source.registry(self.project)?;
         let (client, token) = self.client(&address)?;
-        let release = client.resolve(&self.package, Kind::Package).await?;
+        let release = client.resolve(package, Kind::Package).await?;
         eprintln!(
             "{} {} from {} ({})",
             release.name, release.version, release.registry, release.integrity
@@ -92,18 +124,23 @@ impl Add {
                 other.file.display()
             );
         }
+        unchanged(&packages, &release)?;
         let stage = tempfile::Builder::new()
             .prefix(STAGING)
             .tempdir_in(&packages)?;
         let fetched = stage.path().join("release");
         client.fetch(&release, &fetched).await?;
         let built = match self.native(&fetched)? {
-            true => fetched,
+            true => {
+                self.review(&release, &fetched, None)?;
+                fetched
+            }
             false => {
                 // The import runs inside this folder, so Node finds the modules.
                 let project = stage.path();
                 self.dependencies(&fetched, project, &release, token)
                     .await?;
+                self.review(&release, &fetched, Some(project))?;
                 let output = project.join("package");
                 self.build(&fetched, project, &output, &release).await?;
                 output
@@ -122,28 +159,23 @@ impl Add {
     /// The server of this folder reads a settings file and the project.
     fn other(&self, list: &List) -> Result<Option<List>> {
         if !list.project {
-            let file = std::path::absolute(project_catalog(Path::new(".")))?;
+            let file = std::path::absolute(project_catalog(self.project))?;
             return Ok(Some(List::of(&file, true)));
         }
-        let Some(file) = ph_switchboard::dotenv::variable("PH_SWITCHBOARD_CONFIG") else {
-            return Ok(None);
-        };
-        let file =
-            dunce::canonicalize(&file).with_context(|| format!("open the settings file {file}"))?;
-        Ok(Some(List::of(&file, false)))
+        List::settings()
     }
     fn client(&self, address: &str) -> Result<(Client, Option<Zeroizing<String>>)> {
-        let mut client = registry::client(address, &self.asset_base)?;
-        let token = match &self.token_env {
+        let mut client = registry::client(address, &self.source.asset_base)?;
+        let token = match &self.source.token_env {
             Some(name) => {
                 ensure!(
-                    self.registry.is_some(),
+                    self.source.registry.is_some(),
                     "select --registry or PH_REGISTRY_URL explicitly for authenticated requests"
                 );
                 let token = std::env::var(name).context("missing registry token")?;
                 Some(Zeroizing::new(token))
             }
-            None => npmrc::token(&npmrc::files(Path::new(".")), &Url::parse(address)?)?,
+            None => npmrc::token(&npmrc::files(self.project), &Url::parse(address)?)?,
         };
         if let Some(token) = &token {
             client = client.bearer(token)?;
@@ -151,12 +183,45 @@ impl Add {
         Ok((client, token))
     }
 
+    /// Say what the package brings, and stop without a yes. Nothing of it has
+    /// run yet. `modules` is the folder with its installed dependencies.
+    fn review(&self, release: &Release, package: &Path, modules: Option<&Path>) -> Result<()> {
+        if !self.ask {
+            return Ok(());
+        }
+        eprintln!("\n{} brings this to the server:", release.name);
+        for line in parts(package)? {
+            eprintln!("  {line}");
+        }
+        match modules {
+            None => eprintln!("  WebAssembly models without access to files or the network"),
+            Some(modules) => {
+                let lock: Value =
+                    serde_json::from_slice(&fs::read(modules.join("package-lock.json"))?)?;
+                let all = lock["packages"].as_object().map_or(0, Map::len);
+                eprintln!(
+                    "  JavaScript of the package and of {} other packages, with the rights of the server. It also runs here now, to read its models",
+                    all.saturating_sub(1)
+                );
+            }
+        }
+        let question = format!("Approve {} {}? [y/N]", release.name, release.version);
+        match confirm(&question)? {
+            Some(true) => Ok(()),
+            Some(false) => bail!("{} is not approved, and nothing changed", release.name),
+            None => bail!(
+                "no answer, so {} is not approved. A script can add --yes",
+                release.name
+            ),
+        }
+    }
+
     /// A Rust package brings its own manifest and needs no npm module.
     fn native(&self, folder: &Path) -> Result<bool> {
         let manifest = folder.join("powerhouse.json");
         if !manifest.is_file()
-            || self.recipe.is_some()
-            || !(self.piece.is_empty() && self.plugin.is_empty())
+            || self.source.recipe.is_some()
+            || !(self.source.piece.is_empty() && self.source.plugin.is_empty())
         {
             return Ok(false);
         }
@@ -181,7 +246,7 @@ impl Add {
         release: &Release,
         token: Option<Zeroizing<String>>,
     ) -> Result<()> {
-        let sdk = crate::connect::sdk_root(&self.sdk)?;
+        let sdk = crate::connect::sdk_root(&self.source.sdk)?;
         let read = |folder: &Path| -> Result<Value> {
             let bytes = fs::read(folder.join("package.json")).context("missing package.json")?;
             Ok(serde_json::from_slice(&bytes)?)
@@ -197,7 +262,7 @@ impl Add {
         let token = token.as_ref().map(|t| (&release.registry, t.as_str()));
         // The file of the project has a higher rank than the one of the user,
         // so npm must also read it here.
-        let own = [PathBuf::from(".npmrc")];
+        let own = [self.project.join(".npmrc")];
         let mut npm = npm::command(project, &own, &scope.unwrap_or_default(), token)?;
         let status = npm
             // A dependency from Git can choose the program that fetches it.
@@ -220,7 +285,7 @@ impl Add {
             .stdout(Stdio::null())
             .status()
             .await
-            .context("package add needs npm")?;
+            .context("the command needs npm")?;
         ensure!(
             status.success(),
             "npm could not install the dependencies of {}",
@@ -246,9 +311,13 @@ impl Add {
             name: release.name.clone(),
             project: project.to_owned(),
             cache: project.join(CACHE),
-            recipe: self.recipe.clone(),
-            sdk: self.sdk.clone(),
-            exports: [extra("piece", &self.piece), extra("plugin", &self.plugin)].concat(),
+            recipe: self.source.recipe.clone(),
+            sdk: self.source.sdk.clone(),
+            exports: [
+                extra("piece", &self.source.piece),
+                extra("plugin", &self.source.plugin),
+            ]
+            .concat(),
         });
         options.build().await?;
         Ok(())
@@ -316,6 +385,103 @@ impl Add {
     }
 }
 
+/// What the manifest for people says about the package. Its author wrote it,
+/// so it can be incomplete, and it must not control the terminal.
+fn parts(package: &Path) -> Result<Vec<String>> {
+    let files = ["powerhouse.manifest.json", "dist/powerhouse.manifest.json"];
+    let file = files.iter().find(|name| package.join(name).is_file());
+    let manifest: Value = match file {
+        None => Value::Null,
+        Some(file) => serde_json::from_slice(&fs::read(package.join(file))?)
+            .with_context(|| format!("{file} of the package is not valid"))?,
+    };
+    let clean = |text: &str| -> String {
+        let text = text.chars().filter(|c| npm::visible(*c));
+        text.take(200).collect()
+    };
+    let list = |title: &str, names: Vec<&str>| {
+        let mut shown: Vec<_> = names.iter().take(50).map(|name| clean(name)).collect();
+        if names.len() > shown.len() {
+            shown.push(format!("and {} more", names.len() - shown.len()));
+        }
+        (!shown.is_empty()).then(|| format!("{title}: {}", shown.join(", ")))
+    };
+    let mut lines = vec![];
+    if manifest.is_null() {
+        lines.push("The package has no manifest that lists its parts".into());
+    }
+    if let Some(text) = manifest["description"].as_str() {
+        lines.push(format!("Description: {}", clean(text)));
+    }
+    if let Some(name) = manifest["publisher"]["name"].as_str() {
+        lines.push(format!("Publisher, as the package says: {}", clean(name)));
+    }
+    for (key, title) in [
+        ("documentModels", "Document models"),
+        ("editors", "Editors, which a server does not use"),
+        ("subgraphs", "Subgraphs"),
+        ("processors", "Processors"),
+        ("pieces", "Workflow pieces"),
+    ] {
+        let entries = manifest[key].as_array().into_iter().flatten();
+        let names = entries.filter_map(|e| e["id"].as_str().or(e["name"].as_str()));
+        lines.extend(list(title, names.collect()));
+    }
+    // The manifest can leave out a part. The server finds parts by these.
+    let meta: Value = serde_json::from_slice(&fs::read(package.join("package.json"))?)?;
+    if let Some(exports) = meta["exports"].as_object() {
+        let names = exports.keys().map(String::as_str).collect();
+        lines.extend(list("Entry points", names));
+    }
+    Ok(lines)
+}
+
+/// The release that an approved manifest came from.
+pub fn release(manifest: &Path) -> Result<Option<Release>> {
+    let Some(folder) = manifest.parent() else {
+        return Ok(None);
+    };
+    let mut name = folder.file_name().unwrap_or_default().to_owned();
+    name.push(".lock.json");
+    let file = folder.with_file_name(name);
+    match file.is_file() {
+        true => registry::read_lock(&file)
+            .with_context(|| format!("read {}", file.display()))
+            .map(Some),
+        false => Ok(None),
+    }
+}
+
+/// A version never changes after its publication. If the registry has other
+/// bytes for one that was approved here, somebody replaced them.
+fn unchanged(packages: &Path, release: &Release) -> Result<()> {
+    let folder = packages.join(&release.name);
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    let mut earlier = vec![];
+    for entry in fs::read_dir(&folder)? {
+        let path = entry?.path();
+        if path.to_string_lossy().ends_with(".lock.json") {
+            let lock = registry::read_lock(&path);
+            let lock = lock.with_context(|| format!("read {}", path.display()))?;
+            if lock.version == release.version {
+                earlier.push(lock.integrity);
+            }
+        }
+    }
+    ensure!(
+        earlier.is_empty() || earlier.contains(&release.integrity),
+        "the registry has other files for {} {} than the ones that were approved here. A published version must not change, so ask its publisher. The integrity was {} and is now {}. To accept the new files, uninstall the package and delete {}",
+        release.name,
+        release.version,
+        earlier.join(" or "),
+        release.integrity,
+        folder.display()
+    );
+    Ok(())
+}
+
 /// The project in which npm finds the modules of a package. The server is the
 /// host, so it provides the peers that it has in the versions of the SDK.
 fn needs(package: &Value, sdk: &Value) -> Result<Value> {
@@ -374,9 +540,9 @@ fn needs(package: &Value, sdk: &Value) -> Result<Value> {
     )
 }
 
-/// One `package add` at a time changes a catalog. What a stopped one left
+/// One command at a time changes a catalog. What a stopped one left
 /// behind has no owner then.
-fn exclusive(packages: &Path) -> Result<fs::File> {
+pub fn exclusive(packages: &Path) -> Result<fs::File> {
     let path = packages.join(".lock");
     let lock = fs::File::options()
         .create(true)
@@ -386,7 +552,7 @@ fn exclusive(packages: &Path) -> Result<fs::File> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
-            eprintln!("another `ph-rs package add` runs here. Waiting until it ends");
+            eprintln!("another command changes the packages here. Waiting until it ends");
             lock.lock()?;
         }
         Err(fs::TryLockError::Error(error)) => return Err(error.into()),
@@ -422,7 +588,7 @@ fn readable(path: &Path) -> Result<()> {
 }
 
 /// Write the whole file or nothing, and keep who can read it.
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let folder = path.parent().context("missing folder")?;
     let mut file = tempfile::Builder::new();
     let before = match fs::metadata(path) {
@@ -458,25 +624,34 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-type Object = indexmap::IndexMap<String, Box<RawValue>>;
-type Entries = Vec<Box<RawValue>>;
-fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
+pub type Object = indexmap::IndexMap<String, Box<RawValue>>;
+pub type Entries = Vec<Box<RawValue>>;
+pub fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
     Ok(serde_json::value::to_raw_value(value)?)
 }
 
-fn entries(node: &Object, key: &str) -> Result<Entries> {
+pub fn entries(node: &Object, key: &str) -> Result<Entries> {
     let list = node.get(key).map(|v| serde_json::from_str(v.get()));
     Ok(list.transpose()?.unwrap_or_default())
 }
 
 /// The approved packages in a settings file, or in the file of a project.
-struct List {
-    file: PathBuf,
+pub struct List {
+    pub file: PathBuf,
     /// The file belongs to this command and can be absent.
     project: bool,
 }
 impl List {
-    fn of(file: &Path, project: bool) -> Self {
+    /// The settings file that the server of this folder also reads.
+    pub fn settings() -> Result<Option<Self>> {
+        let Some(file) = ph_switchboard::dotenv::variable("PH_SWITCHBOARD_CONFIG") else {
+            return Ok(None);
+        };
+        let file =
+            dunce::canonicalize(&file).with_context(|| format!("open the settings file {file}"))?;
+        Ok(Some(Self::of(&file, false)))
+    }
+    pub fn of(file: &Path, project: bool) -> Self {
         Self {
             file: file.to_owned(),
             project,
@@ -506,19 +681,10 @@ impl List {
     /// Approve the entry in place of an earlier one with its name. A package
     /// that the server loads at each start stays in that list.
     fn add(&self, name: &str, entry: &Approved, at_start: bool) -> Result<bool> {
-        let (mut whole, mut node) = self.read()?;
-        let (mut packages, mut catalog) = (entries(&node, "packages")?, entries(&node, "catalog")?);
-        let (before, others) = (packages.len(), catalog.len());
-        for list in [&mut packages, &mut catalog] {
-            let mut kept = vec![];
-            for entry in list.drain(..) {
-                if !self.names(&entry, name)? {
-                    kept.push(entry);
-                }
-            }
-            *list = kept;
-        }
-        let at_start = at_start || packages.len() < before;
+        let (whole, node) = self.read()?;
+        let (mut packages, started) = self.others(&node, "packages", name)?;
+        let (mut catalog, _) = self.others(&node, "catalog", name)?;
+        let at_start = at_start || started;
         let folder = self.file.parent().context("missing folder")?;
         let path = entry.manifest.strip_prefix(folder)?;
         let parts = path.components().map(|c| c.as_os_str().to_str());
@@ -532,8 +698,41 @@ impl List {
                 ..entry.clone()
             })?);
         }
-        for (key, list, before) in [("packages", packages, before), ("catalog", catalog, others)] {
-            if before > 0 || !list.is_empty() {
+        self.write(whole, node, packages, catalog)?;
+        Ok(at_start)
+    }
+    /// Take back an approval. Returns the list that had it.
+    pub fn remove(&self, name: &str) -> Result<Option<&'static str>> {
+        let (whole, node) = self.read()?;
+        let (packages, started) = self.others(&node, "packages", name)?;
+        let (catalog, waiting) = self.others(&node, "catalog", name)?;
+        if started || waiting {
+            self.write(whole, node, packages, catalog)?;
+        }
+        let waiting = waiting.then_some("catalog");
+        Ok(if started { Some("packages") } else { waiting })
+    }
+    /// The entries of a list without this package, and whether it was there.
+    fn others(&self, node: &Object, key: &str, name: &str) -> Result<(Entries, bool)> {
+        let mut kept = vec![];
+        let mut found = false;
+        for entry in entries(node, key)? {
+            match self.names(&entry, name)? {
+                true => found = true,
+                false => kept.push(entry),
+            }
+        }
+        Ok((kept, found))
+    }
+    fn write(
+        &self,
+        mut whole: Object,
+        mut node: Object,
+        packages: Entries,
+        catalog: Entries,
+    ) -> Result<()> {
+        for (key, list) in [("packages", packages), ("catalog", catalog)] {
+            if node.contains_key(key) || !list.is_empty() {
                 node.insert(key.into(), raw(&list)?);
             }
         }
@@ -543,10 +742,9 @@ impl List {
             whole.insert("node".into(), pretty(&node, 1)?);
             pretty(&whole, 0)?.get().as_bytes().to_vec()
         };
-        replace(&self.file, &bytes)?;
-        Ok(at_start)
+        replace(&self.file, &bytes)
     }
-    fn has(&self, name: &str) -> Result<bool> {
+    pub fn has(&self, name: &str) -> Result<bool> {
         let (_, node) = self.read()?;
         for entry in [entries(&node, "packages")?, entries(&node, "catalog")?].concat() {
             if self.names(&entry, name)? {
@@ -566,17 +764,22 @@ impl List {
             serde_json::from_str(entry.get())?;
         Ok(self.named(&path).as_deref() == Some(name))
     }
-    /// The name of the package with this manifest. A manifest that is gone
-    /// has none, and the server reports it.
+    /// The name of the package with this manifest. If the manifest is gone,
+    /// its folder tells it, so that the entry can still be removed.
     fn named(&self, manifest: &Path) -> Option<String> {
-        let path = self.file.parent()?.join(manifest);
-        let value: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-        Some(value["name"].as_str()?.to_owned())
+        let folder = self.file.parent()?;
+        if let Ok(bytes) = fs::read(folder.join(manifest)) {
+            let value: Value = serde_json::from_slice(&bytes).ok()?;
+            return Some(value["name"].as_str()?.to_owned());
+        }
+        let place = manifest.strip_prefix(PACKAGES_FOLDER).unwrap_or(manifest);
+        let place = place.parent()?.parent()?.to_str()?;
+        Some(place.replace('\\', "/"))
     }
 }
 
 /// An object with one line for each key. The values keep their own layout.
-fn pretty(object: &Object, depth: usize) -> Result<Box<RawValue>> {
+pub fn pretty(object: &Object, depth: usize) -> Result<Box<RawValue>> {
     if object.is_empty() {
         return raw(object);
     }

@@ -179,6 +179,15 @@ try {
   assert.deepEqual(versions(page.documentModels), expected);
   assert.deepEqual(page.manifest, manifest);
   assert.deepEqual(page.editors, []);
+
+  // A Rust server takes it from the same registry, with one command.
+  await mkdir(join(tmp, "app"));
+  await writeFile(join(tmp, "app/powerhouse.config.json"), "{}");
+  const { installed } = await run("install", name, "--yes", "--project", "app");
+  assert.equal(installed[0].digest, sent.digest);
+  const [listed] = await run("list", "--project", "app");
+  assert.equal(listed.digest, sent.digest);
+  assert.equal(listed.version, "1.2.0");
   console.log(
     "PASS  A Rust package from a registry in the loaders of Switchboard, the Connect worker and the Connect page",
   );

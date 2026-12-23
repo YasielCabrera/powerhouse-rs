@@ -255,8 +255,14 @@ impl Build {
     }
 }
 
-/// The approved packages of a project by name, with the paths of their manifests.
-fn approved(folder: &Path) -> Result<BTreeMap<String, (PathBuf, Option<String>)>> {
+struct Approved {
+    manifest: PathBuf,
+    /// Only a package from a registry has one here.
+    version: Option<String>,
+    digest: String,
+}
+/// The approved packages of a project by name.
+fn approved(folder: &Path) -> Result<BTreeMap<String, Approved>> {
     let mut settings = ph_switchboard::Config::default();
     settings.approve_project(folder)?;
     let packages = settings.node.packages.into_iter().map(|path| (path, None));
@@ -266,7 +272,17 @@ fn approved(folder: &Path) -> Result<BTreeMap<String, (PathBuf, Option<String>)>
         let text = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let manifest: ph_packages::PackageManifest = serde_json::from_slice(&text)
             .with_context(|| format!("{} is not a package manifest", path.display()))?;
-        found.insert(manifest.name, (path, version));
+        let version = match version {
+            Some(version) => Some(version),
+            None => crate::approve::release(&path)?.map(|release| release.version),
+        };
+        let digest = manifest.digest()?;
+        let package = Approved {
+            manifest: path,
+            version,
+            digest,
+        };
+        found.insert(manifest.name, package);
     }
     Ok(found)
 }
@@ -283,8 +299,14 @@ pub fn packages(folder: &Path) -> Result<Value> {
     let folder = home(folder)?;
     let mut list = Vec::new();
     let approved = approved(&folder)?;
-    for (name, (manifest, version)) in &approved {
-        list.push(json!({"name":name,"version":version,"approved":true,"manifest":manifest}));
+    for (name, package) in &approved {
+        list.push(json!({
+            "name": name,
+            "version": package.version,
+            "digest": package.digest,
+            "approved": true,
+            "manifest": package.manifest,
+        }));
     }
     let path = folder.join("powerhouse.config.json");
     if path.is_file() {
@@ -305,7 +327,10 @@ pub fn packages(folder: &Path) -> Result<Value> {
 /// `ph inspect`: the manifest of a package that this project uses.
 pub fn package(name: &str, folder: &Path) -> Result<Value> {
     let folder = home(folder)?;
-    if let Some((manifest, version)) = approved(&folder)?.get(name) {
+    if let Some(Approved {
+        manifest, version, ..
+    }) = approved(&folder)?.get(name)
+    {
         let package = ph_packages::verify(manifest)?;
         return Ok(json!({
             "name": name,

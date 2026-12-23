@@ -45,7 +45,7 @@ struct Missing(&'static str, &'static [&'static str], Reason, &'static str);
 
 const SDK: &str = "`ph-rs use REVISION` changes the version of the SDK in Cargo.toml";
 /// Commands of the TypeScript CLI.
-const TYPESCRIPT: [Missing; 16] = [
+const TYPESCRIPT: [Missing; 14] = [
     Missing(
         "generate all",
         &[],
@@ -101,18 +101,6 @@ const TYPESCRIPT: [Missing; 16] = [
         "Change `connect` in powerhouse.config.json, and run `ph-rs connect build` again",
     ),
     Missing("migrate", &[], NotHere, SDK),
-    Missing(
-        "install",
-        &["add", "i"],
-        NotYet,
-        "`ph-rs package add NAME@VERSION` approves a package for a server",
-    ),
-    Missing(
-        "uninstall",
-        &["remove"],
-        NotYet,
-        "Delete the entry of the package in ph-packages/catalog.json",
-    ),
     Missing(
         "host check",
         &[],

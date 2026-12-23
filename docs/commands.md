@@ -43,7 +43,7 @@ An option that Rust does not have is an error.
 | `registry-login` | Different | It saves a token of the account of `ph-rs login` in the npm configuration of the user. The token lasts 30 days, or `--expiry`, but not longer than the sign-in. The command prints no token |
 | `inspect` | Different | Also `is`. It reads an approved package of the project, or its manifest in `node_modules`, and prints JSON |
 | `keyframes` | Different | `--url` and `--token-env` select the server and the token, as for the other commands. A token on the command line works with `--token`, but other users of the computer can read it there. See [Clean up keyframes](operations.md#clean-up-keyframes) |
-| `list` | Different | Also `l`. It prints JSON with the approved packages in `ph-packages/catalog.json` and the packages of `powerhouse.config.json`. `approved` tells which ones a Rust server loads |
+| `list` | Different | Also `l`. It prints JSON with the approved packages in `ph-packages/catalog.json` and the packages of `powerhouse.config.json`. `approved` tells which ones a Rust server loads, and `digest` identifies their files |
 | `mcp` | Different | It connects to the running server of `--url` and starts none. See [MCP tools](operations.md#mcp-tools) |
 | `migrate` | Not applicable | `ph-rs use REVISION` changes the version of the SDK, and nothing else in a project depends on it |
 | `model` | Different | Each command below compiles the models of a Rust project to WebAssembly first |
@@ -52,8 +52,8 @@ An option that Rust does not have is an error.
 | `switchboard` | Different | Also `reactor`. It serves the installed packages of the [settings](operations.md). The models of a Rust project are part of its own server, so use `ph-rs run switchboard` there |
 | `login` | Different | It opens the console page of `https://www.renown.id`, or of `--renown-url` or `PH_CONNECT_RENOWN_URL`. It keeps the credential in the data folder. `--no-browser` only prints the address |
 | `logout` | Same | It keeps the app key |
-| `install` | Not yet available | Also `add` and `i`. `ph-rs package add NAME@VERSION` approves a package for a server |
-| `uninstall` | Not yet available | Also `remove`. Delete the entry in `ph-packages/catalog.json` |
+| `install` | Different | Also `add` and `i`. It writes the entry in `powerhouse.config.json`, and also approves the package for each start of the Rust server. It shows what the package brings and asks first. `--yes` accepts this. See [Install a package in a project](packages.md#install-a-package-in-a-project) |
+| `uninstall` | Different | Also `remove`. It removes the entry in `powerhouse.config.json` and the approval. The files stay in `ph-packages` |
 | `run` | Different | It starts a `.json` export, then an app of a Rust project, then a folder in `hosts/`. See the [apps](applications.md#run-the-apps-of-a-project) and the [verbs of a host](operations.md#verbs-of-a-host). There is no `--explain` |
 | `host` | Different | The group has `export`, and `import`, `inspect`, `resolve` and `protocol` of Rust alone |
 | `host check` | Not yet available | Use `ph-rs run NAME --check` |
@@ -140,6 +140,8 @@ The owner of the port can still change these.
 - `init` takes a name in both forms of TypeScript. `--template` and `--sdk` are options of Rust alone.
 - A command that Rust lacks fails and names the closest one. It does not do a part of the job.
 - `run` looks for a `.json` export, then for an app of the project, and then for a TypeScript host. No name starts the desktop app and the server together, and the headless example has no name.
+- `install` runs no code before a yes, and pins the files by their digest. TypeScript installs without a question. `ph-rs package add` stays for a server without a project, and for a package that an administrator installs later.
+- `install` and `package add` refuse a version whose files changed in the registry after an earlier approval.
 - `publish` checks the package, packs it once, and gives this archive to npm. A file that changed after the check stops it. No script of the package runs.
 - `publish` and `unpublish` take the token of `--token-env`, then the account of `ph-rs login`, then the npm configuration. A token is never in the output or in the arguments of a process.
 - The package of `ph-rs build` has the files that Connect and Switchboard of TypeScript fetch from a registry. It has models only: no editors, subgraphs or processors.
