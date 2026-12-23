@@ -157,6 +157,48 @@ A server with a piece needs an administrator and a policy other than `OPEN`. Wit
 
 Keep `NAME` and `VERSION` of a piece, and the names of its blocks, while a workflow uses them. A server has one set of workflow blocks, so a project that calls `workflows` on its builder itself installs each piece there: `help_desk::install(setup)`. A project from an earlier version adds `pub mod pieces;` to `src/lib.rs` and calls `pieces::install(builder)` in its server. The command prints both.
 
+### List the modules of a project
+
+```sh
+ph-rs outline --project ../team-notes
+```
+
+The command prints one JSON object with the document models, native editors, web editors, drive apps, subgraphs, processors and pieces of a Rust project, and the file of each. An editor, a script or an assistant can use it to find its way in a project. It reads the source and does not build it, so it also works while the project has an error.
+
+```json
+{
+  "project": "/work/team-notes",
+  "name": "team-notes",
+  "documentModels": [
+    { "name": "note", "path": "src/models/note.rs", "type": "team-notes/note", "cases": "cases/note.json" }
+  ],
+  "editors": [{ "name": "note", "path": "src/editors/note.rs" }],
+  "webEditors": [
+    { "name": "note", "path": "web/src/editors/note.rs", "id": "team-notes-editor", "title": "Note" }
+  ],
+  "apps": [],
+  "subgraphs": [{ "name": "notes", "path": "src/subgraphs/notes.rs" }],
+  "processors": [],
+  "pieces": []
+}
+```
+
+- Paths start at `project` and use `/` on every system. The entry of a piece has its `actions` and `triggers`.
+- `type`, `id`, `title` and `version` come from a constant with a plain text in the file. They are absent when the source has none.
+- The files of the directories that `ph-rs generate` maintains all count. In other files of `src` and `web/src`, the command looks for the code that makes a module, such as `ModelBuilder::new` or `impl Subgraph for`. A piece in such a file has no `actions` and `triggers` in the report. The command does not find a module that a macro or another crate makes.
+
+### Visual tools
+
+The visual tools of Powerhouse read and write TypeScript projects. Rust has no copy of them. A Rust project is written with `ph-rs generate` and your own editor.
+
+| Tool | With a TypeScript server | With a Rust server | Decision |
+| --- | --- | --- | --- |
+| Vetra, the drive app that designs models and modules as documents and writes their TypeScript code | Works | Does not work. Rust does not support the [design documents](interop.md#designs-of-document-models), and has no processor that writes code from them | Not ported. Use `ph-rs generate`, and change the source |
+| Vetra Studio, the development mode of `ph vetra` with a studio sign-in | Works | Does not work. It loads TypeScript modules into a TypeScript Switchboard and Connect. `ph-rs connect build` refuses its plugin | Not ported. Use [`--watch`](#follow-the-source), and `ph-rs access-token` for a program |
+| DevTools, the dock that shows the modules of a project on the page | Works | Not in the pages of a Rust server. In the development server of a TypeScript project it works, also when that project syncs with a Rust server, because it reads the TypeScript source and not the server. It cannot read a Rust project | Not ported. `ph-rs outline` prints the modules |
+
+A model that is designed in Vetra can still run on a Rust server. Generate its TypeScript package and [add the package](packages.md#add-a-published-package-to-a-server).
+
 ## Model an edit
 
 Derive `ModelType` and Serde traits on state and input records. `ModelBuilder` converts each declaration into a structured specification, validator and executable reducer. This operation is part of the generated note model.

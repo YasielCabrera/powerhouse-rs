@@ -81,6 +81,7 @@ An option that Rust does not have is an error.
 | `registry` | Find packages and pin releases |
 | `identity` | The app key, a local wallet, grants, and a token of the app key |
 | `models` | List the installed models |
+| `outline` | Print the modules of a Rust project with their files, as JSON. See [the example](applications.md#list-the-modules-of-a-project) |
 | `cases` | Run portable model cases |
 | `bindings` | Write typed Rust access to a model |
 | `doctor` | Replay and check a store |
