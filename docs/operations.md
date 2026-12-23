@@ -137,6 +137,7 @@ A client signs its own token with its app key and sends it in the `Authorization
 | Rule | Default | Setting |
 | --- | --- | --- |
 | **The token has an end time.** One without it is refused | Always on | None |
+| **It has started.** The clock of the client can be up to 5 minutes ahead of the clock of the server, as in TypeScript. This applies to the time of issue (`iat`) and the start (`nbf`), never to the end (`exp`) | 5 minutes | None |
 | **It ends soon enough.** A token can be valid for this many seconds from now, plus 5 minutes for a client whose clock is ahead | 7 days | `authorization.maxTokenSeconds` or `PH_TOKEN_MAX_SECONDS`, at least 60 |
 | **It is not for another server.** A token that names an audience must name this server | See below | `authorization.audience`, or the public address |
 
