@@ -75,8 +75,10 @@ export async function download(page, name, click, engine = browserName) {
     click(),
   ]);
   assert.equal(await page.evaluate(() => globalThis.downloadName), name);
-  // WebKit reports each space as "_", also for a plain link of any page.
-  const reported = engine === "webkit" ? name.replaceAll(" ", "_") : name;
+  // WebKit reports each space as "_", also for a plain link of any page. The
+  // one of macOS does not.
+  const replaces = engine === "webkit" && process.platform !== "darwin";
+  const reported = replaces ? name.replaceAll(" ", "_") : name;
   assert.equal(download.suggestedFilename(), reported);
   return download;
 }
