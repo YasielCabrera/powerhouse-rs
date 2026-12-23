@@ -16,7 +16,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
-import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import {
+  browserName,
+  download,
+  launch,
+} from "../../ph-connect-worker/tests/launch.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "ph-ed-")),
   project = join(root, "team-notes");
@@ -336,11 +340,8 @@ try {
     await page.evaluate(() => {
       delete window.showSaveFilePicker;
     });
-    const [saved] = await Promise.all([
-      page.waitForEvent("download"),
-      row.getByRole("button", { name: "Save" }).click(),
-    ]);
-    assert.equal(saved.suggestedFilename(), paper.name);
+    const save = () => row.getByRole("button", { name: "Save" }).click();
+    const saved = await download(page, paper.name, save, engine);
     assert.deepEqual(readFileSync(await saved.path()), paper.buffer);
     // The page asks the worker, as useCanExecute of a React editor does.
     await button("Ask for permission").click();

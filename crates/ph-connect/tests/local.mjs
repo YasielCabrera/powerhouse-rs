@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { summaryQuery } from "../../../examples/field-notes/processor.ts";
 import { setTimeout as delay } from "node:timers/promises";
+import { download } from "../../ph-connect-worker/tests/launch.mjs";
 
 // No seed, injected document, registry patch or sync service. Create everything
 // from the official drive explorer as a user with a new profile would.
@@ -82,13 +83,11 @@ export async function author({
   await page.evaluate(() => {
     delete window.showSaveFilePicker;
   });
-  const [download] = await Promise.all([
-    page.waitForEvent("download"),
+  const saved = await download(page, "Rainfall log.sprint.phd", () =>
     menu("Rainfall log", "Download"),
-  ]);
+  );
   const archive = join(temp, "sample.phd");
-  await download.saveAs(archive);
-  assert.equal(download.suggestedFilename(), "Rainfall log.sprint.phd");
+  await saved.saveAs(archive);
   const doc = importFile(archive);
   assert(original.endsWith(doc.header.id));
   assert.equal(doc.header.name, "Rainfall log");
