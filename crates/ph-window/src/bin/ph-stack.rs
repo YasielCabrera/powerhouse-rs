@@ -8,7 +8,8 @@ use std::{env, io::Read, path::PathBuf};
 
 fn staged() -> Result<Stack> {
     let app: Application = serde_json::from_str(
-        option_env!("PH_DESKTOP_BUNDLE").context("ph-stack requires ph-rs build --tauri")?,
+        option_env!("PH_DESKTOP_BUNDLE")
+            .context("ph-stack requires ph-rs run HOST build --tauri")?,
     )?;
     let stack = Stack::open(app, dunce::canonicalize(env::current_dir()?)?)?;
     if let Some(expected) = variable("PH_WIN_CONNECT_PORT") {

@@ -140,10 +140,19 @@ try {
   const rust = (...args) =>
     cli("--data-dir", "store", "--package", manifest, ...args);
   const last = cases.rows.at(-1).expect.state;
-  assert.deepEqual((await rust("import", "cases.phd")).state.global, last);
-  const imported = await rust("history", archive.id, "--scope", "global");
+  assert.deepEqual(
+    (await rust("document", "import", "cases.phd")).state.global,
+    last,
+  );
+  const imported = await rust(
+    "document",
+    "history",
+    archive.id,
+    "--scope",
+    "global",
+  );
   check(imported, "Rust import");
-  console.log("ph-rs import stores the same rows");
+  console.log("ph-rs document import stores the same rows");
 
   const server = spawn(
     resolve("target/debug/ph-switchboard"),

@@ -22,7 +22,7 @@ fn git_ignores_the_signing_key_of_a_new_project() {
             let error = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{args:?}: {error}");
         };
-        run(root.path(), &["new", "--template", template, &name]);
+        run(root.path(), &["init", "--template", template, &name]);
         let project = root.path().join(&name);
         assert!(git(&project, &["init", "-q"]).status.success());
         // The template alone protects the key, before a command creates it.
@@ -143,23 +143,45 @@ fn restart_apply_restore_and_verify() {
     let path = backup.to_str().unwrap();
     let parent = ph(&db, &["drive", "create", "Workspace"]);
     let drive = parent["header"]["id"].as_str().unwrap();
-    let doc = ph(&db, &["create", "lab/sprint", "Roadmap", "--drive", drive]);
+    let doc = ph(
+        &db,
+        &[
+            "document",
+            "create",
+            "lab/sprint",
+            "Roadmap",
+            "--drive",
+            drive,
+        ],
+    );
     let id = doc["header"]["id"].as_str().unwrap();
-    let doc = ph(&db, &["apply", id, "SET_GOAL", r#"{"goal":"Ship"}"#]);
+    let doc = ph(
+        &db,
+        &["document", "apply", id, "SET_GOAL", r#"{"goal":"Ship"}"#],
+    );
     assert_eq!(doc["state"]["global"]["goal"], "Ship");
     assert_eq!(doc["header"]["revision"]["global"], 1);
-    assert_eq!(ph(&db, &["undo", id])["state"]["global"]["goal"], "");
-    assert_eq!(ph(&db, &["redo", id])["state"]["global"]["goal"], "Ship");
+    assert_eq!(
+        ph(&db, &["document", "undo", id])["state"]["global"]["goal"],
+        ""
+    );
+    assert_eq!(
+        ph(&db, &["document", "redo", id])["state"]["global"]["goal"],
+        "Ship"
+    );
     let edits = r#"[{"type":"ADD_TASK","input":{"id":"task","title":"Review"}},{"type":"COMPLETE_TASK","input":{"id":"task"}}]"#;
-    let doc = ph(&db, &["apply", id, "--actions", edits, "--group"]);
+    let doc = ph(
+        &db,
+        &["document", "apply", id, "--actions", edits, "--group"],
+    );
     assert_eq!(doc["state"]["global"]["tasks"][0]["done"], true);
     assert!(
-        ph(&db, &["undo", id])["state"]["global"]["tasks"]
+        ph(&db, &["document", "undo", id])["state"]["global"]["tasks"]
             .as_array()
             .unwrap()
             .is_empty()
     );
-    ph(&db, &["redo", id]);
+    ph(&db, &["document", "redo", id]);
     assert_eq!(ph(&db, &["drive", "list", drive])[0]["id"], id);
     let report = ph(&db, &["doctor"]);
     assert_eq!(report["verifiedDocuments"], 2);
@@ -176,12 +198,16 @@ fn restart_apply_restore_and_verify() {
     assert_eq!(report["sameIdentity"], false);
     assert_eq!(fs::read(dest.join(".gitignore")).unwrap(), b"*\n");
     assert_eq!(ph(&dest, &["doctor"])["head"], info["head"]);
-    assert_eq!(ph(&dest, &["get", id])["state"], doc["state"]);
+    assert_eq!(ph(&dest, &["document", "get", id])["state"], doc["state"]);
     let archive = root.path().join("sprint.phzip");
     let export = archive.to_str().unwrap();
-    ph(&db, &["export", id, export]);
-    assert!(!invoke(&db, &["export", id, export]).status.success());
-    let recovered = ph(&root.path().join("import"), &["import", export]);
+    ph(&db, &["document", "export", id, export]);
+    assert!(
+        !invoke(&db, &["document", "export", id, export])
+            .status
+            .success()
+    );
+    let recovered = ph(&root.path().join("import"), &["document", "import", export]);
     assert_eq!(recovered["state"]["global"], doc["state"]["global"]);
     assert_eq!(recovered["rejectedOperations"], 0);
 }
@@ -190,15 +216,30 @@ fn restart_apply_restore_and_verify() {
 fn an_archive_with_a_rejected_operation_imports_and_counts_it() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("source");
-    let sprint = ph(&db, &["create", "lab/sprint", "Plan"]);
+    let sprint = ph(&db, &["document", "create", "lab/sprint", "Plan"]);
     let id = sprint["header"]["id"].as_str().unwrap();
-    ph(&db, &["apply", id, "SET_GOAL", r#"{"goal":"Kept"}"#]);
+    ph(
+        &db,
+        &["document", "apply", id, "SET_GOAL", r#"{"goal":"Kept"}"#],
+    );
     // The operation stays in the history, although the command reports it.
-    invoke(&db, &["apply", id, "COMPLETE_TASK", r#"{"id":"missing"}"#]);
+    invoke(
+        &db,
+        &[
+            "document",
+            "apply",
+            id,
+            "COMPLETE_TASK",
+            r#"{"id":"missing"}"#,
+        ],
+    );
     let archive = root.path().join("sprint.phd");
     let archive = archive.to_str().unwrap();
-    ph(&db, &["export", id, archive]);
-    let imported = ph(&root.path().join("target"), &["import", archive]);
+    ph(&db, &["document", "export", id, archive]);
+    let imported = ph(
+        &root.path().join("target"),
+        &["document", "import", archive],
+    );
     assert_eq!(imported["header"]["id"], id);
     assert_eq!(imported["state"]["global"]["goal"], "Kept");
     assert_eq!(imported["rejectedOperations"], 1);
@@ -213,6 +254,7 @@ fn signed_access_and_group_management_survive_independent_processes() {
     let team = ph(
         db,
         &[
+            "document",
             "create",
             "powerhouse/reactor-group",
             "Reviewers",
@@ -223,6 +265,7 @@ fn signed_access_and_group_management_survive_independent_processes() {
     let file = ph(
         db,
         &[
+            "document",
             "create",
             "lab/sprint",
             "Plan",
@@ -235,26 +278,27 @@ fn signed_access_and_group_management_survive_independent_processes() {
     let owner = &root["state"]["auth"]["creator"];
     assert!(owner.as_str().unwrap().starts_with("did:key:"));
     assert_eq!(file["state"]["auth"]["creator"], *owner);
-    ph(db, &["access", group, "add-member", "0xAB"]);
-    assert_eq!(ph(db, &["access", group, "members"])[0], "0xAB");
+    ph(db, &["document", "access", group, "add-member", "0xAB"]);
+    assert_eq!(ph(db, &["document", "access", group, "members"])[0], "0xAB");
     assert!(
         !invoke(
             db,
             &[
-                "access", id, "allow", "review", "--anyone", "--group", group
+                "document", "access", id, "allow", "review", "--anyone", "--group", group
             ]
         )
         .status
         .success()
     );
     assert!(
-        !invoke(db, &["access", id, "allow", "review"])
+        !invoke(db, &["document", "access", id, "allow", "review"])
             .status
             .success()
     );
     ph(
         db,
         &[
+            "document",
             "access",
             id,
             "allow",
@@ -267,21 +311,27 @@ fn signed_access_and_group_management_survive_independent_processes() {
             "SET_GOAL",
         ],
     );
-    ph(db, &["access", id, "move", "review", "0"]);
-    let rules = ph(db, &["access", id, "show"]);
+    ph(db, &["document", "access", id, "move", "review", "0"]);
+    let rules = ph(db, &["document", "access", id, "show"]);
     let grant = &rules["policy"]["grants"][0];
     assert_eq!(
         grant["capability"],
         serde_json::json!({"can":"execute","scope":"global","operation":["SET_GOAL"]})
     );
     assert_eq!(grant["principal"]["group"], group);
-    ph(db, &["access", id, "revoke", "review"]);
-    ph(db, &["access", group, "remove-member", "0xab"]);
-    assert_eq!(ph(db, &["access", group, "members"]), serde_json::json!([]));
-    ph(db, &["access", id, "revoke", "owner"]);
-    assert!(!invoke(db, &["get", id]).status.success());
-    ph(db, &["access", id, "restore-owner"]);
-    assert_eq!(ph(db, &["get", id])["state"]["auth"], file["state"]["auth"]);
+    ph(db, &["document", "access", id, "revoke", "review"]);
+    ph(db, &["document", "access", group, "remove-member", "0xab"]);
+    assert_eq!(
+        ph(db, &["document", "access", group, "members"]),
+        serde_json::json!([])
+    );
+    ph(db, &["document", "access", id, "revoke", "owner"]);
+    assert!(!invoke(db, &["document", "get", id]).status.success());
+    ph(db, &["document", "access", id, "restore-owner"]);
+    assert_eq!(
+        ph(db, &["document", "get", id])["state"]["auth"],
+        file["state"]["auth"]
+    );
 }
 #[test]
 fn usage_and_new_projects_name_the_installed_command() {
@@ -291,7 +341,7 @@ fn usage_and_new_projects_name_the_installed_command() {
     let program = format!("Usage: ph-rs{}", std::env::consts::EXE_SUFFIX);
     let help = command(root.path(), &["--help"]);
     assert!(String::from_utf8_lossy(&help.stdout).contains(&program));
-    for args in [&["drive", "create"][..], &["generate", "model"]] {
+    for args in [&["drive", "create"][..], &["generate", "document-model"]] {
         let error = command(root.path(), args);
         assert!(!error.status.success());
         let usage = format!("{program} {}", args.join(" "));
@@ -301,7 +351,7 @@ fn usage_and_new_projects_name_the_installed_command() {
     for template in ["notes", "tracker"] {
         let project = root.path().join(template);
         let path = project.to_str().unwrap();
-        let out = command(root.path(), &["new", "--template", template, path]);
+        let out = command(root.path(), &["init", "--template", template, path]);
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         let next = report["start"].to_string();
         assert!(!next.contains("\"ph "), "{next}");
@@ -328,10 +378,10 @@ fn a_command_refuses_the_runtime_options_it_does_not_use() {
     let root = tempfile::tempdir().unwrap();
     for (args, option) in [
         (
-            &["new", "demo", "--postgres-env", "NOPE"][..],
+            &["init", "demo", "--postgres-env", "NOPE"][..],
             "--postgres-env",
         ),
-        (&["--data-dir", "store", "new", "demo"], "--data-dir"),
+        (&["--data-dir", "store", "init", "demo"], "--data-dir"),
         (&["ps", "--config", "missing.json"], "--config"),
         (&["--branch", "draft", "ps"], "--branch"),
     ] {
@@ -341,7 +391,7 @@ fn a_command_refuses_the_runtime_options_it_does_not_use() {
         assert!(error.contains(option), "{args:?}: {error}");
     }
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    let help = command(root.path(), &["new", "--help"]);
+    let help = command(root.path(), &["init", "--help"]);
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--template"));
     assert!(
@@ -371,9 +421,12 @@ async fn doctor_names_every_damaged_document() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let source = root.path().join("source");
     let create = |name: &str| {
-        let id = ph(&source, &["create", "lab/sprint", name])["header"]["id"].clone();
+        let id = ph(&source, &["document", "create", "lab/sprint", name])["header"]["id"].clone();
         let id = id.as_str().unwrap().to_owned();
-        ph(&source, &["apply", &id, "SET_GOAL", r#"{"goal":"Ship"}"#]);
+        ph(
+            &source,
+            &["document", "apply", &id, "SET_GOAL", r#"{"goal":"Ship"}"#],
+        );
         id
     };
     let [input, hash, sound] = ["input", "hash", "sound"].map(create);
@@ -450,7 +503,7 @@ fn a_new_signing_key_keeps_the_history_of_the_old_one() {
     let error = String::from_utf8_lossy(&missing.stderr).into_owned();
     assert!(error.contains("there is no signing key"), "{error}");
 
-    let document = ph(db, &["create", "lab/sprint", "Plan"]);
+    let document = ph(db, &["document", "create", "lab/sprint", "Plan"]);
     let id = document["header"]["id"].as_str().unwrap();
     let before = ph(db, &["identity", "status"])["account"]["appKey"].clone();
     let result = ph(db, &["identity", "rotate"]);
@@ -458,22 +511,28 @@ fn a_new_signing_key_keeps_the_history_of_the_old_one() {
     assert_eq!(result["rotated"]["previousAppKey"], before);
     assert_eq!(result["rotated"]["appKey"], *after);
     assert_ne!(before, *after);
-    ph(db, &["rename", id, "Later"]);
+    ph(db, &["document", "rename", id, "Later"]);
     ph(db, &["doctor"]);
-    let history = ph(db, &["history", id]).to_string();
+    let history = ph(db, &["document", "history", id]).to_string();
     for key in [&before, after] {
         assert!(history.contains(key.as_str().unwrap()), "{key}: {history}");
     }
 
     // The account of a server without a wallet ends with its key.
-    let protected = ph(db, &["create", "lab/sprint", "Secret", "--protected"]);
+    let protected = ph(
+        db,
+        &["document", "create", "lab/sprint", "Secret", "--protected"],
+    );
     let protected = protected["header"]["id"].as_str().unwrap();
     let grant = serde_json::json!({
         "id":"self", "description":"This server", "effect":"allow",
         "principal":{"address":result["account"]["address"]},
         "capability":{"can":"execute","scope":"*"}
     });
-    ph(db, &["access", protected, "set", &grant.to_string()]);
+    ph(
+        db,
+        &["document", "access", protected, "set", &grant.to_string()],
+    );
     let out = invoke(db, &["identity", "rotate"]);
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -522,7 +581,7 @@ fn a_secrets_key_from_the_environment_changes_with_the_store() {
     // The store of the server is somewhere else.
     refused(&[current, next], "does not exist");
     assert!(!temp.path().join("reactor.sqlite3").exists());
-    ph(temp.path(), &["create", "lab/sprint", "Plan"]);
+    ph(temp.path(), &["document", "create", "lab/sprint", "Plan"]);
     refused(&[], "there is no workflow master key");
     refused(&[current], "Set PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY");
     assert_eq!(done(&[current, next]), false);
@@ -550,7 +609,10 @@ fn a_protected_document_survives_the_key_that_created_it() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let address = wallet("create")["account"]["address"].clone();
-    let document = ph(db, &["create", "lab/sprint", "Plan", "--protected"]);
+    let document = ph(
+        db,
+        &["document", "create", "lab/sprint", "Plan", "--protected"],
+    );
     let id = document["header"]["id"].as_str().unwrap();
     let key = ph(db, &["identity", "status"])["account"]["appKey"].clone();
 
@@ -565,19 +627,22 @@ fn a_protected_document_survives_the_key_that_created_it() {
         "id":"recovery", "description":"New owner", "effect":"allow",
         "principal":{"address":address}, "capability":{"can":"execute","scope":"*"}
     });
-    ph(db, &["access", id, "set", &grant.to_string()]);
+    ph(db, &["document", "access", id, "set", &grant.to_string()]);
     let result = ph(db, &["identity", "rotate"]);
     assert_eq!(
         result["rotated"]["abandonedDocuments"],
         serde_json::json!([])
     );
     assert_ne!(result["account"]["address"], address);
-    assert!(!invoke(db, &["get", id]).status.success());
+    assert!(!invoke(db, &["document", "get", id]).status.success());
     assert_eq!(wallet("login")["account"]["address"], address);
-    ph(db, &["access", id, "revoke", "owner"]);
-    ph(db, &["rename", id, "Later"]);
+    ph(db, &["document", "access", id, "revoke", "owner"]);
+    ph(db, &["document", "rename", id, "Later"]);
 
-    ph(db, &["create", "lab/sprint", "Lost", "--protected"]);
+    ph(
+        db,
+        &["document", "create", "lab/sprint", "Lost", "--protected"],
+    );
     let result = ph(db, &["identity", "rotate", "--abandon-documents"]);
     let lost = result["rotated"]["abandonedDocuments"].as_array().unwrap();
     assert_eq!(lost.len(), 1);

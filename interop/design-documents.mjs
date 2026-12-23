@@ -41,7 +41,8 @@ try {
   };
   const edit = async (id, action) =>
     (await write.execute(id, "main", [action])).readable;
-  const goal = async (id) => (await ph("get", id)).state.global.goal;
+  const goal = async (id) =>
+    (await ph("document", "get", id)).state.global.goal;
   const sync = async (letters) => {
     const { result } = await ph("sync", url, driveId);
     assert.deepEqual([result.pending, result.deadLetters], [0, letters]);
@@ -59,7 +60,13 @@ try {
   assert.equal(letter.errorType, "MODEL_UNAVAILABLE");
   assert.match(letter.error, /powerhouse\/document-model/);
 
-  await ph("apply", plan, "SET_GOAL", JSON.stringify({ goal: "From Rust" }));
+  await ph(
+    "document",
+    "apply",
+    plan,
+    "SET_GOAL",
+    JSON.stringify({ goal: "From Rust" }),
+  );
   await edit(design, setModelName({ name: "Bill" }));
   await sync(1);
   await until(async () => {
@@ -71,7 +78,7 @@ try {
   await edit(plan, Sprint.actions.setGoal({ goal: "Again" }));
   await sync(1);
   assert.equal(await goal(plan), "Again");
-  assert.equal((await ph("get", later)).header.id, later);
+  assert.equal((await ph("document", "get", later)).header.id, later);
   assert.equal((await read.get(design)).state.global.name, "Bill");
   console.log(
     "PASS a drive with the design of a document model synchronized its other documents in both directions",

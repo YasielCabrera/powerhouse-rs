@@ -46,12 +46,29 @@ try {
   const previous = await build("project/v1", "first");
   assert.equal(previous.models.length, 1);
   const drive = (
-    await run("first", "create", "powerhouse/reactor-drive", "Library")
+    await run(
+      "first",
+      "document",
+      "create",
+      "powerhouse/reactor-drive",
+      "Library",
+    )
   ).header.id;
-  const doc = (await run("first", "create", model, "Books", "--drive", drive))
-    .header.id;
-  await run("first", "apply", doc, "ADD_BOOK", JSON.stringify(book));
-  assert.deepEqual((await run("first", "get", doc)).state.global.books, [book]);
+  const doc = (
+    await run("first", "document", "create", model, "Books", "--drive", drive)
+  ).header.id;
+  await run(
+    "first",
+    "document",
+    "apply",
+    doc,
+    "ADD_BOOK",
+    JSON.stringify(book),
+  );
+  assert.deepEqual(
+    (await run("first", "document", "get", doc)).state.global.books,
+    [book],
+  );
   console.log(
     "PASS  Academy reading list v1 stored and reopened by the Rust CLI",
   );
@@ -65,9 +82,9 @@ try {
   );
   const updated = await build("project", "latest");
   assert.equal(updated.models.length, 2);
-  const before = await run("latest", "get", doc);
+  const before = await run("latest", "document", "get", doc);
   assert.equal(before.state.document.version, 1);
-  const after = await run("latest", "upgrade", doc, "2");
+  const after = await run("latest", "document", "upgrade", doc, "2");
   assert.equal(after.state.document.version, 2);
   const books = [{ ...book, year: 0 }];
   assert.deepEqual(after.state.global.books, books);
@@ -75,23 +92,30 @@ try {
   // archive also retains the migrated base for full replay.
   assert.deepEqual(after.initialState.global.books, books);
   assert.deepEqual(after.operations.global, []);
-  await run("latest", "export", doc, "books.zip");
+  await run("latest", "document", "export", doc, "books.zip");
   const archive = unzipSync(readFileSync(join(cwd, "books.zip")));
   const json = (name) => JSON.parse(new TextDecoder().decode(archive[name]));
   assert.deepEqual(json("state.json").global.books, []);
   assert.deepEqual(json("current-state.json").global.books, books);
   assert.equal(json("operations.json").global[0].action.type, "ADD_BOOK");
   // The old code can still read the document, but it cannot change it.
-  const old = await run("first", "get", doc);
+  const old = await run("first", "document", "get", doc);
   assert.deepEqual(old.state.global.books, books);
   const two = { id: "two", title: "Pines", author: "C. Zhou", year: 2024 };
   await assert.rejects(
-    run("first", "apply", doc, "ADD_BOOK", JSON.stringify(two)),
+    run("first", "document", "apply", doc, "ADD_BOOK", JSON.stringify(two)),
     /ModelUnavailable/,
   );
   books.push(two);
-  await run("latest", "apply", doc, "ADD_BOOK", JSON.stringify(two));
-  const recorded = await run("latest", "get", doc);
+  await run(
+    "latest",
+    "document",
+    "apply",
+    doc,
+    "ADD_BOOK",
+    JSON.stringify(two),
+  );
+  const recorded = await run("latest", "document", "get", doc);
   assert.equal((await run("latest", "doctor")).verifiedDocuments, 2);
   console.log(
     "PASS  v2 migration preserved v1 edits, kept old code read only and verified fresh replay",
@@ -163,7 +187,10 @@ try {
     sb.kill();
     await done;
   }
-  assert.deepEqual((await run("latest", "get", doc)).state.global.books, books);
+  assert.deepEqual(
+    (await run("latest", "document", "get", doc)).state.global.books,
+    books,
+  );
   assert.equal((await run("latest", "doctor")).verifiedDocuments, 2);
   console.log(
     "PASS  TypeScript peer replayed the family and wrote v2 to Rust, matching the hash across a cold restart",

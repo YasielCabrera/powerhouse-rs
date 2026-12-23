@@ -580,8 +580,9 @@ async function installer() {
   if (!env.PH_CARGO_PACKAGER && existsSync(packager))
     env.PH_CARGO_PACKAGER = packager;
   const build = ph(
-    "build",
+    "run",
     host,
+    "build",
     ...control,
     "--app",
     app,

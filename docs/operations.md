@@ -223,7 +223,7 @@ In a second terminal, select the drive ID recorded above. Use absolute paths for
 export DRIVE='<drive ID>'
 ph-rs --data-dir client sync --channel team --authenticated --audience team-server \
   "http://127.0.0.1:4001/team/d/$DRIVE"
-ph-rs --data-dir client create lab/sprint "Release" --drive "$DRIVE"
+ph-rs --data-dir client document create lab/sprint "Release" --drive "$DRIVE"
 ph-rs --data-dir client sync --channel team --authenticated --audience team-server \
   "http://127.0.0.1:4001/team/d/$DRIVE"
 ph-rs --data-dir client channels
@@ -420,7 +420,7 @@ The policy, the administrators and the default protection come from the settings
 | `ADMIN_ONLY` to `DOCUMENT_PERMISSIONS` | The start is refused until you confirm it if default protection is off, or if an owner opened a document. Grants apply again in any case |
 | `authorization.requireAuthenticatedCaller` or the licence check (`authorization.access`) removed | The start is refused until you confirm it, unless the policy is `ADMIN_ONLY` |
 
-To confirm, add `--confirm-open` to one start of `ph-switchboard`, `ph-rs serve`, `ph-rs run` or `ph-rs dev`. The server then stores the new settings, and later starts do not need the option. No settings file or variable can confirm, so a missing `.env` does not open a protected server. The server compares with the settings of its last start, so start it once with the protected settings after an update from a release without this check.
+To confirm, add `--confirm-open` to one start of `ph-switchboard`, `ph-rs switchboard`, `ph-rs run` or `ph-rs dev`. The server then stores the new settings, and later starts do not need the option. No settings file or variable can confirm, so a missing `.env` does not open a protected server. The server compares with the settings of its last start, so start it once with the protected settings after an update from a release without this check.
 
 ## Match peer behavior
 
@@ -442,7 +442,7 @@ Use `ph-rs host protocol protocol.json` with the contents of `node.protocol` to 
 
 A Rust profile with `featureFlags` omitted enables the four document features. Explicit `featureFlags: {}` uses the TypeScript defaults of false for the four features. This port requires v2 signatures and base reducer 3 with undo V3. Set all the values intentionally. Compare with the peer's protocol, model inventory and replay cases before accepting traffic. Stored profiles pin the selected behavior. A mismatched fingerprint needs an explicit migration or an isolated replacement, never a silent change during restart. See [protocol validation](../crates/ph-reactor/src/protocol.rs).
 
-A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` seeds a drive once. The runtime keeps its receipt across restarts. The configured slug, ID and model selection determine whether a declaration can join an existing collection. Use `ph-rs access --help` for scope grants and group controls. With `ph-rs delete ID`, `--cascade` follows the `child` relationship. `--cascade-files` also follows drive membership. Other incoming references, including unreadable parents, prevent an apparent orphan from being deleted by cascade. Review the deletion plan through the SDK before choosing propagation. `--keep-slug` preserves the document's slug. Soft deletion and a signed privacy purge have different recovery properties.
+A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` seeds a drive once. The runtime keeps its receipt across restarts. The configured slug, ID and model selection determine whether a declaration can join an existing collection. Use `ph-rs document access --help` for scope grants and group controls. With `ph-rs document delete ID`, `--cascade` follows the `child` relationship. `--cascade-files` also follows drive membership. Other incoming references, including unreadable parents, prevent an apparent orphan from being deleted by cascade. Review the deletion plan through the SDK before choosing propagation. `--keep-slug` preserves the document's slug. Soft deletion and a signed privacy purge have different recovery properties.
 
 ## Configuration and services
 
@@ -485,7 +485,7 @@ A server combines these layers. Each layer wins over the layers above it in the 
 | Shell | Environment variables |
 | Command-line options | See `ph-switchboard --help` |
 
-This applies to `ph-switchboard`, and to `ph-rs serve`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the protocol, the storage and `reactor.workflows`, a host file also wins over `.env`, as in TypeScript. The variables of `.env` win over its [`config.switchboard`](#settings-of-a-host-file). `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
+This applies to `ph-switchboard`, and to `ph-rs switchboard`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the protocol, the storage and `reactor.workflows`, a host file also wins over `.env`, as in TypeScript. The variables of `.env` win over its [`config.switchboard`](#settings-of-a-host-file). `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
 
 Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
 
@@ -510,7 +510,7 @@ Startup logs one warning that lists the other server keys of the file, such as `
 
 An explicit `OPEN` policy in the `--config` file or the environment wins over `auth.enabled`, and startup warns about it. Files that an earlier `ph-rs host import` wrote contain that policy. Remove their `authorization` section, or import the host again.
 
-A project that `ph-rs new` generates has its own server. It reads the same environment and project file.
+A project that `ph-rs init` generates has its own server. It reads the same environment and project file.
 
 ### Storage, network and packages
 
@@ -540,7 +540,7 @@ The metrics that OTLP export sends have the names, units and labels of the TypeS
 
 One process at a time writes to a store. It holds a lease in the database and renews it while it runs. `node.leaseMs` sets the length, 30 seconds by default. Use the same length for all servers of a store. The database checks the lease inside each write, so two processes never both write. Never delete the lease record to take over from a running server.
 
-**A server waits for the lease of another one.** `ph-switchboard`, `ph-rs serve`, `ph-rs run` and `ph-rs dev` wait 5 seconds longer than their lease, so one start succeeds after a crash. Set another time with `server.leaseWaitMs` or `PH_LEASE_WAIT_MS`. `0` turns the wait off. During the wait, `/health` answers 200 and everything else answers 503. The log names the process that has the lease and the time left. `--check` and the other `ph-rs` commands do not wait. Their error names the same things, and what to do instead. See [work with a running server](#work-with-a-running-server).
+**A server waits for the lease of another one.** `ph-switchboard`, `ph-rs switchboard`, `ph-rs run` and `ph-rs dev` wait 5 seconds longer than their lease, so one start succeeds after a crash. Set another time with `server.leaseWaitMs` or `PH_LEASE_WAIT_MS`. `0` turns the wait off. During the wait, `/health` answers 200 and everything else answers 503. The log names the process that has the lease and the time left. `--check` and the other `ph-rs` commands do not wait. Their error names the same things, and what to do instead. See [work with a running server](#work-with-a-running-server).
 
 - **To replace a server with the same version**, start the new one and stop the old one. The new server becomes ready within a few seconds after a clean stop. If both use the same address, the new one answers health checks only after the old one has stopped.
 - **For an upgrade**, stop the old server first. The start of a new version can change the tables before it waits, and the old server cannot write to them after that.
@@ -556,7 +556,7 @@ One process at a time writes to a store. It holds a lease in the database and re
 A server keeps its store for itself, so most `ph-rs` commands cannot open that store at the same time. **Add `--url` to send a document command to the server instead**:
 
 ```sh
-ph-rs list --url http://localhost:4001
+ph-rs document list --url http://localhost:4001
 export TEAM_TOKEN="$(ph-rs --data-dir client access-token --expiry 1h)"
 ph-rs drive list team --url https://docs.example.org --token-env TEAM_TOKEN
 ```
@@ -649,7 +649,7 @@ This server supports only documents with base-reducer 3 and signature 2. The Typ
 The copy has the same contents, folders, grants and relationships. In the contents, the script replaces each ID of a copied document or folder with the new one. It replaces an ID that you chose, such as `office`, only where it is the whole text. These things do not move:
 
 - The history. Each copy starts with the present contents, so the earlier operations and their signatures stay in the old store.
-- The slug of the drive. After the import, set it with `ph-rs apply <new drive ID> SET_SLUG '{"slug":"archive"}'`. For a protected drive, an account with a grant must do this in Connect or over GraphQL.
+- The slug of the drive. After the import, set it with `ph-rs document apply <new drive ID> SET_SLUG '{"slug":"archive"}'`. For a protected drive, an account with a grant must do this in Connect or over GraphQL.
 - Links from documents outside the drive, and grants to a group outside the drive. They still name the old IDs.
 
 The script also copies the documents of the drive that already have the supported protocol. The import moves their originals too, with a second drive if the original drive had an earlier format. Delete the one that you do not need.
@@ -667,7 +667,7 @@ If the script stops with an error, restore the backup before you run it again. O
 
    Use another channel name for each drive. For a server with access control, [enroll the new server](#enroll-a-client-and-synchronize-a-private-drive) and add `--authenticated`. In the result, `pending`, `held` and `deadLetters` must be 0, and `heldByServer` must be an empty list. It names the documents that the old server does not send, because this server does not support their protocol. It is `null` if the old server does not tell, which needs an administrator there. [Copy those documents](#copy-documents-of-an-earlier-protocol) first.
 
-3. Compare the documents of both servers. A document outside every drive does not sync. Export it and use `ph-rs import`.
+3. Compare the documents of both servers. A document outside every drive does not sync. Export it and use `ph-rs document import`.
 4. Copy what does not sync: grants and other access settings, attachments, and the tables of packages.
 5. Start the new server and point your clients to it. Keep the old store until you have checked the result.
 
@@ -1019,7 +1019,7 @@ Clients keep their channel when a server restarts with other features, gets an o
 
 TypeScript's `client.drives.create` and Connect make a `powerhouse/document-drive`. Before you synchronize or import one, set `node.documentDrive` to `true` in a server configuration, or `documentDrive` in a runtime configuration. Without the setting, Rust refuses the drive with `ModelUnavailable: powerhouse/document-drive`. The setting replaces the `lab/drive` example, because both use the GraphQL name `DocumentDrive`. A `powerhouse/reactor-drive` needs no setting.
 
-`ph-rs import <file>` opens a file that TypeScript exported. When the last state hash in the file differs from the state that Rust computes, it stores nothing and fails with `HashMismatchError`. Rust cannot compare a protected document before it stores the file, so it logs a warning for that one. An operation that a reducer or an access rule rejected is a normal part of a history. The import keeps it with its reason, succeeds and prints the number of such operations as `rejectedOperations`.
+`ph-rs document import <file>` opens a file that TypeScript exported. When the last state hash in the file differs from the state that Rust computes, it stores nothing and fails with `HashMismatchError`. Rust cannot compare a protected document before it stores the file, so it logs a warning for that one. An operation that a reducer or an access rule rejected is a normal part of a history. The import keeps it with its reason, succeeds and prints the number of such operations as `rejectedOperations`.
 
 When the state of a synchronized drive differs from the peer, Rust keeps the rows and adds a `HASH_MISMATCH` dead letter to the channel. The message names the row and both hashes. The dead letter goes away when a later row gives both peers the same state again. The usual cause is a peer with another version of the drive model. While the model of a drive is missing here, the drive is [read only](#models-that-change-or-disappear). Rust then compares nothing and keeps an earlier dead letter.
 
@@ -1224,7 +1224,7 @@ A server has the `analytics` query and the `analyticsStore` of packages, as in T
 
 ### MCP tools
 
-A server offers its documents to MCP clients at `/mcp`, as in TypeScript. **It admits the callers that GraphQL admits, with the same permissions.** On an `OPEN` server a client needs no token. With another policy, a client without a token can call the tools, but it gets only what GraphQL gives it. With `authorization.requireAuthenticatedCaller`, it gets status 401. A client sends its token as `Authorization: Bearer …`, and `ph-rs token` prints one.
+A server offers its documents to MCP clients at `/mcp`, as in TypeScript. **It admits the callers that GraphQL admits, with the same permissions.** On an `OPEN` server a client needs no token. With another policy, a client without a token can call the tools, but it gets only what GraphQL gives it. With `authorization.requireAuthenticatedCaller`, it gets status 401. A client sends its token as `Authorization: Bearer …`, and `ph-rs access-token` prints one.
 
 `mcp` in the `--config` file controls the endpoint:
 
@@ -1342,7 +1342,7 @@ A server with the `OPEN` policy checks nobody, so every local page and program c
 3. Start the server. Then get a token in a second terminal.
 
    ```sh
-   ph-rs --switchboard-config server.json serve
+   ph-rs --switchboard-config server.json switchboard
    ph-rs --data-dir data access-token --expiry 1h
    ```
 
@@ -1592,7 +1592,7 @@ Both commands need a stopped server, and they refuse while a server has the stor
 The creator of a protected document is an app key, and nobody can change the creator later. A new key does not get those rights. So before you replace the key, give a wallet account full access to each protected document that this server created:
 
 ```sh
-ph-rs --switchboard-config team.json access '<document ID>' set \
+ph-rs --switchboard-config team.json document access '<document ID>' set \
   '{"id":"recovery","description":"New owner","effect":"allow","principal":{"address":"<wallet address>"},"capability":{"can":"execute","scope":"*"}}'
 ```
 
@@ -1622,7 +1622,7 @@ If a command stops in the middle, start the server or repeat the command. Either
 ```sh
 ph-rs --switchboard-config team.json identity credential > old-credential.json
 node -e 'const c=crypto.subtle;c.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]).then(async k=>console.log(JSON.stringify({publicKey:await c.exportKey("jwk",k.publicKey),privateKey:await c.exportKey("jwk",k.privateKey)})))'
-ph-rs --switchboard-config team.json identity logout
+ph-rs --switchboard-config team.json logout
 ph-rs --switchboard-config team.json identity revoke '<wallet address>' '<old app DID>'
 ph-rs --switchboard-config team.json identity login
 ```
@@ -1637,7 +1637,7 @@ The new key does not stop the old one elsewhere. Do this on every server that tr
 2. Trust the new key. Run `identity credential` on the server with the new key, and `identity grant` with that file on the other server.
 3. Remove the old credential file from `node.issuedCredentials`, add the new one, and restart the server. Do this on your own server too, if it lists its own credential. Operations that a server already stores stay valid. A new server that starts without a backup needs the old file for them. See [Add a replica after a credential ended](#add-a-replica-after-a-credential-ended).
 4. Replace the old key in `authorization.purgeAuthorities`.
-5. Remove the grants of the old key from the documents: `ph-rs access '<document ID>' revoke owner`, or the ID of the grant.
+5. Remove the grants of the old key from the documents: `ph-rs document access '<document ID>' revoke owner`, or the ID of the grant.
 6. If the new key signs in with another wallet address, give each connection of your server that signs in a new ID: `id` in `peers`, or `--channel` of `ph-rs sync`. A channel belongs to an address, so the old ID fails with `ChannelOwnerMismatchError`. The new channel synchronizes everything again and stores nothing twice. With the same address, the connections continue without a change.
 
 **Two rights of the old key remain, as in TypeScript.** Revoking a key ends its sign-in, but operations carry their own signature, and only the signer states their time:

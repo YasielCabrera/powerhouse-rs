@@ -23,7 +23,7 @@ The server listens on loopback with a separate `.server` directory. Open [Graphi
 ## Add a module
 
 ```sh
-ph-rs generate model task
+ph-rs generate document-model task
 ph-rs generate editor task --model task
 ph-rs generate subgraph task-stats --model task
 ph-rs generate processor task-index --model task

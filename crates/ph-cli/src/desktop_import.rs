@@ -16,7 +16,7 @@ use std::{
 pub struct Options {
     /// The data folder of the app. It contains .ph/reactor-storage.
     folder: PathBuf,
-    /// The Rust app has a native window (`ph-rs build` without --tauri).
+    /// The Rust app has a native window (`ph-rs run HOST build` without --tauri).
     #[arg(long)]
     window: bool,
     /// Leave out the documents that this version cannot open. Without this

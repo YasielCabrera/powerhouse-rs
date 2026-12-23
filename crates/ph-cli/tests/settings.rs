@@ -143,7 +143,7 @@ fn every_way_to_start_a_server_reads_the_settings_of_the_project() {
     let folder = project.path();
     let host = export(elsewhere.path());
     let root = folder.to_str().unwrap();
-    let serve = || command(folder, &["--memory", "serve", "--port", "0"]);
+    let serve = || command(folder, &["--memory", "switchboard", "--port", "0"]);
     let run = || {
         // The project decides, not the folder of the shell.
         let args = ["--memory", "run", &host, "--project", root, "--port", "0"];
@@ -203,7 +203,7 @@ fn an_imported_host_leaves_the_access_policy_to_the_project() {
         "--memory",
         "--switchboard-config",
         "deployment/switchboard.json",
-        "serve",
+        "switchboard",
         "--port",
         "0",
     ];
@@ -217,7 +217,7 @@ fn an_imported_host_leaves_the_access_policy_to_the_project() {
         "PH_SWITCHBOARD_CONFIG=team.json\n",
     )
     .unwrap();
-    let args = ["--memory", "serve", "--port", "0"];
+    let args = ["--memory", "switchboard", "--port", "0"];
     assert_eq!(anonymous(command(folder.path(), &args)), 401);
 }
 
@@ -253,7 +253,7 @@ fn a_host_file_decides_who_can_write() {
         json!({"policy": "ADMIN_ONLY", "admins": [ADMIN]})
     );
     let mut serve = vec!["--memory", "--switchboard-config", path];
-    serve.extend(["serve", "--port", "0"]);
+    serve.extend(["switchboard", "--port", "0"]);
     let answer = Server::start(command(folder.path(), &serve)).ask(None, CREATE);
     assert!(answer.contains("errors"), "{answer}");
 }
@@ -428,8 +428,8 @@ fn no_command_opens_a_pglite_folder() {
             data,
             "--check",
         ][..],
-        &["--data-dir", data, "list"],
-        &["--data-dir", data, "serve", "--port", "0"],
+        &["--data-dir", data, "document", "list"],
+        &["--data-dir", data, "switchboard", "--port", "0"],
     ] {
         let output = command(shell.path(), args).output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
@@ -706,7 +706,7 @@ fn the_error_about_workflows_leads_to_the_first_run() {
     let args = [
         "--switchboard-config",
         "server.json",
-        "serve",
+        "switchboard",
         "--port",
         "0",
     ];
@@ -744,7 +744,9 @@ fn the_error_about_workflows_leads_to_the_first_run() {
         let output = child.wait_with_output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {error}");
-        serde_json::from_slice(&output.stdout).unwrap()
+        let text = String::from_utf8(output.stdout).unwrap();
+        // The token is the only output that is not JSON.
+        serde_json::from_str(&text).unwrap_or_else(|_| text.trim_end().into())
     };
     // A test has no terminal for the password.
     let created = run(&["--password-stdin"], "a password\n");
@@ -761,7 +763,7 @@ fn the_error_about_workflows_leads_to_the_first_run() {
 
     let server = Server::start(command(folder, &args));
     // The server is running, and owns the store.
-    let token = run(&[], "")["token"].as_str().unwrap().to_owned();
+    let token = format!("Bearer {}", run(&[], "").as_str().unwrap());
     let query = help
         .lines()
         .find(|line| line.contains("mutation {"))

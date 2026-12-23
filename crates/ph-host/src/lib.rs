@@ -342,8 +342,9 @@ impl Export {
             DESKTOP => {
                 let runner: settings::DesktopRunner = parse(&label, "runner", &host.runner)?;
                 let shell = runner.shell.as_ref();
-                let tauri = "ph-rs build --tauri uses the published shell.";
-                let rust = "ph-rs build packages the Rust server instead of a TypeScript one.";
+                let tauri = "ph-rs run HOST build --tauri uses the published shell.";
+                let rust =
+                    "ph-rs run HOST build packages the Rust server instead of a TypeScript one.";
                 for (key, set, why) in [
                     (
                         "shell.project",

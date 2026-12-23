@@ -42,7 +42,7 @@ try {
       );
     const report = await ph("sync", link);
     assert.equal(report.result.deadLetters, 0);
-    const doc = await ph("get", member);
+    const doc = await ph("document", "get", member);
     assert.equal(doc.header.id, member);
     assert.equal(doc.header.documentType, "lab/sprint");
     assert.equal((await ph("sync", p.url, canonical)).channel, report.channel);

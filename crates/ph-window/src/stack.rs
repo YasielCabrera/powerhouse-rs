@@ -1,4 +1,4 @@
-//! The service of an app from `ph-rs build --tauri`, without its process.
+//! The service of an app from `ph-rs run HOST build --tauri`, without its process.
 use crate::{Gate, Service, environment};
 use anyhow::{Context, Result, ensure};
 use ph_packages::archive::{Application, file_digest};

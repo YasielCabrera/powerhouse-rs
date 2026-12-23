@@ -125,8 +125,9 @@ async function build(
     run(
       "target/debug/ph-rs",
       [
-        "build",
+        "run",
         project,
+        "build",
         "--project",
         source,
         "--app",

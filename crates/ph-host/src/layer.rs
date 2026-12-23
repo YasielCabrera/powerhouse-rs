@@ -215,7 +215,7 @@ impl Switchboard {
         if renown.source.is_some_and(|v| v != RenownSource::Remote) {
             return Err(self.refused(
                 "auth.renown.source other than remote",
-                "To host credentials on this server, set node.renownDirectory in the --config file of ph-rs serve",
+                "To host credentials on this server, set node.renownDirectory in the --config file of ph-rs switchboard",
             ));
         }
         unused(

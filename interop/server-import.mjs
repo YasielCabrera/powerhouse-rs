@@ -292,7 +292,7 @@ try {
   host = undefined;
 
   for (const { id, name: which, history } of store.documents) {
-    const rows = await ph(...server, "history", id);
+    const rows = await ph(...server, "document", "history", id);
     if (which === "deleted") continue;
     assert.deepEqual(
       inOrder(rows.map((row) => row.operation ?? row)),
@@ -314,14 +314,14 @@ try {
 
   // A user deletes the new drive and gives its address to another document. A
   // later run names the drive and does the rest.
-  await ph(...server, "delete", office.id);
+  await ph(...server, "document", "delete", office.id);
   for (const expected of [/was deleted/, /belongs to another document/]) {
     const last = await move();
     const { reason } = last.skipped.find(({ id }) => id === ids.office);
     assert.match(reason, expected);
     assert.deepEqual([last.documents, last.unchanged], [0, count - 1]);
     const slug = JSON.stringify({ slug: "office" });
-    await ph(...server, "apply", ids.undone, "SET_SLUG", slug);
+    await ph(...server, "document", "apply", ids.undone, "SET_SLUG", slug);
   }
   console.log("PASS a drive that was deleted here did not stop a later import");
 } finally {

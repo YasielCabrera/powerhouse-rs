@@ -302,14 +302,15 @@ console.log(
 
 const http = pieces[0];
 const root = mkdtempSync(join(resolve("target"), "block-forms-"));
-const ph = async (...args) => {
+const text = async (...args) => {
   const child = promisify(execFile)(resolve("target/debug/ph-rs"), args, {
     cwd: root,
     timeout: 60000,
   });
   child.child.stdin.end(randomBytes(24).toString("hex") + "\n");
-  return JSON.parse((await child).stdout);
+  return (await child).stdout;
 };
+const ph = async (...args) => JSON.parse(await text(...args));
 let server;
 try {
   const own = ["--data-dir", "data"];
@@ -320,7 +321,7 @@ try {
     ...["package", "import", resolve("node_modules", http.packageName)],
     ...["http", "--no-models", "--piece", "http"],
   );
-  const { token } = await ph(...own, "token", "--seconds", "600");
+  const token = await text(...own, "access-token", "--expiry", "600s");
   const settings = join(root, "server.json");
   const trigger = {
     id: "start",
@@ -348,7 +349,7 @@ try {
   const { url } = JSON.parse(line);
   const { createRuntimeClient } = reference;
   const client = createRuntimeClient(url + "/graphql/workflow-runtime", {
-    token: async () => token.replace(/^Bearer /, ""),
+    token: async () => token.trimEnd(),
   });
   const ask = async (field, variables = {}, types = "") => {
     const call = `query${types && `(${types})`}{workflowRuntime{answer:${field}}}`;

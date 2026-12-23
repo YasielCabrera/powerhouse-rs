@@ -482,9 +482,9 @@ async fn authenticate(State(host): State<Host>, mut request: Request, next: Next
         }
         Err(_) => {
             let message = if headers.contains_key(AUTHORIZATION) {
-                "Authentication failed. The token is invalid, expired or for another server. `ph-rs token` prints a new one."
+                "Authentication failed. The token is invalid, expired or for another server. `ph-rs access-token` prints a new one."
             } else {
-                "Authentication required. Send a token in the Authorization header. `ph-rs token` prints one."
+                "Authentication required. Send a token in the Authorization header. `ph-rs access-token` prints one."
             };
             return rpc_failure(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", message);
         }

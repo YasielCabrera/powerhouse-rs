@@ -13,7 +13,7 @@ const ph = resolve("target/debug/ph-rs");
 const secret = randomUUID() + " Æ";
 function command(data, ...args) {
   const password = args.at(-1) === "--password-stdin";
-  const child = spawnSync(ph, ["--data-dir", data, "identity", ...args], {
+  const child = spawnSync(ph, ["--data-dir", data, ...args], {
     cwd: dir,
     encoding: "utf8",
     input: password ? secret + "\n" : "",
@@ -23,7 +23,7 @@ function command(data, ...args) {
     throw Error(child.stderr || "identity command failed");
   return JSON.parse(child.stdout);
 }
-const run = (...args) => command("rust", ...args);
+const run = (...args) => command("rust", "identity", ...args);
 try {
   const source = join(dir, "local-key.ts");
   await cp(join(root, "packages/desktop/src/local-key.ts"), source);
@@ -55,15 +55,21 @@ try {
   );
   const vc = join(dir, "proof.json");
   await writeFile(vc, JSON.stringify(grant.credential));
-  const local = run("logout");
+  const local = command("rust", "logout");
   assert.equal(local.mode, "device");
   assert.equal(local.account.appKey, appDid);
   assert.notEqual(local.account.address, address);
   assert.equal(run("bind", vc).account.address.toLowerCase(), address);
-  assert.throws(() => command("other", "bind", vc), /another app key/);
-  const { granted } = command("server", "grant", vc);
+  assert.throws(
+    () => command("other", "identity", "bind", vc),
+    /another app key/,
+  );
+  const { granted } = command("server", "identity", "grant", vc);
   assert.equal(granted.address.toLowerCase(), address);
-  assert.equal(command("server", "revoke", address, appDid).revoked, 1);
+  assert.equal(
+    command("server", "identity", "revoke", address, appDid).revoked,
+    1,
+  );
   const record = JSON.parse(await readFile(vc));
   record.credentialSubject.app = "Refused edit";
   await writeFile(vc, JSON.stringify(record));
@@ -72,7 +78,7 @@ try {
   console.log(
     "PASS  TS-issued login, independent server enrollment and revocation, wrong DID and altered credential refusal",
   );
-  run("logout");
+  command("rust", "logout");
   const second = join(dir, "desktop.json");
   const secondAddress = await ts.createKeyFile(second, secret);
   const rust = run("login", "--wallet", second, "--password-stdin");

@@ -39,16 +39,17 @@ const readiness = `{portleReadiness {
   me {address isAdmin}
 }}`;
 
-/** The command line tool with the data of the client or of a server. */
-async function tool(data, ...args) {
+/** The output of the command line tool with the data of the client or of a server. */
+async function text(data, ...args) {
   const child = run(ph, ["--data-dir", file(data), ...args], {
     cwd: root,
     env,
     timeout: 30000,
   });
   child.child.stdin.end(randomBytes(24).toString("hex") + "\n");
-  return JSON.parse((await child).stdout);
+  return (await child).stdout;
 }
+const tool = async (...args) => JSON.parse(await text(...args));
 async function withServer(settings, use) {
   const child = spawn(server, ["--config", settings], {
     cwd: root,
@@ -116,7 +117,7 @@ try {
   );
   const proof = await tool("client", "identity", "credential");
   await writeFile(file("client.json"), JSON.stringify(proof), { mode: 0o600 });
-  const { token } = await tool("client", "token");
+  const token = "Bearer " + (await text("client", "access-token")).trimEnd();
   const settings = async (id, authorization) => {
     await tool(id, "identity", "grant", file("client.json"));
     await writeFile(

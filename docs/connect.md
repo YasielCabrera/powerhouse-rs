@@ -48,7 +48,7 @@ ph-rs connect build examples/field-notes -o target/notes.zip
 
 ## Put a project in the browser
 
-`ph-rs new ../notes` and `ph-rs new --template tracker ../planner` generate a Cargo workspace, cases, desktop application, service and Rust web editor. First run `cargo test --all-features` in the project to create its lockfile. Then [`ph-rs run connect`](applications.md#run-the-apps-of-a-project) builds and serves the browser app, and `ph-rs connect build . -o site.zip` writes a site for a server. Use `--sdk PATH` if the CLI moved. The generated README includes the service command.
+`ph-rs init ../notes` and `ph-rs init --template tracker ../planner` generate a Cargo workspace, cases, desktop application, service and Rust web editor. First run `cargo test --all-features` in the project to create its lockfile. Then [`ph-rs run connect`](applications.md#run-the-apps-of-a-project) builds and serves the browser app, and `ph-rs connect build . -o site.zip` writes a site for a server. Use `--sdk PATH` if the CLI moved. The generated README includes the service command.
 
 | Project input | Purpose |
 | --- | --- |

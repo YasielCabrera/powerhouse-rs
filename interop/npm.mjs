@@ -213,13 +213,15 @@ async function mixed({ documentModels, manifests }) {
     join(src("board"), "powerhouse.json"),
   ];
   const local = (...args) => command(...options, ...args);
-  const drive = (await local("create", "powerhouse/reactor-drive", "Release"))
-    .header.id;
+  const drive = (
+    await local("document", "create", "powerhouse/reactor-drive", "Release")
+  ).header.id;
   await assert.rejects(
-    local("create", "lab/board", "Invalid", "--version", "3"),
+    local("document", "create", "lab/board", "Invalid", "--version", "3"),
     /ModelUnavailable/,
   );
   const v1 = await local(
+    "document",
     "create",
     "lab/board",
     "Week",
@@ -231,12 +233,13 @@ async function mixed({ documentModels, manifests }) {
   const id = v1.header.id;
   assert.equal(v1.state.document.version, 1);
   await local(
+    "document",
     "apply",
     id,
     "RENAME_BOARD",
     JSON.stringify({ title: "Check old documents" }),
   );
-  const upgraded = await local("upgrade", id, "2");
+  const upgraded = await local("document", "upgrade", id, "2");
   assert.equal(upgraded.state.global.title, "Check old documents");
   const driveModel = loadRustModel(
     readFileSync(join(guest, "examples/reactor_drive_model.wasm")),
@@ -304,7 +307,10 @@ async function mixed({ documentModels, manifests }) {
       clearTimeout(timeout);
     }
   }
-  assert.equal((await local("get", id)).state.global.title, "Release week");
+  assert.equal(
+    (await local("document", "get", id)).state.global.title,
+    "Release week",
+  );
   assert.equal((await local("doctor")).verifiedDocuments, 2);
   console.log(
     "PASS  Executable npm family on TypeScript and Rust, historical upgrade, signed round trip and cold replay",
