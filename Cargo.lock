@@ -6147,6 +6147,7 @@ name = "ph-remote"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures",
  "gloo-timers",
  "ph-api",
@@ -6181,7 +6182,9 @@ dependencies = [
  "ph-api",
  "ph-examples",
  "ph-identity",
+ "ph-remote",
  "ph-sdk",
+ "ph-sync",
  "ph-sync-graphql",
  "ph-wire",
  "reqwest",
@@ -6415,6 +6418,7 @@ dependencies = [
  "ph-packages",
  "ph-privacy",
  "ph-processors",
+ "ph-router",
  "ph-runtime",
  "ph-sdk",
  "ph-secrets",

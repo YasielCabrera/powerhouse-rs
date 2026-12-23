@@ -1,5 +1,5 @@
 //! Read-only inspector. Traffic management belongs to the embedding ingress.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::Parser;
 use ph_cutover::{Scope, compare};
 use ph_remote::{Client, Graphql};
@@ -34,10 +34,7 @@ async fn main() -> Result<()> {
     let scope: Scope = serde_json::from_slice(&std::fs::read(args.profile)?)?;
     let primary = peer(&args.primary, args.primary_auth_env)?;
     let candidate = peer(&args.candidate, args.candidate_auth_env)?;
-    ensure!(
-        primary.transport().endpoint() != candidate.transport().endpoint(),
-        "identical endpoints"
-    );
+    ph_cutover::endpoints(&primary, &candidate)?;
     let checkpoint = compare(&primary, &candidate, &scope).await?;
     println!("{}", serde_json::to_string_pretty(&checkpoint)?);
     Ok(())

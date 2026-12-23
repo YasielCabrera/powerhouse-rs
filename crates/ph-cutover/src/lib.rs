@@ -143,6 +143,17 @@ pub struct Gate {
     configuration: String,
 }
 
+/// The addresses of both servers. They must differ.
+pub fn endpoints<'a>(primary: &'a Client, candidate: &'a Client) -> Result<[&'a str; 2]> {
+    let address = |client: &'a Client| {
+        let transport = client.transport().context("a cutover needs two servers")?;
+        anyhow::Ok(transport.endpoint())
+    };
+    let found = [address(primary)?, address(candidate)?];
+    ensure!(found[0] != found[1], "identical cutover endpoints");
+    Ok(found)
+}
+
 impl Gate {
     /// Both coordinators and writers must use the same durable journal. The
     /// endpoint pair and model set cannot be changed under an active pilot.
@@ -153,9 +164,7 @@ impl Gate {
         candidate: Client,
     ) -> Result<Self> {
         scope.validate()?;
-        let left = primary.transport().endpoint();
-        let right = candidate.transport().endpoint();
-        ensure!(left != right, "identical cutover endpoints");
+        let [left, right] = endpoints(&primary, &candidate)?;
         let configuration = ph_wire::digest(&json!([1, scope, left, right]))?;
         let gate = Self {
             journal,

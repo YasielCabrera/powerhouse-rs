@@ -3,13 +3,17 @@ use crate::{
     client::DOCUMENT, json,
 };
 use anyhow::{Context, ensure};
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 const PREFIX: &str = "router:v1:";
+const MAX_RETRY: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cursor {
     pub backend: String,
@@ -84,9 +88,9 @@ impl Router {
         let b = self.backend(&c.backend)?;
         let mut query = query.clone();
         query.variables["paging"] = json!({"cursor":c.cursor,"limit":limit});
-        let reply = tokio::time::timeout(self.options.probe_timeout, b.execute(&query))
-            .await
-            .context("read timeout")??;
+        let call = self.call(b);
+        let reply = b.within(self.options.probe_timeout, call.send(query));
+        let reply = reply.await?;
         let page: BackendPage = serde_json::from_value(reply)?;
         ensure!(
             !page.has_next_page
@@ -108,11 +112,8 @@ impl Router {
     ) -> Result<Page> {
         ensure!((1..=10_000).contains(&limit), "invalid page limit");
         let who = self.participants(cursor)?;
-        let responses = stream::iter(who.iter())
-            .map(|c| self.page_for(c, &request, limit))
-            .buffered(self.backends.len())
-            .collect::<Vec<_>>()
-            .await;
+        let asked = who.iter().map(|c| self.page_for(c, &request, limit));
+        let responses = futures::future::join_all(asked).await;
         let mut next = vec![];
         let mut results = vec![];
         let mut seen = BTreeMap::new();
@@ -141,7 +142,8 @@ impl Router {
                     }
                     seen.insert(id.to_owned(), results.len());
                     if request.field == "findDocuments" && self.cached(&key).is_none() {
-                        self.remember(&key, backend);
+                        let expires = self.provisional(backend, &BTreeSet::new());
+                        self.remember(&key, backend, expires);
                     }
                 }
                 results.push(item);
@@ -208,30 +210,88 @@ impl Router {
         .await
     }
 
-    /// Subscriptions remain bound to the original credentials. Stream errors
-    /// are visible so callers know to re-fetch after a disconnect or lag.
+    /// The changes of all backends, each one once. An item is one of these:
+    ///
+    /// - `{"backend","event"}`: a change that this backend reported.
+    /// - `{"backend","error"}`: this backend failed. The others continue.
+    /// - `{"backend","resumed":true}`: it is followed again. Read its documents
+    ///   again, because changes in between are not repeated.
+    ///
+    /// The stream ends only when you drop it. The call fails when no backend
+    /// accepts the subscription. Subscriptions keep the original credentials.
     pub async fn watch(&self, filter: &Filter) -> Result<Changes> {
         let q = format!(
             "subscription Watch($search:SearchFilterInput,$view:ViewFilterInput){{documentChanges(search:$search,view:$view){{type documents{{{DOCUMENT}}}context{{parentId childId}}}}}}"
         );
         let request = Request::new("documentChanges", q, filter_args(filter));
-        let mut sources = vec![];
-        for backend in self.backends.iter() {
-            ensure!(backend.available(), "backend {} down", backend.name);
-            let stream = backend.endpoint.subscribe(&request).await?;
-            let name = backend.name.clone();
-            sources.push(stream.map(move |event| (name.clone(), event)));
+        let opened = self.backends.iter().map(|b| b.subscribe(&request));
+        let opened = futures::future::join_all(opened).await;
+        if opened.iter().all(Result::is_err) {
+            let failed = self.backends.iter().zip(opened);
+            let failures = failed.filter_map(|(b, result)| {
+                Some(Failure {
+                    backend: b.name.clone(),
+                    reason: format!("{:#}", result.err()?),
+                })
+            });
+            return Err(Error::Partial(failures.collect()).into());
         }
-        let mut events = stream::select_all(sources);
+        let retry = self.options.watch_retry;
+        let sources = self.backends.iter().zip(opened).map(|(backend, first)| {
+            Box::pin(persist(backend.clone(), request.clone(), first, retry))
+        });
+        let mut items = stream::select_all(sources);
         let mut seen = LruCache::new(cap(self.options.subscription_capacity)?);
-        Ok(Box::pin(async_stream::try_stream! {
-            while let Some((source,event))=events.next().await {
-                let event=event.with_context(||format!("subscription failed on {source}"))?;
-                let id=Sha256::digest(serde_json::to_vec(&event)?);
-                if seen.get(&id).is_some_and(|s:&String|s!=&source){continue}
-                seen.put(id,source.clone());
-                yield json!({"backend":source,"event":event});
+        Ok(Box::pin(async_stream::stream! {
+            while let Some((source, item)) = items.next().await {
+                if let Some(event) = item.get("event") {
+                    let id = Sha256::digest(event.to_string());
+                    if seen.get(&id).is_some_and(|s: &String| s != &source) {
+                        continue;
+                    }
+                    seen.put(id, source.clone());
+                }
+                yield Ok(item);
             }
         }))
+    }
+}
+
+/// Follow one backend for ever, and report when it fails and when it is back.
+fn persist(
+    backend: Backend,
+    request: Request,
+    first: Result<Changes>,
+    retry: Duration,
+) -> impl Stream<Item = (String, Value)> + Send {
+    let name = backend.name.clone();
+    let report = move |key: &str, value: Value| (name.clone(), json!({"backend":name,key:value}));
+    async_stream::stream! {
+        let mut current = first;
+        let mut delay = retry;
+        loop {
+            let error = match current {
+                Ok(mut changes) => loop {
+                    match changes.next().await {
+                        Some(Ok(event)) => {
+                            delay = retry;
+                            yield report("event", event);
+                        }
+                        Some(Err(error)) => break format!("{error:#}"),
+                        None => break "the subscription ended".into(),
+                    }
+                },
+                Err(error) => format!("{error:#}"),
+            };
+            yield report("error", json!(error));
+            current = loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+                if let Ok(changes) = backend.subscribe(&request).await {
+                    break Ok(changes);
+                }
+            };
+            yield report("resumed", json!(true));
+        }
     }
 }

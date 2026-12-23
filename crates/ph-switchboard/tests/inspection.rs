@@ -371,5 +371,14 @@ async fn both_kinds_of_drives_are_listed_and_an_unknown_remote_is_not_found() ->
         "{answer}"
     );
     assert_eq!(answer["errors"][0]["message"], "Remote not found: nobody");
+
+    // A router reads the same facts before it selects a server.
+    let token = g.bearer.clone();
+    let server = ph_router::Graphql::new(&format!("{}/graphql", g.url))?;
+    let backend = ph_router::Backend::new("one", server.authenticated(move || Ok(token.clone())));
+    backend.refresh_facts().await?;
+    let facts = backend.current_facts();
+    assert!(facts.known && facts.durable_storage && !facts.workflows);
+    assert!(facts.document_types.unwrap().contains(kind));
     sb.stop().await
 }

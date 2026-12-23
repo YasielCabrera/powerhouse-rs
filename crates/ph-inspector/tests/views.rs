@@ -189,7 +189,10 @@ async fn a_damaged_document_drive_counts_what_it_cannot_read() -> Result<()> {
         "otherNodeCount",
         "unreadableNodeCount",
     ];
-    assert_eq!(counts.map(|name| row[name].as_u64().unwrap()), [7, 3, 1, 1, 2]);
+    assert_eq!(
+        counts.map(|name| row[name].as_u64().unwrap()),
+        [7, 3, 1, 1, 2]
+    );
 
     let none = async |_| Ok(None);
     let registry = client.reactor().registry();
