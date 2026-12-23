@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error = "0.1.20"
 ph-runtime = { path = "../ph-runtime" }
 ph-wire = { path = "../ph-wire" }
 url="2.5"

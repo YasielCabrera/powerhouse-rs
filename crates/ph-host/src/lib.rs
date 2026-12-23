@@ -5,6 +5,7 @@ mod browser;
 mod native;
 pub mod plugins;
 pub mod runs;
+mod settings;
 pub mod tokens;
 pub mod window;
 use anyhow::{Context, Result, bail, ensure};
@@ -12,6 +13,7 @@ pub use native::Server;
 use ph_runtime::{Config, DriveDeclaration, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use settings::{Member, parse};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -116,33 +118,6 @@ impl Host {
         .iter()
         .any(|value| !value.is_null() && *value != false)
     }
-
-    fn protocol(&self) -> Result<Protocol> {
-        let mut protocol: Protocol = self
-            .reactor
-            .get("protocol")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()?
-            .unwrap_or_default();
-        // A TS host with no explicit flags uses the TS fleet defaults.
-        protocol.feature_flags.get_or_insert_default();
-        protocol.resolve()?;
-        Ok(protocol)
-    }
-    fn drives(&self) -> Result<Vec<DriveDeclaration>> {
-        Ok(self
-            .reactor
-            .get("drives")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()?
-            .unwrap_or_default())
-    }
-    fn plugins(&self) -> Result<Vec<plugins::Selection>> {
-        let Some(v) = self.runner.get("plugins") else {
-            return Ok(vec![]);
-        };
-        plugins::active(v, "run")
-    }
 }
 
 impl Export {
@@ -224,42 +199,53 @@ impl Export {
         let mut browser = None;
         let mut desktop = None;
         let mut client = None;
+        let compound = self.host.children.is_some();
+        if compound {
+            self.wiring(&sources, &mut notices)?;
+        }
         for (key, folder, host) in self.members()? {
+            let label = if compound {
+                format!("the member {key} ({})", host.name)
+            } else {
+                format!("the host {}", host.name)
+            };
             ensure!(
                 !host.https(),
-                "the host {} serves HTTPS itself. A Rust server needs a proxy for this. Remove the https setting, and see \"Serve HTTPS\" in docs/deployment.md of powerhouse-rs",
-                host.name
+                "{label} serves HTTPS itself. A Rust server needs a proxy for this. Remove the https setting, and see \"Serve HTTPS\" in docs/deployment.md of powerhouse-rs"
             );
             match host.module()? {
-                "@powerhousedao/ph-cli/runners/switchboard" => {
+                SWITCHBOARD => {
                     ensure!(
                         server.is_none(),
                         "select a single Switchboard per deployment"
                     );
-                    let resolved: Host = serde_json::from_value(sources.resolve(&json!(host))?)?;
-                    let settings = Server::project(&resolved, &sources, &mut notices)?;
+                    let member = Member::read(label, &sources.host(&host)?)?;
+                    let settings = Server::project(&member, &sources, &mut notices)?;
                     sources.outputs.insert((folder, key), settings.outputs());
                     server = Some(settings);
                 }
-                "@powerhousedao/ph-cli/runners/connect" => {
+                CONNECT => {
                     ensure!(client.is_none(), "select a single Connect per deployment");
-                    client = Some(host);
+                    client = Some((label, host));
                 }
-                name => bail!("no Rust host adapter for {name}"),
+                name => bail!("{label}: no Rust host adapter for {name}"),
             }
         }
-        if let Some(host) = client {
-            let resolved: Host = serde_json::from_value(sources.resolve(&json!(host))?)?;
+        if let Some((label, host)) = client {
+            let resolved = sources.host(&host)?;
+            let member = Member::read(label, &resolved)?;
             if let Some(settings) = &server {
                 ensure!(
-                    settings.node.protocol.resolve()? == resolved.protocol()?.resolve()?,
+                    settings.node.protocol.resolve()? == browser::protocol(&member)?.resolve()?,
                     "host replay settings disagree"
                 );
             }
             browser = Some(browser::project(
+                &member,
                 &resolved,
                 &self.project.name,
                 &sources,
+                compound,
                 &mut notices,
             )?);
         }
@@ -273,7 +259,7 @@ impl Export {
             node.data_dir = Path::new(&sources.user_data).join("desktop");
             node.postgres_env = None;
             node.hypercore = None;
-            if self.host.module()? == "@powerhousedao/desktop/runner" {
+            if self.host.module()? == DESKTOP {
                 notices.push("The desktop profile runs as an embedded Rust node with its own storage. Use a remote drive declaration to follow a running server.".into());
             }
             desktop = Some(node);
@@ -287,7 +273,77 @@ impl Export {
             notices,
         })
     }
+
+    /// Check the settings of a compound host itself.
+    fn wiring(&self, sources: &Sources, notices: &mut Vec<String>) -> Result<()> {
+        let host = sources.host(&Host {
+            children: None,
+            ..self.host.clone()
+        })?;
+        let label = format!("the host {}", host.name);
+        let children = self.host.children.as_ref().context("missing members")?;
+        ensure!(
+            host.reactor.is_null(),
+            "{label}: a host with children has no reactor of its own. Move it to a member"
+        );
+        parse::<settings::Profile>(&label, "profile", &host.profile)?;
+        let wiring: settings::Wiring = parse(&label, "config", &host.config)?;
+        wiring.validate(&label, children)?;
+        let mut unused = |key: &str, why: &str| {
+            notices.push(format!("{label}: {key} has no effect here. {why}"));
+        };
+        if wiring.runtime_record == Some(false) {
+            unused(
+                "config.runtimeRecord",
+                "ph-rs run always writes a run record, because ph-rs ps and ph-rs stop need it.",
+            );
+        }
+        if wiring.csp_registry_sync == Some(true) {
+            unused("config.cspRegistrySync", REGISTRY);
+        }
+        match host.module()? {
+            // The schema of the generic runner accepts other keys.
+            COMPOUND => {}
+            DESKTOP => {
+                let runner: settings::DesktopRunner = parse(&label, "runner", &host.runner)?;
+                let shell = runner.shell.as_ref();
+                let tauri = "ph-rs build --tauri uses the published shell.";
+                let rust = "ph-rs build packages the Rust server instead of a TypeScript one.";
+                for (key, set, why) in [
+                    (
+                        "shell.project",
+                        shell.is_some_and(|shell| shell.project.is_some()),
+                        tauri,
+                    ),
+                    ("vendorStack", runner.vendor_stack.is_some(), rust),
+                    ("phCliVersion", runner.ph_cli_version.is_some(), rust),
+                    ("phCliSpec", runner.ph_cli_spec.is_some(), rust),
+                    ("bundleBackend", runner.bundle_backend.is_some(), rust),
+                ] {
+                    if set {
+                        unused(&format!("runner.{key}"), why);
+                    }
+                }
+            }
+            name => bail!("{label}: no Rust host adapter for {name}"),
+        }
+        if host.runner["defaultVerb"]
+            .as_str()
+            .is_some_and(|v| v != "run" && v != "serve")
+        {
+            unused("runner.defaultVerb", VERB);
+        }
+        Ok(())
+    }
 }
+
+const SWITCHBOARD: &str = "@powerhousedao/ph-cli/runners/switchboard";
+const CONNECT: &str = "@powerhousedao/ph-cli/runners/connect";
+const COMPOUND: &str = "@powerhousedao/host-core/runners/compound";
+const DESKTOP: &str = "@powerhousedao/desktop/runner";
+/// Why settings of the TypeScript package registry do nothing.
+const REGISTRY: &str = "A Rust host never loads packages from a registry while it runs.";
+const VERB: &str = "ph-rs run starts the host, and ph-rs dev opens it in a window. Both activate the plugins of the verb run.";
 
 #[cfg(test)]
 mod tests {

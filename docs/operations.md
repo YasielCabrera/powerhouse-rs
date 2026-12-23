@@ -62,6 +62,32 @@ ph-rs stop desktop --project "$PROJECT" --user-data "$PWD/profiles"
 
 The launch command publishes a host-core v2 record only after the service starts. Its record and lock live under `.ph/run` inside the selected user-data directory, or the project root if omitted. `ph-rs ps` also reads TypeScript records. It distinguishes live, foreign and stale owners. The Rust stop request addresses a specific active Rust session. It cannot signal another process from a stale PID. The original host-core stop path can also stop a Rust launcher. It sends a signal on macOS and Linux and uses the pipe `\\.\pipe\ph-stop-PID` on Windows. The [stop check](../interop/host-stop.mjs) runs it. Use [`ph-rs dev` and `ph-rs build`](desktop.md#open-connect-in-a-desktop-window) for a desktop window and installer.
 
+### Settings of a host file
+
+`ph-rs` checks a host file with the strict schemas of TypeScript. An unknown key stops every command that reads the file, and the error names the member and the key, such as `the member api (team-switchboard): unknown setting runner.prot`. An error never repeats the value.
+
+A valid setting that Rust does not have becomes a notice of `host inspect`, `host import` and `run`, or an error when the server would otherwise be less safe or lose data.
+
+| Setting | On a Rust host |
+| --- | --- |
+| `profile` | `name` names the app. `appId`, `icon` and `description` are for the installer |
+| `reactor.protocol`, `reactor.drives`, `reactor.workflows`, `reactor.renown` | Supported |
+| `reactor.backends` of a Switchboard | One `in-process` backend with `memory`, `path` or `postgres` storage. `packages` has no effect. Other kinds, a second backend and `readModel.url` are errors |
+| `reactor.backends` of Connect | One browser backend with `idb` or `memory` storage, and any number of `remote` backends on different servers |
+| `reactor.placement` | Supported by Connect without `primary`, which TypeScript refuses too. A server has one backend, so `drives` and `newDrives` give a notice there. A name that is not in `backends` is an error |
+| `reactor.router`, `reactor.namespace` | Supported by Connect. A notice on a server |
+| `runner.port` | Supported on a server and on a host with only a Connect. The server of a compound host serves its Connect too, so the port of that member gives a notice |
+| `runner.host` | A loopback address |
+| `runner.plugins` | The plugins of TypeScript that Rust has. Others need an approved [package](packages.md) |
+| `runner.strictPort` | A Rust server is [always strict](#a-port-that-is-in-use). `false` gives a notice |
+| `runner.dev`, `runner.defaultVerb: "dev"` | A notice. Use [`ph-rs dev`](packages.md#reload-a-package-while-you-edit-it) |
+| `runner.outDir`, `runner.openBrowser`, `runner.routes`, `runner.proxy`, `runner.devPlugins`, `cspRegistrySync` | A notice |
+| `config` of Connect | Supported, without packages from a registry |
+| `config.startOrder` of a compound host | Checked. The Switchboard always starts before Connect |
+| `config.runtimeRecord` | `false` gives a notice, because `ps` and `stop` need the record |
+| `runner.shell` of a desktop host | `window`, `tray` and `fileAssociations`. `shell.project` and the options for the TypeScript backend give a notice |
+| `https` | An error. See [Serve HTTPS](deployment.md#serve-https) |
+
 ## Enroll a client and synchronize a private drive
 
 Run this rehearsal in an empty directory with `ph-rs` and `ph-switchboard` on your path. Use a fresh development wallet. The server remains local and only this wallet is an administrator. Read [the executable scenario](../interop/deployment.mjs) for a version with dynamic ports, denial cases and a large attachment.

@@ -50,6 +50,11 @@ impl Sources {
         };
         resolver.render(input, 0)?.context("empty host expression")
     }
+
+    /// A copy of a host without tokens.
+    pub(crate) fn host(&self, host: &crate::Host) -> Result<crate::Host> {
+        Ok(serde_json::from_value(self.resolve(&json!(host))?)?)
+    }
 }
 
 struct Resolver<'a> {
