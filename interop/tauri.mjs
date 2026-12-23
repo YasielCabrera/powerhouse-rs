@@ -273,7 +273,7 @@ async function enter(page) {
 }
 const gql = (page, query) =>
   page.evaluate(async (query) => {
-    const token = await window.ph.renown.getBearerToken();
+    const token = await window.ph.renown.getBearerToken({ expiresIn: 600 });
     const result = await fetch("/graphql/r", {
       method: "POST",
       headers: {

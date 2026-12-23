@@ -2,7 +2,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 mod common;
 use common::{fixture, payload, statement};
 use ph_identity::{
-    AppKey, Claims, Credentials, IdentityError, IssuedCredentials, delegation_binding,
+    AppKey, Claims, Credentials, IdentityError, IssuedCredentials, TokenRules, delegation_binding,
     verify_bearer, verify_credential, verify_delegated_action, verify_delegation,
     verify_issued_credential,
 };
@@ -193,11 +193,11 @@ fn carrier_signature_and_authority_are_independent() {
     let key = AppKey::generate();
     let caller = account(&key);
     let header = key.bearer(WALLET, "eip155", 1, NOW, 60, None).unwrap();
-    let candidate = verify_bearer(&header, NOW, None).unwrap();
+    let candidate = verify_bearer(&header, NOW, &TokenRules::default()).unwrap();
     assert_eq!(candidate.subject(), caller.subject());
     let registry = Credentials::default();
     assert!(matches!(
-        registry.authenticate(&header, NOW, None),
+        registry.authenticate(&header, NOW, &TokenRules::default()),
         Err(IdentityError::NotAdmitted)
     ));
     let mut wrong = caller.clone();
@@ -216,7 +216,9 @@ fn carrier_signature_and_authority_are_independent() {
     lower.address = lower.address.to_lowercase();
     registry.grant(&lower, Some(NOW + 30)).unwrap();
     assert_eq!(
-        registry.authenticate(&header, NOW + 29, None).unwrap(),
+        registry
+            .authenticate(&header, NOW + 29, &TokenRules::default())
+            .unwrap(),
         candidate
     );
     assert!(!registry.is_authorized(&candidate, NOW + 30).unwrap());
@@ -270,14 +272,18 @@ fn websocket_rechecks_do_not_treat_bad_authorization_as_anonymous() {
     let header = client.bearer(WALLET, "eip155", 1, NOW, 60, None).unwrap();
     let db = Credentials::default();
     assert_eq!(
-        db.authenticate_websocket(&json!({}), NOW, None).unwrap(),
+        db.authenticate_websocket(&json!({}), NOW, &TokenRules::default())
+            .unwrap(),
         None
     );
     let params = json!({"authorization":header});
-    assert!(db.authenticate_websocket(&params, NOW, None).is_err());
+    assert!(
+        db.authenticate_websocket(&params, NOW, &TokenRules::default())
+            .is_err()
+    );
     db.grant(&user, None).unwrap();
     let connected = db
-        .authenticate_websocket(&params, NOW, None)
+        .authenticate_websocket(&params, NOW, &TokenRules::default())
         .unwrap()
         .unwrap();
     assert!(db.is_authorized(&connected, NOW + 1).unwrap());
@@ -289,7 +295,10 @@ fn websocket_rechecks_do_not_treat_bad_authorization_as_anonymous() {
         json!({"Authorization":header,"authorization":header}),
         json!([]),
     ] {
-        assert!(db.authenticate_websocket(&bad, NOW, None).is_err());
+        assert!(
+            db.authenticate_websocket(&bad, NOW, &TokenRules::default())
+                .is_err()
+        );
     }
 }
 
@@ -299,14 +308,14 @@ fn jwt_dates_audience_and_shape_are_enforced() {
     let header = key
         .bearer(WALLET, "eip155", 1, NOW, 30, Some("host"))
         .unwrap();
-    assert!(verify_bearer(&header, NOW, Some("host")).is_ok());
-    for (time, audience) in [
-        (NOW, None),
-        (NOW, Some("other")),
-        (NOW - 1, Some("host")),
-        (NOW + 30, Some("host")),
+    assert!(verify_bearer(&header, NOW, &TokenRules::audience("host")).is_ok());
+    for (time, rules) in [
+        (NOW, TokenRules::default()),
+        (NOW, TokenRules::audience("other")),
+        (NOW - 1, TokenRules::audience("host")),
+        (NOW + 30, TokenRules::audience("host")),
     ] {
-        assert!(verify_bearer(&header, time, audience).is_err());
+        assert!(verify_bearer(&header, time, &rules).is_err());
     }
     assert!(key.bearer(WALLET, "eip155", 1, NOW, 0, None).is_err());
     assert!(
@@ -337,8 +346,69 @@ fn jwt_dates_audience_and_shape_are_enforced() {
         ),
         format!("Bearer {}", "a".repeat(16 * 1024 + 1)),
     ] {
-        assert!(verify_bearer(&invalid, NOW, Some("host")).is_err());
+        assert!(verify_bearer(&invalid, NOW, &TokenRules::audience("host")).is_err());
     }
+}
+
+#[test]
+fn a_token_ends_within_the_longest_allowed_time() {
+    let key = AppKey::generate();
+    let bearer = |seconds| key.bearer(WALLET, "eip155", 1, NOW, seconds, None).unwrap();
+    let week = u64::from(TokenRules::DEFAULT_MAX_SECONDS);
+    let default = TokenRules::default();
+    assert!(verify_bearer(&bearer(week), NOW, &default).is_ok());
+    // The clock of the client is a minute ahead. The SDK leaves out the time
+    // of issue, so the token only looks longer.
+    assert!(verify_bearer(&bearer(week + 60), NOW, &default).is_ok());
+    assert!(matches!(
+        verify_bearer(&bearer(week * 2), NOW, &default),
+        Err(IdentityError::TooLong(_))
+    ));
+    let short = TokenRules {
+        max_seconds: 60,
+        ..Default::default()
+    };
+    assert!(verify_bearer(&bearer(60), NOW, &short).is_ok());
+    assert!(verify_bearer(&bearer(600), NOW, &short).is_err());
+}
+
+#[test]
+fn a_token_can_name_the_address_of_the_server_and_no_other() {
+    let key = AppKey::generate();
+    let accepts = |address: Option<&str>, audience: Option<&str>| {
+        let rules = TokenRules {
+            address: address.map(str::to_owned),
+            ..Default::default()
+        };
+        let header = key.bearer(WALLET, "eip155", 1, NOW, 30, audience).unwrap();
+        verify_bearer(&header, NOW, &rules).is_ok()
+    };
+    let root = "https://a.example.org";
+    let mounted = "https://a.example.org/team";
+    for (address, audience) in [
+        (root, "https://a.example.org"),
+        (root, "https://a.example.org/"),
+        (root, "https://a.example.org/graphql/r"),
+        (root, "https://a.example.org/attachments/reservations"),
+        (mounted, "https://a.example.org/team"),
+        (mounted, "https://a.example.org/team/graphql/r"),
+    ] {
+        assert!(accepts(Some(address), Some(audience)), "{audience}");
+        assert!(!accepts(None, Some(audience)), "{audience}");
+    }
+    for (address, audience) in [
+        (root, "https://b.example.org/graphql/r"),
+        (root, "https://a.example.org.evil.example/graphql/r"),
+        (root, "https://a.example.org:8443/graphql/r"),
+        (root, "http://a.example.org/graphql/r"),
+        (root, "https://a.example.org/team/graphql/r"),
+        (mounted, "https://a.example.org/graphql/r"),
+        (mounted, "https://a.example.org/team2/graphql/r"),
+        (root, "a.example.org"),
+    ] {
+        assert!(!accepts(Some(address), Some(audience)), "{audience}");
+    }
+    assert!(accepts(Some(root), None) && accepts(None, None));
 }
 
 #[test]
@@ -353,16 +423,24 @@ fn sdk_proofs_support_omitted_domain_and_reject_changed_claims() {
     assert_eq!(verify_credential(&omitted, now).unwrap(), granted);
     let registry = Credentials::default();
     registry.grant_credential(proof, now).unwrap();
-    let caller = registry.authenticate(header, now, Some("reactor")).unwrap();
-    assert!(caller.same_binding(&granted));
-    let undated = registry
-        .authenticate(data["undated"].as_str().unwrap(), now, None)
+    let caller = registry
+        .authenticate(header, now, &TokenRules::audience("reactor"))
         .unwrap();
-    assert!(undated.same_binding(&caller));
-    assert!(undated.expires_at.is_none());
+    assert!(caller.same_binding(&granted));
+    // The SDK creates such a token for a call without `expiresIn`.
+    assert!(matches!(
+        registry.authenticate(
+            data["undated"].as_str().unwrap(),
+            now,
+            &TokenRules::default()
+        ),
+        Err(IdentityError::Unlimited)
+    ));
+    let mut session = caller.clone();
+    session.expires_at = None;
     assert!(
         !registry
-            .is_authorized(&undated, granted.expires_at.unwrap())
+            .is_authorized(&session, granted.expires_at.unwrap())
             .unwrap()
     );
     assert!(verify_credential(proof, granted.expires_at.unwrap()).is_err());
@@ -437,7 +515,14 @@ fn delegated_actions_bind_signer_resource_environment_and_time() {
     );
     assert!(verify_delegated_action(action, Some("wrong-host")).is_err());
     let jwt = statement(action);
-    assert!(verify_bearer(&format!("Bearer {jwt}"), proof.issued_at, None).is_err());
+    assert!(
+        verify_bearer(
+            &format!("Bearer {jwt}"),
+            proof.issued_at,
+            &TokenRules::default()
+        )
+        .is_err()
+    );
     let mut signer = verify_issued_credential(&payload(jwt)["prf"]).unwrap();
     signer.app_key = proof.delegate.clone();
     let check = |when| verify_delegation(jwt, &signer, "PUBLISH_WORKFLOW", when, None);

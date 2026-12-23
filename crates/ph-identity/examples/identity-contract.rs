@@ -1,5 +1,7 @@
 //! Offline two-way Renown interoperability driver. Reads no local credentials.
-use ph_identity::{AppKey, Credentials, verify_bearer, verify_delegated_action};
+use ph_identity::{
+    AppKey, Credentials, IdentityError, TokenRules, verify_bearer, verify_delegated_action,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -24,13 +26,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let case: Challenge = serde_json::from_reader(io::stdin().lock())?;
     let registry = Credentials::default();
     let granted = registry.grant_credential(&case.credential, case.now)?;
-    let caller = registry.authenticate(&case.bearer, case.now, Some("reactor"))?;
+    let caller = registry.authenticate(&case.bearer, case.now, &TokenRules::audience("reactor"))?;
     assert!(caller.same_binding(&granted));
-    assert!(verify_bearer(&case.undated, case.now, None)?.same_binding(&granted));
+    // TypeScript accepts a token without an end time, and this port does not.
+    assert!(matches!(
+        verify_bearer(&case.undated, case.now, &TokenRules::default()),
+        Err(IdentityError::Unlimited)
+    ));
     assert!(registry.revoke(&granted)?);
     assert!(
         registry
-            .authenticate(&case.bearer, case.now, Some("reactor"))
+            .authenticate(&case.bearer, case.now, &TokenRules::audience("reactor"))
             .is_err()
     );
     let verified = verify_delegated_action(&case.action, Some(&case.environment))?.unwrap();

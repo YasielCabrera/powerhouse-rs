@@ -130,6 +130,39 @@ Run `ph-rs --data-dir client token --audience team-server` for a short-lived Gra
 
 For a self-hosted development authority, set `node.renownDirectory` to an object such as `{"chainId":1,"accounts":["<wallet address>"]}`. Choose a concrete list of accounts allowed to enroll with wallet proofs. A remote Renown authority and this local mode are mutually exclusive. When requiring a caller for all other routes, an enrollment client without an existing credential needs the exact exemption `authorization.requireAuthenticatedCallerExemptPaths: ["/graphql/renown"]`. Issuance and revocation still require proof. Inspect [the directory](../crates/ph-identity/src/directory.rs) and [the SDK rehearsal](../interop/renown-directory.mjs) before deploying. Never use a development seed or example wallet for a live account.
 
+### Which tokens a server accepts
+
+A client signs its own token with its app key and sends it in the `Authorization` header. Everybody who has the token can act as that user until it ends, so a server limits which tokens it takes.
+
+| Rule | Default | Setting |
+| --- | --- | --- |
+| **The token has an end time.** One without it is refused | Always on | None |
+| **It ends soon enough.** A token can be valid for this many seconds from now, plus 5 minutes for a client whose clock is ahead | 7 days | `authorization.maxTokenSeconds` or `PH_TOKEN_MAX_SECONDS`, at least 60 |
+| **It is not for another server.** A token that names an audience must name this server | See below | `authorization.audience`, or the public address |
+
+What a server accepts as its audience depends on what it knows about itself:
+
+| Setting | Accepted audience |
+| --- | --- |
+| `authorization.audience` | Exactly this text. A token without an audience is refused |
+| Only the [public address](#addresses-browsers-and-proxies) | The address with `server.prefix`, the same address with `/graphql`, `/attachments`, `/mcp` or `/d` and anything below it, or no audience |
+| Neither | No audience. A token that names one is refused, as in TypeScript |
+
+**Set `authorization.audience` when your clients can send one.** Without it, a token without an audience also works on every other server that trusts the same account. That is the default because Connect, Renown and the TypeScript CLI name no audience when they sync and query, so sign-in would fail. Rust clients take `--audience`, or `audience` in `peers`.
+
+These clients work with the defaults:
+
+| Client | Lifetime | Audience |
+| --- | --- | --- |
+| Connect, for sync and attachments | 10 seconds | None |
+| Connect, for GraphQL queries | 10 minutes | None |
+| Connect, for a link to a document on a server | 10 minutes | The sync address, such as `https://docs.example.org/graphql/r`. The link needs a public address in the settings |
+| `ph access-token` of TypeScript | 7 days, or `--expiry` | None, or `--audience` |
+| `ph keyframes` of TypeScript | 1 hour | None |
+| `ph-rs token` | 60 seconds, or `--seconds` | None, or `--audience` |
+
+If you set less than 600 seconds, Connect can sync but its queries fail. `ph keyframes` needs at least 3600 seconds. `ph access-token --expiry 30d` needs a higher limit. An application that calls `signIn` of the Renown SDK with a `username` or a `userImage` can sign in, but the SDK then saves the profile with a token that has no end time. A server with `node.renownDirectory` refuses that, so the profile stays empty. Call `upsertUserProfile` with a token from `getBearerToken({ expiresIn: 600 })` instead.
+
 ### Refused signatures
 
 A server verifies the last signature of each action. A client can sign an action again, for example when it sends an edit that was prepared offline, and the earlier signatures stay in the list. An action can carry at most 16 signatures.

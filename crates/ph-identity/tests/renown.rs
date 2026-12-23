@@ -3,14 +3,20 @@ use common::{fixture, payload, statement};
 use ph_identity::{
     Claims,
     RenownSource::{Rest, Switchboard},
-    switchboard_credentials_query, verify_bearer, verify_issued_response, verify_renown_response,
+    TokenRules, switchboard_credentials_query, verify_bearer, verify_issued_response,
+    verify_renown_response,
 };
 use serde_json::{Value, json};
 
 fn account() -> (i64, Claims, Value) {
     let data = fixture();
     let now = data["now"].as_i64().unwrap();
-    let claims = verify_bearer(data["bearer"].as_str().unwrap(), now, Some("reactor")).unwrap();
+    let claims = verify_bearer(
+        data["bearer"].as_str().unwrap(),
+        now,
+        &TokenRules::audience("reactor"),
+    )
+    .unwrap();
     let proof = payload(statement(&data["action"]))["prf"].clone();
     (now, claims, proof)
 }
@@ -187,7 +193,7 @@ mod http {
             let (endpoint, t) = serve_once(json!({"credential":credential}));
             let client = RenownClient::rest(&endpoint).unwrap();
             let verified = client
-                .authenticate(bearer, now, Some("reactor"))
+                .authenticate(bearer, now, &TokenRules::audience("reactor"))
                 .await
                 .unwrap();
             assert_eq!(verified, claims);

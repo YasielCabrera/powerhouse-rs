@@ -1,4 +1,5 @@
 use anyhow::Result;
+use ph_identity::TokenRules;
 use ph_runtime::{Config, Runtime, Wallet, now};
 use ph_sdk::Action;
 use serde_json::json;
@@ -23,13 +24,13 @@ async fn wallet_sign_in_and_out_invalidate_handles_and_preserve_history() -> Res
     assert!(device.apply(&doc.key(), edit("stale")).await.is_err());
     assert!(
         rt.credentials
-            .authenticate(&rt.bearer(300, None)?, now(), None)
+            .authenticate(&rt.bearer(300, None)?, now(), &TokenRules::default())
             .is_err()
     );
     rt.credentials.grant_credential(&delegation, now())?;
-    let member = rt
-        .credentials
-        .authenticate(&rt.bearer(300, None)?, now(), None)?;
+    let member =
+        rt.credentials
+            .authenticate(&rt.bearer(300, None)?, now(), &TokenRules::default())?;
     assert!(rt.account.same_binding(&member));
     rt.client.apply(&doc.key(), edit("Member")).await?;
     let account = rt.account.clone();

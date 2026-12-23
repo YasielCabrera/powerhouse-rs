@@ -5,7 +5,7 @@
 ## Admit a caller
 
 ```rust
-use ph_identity::{AppKey, Claims, Credentials};
+use ph_identity::{AppKey, Claims, Credentials, TokenRules};
 
 let now = 1_800_000_000;
 let app = AppKey::generate();
@@ -21,7 +21,7 @@ let account = Claims {
 };
 accounts.grant(&account, Some(now + 3600))?;
 let header = app.bearer(&account.address, "eip155", 1, now, 60, Some("reactor"))?;
-let caller = accounts.authenticate(&header, now, Some("reactor"))?;
+let caller = accounts.authenticate(&header, now, &TokenRules::audience("reactor"))?;
 assert_eq!(caller.subject(), account.subject());
 accounts.revoke(&account)?;
 assert!(!accounts.is_authorized(&caller, now + 1)?);
@@ -36,7 +36,7 @@ assert!(!accounts.is_authorized(&caller, now + 1)?);
 | Renown over HTTPS | Enable `renown-http` and configure `RenownClient::rest(origin)` or `RenownClient::switchboard(read_model_endpoint)`. Call `authenticate` on entry and `recheck` before continuing a subscription. The client sends only public lookup fields and rejects redirects. It limits replies to 1 MiB and requests to five seconds. Plain HTTP is accepted on loopback for development. |
 | Embedded read model | Use `switchboard_credentials_query` with `include_revoked = false`, then pass the trusted GraphQL response envelope to `verify_renown_response`. A trusted REST response is supported too. |
 
-Use HTTPS or a trusted local channel for bearer transport. These tokens can be replayed until expiry or revocation. The issuer uses ES256 with an explicit JWT type. An expected audience must be present and match. A token with an audience is rejected by an unconfigured host. Expiration is exclusive. The pinned SDK can omit expiration, so configure a finite grant deadline for such clients.
+Use HTTPS or a trusted local channel for bearer transport. These tokens can be replayed until expiry or revocation. The issuer uses ES256 with an explicit JWT type. `TokenRules` decides which tokens a host accepts. An expected audience must be present and match. Without one, a token can name the public address of the host or no audience, and a host without an address refuses every audience. Expiration is exclusive. A token without an end time, or with more than seven days left, is refused. The pinned SDK creates a token without an end time when the caller omits `expiresIn`. Read [which tokens a server accepts](../../docs/operations.md#which-tokens-a-server-accepts).
 
 `Credentials::authenticate_optional` handles optional HTTP credentials. `authenticate_websocket` accepts GraphQL connection parameters. A missing token yields no identity. An invalid one fails admission. Before delivering subscription updates, check `is_authorized` and recompute the current document read gate. Disk-backed registries observe revocations across processes on the next check. No positive network result is cached here.
 
