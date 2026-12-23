@@ -38,12 +38,13 @@ impl Probe {
     /// Add a package with these exports of `fixtures/probe.ts`.
     #[allow(dead_code)]
     pub fn package(&mut self, name: &str, entries: &[(&str, &str)]) -> Result<()> {
+        self.package_of(name, include_str!("../fixtures/probe.ts"), entries)
+    }
+    /// Add a package with these exports of another source.
+    pub fn package_of(&mut self, name: &str, source: &str, entries: &[(&str, &str)]) -> Result<()> {
         let folder = self.path(&name.replace(['@', '/'], "-"));
         std::fs::create_dir(&folder)?;
-        std::fs::write(
-            folder.join("probe.ts"),
-            include_str!("../fixtures/probe.ts"),
-        )?;
+        std::fs::write(folder.join("probe.ts"), source)?;
         let mut package = PackageManifest::new(name);
         package
             .artifacts

@@ -39,7 +39,10 @@ pub struct Config {
     pub attachments: Attachments,
     pub privacy: Option<ph_privacy::Options>,
     pub mcp: Option<ph_mcp::Options>,
-    pub analytics: bool,
+    /// The analytics graph and the `analyticsStore` of packages, which a
+    /// server has unless this is false. `true` also adds a `Count` row for
+    /// each document, which TypeScript does not have.
+    pub analytics: Option<bool>,
     pub ai: Option<ph_ai::Options>,
     pub telemetry: Option<ph_telemetry::Options>,
     /// Report failures to a service that understands the Sentry protocol.
@@ -86,7 +89,7 @@ impl Default for Config {
             attachments: Default::default(),
             privacy: None,
             mcp: None,
-            analytics: false,
+            analytics: None,
             ai: None,
             telemetry: None,
             error_reports: None,

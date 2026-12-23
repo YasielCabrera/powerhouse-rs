@@ -33,6 +33,7 @@ pub use package_http::Scope;
 pub use packages::starts_live;
 pub use ph_ai as ai;
 pub use ph_analytics as analytics;
+use ph_analytics::Analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Progress, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
@@ -524,12 +525,16 @@ impl Installation {
         let hooks = package_http::WebhookStore::new(&host);
         host.provide("webhooks", hooks.clone())?;
         host.recover().await?;
-        let counts = config
-            .analytics
-            .then(|| ph_analytics::Analytics::document_counts(reactor.clone()));
-        if let Some(service) = &counts {
+        let analytics = match config.analytics {
+            Some(false) => None,
+            Some(true) => Some(Analytics::document_counts(reactor.clone())),
+            None => Some(Analytics::new(reactor.clone())),
+        };
+        if let Some(service) = &analytics {
             Box::pin(service.prepare()).await?;
             host.provide("analytics", service.clone())?;
+        } else {
+            host.provide("analytics", provision::NoAnalytics)?;
         }
         let cache = if !config.attachments.enabled {
             None
@@ -765,16 +770,17 @@ impl Installation {
             .into_iter()
             .map(|p| Runner::shared(reactor.clone(), p))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(counts) = counts {
-            if let Some(projection) = counts.processor() {
+        if let Some(analytics) = analytics {
+            if let Some(projection) = analytics.processor() {
                 runners.push(Runner::new(reactor.clone(), projection)?);
             }
-            builder.mount(Arc::new(counts))?;
+            builder.mount(Arc::new(analytics))?;
         }
         for package in &runtime.packages {
             if runtime.manager.replaceable(&package.name) {
                 continue;
             }
+            provision.check_analytics(package);
             for (index, extension) in package.extensions.iter().enumerate() {
                 let (entry, options) = provision.entry(package, index)?;
                 let part = failures::part(&package.name, extension);

@@ -82,6 +82,9 @@ impl PackageService for Analytics {
         input: Value,
         write: bool,
     ) -> Result<Value> {
+        // The rows are the output of a processor, like its tables. They need
+        // no right to change documents.
+        let write = write || ctx.is_server();
         self.action(Access::Request(ctx), method, input, write)
             .await
     }

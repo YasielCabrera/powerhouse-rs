@@ -181,6 +181,7 @@ A restricted policy protects documents. It does not hide which software runs, be
 | Whether workflows run | Yes | Yes | Yes | No |
 | The address and key that sign for workflows | No | No | No | No |
 | Credentials and profiles in the graph of `node.renownDirectory` | Yes | Yes | Yes | No |
+| Analytics: metrics, currencies, dimensions and series | Yes | No | No | No |
 | Documents, their files, history, names, slugs and relationships | All | None | Only documents that their protection or a grant opens to everybody | None |
 | `/metrics` and `/operations` | Only on loopback | No | No | No |
 
@@ -781,6 +782,7 @@ More TypeScript names map onto a Rust option:
 | `PH_KEYFRAMES` | `node.keyframes`, as JSON |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
 | `PH_WORKFLOWS_*` | [`workflowLimits`](#workflow-limits-and-addresses) |
+| `PH_ANALYTICS_ENABLED` | `analytics`, only in this port. See [analytics](#analytics) |
 | `MCP_ENABLED` | Turns on `mcp`. The tools stay read-only until `mcp.allowWrites` is set |
 | `PH_INSPECTION_CALLS_PER_MINUTE` | `server.inspectionCallsPerMinute` (default 6). Operators have no limit |
 | `RENOWN_URL`, `SWITCHBOARD_URL` | `node.renown`. `SWITCHBOARD_URL` wins when both are set |
@@ -937,11 +939,25 @@ A deployment using the TypeScript S3 settings sets `PH_ATTACHMENT_STORAGE=s3` an
 
 The service issues a short-lived upload destination for a staging object. It checks the digest and size before publishing the content-addressed object. A signed download is available only through an authorized reference. Configure retention for abandoned staging data, and include the same storage settings during backup and recovery. The [S3 exercise](../scripts/verify-s3.py) uses isolated local buckets and a TypeScript SDK. Repeat it against the selected provider before relying on its policy, checksum and expiry behavior.
 
+### Analytics
+
+A server has the `analytics` query and the `analyticsStore` of packages, as in TypeScript. `analytics` in the `--config` file or `PH_ANALYTICS_ENABLED` changes this:
+
+| Value | Effect |
+| --- | --- |
+| Not set | The query and the store |
+| `true` | Also one row with the metric `Count` for each document, with the dimensions `model` and `branch`. TypeScript does not have these rows. Each edit then costs a few more writes, and each query reads one record for each document |
+| `false` | Neither of them. The start logs a warning for each package whose code uses `analyticsStore`. A call of the store fails with a message that says what to enable |
+
+- With the policy `OPEN`, everybody can read and change the rows. With every other policy, the query needs a supreme administrator, as in TypeScript, and so does a package that calls the store in a resolver. The processors of packages can always use it.
+- The store of a server that had analytics before is [converted at the first start](#storage-growth-and-cleanup).
+
 ### Additional services
 
 | Optional capability | Enable and verify |
 | --- | --- |
-| Analytics and inspection | `analytics: true` enables the analytics graph. Administrative inspection requires an administrator and a restricted policy. See [graph tests](../crates/ph-switchboard/tests). |
+| Analytics | On by default. See [analytics](#analytics). |
+| Inspection | Administrative inspection requires an administrator and a restricted policy. See [graph tests](../crates/ph-switchboard/tests). |
 | Drive folder graph | `server.driveNodes: true` serves `reactor-drive-nodes`, which reads a drive one folder at a time. Files the caller may not read are left out. See [its schema](../crates/ph-api/src/drives.graphql). |
 | Privacy | Configure `privacy`, authenticate an administrator and inject `PH_PRIVACY_DEPLOYMENT_SECRET` of at least 32 bytes. Keep it stable for the subject index. Inspect marker grace and deadline settings before enabling erasure. See [an erasure that does not finish](#an-erasure-that-does-not-finish). |
 | Workflow execution | Workflows need an administrator and a policy other than `OPEN`. See [run the first workflow](#run-the-first-workflow) and [who may use a workflow](#who-may-use-a-workflow). Register `workflows` and approved `workflowAccess` permissions. Configure `workflowOauth` for the selected providers. Protect callback and webhook endpoints. See [the workflow engine](../crates/ph-workflow) and [piece integration](../crates/ph-switchboard/tests/workflow_pieces.rs). |

@@ -46,6 +46,18 @@ impl VerifiedPackage {
             .chain(self.node_tree().map(|_| self.root.join("node_modules")))
             .collect()
     }
+    /// Whether the code of the package itself contains this word. Its npm
+    /// dependencies do not count.
+    pub fn mentions(&self, word: &str) -> bool {
+        let code = self.bytes.iter().filter(|(path, _)| {
+            let kinds = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"];
+            // Declarations only describe the code.
+            !path.ends_with(".d.ts") && kinds.iter().any(|kind| path.ends_with(kind))
+        });
+        let word = word.as_bytes();
+        code.into_iter()
+            .any(|(_, bytes)| bytes.windows(word.len()).any(|part| part == word))
+    }
     pub fn node_tree(&self) -> Option<&crate::NodeTree> {
         self.manifest.node_tree.as_ref()
     }

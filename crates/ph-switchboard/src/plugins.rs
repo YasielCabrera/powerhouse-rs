@@ -215,7 +215,7 @@ impl Pipeline {
             enable_document_model_subgraphs: config.server.model_graphs,
             inspection: config.server.inspection_admin,
             metrics: config.server.metrics,
-            analytics: config.analytics,
+            analytics: config.analytics != Some(false),
             packages: digests.keys().cloned().collect(),
             config_file: std::env::current_dir()?.join(super::config::PROJECT_FILE),
         };
@@ -291,7 +291,9 @@ impl Pipeline {
         config.server.model_graphs = self.options.enable_document_model_subgraphs;
         config.server.inspection_admin = self.options.inspection;
         config.server.metrics = self.options.metrics;
-        config.analytics = self.options.analytics;
+        if self.options.analytics != (config.analytics != Some(false)) {
+            config.analytics = Some(self.options.analytics);
+        }
         if self.options.mcp {
             config.mcp.get_or_insert_with(Default::default);
         } else {

@@ -11,7 +11,7 @@ async fn main() -> Result<()> {
     let mut config = Config::default();
     config.node.examples = true;
     let samples = std::env::args().any(|v| v == "--sample-ops");
-    config.analytics = samples;
+    config.analytics = samples.then_some(true);
     if samples {
         config.server.prefix = "/test".into();
     }

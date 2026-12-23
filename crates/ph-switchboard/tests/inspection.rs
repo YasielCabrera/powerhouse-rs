@@ -36,8 +36,8 @@ async fn inspection_http_access_load_feedback_live_telemetry_and_replay() -> Res
     config.node.examples = true;
     config.node.data_dir = temp.path().into();
     config.server.port = 0;
-    config.analytics = true;
     config.server.inspection_admin = true;
+    config.analytics = Some(true);
     assert!(config.validate().is_err());
     config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
     config.authorization.protected_by_default = true;
