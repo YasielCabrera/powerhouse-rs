@@ -27,9 +27,12 @@ const IGNORED: &[(&[&str], &str)] = &[
             "DYNAMIC_MODEL_LOADING",
             "PH_PACKAGES",
             "PH_REGISTRY_PACKAGES",
-            "PH_REGISTRY_URL",
         ],
-        "models come from approved manifests. List them in node.packages or node.catalog",
+        "this server never downloads packages. Run `ph-rs package add NAME --at-start` on this machine for each package, before the start",
+    ),
+    (
+        &["PH_REGISTRY_URL"],
+        "this server never downloads packages. Only `ph-rs package add` and `ph-rs registry` read it",
     ),
     (&["PH_DEFAULT_DRIVE_TYPE"], "declare drives in node.drives"),
     (

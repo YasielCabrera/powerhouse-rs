@@ -35,9 +35,10 @@ pub fn load_packages(
         for pin in package.models() {
             owned.insert(pin.id.clone());
         }
+        let name = package.name.clone();
         ensure!(
-            remaining.insert(package.name.clone(), package).is_none(),
-            "duplicate package name"
+            remaining.insert(name.clone(), package).is_none(),
+            "the packages of this start contain {name} twice"
         );
     }
     let mut defaults = vec![];

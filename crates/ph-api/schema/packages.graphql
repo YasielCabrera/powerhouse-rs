@@ -25,6 +25,22 @@ type InstallPackageResult {
   documentModelsLoaded: Int!
 }
 
+# A package that the operator approved on the machine of the server
+type ApprovedPackage {
+  # Package name (e.g., "@powerhousedao/vetra")
+  name: String!
+  # Package version if known
+  version: String
+  # Registry URL that the operator approved the package from
+  registryUrl: String!
+  # Document type IDs provided by this package
+  documentTypes: [String!]!
+  # Digest of the approved manifest
+  digest: String!
+  # Whether exactly these files are installed
+  installed: Boolean!
+}
+
 type PackagesQueries {
   # Get all installed packages
   installedPackages: [InstalledPackage!]!
@@ -47,6 +63,10 @@ type PackagesMutations {
     # Package name to uninstall
     name: String!
   ): Boolean!
+
+  # Read the approved packages again (requires admin access). It installs
+  # nothing. The TypeScript server does not have this field
+  reloadPackages: [ApprovedPackage!]!
 }
 
 type Query {

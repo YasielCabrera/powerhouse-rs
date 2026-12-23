@@ -48,6 +48,8 @@ The image has the server, Node 24 for packages, and nothing else to configure it
 
 The server never downloads a package. A package gets into the container as a folder that holds the approved files and the manifest `powerhouse.json`, and the settings file names the manifest.
 
+For a package from a registry, run [`ph-rs package add NAME --at-start --switchboard-config switchboard.json`](packages.md#add-a-published-package-to-a-server) on a computer with the operating system and the architecture of the container. It writes the files to `ph-packages` beside the settings file, and the settings name them with relative paths. Copy both to `/etc/powerhouse/`. For a package of your own:
+
 1. Build the package with `ph-rs package import SOURCE packages/boards --name @team/boards --standalone`, on a computer with the operating system and the architecture of the container. See [move a package to another machine](packages.md#move-a-package-to-another-machine).
 2. Write `switchboard.json` with the paths in the container:
 

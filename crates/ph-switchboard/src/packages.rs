@@ -4,7 +4,7 @@ use super::*;
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
 use ph_packages::VerifiedPackage;
 use ph_wire::Fault;
-use runtime::{PackageChange, PackageManager};
+use runtime::{Approval, Approved, PackageChange, PackageManager};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -67,6 +67,9 @@ struct State {
     active: Mutex<BTreeMap<String, Running>>,
     permanent: OnceLock<BTreeSet<String>>,
     manager: PackageManager,
+    approvals: Approvals,
+    /// What the settings approved at the start, for a server without files.
+    approved: Vec<Approved>,
     provision: Provision,
     priority: extensions::Priority,
     api: OnceLock<WeakApi>,
@@ -95,6 +98,8 @@ impl Packages {
             reserved_http: Default::default(),
             host,
             manager: runtime.manager.clone(),
+            approvals: config.approvals.clone(),
+            approved: config.node.catalog.clone(),
             reactor: runtime.reactor().clone(),
             active: Default::default(),
             permanent: Default::default(),
@@ -169,6 +174,13 @@ impl Packages {
         result
     }
     async fn stage(&self, package: Arc<VerifiedPackage>, failures: &Failures) -> Result<Running> {
+        ensure!(
+            starts_live(&package),
+            Fault::BAD_USER_INPUT.because(format!(
+                "PackageNeedsRestartError: {0} has a workflow piece or a lifecycle plugin, and these start only with the server. Run `ph-rs package add {0} --at-start` on the machine of the server, or list its manifest in node.packages. Then restart the server",
+                package.name
+            ))
+        );
         let mut running = Running::default();
         let host = &self.0.host;
         for (index, extension) in package.extensions.iter().enumerate() {
@@ -208,8 +220,9 @@ impl Packages {
         }
         ensure!(
             self.active()
-                .values()
-                .all(|p| p.names.is_disjoint(&running.names))
+                .iter()
+                .filter(|(name, _)| **name != package.name)
+                .all(|(_, p)| p.names.is_disjoint(&running.names))
                 && self
                     .0
                     .permanent
@@ -238,7 +251,7 @@ impl Packages {
     pub async fn restore(&self) -> Result<Vec<NodeGraph>> {
         let mut graphs = vec![];
         for p in self.manager().packages() {
-            if !self.manager().get(&p.name).is_some_and(|v| v.managed) {
+            if !self.manager().replaceable(&p.name) {
                 continue;
             }
             let mut running = self.stage(p.clone(), &self.0.failures).await?;
@@ -278,10 +291,16 @@ impl Packages {
         let mut remove = vec![];
         let mut insert: Vec<Arc<dyn Subgraph>> = vec![];
         if self.0.models {
-            for ty in &change.info.document_types {
+            let packages = change.old.iter().chain(&change.new);
+            let types: BTreeSet<_> = packages
+                .flat_map(|p| p.models().map(|m| m.id.as_str()))
+                .collect();
+            for ty in types {
                 let before = change.previous().latest(ty);
                 let after = change.registry.latest(ty);
-                if before.map(|m| m.version()) == after.map(|m| m.version()) {
+                // A new build can keep the version and change the model.
+                let replaced = change.old.is_some() && change.new.is_some();
+                if !replaced && before.map(|m| m.version()) == after.map(|m| m.version()) {
                     continue;
                 }
                 if let Some(m) = before {
@@ -296,12 +315,27 @@ impl Packages {
             for graph in &next.graphs {
                 insert.push(Arc::new(graph.clone()))
             }
-        } else {
+        }
+        if change.old.is_some() {
             let active = self.active();
             let current = active.get(&change.info.name).context("inactive package")?;
             remove.extend(current.graphs.iter().map(|g| g.name().to_owned()));
         }
         api.stage_with_models(&remove, insert, &change.registry)
+    }
+    /// Wait for our turn in the request. Once admitted, retain ownership
+    /// through schema publication and worker shutdown even on HTTP timeout.
+    async fn exclusive<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let serial = self.0.changes.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let _serial = serial;
+            work.await
+        })
+        .await
+        .context("package activation stopped")?
     }
     async fn change(
         &self,
@@ -311,31 +345,19 @@ impl Packages {
         install: bool,
     ) -> Result<Value> {
         ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
-        let serial = self.0.changes.clone().lock_owned().await;
         let (packages, ctx, name, url) = (
             self.clone(),
             ctx.clone(),
             name.to_owned(),
             url.map(str::to_owned),
         );
-        // Wait for our turn in the request. Once admitted, retain ownership
-        // through schema publication and worker shutdown even on HTTP timeout.
-        tokio::spawn(async move {
-            let _serial = serial;
+        self.exclusive(async move {
             packages
                 .change_locked(&ctx, &name, url.as_deref(), install)
                 .await
         })
         .await
-        .context("package activation stopped")?
-        .map_err(|error| {
-            if Fault::of(&error).is_some() || ph_api::store_unavailable(&error).is_some() {
-                error
-            } else {
-                // The operator needs the reason and not only the last step.
-                anyhow::anyhow!("{error:#}")
-            }
-        })
+        .map_err(explained)
     }
     async fn change_locked(
         &self,
@@ -345,7 +367,7 @@ impl Packages {
         install: bool,
     ) -> Result<Value> {
         let authorize = || -> Result<()> {
-            ensure!(self.0.running.load(Ordering::Acquire), "server closing");
+            self.open()?;
             ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
             Ok(())
         };
@@ -356,41 +378,104 @@ impl Packages {
         } else {
             self.manager().uninstall(r, name).await?
         };
+        let count = change.new.as_ref().map(|p| p.models().count());
+        let info = self.apply(change, authorize).await?;
+        Ok(match count {
+            Some(count) => json!({"package":info,"documentModelsLoaded":count}),
+            None => json!(true),
+        })
+    }
+    fn open(&self) -> Result<()> {
+        ensure!(self.0.running.load(Ordering::Acquire), "server closing");
+        Ok(())
+    }
+    /// Read the approvals of the operator again. No package starts by this.
+    async fn reload(&self, ctx: &RequestContext) -> Result<Value> {
+        ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
+        let packages = self.clone();
+        let approved = self.exclusive(async move {
+            packages.open()?;
+            let state = &packages.0;
+            let approved = state.approvals.read()?;
+            let approved = approved.unwrap_or_else(|| Approval {
+                catalog: state.approved.clone(),
+                packages: vec![],
+            });
+            state.manager.reload(approved).await
+        });
+        Ok(json!(approved.await.map_err(explained)?))
+    }
+    /// Start the new package, publish its routes with the commit, and stop the
+    /// old one after that. An error leaves everything as it was.
+    async fn apply(
+        &self,
+        change: PackageChange,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<runtime::Installed> {
+        let old = change.old.clone();
+        let applied = self.apply_new(change, authorize).await;
+        if applied.is_err()
+            && let Some(old) = &old
+        {
+            self.0.provision.keep(old);
+        }
+        applied
+    }
+    async fn apply_new(
+        &self,
+        change: PackageChange,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<runtime::Installed> {
         if let Some(site) = &self.0.site {
             site.check(&change.registry)?;
         }
-        let next = if install {
-            Some(
-                self.stage(change.package.clone(), &self.0.failures.strict())
-                    .await?,
-            )
-        } else {
-            None
+        let name = change.info.name.clone();
+        let next = match &change.new {
+            Some(package) => {
+                let failures = self.0.failures.strict();
+                Some(self.stage(package.clone(), &failures).await?)
+            }
+            None => None,
         };
         let schema = self.routes(&change, next.as_ref())?;
-        let count = change.package.models().count();
+        let ready = next.as_ref().map(|running| running.ready.clone());
         let mut stopped = None;
         let info = change
-            .commit(r, authorize, || {
+            .commit(&self.0.reactor, authorize, || {
                 let mut active = self.active();
                 schema.publish();
+                stopped = active.remove(&name);
                 if let Some(running) = next {
-                    running.ready.cancel();
-                    active.insert(name.to_string(), running);
-                } else {
-                    stopped = active.remove(name);
+                    active.insert(name.clone(), running);
                 }
             })
             .await?;
         if let Some(old) = stopped {
-            self.0.host.omitted.forget(name);
+            self.0.host.omitted.forget(&name);
             if let Err(e) = old.stop(self.0.timeout).await {
                 tracing::warn!(package=name,%e,"removed package required forced stop");
             }
-            return Ok(json!(true));
         }
-        Ok(json!({"package":info,"documentModelsLoaded":count}))
+        // The workers of both builds have the same names and positions, so the
+        // new ones wait until the old ones have stopped.
+        if let Some(ready) = ready {
+            ready.cancel();
+        }
+        Ok(info)
     }
+}
+/// The operator needs the reason and not only the last step.
+fn explained(error: anyhow::Error) -> anyhow::Error {
+    if Fault::of(&error).is_some() || ph_api::store_unavailable(&error).is_some() {
+        error
+    } else {
+        anyhow::anyhow!("{error:#}")
+    }
+}
+/// The workflow engine and the plugin hooks exist only from the start on.
+pub fn starts_live(package: &VerifiedPackage) -> bool {
+    let mut kinds = package.extensions.iter().map(|e| e.kind.as_str());
+    !kinds.any(|kind| matches!(kind, "piece" | "plugin"))
 }
 #[async_trait]
 impl Subgraph for Packages {
@@ -420,6 +505,7 @@ impl Subgraph for Packages {
                 )
                 .await
             }
+            "reloadPackages" => self.reload(ctx).await,
             _ => anyhow::bail!("unknown package operation"),
         }
     }

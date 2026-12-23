@@ -188,7 +188,7 @@ impl Project {
         }
         (!keys.is_empty()).then(|| {
             format!(
-                "{} has keys with no effect on this server: {}. List packages in node.packages and OAuth apps in workflowOauth",
+                "{} has keys with no effect on this server: {}. Add packages with `ph-rs package add NAME --at-start` and list OAuth apps in workflowOauth",
                 self.name,
                 keys.join(", ")
             )

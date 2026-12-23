@@ -344,11 +344,7 @@ impl Pipeline {
 
     pub fn setup(&self, runtime: &Runtime, services: &mut Services<'_>) -> Result<()> {
         for package in &runtime.packages {
-            if runtime
-                .manager
-                .get(&package.name)
-                .is_some_and(|p| p.managed)
-            {
+            if runtime.manager.replaceable(&package.name) {
                 ensure!(
                     package.extensions.iter().all(|e| e.kind != "plugin"),
                     "lifecycle plugins require a fixed deployment"

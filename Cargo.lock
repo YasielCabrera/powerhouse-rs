@@ -5486,6 +5486,7 @@ dependencies = [
  "dunce",
  "hex",
  "image",
+ "indexmap",
  "ph-api",
  "ph-attachments",
  "ph-codegen",
@@ -5506,6 +5507,7 @@ dependencies = [
  "ph-switchboard",
  "ph-sync",
  "ph-wire",
+ "reqwest",
  "resvg",
  "rpassword",
  "serde",
@@ -5513,6 +5515,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 

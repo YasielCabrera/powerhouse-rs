@@ -5,6 +5,7 @@ use crate::{Catalog, Config, Packages, Reactor, Registry, Store};
 use anyhow::{Context, Result, bail, ensure};
 use ph_packages::{PackageLoader, VerifiedPackage, verify};
 use ph_store::Commit;
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -72,10 +73,45 @@ impl Installed {
     }
 }
 
+/// A package that an administrator can install, for a listing.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Available {
+    #[serde(flatten)]
+    pub package: Installed,
+    /// Whether exactly these files run now.
+    pub installed: bool,
+}
+
+/// Stored documents, waiting work or another package need what a change takes
+/// away. A server that starts with the change can open them again.
+#[derive(Debug)]
+pub struct PackageInUse(String);
+impl std::fmt::Display for PackageInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PackageInUseError: {}", self.0)
+    }
+}
+impl std::error::Error for PackageInUse {}
+
+/// What the operator approves in the files of the server.
+#[derive(Clone, Debug, Default)]
+pub struct Approval {
+    /// An administrator can install these while the server runs.
+    pub catalog: Vec<Approved>,
+    /// Manifests that the server loads when it starts, and only then.
+    pub packages: Vec<PathBuf>,
+}
+
 type Records = BTreeMap<String, Installed>;
+#[derive(Clone)]
 struct Source {
     entry: Installed,
     package: Arc<VerifiedPackage>,
+    manifest: PathBuf,
+    /// The operator named the digest, so another one is an approved update
+    /// and not a file that changed by itself.
+    pinned: bool,
 }
 type Sources = BTreeMap<String, Source>;
 #[derive(Clone)]
@@ -86,7 +122,9 @@ struct State {
 }
 #[derive(Clone)]
 pub struct PackageManager {
-    allowed: Arc<Sources>,
+    allowed: Arc<RwLock<Sources>>,
+    /// Packages that were approved for the next start since this one.
+    waiting: Arc<RwLock<BTreeSet<String>>>,
     current: Arc<RwLock<State>>,
     loader: PackageLoader,
     gate: Arc<Mutex<()>>,
@@ -98,13 +136,17 @@ pub struct PackageChange {
     manager: PackageManager,
     previous: Arc<Registry>,
     next: State,
+    /// Models of the old package are not in the new registry.
     removing: bool,
     pub registry: Arc<Registry>,
-    pub package: Arc<VerifiedPackage>,
+    /// What runs until the commit, if this replaces or removes a package.
+    pub old: Option<Arc<VerifiedPackage>>,
+    /// What runs after the commit. A removal has none.
+    pub new: Option<Arc<VerifiedPackage>>,
     pub info: Installed,
 }
 
-fn sources(approved: Vec<Approved>, catalog: &Catalog) -> Result<Sources> {
+fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<Sources> {
     let mut sources = Sources::new();
     for source in approved {
         let url = url::Url::parse(&source.registry_url)?;
@@ -117,7 +159,9 @@ fn sources(approved: Vec<Approved>, catalog: &Catalog) -> Result<Sources> {
                 && url.fragment().is_none(),
             "use a registry label without credentials or query parameters"
         );
-        let package = Arc::new(verify(&source.manifest)?);
+        let package = verify(&source.manifest)
+            .with_context(|| format!("could not approve {}", source.manifest.display()))?;
+        let package = Arc::new(package);
         let entry = Installed::entry(&package, Some(&source))?;
         ensure!(
             source.digest.as_ref().is_none_or(|d| d == &entry.digest),
@@ -125,16 +169,25 @@ fn sources(approved: Vec<Approved>, catalog: &Catalog) -> Result<Sources> {
             entry.name
         );
         ensure!(
-            !catalog.packages.iter().any(|p| p.name == entry.name),
+            !fixed.contains(&entry.name),
             "package {} is already pinned by startup configuration",
             entry.name
         );
-        ensure!(
-            sources
-                .insert(entry.name.clone(), Source { entry, package })
-                .is_none(),
-            "duplicate approved package name"
-        );
+        let name = entry.name.clone();
+        let source = Source {
+            entry,
+            package,
+            pinned: source.digest.is_some(),
+            manifest: source.manifest,
+        };
+        let manifest = source.manifest.clone();
+        if let Some(other) = sources.insert(name.clone(), source) {
+            bail!(
+                "the approved packages list {name} twice, with {} and {}. Remove one of them from node.catalog or from ph-packages/catalog.json",
+                other.manifest.display(),
+                manifest.display()
+            );
+        }
     }
     Ok(sources)
 }
@@ -157,12 +210,24 @@ fn reopen(
     }
     let mut pending = BTreeSet::new();
     for (name, old) in prior.iter().filter(|(_, p)| p.managed) {
+        if records.contains_key(name) {
+            // The operator moved it to the packages of every start.
+            continue;
+        }
         let source = sources
             .get(name)
             .with_context(|| format!("restore approved manifest for active package {name}"))?;
-        let mut expected = source.entry.clone();
-        expected.installed_at = old.installed_at.clone();
-        ensure!(&expected == old, "active package pin changed: {name}");
+        let mut current = source.entry.clone();
+        if current.digest == old.digest {
+            current.installed_at = old.installed_at.clone();
+        } else {
+            tracing::info!("package {name} starts with its newly approved files");
+        }
+        ensure!(
+            &current == old || source.pinned,
+            "active package pin changed: {name}. If you changed it yourself, approve it again with its digest"
+        );
+        records.insert(name.clone(), current);
         pending.insert(name.clone());
     }
     while !pending.is_empty() {
@@ -180,7 +245,6 @@ fn reopen(
         let pkg = &sources[&name].package;
         loader.install_verified(&mut catalog.registry, pkg)?;
         catalog.packages.push(pkg.clone());
-        records.insert(name.clone(), prior[&name].clone());
         pending.remove(&name);
     }
     Ok((catalog, records))
@@ -202,7 +266,8 @@ impl PackageManager {
         let approved = cfg.catalog.clone();
         let factory = loader.clone();
         let (allowed, catalog, records, changed) = tokio::task::spawn_blocking(move || {
-            let allowed = sources(approved, &catalog)?;
+            let fixed = catalog.packages.iter().map(|p| p.name.clone()).collect();
+            let allowed = sources(approved, &fixed)?;
             let (catalog, records) = reopen(catalog, &allowed, &prior, &factory)?;
             let changed = records != prior;
             Ok::<_, anyhow::Error>((allowed, catalog, records, changed))
@@ -224,7 +289,8 @@ impl PackageManager {
         Ok((
             catalog,
             Self {
-                allowed: Arc::new(allowed),
+                allowed: Arc::new(RwLock::new(allowed)),
+                waiting: Default::default(),
                 current: Arc::new(RwLock::new(state)),
                 loader,
                 gate: Default::default(),
@@ -244,7 +310,7 @@ impl PackageManager {
     pub(crate) fn check_names<'a>(&self, limited: impl Iterator<Item = &'a String>) {
         let installed = self.state().records;
         for name in limited {
-            if !installed.contains_key(name) && !self.allowed.contains_key(name) {
+            if !installed.contains_key(name) && self.source(name).is_none() {
                 tracing::warn!(
                     "node.modelLimits.packages names {name}, but this server has no such package"
                 );
@@ -260,10 +326,60 @@ impl PackageManager {
     pub fn packages(&self) -> Packages {
         self.state().packages
     }
-    pub fn available(&self) -> Vec<String> {
-        self.allowed.keys().cloned().collect()
+    pub fn available(&self) -> Vec<Available> {
+        let installed = self.state().records;
+        let allowed = self.allowed.read().unwrap_or_else(|e| e.into_inner());
+        let entries = allowed.values().map(|source| {
+            let package = source.entry.clone();
+            let current = installed.get(&package.name);
+            Available {
+                installed: current.is_some_and(|p| p.digest == package.digest),
+                package,
+            }
+        });
+        entries.collect()
+    }
+    fn source(&self, name: &str) -> Option<Source> {
+        let allowed = self.allowed.read().unwrap_or_else(|e| e.into_inner());
+        allowed.get(name).cloned()
+    }
+    /// Whether the package can change while the server runs. The others are
+    /// a part of its start.
+    pub fn replaceable(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|p| p.managed)
+    }
+    /// Take over what the operator approved since the start. Nothing changes
+    /// if one of the manifests is not valid, and no package changes by itself.
+    pub async fn reload(&self, approval: Approval) -> Result<Vec<Available>> {
+        let _guard = self.gate.lock().await;
+        let records = self.state().records;
+        let fixed = records.values().filter(|p| !p.managed);
+        let fixed = fixed.map(|p| p.name.clone()).collect();
+        let (next, waiting) = tokio::task::spawn_blocking(move || {
+            // The next start checks these files. Here only the names matter.
+            let names = approval.packages.iter().filter_map(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                Some(manifest["name"].as_str()?.to_owned())
+            });
+            let names: BTreeSet<_> = names.collect();
+            Ok::<_, anyhow::Error>((sources(approval.catalog, &fixed)?, names))
+        })
+        .await??;
+        for name in records.values().filter(|p| p.managed).map(|p| &p.name) {
+            if !next.contains_key(name) && !waiting.contains(name) {
+                tracing::warn!(
+                    "{name} runs, but it is not approved any more. Uninstall it, because the next start needs its approval"
+                );
+            }
+        }
+        *self.allowed.write().unwrap_or_else(|e| e.into_inner()) = next;
+        *self.waiting.write().unwrap_or_else(|e| e.into_inner()) = waiting;
+        Ok(self.available())
     }
 
+    /// Install an approved package, or replace the files that run by the ones
+    /// that the operator approved since.
     pub async fn install(
         &self,
         reactor: &Reactor,
@@ -271,99 +387,125 @@ impl PackageManager {
         registry: Option<&str>,
     ) -> Result<PackageChange> {
         let guard = self.gate.clone().lock_owned().await;
-        let mut next = self.state();
+        let source = self.source(name);
+        let current = self.get(name);
+        let waits = {
+            let waiting = self.waiting.read().unwrap_or_else(|e| e.into_inner());
+            waiting.contains(name) && current.as_ref().is_none_or(|p| p.managed)
+        };
         ensure!(
-            !next.records.contains_key(name),
-            "PackageAlreadyInstalledError"
+            source.is_some() || !waits,
+            Fault::BAD_USER_INPUT.because(format!(
+                "PackageNeedsRestartError: {name} is approved for the start of the server, and not for a change while it runs. Restart the server to load it"
+            ))
         );
-        let source = self.allowed.get(name).context("PackageNotApprovedError")?;
+        if let Some(current) = &current {
+            let update = source.as_ref().is_some_and(|source| {
+                current.managed && source.pinned && source.entry.digest != current.digest
+            });
+            ensure!(
+                update,
+                Fault::BAD_USER_INPUT.because("PackageAlreadyInstalledError")
+            );
+        }
+        let source = source.with_context(|| not_approved(name))?;
+        let place = &source.entry.registry_url;
         ensure!(
-            registry.is_none_or(|url| url == source.entry.registry_url),
-            "PackageNotApprovedError"
+            registry.is_none_or(|url| url.trim_end_matches('/') == place.trim_end_matches('/')),
+            Fault::BAD_USER_INPUT.because(format!(
+                "PackageNotApprovedError: the operator approved {name} from {place}"
+            ))
         );
         let mut info = source.entry.clone();
         info.installed_at = ph_wire::timestamp();
-        let previous = reactor.registry();
-        let mut candidate = (*previous).clone();
-        let loader = self.loader.clone();
-        let package = source.package.clone();
-        let draft = package.clone();
-        let registry = tokio::task::spawn_blocking(move || {
-            draft.recheck()?;
-            loader.install_verified(&mut candidate, &draft)?;
-            Ok::<_, anyhow::Error>(Arc::new(candidate))
-        })
-        .await??;
-        next.packages.push(package.clone());
-        next.records.insert(name.to_owned(), info.clone());
-        Ok(PackageChange {
-            _guard: guard,
-            manager: self.clone(),
-            previous,
-            registry,
-            next,
-            package,
-            info,
-            removing: false,
-        })
+        self.stage(guard, reactor, info, Some(source.package)).await
     }
     pub async fn uninstall(&self, reactor: &Reactor, name: &str) -> Result<PackageChange> {
         let guard = self.gate.clone().lock_owned().await;
-        let mut next = self.state();
-        let info = next
-            .records
-            .remove(name)
-            .context("PackageNotInstalledError")?;
+        let info = self.get(name).context("PackageNotInstalledError")?;
         ensure!(
             info.managed,
-            "PackagePinnedError: edit the startup configuration"
+            Fault::BAD_USER_INPUT.because(format!(
+                "PackagePinnedError: the server loads {name} when it starts. Remove its manifest from node.packages or from packages in ph-packages/catalog.json, and restart the server"
+            ))
         );
-        let package = self
-            .allowed
-            .get(name)
-            .context("PackageNotApprovedError")?
-            .package
-            .clone();
-        let removed: BTreeSet<_> = package
-            .models()
-            .map(|m| (m.id.as_str(), m.version))
-            .collect();
-        next.packages.retain(|p| p.name != name);
+        self.stage(guard, reactor, info, None).await
+    }
+    /// Prepare the registry in which `new` takes the place of the package with
+    /// this name. Without `new` the package leaves.
+    async fn stage(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        reactor: &Reactor,
+        info: Installed,
+        new: Option<Arc<VerifiedPackage>>,
+    ) -> Result<PackageChange> {
+        let mut next = self.state();
+        let old = next.packages.iter().position(|p| p.name == info.name);
+        let old = old.map(|index| next.packages.remove(index));
+        let provided: BTreeSet<_> = new.iter().flat_map(|p| p.models()).collect();
+        let lost = old.iter().flat_map(|p| p.models());
+        let lost: BTreeSet<_> = lost.filter(|pin| !provided.contains(pin)).collect();
         for p in &next.packages {
-            if p.requires()
-                .iter()
-                .any(|d| removed.contains(&(d.id.as_str(), d.version)))
-            {
-                bail!("PackageInUseError: required by {}", p.name)
+            if p.requires().iter().any(|pin| lost.contains(pin)) {
+                bail!(PackageInUse(format!("required by {}", p.name)))
             }
         }
+        let keys = |package: &Option<Arc<VerifiedPackage>>| -> BTreeSet<(String, u32)> {
+            let models = package.iter().flat_map(|p| p.models());
+            models.map(|m| (m.id.clone(), m.version)).collect()
+        };
+        let before = keys(&old);
+        let removing = !before.is_subset(&keys(&new));
         let previous = reactor.registry();
         let mut registry = Registry::new();
         registry.register_all(
             previous
                 .iter()
-                .filter(|m| !removed.contains(&(m.id(), m.version())))
+                .filter(|m| !before.contains(&(m.id().to_owned(), m.version())))
                 .cloned(),
         )?;
+        if let Some(package) = &new {
+            let loader = self.loader.clone();
+            let draft = package.clone();
+            registry = tokio::task::spawn_blocking(move || {
+                draft.recheck()?;
+                loader.install_verified(&mut registry, &draft)?;
+                Ok::<_, anyhow::Error>(registry)
+            })
+            .await??;
+            next.packages.push(package.clone());
+            next.records.insert(info.name.clone(), info.clone());
+        } else {
+            next.records.remove(&info.name);
+        }
         Ok(PackageChange {
             _guard: guard,
             manager: self.clone(),
             previous,
             registry: Arc::new(registry),
             next,
-            package,
+            old,
+            new,
             info,
-            removing: true,
+            removing,
         })
     }
+}
+
+/// Only the operator of the machine can approve a package, so say how.
+fn not_approved(name: &str) -> Fault {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "@/._-".contains(c);
+    let known = !name.is_empty() && name.len() <= 214 && name.chars().all(plain);
+    let name = if known { name } else { "NAME" };
+    Fault::BAD_USER_INPUT.because(format!(
+        "PackageNotApprovedError: this server never downloads packages. To approve {name}, run `ph-rs package add {name}` on the machine of the server. Then call reloadPackages and install it again"
+    ))
 }
 
 impl PackageChange {
     pub fn previous(&self) -> &Registry {
         &self.previous
-    }
-    pub fn removing(&self) -> bool {
-        self.removing
     }
     /// Persist pins and membership atomically. The synchronous publication
     /// callback is used by Switchboard to expose precompiled routes immediately
@@ -378,7 +520,8 @@ impl PackageChange {
             Arc::ptr_eq(reactor.store(), &self.manager.store),
             "different deployment owner"
         );
-        let mut lock = reactor.model_update(&self.previous, self.removing).await?;
+        let lock = reactor.model_update(&self.previous, self.removing).await;
+        let mut lock = lock.context(PackageInUse("it cannot change now".into()))?;
         let policy = ph_sdk::ModelPolicy {
             strict: self.manager.strict,
             previous: ph_sdk::model_set(&self.previous),
@@ -386,7 +529,7 @@ impl PackageChange {
         let (mut batch, report) =
             ph_sdk::compare_models(self.manager.store.as_ref(), &self.registry, &policy)
                 .await
-                .context("PackageInUseError: history must stay replayable")?;
+                .context(PackageInUse("history must stay replayable".into()))?;
         batch
             .guard(STATE, KEY, self.next.revision)
             .put(STATE, KEY, json!(self.next.records));

@@ -26,10 +26,11 @@ use axum::{
     response::IntoResponse,
 };
 pub use config::{
-    Access, AccessControl, AccessMode, Attachments, Config, ConfigFile, Connect, Options,
-    ServerConfig,
+    Access, AccessControl, AccessMode, Approvals, Attachments, Config, ConfigFile, Connect,
+    Options, PACKAGES_FOLDER, ServerConfig, project_catalog,
 };
 pub use package_http::Scope;
+pub use packages::starts_live;
 pub use ph_ai as ai;
 pub use ph_analytics as analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
@@ -586,7 +587,7 @@ impl Installation {
         });
         let available = runtime.manager.available();
         provision.check_names(|name| {
-            available.iter().any(|known| known == name)
+            available.iter().any(|known| known.package.name == name)
                 || runtime.packages.iter().any(|package| package.name == name)
         });
         let mut pieces = vec![];
@@ -594,10 +595,7 @@ impl Installation {
             for (i, entry) in package.extensions.iter().enumerate() {
                 if entry.kind == "piece" {
                     ensure!(
-                        !runtime
-                            .manager
-                            .get(&package.name)
-                            .is_some_and(|p| p.managed),
+                        !runtime.manager.replaceable(&package.name),
                         "workflow pieces require a fixed deployment"
                     );
                     pieces.push(provision.entry(package, i)?);
@@ -773,11 +771,7 @@ impl Installation {
             builder.mount(Arc::new(counts))?;
         }
         for package in &runtime.packages {
-            if runtime
-                .manager
-                .get(&package.name)
-                .is_some_and(|p| p.managed)
-            {
+            if runtime.manager.replaceable(&package.name) {
                 continue;
             }
             for (index, extension) in package.extensions.iter().enumerate() {
@@ -816,7 +810,8 @@ impl Installation {
         }
         let workers = Supervisor::default();
         let priority = extensions::Priority::default();
-        if !runners.is_empty() || !config.node.catalog.is_empty() {
+        // Later packages can also have processors.
+        if !runners.is_empty() || config.approvals.exist() || !config.node.catalog.is_empty() {
             tasks.push(Arc::new(priority.clone()));
             runners = runners
                 .into_iter()

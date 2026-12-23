@@ -134,13 +134,22 @@ fn read_lock(path: &Path) -> Result<Release> {
     Ok(lock)
 }
 
+/// The registry that the caller names, or the one of the project.
+pub fn address(named: Option<&str>) -> Result<String> {
+    named.map_or_else(selected, |url| Ok(url.to_owned()))
+}
+pub fn client(address: &str, assets: &[String]) -> Result<Client> {
+    let mut client = Client::new(address)?;
+    for address in assets {
+        client = client.allow_assets(address)?;
+    }
+    Ok(client)
+}
+
 impl Options {
     fn client(&self) -> Result<Client> {
-        let address = match &self.registry {
-            Some(url) => url.clone(),
-            None => selected()?,
-        };
-        let mut client = Client::new(&address)?;
+        let address = address(self.registry.as_deref())?;
+        let mut client = client(&address, &self.asset_base)?;
         if let Some(key) = &self.token_env {
             ensure!(
                 self.registry.is_some(),
@@ -149,9 +158,6 @@ impl Options {
             let token =
                 zeroize::Zeroizing::new(std::env::var(key).context("missing registry token")?);
             client = client.bearer(&token)?;
-        }
-        for address in &self.asset_base {
-            client = client.allow_assets(address)?;
         }
         Ok(client)
     }

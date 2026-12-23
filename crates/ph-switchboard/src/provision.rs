@@ -192,6 +192,14 @@ impl Provision {
         open.insert(package.name.clone(), Arc::downgrade(&database));
         database
     }
+    /// The database takes its modules from this build again, because a newer
+    /// one did not start.
+    pub fn keep(&self, package: &Arc<VerifiedPackage>) {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(database) = open.get(&package.name).and_then(Weak::upgrade) {
+            database.update(Modules::Package(package.clone()));
+        }
+    }
     /// The databases of all packages that run.
     pub fn databases(&self) -> Vec<Arc<Database>> {
         let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
