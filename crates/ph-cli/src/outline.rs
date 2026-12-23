@@ -221,7 +221,11 @@ mod tests {
     fn prints_every_module_of_a_generated_project() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-notes");
-        scaffold::create(&project, None, Template::Notes)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Notes,
+        )?;
         #[derive(Parser)]
         struct Line {
             #[command(flatten)]
@@ -293,7 +297,11 @@ impl Subgraph for Own {}
     fn finds_the_modules_of_a_tracker() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().join("team-board");
-        scaffold::create(&project, None, Template::Tracker)?;
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Tracker,
+        )?;
         let report = outline(&project)?;
         let model = json!([{"name": "team-board", "path": "src/lib.rs",
             "type": "team-board/project-board", "cases": "cases/board.json"}]);

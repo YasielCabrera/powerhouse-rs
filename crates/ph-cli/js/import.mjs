@@ -33,7 +33,15 @@ let esbuild;
 try {
   esbuild = project("esbuild");
 } catch {
-  esbuild = fallback("esbuild");
+  try {
+    esbuild = fallback("esbuild");
+  } catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND") throw error;
+    throw new SourceError(
+      "This command needs the npm packages of the SDK. Run `npm ci --ignore-scripts` in " +
+        sdk,
+    );
+  }
 }
 function file(path) {
   try {

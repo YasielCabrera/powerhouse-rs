@@ -1,7 +1,6 @@
 //! Loads the documents of a TypeScript Reactor. `import-desktop` and
 //! `import-server` share it. Node reads the store, because only the TypeScript
 //! packages can open a PGlite folder.
-use crate::connect::sdk_root;
 use anyhow::{Context, Result, ensure};
 use ph_attachments::Header;
 use ph_identity::PermissionLevel;
@@ -114,7 +113,7 @@ impl Contents {
         let result = Command::new("node")
             .arg("crates/ph-cli/js/typescript-store.mjs")
             .arg(&path)
-            .current_dir(sdk_root(sdk)?)
+            .current_dir(crate::sdk::with_packages(sdk.as_deref())?)
             .output()
             .context("starting Node, which reads the TypeScript store")?;
         ensure!(

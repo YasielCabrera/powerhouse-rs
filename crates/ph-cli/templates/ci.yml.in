@@ -1,5 +1,5 @@
-# `ph-rs use REVISION` must select the SDK first. A path in Cargo.toml exists
-# only on your computer.
+# If Cargo.toml has a path for the SDK, run `ph-rs use REVISION` first. The path
+# exists only on your computer.
 name: CI
 
 on:

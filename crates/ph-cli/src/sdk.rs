@@ -57,13 +57,62 @@ pub fn crates(checkout: &Path) -> Result<PathBuf> {
     })
 }
 
+/// The repository and the revision that `cargo install --git` built this
+/// program from. `build.rs` finds them. A build in a checkout has none.
+const INSTALLED: Option<(&str, &str)> = match (
+    option_env!("PH_SDK_REPOSITORY"),
+    option_env!("PH_SDK_REVISION"),
+) {
+    (Some(repository), Some(revision)) => Some((repository, revision)),
+    _ => None,
+};
+
+/// The checkout that built this program. Cargo keeps the one of
+/// `cargo install --git` in its home, and can remove it after some months.
+fn built() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The files of the SDK that a command needs, such as the browser worker.
+pub fn root(chosen: Option<&Path>) -> Result<PathBuf> {
+    if let Some(checkout) = chosen {
+        crates(checkout)?;
+        return Ok(dunce::canonicalize(checkout)?);
+    }
+    let checkout = built();
+    if crates(&checkout).is_ok() {
+        return Ok(dunce::canonicalize(checkout)?);
+    }
+    let Some((repository, revision)) = INSTALLED else {
+        bail!(
+            "the checkout that built this ph-rs is gone. Pass --sdk PATH to a checkout of the Powerhouse Rust SDK"
+        );
+    };
+    bail!(
+        "this command needs the files of the SDK. Run `git clone {repository} powerhouse-rs`, and in that folder `git checkout {revision}` and `npm ci --ignore-scripts`. Then pass --sdk powerhouse-rs"
+    )
+}
+
+/// The same, for a command that also runs JavaScript of the SDK.
+pub fn with_packages(chosen: Option<&Path>) -> Result<PathBuf> {
+    let root = root(chosen)?;
+    // Node looks in each parent folder too.
+    let mut folders = root.ancestors();
+    ensure!(
+        folders.any(|folder| folder.join("node_modules/esbuild").is_dir()),
+        "this command needs the npm packages of the SDK. Run `npm ci --ignore-scripts` in {}",
+        root.display()
+    );
+    Ok(root)
+}
+
 /// A path for Cargo.toml, on every system.
 pub fn spelling(path: &Path) -> Result<String> {
     let path = path.to_str().context("the path of the SDK is not UTF-8")?;
     Ok(path.replace('\\', "/"))
 }
 
-enum Source {
+pub enum Source {
     Git {
         repository: String,
         /// `tag` or `rev`, as Cargo names it.
@@ -74,7 +123,29 @@ enum Source {
     Local(PathBuf),
 }
 impl Source {
-    fn git(repository: &str, revision: &str) -> Result<Self> {
+    /// The SDK of a new project: the folder that the user chose, or else the
+    /// source of this program.
+    pub fn of_project(chosen: Option<&Path>) -> Result<Self> {
+        match (chosen, INSTALLED) {
+            (None, Some((repository, revision))) => Self::git(repository, revision),
+            _ => Ok(Self::Local(root(chosen)?.join("crates"))),
+        }
+    }
+    /// Write each dependency `path = "@SDK@/NAME"` of a template.
+    pub fn fill(&self, template: &str) -> Result<String> {
+        const MARK: &str = "path = \"@SDK@/";
+        let mut parts = template.split(MARK);
+        let mut text = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let (name, rest) = part.split_once('"').context("an open quote")?;
+            let keys = self.keys(name)?.into_iter();
+            let keys = keys.map(|(key, text)| format!("{key} = {}", value(text)));
+            text += &keys.collect::<Vec<_>>().join(", ");
+            text += rest;
+        }
+        Ok(text)
+    }
+    pub fn git(repository: &str, revision: &str) -> Result<Self> {
         let plain = |c: char| c.is_ascii_alphanumeric() || "._-+/".contains(c);
         ensure!(
             !revision.is_empty() && !revision.starts_with('-') && revision.chars().all(plain),
@@ -106,7 +177,7 @@ impl Source {
             }
         })
     }
-    fn report(&self) -> Value {
+    pub fn report(&self) -> Value {
         match self {
             Self::Git {
                 repository,

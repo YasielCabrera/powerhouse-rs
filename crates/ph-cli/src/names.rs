@@ -112,7 +112,7 @@ const TYPESCRIPT: [Missing; 14] = [
         "self-update",
         &[],
         NotHere,
-        "Build `ph-rs` again from the checkout that you want",
+        "Run `cargo install` again with another commit. See docs/install.md",
     ),
     Missing(
         "setup-globals",

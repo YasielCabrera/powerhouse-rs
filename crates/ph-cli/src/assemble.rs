@@ -228,10 +228,7 @@ impl Options {
         Ok(recipe)
     }
     async fn compile(&self, dir: &Path) -> Result<Output> {
-        let root = self
-            .sdk
-            .clone()
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let root = crate::sdk::root(self.sdk.as_deref())?;
         let recipe = self.recipe()?;
         let request = json!({"source":self.source,"dir":dir,"sdk":root,"name":self.name,"recipe":recipe,"discover":self.discover,
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),

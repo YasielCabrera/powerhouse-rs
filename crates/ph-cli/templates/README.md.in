@@ -58,7 +58,7 @@ ph-rs run switchboard --connect site.zip
 
 ## Move to another computer
 
-The SDK comes from the folder in `Cargo.toml`, which exists only on this computer. Select a revision of its public repository before you push the project, build an image or work on another computer. Then commit `Cargo.lock`.
+`Cargo.toml` names where the SDK comes from. A `git` address works everywhere. A `path` exists only on this computer: select a revision of the public repository before you push the project, build an image or work on another computer. Then commit `Cargo.lock`.
 
 ```sh
 ph-rs use REVISION

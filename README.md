@@ -36,6 +36,8 @@ query Release {
 
 ## Start your own project
 
+Without a checkout, [install `ph-rs` from Git](docs/install.md). In this checkout:
+
 ```sh
 cargo build --locked -p ph-cli
 export PATH="$PWD/target/debug:$PATH"
@@ -46,12 +48,13 @@ cargo run -- "First draft"
 ph-rs run desktop
 ```
 
-Add to the project later with `ph-rs generate document-model`, `editor`, `web-editor`, `app`, `subgraph`, `processor` or `piece`. Use a new directory name. The generated project has an independent Cargo workspace and local path dependencies on this SDK. Run `ph-rs run switchboard` in that project to serve the same model, or `ph-rs run connect` for the browser app. For a full board editor, search index and server, start with `ph-rs init --template tracker ../team-planner` instead.
+Add to the project later with `ph-rs generate document-model`, `editor`, `web-editor`, `app`, `subgraph`, `processor` or `piece`. Use a new directory name. The generated project has an independent Cargo workspace. It takes the SDK from this checkout, or from the [commit that `ph-rs` was installed from](docs/install.md#what-the-project-depends-on). Run `ph-rs run switchboard` in that project to serve the same model, or `ph-rs run connect` for the browser app. For a full board editor, search index and server, start with `ph-rs init --template tracker ../team-planner` instead.
 
 ## Choose an integration
 
 | Goal | Starting point |
 | --- | --- |
+| Install the command line tool and the server | [Install guide](docs/install.md) |
 | Build a Rust model, editor, processor and subgraph | [Application guide](docs/applications.md) and [runnable tracker](crates/ph-tracker) |
 | Ship a desktop application or embed Switchboard | [Desktop guide](docs/desktop.md) and [native workspace](crates/ph-desktop) |
 | Find a command of the TypeScript CLI | [Command map](docs/commands.md) |

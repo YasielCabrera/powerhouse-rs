@@ -308,7 +308,7 @@ impl Package {
             .as_ref()
             .context("expected a desktop or Connect host")?
             .clone();
-        let sdk = crate::connect::sdk_root(&run.sdk)?;
+        let sdk = crate::sdk::root(run.sdk.as_deref())?;
         let shell = if self.tauri {
             let file = self
                 .app_json
