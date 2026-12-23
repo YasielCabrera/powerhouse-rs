@@ -1,4 +1,5 @@
 //! Application-facing workflowRuntime schema shared by native and web clients.
+mod arrival;
 mod catalog;
 mod conceal;
 mod drafts;
@@ -151,6 +152,7 @@ impl RuntimeGraph {
             }
             "createSecret" => {
                 let owner = text(a, "documentId")?;
+                self.owner_arrives(ctx, owner).await?;
                 ensure!(self.secret_access(ctx, owner).await?.1, Fault::FORBIDDEN);
                 ensure!(
                     self.engine.flows.contains_key(owner)
@@ -225,10 +227,13 @@ impl RuntimeGraph {
         // Options also have an answer for a workflow that is not here yet.
         let options = field == "blockOptions" && self.edits_document(a);
         if let Some(id) = a["workflowId"].as_str().filter(|_| !options) {
-            ensure!(
-                self.engine.is_known(id) && self.reads(ctx, id).await?,
-                "workflow not available"
-            );
+            let mut here = self.engine.is_known(id) && self.reads(ctx, id).await?;
+            if matches!(field, "testStep" | "testTrigger" | "webhookEndpoint")
+                && let Some(drive) = a["driveId"].as_str().filter(|_| !here)
+            {
+                here = self.arrives(ctx, id, drive).await?;
+            }
+            ensure!(here, "workflow not available");
             // As in TypeScript, who can read a document needs no drive for it.
             if let Some(drive) = a["driveId"].as_str()
                 && !self.engine.is_document(id)

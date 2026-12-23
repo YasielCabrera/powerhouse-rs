@@ -137,6 +137,10 @@ impl Documents {
     pub fn covers(&self, id: &str) -> bool {
         !self.0.configured.contains(id)
     }
+    /// Whether no document has this ID, also no deleted one.
+    pub async fn is_absent(&self, id: &str) -> Result<bool> {
+        Ok(!self.0.host.reactor.is_document_id_taken(id).await?)
+    }
     /// The last event that `Engine::follow` has read. None before its first
     /// pass.
     pub fn through(&self) -> Option<u64> {

@@ -84,7 +84,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
   - A workflow with an unknown piece or a connection that the publisher cannot use does not start. In TypeScript it starts and fails at the step.
   - A run that waits for an approval, a time or an answer goes on with the access of the person who published its own version. TypeScript takes the person who published last.
   - A workflow does not start if the value of a variable does not fit its type, or if a `SECRET` variable has no reference. In TypeScript only the run fails.
-  - A request for a workflow document that did not synchronize yet fails at once. TypeScript waits a short time for it if the request names the drive.
+  - A request [waits for a document that did not synchronize yet](operations.md#a-workflow-that-is-not-here-yet) as in TypeScript, but never longer than the server may take for an answer.
   - The Reactor piece of a workflow document cannot query an index, change the permissions of a document or pass on an action that it signed itself.
 - A workflow of the Rust settings is no document. Only a grant for its own ID gives access, not a drive, an owner or missing protection. In TypeScript the workflow is a document with the usual rules. These parts of the `workflow-runtime` graph also differ (see [who may use a workflow](operations.md#who-may-use-a-workflow)):
   - Each field except `health` and `authEnforcement` needs a signed-in caller, or is `null`. TypeScript serves the catalog of pieces to everyone.
