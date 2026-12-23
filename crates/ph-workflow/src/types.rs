@@ -167,9 +167,11 @@ impl Retry {
     pub(crate) fn delay(&self, attempt: u32, name: &str, message: &str) -> Option<u64> {
         if attempt >= self.max_attempts.min(10)
             || (!self.retry_on.is_empty()
-                && !self.retry_on.iter().any(|e| {
-                    e.eq_ignore_ascii_case(name)
-                        || message.to_lowercase().contains(&e.to_lowercase())
+                && !self.retry_on.iter().any(|entry| {
+                    // Every message contains an empty text.
+                    let entry = entry.trim().to_lowercase();
+                    !entry.is_empty()
+                        && (entry == name.to_lowercase() || message.to_lowercase().contains(&entry))
                 }))
         {
             return None;

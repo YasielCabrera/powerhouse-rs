@@ -598,6 +598,25 @@ async fn a_damaged_schedule_or_callback_does_not_hold_up_the_others() -> Result<
     drop(guard);
     Ok(())
 }
+#[tokio::test]
+async fn an_empty_entry_in_retry_on_matches_no_error() -> Result<()> {
+    for (entries, attempts) in [
+        (json!(["", "  "]), 1),
+        (json!(["", " 429 "]), 3),
+        (json!([" throttled "]), 3),
+        (json!([]), 3),
+    ] {
+        let mut work = step("a", "work", json!({"fail":true}));
+        work["retry"] = json!({"maxAttempts":3,"retryOn":entries});
+        let engine = Builder::new(memory())
+            .action("example", "1", "work", Probe::default())?
+            .workflow(flow(vec![work], vec![], json!({})))?
+            .build()?;
+        let run = engine.run("flow", "1", json!({})).await?;
+        assert_eq!(run.steps[0].attempts, attempts, "{entries}");
+    }
+    Ok(())
+}
 /// An approval, then a step that shows which definition it came from.
 fn approval(result: &str, policy: Value) -> Workflow {
     let steps = vec![
