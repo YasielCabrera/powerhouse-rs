@@ -22,6 +22,9 @@ import {
 } from "@powerhousedao/shared/connect";
 
 const quote = JSON.stringify;
+const isOrigin = (text) =>
+  text === "*" ||
+  (/^https?:\/\/[^\s/?#@*]+\/?$/.test(text) && URL.canParse(text));
 const [project, directory, settings, approved, binary] = process.argv.slice(2);
 const root = process.env.PH_TS_SOURCE;
 const shell = process.env.PH_CONNECT_SHELL_DIRECTORY;
@@ -34,13 +37,26 @@ const file = (name) => join(out, name);
 // A full Powerhouse project config may contain private backend settings.
 // Only publish the official Connect projection and validate its runtime fields.
 const rawConfig = JSON.parse(readFileSync(settings, "utf8"));
+// The schema of TypeScript does not know this setting, and refuses it.
+const { allowedOrigins, ...rawDrives } = rawConfig.connect?.drives ?? {};
 const config = buildRuntimeConfig(
   {
     ...rawConfig,
-    connect: connectRuntimeConfigSchema.parse(rawConfig.connect),
+    connect: connectRuntimeConfigSchema.parse(
+      allowedOrigins === undefined
+        ? rawConfig.connect
+        : { ...rawConfig.connect, drives: rawDrives },
+    ),
   },
   rawConfig.localPackage,
 );
+if (allowedOrigins !== undefined) {
+  if (!Array.isArray(allowedOrigins) || !allowedOrigins.every(isOrigin))
+    throw Error(
+      'connect.drives.allowedOrigins: expected a list of origins such as https://hub.example, or ["*"] for all servers',
+    );
+  config.connect.drives = { ...config.connect.drives, allowedOrigins };
+}
 const namespace = config.connect?.instance?.namespace;
 if (!/^[A-Za-z0-9._-]{1,128}$/.test(namespace ?? ""))
   throw Error("Set connect.instance.namespace in the public configuration");

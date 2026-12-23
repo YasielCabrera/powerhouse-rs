@@ -481,6 +481,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " drives of another server",
+      node,
+      ["crates/ph-connect/tests/remotes.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " site recovery",
       node,
       ["crates/ph-connect/tests/recovery.mjs"],

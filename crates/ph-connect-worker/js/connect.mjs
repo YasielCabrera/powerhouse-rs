@@ -1,5 +1,6 @@
 // Entry for a prebuilt Connect SharedWorker, independent of the test harness.
 import { ReactorHost } from "./host.mjs";
+import { remotePolicy } from "./origins.mjs";
 import { ProfilePorts } from "./profile.mjs";
 
 // The settings that this deployment serves next to the worker. The page has
@@ -14,10 +15,6 @@ async function publicSettings() {
   if (!response.ok) throw Error("The settings of this site are unavailable");
   return response.json();
 }
-const driveOrigins = (settings) =>
-  (settings.connect?.drives?.defaultDrives ?? []).flatMap(({ url }) =>
-    URL.canParse(url) ? [new URL(url).origin] : [],
-  );
 
 export function install({ initialized, WorkerReactor, configure }) {
   const match = /^ph-reactor:([A-Za-z0-9._-]{1,128})(?:#.+)?$/.exec(self.name);
@@ -26,10 +23,9 @@ export function install({ initialized, WorkerReactor, configure }) {
   const ready = Promise.resolve(initialized).then(async () => {
     const settings = await publicSettings();
     const options = await configure({ namespace, settings });
-    const own = [self.location.origin, ...driveOrigins(settings)];
     return new ReactorHost({
-      // A project can explicitly allow its own external Switchboards.
-      allowRemote: (url) => own.includes(url.origin),
+      // A project can have a policy of its own.
+      allowRemote: remotePolicy(self.location.origin, settings),
       ...options,
       WorkerReactor,
       namespace,

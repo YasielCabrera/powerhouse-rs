@@ -52,7 +52,10 @@ export function walletPolicy({ wallet, verifyIdentity, bearer }) {
       };
     },
     peer(target) {
-      if (!peers.has(target.href)) throw Error("RemoteDenied");
+      if (!peers.has(target.href))
+        throw Error(
+          `RemoteDenied: this site does not send your account to ${target.href}. The peers of its rustRenown settings can permit it`,
+        );
       return peers.get(target.href);
     },
   };

@@ -240,6 +240,11 @@ fn a_deployment_changes_only_what_the_build_leaves_open() -> Result<()> {
     // An empty address turns off what the build turned on.
     let off = json!({"connect":{"renown":{"url":"","adapters":{"privy":{"clientId":"a"}}}}});
     assert_eq!(served(off)?["connect"]["renown"]["url"], "");
+    for origin in ["https://hub.example", "http://127.0.0.1:4001/", "*"] {
+        let drives = json!({"connect":{"drives":{"allowedOrigins":[origin]}}});
+        let served = served(drives)?;
+        assert_eq!(served["connect"]["drives"]["allowedOrigins"][0], origin);
+    }
 
     for (key, settings) in [
         (
@@ -293,6 +298,18 @@ fn a_deployment_changes_only_what_the_build_leaves_open() -> Result<()> {
         (
             "connect.drives.defaultDrives[0]",
             json!({"connect":{"drives":{"defaultDrives":[null]}}}),
+        ),
+        (
+            "connect.drives.allowedOrigins must be a list",
+            json!({"connect":{"drives":{"allowedOrigins":"*"}}}),
+        ),
+        (
+            "connect.drives.allowedOrigins[0] must be an origin",
+            json!({"connect":{"drives":{"allowedOrigins":["https://hub.example/d/x"]}}}),
+        ),
+        (
+            "connect.drives.allowedOrigins[1] must be an origin",
+            json!({"connect":{"drives":{"allowedOrigins":["*", "https://*.example"]}}}),
         ),
         (
             "connect.renown.chainId",

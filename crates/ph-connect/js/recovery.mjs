@@ -8,9 +8,10 @@ import { POISONED } from "../../ph-connect-worker/js/retirement.mjs";
 const RECORD = "ph-connect:worker-reloads";
 const LIMIT = 5;
 const QUIET_MS = 60000;
-// The refusals of the inspector and Settings. Connect only logs them.
+// The refusals of the inspector, Settings and a new drive. Connect only logs
+// them.
 const refused =
-  /^(AdminDeniedError|QueryNotApprovedError|InspectorUnsupportedError)/;
+  /^(AdminDeniedError|QueryNotApprovedError|InspectorUnsupportedError|RemoteDenied)/;
 
 function claimReload() {
   try {

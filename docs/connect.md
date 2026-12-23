@@ -174,7 +174,29 @@ For a remote client, use these values inside `connect` and set `app.offline` to 
 }
 ```
 
-The [default worker](../crates/ph-connect-worker/js/connect.mjs) accepts endpoints of its own origin and of the servers in `connect.drives.defaultDrives`. For other servers supply an explicit `allowRemote` policy in `worker.mjs`. The [wallet adapter](../crates/ph-connect-worker/js/session.mjs) takes a trusted `wallet.resolve` callback and a list of permitted peer URLs with audiences. It pins the account, chain and app key to the profile. Resolve a current delegation and expiry on each login. The [protected browser test](../crates/ph-connect-worker/tests/protected.mjs) covers admission, logout, rejection of a second account and resumption of a pending signed write.
+The [default worker](../crates/ph-connect-worker/js/connect.mjs) syncs with its own origin and [the servers that the settings name](#permit-other-servers). A project can replace that rule with an `allowRemote` policy in `worker.mjs`. The [wallet adapter](../crates/ph-connect-worker/js/session.mjs) takes a trusted `wallet.resolve` callback and a list of permitted peer URLs with audiences. It pins the account, chain and app key to the profile. Resolve a current delegation and expiry on each login. The [protected browser test](../crates/ph-connect-worker/tests/protected.mjs) covers admission, logout, rejection of a second account and resumption of a pending signed write.
+
+## Permit other servers
+
+A user can add a drive by its address. The worker of a site syncs only with these servers:
+
+- the server of the site
+- the servers in `connect.drives.defaultDrives` and `connect.instance.remoteBackends`
+- the origins in `connect.drives.allowedOrigins`
+
+```json
+{
+  "connect": {
+    "drives": { "allowedOrigins": ["https://hub.example"] }
+  }
+}
+```
+
+An origin has a scheme, a host and a port, and no path. `["*"]` permits all servers. [A deployment can change the list](#change-the-settings-of-one-deployment) without a new build. When the worker refuses a drive, Connect shows a message with the origin and the setting. TypeScript has no such setting and syncs with every server.
+
+**The other server must permit the site too.** Put the origin of the site in its [`server.origins`](operations.md#addresses-browsers-and-proxies) or `PH_SWITCHBOARD_ORIGINS`. Otherwise the browser blocks the requests.
+
+The default is strict to protect the account of the user. A token of Connect names no server that it is for, so a server that gets it can use it at another server until it expires. For the same reason the worker sends a token only to the [peers in `rustRenown`](#bind-an-account-and-trusted-peers), and a signed-in user can sync only with these peers. That list is fixed when the site is built, and `allowedOrigins` does not extend it. **The rule covers the worker, not the page.** Before the worker gets a new drive, Connect looks up its address and sends the token of a signed-in user with that request. Do not enter an address that you do not trust.
 
 ## Bind an account and trusted peers
 
@@ -322,7 +344,7 @@ The server merges the settings into the packaged file in memory. The ZIP and its
 
 The server does not start when a setting is not in the first column or has the wrong type, and the message names the key. A value that is equal to the packaged one is accepted. `offline` can be `true` only for a site that was built for offline use. An image must be an address or a data URI. A server without a site logs a warning and ignores the settings.
 
-- **The worker** reads the same settings when it starts. It uses `connect.renown.switchboardUrl` as the authority for accounts, which must then be an HTTPS address without a query, and it permits the servers of `connect.drives.defaultDrives` when `worker.mjs` has no `allowRemote` policy. The peers that receive the token of an account are always the ones in `rustRenown`. A changed setting reaches the worker after all tabs of the site are closed or reloaded.
+- **The worker** reads the same settings when it starts. It uses `connect.renown.switchboardUrl` as the authority for accounts, which must then be an HTTPS address without a query, and it [permits the servers that they name](#permit-other-servers) when `worker.mjs` has no `allowRemote` policy. The peers that receive the token of an account are always the ones in `rustRenown`. A changed setting reaches the worker after all tabs of the site are closed or reloaded.
 - **Offline**, a tab sees the settings that it last loaded from the server. The service worker stores them when it installs and with each later visit.
 - `ph-rs host start` accepts the environment variable. A desktop app has no such settings.
 
