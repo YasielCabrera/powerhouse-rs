@@ -98,3 +98,51 @@ fn auth_stamps_must_strictly_increase() {
     a.id = "b".into();
     assert!(insert(&mut h, a).is_err())
 }
+
+/// The names of the actions of a document and the time of each one.
+fn at(id: &str, second: u32) -> Action {
+    let mut action = make(id, None);
+    action.timestamp_utc_ms = format!("2025-01-01T00:{:02}:{:02}.000Z", second / 60, second % 60);
+    action
+}
+
+#[test]
+fn a_late_edit_counts_only_the_operations_that_it_moves_first() {
+    let key = DocumentKey::main("d");
+    let mut h = History::default();
+    let add = |h: &mut History, action: Action, limit: usize| -> anyhow::Result<()> {
+        for row in h.plan(&key, vec![action], limit)?.rows {
+            h.push(row)?
+        }
+        Ok(())
+    };
+    for n in 0..10 {
+        add(&mut h, at(&format!("n{n}"), 100 + n), 0).unwrap();
+    }
+    let error = add(&mut h, at("early", 1), 9).unwrap_err();
+    assert!(ph_wire::Fault::EXCESSIVE_RESHUFFLE.caused(&error));
+    let text = error.to_string();
+    assert!(text.contains("reorder 10 operations"), "{text}");
+    assert!(text.contains("node.maxRewind"), "{text}");
+    add(&mut h, at("early", 1), 10).unwrap();
+    // The ten rows moved once already, so only "early" can move first now.
+    add(&mut h, at("earlier", 0), 1).unwrap();
+    assert_eq!(h.effective().len(), 12);
+
+    // The first rows of a document stay where they are.
+    let mut document = History::default();
+    for (n, kind) in ["CREATE_DOCUMENT", "UPGRADE_DOCUMENT", "ADD_RELATIONSHIP"]
+        .iter()
+        .enumerate()
+    {
+        let mut action = at(&format!("d{n}"), 200 + n as u32);
+        action.kind = (*kind).into();
+        action.scope = "document".into();
+        action.input = json!({"fromVersion": 0});
+        add(&mut document, action, 0).unwrap();
+    }
+    let mut late = at("late", 200);
+    late.scope = "document".into();
+    late.id = "zz".into();
+    add(&mut document, late, 1).unwrap();
+}

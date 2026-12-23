@@ -747,9 +747,9 @@ Clients keep their channel when a server restarts with other features, gets an o
 
 **A channel belongs to the address of the user who opened it.** The same user can continue it with a new key, and the letter case of the address does not matter. The server then checks permissions with the key of the current request. The first signed-in user who uses a channel that was opened without a sign-in becomes its owner. After that, a request without a sign-in or from another address gets `ChannelOwnerMismatchError`. This also holds on a server that lets everybody read.
 
-### Drives from TypeScript
-
 **Give each device its own channel ID.** A channel has one position. Two devices of one user with the same `--channel` or peer `id` share it, and then each of them misses edits that the other one received. The server does not refuse this, because it cannot tell a second device from a new key.
+
+### Drives from TypeScript
 
 TypeScript's `client.drives.create` and Connect make a `powerhouse/document-drive`. Before you synchronize or import one, set `node.documentDrive` to `true` in a server configuration, or `documentDrive` in a runtime configuration. Without the setting, Rust refuses the drive with `ModelUnavailable: powerhouse/document-drive`. The setting replaces the `lab/drive` example, because both use the GraphQL name `DocumentDrive`. A `powerhouse/reactor-drive` needs no setting.
 
@@ -772,7 +772,7 @@ More TypeScript names map onto a Rust option:
 | `REACTOR_DB_POOL_SIZE_HOST`, `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresConnections` (default 8) and `node.postgresAcquireTimeoutMs` (default 30,000) |
 | `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase`, only in this port. See [move from TypeScript](#move-the-documents-of-a-typescript-server) |
 | `PH_LEASE_WAIT_MS` | `server.leaseWaitMs`, only in this port. See [one writer for each store](#one-writer-for-each-store) |
-| `MAX_SKIP_THRESHOLD` | `node.maxRewind`, the most operations one late edit may reorder |
+| `MAX_SKIP_THRESHOLD` | `node.maxRewind` (default 1,000), the most operations one late edit may reorder |
 | `PH_CONNECT_CONFIG_JSON` | `server.connect.settings`, as JSON. See [the settings of one deployment](connect.md#change-the-settings-of-one-deployment) |
 | `PH_CONNECT_CONTENT_SECURITY_POLICY` | `server.connect.contentSecurityPolicy`, only in this port. See [the policy of the pages](connect.md#limit-what-the-pages-can-load) |
 | `PH_CONNECT_BUNDLE`, `PH_CONNECT_SHA256` | `server.connect.bundle` and `server.connect.sha256`, only in this port |
@@ -797,7 +797,13 @@ Some settings stop startup instead, because continuing would be unsafe:
 
 **Set `DEFAULT_PROTECTION` when you move a server.** It decides who can use a document that has no permissions of its own. In TypeScript the default is `false`: every caller can read and write such a document. In Rust the default is `true`: only its creator, administrators and callers with a grant can. If `DOCUMENT_PERMISSIONS_ENABLED` or `AUTH_ENABLED` selects the document policy and `DEFAULT_PROTECTION` is not set, startup logs a warning. A later start can [change it](#change-the-access-settings).
 
-**Match the reorder limit in a mixed fleet.** TypeScript refuses a late edit that would reorder more than 1,000 operations. Rust accepts up to 50,000 by default. Set `node.maxRewind` to the TypeScript peers' limit, or raise theirs. Otherwise Rust can accept an edit that those peers refuse.
+**Limit how late an edit can be.** A late edit goes to its place in time, and the server applies the later operations of that scope again. An edit that would move more than `node.maxRewind` operations is refused. The default is 1,000, as in TypeScript, so that a mixed fleet agrees. Earlier Rust versions used 50,000. An operation that an earlier late edit moved already does not count again.
+
+- **A local or client edit** fails with `ExcessiveReshuffleError`, and the message names the setting.
+- **An edit from a peer** waits on the server that refused it, with a dead letter of the type `EXCESSIVE_SHUFFLE`. The document of the author still has the edit and shows an error. To accept it, raise `node.maxRewind` on that server and restart it. The server then applies the waiting edits.
+- **History that is already stored** is not affected. A store, a backup, an exported document and a new peer keep an order that was made with a higher limit, up to 50,000 operations for one edit.
+
+Raise the setting only when all peers are Rust and have the same value. A TypeScript peer refuses such an edit unless you also set `MAX_SKIP_THRESHOLD` there.
 
 ### Request limits
 

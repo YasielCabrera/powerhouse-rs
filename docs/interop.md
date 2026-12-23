@@ -68,6 +68,14 @@ The file of the design stays in the drive. A Rust server does not list a file wh
 | Replay | One signed action per operation ID. Order by UTC millisecond timestamp and ASCII action ID within the global scope. Live backward `RETRACT` actions suppress their targets. Retracting a retraction restores its target. | [Order](https://github.com/powerhouse-inc/powerhouse/blob/9d50bea2271f1350df2ad9ae87afeef76e9be629/packages/shared/document-model/action-order.ts) and [retractions](https://github.com/powerhouse-inc/powerhouse/blob/9d50bea2271f1350df2ad9ae87afeef76e9be629/packages/shared/document-model/retraction.ts) |
 | Delivery | [Peer](../src/sync.rs) stages each page on a copy, checks signatures and replays, then [saves](../src/store.rs) before advertising the cursor. A successful push only queues work. | [Sync manager](https://github.com/powerhouse-inc/powerhouse/blob/9d50bea2271f1350df2ad9ae87afeef76e9be629/packages/reactor/src/sync/sync-manager.ts) |
 
+### How late an edit may be
+
+A reactor puts a late edit at its place in time and applies the later operations again. TypeScript refuses an edit that moves more than 1,000 operations (`maxSkipThreshold`). Rust uses the same default (`node.maxRewind`) and counts in the same way. The reason is that peers must agree. If Rust accepted more, it could commit an order that a TypeScript peer refuses, and the two histories would stay different. A deployment with only Rust peers can [raise the limit](operations.md#execution-and-service-settings).
+
+The limit is for operations that the author of the edit did not have. Rust does not count the ones that arrived from the same peer earlier, up to 50,000, because that peer committed its edit after it sent them. So a new replica and an import get the full history of a deployment with a higher limit. TypeScript has no such exception. [A live test](../interop/late-edit.mjs) makes edits that are 900 and 1,500 operations late between the two implementations.
+
+When a TypeScript server refuses an edit, it reports the document, holds back everything that arrives for it later, and does not confirm that. The Rust client then shows an error for this document, stops sending it and continues with the others, as a TypeScript client does. It sends the document again when the server does not report it any more. One gap remains: if the refused document had edits in two scopes in the same request, the server also holds back the second one. It then confirms nothing on this channel until somebody repairs the document there.
+
 ### Three observations that changed the design
 
 **Drive membership is a separate write.** The server accepted a new signed Rust document. TypeScript then explicitly linked the child on the parent. During development, Connect could read an isolated child but could not route a reply without the parent relationship. The working Connect client follows the collection. Rust addresses a specific channel and follows a single child.

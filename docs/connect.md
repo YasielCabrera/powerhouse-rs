@@ -260,6 +260,8 @@ Each document in a shared drive has the status icon of TypeScript.
 | Syncing | An edit waits for a server, or received edits are not applied yet. An edit waits until the server confirms it, also after the browser was closed. |
 | Error | A server refused an edit, or this browser cannot apply a received one. The dead letters in the inspector give the reason. |
 
+An edit that moves more than 1,000 later operations is refused, in the browser and on a server, as in TypeScript. This can happen after a long time offline. The edit stays in the document of the user, and the status is Error. When every server is Rust, [raise the limit there](operations.md#execution-and-service-settings) and return the same number as `maxRewind` in `worker.mjs`.
+
 A new tab gets the status of every document at once. In TypeScript it stays empty until the next change. An edit that a server cannot receive, for example because it runs an older version, also counts as waiting.
 
 ### When the workspace does not open

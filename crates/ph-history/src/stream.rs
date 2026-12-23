@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use ph_signing::{RefusalCode, SignatureError};
-use ph_wire::{AUTH, Action, DOCUMENT, DocumentKey, Operation, compare_operations, parse_millis};
+use ph_wire::{
+    AUTH, Action, DOCUMENT, DocumentKey, Fault, Operation, compare_operations, parse_millis,
+};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 fn duplicate(key: &DocumentKey, action: &Action) -> SignatureError {
@@ -59,6 +61,30 @@ pub fn positional(rows: &[Operation]) -> Vec<&Operation> {
     }
     result.reverse();
     result
+}
+
+/// The most operations that one action moves when its author had them.
+const MAX_KNOWN_REWIND: usize = 50_000;
+
+/// The operations that an insertion at this time moves for the first time. As
+/// in TypeScript, a row that an earlier insertion moved does not count again.
+/// Otherwise nobody could add a late edit to a busy document. The first two
+/// rows of a document never move.
+fn first_moves(rows: &[Operation], from: i64) -> Result<Vec<&str>> {
+    let times = rows.iter().map(|op| parse_millis(&op.timestamp_utc_ms));
+    let times = times.collect::<Result<Vec<_>>>()?;
+    let start = times.iter().position(|time| *time >= from);
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    for op in &rows[start.unwrap_or(rows.len())..] {
+        *copies.entry(&op.id).or_default() += 1;
+    }
+    let moved = positional(rows).into_iter().filter(|op| {
+        let action = &op.action;
+        let first = action.kind == "CREATE_DOCUMENT"
+            || action.kind == "UPGRADE_DOCUMENT" && action.input["fromVersion"] == 0;
+        !first && times[op.index as usize] >= from && copies.get(op.id.as_str()) == Some(&1)
+    });
+    Ok(moved.map(|op| op.id.as_str()).collect())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,6 +169,17 @@ impl History {
         actions: Vec<Action>,
         max_rewind: usize,
     ) -> Result<Delta> {
+        self.plan_after(key, actions, max_rewind, &HashSet::new())
+    }
+    /// As `plan`, for actions of an author who had the operations `known`. The
+    /// limit does not count these, up to `MAX_KNOWN_REWIND`.
+    pub fn plan_after(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+        max_rewind: usize,
+        known: &HashSet<String>,
+    ) -> Result<Delta> {
         key.validate()?;
         let mut delta = Delta::default();
         let mut additions: BTreeMap<String, Vec<Operation>> = BTreeMap::new();
@@ -211,10 +248,25 @@ impl History {
                 .extend(incoming.iter().map(|op| op.id.clone()));
             incoming.sort_by(order);
             let pivot = original.partition_point(|op| order(op, &incoming[0]) == Ordering::Less);
-            ensure!(
-                original.len() - pivot <= max_rewind,
-                "rewind limit exceeded"
-            );
+            if original.len() - pivot > max_rewind {
+                let from = parse_millis(&incoming[0].timestamp_utc_ms)?;
+                let moved = first_moves(stored, from)?;
+                let count = moved.iter().filter(|id| !known.contains(**id)).count();
+                ensure!(
+                    count <= max_rewind && moved.len() <= max_rewind.max(MAX_KNOWN_REWIND),
+                    Fault::EXCESSIVE_RESHUFFLE.because(format!(
+                        "a late edit would reorder {} operations in scope {scope:?} of \
+                         document {}. The limit is {max_rewind}. The setting node.maxRewind \
+                         raises it",
+                        if count > max_rewind {
+                            count
+                        } else {
+                            moved.len()
+                        },
+                        key.document_id
+                    ))
+                );
+            }
             let start = original[..pivot].last().map(|op| op.index + 1).unwrap_or(0);
             let next = u32::try_from(stored.len())?;
             incoming.extend(original[pivot..].iter().map(|op| (*op).clone()));

@@ -125,9 +125,11 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
             Ok(json!(d.header.id))
         }
         "apply" => {
-            let d = c
-                .apply(&key()?, Action::new(field("kind")?, req["input"].clone()))
-                .await?;
+            let mut action = Action::new(field("kind")?, req["input"].clone());
+            if let Some(time) = req["time"].as_str() {
+                action.timestamp_utc_ms = time.into();
+            }
+            let d = c.apply(&key()?, action).await?;
             Ok(d.state[GLOBAL].clone())
         }
         "undo" => Ok(c.undo(&key()?, GLOBAL).await?.state[GLOBAL].clone()),

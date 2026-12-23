@@ -29,6 +29,7 @@ faults! {
     DOCUMENT_PURGED = "DocumentPurgedError",
     DOWNGRADE_NOT_SUPPORTED = "DowngradeNotSupportedError",
     ERASURE_REQUEST_NOT_FOUND = "ErasureRequestNotFoundError",
+    EXCESSIVE_RESHUFFLE = "ExcessiveReshuffleError",
     FORBIDDEN = "FORBIDDEN",
     GROUP_IN_USE = "GroupInUseError",
     INTERNAL = "INTERNAL_SERVER_ERROR",

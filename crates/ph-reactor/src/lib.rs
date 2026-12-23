@@ -96,6 +96,8 @@ pub struct Config {
     pub replay: ReplayOptions,
     pub keyframes: keyframes::Settings,
     pub observer: Option<Arc<dyn Observer>>,
+    /// The most operations that one late edit may reorder. TypeScript peers
+    /// refuse more than 1,000 by default.
     pub max_rewind: usize,
     pub max_actions: usize,
     /// The actions of one job as JSON. Leave room for the envelope around the
@@ -123,7 +125,7 @@ impl Default for Config {
             replay: ReplayOptions::default(),
             keyframes: Default::default(),
             observer: None,
-            max_rewind: 50_000,
+            max_rewind: 1000,
             max_actions: 4096,
             max_job_bytes: 64 * 1024 * 1024,
             queue_capacity: 8192,

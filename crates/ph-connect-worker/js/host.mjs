@@ -393,6 +393,7 @@ export class ReactorHost {
         JSON.stringify(this.options.protocol),
         old ? JSON.stringify(this.info.models) : undefined,
         this.fileLimits.maxBytes,
+        this.options.maxRewind,
       );
       // A locked wallet can answer the hello handshake before it owns a
       // session. Only touch its stale broker channels once the credentials
@@ -456,6 +457,7 @@ export class ReactorHost {
             JSON.stringify(this.options.protocol),
             undefined,
             this.fileLimits.maxBytes,
+            this.options.maxRewind,
           );
         } catch (cause) {
           // Without a Reactor this worker must not keep the profile.

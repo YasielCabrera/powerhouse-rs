@@ -128,6 +128,7 @@ impl WorkerReactor {
         document_drive: bool,
         protocol: &ph_sdk::Protocol,
         previous: ph_sdk::ModelSet,
+        max_rewind: Option<u32>,
     ) -> Result<Self> {
         let key = decode_key(der)?;
         let user = serde_json::from_str::<Option<User>>(user)?.unwrap_or_else(|| User {
@@ -143,10 +144,15 @@ impl WorkerReactor {
             "invalid worker identity"
         );
         let registry = registry(bindings, document_drive)?;
-        let mut builder = Reactor::builder(registry.clone()).config(ph_sdk::reactor::Config {
+        let mut config = ph_sdk::reactor::Config {
             replay: protocol.resolve()?,
             ..Default::default()
-        });
+        };
+        if let Some(limit) = max_rewind {
+            ensure!(limit > 0, "maxRewind must be positive");
+            config.max_rewind = limit as usize;
+        }
+        let mut builder = Reactor::builder(registry.clone()).config(config);
         let mut expires = None;
         if let Some(proof) = proof {
             let session: Session = serde_json::from_str(&proof)?;
@@ -240,6 +246,7 @@ impl WorkerReactor {
         protocol: Option<String>,
         running: Option<String>,
         max_attachment_bytes: Option<f64>,
+        max_rewind: Option<u32>,
     ) -> std::result::Result<WorkerReactor, JsValue> {
         let mut key = key;
         let result = async {
@@ -262,6 +269,7 @@ impl WorkerReactor {
                 document_drive,
                 &protocol,
                 running.into_iter().map(|m| (m.id, m.version)).collect(),
+                max_rewind,
             )
             .await
             .map(|mut open| {

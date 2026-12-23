@@ -315,12 +315,14 @@ impl SyncManager {
             ch.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
             let before = ch.progress.acknowledged;
             ch.ack(page.ack_ordinal)?;
+            let mut reported = vec![];
             for dead in page.dead_letters {
                 let letter: crate::DeadLetter = serde_json::from_value(dead)?;
                 if letter.error_type == "MARKER_REFUSED" {
                     ch.marker_acks.remove(&letter.document_id);
                     ch.marker_refusals.insert(letter.document_id.clone());
                 }
+                reported.push(letter.clone());
                 let known = ch
                     .dead_letters
                     .iter_mut()
@@ -329,6 +331,10 @@ impl SyncManager {
                     Some(known) => *known = letter,
                     None => ch.add_letter(letter),
                 }
+            }
+            ch.note_reports(&reported);
+            if self.reject_reported(&mut ch, &reported).await? {
+                awaiting = 0;
             }
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
             if count > 0 {
