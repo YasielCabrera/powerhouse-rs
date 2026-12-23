@@ -144,10 +144,10 @@ One server holds a drive with all its documents. For more capacity, run several 
 | Request | Result |
 | --- | --- |
 | `/graphql` with `Drive-Id` | The server of the drive answers. If that server does not have the drive, it answers 421 with `{"error":"wrong-shard"}` |
-| `/graphql` without `Drive-Id` | All these requests reach one server, which knows only its own drives |
+| `/graphql` without `Drive-Id` | The servers take turns, counted in each nginx process. Each one knows only its own drives |
 | `/graphql/stream` with `Drive-Id` | As `/graphql`. Browsers can use it for live changes |
-| `/graphql/subscriptions` | **All WebSockets reach one server.** The balancer does not read `Drive-Id` here |
-| `/d/{drive}` | One server answers for all drives, so a link to a drive of another server gets 404 |
+| `/graphql/subscriptions` | **A WebSocket can reach the wrong server.** The balancer does not read `Drive-Id` here, so the servers take turns |
+| `/d/{drive}` | The servers take turns, so a link gets 404 when the turn is at a server without the drive |
 | `/webhooks/{token}` | The token selects the server, not the drive. A server knows only the tokens of its own store, so **a delivery can reach the wrong server and get 404** |
 | `/api`, the routes of packages | `Drive-Id` selects the server. Without it, each request reaches any server |
 | `/workflows`, `/attachments`, `/mcp`, `/explorer` | The balancer has no route for them and answers 404 |

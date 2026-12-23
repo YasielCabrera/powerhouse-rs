@@ -1,6 +1,7 @@
 // Two Rust servers behind the load balancer of TypeScript. The balancer is
 // built from the reference source, which needs no build of its own. Only its
-// list of servers is changed, and one check adds a line to its routes.
+// list of servers and its number of processes are changed, and one check adds a
+// line to its routes.
 //   PH_TS_SOURCE=... node interop/balancer.mjs [--image NAME]
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -136,6 +137,14 @@ try {
   const third = "    server sb-3:8080 max_fails=0;\n";
   assert(upstreams.includes(third));
   writeFileSync(join(root, "upstreams.conf"), upstreams.replace(third, ""));
+  // Each process takes turns on its own. With one of them the order is known.
+  const main = readFileSync(join(source, "conf/nginx.conf"), "utf8");
+  const processes = "worker_processes auto;\n";
+  assert(main.includes(processes));
+  writeFileSync(
+    join(root, "nginx.conf"),
+    main.replace(processes, "worker_processes 1;\n"),
+  );
   const routes = readFileSync(join(source, "conf/routes.conf"), "utf8");
   const line = '        set $route_class "subscription";\n';
   assert(routes.includes(line));
@@ -152,7 +161,8 @@ try {
     await ready(url, "/health");
     return url;
   };
-  const url = await balancer("lb", ["upstreams.conf"]);
+  const shared = ["nginx.conf", "upstreams.conf"];
+  const url = await balancer("lb", shared);
   const addresses = servers.map((server) => {
     const format = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}";
     return docker("inspect", "-f", format, `${name}-${server}-host`) + ":8080";
@@ -227,10 +237,11 @@ try {
   }
   passed("a stream of changes reaches the server of its Drive-Id");
 
-  const links = await Promise.all(
-    drives.map(async (id) => (await fetch(`${url}/d/${id}`)).status),
-  );
-  assert.deepEqual(links.sort(), [200, 404]);
+  // Without a Drive-Id the servers take turns.
+  for (const id of drives) {
+    const link = async () => (await fetch(`${url}/d/${id}`)).status;
+    assert.deepEqual([await link(), await link()].sort(), [200, 404]);
+  }
   const missing = [
     "/attachments/x",
     "/mcp",
@@ -243,13 +254,12 @@ try {
     // This header is only in answers of a server.
     assert.equal(response.headers.get("x-lb-upstream"), null);
   }
-  passed("a link to a drive works for the drives of one server only");
+  passed("a link to a drive works only when its server has the turn");
 
-  // As shipped, the balancer ignores the header of a WebSocket. All of them
-  // reach one server, and only the changes of that server.
-  const watch = async (url, label) => {
+  // Opens a WebSocket for each of `watched`, then changes every drive.
+  const watch = async (url, label, watched) => {
     const sockets = [];
-    for (const id of drives) sockets.push(await changes(url, id));
+    for (const id of watched) sockets.push(await changes(url, id));
     for (const [index, id] of drives.entries()) {
       const { status, body } = await graphql(
         url,
@@ -267,13 +277,17 @@ try {
     for (const socket of sockets) socket.close();
     return sockets.map((socket) => [...new Set(socket.names)]);
   };
-  const shipped = await watch(url, "shipped");
-  assert.equal(shipped[0].length, 1);
-  assert.deepEqual(shipped[0], shipped[1]);
-  passed("as shipped, every WebSocket reaches the same server");
+  // As shipped, the balancer ignores the header of a WebSocket. Two of them
+  // for one drive reach two servers, and each gets the changes of its server.
+  const shipped = await watch(url, "shipped", [drives[0], drives[0]]);
+  assert.deepEqual(shipped.sort(), [["shipped0"], ["shipped1"]]);
+  passed("as shipped, a WebSocket reaches any server");
 
-  const pinned = await balancer("pinned", ["upstreams.conf", "routes.conf"]);
-  assert.deepEqual(await watch(pinned, "pinned"), [["pinned0"], ["pinned1"]]);
+  const pinned = await balancer("pinned", [...shared, "routes.conf"]);
+  for (const [index, id] of drives.entries()) {
+    const names = await watch(pinned, "pinned", [id, id]);
+    assert.deepEqual(names, [["pinned" + index], ["pinned" + index]]);
+  }
   passed("with one more line, a WebSocket reaches the server of its Drive-Id");
 
   // The balancer probes /health. Its own /health says nothing about them.
