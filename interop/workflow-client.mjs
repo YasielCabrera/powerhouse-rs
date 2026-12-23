@@ -319,7 +319,7 @@ try {
   const tree = await need("fetchBlockOutputTree", check, { value: "x" });
   assert(tree.nodes.length);
   const resolved = await need("blockResolutions", "read");
-  assert.equal(resolved.find((v) => v.stepId === "types").match, "exact");
+  assert.equal(resolved.find((v) => v.stepId === "types").match, "installed");
   const access = await need("fetchReactorAccess");
   assert.equal(access.authEnforcement, true);
   assert.equal(await call("fetchReactorAccessDenial", "read"), null);

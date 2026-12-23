@@ -248,6 +248,22 @@ const triggers = {
       },
     },
   ),
+  counts: trigger(
+    "counts",
+    "POLLING",
+    {},
+    {
+      async onEnable({ store, isRepublish }) {
+        if (!isRepublish) await store.put("next", 0);
+        await store.put("republished", isRepublish);
+      },
+      async run({ store }) {
+        const next = await store.get("next");
+        await store.put("next", next + 1);
+        return [{ next, republished: await store.get("republished") }];
+      },
+    },
+  ),
   measured: trigger(
     "measured",
     "POLLING",

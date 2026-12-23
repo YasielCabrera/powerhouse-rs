@@ -1408,7 +1408,7 @@ The publisher must also be able to read every connection document that the workf
 A document does not start in these cases, and the log names the reason:
 
 - A workflow of the settings has the same ID. The one of the settings runs.
-- The server does not have a piece or block that the published version uses.
+- The server does not have a piece or block that the published version uses. [Another version of the piece](packages.md#use-a-published-workflow-piece) is enough.
 - The published version has a loop without an end, a missing connection or another mistake that no run could finish. A variable with a value that does not fit its type is one such case.
 
 In the last two cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
@@ -1428,7 +1428,7 @@ Some blocks have rules of their own:
 - `testTrigger` of a webhook waits for a delivery to the address from `webhookEndpoint`: up to `timeoutSeconds`, at most 300 seconds, and never longer than [the server may take for an answer](#request-limits). If the published version has a webhook too, and the workflow is enabled, the delivery also starts a run of that version. Otherwise it starts no run. Without a test, the webhook of an unpublished workflow answers 404. `cancelTriggerTest` or a second test ends the wait.
 - A delay, an approval and `waitForWebhook` cannot be tested, because only a run can wait.
 
-`blockResolutions` shows for each block of the draft whether this server has its piece, and which version is the newest here.
+`blockResolutions` shows for each block of the draft which installed version of its piece runs it, how this version [fits the one that the block names](packages.md#use-a-published-workflow-piece), and which version is the newest here.
 
 #### Check a connection
 

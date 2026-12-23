@@ -8,6 +8,7 @@ use crate::{
     journal::Test,
     redact::Known,
     template::References,
+    versions::Fit,
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -371,10 +372,12 @@ impl RuntimeGraph {
         let output = sample.ok().cloned().unwrap_or(Value::Null);
         // An erasure of the document finds the run with this.
         let event = crate::events::kind(t).then(|| first(output.clone()));
+        let fits = self.engine.trigger_version(t);
+        let (version, version_match, version_note) = Fit::parts(fits, &t.piece_version);
         let step = StepRecord {
             step_id: t.id.clone(),
             piece_name: t.piece_name.clone(),
-            piece_version: t.piece_version.clone(),
+            piece_version: version,
             block_name: t.trigger_name.clone(),
             key: "trigger".into(),
             status: match failure {
@@ -395,6 +398,8 @@ impl RuntimeGraph {
             config_hash: String::new(),
             idempotency_key: id.clone(),
             settled: None,
+            version_match,
+            version_note,
         };
         let mut steps = Steps::default();
         steps.push(step);

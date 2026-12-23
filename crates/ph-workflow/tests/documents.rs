@@ -84,6 +84,8 @@ struct World {
     editor: Person,
     reader: Person,
     sign_ins: Option<SignIns>,
+    /// The version of the pieces that the server has.
+    installed: &'static str,
     wait_limit: Option<Duration>,
 }
 struct Server {
@@ -106,6 +108,7 @@ impl World {
             editor: Person::new(EDITOR)?,
             reader: Person::new(READER)?,
             sign_ins: None,
+            installed: "1.0.0",
             wait_limit: None,
         })
     }
@@ -162,7 +165,7 @@ impl World {
         }
         for (file, name) in pieces {
             let path = root.join("tests/fixtures").join(file);
-            let package = json!({"name":name,"version":"1.0.0"});
+            let package = json!({"name":name,"version":self.installed});
             let entry =
                 PackageEntry::trusted(path.to_str().context("path")?, "piece", "piece", package);
             builder = builder

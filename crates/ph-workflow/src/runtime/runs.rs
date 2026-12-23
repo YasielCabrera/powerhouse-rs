@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Resolution, StepRecord, WaitKind,
+    CORE, Resolution, StepRecord, VersionMatch, WaitKind,
     blocks::iso,
     history::{ANSWER, Detail, View},
     index::{Feed, List, Place},
@@ -13,10 +13,14 @@ pub(super) const HIDDEN: &str =
 
 /// `path` is empty for a step outside loops.
 fn step_record(s: &StepRecord, path: Option<&str>) -> Result<Value> {
+    let matched = match s.version_match {
+        None if s.piece_name == CORE => VersionMatch::Installed,
+        matched => matched.unwrap_or(VersionMatch::Exact),
+    };
     Ok(json!({
         "stepId":s.step_id,"stepKey":s.key,"key":s.key,"path":path,
         "pieceName":s.piece_name,"blockName":s.block_name,"pieceVersion":s.piece_version,
-        "pieceSource":"local","versionMatch":"exact","status":s.status,"input":s.input,"output":s.output,
+        "pieceSource":"local","versionMatch":matched,"versionNote":s.version_note,"status":s.status,"input":s.input,"output":s.output,
         "port":s.port,"error":s.error,"errorName":s.error_name,
         "startedAt":iso(s.started_at)?,"endedAt":s.ended_at.map(iso).transpose()?
     }))
@@ -49,6 +53,14 @@ impl View {
         } else {
             &run.workflow_name
         };
+        let shown = run.steps.iter().chain(&self.latest);
+        let fallbacks = shown.filter(|s| s.version_match == Some(VersionMatch::Fallback));
+        let warnings: BTreeSet<_> = fallbacks
+            .map(|s| {
+                let (key, version) = (&s.key, &s.piece_version);
+                format!("Step \"{key}\" ran {version}, a fallback for the version it pins")
+            })
+            .collect();
         let error_name = run.error_name.as_ref().or(self.error_name.as_ref());
         Ok(json!({
             "id":run.id,"runId":run.id,"workflowId":run.workflow_id,"workflowName":name,
@@ -56,7 +68,7 @@ impl View {
             "triggerKind":run.trigger_kind,"triggerPayload":run.trigger,"status":run.status,
             "error":run.error,"errorName":error_name,
             "startedAt":iso(run.fired_at)?,"endedAt":run.finished_at.map(iso).transpose()?,
-            "rerunOf":run.previous,"warnings":0,"warningNotes":[],"steps":steps,"waitpoints":waits,
+            "rerunOf":run.previous,"warnings":warnings.len(),"warningNotes":warnings,"steps":steps,"waitpoints":waits,
             "iterationsTotal":self.iterations
         }))
     }
