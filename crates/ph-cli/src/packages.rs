@@ -35,6 +35,19 @@ pub enum Package {
         /// Check a portable behavior suite before including it in the package.
         #[arg(long = "case", value_name = "SUITE")]
         cases: Vec<PathBuf>,
+        /// What a registry shows about the package. The default is the
+        /// description of the first model.
+        #[arg(long)]
+        description: Option<String>,
+        /// The name of the publisher. The default is the author of the first model.
+        #[arg(long)]
+        publisher: Option<String>,
+        /// The website of the publisher.
+        #[arg(long, value_name = "URL")]
+        publisher_url: Option<String>,
+        /// The Git repository with the source. npm needs it for --provenance.
+        #[arg(long, value_name = "URL")]
+        repository: Option<String>,
     },
     /// Build one approved manifest from a trusted local project or installed npm package.
     Import(Box<super::assemble::Options>),
@@ -98,13 +111,28 @@ impl Package {
                 name,
                 version,
                 cases,
+                description,
+                publisher,
+                publisher_url,
+                repository,
             } => {
                 let bytes = std::fs::read(guest)?;
                 let suites = cases
                     .iter()
                     .map(std::fs::read)
                     .collect::<std::io::Result<Vec<_>>>()?;
-                let dist = ph_packages::npm::Distribution::build(name, version, &bytes, &suites)?;
+                let dist = ph_packages::npm::Distribution::build(
+                    name,
+                    version,
+                    &bytes,
+                    &suites,
+                    &ph_packages::npm::Details {
+                        description: description.clone(),
+                        publisher: publisher.clone(),
+                        publisher_url: publisher_url.clone(),
+                        repository: repository.clone(),
+                    },
+                )?;
                 let pack = dist.write(output)?;
                 json!({"name":name,"version":version,"directory":output,"manifest":output.join("powerhouse.json"),"digest":pack.digest()?,"models":pack.models().collect::<Vec<_>>(),"cases":cases.len()})
             }

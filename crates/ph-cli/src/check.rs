@@ -208,7 +208,8 @@ fn definition(
 async fn package(guest: &Guest, suites: &[Vec<u8>], entries: &mut [Entry]) -> Result<String> {
     let work = tempfile::tempdir()?;
     let folder = work.path().join("package");
-    let package = Distribution::build(&guest.name, &guest.version, &guest.wasm, suites)?;
+    let (name, version) = (&guest.name, &guest.version);
+    let package = Distribution::build(name, version, &guest.wasm, suites, &guest.details)?;
     let digest = package.write(&folder)?.digest()?;
     let mut config = ph_switchboard::Config::default();
     config.node.memory = true;

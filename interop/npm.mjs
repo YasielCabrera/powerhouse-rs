@@ -193,7 +193,7 @@ SprintV1.actions.setGoal({goal:42});
   assert.equal(manifests[0].documentType, "lab/board");
   assert.equal(root.documentModels[1], documentModels[1]);
   assert.equal(root.manifest.documentModels[0].id, "lab/board");
-  await appendFile(join(src("sprint"), "guest.js"), "//changed");
+  await appendFile(join(src("sprint"), "guest.mjs"), "//changed");
   await assert.rejects(
     command("package", "verify", pinned),
     /digest|hash|mismatch/i,
