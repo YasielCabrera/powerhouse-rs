@@ -710,3 +710,46 @@ async fn a_piece_trigger_is_released_with_its_connection() -> Result<()> {
     says("on me\noff me\non me\noff me\n").await?;
     s.stop().await
 }
+
+/// What the graph shows of a token that a step got.
+#[tokio::test]
+async fn no_answer_of_the_graph_has_a_token_of_a_step() -> Result<()> {
+    let w = World::new().await?;
+    let token = "tok-fetched-at-runtime-123456";
+    let mut say = step(
+        "say",
+        CORE,
+        "assert",
+        json!({"value":{"access_token":"{{trigger.payload.pin}}"}}),
+    );
+    say["pieceVersion"] = json!("1");
+    let s = w
+        .serve(vec![flow("daily", Value::Null, vec![say])?], false)
+        .await?;
+    let ask = async |query: &str| s.call(&w.admin, query).await;
+    let fire = format!(
+        r#"mutation{{workflowRuntime{{fire(workflowId:"daily",payload:{{pin:"Bearer {token}"}}){{runId status steps{{output}}}}}}}}"#
+    );
+    let fired = ask(&fire).await?;
+    assert_eq!(fired["fire"]["status"], "SUCCEEDED", "{fired}");
+    let id = fired["fire"]["runId"].as_str().context("run")?;
+    let sample = format!(
+        r#"mutation{{workflowRuntime{{testTrigger(workflowId:"daily",payload:{{pin:"Bearer {token}"}})}}}}"#
+    );
+    let test = r#"mutation{workflowRuntime{testStep(workflowId:"daily",stepId:"say"){output}}}"#;
+    let steps = "steps{input output error}";
+    let mut answers = vec![fired.clone(), ask(&sample).await?, ask(test).await?];
+    for query in [
+        format!(r#"{{workflowRuntime{{run(id:"{id}"){{triggerPayload {steps}}}}}}}"#),
+        format!(r#"{{workflowRuntime{{runs{{triggerPayload {steps}}}}}}}"#),
+        r#"{workflowRuntime{stepOutputTree(workflowId:"daily",stepId:"say")}}"#.into(),
+    ] {
+        answers.push(ask(&query).await?);
+    }
+    for answer in answers {
+        assert!(!answer.to_string().contains(token), "{answer}");
+    }
+    let stored = serde_json::to_string(&w.store.export().await?)?;
+    assert!(!stored.contains(token));
+    s.stop().await
+}

@@ -194,7 +194,8 @@ impl Engine {
         (!token.is_empty()).then(|| token.to_owned())
     }
 }
-fn percent(segment: &str) -> String {
+/// The text of an encoded part of an address.
+pub(crate) fn percent(segment: &str) -> String {
     let escaped = segment.replace('+', "%2B").replace('&', "%26");
     oauth2::url::form_urlencoded::parse(format!("v={escaped}").as_bytes())
         .next()

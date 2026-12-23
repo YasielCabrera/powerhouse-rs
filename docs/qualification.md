@@ -94,6 +94,7 @@ Use the [implementation map](implementation.md) to find a component, [the packag
 - An `approvers` setting that has a value but gives no address fails the step in Rust. TypeScript then lets everyone decide who may change the workflow. See [approvals](operations.md#decide-who-approves).
 - A run of a workflow has [limits for its step records](operations.md#conditions-dates-and-loops) in Rust. At a limit, its loops fail. TypeScript has no such limit.
 - A workflow run that goes on after a pause or a restart gets the real values of its secrets, which Rust stores encrypted until the run ends. TypeScript has only the redacted history then, and fails the step. See [secrets in workflows](operations.md#secrets-in-workflows).
+- A run of a core webhook can be rerun in Rust when its only secrets were credential headers, because the steps got `[redacted]` for them the first time too. TypeScript refuses this rerun.
 - An approval, a delay or a wait for a webhook works in the body of a loop in Rust. TypeScript refuses it.
 - Rust sorts the fields of an object by name. So a text that contains an object, such as the error of a condition or `{{trigger.payload}}` in a sentence, can have the fields in another order than in TypeScript.
 - Rust keeps the unfinished runs of a workflow that was removed until somebody with a grant or an administrator cancels them. TypeScript cancels such a run when it resumes. See [workflow changes](operations.md#change-a-workflow-that-has-unfinished-runs).
