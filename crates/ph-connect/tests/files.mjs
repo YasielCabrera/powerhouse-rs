@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { SwitchboardClient, revokeMessage } from "@renown/sdk";
+import { download } from "../../ph-connect-worker/tests/launch.mjs";
 
 const createDraft = (tab) =>
   tab.evaluate(async () => {
@@ -132,12 +133,10 @@ export async function attachments({
     buffer,
   );
   await page.reload();
-  const [download] = await Promise.all([
-    page.waitForEvent("download"),
+  const saved = await download(page, name, () =>
     page.getByRole("button", { name: "Download " + name }).click(),
-  ]);
-  assert.equal(download.suggestedFilename(), name);
-  assert.deepEqual(readFileSync(await download.path()), buffer);
+  );
+  assert.deepEqual(readFileSync(await saved.path()), buffer);
   const target = await page.evaluate(
     async ([hash, documentId]) =>
       window.ph.attachmentService.getDownloadTarget("attachment://v1:" + hash, {

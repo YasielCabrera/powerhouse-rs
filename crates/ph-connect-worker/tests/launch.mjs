@@ -2,6 +2,7 @@ import { chromium, firefox, webkit } from "playwright-core";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import assert from "node:assert/strict";
 const engines = { chromium, firefox, webkit };
 export const browserName = process.env.PH_BROWSER ?? "chromium";
 export async function launch(
@@ -56,4 +57,26 @@ export async function launch(
     sink?.close();
     throw error;
   }
+}
+
+/** Starts a download with `click` and checks its name. */
+export async function download(page, name, click, engine = browserName) {
+  await page.evaluate(() => {
+    const { prototype } = HTMLAnchorElement;
+    const { click } = prototype;
+    prototype.click = function () {
+      globalThis.downloadName = this.download;
+      prototype.click = click;
+      return click.call(this);
+    };
+  });
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    click(),
+  ]);
+  assert.equal(await page.evaluate(() => globalThis.downloadName), name);
+  // WebKit reports each space as "_", also for a plain link of any page.
+  const reported = engine === "webkit" ? name.replaceAll(" ", "_") : name;
+  assert.equal(download.suggestedFilename(), reported);
+  return download;
 }
