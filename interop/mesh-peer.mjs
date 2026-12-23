@@ -43,7 +43,7 @@ export async function rust(...authorities) {
   const done = once(proc, "close");
   const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
   async function next() {
-    const reply = await deadline(lines.next(), 20000);
+    const reply = await deadline(lines.next(), 60000);
     assert.ok(!reply.done, "Rust peer exited");
     const msg = JSON.parse(reply.value);
     if (msg.error) throw Error(msg.error);

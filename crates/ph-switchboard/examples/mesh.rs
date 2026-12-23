@@ -204,7 +204,8 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 peer.url.starts_with("http://127.0.0.1:"),
                 "only local test instances"
             );
-            let limit = Duration::from_secs(12);
+            // A debug build needs about 14 seconds for a late edit on a slow computer.
+            let limit = Duration::from_secs(50);
             if let Some(since) = req["since"].as_i64() {
                 let remote = peer.remote().since(since);
                 let transport = peer.transport(rt)?;
