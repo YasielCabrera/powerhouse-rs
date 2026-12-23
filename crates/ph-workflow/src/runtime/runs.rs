@@ -3,6 +3,7 @@ use crate::{
     Resolution, StepRecord, WaitKind,
     blocks::iso,
     history::{ANSWER, Detail, View},
+    index::{Feed, List, Place},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use std::collections::{BTreeMap, BTreeSet};
@@ -208,7 +209,7 @@ impl RuntimeGraph {
     }
     /// Whether the caller can read the workflow of a run, and it is in the
     /// requested drive. A document can have moved since the run.
-    async fn wants(&self, ctx: &RequestContext, run: &Run, drive: Option<&str>) -> Result<bool> {
+    async fn wants(&self, ctx: &RequestContext, run: &Place, drive: Option<&str>) -> Result<bool> {
         if !self.reads(ctx, &run.workflow_id).await? {
             return Ok(false);
         }
@@ -219,8 +220,42 @@ impl RuntimeGraph {
         Ok(ctx.can_open(drive).await?
             && self.engine.drives(&run.workflow_id).await?.contains(drive))
     }
-    /// Only the keys of the matching runs and one page of runs are in memory.
-    /// The cursor uses the same timestamp and id pair as the TypeScript runtime.
+    /// The runs that the filters of a list choose. None for a caller who can see
+    /// no run.
+    async fn matching(
+        &self,
+        ctx: &RequestContext,
+        list: List,
+        a: &Value,
+        end: Option<(u64, String)>,
+    ) -> Result<Option<Feed>> {
+        if !self.sees_anything(ctx) {
+            return Ok(None);
+        }
+        let kinds = a["excludeTriggerKinds"].as_array();
+        let mut runs = self.engine.groups(list, a["workflowId"].as_str()).await?;
+        // For each workflow, whether its runs are in the answer.
+        let mut wanted = BTreeMap::new();
+        for group in std::mem::take(&mut runs.groups) {
+            let place = &group.place;
+            if kinds.is_some_and(|kinds| kinds.iter().any(|v| v == &place.trigger_kind)) {
+                continue;
+            }
+            let scope = (place.workflow_id.clone(), place.drive_id.clone());
+            let want = match wanted.get(&scope) {
+                Some(want) => *want,
+                None => self.wants(ctx, place, a["driveId"].as_str()).await?,
+            };
+            wanted.insert(scope, want);
+            if want {
+                runs.groups.push(group);
+            }
+        }
+        runs.feed(end).await.map(Some)
+    }
+    /// Only the runs of one page are read, and those before its end that the
+    /// caller must not see. The cursor uses the same timestamp and id pair as
+    /// the TypeScript runtime.
     pub(super) async fn runs(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
         // One answer for each document of this request.
         let mut known = Known::new();
@@ -252,53 +287,20 @@ impl RuntimeGraph {
             .map(decode)
             .transpose()
             .context("Invalid runs cursor")?;
-        // For each workflow, whether its runs are in the answer.
-        let mut wanted = BTreeMap::new();
-        let mut keys = vec![];
-        let mut after = None;
-        while self.sees_anything(ctx) {
-            let chunk = self.engine.listed(after.as_deref(), 128).await?;
-            let done = chunk.len() < 128;
-            for run in chunk.into_iter().map(|listed| listed.run) {
-                after = Some(run.id.clone());
-                let key = (run.fired_at, run.id.clone());
-                if cursor.as_ref().is_some_and(|end| &key >= end)
-                    || a["workflowId"]
-                        .as_str()
-                        .is_some_and(|id| id != run.workflow_id)
-                    || a["excludeTriggerKinds"]
-                        .as_array()
-                        .is_some_and(|kinds| kinds.iter().any(|v| v == &run.trigger_kind))
-                    || (field == "waitingRuns" && run.waiting.is_none())
-                {
-                    continue;
-                }
-                let scope = (run.workflow_id.clone(), run.drive_id.clone());
-                let want = match wanted.get(&scope) {
-                    Some(want) => *want,
-                    None => self.wants(ctx, &run, a["driveId"].as_str()).await?,
-                };
-                wanted.insert(scope, want);
-                if want {
-                    keys.push(key);
-                }
-            }
-            if done {
-                break;
-            }
-        }
-        // Neither the size of the page nor its cursor counts a hidden run.
-        keys.sort_unstable();
-        if field == "waitingRuns" {
-            // Whoever waits longest comes first.
-            keys.reverse();
-        }
-        // As in TypeScript, a list leaves out the steps of loop bodies.
+        let list = match field {
+            "waitingRuns" => List::Waiting,
+            _ => List::All,
+        };
+        let paged = cursor.is_some();
+        let mut runs = self.matching(ctx, list, a, cursor).await?;
+        // Neither the size of the page nor its cursor counts a hidden run. As in
+        // TypeScript, a list leaves out the steps of loop bodies.
         let mut page = vec![];
         while page.len() <= size
-            && let Some((_, id)) = keys.pop()
+            && let Some(runs) = &mut runs
+            && let Some(place) = runs.next().await?
         {
-            let view = self.visible(ctx, &id, Detail::Own, &mut budget, &mut known);
+            let view = self.visible(ctx, &place.id, Detail::Own, &mut budget, &mut known);
             if let Some(view) = view.await?
                 && (field != "waitingRuns" || view.run.waiting.is_some())
             {
@@ -313,9 +315,7 @@ impl RuntimeGraph {
             .map(View::runtime_record)
             .collect::<Result<Vec<_>>>()?;
         if paging {
-            Ok(
-                json!({"items":rows,"hasPreviousPage":cursor.is_some(),"hasNextPage":more,"cursor":next}),
-            )
+            Ok(json!({"items":rows,"hasPreviousPage":paged,"hasNextPage":more,"cursor":next}))
         } else {
             Ok(json!(rows))
         }

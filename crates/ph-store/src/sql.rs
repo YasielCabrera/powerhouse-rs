@@ -549,11 +549,15 @@ where
         let mut q = QueryBuilder::<DB>::new(
             "SELECT entry_key,revision,payload FROM ph_store_kv WHERE namespace=",
         );
+        // SQLite looks up only one lower bound, and reads all rows from there.
+        let (from, start) = match after {
+            Some(after) if after >= prefix => (" AND entry_key > ", after),
+            _ => (" AND entry_key >= ", prefix),
+        };
         q.push_bind(ns)
-            .push(" AND payload IS NOT NULL AND entry_key >= ")
-            .push_bind(prefix)
-            .push(" AND entry_key > ")
-            .push_bind(after.unwrap_or(""));
+            .push(" AND payload IS NOT NULL")
+            .push(from)
+            .push_bind(start);
         if let Some(end) = prefix_end(prefix) {
             q.push(" AND entry_key < ").push_bind(end);
         }

@@ -4,6 +4,8 @@ use hmac::{Hmac, Mac};
 use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
 use std::sync::Arc;
+#[allow(dead_code)]
+mod support;
 
 const KEY: &str = "fixture-secret-webhook-7";
 struct Vault;
@@ -71,6 +73,7 @@ impl Site {
         run["status"] = json!("SUCCEEDED");
         let mut batch = Commit::default();
         batch.put("workflow.runs", id, row.context("run")?);
+        support::unlisted(&self.store, &mut batch).await?;
         self.store.commit(batch).await?;
         Ok(())
     }

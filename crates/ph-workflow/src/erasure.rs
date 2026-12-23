@@ -183,7 +183,7 @@ impl Engine {
                 pool.remove(id);
                 self.remove_links(id, &mut batch).await?;
                 self.release_claim(&job, &mut batch).await?;
-                Self::remove_run(&mut batch, id, job.revision);
+                Self::remove_run(&mut batch, &job)?;
                 batch.delete(CANCEL, *id);
             }
             if batch.changes.is_empty() {

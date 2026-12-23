@@ -1634,6 +1634,13 @@ So stop the earlier servers soon. A return to the earlier version has the same e
 - The first start also deletes the runs with data of documents that were erased before the upgrade.
 - A typed variable in the settings now has the value of its type, for example 5 and not `"5"`. A server with a value that does not fit does not start. The workflow counts as changed, so its parked state ends.
 
+**The lists of runs.** `runs`, `runsPage` and `waitingRuns` now read a page from an index instead of every run. The filters, the order and the pages are the same as before.
+
+- The first start adds the runs that the store already has to the index. It does this in the background, and 10,000 runs take about a second. Until it is done, a list reads every run as before.
+- An index row has the ID, the time, the workflow, the drive and the kind of trigger of a run, and nothing of its data. It goes when `retentionDays` or a purge deletes the run.
+- A list reads up to about two index rows for each workflow, drive and kind of trigger that has runs, and then the runs of the page. It also reads the runs in between that the caller must not see, because their data comes from a document that the caller cannot read.
+- If you return to an earlier version and it starts runs, the next start of this version builds the index again. If the earlier version only deletes runs, `retentionDays` removes their index rows later.
+
 ### Wait for a workflow run
 
 The server executes a run by itself. `fire`, `rerun` and `testStep` of the `workflowRuntime` graph only wait for the result, so a closed browser or a proxy timeout stops nothing. They answer when the run ends or pauses, at the latest just before `server.requestSeconds` ends. A run that is still at work then has the status `RUNNING` or `PENDING`. Read it later with `run(id)`. `cancelRun` waits in the same way, but answers at once if a step is running. The run ends after that step.
