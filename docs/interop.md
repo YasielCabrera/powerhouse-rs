@@ -56,6 +56,30 @@ Vetra stores the design of a document model in a document of the type `powerhous
 
 The file of the design stays in the drive. A Rust server does not list a file whose document it does not have.
 
+## An assistant host beside a Rust server
+
+Clint is the assistant host of TypeScript, with the runners `@powerhousedao/clint/mastra-runner` and `clint-runner`. Rust does not start it, also not as a member of a compound host, and `ph-rs run` refuses such a host. Run the assistant with the TypeScript CLI, and give it the address of the Rust server. For a `clint-runner`, which starts other hosts, set the address in its `mastra-runner` child, and do not make the Rust server a child.
+
+1. Start the server: `ph-rs run switchboard --port 4001`, or another [host](operations.md#run-a-host).
+2. Write the address of a drive in the host file of the assistant, such as `hosts/assistant/host.js`. A server of a Rust project publishes no outputs, so a reference such as `switchboard.drives.reviews.url` does not find it.
+
+   ```js
+   reactor: {
+     backends: {
+       switchboard: {
+         kind: "remote",
+         remote: { url: "http://127.0.0.1:4001/d/reviews" },
+       },
+     },
+   },
+   ```
+
+3. Start the assistant: `ph run assistant`.
+
+The `mastra-runner` of the pinned version sends no token, so its assistant reads what a guest can read. Its tools list drives and documents and read one, and change nothing. The client inside it also takes a token and can write. A program that makes this client itself can use `ph-rs access-token` for a [server with sign-in](operations.md#which-tokens-a-server-accepts).
+
+[A test](../interop/assistant.mjs) attaches that client to a Rust server with a token, and reads and edits one document. It needs no language model and no network.
+
 ## What has to match on the wire
 
 | Concern | Implementation in this proof | TypeScript reference |

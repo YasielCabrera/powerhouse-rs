@@ -250,7 +250,7 @@ impl Export {
                 COMPOUND | DESKTOP => bail!(
                     "{label} is a compound host of its own. List its members directly in this host, or run it alone with ph-rs run"
                 ),
-                name => bail!("{label}: no Rust host adapter for {name}"),
+                name => bail!("{label}: {}", unknown(name)),
             }
         }
         if let Some((label, host)) = client {
@@ -361,13 +361,29 @@ impl Export {
                     }
                 }
             }
-            name => bail!("{label}: no Rust host adapter for {name}"),
+            name => bail!("{label}: {}", unknown(name)),
         }
         if sources.verb.ignores(host.default_verb()) {
             unused("runner.defaultVerb", VERB);
         }
         Ok(())
     }
+}
+
+/// Why Rust does not run a host with this module.
+fn unknown(module: &str) -> String {
+    if module.starts_with("@powerhousedao/clint/") {
+        let place = match module.ends_with("/clint-runner") {
+            true => {
+                "do not make the Rust server one of its children. Give its mastra-runner child the address"
+            }
+            false => "give it the address",
+        };
+        return format!(
+            "Rust does not start the assistant host {module}. Start it with the TypeScript CLI (ph run), and {place} of a drive on the Rust server in reactor.backends.NAME.remote.url, such as http://127.0.0.1:4001/d/DRIVE. See docs/interop.md"
+        );
+    }
+    format!("no Rust host adapter for {module}")
 }
 
 const SWITCHBOARD: &str = "@powerhousedao/ph-cli/runners/switchboard";

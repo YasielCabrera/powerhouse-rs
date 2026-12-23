@@ -409,6 +409,9 @@ if (source) {
   play("Original desktop identity", "desktop-identity.mjs");
   play("Reading list", "reading-list.mjs");
 }
+// The checkout has the original attachment of the assistant host.
+if (source || profiles.has("interop"))
+  play("Assistant host with a Rust server", "assistant.mjs");
 if (profiles.has("versions"))
   play(
     "Previous release and cross-version mesh",
