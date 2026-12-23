@@ -24,6 +24,7 @@ pub use {ph_switchboard as switchboard, services::GraphClient};
 pub mod sharing;
 mod shell;
 mod smoke;
+pub mod start;
 pub mod theme;
 mod web;
 pub mod workspace;
@@ -148,11 +149,21 @@ impl Desktop {
     /// Replace the entire Connect shell with an application-owned native UI.
     /// The same service owns SQLite, saved navigation, network retries and
     /// clean shutdown. Startup runs on Tokio before the first egui frame.
+    /// If the profile already has a window, this shows it and returns.
     pub fn run_window(
         self,
         prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
         create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
     ) -> Result<()> {
+        let config = &self.runtime.config;
+        let mut instance = None;
+        if !config.memory {
+            config.directory()?;
+            instance = start::Instance::claim(&config.data_dir)?;
+            if instance.is_none() {
+                return Ok(());
+            }
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
@@ -201,11 +212,17 @@ impl Desktop {
             native,
             Box::new(|cc| {
                 theme::configure(&cc.egui_ctx);
+                if let Some(instance) = &instance {
+                    instance.show(cc.egui_ctx.clone(), |_| {});
+                }
                 let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));
                 create(cc, session).map_err(Into::into)
             }),
         );
+        if let Some(instance) = &mut instance {
+            instance.close();
+        }
         if let Some((task, commands)) = actor {
             commands.send(Command::Close);
             rt.block_on(task)??;

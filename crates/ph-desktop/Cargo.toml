@@ -53,6 +53,8 @@ wry = {version="0.58",optional=true}
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = {version="0.19",optional=true}
 winit = {version="0.30.13",default-features=false,features=["x11"],optional=true}
+[target.'cfg(windows)'.dependencies]
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console"]}
 [target.'cfg(target_os = "macos")'.dependencies]
 ph-identity={path="../ph-identity",optional=true}
 getrandom={version="0.3",optional=true}

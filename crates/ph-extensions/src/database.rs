@@ -174,7 +174,7 @@ impl Database {
                 package.directory()
             }
         };
-        let mut child = Command::new(&options.node)
+        let mut child = Command::from(ph_model_js::node_command(options.node.as_ref()))
             .current_dir(dunce::simplified(directory))
             .env_clear()
             .envs(ph_model_js::inherited_environment())

@@ -5,7 +5,7 @@ use crate::{
 use ph_model::{ModelError, Result, Value, limit};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ExitStatus, Stdio},
     sync::mpsc::{self, Sender},
     time::Duration,
 };
@@ -71,7 +71,7 @@ impl Worker {
         {
             return Err(ModelError::Invalid("invalid Node resource limits".into()));
         }
-        let mut child = Command::new(&options.node)
+        let mut child = crate::node_command(options.node.as_ref())
             .arg(format!("--max-old-space-size={}", options.heap_mb))
             .args([
                 "--experimental-import-meta-resolve",
