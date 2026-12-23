@@ -295,6 +295,10 @@ enum Command {
         authenticated: bool,
         #[arg(long)]
         audience: Option<String>,
+        /// Permit an http:// address outside this computer. Everybody on the
+        /// network can read the documents and the token.
+        #[arg(long)]
+        allow_insecure_http: bool,
         #[arg(long, default_value_t = 30)]
         timeout: u64,
         #[arg(long)]
@@ -887,6 +891,7 @@ async fn run(
             channel,
             authenticated,
             audience,
+            allow_insecure_http,
             timeout,
             document,
             scope,
@@ -895,6 +900,7 @@ async fn run(
             let target = Peer {
                 authenticated,
                 audience,
+                allow_insecure_http,
                 ..Peer::new("", &url, drive.as_deref().unwrap_or_default())
             }
             .resolve_link(runtime)

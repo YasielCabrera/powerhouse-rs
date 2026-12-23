@@ -1,5 +1,5 @@
 use crate::Runtime;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_attachments::{Replica, Service, TransferMode, TransferReport};
 use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
@@ -31,6 +31,10 @@ pub struct Peer {
     pub attachments: TransferMode,
     #[serde(default = "interval")]
     pub interval_ms: u64,
+    /// Permit an `http://` address outside this computer. Everybody on the
+    /// network can read the documents and the tokens of this connection.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 fn main() -> String {
     "main".into()
@@ -46,7 +50,7 @@ impl Peer {
     /// and canonical drive ID, rather than the mutable slug, pin the peer.
     pub async fn resolve_link(mut self, runtime: &Runtime) -> Result<Self> {
         if Self::is_drive_link(&self.url) {
-            let mut graph = Graphql::new(&self.url)?;
+            let mut graph = self.graphql()?;
             if self.authenticated {
                 let token = runtime.bearer(60, self.audience.as_deref())?;
                 graph = graph.authenticated(move || Ok(token.clone()));
@@ -76,7 +80,17 @@ impl Peer {
             audience: None,
             attachments: TransferMode::Auto,
             interval_ms: interval(),
+            allow_insecure_http: false,
         }
+    }
+    pub fn check_address(&self) -> Result<()> {
+        Graphql::address(&self.url, self.allow_insecure_http)
+            .with_context(|| format!("peer {:?}", self.id))
+            .map(drop)
+    }
+    fn graphql(&self) -> Result<Graphql> {
+        self.check_address()?;
+        Graphql::for_peer(&self.url, self.allow_insecure_http)
     }
     pub fn remote(&self) -> Remote {
         Remote::branch(&self.id, &self.drive, &self.branch)
@@ -91,7 +105,7 @@ impl Peer {
             self.interval_ms >= 50 && self.interval_ms <= 86_400_000,
             "invalid poll interval"
         );
-        let channel = Graphql::new(&self.url)?;
+        let channel = self.graphql()?;
         if !self.authenticated {
             return Ok(channel);
         }
@@ -115,6 +129,12 @@ impl Peer {
         service: Option<&Service>,
     ) -> Result<PeerSession> {
         let transport = self.transport(runtime)?;
+        if transport.is_insecure() {
+            tracing::warn!(
+                peer = self.id,
+                "this peer uses plain HTTP, so everybody on the network can read its documents and tokens"
+            );
+        }
         let mut attachments = None;
         if let Some(service) = service
             && self.attachments != TransferMode::Off

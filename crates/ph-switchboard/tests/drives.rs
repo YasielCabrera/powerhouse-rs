@@ -45,6 +45,7 @@ async fn follow_link_and_reopen_cached_copy_while_origin_is_offline() -> Result<
     let mut drive = DriveDeclaration::new("copy");
     drive.remote = Some(RemoteDrive {
         url: format!("{}/d/projects", a.url()),
+        allow_insecure_http: false,
     });
     replica.node.drives.push(drive);
     let b = Switchboard::start(replica.clone()).await?;

@@ -91,7 +91,8 @@ impl ResolveDrive for DriveDeclaration {
                 Peer::is_drive_link(&remote.url),
                 "expected a /d/ drive link"
             );
-            ph_sync_graphql::Graphql::new(&remote.url)?;
+            ph_sync_graphql::Graphql::address(&remote.url, remote.allow_insecure_http)
+                .with_context(|| format!("drive {:?}", self.slug))?;
             out.icon = None;
             out.preferred_editor = None;
             out.document_type = None;
@@ -166,12 +167,18 @@ impl Runtime {
                         url::Url::parse(target)?.origin() == url::Url::parse(&remote.url)?.origin(),
                         "drive link endpoint changed origin"
                     );
-                    Peer::new(&id, target, document)
+                    Peer {
+                        allow_insecure_http: remote.allow_insecure_http,
+                        ..Peer::new(&id, target, document)
+                    }
                 }
                 None => {
-                    let peer = Peer::new(&id, &remote.url, drive.id.as_deref().unwrap_or(""))
-                        .resolve_link(self)
-                        .await?;
+                    let peer = Peer {
+                        allow_insecure_http: remote.allow_insecure_http,
+                        ..Peer::new(&id, &remote.url, drive.id.as_deref().unwrap_or(""))
+                    }
+                    .resolve_link(self)
+                    .await?;
                     let mut batch = Commit::default();
                     batch.guard(NS, &key, stored.revision).put(
                         NS,

@@ -5,6 +5,7 @@ use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::{Config, Switchboard};
 use serde_json::{Value, json};
 use std::{
+    fs,
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, Command, Stdio},
@@ -359,5 +360,31 @@ fn a_server_that_no_other_page_can_use_says_so() -> Result<()> {
         assert_eq!(log.matches(line).count(), told, "{log}");
         ensure!(told == 0 || log.contains("PH_SWITCHBOARD_ORIGINS"));
     }
+    Ok(())
+}
+
+#[test]
+fn a_peer_uses_plain_http_only_with_a_permission() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let drive = "0b9e3b7e-2f0f-4c39-8c1f-3a3e6f0a1b2c";
+    let file = folder.path().join("settings.json");
+    let args = ["--config", file.to_str().context("path")?];
+    let start = |peer: Value| {
+        fs::write(&file, json!({ "peers": [peer] }).to_string())?;
+        check(folder.path(), &[&["--memory"], &args[..]].concat(), &[])
+    };
+    let peer = |url: &str| json!({ "id": "hub", "url": url, "drive": drive });
+    let plain = peer("http://192.0.2.1:4001/graphql/r");
+    let error = start(plain.clone()).err().context("accepted plain HTTP")?;
+    let error = format!("{error:#}");
+    assert!(error.contains("allowInsecureHttp"), "{error}");
+    assert!(error.contains("hub"), "{error}");
+    let mut permitted = plain;
+    permitted["allowInsecureHttp"] = json!(true);
+    start(permitted)?;
+    let log = Server::start(folder.path(), &args, &[])?.log()?;
+    assert!(log.contains("this peer uses plain HTTP"), "{log}");
+    start(peer("http://127.0.0.1:4001/graphql/r"))?;
+    start(peer("https://hub.example/graphql/r"))?;
     Ok(())
 }

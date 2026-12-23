@@ -13,6 +13,13 @@ extern "C" {
     async fn browser_fetch(url: &str, init: &RequestInit) -> std::result::Result<JsValue, JsValue>;
 }
 
+/// Whether the page that started this worker was loaded over plain HTTP.
+pub(super) fn page_uses_http() -> bool {
+    let location = js_sys::Reflect::get(&js_sys::global(), &"location".into());
+    location
+        .and_then(|location| js_sys::Reflect::get(&location, &"protocol".into()))
+        .is_ok_and(|protocol| protocol == "http:")
+}
 fn failure(_: JsValue) -> anyhow::Error {
     anyhow::anyhow!("browser peer request failed")
 }

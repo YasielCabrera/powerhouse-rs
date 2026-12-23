@@ -828,7 +828,8 @@ impl Config {
         }
         let mut channels = std::collections::BTreeSet::new();
         for peer in &self.peers {
-            ensure!(channels.insert(&peer.id), "duplicate peer id")
+            ensure!(channels.insert(&peer.id), "duplicate peer id");
+            peer.check_address()?;
         }
         Ok(())
     }
