@@ -1,0 +1,77 @@
+// What a load test decides from its measurements.
+
+const median = (values) => values.toSorted((a, b) => a - b)[values.length >> 1];
+const round = (value) => Number(value.toFixed(1));
+
+/**
+ * Whether memory still grows late in a run. Caches fill at the start, so only
+ * the second half counts, with the line that fits its samples best. A slow leak
+ * passes a short run, because it adds too little there.
+ * @param {[number, number | undefined][]} samples seconds and MB
+ */
+export function growth(samples) {
+  const known = samples.filter(([, value]) => value !== undefined);
+  if (known.length < 8) return undefined;
+  const part = (from, to) =>
+    known
+      .slice(known.length * from, known.length * to)
+      .map(([, value]) => value);
+  const before = median(part(0.5, 0.75));
+  const last = median(part(0.75, 1));
+  const half = known.slice(known.length / 2);
+  const mean = (at) => half.reduce((sum, v) => sum + v[at], 0) / half.length;
+  const [time, value] = [mean(0), mean(1)];
+  const slope =
+    half.reduce((sum, [t, v]) => sum + (t - time) * (v - value), 0) /
+    half.reduce((sum, [t]) => sum + (t - time) ** 2, 0);
+  const added = slope * (half.at(-1)[0] - half[0][0]);
+  return {
+    peakMb: round(Math.max(...known.map(([, value]) => value))),
+    thirdQuarterMb: round(before),
+    lastQuarterMb: round(last),
+    mbPerHour: round(slope * 3600),
+    grows: added > before * 0.1 + 16,
+  };
+}
+
+/** The reasons why a run with these results fails. */
+export function failures({ run, check, restarted, memory, server }) {
+  const found = [];
+  for (const [text, count] of Object.entries(run?.messages ?? {}))
+    found.push(`${count} times ${text}`);
+  if (!run) found.push("the load did not run");
+  if (!check?.replicas) found.push("the documents were not compared");
+  if (run?.requests.edit?.count && !run.requests.event?.count)
+    found.push("no subscriber heard of an edit");
+  if (check?.different.length)
+    found.push(
+      `${check.different.length} documents differ between a client and the server, such as ${check.different[0]}`,
+    );
+  if (check?.missingEdits.length)
+    found.push(
+      `the server lost ${check.missingEdits.length} of ${check.checkedEdits} accepted edits, such as ${check.missingEdits[0]}`,
+    );
+  if (!restarted) found.push("the server was not started again");
+  if (restarted?.missingEdits.length)
+    found.push(
+      `the server lost ${restarted.missingEdits.length} accepted edits when it started again, such as ${restarted.missingEdits[0]}`,
+    );
+  if (server?.errors)
+    found.push(`the server answered ${server.errors} requests with an error`);
+  if (server?.errorLines.length)
+    found.push(
+      `the server logged ${server.errorLines.length} errors, such as ${server.errorLines[0]}`,
+    );
+  for (const name of ["server", "postgres"])
+    if (memory?.[name]?.grows)
+      found.push(
+        `the memory of the ${name} grows: ${memory[name].thirdQuarterMb} MB, then ${memory[name].lastQuarterMb} MB, ${memory[name].mbPerHour} MB per hour`,
+      );
+  return found;
+}
+
+/** At most `most` of the samples, in equal steps, with the last one. */
+export function thin(samples, most) {
+  const step = Math.ceil(samples.length / most);
+  return samples.filter((_, i) => (samples.length - 1 - i) % step === 0);
+}
