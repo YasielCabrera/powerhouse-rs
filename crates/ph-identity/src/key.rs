@@ -95,6 +95,17 @@ impl AppKey {
     pub fn replace(&self, path: impl AsRef<Path>) -> Result<()> {
         self.write(&store::LockedFile::acquire(path.as_ref())?)
     }
+    /// Store this key at `path`, unless a key exists there. Returns the key
+    /// that `path` has now.
+    pub fn install(&self, path: impl AsRef<Path>) -> Result<Self> {
+        let file = store::LockedFile::acquire(path.as_ref())?;
+        if let Some(bytes) = file.read(4096)? {
+            let key = SigningKey::from_pkcs8_der(&bytes).map_err(|_| IdentityError::Key)?;
+            return Ok(Self::from_signing_key(key));
+        }
+        self.write(&file)?;
+        Ok(self.clone())
+    }
     fn write(&self, file: &store::LockedFile) -> Result<()> {
         let bytes = self.key.to_pkcs8_der().map_err(|_| IdentityError::Key)?;
         file.write(bytes.as_bytes())

@@ -80,23 +80,71 @@ impl Config {
     /// documents exist that only the earlier key can manage, unless the caller
     /// chooses to `abandon` them.
     pub async fn rotate_identity(&self, abandon: bool) -> Result<Rotation> {
-        ensure!(
-            std::env::var_os(KEY_ENV).is_none_or(|v| v.is_empty()),
-            "{KEY_ENV} holds the signing key, so this command cannot replace it. Read \"Replace a leaked key\" in docs/operations.md"
-        );
+        self.owns_key()?;
         ensure!(
             !self.memory && self.key_path().is_file(),
             "there is no signing key at {}",
             self.key_path().display()
         );
+        self.replace_identity(AppKey::generate(), abandon).await
+    }
+    fn owns_key(&self) -> Result<()> {
+        ensure!(
+            std::env::var_os(KEY_ENV).is_none_or(|v| v.is_empty()),
+            "{KEY_ENV} holds the signing key, so this command cannot replace it. Read \"Replace a leaked key\" in docs/operations.md"
+        );
+        Ok(())
+    }
+    /// Sign with an existing key from now on. A directory that already has
+    /// another key changes only if the caller chose to `replace` it, in the
+    /// same way as [`Self::rotate_identity`].
+    pub async fn import_identity(
+        &self,
+        key: AppKey,
+        replace: bool,
+        abandon: bool,
+    ) -> Result<Option<Rotation>> {
+        self.owns_key()?;
+        ensure!(!self.memory, "a key needs a persistent data directory");
+        self.directory()?;
+        self.recover_rotation()?;
+        let current = key.install(self.key_path())?;
+        if current.did() == key.did() {
+            return Ok(None);
+        }
+        ensure!(
+            replace,
+            "this data directory already signs as {}. To give up that key and use {} instead, stop the server and add --replace",
+            current.did(),
+            key.did()
+        );
+        if self.existing_store().is_ok() {
+            return self.replace_identity(key, abandon).await.map(Some);
+        }
+        ensure!(
+            abandon,
+            "{} does not exist, so this command cannot tell which documents need the current key. Name the storage of the server, or add --abandon-documents if there is none",
+            self.store_name()
+        );
+        let journal = self.journal_path();
+        self.write_key(&LockedFile::acquire(&journal)?, &current, &key)
+            .map(Some)
+    }
+    async fn replace_identity(&self, new: AppKey, abandon: bool) -> Result<Rotation> {
         let stopped = self.stopped_store().await?;
-        let result = self.replace_key(stopped.store().as_ref(), abandon).await;
+        let store = stopped.store();
+        let result = self.replace_key(store.as_ref(), &new, abandon).await;
         let closed = stopped.close().await;
         let rotation = result?;
         closed?;
         Ok(rotation)
     }
-    async fn replace_key(&self, store: &dyn Store, abandon: bool) -> Result<Rotation> {
+    async fn replace_key(
+        &self,
+        store: &dyn Store,
+        new: &AppKey,
+        abandon: bool,
+    ) -> Result<Rotation> {
         let path = self.journal_path();
         let journal = LockedFile::acquire(&path)?;
         if let Some(rotation) = self.finish(&journal)? {
@@ -111,16 +159,21 @@ impl Config {
             abandoned.len(),
             abandoned.join(", ")
         );
-        let new = AppKey::generate();
+        let rotation = self.write_key(&journal, &old, new)?;
+        Ok(Rotation {
+            abandoned_documents: abandoned,
+            ..rotation
+        })
+    }
+    fn write_key(&self, journal: &LockedFile, old: &AppKey, new: &AppKey) -> Result<Rotation> {
         let plan = Journal {
             from: old.did().into(),
             to: new.did().into(),
         };
         journal.write(&serde_json::to_vec(&plan)?)?;
         new.replace(self.key_path())?;
-        let rotation = self.finish(&journal)?.context("the key did not change")?;
+        let rotation = self.finish(journal)?.context("the key did not change")?;
         Ok(Rotation {
-            abandoned_documents: abandoned,
             resumed: false,
             ..rotation
         })
@@ -258,7 +311,9 @@ mod tests {
         );
         let start = tokio::spawn(Box::pin(start.open()));
         waiting.await?;
-        config.replace_key(stopped.store().as_ref(), false).await?;
+        config
+            .replace_key(stopped.store().as_ref(), &AppKey::generate(), false)
+            .await?;
         stopped.close().await?;
         let error = start.await?.err().context("started with the old key")?;
         assert!(

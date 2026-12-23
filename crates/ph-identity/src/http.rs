@@ -24,6 +24,35 @@ impl From<IdentityError> for Refusal {
     }
 }
 
+fn is_local(endpoint: &Url) -> bool {
+    matches!(
+        endpoint.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    )
+}
+/// An address that an operator or user chose, without any secret in it.
+pub(crate) fn endpoint(address: &str) -> Result<Url> {
+    let endpoint = Url::parse(address).map_err(|_| IdentityError::Endpoint)?;
+    if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && is_local(&endpoint)))
+        || endpoint.host().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err(IdentityError::Endpoint);
+    }
+    Ok(endpoint)
+}
+pub(crate) fn client(endpoint: &Url) -> Result<Client> {
+    let mut client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT);
+    if is_local(endpoint) {
+        // A proxy cannot reach a service on this computer.
+        client = client.no_proxy();
+    }
+    client.build().map_err(|_| IdentityError::Unavailable)
+}
+
 #[derive(Clone)]
 pub struct RenownClient {
     client: Client,
@@ -42,31 +71,13 @@ impl RenownClient {
         Self::new(RenownSource::Switchboard, endpoint)
     }
 
-    fn new(source: RenownSource, endpoint: &str) -> Result<Self> {
-        let mut endpoint = Url::parse(endpoint).map_err(|_| IdentityError::Endpoint)?;
-        let local = matches!(
-            endpoint.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        );
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && local))
-            || endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(IdentityError::Endpoint);
-        }
+    fn new(source: RenownSource, address: &str) -> Result<Self> {
+        let mut endpoint = endpoint(address)?;
         if source == RenownSource::Rest {
             endpoint.set_path("/api/auth/credential");
         }
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| IdentityError::Unavailable)?;
         Ok(Self {
-            client,
+            client: client(&endpoint)?,
             endpoint,
             source,
         })
