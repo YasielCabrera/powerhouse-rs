@@ -173,6 +173,8 @@ fn config(s: &ph_host::Server, manifests: &[PathBuf]) -> Result<ph_switchboard::
     server.privacy = s.privacy.clone().map(serde_json::from_value).transpose()?;
     Ok(server)
 }
+    server.authorization.owner_claim = s.owner_claim == Some(true);
+    server.authorization.offline_credentials = s.offline_credentials == Some(true);
 
 /// The same with `config.switchboard`, for a server that starts without the
 /// host file.
@@ -243,6 +245,14 @@ fn settings(
     }
     access.retain(|key, _| {
         !matches!(
+    for (key, set) in [
+        ("ownerClaim", s.owner_claim),
+        ("offlineCredentials", s.offline_credentials),
+    ] {
+        if set.is_none() {
+            access.remove(key);
+        }
+    }
             key.as_str(),
             "purgeAuthorities" | "audience" | "maxTokenSeconds"
         )
@@ -261,7 +271,8 @@ fn settings(
     }
     signed_in(&server, ". This command does not read AUTH_ENABLED")?;
     let auth = &mut server.authorization;
-    if auth.admins.is_empty() && auth.policy == AuthorizationPolicy::AdminOnly {
+    if auth.admins.is_empty() && auth.policy == AuthorizationPolicy::AdminOnly && !auth.owner_claim
+    {
         notices.push("This host has a sign-in and names no administrator. Set ADMINS before the start, or auth.admins in powerhouse.config.json.".into());
         auth.admins.push(format!("0x{:040}", 0));
     }

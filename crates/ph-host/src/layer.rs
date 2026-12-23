@@ -230,16 +230,6 @@ impl Switchboard {
             live,
         );
         unused("auth.wsRecheckMs", auth.ws_recheck_ms.is_some(), live);
-        unused(
-            "auth.ownerClaim",
-            auth.owner_claim == Some(true),
-            "Nobody becomes the administrator by signing in first. List the administrators in auth.admins.",
-        );
-        unused(
-            "auth.offlineCredentials",
-            auth.offline_credentials == Some(true),
-            "While Renown is away, the server knows only the credentials in its cache.",
-        );
         if permissions.enabled == Some(true) && auth.default_protection.is_none() {
             notices.push(format!("{}: without config.switchboard.auth.defaultProtection or DEFAULT_PROTECTION, a Rust server refuses callers without a grant on documents that have no permissions of their own. The TypeScript server lets them read and write these documents.", self.label));
         }

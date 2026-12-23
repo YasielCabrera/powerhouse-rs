@@ -138,7 +138,8 @@ A valid setting that Rust does not have becomes a notice of `host inspect`, `hos
 | `auth.access` | `mode`, `gateUrl`, `appId` and `graceMs`. `gateToken` is an error. Set `VETRA_GATE_TOKEN` |
 | `auth.renown` | `url`, `switchboardUrl` and the source `remote`. Other sources are an error. Set `node.renownDirectory` in a `--config` file |
 | `auth.skipCredentialVerification` | `true` is an error |
-| `auth.ownerClaim`, `auth.offlineCredentials`, `auth.wsRecheckMs`, `auth.documentPermissions.cacheTtlMs`, `auth.attachmentReadsFollowDocumentPolicy: false` | A notice |
+| `auth.ownerClaim`, `auth.offlineCredentials` | Supported, with the limits of [a private server](#run-a-private-server-on-your-own-computer) |
+| `auth.wsRecheckMs`, `auth.documentPermissions.cacheTtlMs`, `auth.attachmentReadsFollowDocumentPolicy: false` | A notice |
 | `server.basePath`, `server.publicUrl`, `server.host` | Supported |
 | `server.strictPort: false`, `server.gatewayAdapter` | A notice |
 | `storage.inMemory`, `storage.keyframes` | Supported. `inMemory` cannot contradict the storage of the backend |

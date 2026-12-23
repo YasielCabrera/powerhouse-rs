@@ -20,6 +20,12 @@ pub struct Server {
     /// The settings of `config.switchboard`, by the variables that set the
     /// same things. Read them with [`Server::variable`].
     pub environment: layer::Variables,
+    /// The first verified account becomes the administrator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_claim: Option<bool>,
+    /// Keep credentials for the time when Renown does not answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_credentials: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub privacy: Option<Value>,
     pub port: u16,
@@ -216,6 +222,7 @@ impl Server {
             );
             node.memory |= memory;
         }
+        let auth = layer.auth.unwrap_or_default();
         let listed = layer.packages.unwrap_or_default();
         for list in [listed.list, listed.registry_packages] {
             packages.extend(list.into_iter().flatten());
@@ -363,6 +370,8 @@ impl Server {
             declared,
             own_variables: own_variables(reactor),
             environment,
+            owner_claim: auth.owner_claim,
+            offline_credentials: auth.offline_credentials,
             privacy: host.privacy(notices),
             port,
             host: address,
