@@ -1,10 +1,15 @@
 //! One window for each profile.
 //!
 //! The first start locks the profile. A second start leaves a request in a
-//! folder of the profile, and the first one removes it and shows its window.
+//! folder of the profile. The window removes it when it takes the documents of
+//! the request. A window that closes leaves it, so that the second start opens
+//! the profile itself.
+use super::open;
 use crate::egui::{self, UserAttentionType, ViewportCommand, ViewportId};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File, TryLockError},
     io::Write,
     path::{Path, PathBuf},
@@ -14,13 +19,14 @@ use std::{
 };
 use tempfile::TempPath;
 
-/// A window that closes writes its documents first.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// An app that starts prepares its documents first, and one that closes writes
+/// them.
+const PATIENCE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(250);
 /// How long a window tries to come to the front.
 const RAISE: Duration = Duration::from_secs(3);
 /// An older request belongs to a start that stopped without an answer.
-const STALE: Duration = Duration::from_secs(60);
+const STALE: Duration = Duration::from_secs(120);
 
 /// What the system made of a request to show the window. It can refuse the
 /// focus.
@@ -29,14 +35,47 @@ pub(crate) struct Shown {
     pub focused: bool,
     pub minimized: bool,
 }
-type Raised = Box<dyn Fn(Shown) + Send>;
+/// What happens to a window from outside.
+pub(crate) enum Arrival {
+    Files(Offer),
+    /// Another start asked for the window.
+    #[cfg_attr(not(feature = "webview"), expect(dead_code))]
+    Raised(Shown),
+}
+type Receiver = Box<dyn Fn(Arrival) + Send>;
+
+/// Documents that the system or another start opens with this app.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Offer {
+    files: Vec<PathBuf>,
+    /// The other start waits until this file is gone.
+    request: Option<PathBuf>,
+    /// The person expects to see the window.
+    raise: bool,
+}
+impl Offer {
+    /// Take the documents, and let the other start end. It gets nothing if the
+    /// other start opened them itself.
+    pub(crate) fn take(self) -> Vec<PathBuf> {
+        match self.request {
+            Some(request) if fs::remove_file(&request).is_err() => vec![],
+            _ => self.files,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Request {
+    files: Vec<PathBuf>,
+}
 
 /// The right to use a profile. Another start waits until this value and its
 /// lock are gone.
 pub struct Instance {
     shared: Arc<Shared>,
     listener: Option<JoinHandle<()>>,
-    _lock: File,
+    _lock: Option<File>,
 }
 #[derive(Default)]
 struct Shared {
@@ -46,9 +85,7 @@ struct Shared {
 #[derive(Default)]
 struct State {
     closed: bool,
-    /// A second start asked for a window that does not exist yet.
-    wanted: bool,
-    window: Option<(egui::Context, Raised)>,
+    window: Option<(egui::Context, Receiver)>,
 }
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -67,11 +104,21 @@ impl Shared {
 
 impl Instance {
     /// Take the profile and open its log file. `None` means that its window is
-    /// already open and now in front, so this program can end.
-    pub fn claim(profile: &Path) -> Result<Option<Self>> {
-        Self::claim_within(profile, PATIENCE)
+    /// already open and took `files`, the documents to open, so this program can
+    /// end.
+    pub fn claim(profile: &Path, files: Vec<PathBuf>) -> Result<Option<Self>> {
+        Self::claim_within(profile, files, PATIENCE)
     }
-    fn claim_within(profile: &Path, patience: Duration) -> Result<Option<Self>> {
+    fn claim_within(
+        profile: &Path,
+        files: Vec<PathBuf>,
+        patience: Duration,
+    ) -> Result<Option<Self>> {
+        // The other program can have another working directory.
+        let files = files
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
         let lock = File::options()
             .read(true)
             .write(true)
@@ -82,6 +129,10 @@ impl Instance {
         let started = Instant::now();
         let mut request: Option<TempPath> = None;
         loop {
+            // The window can take the request and close at once.
+            if request.as_ref().is_some_and(|path| !path.exists()) {
+                return Ok(None);
+            }
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::Error(error)) => {
@@ -90,8 +141,7 @@ impl Instance {
                 Err(TryLockError::WouldBlock) => {}
             }
             match &request {
-                None => request = Some(ask(&requests)?),
-                Some(path) if !path.exists() => return Ok(None),
+                None => request = Some(ask(&requests, &files)?),
                 Some(_) if started.elapsed() > patience => {
                     bail!(
                         "this application profile is already open, and its window does not answer"
@@ -103,18 +153,29 @@ impl Instance {
         }
         drop(request);
         super::log::open(profile);
+        Ok(Some(Self::start(files, Some((lock, requests)))))
+    }
+    /// A window without a profile. No other start can reach it.
+    pub(crate) fn alone(files: Vec<PathBuf>) -> Self {
+        Self::start(files, None)
+    }
+    fn start(files: Vec<PathBuf>, profile: Option<(File, PathBuf)>) -> Self {
         let shared = Arc::new(Shared::default());
+        let (lock, requests) = profile.unzip();
         let listener = shared.clone();
-        Ok(Some(Self {
+        Self {
             shared,
-            listener: Some(std::thread::spawn(move || listen(&listener, &requests))),
+            listener: Some(std::thread::spawn(move || {
+                listen(&listener, requests.as_deref(), files)
+            })),
             _lock: lock,
-        }))
+        }
     }
     /// Bring this window to the front for each later start, and also for one
-    /// that came before the window. `raised` gets the result.
-    pub(crate) fn show(&self, window: egui::Context, raised: impl Fn(Shown) + Send + 'static) {
-        self.shared.state().window = Some((window, Box::new(raised)));
+    /// that came before the window. `receive` gets the result and each
+    /// document to open.
+    pub(crate) fn show(&self, window: egui::Context, receive: impl Fn(Arrival) + Send + 'static) {
+        self.shared.state().window = Some((window, Box::new(receive)));
         self.shared.changed.notify_all();
     }
     /// The window is closed. A later start waits for the lock.
@@ -133,49 +194,92 @@ impl Drop for Instance {
 }
 
 /// Leave a request. A reader never sees an unfinished one.
-fn ask(folder: &Path) -> Result<TempPath> {
+fn ask(folder: &Path, files: &[PathBuf]) -> Result<TempPath> {
+    let request = serde_json::to_vec(&Request {
+        files: files.to_vec(),
+    })
+    .context("cannot open a file whose path is not text")?;
     fs::create_dir_all(folder)?;
     let mut file = tempfile::Builder::new()
         .suffix(".tmp")
         .tempfile_in(folder)?;
-    file.write_all(b"{}")?;
+    file.write_all(&request)?;
     let path: PathBuf = folder.join(format!("{}.json", uuid::Uuid::new_v4()));
     file.persist(&path)?;
     Ok(TempPath::try_from_path(path)?)
 }
-/// Accept each request, and say whether one is new.
-fn accept(folder: &Path) -> bool {
+/// Read each request that this window does not know yet.
+fn unread(folder: &Path, known: &mut HashSet<PathBuf>) -> Vec<Offer> {
+    known.retain(|path| path.exists());
     let Ok(entries) = fs::read_dir(folder) else {
-        return false;
+        return vec![];
     };
-    let mut new = false;
+    let mut new = vec![];
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|kind| kind != "json") {
+        if path.extension().is_none_or(|kind| kind != "json") || known.contains(&path) {
             continue;
         }
         let age = entry.metadata().and_then(|about| about.modified());
-        let stale = age.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE));
-        // A start that gave up removed its request.
-        new |= fs::remove_file(path).is_ok() && !stale;
+        if age.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE)) {
+            let _ = fs::remove_file(path);
+            continue;
+        }
+        let Ok(request) = fs::read(&path) else {
+            continue;
+        };
+        let request: Request = serde_json::from_slice(&request).unwrap_or_default();
+        known.insert(path.clone());
+        new.push(Offer {
+            files: request.files,
+            request: Some(path),
+            raise: true,
+        });
     }
     new
 }
-fn listen(shared: &Shared, requests: &Path) {
+fn listen(shared: &Shared, requests: Option<&Path>, files: Vec<PathBuf>) {
+    let mut known = HashSet::new();
+    let mut offers = vec![];
+    if !files.is_empty() {
+        offers.push(Offer {
+            files,
+            ..Default::default()
+        });
+    }
     while shared.pause(POLL) {
-        let mut state = shared.state();
-        state.wanted |= accept(requests);
-        if !state.wanted || state.window.is_none() {
+        let files = open::taken();
+        if !files.is_empty() {
+            offers.push(Offer {
+                files,
+                request: None,
+                raise: true,
+            });
+        }
+        if let Some(folder) = requests {
+            offers.extend(unread(folder, &mut known));
+        }
+        if offers.is_empty() {
             continue;
         }
-        state.wanted = false;
-        let Some((window, raised)) = state.window.take() else {
+        let Some((window, receive)) = shared.state().window.take() else {
             continue;
         };
-        drop(state);
-        tracing::info!("a second start asks for this window");
-        raised(raise(shared, &window));
-        shared.state().window.get_or_insert((window, raised));
+        // The person can still cancel this.
+        if !window.input(|input| input.viewport().close_requested()) {
+            let raised = offers.iter().any(|offer| offer.raise);
+            for offer in offers.drain(..) {
+                tracing::info!(files = offer.files.len(), "opening documents");
+                receive(Arrival::Files(offer));
+            }
+            if raised {
+                let shown = raise(shared, &window);
+                let Shown { focused, minimized } = shown;
+                tracing::info!(focused, minimized, "another start asked for this window");
+                receive(Arrival::Raised(shown));
+            }
+        }
+        shared.state().window = Some((window, receive));
     }
 }
 /// The commands also reach a window that shows no frames, because it is
@@ -216,38 +320,73 @@ mod tests {
     use super::*;
     const SOON: Duration = Duration::from_secs(20);
 
+    fn second(path: &Path, files: &[&str]) -> JoinHandle<Option<Instance>> {
+        let path = path.to_owned();
+        let files = files.iter().map(PathBuf::from).collect();
+        std::thread::spawn(move || Instance::claim_within(&path, files, SOON).unwrap())
+    }
+    fn offers(instance: &Instance) -> impl Fn() -> Offer + use<> {
+        let (sender, arrivals) = std::sync::mpsc::channel();
+        instance.show(egui::Context::default(), move |arrival| {
+            let _ = sender.send(arrival);
+        });
+        move || loop {
+            if let Arrival::Files(offer) = arrivals.recv_timeout(SOON).unwrap() {
+                return offer;
+            }
+        }
+    }
+    fn requests(path: &Path) -> usize {
+        fs::read_dir(path.join("starts")).map_or(0, Iterator::count)
+    }
+
     #[test]
-    fn a_second_start_hands_over_and_a_later_one_opens_the_profile() {
+    fn a_second_start_ends_when_the_window_takes_its_documents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        let mut first = Instance::claim(path).unwrap().unwrap();
-        // The window does not exist yet, and the second start still ends.
-        assert!(Instance::claim_within(path, SOON).unwrap().is_none());
-        assert_eq!(fs::read_dir(path.join("starts")).unwrap().count(), 0);
-        assert!(first.shared.state().wanted);
+        let first = Instance::claim(path, vec!["/a.phd".into()])
+            .unwrap()
+            .unwrap();
+        let other = second(path, &["b.phd", "/c.phdm"]);
+        // Both wait for the window.
+        let next = offers(&first);
+        let absolute = |path: &&str| std::path::absolute(path).unwrap();
+        assert_eq!(next().take(), [absolute(&"/a.phd")]);
+        let offer = next();
+        assert!(!other.is_finished());
+        assert_eq!(offer.take(), ["b.phd", "/c.phdm"].map(|p| absolute(&p)));
+        assert!(other.join().unwrap().is_none());
+        assert_eq!(requests(path), 0);
+        // A start without a document only shows the window.
+        let other = second(path, &[]);
+        assert!(next().take().is_empty());
+        assert!(other.join().unwrap().is_none());
+    }
 
-        // A start during the shutdown waits for the end of the first one.
+    #[test]
+    fn a_window_that_closes_leaves_the_documents_to_the_second_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut first = Instance::claim(path, vec![]).unwrap().unwrap();
+        let next = offers(&first);
+        let other = second(path, &["/late.phd"]);
+        // The window knows about it, and closes before it takes the document.
+        let offer = next();
         first.close();
-        let later = std::thread::spawn({
-            let path = path.to_owned();
-            move || Instance::claim_within(&path, SOON).unwrap().is_some()
-        });
-        let asked = Instant::now();
-        while fs::read_dir(path.join("starts")).unwrap().count() == 0 {
-            assert!(asked.elapsed() < SOON);
-            std::thread::sleep(Duration::from_millis(20));
-        }
         drop(first);
-        assert!(later.join().unwrap());
-        assert_eq!(fs::read_dir(path.join("starts")).unwrap().count(), 0);
+        let other = other.join().unwrap().unwrap();
+        assert_eq!(requests(path), 0);
+        assert!(offer.take().is_empty(), "opened two times");
+        let late = std::path::absolute("/late.phd").unwrap();
+        assert_eq!(offers(&other)().take(), [late]);
     }
 
     #[test]
     fn a_window_that_does_not_answer_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut first = Instance::claim(dir.path()).unwrap().unwrap();
+        let mut first = Instance::claim(dir.path(), vec![]).unwrap().unwrap();
         first.close();
-        let error = Instance::claim_within(dir.path(), Duration::ZERO)
+        let error = Instance::claim_within(dir.path(), vec![], Duration::ZERO)
             .err()
             .unwrap();
         assert!(error.to_string().contains("already open"), "{error}");

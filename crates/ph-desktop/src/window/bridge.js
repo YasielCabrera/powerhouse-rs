@@ -1,5 +1,6 @@
 // Install before the site's first script, in the top frame only. The page gets
-// `phDesktop.openExternal`. The token stays in this closure, so a frame cannot
+// `phDesktop.openExternal`, and a `launchQueue` with the documents that the
+// system opens with the app. The token stays in this closure, so a frame cannot
 // send a message that the host accepts.
 ((origin, token) => {
   if (window !== top || location.origin !== origin) return;
@@ -35,6 +36,40 @@
   });
   Object.defineProperty(window, "__phDesktopReply", {
     value: (id, error) => waiting.get(id)?.(error),
+  });
+
+  // Connect takes documents through the File Handling API. No webview delivers
+  // them, also not the one that has this object. The host sends each file in
+  // parts when the page is ready for them.
+  let consumer;
+  let parts = [];
+  const launches = [];
+  const launch = () => {
+    if (!consumer || !launches.length) return;
+    const files = launches.splice(0).map((file) => ({
+      kind: "file",
+      name: file.name,
+      getFile: () => Promise.resolve(file),
+    }));
+    consumer({ files });
+  };
+  Object.defineProperty(window, "launchQueue", {
+    value: Object.freeze({
+      setConsumer: (next) => {
+        consumer = next;
+        launch();
+        post(JSON.stringify({ token, files: true }));
+      },
+    }),
+  });
+  Object.defineProperty(window, "__phDesktopFile", {
+    value: (part, name, lastModified) => {
+      parts.push(Uint8Array.from(atob(part), (char) => char.charCodeAt(0)));
+      if (name === undefined) return;
+      launches.push(new File(parts, name, { lastModified }));
+      parts = [];
+      launch();
+    },
   });
 
   // The address of a link that leaves the site.

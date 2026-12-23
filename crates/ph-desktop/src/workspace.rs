@@ -629,10 +629,7 @@ impl Workspace {
                 self.download(&key, &reference, &path).await?
             }
             Command::Import(path) => {
-                ensure!(
-                    tokio::fs::metadata(&path).await?.len() <= ph_sdk::MAX_ARCHIVE_BYTES,
-                    "archive too large"
-                );
+                crate::start::open::check(&path)?;
                 let doc = c
                     .import_bytes(&tokio::fs::read(path).await?)
                     .await?

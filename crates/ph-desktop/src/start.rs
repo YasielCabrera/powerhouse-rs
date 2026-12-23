@@ -15,9 +15,14 @@ use std::{
 
 mod instance;
 mod log;
+pub(crate) mod open;
+pub(crate) use instance::Arrival;
 pub use instance::Instance;
 #[cfg(feature = "webview")]
+pub(crate) use instance::Offer;
+#[cfg(feature = "webview")]
 pub(crate) use instance::Shown as Raised;
+pub use open::EXTENSIONS;
 
 /// How the person sees that the program did not start. The error also goes to
 /// stderr each time.

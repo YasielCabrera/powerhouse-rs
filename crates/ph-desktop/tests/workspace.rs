@@ -257,6 +257,11 @@ async fn an_export_uses_the_name_of_connect_and_replaces_a_file() -> Result<()> 
     let copy = next.snapshot().await?.selected.unwrap();
     assert_eq!(copy.header.id, doc.header.id);
     assert_eq!(copy.state["global"]["goal"], "Second export");
+    let renamed = dir.path().join("Release.txt");
+    std::fs::copy(&path, &renamed)?;
+    let refused = next.apply(Command::Import(renamed.clone())).await;
+    assert!(refused.unwrap_err().to_string().contains(".phd or .phdm"));
+    std::fs::remove_file(renamed)?;
     next.close().await?;
 
     // An export that fails leaves the file from before.

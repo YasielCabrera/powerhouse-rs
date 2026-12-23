@@ -19,7 +19,7 @@ There are three ways to ship a desktop app. Choose one by what the app contains:
 | One window for each profile, also after a second start | Yes | [Yes](#start-log-and-error-message) | [Yes](#start-log-and-error-message) |
 | Log file | Yes | [`logs` in the profile](#start-log-and-error-message) | [`logs` in the profile](#start-log-and-error-message) |
 | Message when the app cannot start | On its page if the app has a sign-in page. Otherwise only in the log | A dialog of the system | A dialog of the system |
-| Documents that open from the file manager | On Windows and Linux. [Not on macOS](#limits-of-the-published-shell) | No | No |
+| Documents that open from the file manager | On Windows and Linux. [Not on macOS](#limits-of-the-published-shell) | [`.phd` and `.phdm`](#open-documents-from-the-file-manager) | [`.phd` and `.phdm`](#open-documents-from-the-file-manager) |
 | Exports and other downloads | [Not on macOS](#limits-of-the-published-shell). Not tested on Windows and Linux | A save dialog | A save dialog |
 | Node in the installer | Always | Only with `--node-runtime` | Only with `--node-runtime` |
 
@@ -134,7 +134,7 @@ ph-rs dev desktop.json --app examples/field-notes --user-data target/dev --port 
 ph-rs build desktop.json --app examples/field-notes --locked -o target/desktop-install
 ```
 
-The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. This native window ignores sign-in gates, update feeds, tray integration and file associations. Use [Connect's in-app sign-in](#open-a-page-in-the-system-browser) here, or [the Powerhouse shell](#keep-the-powerhouse-shell) when a project depends on those features.
+The host profile supplies the name and application ID. `hosts/<host>/app.json` or `--app-json FILE` supplies a product name, reverse-domain identifier, square icon and optional `window` with title, dimensions, minimum size and resizability. Runner window values override matching fields. Override installer settings with `--name`, `--identifier` and `--icon`. The original shell's loading artwork and build settings stay outside this window. `fileAssociations` gives the installed app [its documents](#open-documents-from-the-file-manager). This native window has no sign-in gate, update feed or tray icon, and the build refuses a project that asks for one. Use [Connect's in-app sign-in](#open-a-page-in-the-system-browser) here. For the other features, [`ph-rs build --tauri`](#keep-the-powerhouse-shell) is the only route.
 
 To package a previously built site independently, run the following command after installing the packager. A `--window FILE` contains the window object alone. `--services FILE` includes a local service. Supply package manifests explicitly with `--package` for the server. The launcher assigns per-user storage and rejects external file paths in the distributed service configuration. Review all public assets, extension settings and service inputs for sensitive values before distribution.
 
@@ -255,12 +255,33 @@ The documents of the browser side of the app are in a second store. The app offe
 
 `ph-window`, `ph-desktop`, the tracker and a project from `ph-rs new` start through one helper, [`ph_desktop::start`](../crates/ph-desktop/src/start.rs). An app that calls `start::run` and `Desktop::run_window` gets the same behavior:
 
-- **One window for each profile.** A second start brings the open window to the front, also when it is minimized, and ends with success. A system can refuse the focus: Wayland always does, and macOS does it for a program that the person did not start from the Finder or the Dock. The app then restores the window and asks for attention in the dock or the taskbar. If the first window closes at that moment, the second start waits until its documents are written, and opens the profile. A window that does not answer for 20 seconds is an error. An app with `--memory` has no profile, so it can run many times.
+- **One window for each profile.** A second start brings the open window to the front, also when it is minimized, and ends with success. A system can refuse the focus: Wayland always does, and macOS does it for a program that the person did not start from the Finder or the Dock. The app then restores the window and asks for attention in the dock or the taskbar. If the first window still starts, the second start waits for it. If the first window closes, the second start waits until its documents are written, and opens the profile. A window that does not answer for 60 seconds is an error. An app with `--memory` has no profile, so it can run many times.
 - **A log file** in the profile, `logs/desktop.log`. A file of 1 MiB becomes `desktop.1.log`, and the app keeps three earlier files. The log has the start and the warnings of the app and its local services.
 - **A message for a start error.** The dialog has the reason and the path of the log. The program ends with status 1. It prints the error to stderr too. A program in a terminal opens no dialog. On Linux the dialog needs `zenity`.
 - **No console window** next to a release build for Windows. The program still prints to the terminal that started it, for example for `--help`. The attribute `windows_subsystem` in the binary does this, as in [the application entry](../crates/ph-desktop/src/main.rs).
 
 A person can send the log to the publisher. It contains no console output of packages. A warning that can quote a document or an answer of a package has only its first part, with the note `(details left out)`. The app hides text that looks like a token or a key, and the user, password and query of each address. A start error has its full text, which can include paths on the computer. `RUST_LOG` and `LOG_LEVEL` do not change this log.
+
+## Open documents from the file manager
+
+An installed app can open `.phd` and `.phdm` files. Declare them, because no app does it by default. Three places have the same format as `fileAssociations` in `app.json`:
+
+- **`ph-rs build`:** `fileAssociations` in `app.json`, or in the shell settings of the host profile.
+- **`ph-rs bundle`:** `--file-associations FILE` with the list alone.
+- **A project of your own:** `fileAssociations` in `[package.metadata.powerhouse.desktop]`:
+
+```toml
+[package.metadata.powerhouse.desktop]
+fileAssociations = [{ ext = ["phd", "phdm"], name = "Field Notes document" }]
+```
+
+`description` and `mimeType` are optional. Without a `mimeType`, the app uses the type of the TypeScript scaffold, `application/vnd.powerhouse.document+zip`. A Debian or Pacman package also adds this type to the system. Install an AppImage with a tool that adds it to the desktop. The build refuses associations for `wix`, because cargo-packager 0.11.8 leaves them out of that installer. Its `nsis` uninstaller leaves the registry entries of the association.
+
+A document that opens the app waits until the window is ready. When the app is already open, its window gets the document. In the native workspace and the tracker, the document goes into the current drive. Connect shows its dialog to choose a drive. A site of your own must take the documents with `window.launchQueue.setConsumer`, as Connect does. macOS sends a document as an event. If a second copy of the app gets that event while the first one is open, the document does not reach the window. The path can also be an argument of the program, for example `ph-desktop "Rainfall log.sprint.phd"`. An app of your own passes its arguments to `Desktop::open`.
+
+The app refuses each other type of file, a folder and a file of more than 64 MiB, and shows the reason in the window.
+
+These apps have no update feed and no tray icon. `ph-rs build --tauri` is the only route for both. Otherwise, people install each new version themselves.
 
 ## Platform requirements
 
