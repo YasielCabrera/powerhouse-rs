@@ -175,7 +175,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                 {
                     continue;
                 }
-                if !admin && (channel.role != Role::Serve || channel.owner != ctx.subject) {
+                if !admin && (channel.role != Role::Serve || !channel.is_owned_by(&ctx.subject)) {
                     continue;
                 }
                 for hold in channel.holds.into_values() {

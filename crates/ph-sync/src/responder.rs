@@ -40,17 +40,39 @@ impl SyncManager {
             subject,
         }
     }
-    fn authorize(&self, ch: &Channel, subject: &Subject) -> Result<()> {
+    /// Every later check of the channel uses the stored subject, so it follows
+    /// the user to a new key. True if the caller must save the channel. That
+    /// commit is guarded by the revision of the channel, so only one of two
+    /// users can adopt it, also with two servers.
+    fn authorize(&self, ch: &mut Channel, subject: &Subject) -> Result<bool> {
         ensure!(self.access.read(subject, &ch.drive), hidden());
-        ensure!(ch.owner == *subject, Fault::CHANNEL_OWNER_MISMATCH);
-        Ok(())
+        // As in TypeScript, the first user takes a channel without one.
+        let adopts = ch.owner == Subject::default() && subject.address.is_some();
+        ensure!(
+            adopts || ch.is_owned_by(subject),
+            Fault::CHANNEL_OWNER_MISMATCH
+        );
+        let changed = ch.owner != *subject;
+        if changed {
+            ch.owner = subject.clone();
+            // The new user or key can read other documents.
+            ch.basis = None;
+        }
+        Ok(changed)
+    }
+    async fn served(&self, id: &str, subject: &Subject) -> Result<Channel> {
+        let mut channel = self.load(Role::Serve, id).await?;
+        if self.authorize(&mut channel, subject)? {
+            self.save(&mut channel, Commit::default()).await?;
+        }
+        Ok(channel)
     }
     pub async fn touch(&self, subject: &Subject, input: Touch) -> Result<Touched> {
         let _guard = self.lock(&Role::Serve.key(&input.id)).await;
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
         ensure!(self.access.read(subject, &requested.drive), hidden());
-        let (revision, existing) = self.maybe(Role::Serve, &input.id).await?;
-        if let Some(ch) = &existing {
+        let (revision, mut existing) = self.maybe(Role::Serve, &input.id).await?;
+        if let Some(ch) = &mut existing {
             self.authorize(ch, subject)?;
             ensure!(
                 ch.collection_id == requested.collection_id && ch.filter == requested.filter,
@@ -81,8 +103,7 @@ impl SyncManager {
         };
         let id = &first.channel_meta.id;
         let _guard = self.lock(&Role::Serve.key(id)).await;
-        let mut channel = self.load(Role::Serve, id).await?;
-        self.authorize(&channel, subject)?;
+        let mut channel = self.served(id, subject).await?;
         self.resume_inbox(&mut channel).await?;
         let parts = self.stage(&mut channel, envelopes).await?.0;
         match self
@@ -101,8 +122,7 @@ impl SyncManager {
     }
     pub async fn poll(&self, subject: &Subject, input: Poll) -> Result<Page> {
         let _guard = self.lock(&Role::Serve.key(&input.channel_id)).await;
-        let mut channel = self.load(Role::Serve, &input.channel_id).await?;
-        self.authorize(&channel, subject)?;
+        let mut channel = self.served(&input.channel_id, subject).await?;
         ensure!(
             input.outbox_latest >= input.outbox_ack,
             "processed position exceeds received position"
