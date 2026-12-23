@@ -43,7 +43,7 @@ pub use admission::{Admission, SignerTrust, check_signature};
 use anyhow::{Result, ensure};
 pub use batch::{Batch, LoadPlan, Plan};
 pub use execution::{Dispatch, event_row, is_replay};
-pub use inspection::{QueueEntry, QueueState, Validation};
+pub use inspection::{QueueEntry, QueueState, Validation, managed_only_by};
 pub use jobs::{BatchMeta, Job, JobStatus, Outcome, ResultSet, WriteHandle};
 pub use ph_history::{
     Created, Creation, Document, DriveLayout, Edge, Evidence, Header, History, ModelUnavailable,

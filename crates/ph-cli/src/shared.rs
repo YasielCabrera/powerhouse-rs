@@ -49,6 +49,10 @@ const STORAGE: Names = &["data_dir", "postgres_env", "hypercore"];
 
 /// The app key and the credentials, without documents.
 pub const IDENTITY: &[Names] = &[SETTINGS, &["data_dir"]];
+/// A database that is not in the data folder.
+pub const OTHER_STORAGE: &[Names] = &[&["postgres_env", "hypercore"]];
+/// The database, without its models.
+pub const STORE: &[Names] = &[SETTINGS, STORAGE];
 /// The installed models, without documents.
 pub const CATALOG: &[Names] = &[SETTINGS, MODELS];
 /// A replay in memory that never opens the selected database.
@@ -74,6 +78,11 @@ pub fn uses(groups: &[Names]) -> Vec<Arg> {
         arg.expect("a shared option").clone().global(true)
     };
     groups.iter().copied().flatten().map(find).collect()
+}
+
+/// The options that some commands of the group use, after those of all.
+pub fn identity() -> Vec<Arg> {
+    [uses(IDENTITY), within(OTHER_STORAGE)].concat()
 }
 
 /// The arguments between a group and its command. Only some commands of the
@@ -163,6 +172,8 @@ mod tests {
             ("--dmpgheno-", "dev host"),
             ("csdmpgheno-", "serve"),
             ("csd--------", "identity status"),
+            ("csd--gh----", "identity rotate"),
+            ("csd--gh----", "workflow secrets rotate"),
             ("cs--p--en--", "models"),
             ("cs--p--en--", "inspect lab/sprint"),
             ("cs--p--en--", "bindings lab/sprint"),
@@ -200,7 +211,8 @@ mod tests {
             for (option, used) in ALL.into_iter().zip(used.chars()) {
                 let before = [&["ph-rs"], option, &line].concat();
                 // Before the command of a group. Else this is the same as before or after.
-                let group = usize::from(["connect", "host", "hypercore"].contains(&line[0]));
+                let group =
+                    usize::from(["connect", "host", "hypercore", "identity"].contains(&line[0]));
                 let within = [&["ph-rs"], &line[..group], option, &line[group..]].concat();
                 let after = [&["ph-rs"], &line[..], option].concat();
                 for args in [before, within, after].into_iter().skip(1 - group) {

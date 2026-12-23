@@ -174,6 +174,20 @@ pub(crate) fn can_administer(grants: &[Value]) -> bool {
     false
 }
 
+/// Whether the creator is the only one who can surely change this policy. The
+/// creator of a document never changes, so losing this key loses the document.
+/// `address` is an account that ends together with the key.
+pub fn managed_only_by(auth: &Value, key: &str, address: &str) -> bool {
+    let protected = auth["version"].as_f64().is_some_and(|v| v != 0.0);
+    let grants = auth["grants"].as_array().map_or(&[][..], Vec::as_slice);
+    let others = grants.iter().filter(|grant| {
+        let grantee = grant["principal"]["address"].as_str();
+        !grantee.is_some_and(|a| a.eq_ignore_ascii_case(address))
+    });
+    let others: Vec<_> = others.cloned().collect();
+    protected && auth["creator"] == key && !can_administer(&others)
+}
+
 fn principal_matches(
     principal: &Value,
     subject: &Subject,

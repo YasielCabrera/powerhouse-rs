@@ -11,6 +11,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 pub const MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
+pub(crate) const FILE: &str = "secrets.key";
 const LABEL: &[u8] = b"reactor-workflow/secrets/key-check/v1";
 
 /// No Debug, Display or Serialize. A value is materialized only while needed.
@@ -43,14 +44,23 @@ impl MasterKey {
     }
     pub fn file(path: impl AsRef<Path>) -> Result<Self> {
         let file = LockedFile::acquire(path.as_ref())?;
-        if let Some(bytes) = file.read(128)? {
-            return Self::from_hex(std::str::from_utf8(&bytes)?.trim());
+        if let Some(key) = Self::read(&file)? {
+            return Ok(key);
         }
         let key = Self::generate();
-        let mut text = Zeroizing::new(hex::encode(&key.0[..]));
-        text.push('\n');
-        file.write(text.as_bytes())?;
+        key.write(&file)?;
         Ok(key)
+    }
+    pub(crate) fn read(file: &LockedFile) -> Result<Option<Self>> {
+        let Some(bytes) = file.read(128)? else {
+            return Ok(None);
+        };
+        Self::from_hex(std::str::from_utf8(&bytes)?.trim()).map(Some)
+    }
+    pub(crate) fn write(&self, file: &LockedFile) -> Result<()> {
+        let mut text = Zeroizing::new(hex::encode(&self.0[..]));
+        text.push('\n');
+        Ok(file.write(text.as_bytes())?)
     }
     /// A database shared between hosts requires an explicit key. A local
     /// profile uses the same owner-only hex key file as the TS host.
@@ -59,7 +69,7 @@ impl MasterKey {
             Ok(text) => Self::from_hex(&Zeroizing::new(text)),
             Err(std::env::VarError::NotPresent) if memory => Ok(Self::generate()),
             Err(std::env::VarError::NotPresent) if local.is_some() => {
-                Self::file(local.unwrap().join("secrets.key"))
+                Self::file(local.unwrap().join(FILE))
             }
             _ => anyhow::bail!("set {MASTER_ENV} for durable workflow secrets on this host"),
         }

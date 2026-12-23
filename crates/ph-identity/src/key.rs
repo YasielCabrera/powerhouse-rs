@@ -91,6 +91,15 @@ impl AppKey {
         Self::load(path.as_ref(), true)
     }
 
+    /// Atomically store this key in place of the key at `path`.
+    pub fn replace(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.write(&store::LockedFile::acquire(path.as_ref())?)
+    }
+    fn write(&self, file: &store::LockedFile) -> Result<()> {
+        let bytes = self.key.to_pkcs8_der().map_err(|_| IdentityError::Key)?;
+        file.write(bytes.as_bytes())
+    }
+
     fn load(path: &Path, rotate: bool) -> Result<Self> {
         let file = store::LockedFile::acquire(path)?;
         if let Some(bytes) = file.read(4096)? {
@@ -100,8 +109,7 @@ impl AppKey {
             }
         }
         let fresh = Self::generate();
-        let bytes = fresh.key.to_pkcs8_der().map_err(|_| IdentityError::Key)?;
-        file.write(bytes.as_bytes())?;
+        fresh.write(&file)?;
         Ok(fresh)
     }
 }
@@ -165,6 +173,14 @@ pub(crate) mod store {
                 return Err(IdentityError::Unavailable);
             }
             Ok(Some(bytes))
+        }
+
+        /// Delete the file and keep its lock.
+        pub fn remove(&self) -> Result<()> {
+            match std::fs::remove_file(self.path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            }
         }
 
         pub fn write(&self, bytes: &[u8]) -> Result<()> {

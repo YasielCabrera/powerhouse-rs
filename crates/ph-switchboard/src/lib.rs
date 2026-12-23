@@ -613,8 +613,7 @@ impl Installation {
             && !settings.admins.is_empty();
         let mut has_flows = configured || (config.workflow_runtime == Some(true) && managed);
         let node = &config.node;
-        let local = (node.postgres_env.is_none() && node.hypercore.is_none())
-            .then_some(node.data_dir.as_path());
+        let local = node.local_keys();
         if !has_flows
             && config.workflow_runtime.is_none()
             && workflow::unfinished_runs(reactor.store().as_ref()).await?
@@ -635,8 +634,8 @@ impl Installation {
             "OAuth requires a registered workflow"
         );
         let vault = if has_flows || ai_config.is_some() {
-            let key = secrets::MasterKey::load(local, node.memory)?;
-            Some(secrets::Vault::open(reactor.store().clone(), key).await?)
+            let open = secrets::Vault::load(reactor.store().clone(), local, node.memory);
+            Some(Box::pin(open).await?)
         } else {
             None
         };

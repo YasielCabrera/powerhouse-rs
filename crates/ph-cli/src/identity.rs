@@ -1,3 +1,4 @@
+use crate::shared;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use ph_runtime::{Config, Wallet, now};
@@ -52,6 +53,13 @@ pub enum Command {
         #[arg(long, default_value_t = 1)]
         chain_id: u64,
     },
+    /// Replace the app key of a stopped server and revoke the earlier one.
+    #[command(args = shared::uses(shared::OTHER_STORAGE))]
+    Rotate {
+        /// Continue although nobody can manage some protected documents after it.
+        #[arg(long)]
+        abandon_documents: bool,
+    },
 }
 
 fn password(piped: bool, creating: bool) -> Result<Zeroizing<String>> {
@@ -84,11 +92,16 @@ fn read(path: &Path) -> Result<Value> {
 }
 
 impl Command {
-    pub fn run(&self, cfg: &Config) -> Result<Value> {
+    pub async fn run(&self, cfg: &Config) -> Result<Value> {
         ensure!(
             !cfg.memory,
             "select a persistent data directory for identity commands"
         );
+        if let Self::Rotate { abandon_documents } = self {
+            let rotation = cfg.rotate_identity(*abandon_documents).await?;
+            let (_, account) = cfg.identity()?;
+            return Ok(json!({"rotated":rotation,"account":account}));
+        }
         cfg.directory()?;
         match self {
             Self::Grant { credential } => {
@@ -165,7 +178,7 @@ impl Command {
                 cfg.activate(&key, &read(credential)?)?;
             }
             Self::Logout => cfg.profile().deactivate()?,
-            Self::Status => {}
+            Self::Status | Self::Rotate { .. } => {}
         }
         let (_, account) = cfg.identity()?;
         let mode = match account.expires_at {

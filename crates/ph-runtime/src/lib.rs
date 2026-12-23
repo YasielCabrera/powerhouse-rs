@@ -12,6 +12,7 @@ pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credenti
 mod network;
 mod owner;
 mod registry;
+mod rotation;
 mod storage;
 use anyhow::{Context, Result, ensure};
 pub use management::{Approved, Installed, PackageChange, PackageManager};
@@ -24,6 +25,7 @@ pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
 pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
 pub use ph_store::{Snapshot, Store};
 pub use registry::{Catalog, Packages, load_packages};
+pub use rotation::{Rotation, StoppedStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -268,6 +270,12 @@ impl Config {
         }
         Ok(())
     }
+    /// The folder with the keys of this server, unless its store can also
+    /// serve another folder.
+    pub fn local_keys(&self) -> Option<&Path> {
+        let shared = self.postgres_env.is_some() || self.hypercore.is_some();
+        (!shared && !self.memory).then_some(self.data_dir.as_path())
+    }
     pub fn identity(&self) -> Result<(AppKey, Claims)> {
         self.validate()?;
         self.directory()?;
@@ -276,7 +284,10 @@ impl Config {
             Some(json) => AppKey::from_key_pair(&json)
                 .with_context(|| format!("{KEY_ENV} must hold a P-256 key pair as JSON"))?,
             None if self.memory => AppKey::generate(),
-            None => AppKey::open_or_create(self.data_dir.join("app-key.der"))?,
+            None => {
+                self.recover_rotation()?;
+                AppKey::open_or_create(self.key_path())?
+            }
         };
         let claims = self.account(&key)?;
         Ok((key, claims))
@@ -294,12 +305,7 @@ impl Config {
     fn local_account(&self, key: &AppKey) -> Claims {
         // A private local account label, not an assertion of wallet ownership.
         // No peer accepts its address without separate credential evidence.
-        let address = self.actor.clone().unwrap_or_else(|| {
-            format!(
-                "0x{}",
-                hex::encode(&Sha256::digest(key.did().as_bytes())[..20])
-            )
-        });
+        let address = self.actor.clone().unwrap_or_else(|| device_address(key));
         Claims {
             address,
             app_key: key.did().into(),
@@ -320,6 +326,11 @@ impl Config {
             None => credentials,
         })
     }
+}
+/// The account label of a key without a wallet. It changes with the key.
+fn device_address(key: &AppKey) -> String {
+    let digest = Sha256::digest(key.did().as_bytes());
+    format!("0x{}", hex::encode(&digest[..20]))
 }
 pub struct Runtime {
     pub client: Client,
@@ -531,6 +542,11 @@ impl Builder {
         let startup = async {
             let (catalog, manager) =
                 PackageManager::restore(&cfg, catalog, self.loader, owner.store()).await?;
+            // This start could have waited for `identity rotate`.
+            ensure!(
+                cfg.memory || cfg.identity()?.0.did() == key.did(),
+                "the signing key changed during this start. Start again"
+            );
             let strict = cfg.require_credentials;
             let mut settings = self.reactor;
             if cfg.protocol.feature_flags.is_some() {

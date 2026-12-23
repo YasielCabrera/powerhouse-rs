@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::{
     fs,
+    io::Write,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 fn git(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
@@ -381,4 +382,144 @@ async fn compact_makes_a_store_of_an_earlier_version_smaller() -> anyhow::Result
         (&0.into(), &0.into())
     );
     Ok(())
+}
+#[test]
+fn a_new_signing_key_keeps_the_history_of_the_old_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path();
+    let missing = invoke(db, &["identity", "rotate"]);
+    let error = String::from_utf8_lossy(&missing.stderr).into_owned();
+    assert!(error.contains("there is no signing key"), "{error}");
+
+    let document = ph(db, &["create", "lab/sprint", "Plan"]);
+    let id = document["header"]["id"].as_str().unwrap();
+    let before = ph(db, &["identity", "status"])["account"]["appKey"].clone();
+    let result = ph(db, &["identity", "rotate"]);
+    let after = &result["account"]["appKey"];
+    assert_eq!(result["rotated"]["previousAppKey"], before);
+    assert_eq!(result["rotated"]["appKey"], *after);
+    assert_ne!(before, *after);
+    ph(db, &["rename", id, "Later"]);
+    ph(db, &["doctor"]);
+    let history = ph(db, &["history", id]).to_string();
+    for key in [&before, after] {
+        assert!(history.contains(key.as_str().unwrap()), "{key}: {history}");
+    }
+
+    // The account of a server without a wallet ends with its key.
+    let protected = ph(db, &["create", "lab/sprint", "Secret", "--protected"]);
+    let protected = protected["header"]["id"].as_str().unwrap();
+    let grant = serde_json::json!({
+        "id":"self", "description":"This server", "effect":"allow",
+        "principal":{"address":result["account"]["address"]},
+        "capability":{"can":"execute","scope":"*"}
+    });
+    ph(db, &["access", protected, "set", &grant.to_string()]);
+    let out = invoke(db, &["identity", "rotate"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains(protected),
+        "{error}"
+    );
+
+    // The operator has to replace a key that the environment holds.
+    let out = Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+        .args(["--data-dir", db.to_str().unwrap(), "identity", "rotate"])
+        .env("PH_RENOWN_PRIVATE_KEY", "{}")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(error.contains("PH_RENOWN_PRIVATE_KEY holds"), "{error}");
+    let status = ph(db, &["identity", "status"]);
+    assert_eq!(status["account"]["appKey"], *after);
+}
+#[test]
+fn a_secrets_key_from_the_environment_changes_with_the_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().to_str().unwrap();
+    let rotate = |variables: &[(&str, &str)]| {
+        Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+            .args(["workflow", "secrets", "rotate", "--data-dir", db])
+            .env_remove("PH_WORKFLOWS_SECRETS_MASTER_KEY")
+            .env_remove("PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY")
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let refused = |variables: &[(&str, &str)], reason: &str| {
+        let out = rotate(variables);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(reason), "{error}");
+    };
+    let done = |variables: &[(&str, &str)]| -> Value {
+        let out = rotate(variables);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{error}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["rotated"]["resumed"].clone()
+    };
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+    let current = ("PH_WORKFLOWS_SECRETS_MASTER_KEY", old.as_str());
+    let next = ("PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY", new.as_str());
+    // The store of the server is somewhere else.
+    refused(&[current, next], "does not exist");
+    assert!(!temp.path().join("reactor.sqlite3").exists());
+    ph(temp.path(), &["create", "lab/sprint", "Plan"]);
+    refused(&[], "there is no workflow master key");
+    refused(&[current], "Set PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY");
+    assert_eq!(done(&[current, next]), false);
+    // The operator can repeat the command after a crash.
+    assert_eq!(done(&[current, next]), true);
+    let third = "c".repeat(64);
+    refused(&[current, (next.0, &third)], "does not match this store");
+    assert_eq!(done(&[(current.0, &new), (next.0, &third)]), false);
+}
+#[test]
+fn a_protected_document_survives_the_key_that_created_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path();
+    let wallet = |command: &str| -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+            .args(["--data-dir", db.to_str().unwrap()])
+            .args(["identity", command, "--password-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"secret\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let address = wallet("create")["account"]["address"].clone();
+    let document = ph(db, &["create", "lab/sprint", "Plan", "--protected"]);
+    let id = document["header"]["id"].as_str().unwrap();
+    let key = ph(db, &["identity", "status"])["account"]["appKey"].clone();
+
+    // Only the current key can manage it, so nothing changes.
+    let out = invoke(db, &["identity", "rotate"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains(id), "{error}");
+    let status = ph(db, &["identity", "status"]);
+    assert_eq!(status["account"]["appKey"], key);
+
+    let grant = serde_json::json!({
+        "id":"recovery", "description":"New owner", "effect":"allow",
+        "principal":{"address":address}, "capability":{"can":"execute","scope":"*"}
+    });
+    ph(db, &["access", id, "set", &grant.to_string()]);
+    let result = ph(db, &["identity", "rotate"]);
+    assert_eq!(
+        result["rotated"]["abandonedDocuments"],
+        serde_json::json!([])
+    );
+    assert_ne!(result["account"]["address"], address);
+    assert!(!invoke(db, &["get", id]).status.success());
+    assert_eq!(wallet("login")["account"]["address"], address);
+    ph(db, &["access", id, "revoke", "owner"]);
+    ph(db, &["rename", id, "Later"]);
+
+    ph(db, &["create", "lab/sprint", "Lost", "--protected"]);
+    let result = ph(db, &["identity", "rotate", "--abandon-documents"]);
+    let lost = result["rotated"]["abandonedDocuments"].as_array().unwrap();
+    assert_eq!(lost.len(), 1);
 }

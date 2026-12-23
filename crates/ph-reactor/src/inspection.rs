@@ -1,18 +1,42 @@
 //! Administrative snapshots. Do not pass action bodies, identity bindings,
 //! derived state or raw storage errors through these reports.
 use crate::{
-    DocumentKey, Evidence, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
+    DocumentKey, Evidence, HEAD, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
     admission::{Input, check_signature},
     jobs::Queue,
     readonly::is_unavailable,
 };
 use anyhow::{Context, Result, bail};
 use ph_history::Replay;
-use ph_store::{Commit, StoreError};
+use ph_store::{Commit, Store, StoreError};
 use ph_wire::Fault;
 use ph_wire::{GLOBAL, LOCAL};
 use serde::Serialize;
 use serde_json::{Value, json};
+
+/// The live documents that nobody can manage without this app key
+/// and the account that ends with it. It reads the store alone, so a caller
+/// does not need the models.
+pub async fn managed_only_by(store: &dyn Store, key: &str, address: &str) -> Result<Vec<String>> {
+    let mut found = vec![];
+    let mut after = None;
+    loop {
+        let page = store.scan(HEAD, "", after.as_deref(), 64).await?;
+        let Some(last) = page.last() else {
+            found.sort();
+            found.dedup();
+            return Ok(found);
+        };
+        after = Some(last.key.clone());
+        for head in page {
+            let document = &head.value["document"];
+            let live = document["state"]["document"]["isDeleted"] != true;
+            if live && ph_policy::managed_only_by(&document["state"]["auth"], key, address) {
+                found.extend(document["header"]["id"].as_str().map(str::to_owned));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

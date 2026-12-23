@@ -381,6 +381,7 @@ As an operator:
 - **Give each server a system user of its own**, without other files or rights. A package can then only reach what belongs to that server.
 - **Or run the server in a container**, with only its own data mounted. See the [deployment guide](deployment.md).
 - Keep wallets and the keys of other services away from that user.
+- If a package was not trustworthy, stop the server and [replace its keys](operations.md#replace-a-leaked-key).
 
 Do not enable automatic installation from a peer. Code that needs an Express application, an internal TypeScript database handle, native add-ons or an undeclared service needs an appropriate host or adapter. Running a package's CLI is a separate capability from hosting every extension in that package.
 
