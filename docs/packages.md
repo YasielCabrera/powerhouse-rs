@@ -245,6 +245,10 @@ The host computes the readable documents again for each query that uses a filter
 - Routes of a package get the same headers. Only a route with `auth: "custom"` and a webhook also get `authorization`, `cookie` and other credentials of the caller, because they authenticate the caller themselves. They do not get the tokens of known identity proxies.
 - A client can send any value. Do not decide rights by a header, unless a proxy in front of the server sets it.
 
+#### Receive webhooks once
+
+With `dedupe`, a webhook gets an event once, and a repeated delivery gets status 200. The host forgets the event if `onRequest` returns `unprocessed: true`, if the process of the package ends, or if the call takes too long. The sender gets an error then, and its retry reaches the package. A retry that arrives while the first call still works gets status 200, as in TypeScript, even if that call fails later. So answer fast, before the sender gives up. After a call that took too long, the work can therefore happen twice. An `onRequest` that throws keeps the event, as in TypeScript, so return `unprocessed: true` if a retry can help. A sender that hangs up does not stop the call.
+
 #### Store tables
 
 `relationalDb` is a Kysely database, as in TypeScript, and needs no setting. A server that stores documents in PostgreSQL also has the tables there. Another server has a PGlite directory for each package. [The operator can choose a database](operations.md#store-the-tables-of-packages).

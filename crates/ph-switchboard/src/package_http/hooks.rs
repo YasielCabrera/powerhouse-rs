@@ -278,6 +278,51 @@ fn field(spec: &Value, query: &Value, headers: &Value, body: &Value) -> Option<S
     scalar(v)
 }
 
+/// A verified delivery on its way to the package.
+struct Delivery {
+    hooks: WebhookStore,
+    node: Node,
+    ctx: RequestContext,
+    token: String,
+    /// The event it reports, and for how many seconds that counts.
+    event: Option<(String, u64)>,
+    request: Value,
+}
+impl Delivery {
+    /// The answer of the package. None if the event was delivered before.
+    async fn run(self) -> Result<Option<Value>> {
+        let mut claim = None;
+        if let Some((id, ttl)) = &self.event {
+            claim = self.hooks.claim(&self.token, id, *ttl).await?;
+            if claim.is_none() {
+                return Ok(None);
+            }
+        }
+        let result = self
+            .node
+            .handle_http(&self.ctx, "webhook", self.request, true)
+            .await;
+        let unprocessed = match &result {
+            Ok(answer) => answer["unprocessed"] == true,
+            Err(error) => unanswered(error),
+        };
+        if let Some(claim) = claim.filter(|_| unprocessed)
+            && let Err(error) = self.hooks.release(claim).await
+        {
+            tracing::warn!("a webhook event could not be released for a retry: {error:#}");
+        }
+        result.map(Some)
+    }
+}
+/// Whether the process of the package failed instead of the handler. The
+/// sender then has to deliver the event again. A handler that throws keeps it,
+/// as in TypeScript.
+fn unanswered(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ph_api::Refusal>()
+        .is_none_or(|refusal| refusal.code() == "TIMEOUT")
+}
+
 pub(super) async fn receive(
     State(web): State<Web>,
     Path(token): Path<String>,
@@ -360,27 +405,25 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
     if let Some(challenge) = read(&policy["challengeField"]) {
         return Ok(challenge.into_response());
     }
-    let mut claim = None;
-    if let Some(value) = read(&policy["dedupe"]["field"]) {
-        let ttl = policy["dedupe"]["ttlSeconds"].as_u64().unwrap_or(300);
-        claim = web.hooks.claim(token, &value, ttl).await?;
-        if claim.is_none() {
-            return Ok(StatusCode::OK.into_response());
-        }
-    }
+    let event = read(&policy["dedupe"]["field"]);
+    let ttl = policy["dedupe"]["ttlSeconds"].as_u64().unwrap_or(300);
     ph_workflow::redact_headers(&mut sent, proof.as_deref());
     let mut input = json!({"key":key,"method":verb,"path":uri.path(),"queryParams":query,"headers":sent,"raw":STANDARD.encode(&raw)});
     if let Some(v) = body {
         input["body"] = v;
     }
-    let result = node
-        .handle_http(&ctx, "webhook", json!({"name":name,"input":input}), true)
-        .await?;
-    if result["unprocessed"] == true
-        && let Some(claim) = claim
-    {
-        web.hooks.release(claim).await?;
-    }
+    let delivery = Delivery {
+        hooks: web.hooks.clone(),
+        node,
+        ctx,
+        token: token.to_owned(),
+        event: event.map(|id| (id, ttl)),
+        request: json!({"name":name,"input":input}),
+    };
+    // The sender can hang up. The call still ends, and so does its claim.
+    let Some(result) = tokio::spawn(delivery.run()).await?? else {
+        return Ok(StatusCode::OK.into_response());
+    };
     let mut response_headers = Vec::new();
     if let Some(h) = result["headers"].as_object() {
         for (k, v) in h {
