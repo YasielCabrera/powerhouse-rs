@@ -158,6 +158,37 @@ test("an upload that moves takes any time, and one that stalls ends", async (t) 
   await assert.rejects(push(), /AttachmentTransferStalled/);
 });
 
+test("only a page over plain HTTP moves files over plain HTTP", async (t) => {
+  const film = Buffer.alloc(16, 7);
+  const asked = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    asked.push(new URL(url).host);
+    if (String(url).includes("/download-target"))
+      return Response.json({
+        kind: "presigned-get",
+        method: "GET",
+        headers: {},
+        url: "http://192.0.2.1:4001/content",
+        expiresAtUtc: "2100-01-01T00:00:00.000Z",
+      });
+    const body = init?.method === "HEAD" ? null : film;
+    return new Response(body, { headers: metadata(film) });
+  });
+  t.after(() => delete globalThis.location);
+  const pull = (page, url = "http://192.0.2.1:4001/graphql/r") => {
+    globalThis.location = new URL(page);
+    const { host } = owner();
+    const entry = { name: "hub", id: "hub", url, collectionId: "drive.main.d" };
+    host.network.entries.set(entry.name, entry);
+    return host.network.files.bind(entry)("pull", "doc", digest(film));
+  };
+  assert.equal(await pull("http://192.0.2.9/"), "ok");
+  assert(asked.length > 0 && asked.every((host) => host === "192.0.2.1:4001"));
+  asked.length = 0;
+  await assert.rejects(pull("https://connect.example/"), /RemoteDenied/);
+  assert.deepEqual(asked, []);
+});
+
 test("operations do not wait for a transfer that takes long", async () => {
   const { host } = owner({ attachmentStallMs: 50 });
   const entry = { name: "hub", id: "hub", url: "https://hub.example/graphql" };

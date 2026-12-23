@@ -38,6 +38,12 @@ fn explained(status: http::StatusCode) -> bool {
     status.is_success() || matches!(status.as_u16(), 400 | 421)
 }
 
+fn is_insecure(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    url.scheme() == "http" && host != "localhost" && !address.is_ok_and(|ip| ip.is_loopback())
+}
+
 #[derive(Clone)]
 pub struct Graphql {
     #[cfg(not(target_arch = "wasm32"))]
@@ -55,21 +61,40 @@ impl Graphql {
         self.url.as_str()
     }
     pub fn new(url: &str) -> Result<Self> {
-        Self::with_timeout(url, Duration::from_secs(15))
+        Self::for_peer(url, false)
+    }
+    /// A peer that the operator can allow to use plain HTTP.
+    pub fn for_peer(url: &str, allow_insecure_http: bool) -> Result<Self> {
+        Self::open(
+            Self::address(url, allow_insecure_http)?,
+            Duration::from_secs(15),
+        )
     }
     pub fn with_timeout(url: &str, timeout: Duration) -> Result<Self> {
+        Self::open(Self::address(url, false)?, timeout)
+    }
+    /// Check the address of a peer. Plain HTTP shows the documents and the
+    /// tokens to the network, so it needs a permission outside this computer.
+    pub fn address(url: &str, allow_insecure_http: bool) -> Result<Url> {
         let url = Url::parse(url)?;
-        let host = url.host_str().context("expected a host")?;
+        url.host_str().context("expected a host")?;
         ensure!(
-            url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && (host == "localhost"
-                        || host
-                            .trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback()))),
-            "use HTTPS for remote peers"
+            matches!(url.scheme(), "http" | "https"),
+            "expected an http or https address of a peer"
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let (allowed, refusal) = (
+            allow_insecure_http,
+            "use HTTPS for remote peers. In a network where nobody else can listen, `allowInsecureHttp` of the peer or `--allow-insecure-http` permits plain HTTP",
+        );
+        // The user and the browser accepted plain HTTP when they opened the
+        // page. From a page over HTTPS, the browser refuses such a request.
+        #[cfg(target_arch = "wasm32")]
+        let (allowed, refusal) = (
+            allow_insecure_http || browser::page_uses_http(),
+            "a page over HTTPS cannot use a peer over plain HTTP",
+        );
+        ensure!(allowed || !is_insecure(&url), refusal);
         ensure!(
             url.username().is_empty()
                 && url.password().is_none()
@@ -77,6 +102,13 @@ impl Graphql {
                 && url.query().is_none(),
             "supply credentials through a bearer provider"
         );
+        Ok(url)
+    }
+    /// Whether others on the network can read what this connection carries.
+    pub fn is_insecure(&self) -> bool {
+        is_insecure(&self.url)
+    }
+    fn open(url: Url, timeout: Duration) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         let builder = Client::builder()
             .timeout(timeout)

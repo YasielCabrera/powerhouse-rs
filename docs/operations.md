@@ -118,6 +118,8 @@ ph-rs --data-dir client doctor
 
 The two syncs surround a local write. The client can close between calls. Reuse the channel for the same identity, endpoint and collection. Use a new ID when changing the endpoint. To automate ongoing replication, add a `peers` array to a **separate** Switchboard with its own profile, trusted key and grants. A peer takes `id`, `url`, `drive`, `branch`, `authenticated`, `audience`, `intervalMs` and optional `documents` and `scopes` filters. Use the full `/graphql/r` URL with a canonical drive ID. Empty filters include all authorized documents or scopes in the collection.
 
+**A peer needs HTTPS, except on the same computer.** Two servers in one container network, where TLS ends at the edge, can use plain HTTP with `"allowInsecureHttp": true` in that peer. `node.drives[].remote` has the same setting, and `ph-rs sync` has `--allow-insecure-http`. Everybody on that network can then read the documents and the tokens of the connection, so the server logs a warning at each start. TypeScript accepts every address without a setting. The browser worker has no such setting: a page that was itself opened over plain HTTP can use peers over plain HTTP, and a page over HTTPS cannot.
+
 Run `ph-rs --data-dir client token --audience team-server` for a short-lived GraphiQL credential. This also works while a server uses the data directory. The `token` field contains the full `Authorization` value, including `Bearer`. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `identity logout` only ends the client session. Previously downloaded data remains on the device.
 
 ### Choose the trust boundary

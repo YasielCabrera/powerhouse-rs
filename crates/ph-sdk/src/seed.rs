@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteDrive {
     pub url: String,
+    /// Permit an `http://` address outside this computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

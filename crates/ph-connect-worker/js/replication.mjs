@@ -31,6 +31,8 @@ function peer(network, entry, signal, check, moved) {
     u.pathname.startsWith(base.pathname + "attachments/");
   const loopback = (u) =>
     ["127.0.0.1", "[::1]", "localhost"].includes(u.hostname);
+  // The browser and the user accepted plain HTTP when they opened the page.
+  const plain = globalThis.location?.protocol === "http:";
   const validate = (url, headers) => {
     const u = new URL(url);
     if (
@@ -39,7 +41,9 @@ function peer(network, entry, signal, check, moved) {
       u.hash ||
       !(
         u.protocol === "https:" ||
-        (u.protocol === "http:" && loopback(base) && loopback(u))
+        (u.protocol === "http:" &&
+          ((loopback(base) && loopback(u)) ||
+            (plain && u.origin === base.origin)))
       ) ||
       (!inside(u) && new Headers(headers).has("authorization"))
     )
