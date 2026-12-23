@@ -270,11 +270,12 @@ try {
   const backup = join(root, "backups", "copy");
   assert.equal((await ph(...server, "backup", backup)).attachments, 1);
   const { records } = JSON.parse(readFileSync(join(backup, "store.json")));
-  const stored = records.find(
-    (row) => row.namespace === "switchboard.authorization",
+  const grants = Object.fromEntries(
+    records
+      .filter((row) => row.namespace === "switchboard.permissions")
+      .map((row) => [row.key, row.value]),
   );
   const [office] = again.newDrives;
-  const { documents: grants } = stored.value;
   const granted = grants[ids.loose];
   assert.deepEqual(
     [granted.owner, granted.protected, granted.grants, granted.operations],

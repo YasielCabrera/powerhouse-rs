@@ -160,7 +160,7 @@ pub async fn invoke(entry: PackageEntry, args: Vec<Value>, options: NodeOptions)
 
 /// What TypeScript tells a processor about its host.
 pub(crate) fn describe_host(host: &ph_api::Host) -> Result<Value> {
-    let policy = host.authorization()?.policy();
+    let policy = host.read_permissions(|auth| auth.policy())?;
     Ok(
         json!({"key":host.reactor.identity().did(),"address":host.reactor.subject().address,
         "requiresPerson":policy != ph_identity::AuthorizationPolicy::Open}),

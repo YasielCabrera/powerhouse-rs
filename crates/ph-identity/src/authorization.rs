@@ -357,6 +357,15 @@ impl Authorization {
         self.documents.get(id)
     }
 
+    /// Replace all that is stored for one document. Only a host that keeps the
+    /// permissions of each document on its own needs this.
+    pub fn set_permissions(&mut self, id: &str, row: Option<DocumentPermissions>) {
+        match row {
+            Some(row) => self.documents.insert(id.to_owned(), row),
+            None => self.documents.remove(id),
+        };
+    }
+
     pub fn set_parents(&mut self, id: &str, parents: impl IntoIterator<Item = String>) {
         self.row(id).parents = parents.into_iter().collect();
     }

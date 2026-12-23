@@ -179,13 +179,13 @@ impl RequestContext {
             Fault::DOCUMENT_ALREADY_EXISTS
                 .because(format!("A document with id \"{id}\" already exists"))
         );
-        let policy = self.host.authorization()?;
-        let restricted = policy.policy() == AuthorizationPolicy::DocumentPermissions;
+        let (restricted, known) = self.host.read_permissions(|auth| {
+            let restricted = auth.policy() == AuthorizationPolicy::DocumentPermissions;
+            (restricted, auth.permissions(id).is_some())
+        })?;
         let receipt = if restricted {
-            ensure!(
-                policy.permissions(id).is_none(),
-                Fault::DOCUMENT_ALREADY_EXISTS
-            );
+            let linked = reactor.parent_index().has_parents(id)?;
+            ensure!(!known && !linked, Fault::DOCUMENT_ALREADY_EXISTS);
             let creator = self
                 .subject
                 .address
@@ -294,7 +294,7 @@ impl Host {
         let request: Protection = serde_json::from_value(value)?;
         let mut batch = Commit::default();
         batch.guard(CREATED, id, row.revision).delete(CREATED, id);
-        self.commit_permissions(batch, |auth| {
+        self.commit_permissions(batch, Reach::Document(id), |auth| {
             ensure!(
                 auth.permissions(id).is_none(),
                 "a document with these permissions already exists"

@@ -172,6 +172,11 @@ impl ParentIndex {
         let state = self.0.read().map_err(|_| unavailable())?;
         Ok((!state.blocked(id)).then(|| decision(&state.links)))
     }
+    /// Whether a document already names this one as its child.
+    pub fn has_parents(&self, id: &str) -> anyhow::Result<bool> {
+        let state = self.0.read().map_err(|_| unavailable())?;
+        Ok(state.links.contains_key(id))
+    }
     /// Every document that exists on the main branch.
     pub fn documents(&self) -> anyhow::Result<Vec<String>> {
         let state = self.0.read().map_err(|_| unavailable())?;

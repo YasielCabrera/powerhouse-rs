@@ -17,9 +17,9 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 mod caller;
 mod creation;
+mod stored;
 pub use caller::Right;
-
-const POLICY: &str = "switchboard.authorization";
+use stored::{POLICY, Reach, Stored};
 
 /// A narrow request-scoped service for package hosts. Implementations must
 /// check their own access policy and reject mutations in read-only calls.
@@ -179,18 +179,13 @@ pub async fn edit_stored_permissions(
     update: impl FnOnce(&mut Authorization) -> bool,
 ) -> Result<()> {
     let store = reactor.store();
-    let record = store.get(POLICY, "current").await?;
-    let mut current = match record.value {
-        Some(value) => serde_json::from_value(value)?,
-        None => settings,
-    };
+    let stored = Stored::read(store.as_ref(), Reach::All).await?;
+    let mut current = stored.permissions(&settings);
     if !update(&mut current) {
         return Ok(());
     }
     let mut commit = Commit::default();
-    commit
-        .guard(POLICY, "current", record.revision)
-        .put(POLICY, "current", json!(current));
+    stored.save(store.as_ref(), &current, &mut commit).await?;
     store.commit(commit).await?;
     Ok(())
 }
@@ -508,22 +503,30 @@ impl Host {
     }
     async fn reload_permissions(&self) -> Result<()> {
         let _lock = self.policy_lock.lock().await;
-        *self.permissions.edit()? = self.stored_permissions().await?.1;
+        let current = self.stored_permissions(Reach::All).await?.1;
+        *self.permissions.edit()? = current;
         Ok(())
     }
-    /// The stored grants under the settings of this start, and their revision.
-    async fn stored_permissions(&self) -> Result<(u64, Authorization)> {
-        let record = self.reactor.store().get(POLICY, "current").await?;
-        let settings = self.permissions.snapshot()?;
-        let current = match record.value {
-            Some(value) => {
-                let mut stored: Authorization = serde_json::from_value(value)?;
-                stored.configure(&settings);
-                stored
-            }
-            None => settings,
+    /// The stored grants under the settings of this start.
+    async fn stored_permissions(&self, reach: Reach<'_>) -> Result<(Stored, Authorization)> {
+        let stored = Stored::read(self.reactor.store().as_ref(), reach).await?;
+        let current = match stored.settings {
+            // Only this process has the permissions before its first commit.
+            None => self.permissions.snapshot()?,
+            Some(_) => self.read_permissions(|settings| {
+                let mut current = stored.permissions(settings);
+                current.configure(settings);
+                current
+            })?,
         };
-        Ok((record.revision, current))
+        Ok((stored, current))
+    }
+    /// Look at the permissions without a copy of all of them. Their parents
+    /// can be old, so ask `RequestContext` who can read or write a document.
+    pub fn read_permissions<T>(&self, read: impl FnOnce(&Authorization) -> T) -> Result<T> {
+        let guard = self.permissions.0.read();
+        let guard = guard.map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
+        Ok(read(&guard))
     }
     /// Combine the stored grants with the settings of this start. The settings
     /// are stored too, so that the next start can tell whether it opens
@@ -531,9 +534,11 @@ impl Host {
     async fn restore_permissions(&self) -> Result<()> {
         let settings = self.permissions.snapshot()?;
         let store = self.reactor.store();
-        let record = store.get(POLICY, "current").await?;
-        let previous: Option<Authorization> =
-            record.value.map(serde_json::from_value).transpose()?;
+        let stored = Stored::read(store.as_ref(), Reach::All).await?;
+        let previous = stored
+            .settings
+            .is_some()
+            .then(|| stored.permissions(&settings));
         let checks = store.get(POLICY, CALLERS).await?;
         let checked: Callers = checks
             .value
@@ -574,11 +579,15 @@ impl Host {
         let new = previous.is_none()
             && settings.policy() == AuthorizationPolicy::Open
             && callers == Callers::default();
-        if callers == checked && (new || previous.as_ref() == Some(&next)) {
+        let converts = previous.is_some() && !stored.is_partial();
+        if !converts && callers == checked && (new || previous.as_ref() == Some(&next)) {
             *self.permissions.edit()? = next;
             return Ok(());
         }
-        if previous.is_some() {
+        if converts {
+            tracing::info!("each document gets a record of its own for its permissions");
+        }
+        if previous.is_some_and(|previous| previous != next || callers != checked) {
             let admins = settings.admins().len();
             tracing::info!(admins, "access settings changed: {now}");
         }
@@ -586,10 +595,10 @@ impl Host {
         batch
             .guard(POLICY, CALLERS, checks.revision)
             .put(POLICY, CALLERS, json!(callers));
-        self.commit_permissions(batch, |_| Ok(())).await
+        self.commit_permissions(batch, Reach::All, |_| Ok(())).await
     }
     pub async fn edit_permissions(&self, update: impl FnOnce(&mut Authorization)) -> Result<()> {
-        self.change_permissions(|auth| {
+        self.change_permissions(Reach::All, |auth| {
             update(auth);
             Ok(())
         })
@@ -597,21 +606,34 @@ impl Host {
     }
     async fn change_permissions<T>(
         &self,
+        reach: Reach<'_>,
         update: impl FnOnce(&mut Authorization) -> Result<T>,
     ) -> Result<T> {
-        self.commit_permissions(Commit::default(), update).await
+        self.commit_permissions(Commit::default(), reach, update)
+            .await
     }
+    /// `update` sees and changes only the documents in reach.
     async fn commit_permissions<T>(
         &self,
         mut batch: Commit,
+        reach: Reach<'_>,
         update: impl FnOnce(&mut Authorization) -> Result<T>,
     ) -> Result<T> {
         let lock = self.policy_lock.clone().lock_owned().await;
-        let (revision, mut current) = self.stored_permissions().await?;
+        let (stored, mut current) = self.stored_permissions(reach).await?;
         let result = update(&mut current)?;
-        batch
-            .guard(POLICY, "current", revision)
-            .put(POLICY, "current", json!(current));
+        let store = self.reactor.store();
+        stored.save(store.as_ref(), &current, &mut batch).await?;
+        let one = match reach {
+            Reach::Document(id) if stored.is_partial() => {
+                ensure!(
+                    current.permission_rows().all(|(other, _)| other == id),
+                    "a change of one document reached another"
+                );
+                Some((id.to_owned(), current.permissions(id).cloned()))
+            }
+            _ => None,
+        };
         // A disconnected caller must not leave revoked access in the live
         // cache after the store has accepted the revocation.
         let host = self.clone();
@@ -620,12 +642,16 @@ impl Host {
             if let Err(error) = host.reactor.store().commit(batch).await {
                 // The store can still have the change. If it does not answer
                 // now, `resume` reads it later.
-                if let Ok((_, stored)) = host.stored_permissions().await {
+                if let Ok((_, stored)) = host.stored_permissions(Reach::All).await {
                     *host.permissions.edit()? = stored;
                 }
                 return Err(error.into());
             }
-            *host.permissions.edit()? = current;
+            let mut live = host.permissions.edit()?;
+            match one {
+                Some((id, row)) => live.set_permissions(&id, row),
+                None => *live = current,
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -810,17 +836,14 @@ impl RequestContext {
     }
     pub fn can_admin(&self, id: &str) -> Result<bool> {
         self.valid()?;
-        Ok(self
-            .host
-            .authorization()?
-            .can_manage(id, self.subject.address.as_deref()))
+        let user = self.subject.address.as_deref();
+        self.host.read_permissions(|auth| auth.can_manage(id, user))
     }
     pub fn is_admin(&self) -> Result<bool> {
         self.valid()?;
-        Ok(self
-            .host
-            .authorization()?
-            .is_supreme_admin(self.subject.address.as_deref()))
+        let user = self.subject.address.as_deref();
+        self.host
+            .read_permissions(|auth| auth.is_supreme_admin(user))
     }
     /// Server management endpoints require a verified administrator even
     /// when ordinary document operations are open to everyone.
@@ -895,10 +918,9 @@ impl RequestContext {
         options: ph_sdk::Creation,
     ) -> Result<WriteHandle> {
         self.valid()?;
+        let user = self.subject.address.as_deref();
         ensure!(
-            self.host
-                .authorization()?
-                .can_create(self.subject.address.as_deref()),
+            self.host.read_permissions(|auth| auth.can_create(user))?,
             Fault::FORBIDDEN
         );
         let registry = self.host.reactor.registry();
@@ -933,7 +955,7 @@ impl RequestContext {
         update: impl FnOnce(&mut Authorization, &str) -> Result<T>,
     ) -> Result<T> {
         self.host
-            .change_permissions(|p| {
+            .change_permissions(Reach::Document(id), |p| {
                 self.valid()?;
                 let actor = self
                     .subject

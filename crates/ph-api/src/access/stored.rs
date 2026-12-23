@@ -1,0 +1,151 @@
+//! The permissions in the store: one record for the settings of the last start
+//! and one for each document. A change then costs the same on a server with
+//! many documents.
+use anyhow::{Context, Result, ensure};
+use ph_identity::{Authorization, DocumentPermissions};
+use ph_store::{Commit, Store};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(super) const POLICY: &str = "switchboard.authorization";
+const CURRENT: &str = "current";
+/// The key is the ID of the document.
+const DOCUMENTS: &str = "switchboard.permissions";
+/// Only the settings record of this layout has this field. An earlier version
+/// refuses a field that it does not know, so it cannot start without the
+/// permissions and show protected documents to everyone.
+const LAYOUT: &str = "documentsIn";
+
+/// Which documents a change reads.
+#[derive(Clone, Copy)]
+pub(super) enum Reach<'a> {
+    Document(&'a str),
+    All,
+}
+
+/// Permissions as the store has them, and the revisions that they had.
+pub(super) struct Stored {
+    revision: u64,
+    /// The settings of the last start. None if no server used the store yet.
+    pub settings: Option<Authorization>,
+    rows: BTreeMap<String, (u64, Option<DocumentPermissions>)>,
+    /// An earlier version kept the permissions of all documents in one record.
+    single: bool,
+}
+
+impl Stored {
+    pub async fn read(store: &dyn Store, reach: Reach<'_>) -> Result<Self> {
+        let record = store.get(POLICY, CURRENT).await?;
+        let mut stored = Self {
+            revision: record.revision,
+            settings: None,
+            rows: BTreeMap::new(),
+            single: false,
+        };
+        if let Some(mut value) = record.value {
+            let fields = value.as_object_mut().context("invalid access settings")?;
+            match fields.remove(LAYOUT) {
+                Some(place) => {
+                    ensure!(place == DOCUMENTS, "unknown place of the permissions");
+                    fields.insert("documents".into(), json!({}));
+                }
+                None => stored.single = true,
+            }
+            let mut settings: Authorization = serde_json::from_value(value)?;
+            // The one record could have any text as an ID. No document has
+            // such an ID, so nobody can use these permissions.
+            let invalid = |id: &str| id.is_empty() || id.len() > 2048 || id.contains('\0');
+            let ids = settings.permission_rows().map(|(id, _)| id);
+            for id in ids
+                .filter(|id| invalid(id))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+            {
+                tracing::warn!("removed permissions for the invalid ID {id:?}");
+                settings.set_permissions(&id, None);
+            }
+            stored.settings = Some(settings);
+        }
+        if stored.single {
+            return Ok(stored);
+        }
+        match reach {
+            Reach::Document(id) => {
+                let row = store.get(DOCUMENTS, id).await?;
+                stored.add(id.into(), row.revision, row.value)?;
+            }
+            Reach::All => {
+                let mut after = None;
+                loop {
+                    let page = store.scan(DOCUMENTS, "", after.as_deref(), 512).await?;
+                    let done = page.len() < 512;
+                    after = page.last().map(|row| row.key.clone());
+                    for row in page {
+                        stored.add(row.key, row.revision, Some(row.value))?;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(stored)
+    }
+    fn add(&mut self, id: String, revision: u64, value: Option<Value>) -> Result<()> {
+        let row = value.map(serde_json::from_value).transpose();
+        let row = row.with_context(|| format!("invalid permissions of {id}"))?;
+        self.rows.insert(id, (revision, row));
+        Ok(())
+    }
+    /// The permissions that were read, under the stored settings or else these.
+    pub fn permissions(&self, settings: &Authorization) -> Authorization {
+        let mut all = self.settings.clone().unwrap_or_else(|| settings.clone());
+        for (id, (_, row)) in &self.rows {
+            if let Some(row) = row {
+                all.set_permissions(id, Some(row.clone()));
+            }
+        }
+        all
+    }
+    /// Store what differs from `next`. The commit fails if another process
+    /// changed the settings or one of these documents in the meantime.
+    pub async fn save(
+        &self,
+        store: &dyn Store,
+        next: &Authorization,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        batch.guard(POLICY, CURRENT, self.revision);
+        let mut settings = Authorization::new(next.policy(), [], next.default_protection());
+        settings.configure(next);
+        let known = !self.single && self.settings.as_ref() == Some(&settings);
+        if !known {
+            let mut value = json!(settings);
+            let fields = value.as_object_mut().context("invalid access settings")?;
+            fields.remove("documents");
+            fields.insert(LAYOUT.into(), json!(DOCUMENTS));
+            batch.put(POLICY, CURRENT, value);
+        }
+        for (id, (revision, row)) in &self.rows {
+            if row.is_some() && next.permissions(id).is_none() {
+                batch.guard(DOCUMENTS, id, *revision).delete(DOCUMENTS, id);
+            }
+        }
+        for (id, row) in next.permission_rows() {
+            let revision = match self.rows.get(id) {
+                Some((_, Some(old))) if old == row => continue,
+                Some((revision, _)) => *revision,
+                // Removed permissions leave their revision behind.
+                None => store.get(DOCUMENTS, id).await?.revision,
+            };
+            batch
+                .guard(DOCUMENTS, id, revision)
+                .put(DOCUMENTS, id, json!(row));
+        }
+        Ok(())
+    }
+    /// Whether a change of one document needs only the record of that one.
+    pub fn is_partial(&self) -> bool {
+        self.settings.is_some() && !self.single
+    }
+}

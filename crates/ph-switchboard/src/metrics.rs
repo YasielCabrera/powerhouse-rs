@@ -391,7 +391,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     Ok(
         json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,"platform":platform,
         "workers":workers,"execution":execution,"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
-        "policy":m.api.host.authorization()?.policy(),"observedAt":ph_runtime::now()}),
+        "policy":m.api.host.read_permissions(|auth| auth.policy())?,"observedAt":ph_runtime::now()}),
     )
 }
 
