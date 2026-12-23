@@ -1034,9 +1034,12 @@ impl Engine {
             .or_else(|| action.default_timeout())
             .unwrap_or(self.limits.step_timeout)
             .min(crate::pieces::MAX_TIMEOUT);
-        let timeout = run.deadline.map_or(timeout, |d| {
-            timeout.min(Duration::from_millis(d.saturating_sub(now)))
+        // Set if the deadline of the run comes before the limit of the step.
+        let cut = run.deadline.filter(|at| {
+            let left = Duration::from_millis(at.saturating_sub(now));
+            left <= timeout
         });
+        let timeout = cut.map_or(timeout, |at| Duration::from_millis(at.saturating_sub(now)));
         let invoke = async {
             let secret = if let Some(id) = &step.connection_id {
                 let publisher = run.publisher.clone().unwrap_or_default();
@@ -1118,6 +1121,16 @@ impl Engine {
             outcome
         };
         let done = self.holding(lease, timeout, invoke).await?;
+        if done.is_none()
+            && let Some(deadline) = cut
+        {
+            // A computer that corrects its time can reach the deadline a little
+            // later than this timer did.
+            let left = deadline.saturating_sub(self.store.now_ms().await?);
+            if left < 1_000 {
+                tokio::time::sleep(Duration::from_millis(left + 1)).await;
+            }
+        }
         let outcome = done.unwrap_or_else(|| Err(Failure::timeout(timeout)));
         Ok(outcome.map_err(|failure| Failure {
             indeterminate: failure.indeterminate && record.effect == Effect::External,

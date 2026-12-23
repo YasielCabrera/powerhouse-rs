@@ -1119,6 +1119,35 @@ async fn the_run_timeout_does_not_count_the_time_of_an_approval() -> Result<()> 
     scheduler.stop().await
 }
 
+/// As while a computer slows its clock down to correct it.
+#[tokio::test]
+async fn a_clock_that_is_late_does_not_turn_a_deadline_into_a_failure() -> Result<()> {
+    let store = Watched::new(memory());
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let hanging = flow(
+        vec![step("hang", "work", json!({}))],
+        vec![],
+        json!({"runTimeoutSeconds":1}),
+    );
+    let engine = Builder::new(store.clone())
+        .action(
+            "example",
+            "1",
+            "work",
+            Hold(signal.clone(), Effect::Idempotent),
+        )?
+        .workflow(hanging)?
+        .build()?;
+    let (run, _) = tokio::join!(engine.run("flow", "1", json!({})), async {
+        signal.notified().await;
+        store.late.store(50, Ordering::SeqCst);
+    });
+    let run = run?;
+    assert_eq!(run.status, Status::Cancelled, "{:?}", run.error);
+    assert_eq!(run.error_name.as_deref(), Some("RunDeadlineExceeded"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_paused_run_of_an_earlier_version_loses_its_old_deadline() -> Result<()> {
     let store = memory();
