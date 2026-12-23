@@ -268,6 +268,12 @@ impl Command {
                     notices.merge(&kit.path().join(RECORD))?;
                 }
                 notices.write(tmp.path(), "LICENSE.txt")?;
+                // For a server that cannot send the policy as a header.
+                let page = tmp.path().join("index.html");
+                std::fs::write(
+                    &page,
+                    ph_connect::protect(&std::fs::read_to_string(&page)?)?,
+                )?;
                 json!(pack(tmp.path(), output)?)
             }
         })

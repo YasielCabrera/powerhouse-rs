@@ -409,3 +409,103 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pages_have_a_security_policy_that_an_operator_can_change() -> Result<()> {
+    use serde_json::{Value, json};
+    const PAGE: &str = "<html><head><meta charset=\"UTF-8\"><script>\r\nstart()</script>\
+        <script src=\"/main.js\"></script></head></html>";
+    // `printf '\nstart()' | openssl dgst -sha256 -binary | base64`
+    const SCRIPT: &str = "'sha256-v9I7stULgfThDxa5cFREK9EfzkAa0oSvDaC7lXWqfCA='";
+    let default = format!(
+        "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' {SCRIPT}; \
+         worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    );
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("site");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("main.js"), "main")?;
+    // The tag is for another server. It has no rule that needs a header.
+    let tagged = ph_connect::protect(PAGE)?;
+    let tag = default.split("; frame").next().unwrap();
+    assert!(tagged.contains(&format!("content=\"{tag}\"><script>")));
+    assert!(tagged.starts_with("<html><head><meta charset=\"UTF-8\"><meta "));
+    assert_eq!(ph_connect::protect(&tagged)?, tagged);
+    fs::write(dir.join("index.html"), &tagged)?;
+    let path = temp.path().join("site.zip");
+    pack(&dir, &path)?;
+
+    let ask = async |change: Value, path_: &str, accept: &str, etag: Option<_>| -> Result<_> {
+        let api = Router::new().route("/d/{id}", get(|| async { "Discovery" }));
+        let site = Bundle::open(&path, None)?.with_policy(&change)?;
+        let mut request = Request::get(path_).header(header::ACCEPT, accept);
+        if let Some(etag) = etag {
+            request = request.header(header::IF_NONE_MATCH, etag);
+        }
+        let reply = mount(api, site)
+            .oneshot(request.body(Body::empty())?)
+            .await?;
+        let headers = reply.headers();
+        let policy = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .map(|v| v.to_str().unwrap().to_owned());
+        let etag = headers.get(header::ETAG).cloned();
+        let status = reply.status();
+        let body = axum::body::to_bytes(reply.into_body(), 1000).await?;
+        Ok((policy, etag, status, String::from_utf8(body.to_vec())?))
+    };
+    let mut current = None;
+    for page in ["/", "/index.html", "/d/demo/document"] {
+        let (policy, etag, _, body) = ask(Value::Null, page, "text/html", None).await?;
+        assert_eq!(policy.as_deref(), Some(&*default), "{page}");
+        assert_eq!(body, PAGE, "{page}");
+        current = etag;
+    }
+    for (page, accept) in [("/main.js", "*/*"), ("/d/demo", "application/json")] {
+        assert_eq!(ask(Value::Null, page, accept, None).await?.0, None);
+    }
+    // A browser with a copy of the page gets a changed policy too.
+    let fresh = ask(Value::Null, "/", "text/html", current.clone()).await?;
+    assert_eq!(fresh.2, StatusCode::NOT_MODIFIED);
+    assert_eq!(fresh.0.as_deref(), Some(&*default));
+    let extended = json!({
+        "frame-ancestors": ["https://studio.example"],
+        "object-src": "https://media.example",
+        "img-src": ["'self'", "data:"],
+    });
+    let changed = ask(extended, "/", "text/html", current).await?;
+    assert_eq!(changed.2, StatusCode::OK);
+    assert_eq!(
+        changed.0.unwrap(),
+        default.replace("'none'", "https://media.example")
+            + " https://studio.example; img-src 'self' data:"
+    );
+    let loose = json!({"script-src": ["'unsafe-inline'"]});
+    let loose = ask(loose, "/", "text/html", None).await?.0.unwrap();
+    assert!(
+        loose.starts_with("script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' 'unsafe-inline';")
+    );
+    let own = "default-src 'self'";
+    let replaced = ask(json!(own), "/", "text/html", None).await?;
+    assert_eq!(replaced.0.as_deref(), Some(own));
+    let off = ask(json!(false), "/", "text/html", None).await?;
+    assert_eq!((off.0, &*off.3), (None, PAGE));
+
+    for (text, change) in [
+        (
+            "frame-ancestors",
+            json!({"frame-ancestors": ["a.example; img-src *"]}),
+        ),
+        ("frame-ancestors", json!({"frame-ancestors": ["'none'"]})),
+        ("img-src", json!({"img-src": 1})),
+        ("Img Src", json!({"Img Src": ["a.example"]})),
+        ("line break", json!("img-src *\nX-Other: 1")),
+        ("empty", json!("")),
+        ("false", json!(true)),
+    ] {
+        let error = Bundle::open(&path, None)?.with_policy(&change).err();
+        let error = format!("{:#}", error.context("accepted")?);
+        assert!(error.contains(text), "{text}: {error}");
+    }
+    Ok(())
+}

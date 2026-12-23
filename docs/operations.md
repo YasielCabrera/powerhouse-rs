@@ -669,6 +669,7 @@ More TypeScript names map onto a Rust option:
 | `PH_LEASE_WAIT_MS` | `server.leaseWaitMs`, only in this port. See [one writer for each store](#one-writer-for-each-store) |
 | `MAX_SKIP_THRESHOLD` | `node.maxRewind`, the most operations one late edit may reorder |
 | `PH_CONNECT_CONFIG_JSON` | `server.connect.settings`, as JSON. See [the settings of one deployment](connect.md#change-the-settings-of-one-deployment) |
+| `PH_CONNECT_CONTENT_SECURITY_POLICY` | `server.connect.contentSecurityPolicy`, only in this port. See [the policy of the pages](connect.md#limit-what-the-pages-can-load) |
 | `PH_CONNECT_BUNDLE`, `PH_CONNECT_SHA256` | `server.connect.bundle` and `server.connect.sha256`, only in this port |
 | `PH_KEYFRAMES` | `node.keyframes`, as JSON |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |

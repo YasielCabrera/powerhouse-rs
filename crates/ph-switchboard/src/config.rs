@@ -295,10 +295,16 @@ pub struct Connect {
     /// deployment, in the shape of the whole file.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub settings: Value,
+    /// The Content-Security-Policy of the pages. An object adds sources to the
+    /// default, a text replaces it and `false` turns it off.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub content_security_policy: Value,
 }
 impl Connect {
     const SETTINGS: &str = "PH_CONNECT_CONFIG_JSON";
-    /// Add the settings of the environment to the ones of the file.
+    const POLICY: &str = "PH_CONNECT_CONTENT_SECURITY_POLICY";
+    /// Add the settings of the environment to the ones of the file. The policy
+    /// of the environment replaces the one of the file.
     pub fn environment(&mut self, read: &dyn Fn(&str) -> Option<String>) -> Result<()> {
         if let Some(text) = read(Self::SETTINGS) {
             let settings: Value = serde_json::from_str(&text)
@@ -310,11 +316,23 @@ impl Connect {
             );
             ph_connect::merge(&mut self.settings, &settings);
         }
+        if let Some(text) = read(Self::POLICY) {
+            let text = text.trim();
+            self.content_security_policy = match text {
+                "false" => Value::Bool(false),
+                _ if text.starts_with('{') => serde_json::from_str(text)
+                    .with_context(|| format!("{} is not valid JSON", Self::POLICY))?,
+                _ => text.into(),
+            };
+        }
         Ok(())
     }
     /// Read the site and apply the settings of this deployment.
     pub fn open(&self) -> Result<ph_connect::Bundle> {
         let site = ph_connect::Bundle::open(&self.bundle, self.sha256.as_deref())?;
+        let site = site
+            .with_policy(&self.content_security_policy)
+            .with_context(|| format!("server.connect.contentSecurityPolicy or {}", Self::POLICY))?;
         if self.settings.is_null() {
             return Ok(site);
         }
@@ -863,7 +881,10 @@ impl Config {
             self.server
                 .select_site(path.into(), read("PH_CONNECT_SHA256"));
         }
-        if read(Connect::SETTINGS).is_some() {
+        if [Connect::SETTINGS, Connect::POLICY]
+            .iter()
+            .any(|name| read(name).is_some())
+        {
             self.server
                 .connect
                 .get_or_insert_default()

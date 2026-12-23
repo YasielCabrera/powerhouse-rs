@@ -114,6 +114,9 @@ async fn render(
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
+    if let Some(policy) = &asset.policy {
+        h.insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+    }
     response
 }
 
