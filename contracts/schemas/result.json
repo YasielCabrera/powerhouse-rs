@@ -10,7 +10,7 @@
     "startedAt":{"type":"string","format":"date-time"},
     "finishedAt":{"type":"string","format":"date-time"},
     "ports":{"$ref":"#/$defs/list"},
-    "profiles":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["model","history","live"]}},
+    "profiles":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["model","operations","drives","history","live"]}},
     "requiredRules":{"$ref":"#/$defs/list"},
     "status":{"$ref":"#/$defs/status"},
     "checks":{

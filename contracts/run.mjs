@@ -22,9 +22,11 @@ const { values } = parseArgs({
     bundle: { type: "string", default: join(root, "contracts/v1") },
     reports: { type: "string", default: join(root, "target/conformance") },
     crash: { type: "boolean", default: false },
+    paged: { type: "boolean", default: false },
     selftest: { type: "boolean", default: false },
   },
 });
+assert.ok(!(values.crash && values.paged), "choose one schedule");
 const bundle = resolve(values.bundle);
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const manifestBytes = readFileSync(join(bundle, "manifest.json"));
@@ -48,6 +50,23 @@ const changed = altered.envelopes.at(-1).operations.at(-1).operation.action;
 assert.equal(changed.input.points, 2);
 changed.input.points = 3;
 expected.protected.history = expected.observed.history.slice(0, 2);
+// The same signed operations in two pages. The second page depends on an
+// envelope that only the first one has.
+const pages = page.envelopes.map((envelope) => ({
+  ...page,
+  envelopes: [envelope],
+}));
+assert.equal(pages.length, 2);
+assert.deepEqual(page.envelopes[1].dependsOn, [page.envelopes[0].key]);
+expected.firstPage = {
+  ...expected.valid,
+  signatureChecks: expected.valid.signatureChecks.slice(0, 2),
+};
+expected.started = { ...expected.protected, received: 4 };
+expected.secondPage = {
+  ...expected.valid,
+  signatureChecks: expected.valid.signatureChecks.slice(2),
+};
 
 function compare(rule, actual) {
   // Only the declared observation keys are normative. Values under them,
@@ -94,7 +113,7 @@ async function run(name, argv) {
     driver: name,
     case: manifest.case,
     revision: manifest.revision,
-    rules: manifest.rules,
+    rules: values.paged ? ["SYNC-PAGE-01"] : manifest.rules,
     seed: manifest.seed,
     input: manifest.files,
     manifest: digest(manifestBytes),
@@ -116,7 +135,11 @@ async function run(name, argv) {
     if (args.store) label.store = args.store;
     if (op === "deliver")
       label.fixture =
-        args.page === page ? "ledger.json" : "ledger.json/ADD_ENTRY.points=3";
+        args.page === page
+          ? "ledger.json"
+          : args.page === altered
+            ? "ledger.json/ADD_ENTRY.points=3"
+            : "ledger.json/envelopes[" + pages.indexOf(args.page) + "]";
     if (rule) label.expectation = rule;
     report.schedule.push(label);
     const actual = await instance.call(request);
@@ -162,7 +185,17 @@ async function run(name, argv) {
     await old.close(crash);
   }
   const observe = (rule) => send("observe", { scope: "global" }, rule);
-  try {
+  async function paged() {
+    await start("reset", "paged");
+    await send("deliver", { page: pages[0] }, "firstPage");
+    await observe("started");
+    await stop();
+    await start("resume", "paged");
+    await send("deliver", { page: pages[1] }, "secondPage");
+    await observe("observed");
+    await stop();
+  }
+  async function complete() {
     await start("reset", "original");
     await send("deliver", { page }, "valid");
     await observe("observed");
@@ -179,6 +212,9 @@ async function run(name, argv) {
     await start("resume", "tampered");
     await observe("protected");
     await stop();
+  }
+  try {
+    await (values.paged ? paged() : complete());
     report.status = "PASS";
   } catch (error) {
     report.failure = String(error);

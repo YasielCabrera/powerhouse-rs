@@ -1,6 +1,6 @@
 {
   "format": "powerhouse.contract-set/1",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0-rc.2",
   "reference": {
     "package": "@powerhousedao/reactor",
     "version": "6.3.0-dev.30",
@@ -17,19 +17,40 @@
   "profiles": {
     "model": {
       "roles": ["model"],
-      "rules": ["MODEL-OPEN-01", "MODEL-REDUCE-01", "MODEL-FAIL-01", "MODEL-UPGRADE-01", "MODEL-DISPATCH-01"],
+      "rules": ["MODEL-OPEN-01", "MODEL-REDUCE-01", "MODEL-FAIL-01", "MODEL-UPGRADE-01", "MODEL-DISPATCH-01", "MODEL-DEFAULT-01"],
       "cases": [
+        { "path": "models/defaults.json", "name": "input-defaults", "steps": 9 },
         { "path": "models/ledger.json", "name": "ledger-reducer-1", "steps": 8 },
         { "path": "models/quota.json", "name": "quota-1-to-2", "steps": 8 },
         { "path": "models/sprint.json", "name": "sprint-1", "steps": 9 }
       ]
     },
+    "operations": {
+      "roles": ["operations"],
+      "rules": ["ROW-VALUE-01", "ROW-ERROR-01", "ROW-SCHEMA-01", "ROW-REFUSED-01", "ROW-COPY-01", "SIG-03", "ORDER-01"],
+      "cases": [
+        { "path": "operations/late-edit.json", "name": "late-edit", "steps": 13 },
+        { "path": "operations/reducers.json", "name": "reducer-results", "steps": 47 },
+        { "path": "operations/signatures.json", "name": "signature-refusals", "steps": 34 }
+      ]
+    },
+    "drives": {
+      "roles": ["operations"],
+      "rules": ["DRIVE-ROWS-01", "DRIVE-NAMES-01"],
+      "cases": [
+        { "path": "drives/document-drive.json", "name": "document-drive", "steps": 235 },
+        { "path": "drives/reactor-drive.json", "name": "reactor-drive", "steps": 102 }
+      ]
+    },
     "history": {
       "roles": ["history"],
-      "rules": ["SYNC-ACK-01", "SIG-02"],
+      "rules": ["SYNC-ACK-01", "SIG-02", "SYNC-PAGE-01"],
       "case": "ledger-01",
-      "schedules": ["graceful", "crash"],
-      "steps": 12
+      "schedules": {
+        "graceful": { "rules": ["SYNC-ACK-01", "SIG-02"], "steps": 12 },
+        "crash": { "rules": ["SYNC-ACK-01", "SIG-02"], "steps": 12 },
+        "paged": { "rules": ["SYNC-PAGE-01"], "steps": 6 }
+      }
     },
     "live": {
       "roles": ["client", "server"],
@@ -40,6 +61,14 @@
     }
   },
   "inputs": {
+    "models/defaults.json": "0a488117e2685ce13610f26d78bc65039808da9a079a064941f41b25e9ccccf0",
+    "operations/late-edit.json": "c73d48162d88bacf2c7104d29790fa7da87c6332942718dec907e87c25aaf1a3",
+    "operations/reducers.json": "c827d0d3975b37221b3ffc7d63864d0a2865244e7ff536806da4b0b0fb531ad3",
+    "operations/signatures.json": "203356ed2aad9a99d7c1c62fad598b51698f097a300226a5570b2c2354514feb",
+    "drives/document-drive.json": "7ab490828bd413dc7ab2e845eac02254590ba39d0d1a50bc0858f31205e6a731",
+    "drives/reactor-drive.json": "fb53a25be525fec1f5371b2797aa3605ff01d498c1823e9d02577559b8344eb1",
+    "definitions/form.json": "529503b2d214caa64fdf2c546f2c24cbf77f5ff76277b8628aaadafdada5088d",
+    "definitions/reducers.json": "366985d1ec35d0197da289dc01ce93c2775b398b46fd83d090d919f7765f7565",
     "models/ledger.json": "5d7a03b5d3049b6689e9ba68f9981fdcccc23839376c985ac2638a6b7d308d17",
     "models/quota.json": "9f1bcd6b872db0ea75da7dac5bcafed9eaa22f9a06122aaddd5b06e5a69843f7",
     "models/sprint.json": "5abad8b2923bfa1caf15894af9d3f5415515a3e8827ae2a4632dc2c278d579c7",

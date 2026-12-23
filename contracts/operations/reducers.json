@@ -1,0 +1,758 @@
+{
+  "format": "powerhouse.operation-cases/1",
+  "name": "reducer-results",
+  "steps": [
+    {
+      "send": { "op": "open", "documentType": "lab/reducers", "version": 1 },
+      "expect": {
+        "global": { "site": null, "count": 0, "items": [], "title": null },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "BUMP", "input": {} }]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "RNA7nRDiqDV7x6XGV6DfNPkHPDk="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": null, "count": 1, "items": [], "title": null },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "SET_TITLE", "input": {} }]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "jO8m22Ef63X6Xpri05U3IdNh8Kk="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": null, "count": 1, "items": [] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "ADD_ITEM", "input": { "id": "a" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "r8sBEXdRqjtkEcKKWrx1ENF0Tog="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": null, "count": 1, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "CLEAR_SITE", "input": {} }]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "tWgNd1hjypTAjuuxadcgEcd+byw="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 1, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "BUMP", "input": {} }]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "REMOVE_NOTE", "input": { "id": "zz" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": { "anyText": true },
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "SET_TITLE", "input": { "title": 5 } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"title\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "type" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "wrong type",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "range" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "out of range",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "custom" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "custom failure",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "plain" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "plain failure",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "empty" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "declared" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "declared",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "string" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "only text",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "null" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Action failed",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "FAIL",
+            "input": { "kind": "undefined" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Action failed",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "FAIL", "input": { "kind": "object" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Action failed",
+        "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "site": "", "count": 2, "items": [{ "id": "a" }] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "SCATTER", "input": {} }]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "OohBfkKMjoHa+AUpQBwzMQsr15E="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "site": "",
+          "count": 2,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [{ "id": "a" }]
+        },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_TITLE",
+            "input": { "title": "later" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "/jYDlt8kTIi5W0La2UqQBO9Babc="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "site": "",
+          "count": 2,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [{ "id": "a" }],
+          "title": "later"
+        },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "DIVIDE", "input": { "by": 0 } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "RtzcCFaSOiEUj96yTQ8iMRwMJtE="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "site": "",
+          "count": null,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [{ "id": "a" }],
+          "title": "later"
+        },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_TITLE",
+            "input": { "title": "last" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "k2sENdUxK5E6M/7cl1vsP02LCLY="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "site": "",
+          "count": null,
+          "extra": {
+            "at": "1970-01-01T00:00:00.000Z",
+            "map": {},
+            "list": [null, null, null, null, null, 0]
+          },
+          "items": [{ "id": "a" }],
+          "title": "last"
+        },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "OVERFLOW", "input": {} }]
+      },
+      "expect": { "refused": "NOT_JSON", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_TITLE",
+            "input": { "title": "after a refusal" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "CrNbITRcCHnBG2EpEXubuAzzcp0="
+      }
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null }
+        ],
+        "global": [
+          {
+            "type": "BUMP",
+            "error": null,
+            "hash": "RNA7nRDiqDV7x6XGV6DfNPkHPDk="
+          },
+          {
+            "type": "SET_TITLE",
+            "error": null,
+            "hash": "jO8m22Ef63X6Xpri05U3IdNh8Kk="
+          },
+          {
+            "type": "ADD_ITEM",
+            "error": null,
+            "hash": "r8sBEXdRqjtkEcKKWrx1ENF0Tog="
+          },
+          {
+            "type": "CLEAR_SITE",
+            "error": null,
+            "hash": "tWgNd1hjypTAjuuxadcgEcd+byw="
+          },
+          {
+            "type": "BUMP",
+            "error": null,
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "REMOVE_NOTE",
+            "error": "Cannot set properties of undefined (setting 'note')",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "SET_TITLE",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"title\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "wrong type",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "out of range",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "custom failure",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "plain failure",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": null,
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "declared",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "only text",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "Action failed",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "Action failed",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "FAIL",
+            "error": "Action failed",
+            "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+          },
+          {
+            "type": "SCATTER",
+            "error": null,
+            "hash": "OohBfkKMjoHa+AUpQBwzMQsr15E="
+          },
+          {
+            "type": "SET_TITLE",
+            "error": null,
+            "hash": "/jYDlt8kTIi5W0La2UqQBO9Babc="
+          },
+          {
+            "type": "DIVIDE",
+            "error": null,
+            "hash": "RtzcCFaSOiEUj96yTQ8iMRwMJtE="
+          },
+          {
+            "type": "SET_TITLE",
+            "error": null,
+            "hash": "k2sENdUxK5E6M/7cl1vsP02LCLY="
+          },
+          {
+            "type": "SET_TITLE",
+            "error": null,
+            "hash": "CrNbITRcCHnBG2EpEXubuAzzcp0="
+          }
+        ],
+        "local": []
+      }
+    },
+    {
+      "send": { "op": "replicate" },
+      "expect": {
+        "state": {
+          "global": {
+            "site": "",
+            "count": null,
+            "extra": {
+              "at": "1970-01-01T00:00:00.000Z",
+              "map": {},
+              "list": [null, null, null, null, null, 0]
+            },
+            "items": [{ "id": "a" }],
+            "title": "after a refusal"
+          },
+          "local": {}
+        },
+        "history": {
+          "document": [
+            { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+            { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null }
+          ],
+          "global": [
+            {
+              "type": "BUMP",
+              "error": null,
+              "hash": "RNA7nRDiqDV7x6XGV6DfNPkHPDk="
+            },
+            {
+              "type": "SET_TITLE",
+              "error": null,
+              "hash": "jO8m22Ef63X6Xpri05U3IdNh8Kk="
+            },
+            {
+              "type": "ADD_ITEM",
+              "error": null,
+              "hash": "r8sBEXdRqjtkEcKKWrx1ENF0Tog="
+            },
+            {
+              "type": "CLEAR_SITE",
+              "error": null,
+              "hash": "tWgNd1hjypTAjuuxadcgEcd+byw="
+            },
+            {
+              "type": "BUMP",
+              "error": null,
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "REMOVE_NOTE",
+              "error": "Cannot set properties of undefined (setting 'note')",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "SET_TITLE",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"title\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "wrong type",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "out of range",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "custom failure",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "plain failure",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": null,
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "declared",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "only text",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "Action failed",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "Action failed",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "FAIL",
+              "error": "Action failed",
+              "hash": "8T7FjYSjmhEe4nZ4wc/i6C90Pb8="
+            },
+            {
+              "type": "SCATTER",
+              "error": null,
+              "hash": "OohBfkKMjoHa+AUpQBwzMQsr15E="
+            },
+            {
+              "type": "SET_TITLE",
+              "error": null,
+              "hash": "/jYDlt8kTIi5W0La2UqQBO9Babc="
+            },
+            {
+              "type": "DIVIDE",
+              "error": null,
+              "hash": "RtzcCFaSOiEUj96yTQ8iMRwMJtE="
+            },
+            {
+              "type": "SET_TITLE",
+              "error": null,
+              "hash": "k2sENdUxK5E6M/7cl1vsP02LCLY="
+            },
+            {
+              "type": "SET_TITLE",
+              "error": null,
+              "hash": "CrNbITRcCHnBG2EpEXubuAzzcp0="
+            }
+          ],
+          "local": []
+        }
+      }
+    }
+  ]
+}

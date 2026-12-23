@@ -1,0 +1,233 @@
+{
+  "format": "powerhouse.operation-cases/1",
+  "name": "late-edit",
+  "steps": [
+    {
+      "send": { "op": "open", "documentType": "lab/sprint", "version": 1 },
+      "expect": {
+        "global": { "goal": "", "name": "", "tasks": [] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_GOAL",
+            "input": { "goal": "Ship" },
+            "offset": 2
+          }
+        ],
+        "repeat": { "count": 250, "every": 2 }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WjQ3coaAlgtKQZ0fxaFpoWF3kww="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_GOAL",
+            "input": { "goal": "Ship" },
+            "offset": 502
+          }
+        ],
+        "repeat": { "count": 250, "every": 2 }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WjQ3coaAlgtKQZ0fxaFpoWF3kww="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_GOAL",
+            "input": { "goal": "Ship" },
+            "offset": 1002
+          }
+        ],
+        "repeat": { "count": 250, "every": 2 }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WjQ3coaAlgtKQZ0fxaFpoWF3kww="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_GOAL",
+            "input": { "goal": "Ship" },
+            "offset": 1502
+          }
+        ],
+        "repeat": { "count": 250, "every": 2 }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WjQ3coaAlgtKQZ0fxaFpoWF3kww="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_GOAL",
+            "input": { "goal": "Ship" },
+            "offset": 2002
+          }
+        ],
+        "repeat": { "count": 1, "every": 2 }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WjQ3coaAlgtKQZ0fxaFpoWF3kww="
+      }
+    },
+    {
+      "send": {
+        "op": "receive",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_TASK",
+            "input": {
+              "id": "moves 1,001 edits",
+              "title": "moves 1,001 edits"
+            },
+            "offset": 1
+          }
+        ]
+      },
+      "expect": {
+        "refused": "EXCESSIVE_RESHUFFLE",
+        "error": null,
+        "hash": null
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": { "goal": "Ship", "name": "", "tasks": [] },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "receive",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_TASK",
+            "input": {
+              "id": "moves 1,000 edits",
+              "title": "moves 1,000 edits"
+            },
+            "offset": 3
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ncuW+F/+Njllm1a+uTx+DOJpI8E="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "goal": "Ship",
+          "name": "",
+          "tasks": [
+            {
+              "id": "moves 1,000 edits",
+              "done": false,
+              "title": "moves 1,000 edits"
+            }
+          ]
+        },
+        "local": {}
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_TASK",
+            "input": { "id": "last", "title": "last" },
+            "offset": 4000
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "eZpI0LkywSYmi4Shn+wHyKcHSUE="
+      }
+    },
+    {
+      "send": {
+        "op": "receive",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_TASK",
+            "input": { "id": "before the last", "title": "before the last" },
+            "offset": 3000
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "rdMHWirvsjspqyKeD+4B1pXq0Mg="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "goal": "Ship",
+          "name": "",
+          "tasks": [
+            {
+              "id": "moves 1,000 edits",
+              "done": false,
+              "title": "moves 1,000 edits"
+            },
+            {
+              "id": "before the last",
+              "done": false,
+              "title": "before the last"
+            },
+            { "id": "last", "done": false, "title": "last" }
+          ]
+        },
+        "local": {}
+      }
+    }
+  ]
+}

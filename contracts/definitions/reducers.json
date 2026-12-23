@@ -1,0 +1,448 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "lab/reducers",
+    "graphQLName": "Reducers",
+    "name": "Reducers",
+    "description": "Unusual reducer results",
+    "extension": "reducers",
+    "author": { "name": "Powerhouse Rust Lab", "website": null }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [
+        {
+          "name": "URL",
+          "implementation": "powerhouse.catalog#URL",
+          "coercionProfile": "catalog-v1"
+        }
+      ],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "ReducersState",
+          "description": null,
+          "fields": [
+            {
+              "key": "title",
+              "name": "title",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "String", "required": false }
+            },
+            {
+              "key": "site",
+              "name": "site",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "URL", "required": false }
+            },
+            {
+              "key": "count",
+              "name": "count",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "Int", "required": true }
+            },
+            {
+              "key": "items",
+              "name": "items",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": true,
+                "item": {
+                  "kind": "named",
+                  "name": "ReducersItem",
+                  "required": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "kind": "object",
+          "name": "ReducersItem",
+          "description": null,
+          "fields": [
+            {
+              "key": "id",
+              "name": "id",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "ID", "required": true }
+            },
+            {
+              "key": "note",
+              "name": "note",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "String", "required": false }
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": {
+            "kind": "named",
+            "name": "ReducersState",
+            "required": true
+          },
+          "initialValue": {
+            "title": null,
+            "site": null,
+            "count": 0,
+            "items": []
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type ReducersState {\n  title: String\n  site: URL\n  count: Int!\n  items: [ReducersItem!]!\n}\n\ntype ReducersItem {\n  id: ID!\n  note: String\n}\n",
+            "initialValue": "{\"title\":null,\"site\":null,\"count\":0,\"items\":[]}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": null,
+          "initialValue": {},
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": { "schema": "", "initialValue": "{}", "examples": [] }
+        }
+      },
+      "modules": [
+        {
+          "id": "17d34f18-4027-5336-b2df-46817d4824dd",
+          "key": "operations",
+          "name": "operations",
+          "description": null,
+          "operations": [
+            {
+              "id": "18d9e433-1225-50ec-8b0e-dc0f1409e695",
+              "key": "bump",
+              "name": "BUMP",
+              "description": null,
+              "actionType": "BUMP",
+              "creatorKey": "bump",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "BumpInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "9df14cf1-b466-5aef-8c21-53a9f020eca7",
+              "key": "setTitle",
+              "name": "SET_TITLE",
+              "description": null,
+              "actionType": "SET_TITLE",
+              "creatorKey": "setTitle",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "SetTitleInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "title",
+                    "name": "title",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": false
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "3d88e0f1-0d23-5f2a-b407-8e02b06ef8d9",
+              "key": "addItem",
+              "name": "ADD_ITEM",
+              "description": null,
+              "actionType": "ADD_ITEM",
+              "creatorKey": "addItem",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "AddItemInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": { "kind": "scalar", "name": "ID", "required": true }
+                  },
+                  {
+                    "key": "note",
+                    "name": "note",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": false
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "8590d1e2-4667-5c34-9f4a-c152724b7fc8",
+              "key": "removeNote",
+              "name": "REMOVE_NOTE",
+              "description": null,
+              "actionType": "REMOVE_NOTE",
+              "creatorKey": "removeNote",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "RemoveNoteInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "id",
+                    "name": "id",
+                    "description": null,
+                    "deprecated": null,
+                    "type": { "kind": "scalar", "name": "ID", "required": true }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "67c9f084-f83e-50be-aca9-d8fc13e8f9d1",
+              "key": "divide",
+              "name": "DIVIDE",
+              "description": null,
+              "actionType": "DIVIDE",
+              "creatorKey": "divide",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "DivideInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "by",
+                    "name": "by",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "Int",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "34664306-5992-5111-9e3d-2d75f044ffe1",
+              "key": "clearSite",
+              "name": "CLEAR_SITE",
+              "description": null,
+              "actionType": "CLEAR_SITE",
+              "creatorKey": "clearSite",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "ClearSiteInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "01ae41ec-382a-56c4-b829-a0245c7e8dea",
+              "key": "scatter",
+              "name": "SCATTER",
+              "description": null,
+              "actionType": "SCATTER",
+              "creatorKey": "scatter",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "ScatterInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "8b783ec5-8e20-55e3-80c1-444a482c3962",
+              "key": "overflow",
+              "name": "OVERFLOW",
+              "description": null,
+              "actionType": "OVERFLOW",
+              "creatorKey": "overflow",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "OverflowInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "0452710b-8925-5e72-8086-48d706b4b92a",
+              "key": "fail",
+              "name": "FAIL",
+              "description": null,
+              "actionType": "FAIL",
+              "creatorKey": "fail",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "FailInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "kind",
+                    "name": "kind",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": true
+                    }
+                  }
+                ]
+              },
+              "errors": [
+                {
+                  "id": "8df3c2fa-4b29-5295-8dec-a3a418fd394e",
+                  "key": "Declared",
+                  "code": "DECLARED",
+                  "name": "Declared",
+                  "description": null,
+                  "template": null
+                }
+              ],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "c536f286-09a1-574f-8abc-9d56e012a498",
+              "key": "spin",
+              "name": "SPIN",
+              "description": null,
+              "actionType": "SPIN",
+              "creatorKey": "spin",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "SpinInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "56a1e8f9-c026-5d7b-994c-925864062c55",
+              "key": "hoard",
+              "name": "HOARD",
+              "description": null,
+              "actionType": "HOARD",
+              "creatorKey": "hoard",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "HoardInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            },
+            {
+              "id": "3b246a30-ed3b-5221-988f-bcb5294690e3",
+              "key": "exit",
+              "name": "EXIT",
+              "description": null,
+              "actionType": "EXIT",
+              "creatorKey": "exit",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "ExitInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": []
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}

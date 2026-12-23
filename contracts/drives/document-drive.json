@@ -1,0 +1,6409 @@
+{
+  "format": "powerhouse.operation-cases/1",
+  "name": "document-drive",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/document-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "", "nodes": [] },
+        "local": {
+          "triggers": [],
+          "listeners": [],
+          "sharingType": "private",
+          "availableOffline": false
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "z", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "gknxNCn/92nYl2mCse8IR0HUo6s="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "rbxSgCqoPljyFfpTRrQRj8IFqJU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "B", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "nefhGc7XRFNmnP8XO/GLmLBiR3I="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "_x", "name": "docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "5+zpbbB08pLj151rOn4AkkrDcQg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "10", "name": "Docs (copy) 7" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "PQu/hSKE80hkW+BASnfDz82ZR64="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "b", "name": "Ünï / 📁" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a", "name": "Other" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Node with id a already exists!",
+        "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "n1", "name": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+        "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "n2", "name": "  ﻿" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Invalid name: '  ﻿'. Names must not be empty or contain control characters.",
+        "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "n3", "name": "a\tb" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Invalid name: 'a\tb'. Names must not be empty or contain control characters.",
+        "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "n4", "name": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "M+negNYPJz5EJRXdt6I4+2dC7C8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "extra",
+              "name": "Extra",
+              "color": "red",
+              "kind": "file",
+              "parentFolder": "z"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "dV9dhZeae17GlvUv31LyobAN0sY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "orphan",
+              "name": "Orphan",
+              "parentFolder": "nope"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "S6ScsUs5jyem/eBN7k8CJwNO7u4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "blank", "name": "Docs", "parentFolder": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "wSdqgz9NGt6LOEJWYaq8NgN6QXI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "null", "name": "Null", "parentFolder": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "DltrKC1xQgu8B9KDDqYLmPrsneY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "c1", "name": "Child", "parentFolder": "a" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "QWN8zR8Z/od3WiPaM9PNQwAGv5g="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "c2", "name": "Grandchild", "parentFolder": "c1" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "NVDa8Aac6oAxztpNIe2axBWnEsk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "re", "name": "a.*(b) [c]$" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "nnB/LoMpuFoJyzY4iCG/dq3FbQY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "re2", "name": "a.*(b) [c]$" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "tr+RLLb1bFpVoN1aPQvBqBqXEvE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f1",
+              "name": "Docs",
+              "documentType": "lab/sprint"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "OistHUoGnsDiAW87WIl4gAqjrIo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f2",
+              "name": "Docs",
+              "documentType": "lab/sprint"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "VspiPDlMSEVQXy/DFFzpo844N3A="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f3",
+              "name": "Docs",
+              "documentType": "lab/sprint",
+              "parentFolder": "a"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": { "id": "a", "name": "Docs", "documentType": "lab/sprint" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Node with id a already exists!",
+        "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": { "id": "f4", "name": " ", "documentType": "lab/sprint" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Invalid name: ' '. Names must not be empty or contain control characters.",
+        "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f4",
+              "name": "(copy)",
+              "documentType": "lab/sprint",
+              "color": "red"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "uRjg3KBQGtP7MDd9gC/ug5uOWoE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f5",
+              "name": "Docs (copy)",
+              "documentType": "lab/sprint"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "eEmxvHAyiN7Jbac3fCBHly17MCw="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f6",
+              "name": "Docs (copy) 123456789012345678901",
+              "documentType": "lab/sprint"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "NCufkc6tNVTAFLOUNJQCscDR2WU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": "f7",
+              "name": "Docs",
+              "documentType": "lab/sprint"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f2", "name": "Plan" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "+9b3fZ+fjPJRvVhNwKF1hgjf0Oc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f2", "name": "Docs (copy)" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "81I7eHEq556vlmGAetvdjhm21SE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f2", "name": "Docs (copy) (copy) 1" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "81I7eHEq556vlmGAetvdjhm21SE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f2", "name": "Docs", "parentFolder": "a" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f3", "parentFolder": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f3", "documentType": "lab/ledger" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "LvD0IjW86ud14FSjA60J1aVyW1g="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f3", "name": null, "documentType": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "LvD0IjW86ud14FSjA60J1aVyW1g="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f3", "name": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "KpSJfpbEzqi0WddX9lKXnTxF6qI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": {
+              "id": "c1",
+              "name": "Renamed",
+              "documentType": "lab/sprint"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "doXe1TgdVnaqw8x6uDAdzYXNBow="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "c2", "name": "Grand" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "gone", "name": "x" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_FILE",
+            "input": { "id": "f3", "name": "\n" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Invalid name: '\n'. Names must not be empty or contain control characters.",
+        "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "c1", "name": "Kid" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "7nidIlu/Z0EV1xwUqLMtsmfZwo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "blank", "name": "Null" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "SOXV3TXxQZ1fkDp2nLhrqkL6yC4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "null", "name": "Docs (copy)" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "c2", "parentFolder": "z" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "c2", "parentFolder": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "gone", "name": "x", "parentFolder": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "c1", "name": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+        "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "c2", "targetParentFolder": "c1" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "c1", "targetParentFolder": "c1" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Circular Reference Error: Attempting to move a node to its current parent folder",
+        "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "a", "targetParentFolder": "c2" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Circular Reference Error: Cannot move a folder to one of its descendants",
+        "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "gone", "targetParentFolder": "a" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Node with id gone not found",
+        "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "z", "targetParentFolder": "missing" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "wQjiL7FZKKNQODAHsh7mvLtkAWU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "c1", "targetParentFolder": "a" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "IAoKAdIzxe8NEmkQfF6EgOf8918="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "z" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "IbzH2FezjYpg4ptAVoqnTPhzrWQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "extra", "targetParentFolder": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "kQUoW13lEz493uKJAr0QxRLW4fU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "f3", "targetParentFolder": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "5eH4iUYUwHIkWQsMFPdibjKMb7c="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "f5", "targetParentFolder": "f1" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "kJxHPyB/a8kKgEduDbr+JWgzd3c="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": { "srcId": "a", "targetId": "a2" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "mX7pwxrXyBo0cunTlTHS5GAq+ug="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": {
+              "srcId": "extra",
+              "targetId": "extra2",
+              "targetName": "Copy",
+              "targetParentFolder": "a"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "mFNmJfgHcsUnoa3oomNP08oXQ1o="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": {
+              "srcId": "f1",
+              "targetId": "f1b",
+              "targetParentFolder": "a"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "P1q+tWUk70bKnjT23O7Q8T20UIE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": {
+              "srcId": "f1b",
+              "targetId": "f1c",
+              "targetName": "",
+              "targetParentFolder": ""
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "sqQNqKj5Kl4M48IpATGZd+8nmjY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": { "srcId": "f1", "targetId": "f1d", "targetName": " " }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": { "srcId": "gone", "targetId": "n9" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Node with id gone not found",
+        "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": { "srcId": "f1", "targetId": "a" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Node with id a already exists",
+        "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "f1b", "name": "Copied" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "O3p6fV8LIQNkGFdmxRMeu2mAEfo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "DELETE_NODE", "input": { "id": "a" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "jjBdcfvXCPD42KomCpsPquzDUtI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "DELETE_NODE", "input": { "id": "a" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Node with id a not found",
+        "hash": "jjBdcfvXCPD42KomCpsPquzDUtI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "DELETE_NODE", "input": { "id": "f1" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "yLAiQnfPMJBse/eQM/Ns676GizI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "self", "name": "Self", "parentFolder": "self" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "6Glab42BEAMC72XBYDOK4xpY3hg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "DELETE_NODE",
+            "input": { "id": "self" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Maximum call stack size exceeded",
+        "hash": "6Glab42BEAMC72XBYDOK4xpY3hg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": {
+              "srcId": "self",
+              "targetId": "self2",
+              "targetParentFolder": "self"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "wV9JTrAYpJzfEw1xYvZ0/LJG7Xo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "self", "targetParentFolder": "z" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Maximum call stack size exceeded",
+        "hash": "wV9JTrAYpJzfEw1xYvZ0/LJG7Xo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "p", "name": "P", "parentFolder": "q" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "HouJnLRPwzErTjX1aH4Ha64ZUm4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "q", "name": "Q", "parentFolder": "p" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "HpQ7fSDe0QoUitUk9BJGHp2CPAo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "big1", "name": "Huge" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "dzD/sbD8jKUD8jxMAMT0MJLtW74="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "big2",
+              "name": "Huge (copy) 1000000000000000000000"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "tQGU9+G7nEUPCo1gszfgzB9AHkY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "big3", "name": "Huge" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "wkDFtp8tdV6PWkBhfBSPlLGcZw4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "inf1", "name": "Endless" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "yHU/kLJaumbMhE75cETNI7cm5GY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "inf2",
+              "name": "Endless (copy) 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "s7W1K06rTFUPkJd3z3aHbS9reXc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "inf3", "name": "Endless" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": "p" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Maximum call stack size exceeded",
+        "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "DELETE_NODE", "input": { "id": "q" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "Maximum call stack size exceeded",
+        "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "UPDATE_NODE",
+            "input": { "id": "q", "name": "Q2", "parentFolder": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "ADD_FOLDER", "input": { "id": "bad" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FILE",
+            "input": {
+              "id": 1,
+              "name": null,
+              "documentType": ["x"],
+              "parentFolder": 3
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"documentType\"\n    ],\n    \"message\": \"Invalid input: expected string, received array\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"parentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [{ "scope": "global", "type": "DELETE_NODE", "input": {} }]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "MOVE_NODE",
+            "input": { "srcFolder": false, "targetParentFolder": {} }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"srcFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received boolean\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetParentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received object\"\n  }\n]",
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "COPY_NODE",
+            "input": { "srcId": "z", "targetId": null, "targetName": 1 }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetId\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetName\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "PAINT_NODE", "input": { "id": "z" } }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_FOLDER",
+            "input": { "id": "local", "name": "Local" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "(intermediate value)(intermediate value)(intermediate value) is not iterable",
+        "hash": "OihutisKoog21ID8Kzk19+BOOms="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "SET_DRIVE_NAME",
+            "input": { "name": "Misplaced" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "7hEFDwPbn68EMvEe3Vi7xYMAuPc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_DRIVE_NAME",
+            "input": { "name": "Team" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Wph72eRjNpT9XF8oBbraCSCePvc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_DRIVE_NAME",
+            "input": { "name": "" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "SET_DRIVE_NAME", "input": {} }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_DRIVE_ICON",
+            "input": { "icon": "https://example.invalid/i.png" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ExClZLycH6hDAc9HGgQik5693kg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "SET_DRIVE_ICON",
+            "input": { "icon": null }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "global", "type": "SET_DRIVE_ICON", "input": {} }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "SET_SHARING_TYPE",
+            "input": { "type": "public" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "SET_SHARING_TYPE",
+            "input": { "sharingType": "public" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"type\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+        "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "SET_AVAILABLE_OFFLINE",
+            "input": { "availableOffline": true }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "iZbIpoGRY7wSkj6R7BxXdotuYgE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_LISTENER",
+            "input": {
+              "listener": {
+                "listenerId": "l1",
+                "block": false,
+                "system": true,
+                "filter": {}
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "QznQLZtrwsNJfvoLaJQ8F6kIRto="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_LISTENER",
+            "input": {
+              "listener": {
+                "listenerId": "l2",
+                "label": "Two",
+                "block": true,
+                "system": false,
+                "filter": {
+                  "documentType": ["lab/sprint"],
+                  "documentId": ["*"],
+                  "scope": ["global"],
+                  "branch": ["main"]
+                },
+                "callInfo": {
+                  "transmitterType": "PullResponder",
+                  "name": "n",
+                  "data": "d"
+                },
+                "color": "red"
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "mqe0d+7/pwvzoz8cUxdnBH0VM1w="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_LISTENER",
+            "input": {
+              "listener": {
+                "listenerId": "l3",
+                "block": true,
+                "system": false,
+                "filter": { "documentType": [] },
+                "callInfo": {}
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_LISTENER",
+            "input": {
+              "listener": {
+                "listenerId": "l1",
+                "block": false,
+                "system": true,
+                "filter": {}
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "A listener with Id: l1 already exists",
+        "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_LISTENER",
+            "input": {
+              "listener": {
+                "listenerId": "l4",
+                "filter": { "scope": "global" },
+                "callInfo": { "transmitterType": "Pigeon" }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"block\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"Internal\",\n      \"MatrixConnect\",\n      \"PullResponder\",\n      \"RESTWebhook\",\n      \"SecureConnect\",\n      \"SwitchboardPush\"\n    ],\n    \"path\": [\n      \"listener\",\n      \"callInfo\",\n      \"transmitterType\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"Internal\\\"|\\\"MatrixConnect\\\"|\\\"PullResponder\\\"|\\\"RESTWebhook\\\"|\\\"SecureConnect\\\"|\\\"SwitchboardPush\\\"\"\n  },\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"filter\",\n      \"scope\"\n    ],\n    \"message\": \"Invalid input: expected array, received string\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"system\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  }\n]",
+        "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_TRIGGER",
+            "input": {
+              "trigger": {
+                "id": "t1",
+                "type": "PullResponder",
+                "data": {
+                  "listenerId": "l1",
+                  "url": "u",
+                  "interval": "1",
+                  "color": "red"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "T8lppWfqa+uB54EZwhXP4HCRJQ4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_TRIGGER",
+            "input": { "trigger": { "id": "t2", "type": "PullResponder" } }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "18y0JeiRrG5mZm6gImYUeB4/vH4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_TRIGGER",
+            "input": {
+              "trigger": {
+                "id": "",
+                "type": "PullResponder",
+                "data": { "listenerId": "none", "url": "u", "interval": "1" }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "ADD_TRIGGER",
+            "input": { "trigger": { "id": "t1", "type": "PullResponder" } }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": "A trigger with Id: t1 already exists",
+        "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "REMOVE_LISTENER",
+            "input": { "listenerId": "l1" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "REMOVE_LISTENER",
+            "input": { "listenerId": "none" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "REMOVE_TRIGGER",
+            "input": { "triggerId": "t2" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "local",
+            "type": "REMOVE_TRIGGER",
+            "input": { "triggerId": "none" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "icon": null,
+          "name": "",
+          "nodes": [
+            {
+              "id": "_x",
+              "kind": "folder",
+              "name": "docs",
+              "parentFolder": null
+            },
+            {
+              "id": "10",
+              "kind": "folder",
+              "name": "Docs (copy) 7",
+              "parentFolder": null
+            },
+            {
+              "id": "a2",
+              "kind": "folder",
+              "name": "Docs (copy) 1 (copy) 1",
+              "slug": "a2",
+              "parentFolder": null
+            },
+            {
+              "id": "b",
+              "kind": "folder",
+              "name": "Ünï / 📁",
+              "parentFolder": null
+            },
+            {
+              "id": "B",
+              "kind": "folder",
+              "name": "Docs (copy) 2",
+              "parentFolder": null
+            },
+            {
+              "id": "big1",
+              "kind": "folder",
+              "name": "Huge",
+              "parentFolder": null
+            },
+            {
+              "id": "big2",
+              "kind": "folder",
+              "name": "Huge (copy) 1000000000000000000000",
+              "parentFolder": null
+            },
+            {
+              "id": "big3",
+              "kind": "folder",
+              "name": "Huge (copy) 1e+21",
+              "parentFolder": null
+            },
+            {
+              "id": "blank",
+              "kind": "folder",
+              "name": "Null (copy) 1",
+              "parentFolder": ""
+            },
+            {
+              "id": "extra",
+              "kind": "folder",
+              "name": "Extra",
+              "color": "red",
+              "parentFolder": null
+            },
+            {
+              "id": "f1c",
+              "kind": "file",
+              "name": "Docs (copy) 123456789012345680000",
+              "slug": "f1c",
+              "documentType": "lab/sprint",
+              "parentFolder": null
+            },
+            {
+              "id": "f1d",
+              "kind": "file",
+              "name": " ",
+              "slug": "f1d",
+              "documentType": "lab/sprint",
+              "parentFolder": null
+            },
+            {
+              "id": "f2",
+              "kind": "file",
+              "name": "Docs (copy) 1",
+              "documentType": "lab/sprint",
+              "parentFolder": null
+            },
+            {
+              "id": "f3",
+              "kind": "file",
+              "name": "",
+              "documentType": "lab/ledger",
+              "parentFolder": null
+            },
+            {
+              "id": "f4",
+              "kind": "file",
+              "name": "(copy)",
+              "documentType": "lab/sprint",
+              "parentFolder": null
+            },
+            {
+              "id": "f6",
+              "kind": "file",
+              "name": "Docs (copy) 123456789012345678901",
+              "documentType": "lab/sprint",
+              "parentFolder": null
+            },
+            {
+              "id": "f7",
+              "kind": "file",
+              "name": "Docs (copy) 123456789012345680000",
+              "documentType": "lab/sprint",
+              "parentFolder": null
+            },
+            {
+              "id": "inf1",
+              "kind": "folder",
+              "name": "Endless",
+              "parentFolder": null
+            },
+            {
+              "id": "inf2",
+              "kind": "folder",
+              "name": "Endless (copy) 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+              "parentFolder": null
+            },
+            {
+              "id": "inf3",
+              "kind": "folder",
+              "name": "Endless (copy) Infinity",
+              "parentFolder": null
+            },
+            { "id": "n4", "kind": "folder", "name": "", "parentFolder": null },
+            {
+              "id": "null",
+              "kind": "folder",
+              "name": "Docs (copy)",
+              "parentFolder": null
+            },
+            {
+              "id": "orphan",
+              "kind": "folder",
+              "name": "Orphan",
+              "parentFolder": "nope"
+            },
+            { "id": "p", "kind": "folder", "name": "P", "parentFolder": "q" },
+            { "id": "q", "kind": "folder", "name": "Q2", "parentFolder": null },
+            {
+              "id": "re",
+              "kind": "folder",
+              "name": "a.*(b) [c]$",
+              "parentFolder": null
+            },
+            {
+              "id": "re2",
+              "kind": "folder",
+              "name": "a.*(b) [c]$ (copy) 1",
+              "parentFolder": null
+            },
+            {
+              "id": "self",
+              "kind": "folder",
+              "name": "Self",
+              "parentFolder": "self"
+            },
+            {
+              "id": "self2",
+              "kind": "folder",
+              "name": "Self (copy) 1",
+              "slug": "self2",
+              "parentFolder": "self"
+            },
+            {
+              "id": "z",
+              "kind": "folder",
+              "name": "Docs",
+              "parentFolder": null
+            }
+          ]
+        },
+        "local": {
+          "name": "Misplaced",
+          "triggers": [
+            {
+              "id": "t1",
+              "data": {
+                "url": "u",
+                "color": "red",
+                "interval": "1",
+                "listenerId": "l1"
+              },
+              "type": "PullResponder"
+            },
+            {
+              "id": "",
+              "data": { "url": "u", "interval": "1", "listenerId": "none" },
+              "type": "PullResponder"
+            }
+          ],
+          "listeners": [
+            {
+              "block": true,
+              "label": "Two",
+              "filter": {
+                "scope": ["global"],
+                "branch": ["main"],
+                "documentId": ["*"],
+                "documentType": ["lab/sprint"]
+              },
+              "system": false,
+              "callInfo": {
+                "data": "d",
+                "name": "n",
+                "transmitterType": "PullResponder"
+              },
+              "listenerId": "l2"
+            },
+            {
+              "block": true,
+              "label": null,
+              "filter": {
+                "scope": null,
+                "branch": null,
+                "documentId": null,
+                "documentType": []
+              },
+              "system": false,
+              "callInfo": {
+                "data": null,
+                "name": null,
+                "transmitterType": null
+              },
+              "listenerId": "l3"
+            }
+          ],
+          "sharingType": "public",
+          "availableOffline": true
+        }
+      }
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null }
+        ],
+        "global": [
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "gknxNCn/92nYl2mCse8IR0HUo6s="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "rbxSgCqoPljyFfpTRrQRj8IFqJU="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "nefhGc7XRFNmnP8XO/GLmLBiR3I="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "5+zpbbB08pLj151rOn4AkkrDcQg="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "PQu/hSKE80hkW+BASnfDz82ZR64="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": "Node with id a already exists!",
+            "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+            "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": "Invalid name: '  ﻿'. Names must not be empty or contain control characters.",
+            "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": "Invalid name: 'a\tb'. Names must not be empty or contain control characters.",
+            "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "M+negNYPJz5EJRXdt6I4+2dC7C8="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "dV9dhZeae17GlvUv31LyobAN0sY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "S6ScsUs5jyem/eBN7k8CJwNO7u4="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "wSdqgz9NGt6LOEJWYaq8NgN6QXI="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "DltrKC1xQgu8B9KDDqYLmPrsneY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "QWN8zR8Z/od3WiPaM9PNQwAGv5g="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "NVDa8Aac6oAxztpNIe2axBWnEsk="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "nnB/LoMpuFoJyzY4iCG/dq3FbQY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "tr+RLLb1bFpVoN1aPQvBqBqXEvE="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "OistHUoGnsDiAW87WIl4gAqjrIo="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "VspiPDlMSEVQXy/DFFzpo844N3A="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": "Node with id a already exists!",
+            "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": "Invalid name: ' '. Names must not be empty or contain control characters.",
+            "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "uRjg3KBQGtP7MDd9gC/ug5uOWoE="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "eEmxvHAyiN7Jbac3fCBHly17MCw="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "NCufkc6tNVTAFLOUNJQCscDR2WU="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": null,
+            "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "+9b3fZ+fjPJRvVhNwKF1hgjf0Oc="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "81I7eHEq556vlmGAetvdjhm21SE="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "81I7eHEq556vlmGAetvdjhm21SE="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "LvD0IjW86ud14FSjA60J1aVyW1g="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "LvD0IjW86ud14FSjA60J1aVyW1g="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "KpSJfpbEzqi0WddX9lKXnTxF6qI="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "doXe1TgdVnaqw8x6uDAdzYXNBow="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": null,
+            "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+          },
+          {
+            "type": "UPDATE_FILE",
+            "error": "Invalid name: '\n'. Names must not be empty or contain control characters.",
+            "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "7nidIlu/Z0EV1xwUqLMtsmfZwo4="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "SOXV3TXxQZ1fkDp2nLhrqkL6yC4="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+            "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": "Circular Reference Error: Attempting to move a node to its current parent folder",
+            "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": "Circular Reference Error: Cannot move a folder to one of its descendants",
+            "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": "Node with id gone not found",
+            "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "wQjiL7FZKKNQODAHsh7mvLtkAWU="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "IAoKAdIzxe8NEmkQfF6EgOf8918="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "IbzH2FezjYpg4ptAVoqnTPhzrWQ="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "kQUoW13lEz493uKJAr0QxRLW4fU="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "5eH4iUYUwHIkWQsMFPdibjKMb7c="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": null,
+            "hash": "kJxHPyB/a8kKgEduDbr+JWgzd3c="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": null,
+            "hash": "mX7pwxrXyBo0cunTlTHS5GAq+ug="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": null,
+            "hash": "mFNmJfgHcsUnoa3oomNP08oXQ1o="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": null,
+            "hash": "P1q+tWUk70bKnjT23O7Q8T20UIE="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": null,
+            "hash": "sqQNqKj5Kl4M48IpATGZd+8nmjY="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": null,
+            "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": "Node with id gone not found",
+            "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": "Node with id a already exists",
+            "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "O3p6fV8LIQNkGFdmxRMeu2mAEfo="
+          },
+          {
+            "type": "DELETE_NODE",
+            "error": null,
+            "hash": "jjBdcfvXCPD42KomCpsPquzDUtI="
+          },
+          {
+            "type": "DELETE_NODE",
+            "error": "Node with id a not found",
+            "hash": "jjBdcfvXCPD42KomCpsPquzDUtI="
+          },
+          {
+            "type": "DELETE_NODE",
+            "error": null,
+            "hash": "yLAiQnfPMJBse/eQM/Ns676GizI="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "6Glab42BEAMC72XBYDOK4xpY3hg="
+          },
+          {
+            "type": "DELETE_NODE",
+            "error": "Maximum call stack size exceeded",
+            "hash": "6Glab42BEAMC72XBYDOK4xpY3hg="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": null,
+            "hash": "wV9JTrAYpJzfEw1xYvZ0/LJG7Xo="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": "Maximum call stack size exceeded",
+            "hash": "wV9JTrAYpJzfEw1xYvZ0/LJG7Xo="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "HouJnLRPwzErTjX1aH4Ha64ZUm4="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "HpQ7fSDe0QoUitUk9BJGHp2CPAo="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "dzD/sbD8jKUD8jxMAMT0MJLtW74="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "tQGU9+G7nEUPCo1gszfgzB9AHkY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "wkDFtp8tdV6PWkBhfBSPlLGcZw4="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "yHU/kLJaumbMhE75cETNI7cm5GY="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "s7W1K06rTFUPkJd3z3aHbS9reXc="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": null,
+            "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": "Maximum call stack size exceeded",
+            "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+          },
+          {
+            "type": "DELETE_NODE",
+            "error": "Maximum call stack size exceeded",
+            "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+          },
+          {
+            "type": "UPDATE_NODE",
+            "error": null,
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "ADD_FOLDER",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "ADD_FILE",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"documentType\"\n    ],\n    \"message\": \"Invalid input: expected string, received array\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"parentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "DELETE_NODE",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "MOVE_NODE",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"srcFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received boolean\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetParentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received object\"\n  }\n]",
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "COPY_NODE",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetId\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetName\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "PAINT_NODE",
+            "error": null,
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "SET_DRIVE_NAME",
+            "error": null,
+            "hash": "Wph72eRjNpT9XF8oBbraCSCePvc="
+          },
+          {
+            "type": "SET_DRIVE_NAME",
+            "error": null,
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "SET_DRIVE_NAME",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "SET_DRIVE_ICON",
+            "error": null,
+            "hash": "ExClZLycH6hDAc9HGgQik5693kg="
+          },
+          {
+            "type": "SET_DRIVE_ICON",
+            "error": null,
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          },
+          {
+            "type": "SET_DRIVE_ICON",
+            "error": null,
+            "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+          }
+        ],
+        "local": [
+          {
+            "type": "ADD_FOLDER",
+            "error": "(intermediate value)(intermediate value)(intermediate value) is not iterable",
+            "hash": "OihutisKoog21ID8Kzk19+BOOms="
+          },
+          {
+            "type": "SET_DRIVE_NAME",
+            "error": null,
+            "hash": "7hEFDwPbn68EMvEe3Vi7xYMAuPc="
+          },
+          {
+            "type": "SET_SHARING_TYPE",
+            "error": null,
+            "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+          },
+          {
+            "type": "SET_SHARING_TYPE",
+            "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"type\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+            "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+          },
+          {
+            "type": "SET_AVAILABLE_OFFLINE",
+            "error": null,
+            "hash": "iZbIpoGRY7wSkj6R7BxXdotuYgE="
+          },
+          {
+            "type": "ADD_LISTENER",
+            "error": null,
+            "hash": "QznQLZtrwsNJfvoLaJQ8F6kIRto="
+          },
+          {
+            "type": "ADD_LISTENER",
+            "error": null,
+            "hash": "mqe0d+7/pwvzoz8cUxdnBH0VM1w="
+          },
+          {
+            "type": "ADD_LISTENER",
+            "error": null,
+            "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+          },
+          {
+            "type": "ADD_LISTENER",
+            "error": "A listener with Id: l1 already exists",
+            "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+          },
+          {
+            "type": "ADD_LISTENER",
+            "error": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"block\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"Internal\",\n      \"MatrixConnect\",\n      \"PullResponder\",\n      \"RESTWebhook\",\n      \"SecureConnect\",\n      \"SwitchboardPush\"\n    ],\n    \"path\": [\n      \"listener\",\n      \"callInfo\",\n      \"transmitterType\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"Internal\\\"|\\\"MatrixConnect\\\"|\\\"PullResponder\\\"|\\\"RESTWebhook\\\"|\\\"SecureConnect\\\"|\\\"SwitchboardPush\\\"\"\n  },\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"filter\",\n      \"scope\"\n    ],\n    \"message\": \"Invalid input: expected array, received string\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"system\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  }\n]",
+            "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+          },
+          {
+            "type": "ADD_TRIGGER",
+            "error": null,
+            "hash": "T8lppWfqa+uB54EZwhXP4HCRJQ4="
+          },
+          {
+            "type": "ADD_TRIGGER",
+            "error": null,
+            "hash": "18y0JeiRrG5mZm6gImYUeB4/vH4="
+          },
+          {
+            "type": "ADD_TRIGGER",
+            "error": null,
+            "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+          },
+          {
+            "type": "ADD_TRIGGER",
+            "error": "A trigger with Id: t1 already exists",
+            "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+          },
+          {
+            "type": "REMOVE_LISTENER",
+            "error": null,
+            "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+          },
+          {
+            "type": "REMOVE_LISTENER",
+            "error": null,
+            "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+          },
+          {
+            "type": "REMOVE_TRIGGER",
+            "error": null,
+            "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+          },
+          {
+            "type": "REMOVE_TRIGGER",
+            "error": null,
+            "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+          }
+        ]
+      }
+    },
+    {
+      "send": { "op": "replicate" },
+      "expect": {
+        "state": {
+          "global": {
+            "icon": null,
+            "name": "",
+            "nodes": [
+              {
+                "id": "_x",
+                "kind": "folder",
+                "name": "docs",
+                "parentFolder": null
+              },
+              {
+                "id": "10",
+                "kind": "folder",
+                "name": "Docs (copy) 7",
+                "parentFolder": null
+              },
+              {
+                "id": "a2",
+                "kind": "folder",
+                "name": "Docs (copy) 1 (copy) 1",
+                "slug": "a2",
+                "parentFolder": null
+              },
+              {
+                "id": "b",
+                "kind": "folder",
+                "name": "Ünï / 📁",
+                "parentFolder": null
+              },
+              {
+                "id": "B",
+                "kind": "folder",
+                "name": "Docs (copy) 2",
+                "parentFolder": null
+              },
+              {
+                "id": "big1",
+                "kind": "folder",
+                "name": "Huge",
+                "parentFolder": null
+              },
+              {
+                "id": "big2",
+                "kind": "folder",
+                "name": "Huge (copy) 1000000000000000000000",
+                "parentFolder": null
+              },
+              {
+                "id": "big3",
+                "kind": "folder",
+                "name": "Huge (copy) 1e+21",
+                "parentFolder": null
+              },
+              {
+                "id": "blank",
+                "kind": "folder",
+                "name": "Null (copy) 1",
+                "parentFolder": ""
+              },
+              {
+                "id": "extra",
+                "kind": "folder",
+                "name": "Extra",
+                "color": "red",
+                "parentFolder": null
+              },
+              {
+                "id": "f1c",
+                "kind": "file",
+                "name": "Docs (copy) 123456789012345680000",
+                "slug": "f1c",
+                "documentType": "lab/sprint",
+                "parentFolder": null
+              },
+              {
+                "id": "f1d",
+                "kind": "file",
+                "name": " ",
+                "slug": "f1d",
+                "documentType": "lab/sprint",
+                "parentFolder": null
+              },
+              {
+                "id": "f2",
+                "kind": "file",
+                "name": "Docs (copy) 1",
+                "documentType": "lab/sprint",
+                "parentFolder": null
+              },
+              {
+                "id": "f3",
+                "kind": "file",
+                "name": "",
+                "documentType": "lab/ledger",
+                "parentFolder": null
+              },
+              {
+                "id": "f4",
+                "kind": "file",
+                "name": "(copy)",
+                "documentType": "lab/sprint",
+                "parentFolder": null
+              },
+              {
+                "id": "f6",
+                "kind": "file",
+                "name": "Docs (copy) 123456789012345678901",
+                "documentType": "lab/sprint",
+                "parentFolder": null
+              },
+              {
+                "id": "f7",
+                "kind": "file",
+                "name": "Docs (copy) 123456789012345680000",
+                "documentType": "lab/sprint",
+                "parentFolder": null
+              },
+              {
+                "id": "inf1",
+                "kind": "folder",
+                "name": "Endless",
+                "parentFolder": null
+              },
+              {
+                "id": "inf2",
+                "kind": "folder",
+                "name": "Endless (copy) 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+                "parentFolder": null
+              },
+              {
+                "id": "inf3",
+                "kind": "folder",
+                "name": "Endless (copy) Infinity",
+                "parentFolder": null
+              },
+              {
+                "id": "n4",
+                "kind": "folder",
+                "name": "",
+                "parentFolder": null
+              },
+              {
+                "id": "null",
+                "kind": "folder",
+                "name": "Docs (copy)",
+                "parentFolder": null
+              },
+              {
+                "id": "orphan",
+                "kind": "folder",
+                "name": "Orphan",
+                "parentFolder": "nope"
+              },
+              { "id": "p", "kind": "folder", "name": "P", "parentFolder": "q" },
+              {
+                "id": "q",
+                "kind": "folder",
+                "name": "Q2",
+                "parentFolder": null
+              },
+              {
+                "id": "re",
+                "kind": "folder",
+                "name": "a.*(b) [c]$",
+                "parentFolder": null
+              },
+              {
+                "id": "re2",
+                "kind": "folder",
+                "name": "a.*(b) [c]$ (copy) 1",
+                "parentFolder": null
+              },
+              {
+                "id": "self",
+                "kind": "folder",
+                "name": "Self",
+                "parentFolder": "self"
+              },
+              {
+                "id": "self2",
+                "kind": "folder",
+                "name": "Self (copy) 1",
+                "slug": "self2",
+                "parentFolder": "self"
+              },
+              {
+                "id": "z",
+                "kind": "folder",
+                "name": "Docs",
+                "parentFolder": null
+              }
+            ]
+          },
+          "local": {
+            "name": "Misplaced",
+            "triggers": [
+              {
+                "id": "t1",
+                "data": {
+                  "url": "u",
+                  "color": "red",
+                  "interval": "1",
+                  "listenerId": "l1"
+                },
+                "type": "PullResponder"
+              },
+              {
+                "id": "",
+                "data": { "url": "u", "interval": "1", "listenerId": "none" },
+                "type": "PullResponder"
+              }
+            ],
+            "listeners": [
+              {
+                "block": true,
+                "label": "Two",
+                "filter": {
+                  "scope": ["global"],
+                  "branch": ["main"],
+                  "documentId": ["*"],
+                  "documentType": ["lab/sprint"]
+                },
+                "system": false,
+                "callInfo": {
+                  "data": "d",
+                  "name": "n",
+                  "transmitterType": "PullResponder"
+                },
+                "listenerId": "l2"
+              },
+              {
+                "block": true,
+                "label": null,
+                "filter": {
+                  "scope": null,
+                  "branch": null,
+                  "documentId": null,
+                  "documentType": []
+                },
+                "system": false,
+                "callInfo": {
+                  "data": null,
+                  "name": null,
+                  "transmitterType": null
+                },
+                "listenerId": "l3"
+              }
+            ],
+            "sharingType": "public",
+            "availableOffline": true
+          }
+        },
+        "history": {
+          "document": [
+            { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+            { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null }
+          ],
+          "global": [
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "gknxNCn/92nYl2mCse8IR0HUo6s="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "rbxSgCqoPljyFfpTRrQRj8IFqJU="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "nefhGc7XRFNmnP8XO/GLmLBiR3I="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "5+zpbbB08pLj151rOn4AkkrDcQg="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "PQu/hSKE80hkW+BASnfDz82ZR64="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": "Node with id a already exists!",
+              "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+              "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": "Invalid name: '  ﻿'. Names must not be empty or contain control characters.",
+              "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": "Invalid name: 'a\tb'. Names must not be empty or contain control characters.",
+              "hash": "lmYfGEEls8GiGwBXFIlR37LYOCY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "M+negNYPJz5EJRXdt6I4+2dC7C8="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "dV9dhZeae17GlvUv31LyobAN0sY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "S6ScsUs5jyem/eBN7k8CJwNO7u4="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "wSdqgz9NGt6LOEJWYaq8NgN6QXI="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "DltrKC1xQgu8B9KDDqYLmPrsneY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "QWN8zR8Z/od3WiPaM9PNQwAGv5g="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "NVDa8Aac6oAxztpNIe2axBWnEsk="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "nnB/LoMpuFoJyzY4iCG/dq3FbQY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "tr+RLLb1bFpVoN1aPQvBqBqXEvE="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "OistHUoGnsDiAW87WIl4gAqjrIo="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "VspiPDlMSEVQXy/DFFzpo844N3A="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": "Node with id a already exists!",
+              "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": "Invalid name: ' '. Names must not be empty or contain control characters.",
+              "hash": "en2A19lAN2M2ZRpobdffSnxcTxE="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "uRjg3KBQGtP7MDd9gC/ug5uOWoE="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "eEmxvHAyiN7Jbac3fCBHly17MCw="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "NCufkc6tNVTAFLOUNJQCscDR2WU="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": null,
+              "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "+9b3fZ+fjPJRvVhNwKF1hgjf0Oc="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "81I7eHEq556vlmGAetvdjhm21SE="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "81I7eHEq556vlmGAetvdjhm21SE="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "TZk+RirLYyq3z0lSzwtqiP2RORs="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "LvD0IjW86ud14FSjA60J1aVyW1g="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "LvD0IjW86ud14FSjA60J1aVyW1g="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "KpSJfpbEzqi0WddX9lKXnTxF6qI="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "doXe1TgdVnaqw8x6uDAdzYXNBow="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": null,
+              "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+            },
+            {
+              "type": "UPDATE_FILE",
+              "error": "Invalid name: '\n'. Names must not be empty or contain control characters.",
+              "hash": "D73xIvUFkyL5rKwwFvgUiK1SgD8="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "7nidIlu/Z0EV1xwUqLMtsmfZwo4="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "SOXV3TXxQZ1fkDp2nLhrqkL6yC4="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": "Invalid name: ''. Names must not be empty or contain control characters.",
+              "hash": "Qd1Td9mo09Y8Dg5AsjvwonHqA/M="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": "Circular Reference Error: Attempting to move a node to its current parent folder",
+              "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": "Circular Reference Error: Cannot move a folder to one of its descendants",
+              "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": "Node with id gone not found",
+              "hash": "DkP0qmh9CSBglR6pb8qULVWCEo4="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "wQjiL7FZKKNQODAHsh7mvLtkAWU="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "IAoKAdIzxe8NEmkQfF6EgOf8918="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "IbzH2FezjYpg4ptAVoqnTPhzrWQ="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "kQUoW13lEz493uKJAr0QxRLW4fU="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "5eH4iUYUwHIkWQsMFPdibjKMb7c="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": null,
+              "hash": "kJxHPyB/a8kKgEduDbr+JWgzd3c="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": null,
+              "hash": "mX7pwxrXyBo0cunTlTHS5GAq+ug="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": null,
+              "hash": "mFNmJfgHcsUnoa3oomNP08oXQ1o="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": null,
+              "hash": "P1q+tWUk70bKnjT23O7Q8T20UIE="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": null,
+              "hash": "sqQNqKj5Kl4M48IpATGZd+8nmjY="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": null,
+              "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": "Node with id gone not found",
+              "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": "Node with id a already exists",
+              "hash": "eDIc/0ERBNWPwcuDxXev4mAboLs="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "O3p6fV8LIQNkGFdmxRMeu2mAEfo="
+            },
+            {
+              "type": "DELETE_NODE",
+              "error": null,
+              "hash": "jjBdcfvXCPD42KomCpsPquzDUtI="
+            },
+            {
+              "type": "DELETE_NODE",
+              "error": "Node with id a not found",
+              "hash": "jjBdcfvXCPD42KomCpsPquzDUtI="
+            },
+            {
+              "type": "DELETE_NODE",
+              "error": null,
+              "hash": "yLAiQnfPMJBse/eQM/Ns676GizI="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "6Glab42BEAMC72XBYDOK4xpY3hg="
+            },
+            {
+              "type": "DELETE_NODE",
+              "error": "Maximum call stack size exceeded",
+              "hash": "6Glab42BEAMC72XBYDOK4xpY3hg="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": null,
+              "hash": "wV9JTrAYpJzfEw1xYvZ0/LJG7Xo="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": "Maximum call stack size exceeded",
+              "hash": "wV9JTrAYpJzfEw1xYvZ0/LJG7Xo="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "HouJnLRPwzErTjX1aH4Ha64ZUm4="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "HpQ7fSDe0QoUitUk9BJGHp2CPAo="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "dzD/sbD8jKUD8jxMAMT0MJLtW74="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "tQGU9+G7nEUPCo1gszfgzB9AHkY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "wkDFtp8tdV6PWkBhfBSPlLGcZw4="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "yHU/kLJaumbMhE75cETNI7cm5GY="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "s7W1K06rTFUPkJd3z3aHbS9reXc="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": null,
+              "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": "Maximum call stack size exceeded",
+              "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+            },
+            {
+              "type": "DELETE_NODE",
+              "error": "Maximum call stack size exceeded",
+              "hash": "NfdqHYjlvJpH1Yo/NEhVxSREAQA="
+            },
+            {
+              "type": "UPDATE_NODE",
+              "error": null,
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "ADD_FOLDER",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "ADD_FILE",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"documentType\"\n    ],\n    \"message\": \"Invalid input: expected string, received array\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"parentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "DELETE_NODE",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "MOVE_NODE",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"srcFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received boolean\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetParentFolder\"\n    ],\n    \"message\": \"Invalid input: expected string, received object\"\n  }\n]",
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "COPY_NODE",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetId\"\n    ],\n    \"message\": \"Invalid input: expected string, received null\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetName\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]",
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "PAINT_NODE",
+              "error": null,
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "SET_DRIVE_NAME",
+              "error": null,
+              "hash": "Wph72eRjNpT9XF8oBbraCSCePvc="
+            },
+            {
+              "type": "SET_DRIVE_NAME",
+              "error": null,
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "SET_DRIVE_NAME",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "SET_DRIVE_ICON",
+              "error": null,
+              "hash": "ExClZLycH6hDAc9HGgQik5693kg="
+            },
+            {
+              "type": "SET_DRIVE_ICON",
+              "error": null,
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            },
+            {
+              "type": "SET_DRIVE_ICON",
+              "error": null,
+              "hash": "3fiUS9w+KYqKuam6Ta+mWj5/Zkk="
+            }
+          ],
+          "local": [
+            {
+              "type": "ADD_FOLDER",
+              "error": "(intermediate value)(intermediate value)(intermediate value) is not iterable",
+              "hash": "OihutisKoog21ID8Kzk19+BOOms="
+            },
+            {
+              "type": "SET_DRIVE_NAME",
+              "error": null,
+              "hash": "7hEFDwPbn68EMvEe3Vi7xYMAuPc="
+            },
+            {
+              "type": "SET_SHARING_TYPE",
+              "error": null,
+              "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+            },
+            {
+              "type": "SET_SHARING_TYPE",
+              "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"type\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]",
+              "hash": "HAugfZCXNYXDxUXX4acFXg/k3Oo="
+            },
+            {
+              "type": "SET_AVAILABLE_OFFLINE",
+              "error": null,
+              "hash": "iZbIpoGRY7wSkj6R7BxXdotuYgE="
+            },
+            {
+              "type": "ADD_LISTENER",
+              "error": null,
+              "hash": "QznQLZtrwsNJfvoLaJQ8F6kIRto="
+            },
+            {
+              "type": "ADD_LISTENER",
+              "error": null,
+              "hash": "mqe0d+7/pwvzoz8cUxdnBH0VM1w="
+            },
+            {
+              "type": "ADD_LISTENER",
+              "error": null,
+              "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+            },
+            {
+              "type": "ADD_LISTENER",
+              "error": "A listener with Id: l1 already exists",
+              "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+            },
+            {
+              "type": "ADD_LISTENER",
+              "error": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"block\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"Internal\",\n      \"MatrixConnect\",\n      \"PullResponder\",\n      \"RESTWebhook\",\n      \"SecureConnect\",\n      \"SwitchboardPush\"\n    ],\n    \"path\": [\n      \"listener\",\n      \"callInfo\",\n      \"transmitterType\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"Internal\\\"|\\\"MatrixConnect\\\"|\\\"PullResponder\\\"|\\\"RESTWebhook\\\"|\\\"SecureConnect\\\"|\\\"SwitchboardPush\\\"\"\n  },\n  {\n    \"expected\": \"array\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"filter\",\n      \"scope\"\n    ],\n    \"message\": \"Invalid input: expected array, received string\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"listener\",\n      \"system\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  }\n]",
+              "hash": "o/Gs3+if9ZN+Qx3RwjOEYBnPkAg="
+            },
+            {
+              "type": "ADD_TRIGGER",
+              "error": null,
+              "hash": "T8lppWfqa+uB54EZwhXP4HCRJQ4="
+            },
+            {
+              "type": "ADD_TRIGGER",
+              "error": null,
+              "hash": "18y0JeiRrG5mZm6gImYUeB4/vH4="
+            },
+            {
+              "type": "ADD_TRIGGER",
+              "error": null,
+              "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+            },
+            {
+              "type": "ADD_TRIGGER",
+              "error": "A trigger with Id: t1 already exists",
+              "hash": "n9mczfzl+FeYTLNTLYlX+/JgRBU="
+            },
+            {
+              "type": "REMOVE_LISTENER",
+              "error": null,
+              "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+            },
+            {
+              "type": "REMOVE_LISTENER",
+              "error": null,
+              "hash": "ZQUq1Io0vQj6O5Ca6nDp858J+U0="
+            },
+            {
+              "type": "REMOVE_TRIGGER",
+              "error": null,
+              "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+            },
+            {
+              "type": "REMOVE_TRIGGER",
+              "error": null,
+              "hash": "S5rHNrBrOCNgvXbWEgcrYLC2L+Q="
+            }
+          ]
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/document-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "", "nodes": [] },
+        "local": {
+          "triggers": [],
+          "listeners": [],
+          "sharingType": "private",
+          "availableOffline": false
+        }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "c", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "++gP+hw0S+M0YrqN9XPvftIYPuY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "z", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "zAnCEqE5tzJtKJByj0Kcv3WIoK4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "9", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "AdvrGOx729UfQqh5M6YDBXDJLSs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "j", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "MywWmGfZ15YPgyjPcT8zBd/Cgqc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "~", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "6j1cGjca7FV+06hR0wJjDo/nWsI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "n", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WfjzZwnsIg4S8Sa+iPM6hRXYJuQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "M", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "fawatvMrWJeL9Cts8wJPnJvUb2k="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "V", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "d4H6/vJVg+TX03wskla1l4H7PJA="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "X", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ufV09f7dYczr9zhm04zTnFzrsOo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "@", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "MMTLFhBj4+zGvmsion9qGejpnBo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "/", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "dqFLK3E21h0ISWetzPQHGaTkY4U="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "D", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "j9Nsn9iuQEr6jnpCksNxwfJVLmg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "AB", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "zMumtfUmrM5nz1QVBK4IJlyInNI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "W", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "PX2I0JCDpuhyScKe/ToSgOV4lno="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "folder-1", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "MIq46EM/l9d+hT86ZhSYFfcO7LM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "folder_1", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "k2chUAQCiCpSPwn6frTNNOk3kNQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "s", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "LDz7DAsLzxb35MdEcFkhoy+SWJc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "J", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "tu8m5e+ty2vob8ZAHgnqcZmNaso="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "o", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "JsEtS29bb17yKwAQD8KzlhaeF0A="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "P", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "bhFS+R3C9gPqx0fBVHjMzlWvGvk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "\tq", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "kjkl1PHCshR4wDn2LtESBvIjHX4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "abc", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "p5IZTE9oIXgFUcrAt1DQCjLxddg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "!", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ZTmYpE8q/5IwbHhXxsAEQwGFckg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "{", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "1TvWZeP0xZPkeb6H6p37oxprZKY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "h", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "KpEI3OHVPwpSBpJLVBCovzmOk70="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "&", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "2rTB+CZhm/CqrMKp+Wh+HPjtPUw="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "L", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Y8aIMal7QBqZseuBfgo1CGyxGxs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "4", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "U1kjaCNUv4H8NVMApZfJiiB8HDs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "Y", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "zbw2UktTgp+UC6hM804BJYvhRGc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "i", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "vx/HjSL//0IJNheHITaHpU08Xh8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "7", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "GggbOAOlmkZrRh+6ejFqb0+zFug="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "[", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "DfucyqsRQhJ08nqJU3fwqP9SwdQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "k", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "BRQtAL/Z+6x63iUvsEpaOiEMEkI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "g", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "CRTQqBnxkvvM9KbYxnab1pD8x+o="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a1", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "p4ECeSctVJC+mbGS73sA8HE3B7U="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "Z", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ci1Lg1H9s0HYc9Xy06mrZIAUthM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a-b", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Q7tEja1vY7QsyVJYGvirZEfXSsY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": ":", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "WIDohqHvPv1NiNRpK9z7OUbYJGE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "$", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "woSXbbQMuuvYv41scMeY0CacnIE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": ",", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Vb20iOehSvObFjjjDOW0nOTonxQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": ")", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "u+NFZ3/8D6VnT2/hUpv44hs/nEk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "v", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "i38Y94MO8EL714fHSRdZaQD9Jdo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "FFFFFFFF-0000-4000-8000-000000000001",
+              "name": "Docs"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ivX3ag8Gr2yPOYRGQSsn92AuoJE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "I", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "BqRVbClDEJ3UIHcIyY6YUN3CgoM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "x", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "YbL0qnXmW+wvq0anMfD9TsLf0cg="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "y", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Y6mB5MQjohK8wFpKMr94FMQpd+g="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "1", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "E58ERCGCfHoYYs7dPxseuKiMMpI="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "H", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "X2I2roGC0vrjzP105Nink4sO8aY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "=", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "7N5a5Z/t1hkqgn+JOrHPsWRXOjk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "U", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "5NQwC1aXZvWcQY/e6L/Qa45/yIU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "%", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "HGEGofPyUyvlQwMXIZ/8oJRyIKw="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "b1", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "5fZsKQWB7zZmFNNlZT+m+XSyhTo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "B1", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "xWUVOa58A6CLAgArN64vrHbAY+E="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "_", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "YTIHzycu2nAH6iL+enx+at/Lajo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "0", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "poL1dwtacX8exvUMKoG6LXTaB/A="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "p", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "j5JRgoaeyiNCOQrNqrZ6hlLa5uE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": ".", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "lJuodXLuCt97bzkHaFsfBoCs0dA="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "*", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "MF56eDOLI6ZPCPJIMPDT+MuioI4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a b", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "0LAp6rXTHVwnWx5UHZkFONTPekM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "^", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "caaZj5iG1VLUPNIA68iXpgkuSHY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "2", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "0QKcLbMJfKU+7PUZyHNlAGTcXfk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "e", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Lf0g3pY1/wMdOB83yz8ppPYLl3M="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "Folder-2", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "h83VY9Jtv+ADctN0ym/Hj8mz4uM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "T", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "foOCmwJs6xKzFjOgaxaCNDldH/Q="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "w", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "aI3+drZVIPT/a/1aRjYijWinhwE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "x7/HBa03rcKfE/BMR7MPo0BugVQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "u", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Y9dmFv6TQEARFeFp/HYq/PO4T0w="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "t", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "aNu0ZRDcnMG+AtwgbRk7sU3PAi4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": " ", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "8QSfcw/HrLmFbbTGzoiANmgKzmc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "ffffffff-0000-4000-8000-000000000000",
+              "name": "Docs"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "H3IIUASle5od4t6r2dx/HcU3ZxQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a2", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "fBqnhdc6LiW9Xifok/3K/O8gToc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "q", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "veNwb0iS7LbFNB53CfLopFwklgk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "aB", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "JigTiXP6XMM/zIRJacu3FTx7R4U="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "\\", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "CTdN8Jlk/HaDnHp8T8x/T8hk3as="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "l", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "kWu65k85mp7rXHcvbrtAcZImN6k="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "ab", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "uLXq4N1eXFsQ7LNLXT2zOs8bIGY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "?", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "NAXphAqJyteU6UJexyt1m7QHeQM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "`", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "44/hrhQZpHWo8TSjJNRQrTTkVA4="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "Q", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Omvv2k2eMVXmK3eEV5wuhnpFsBo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "K", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3Hr6F6rH7f68FBKzrBT9aHIULss="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "m", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "bcYYO8zm12OLGmyHYjuKpFwS0Xk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "q\u0001", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "+sYaUSTpddem0Wh17v4P/gVsEKo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "O", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "31ay4yFRpPrNDnzUST9xI/l3pyA="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "a10", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "R4a6C4Dy/5/ecPksYSO2CX2+7QQ="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "G", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "k0SI9adBM+lZE8XFugH0S2gA/zo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "5", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "YVCdlKqUx45F+Ke5rRwZQ0/WQkE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "8", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "8JBVz1nz5a13MNjKDT1yLuNixDk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "B", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Jc2FSEt22eqD/OO/Bm3Q2qbp0CE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "}", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "krNPfbvrZilhO3KYdkG1IWJVTjk="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "r", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "wecLYR3RaulYfkk1V/nUaM8FQyo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "#", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "NjFl0jVcSxngjyNmIO+382DL1EU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": ";", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "HvJwogCvGmmYfWfQlpqhMrTWD3c="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "A", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "/fj/+Hzx0pT3ZWMH5cOGv2xr45Q="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": {
+              "id": "00000000-0000-4000-8000-000000000000",
+              "name": "Docs"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "On6t1Kg2x7DRCoRSJ7opnm4BfqU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "6", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "R7WH2borXlHQW0yVWn6rLGn+8Qo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "C", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "XhbncMHFfGNLQDjxUJXMUulBMD0="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "N", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "PU0HenxLAmv2qH65rnBAglGviUM="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "d", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "XAwP0di+zDnVpEmxObaJ/Rf4688="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "b", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "4ZRC8ZEIt/U5+PvbeYi8jPZ0QOE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "<", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "4KWIE62BNmCjev0i06ZSlTieBhs="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "'", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "GOYQPzA+hcZ0YBaI+jjO/Y5cexc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "Ab", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "5JLb9ME9uVQpQjK87T/4H1S0eUc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "ab-", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "nr9iK5WkPR2DTaC8rSLY8fUgDm8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "E", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "/odUw3/P0Ri7+0Wf3bO6F11MfN0="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "f", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Ws52MQXOWj29MTJ5HoCA7PVASMU="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "S", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "uFwOJNltDP8T5N3yrbfNOEjzUfY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "\"", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "jRrJ8cRykVM1wzsGK+ilfWxnmos="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "(", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "QfpsjTAAnfB42YqGYilmu0zxMvw="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "+", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ywM8253EVQ2BDK/D4I03SxsfJu8="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "3", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "3Hkrm5ci9e3rM80i5Qx1T2ZsZUo="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "]", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "o1+I0T+v+jiSJmmMmUjEpDDmTyw="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "R", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "nhVOMBfiI13+gdXpLljER76BoFc="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "|", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "PZYZ4z6Sy1jMkOyZeb1Ank5QPEE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "-", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "n7HVDkK5VtM6nQMIkN4mA5iYqPE="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": "F", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "/wmhZI5beSS3PhP/cjSueqyLJiY="
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "global",
+            "type": "ADD_FOLDER",
+            "input": { "id": ">", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "XZi7V7txypLJpoRNqzcam5DuvFw="
+      }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "icon": null,
+          "name": "",
+          "nodes": [
+            {
+              "id": "\tq",
+              "kind": "folder",
+              "name": "Docs (copy) 20",
+              "parentFolder": null
+            },
+            {
+              "id": " ",
+              "kind": "folder",
+              "name": "Docs (copy) 68",
+              "parentFolder": null
+            },
+            {
+              "id": "_",
+              "kind": "folder",
+              "name": "Docs (copy) 53",
+              "parentFolder": null
+            },
+            {
+              "id": "-",
+              "kind": "folder",
+              "name": "Docs (copy) 113",
+              "parentFolder": null
+            },
+            {
+              "id": ",",
+              "kind": "folder",
+              "name": "Docs (copy) 39",
+              "parentFolder": null
+            },
+            {
+              "id": ";",
+              "kind": "folder",
+              "name": "Docs (copy) 91",
+              "parentFolder": null
+            },
+            {
+              "id": ":",
+              "kind": "folder",
+              "name": "Docs (copy) 37",
+              "parentFolder": null
+            },
+            {
+              "id": "!",
+              "kind": "folder",
+              "name": "Docs (copy) 22",
+              "parentFolder": null
+            },
+            {
+              "id": "?",
+              "kind": "folder",
+              "name": "Docs (copy) 76",
+              "parentFolder": null
+            },
+            {
+              "id": ".",
+              "kind": "folder",
+              "name": "Docs (copy) 56",
+              "parentFolder": null
+            },
+            {
+              "id": "'",
+              "kind": "folder",
+              "name": "Docs (copy) 100",
+              "parentFolder": null
+            },
+            {
+              "id": "\"",
+              "kind": "folder",
+              "name": "Docs (copy) 106",
+              "parentFolder": null
+            },
+            {
+              "id": "(",
+              "kind": "folder",
+              "name": "Docs (copy) 107",
+              "parentFolder": null
+            },
+            {
+              "id": ")",
+              "kind": "folder",
+              "name": "Docs (copy) 40",
+              "parentFolder": null
+            },
+            {
+              "id": "[",
+              "kind": "folder",
+              "name": "Docs (copy) 31",
+              "parentFolder": null
+            },
+            {
+              "id": "]",
+              "kind": "folder",
+              "name": "Docs (copy) 110",
+              "parentFolder": null
+            },
+            {
+              "id": "{",
+              "kind": "folder",
+              "name": "Docs (copy) 23",
+              "parentFolder": null
+            },
+            {
+              "id": "}",
+              "kind": "folder",
+              "name": "Docs (copy) 88",
+              "parentFolder": null
+            },
+            {
+              "id": "@",
+              "kind": "folder",
+              "name": "Docs (copy) 9",
+              "parentFolder": null
+            },
+            {
+              "id": "*",
+              "kind": "folder",
+              "name": "Docs (copy) 57",
+              "parentFolder": null
+            },
+            {
+              "id": "/",
+              "kind": "folder",
+              "name": "Docs (copy) 10",
+              "parentFolder": null
+            },
+            {
+              "id": "\\",
+              "kind": "folder",
+              "name": "Docs (copy) 73",
+              "parentFolder": null
+            },
+            {
+              "id": "&",
+              "kind": "folder",
+              "name": "Docs (copy) 25",
+              "parentFolder": null
+            },
+            {
+              "id": "#",
+              "kind": "folder",
+              "name": "Docs (copy) 90",
+              "parentFolder": null
+            },
+            {
+              "id": "%",
+              "kind": "folder",
+              "name": "Docs (copy) 50",
+              "parentFolder": null
+            },
+            {
+              "id": "`",
+              "kind": "folder",
+              "name": "Docs (copy) 77",
+              "parentFolder": null
+            },
+            {
+              "id": "^",
+              "kind": "folder",
+              "name": "Docs (copy) 59",
+              "parentFolder": null
+            },
+            {
+              "id": "+",
+              "kind": "folder",
+              "name": "Docs (copy) 108",
+              "parentFolder": null
+            },
+            {
+              "id": "<",
+              "kind": "folder",
+              "name": "Docs (copy) 99",
+              "parentFolder": null
+            },
+            {
+              "id": "=",
+              "kind": "folder",
+              "name": "Docs (copy) 48",
+              "parentFolder": null
+            },
+            {
+              "id": ">",
+              "kind": "folder",
+              "name": "Docs (copy) 115",
+              "parentFolder": null
+            },
+            {
+              "id": "|",
+              "kind": "folder",
+              "name": "Docs (copy) 112",
+              "parentFolder": null
+            },
+            {
+              "id": "~",
+              "kind": "folder",
+              "name": "Docs (copy) 4",
+              "parentFolder": null
+            },
+            {
+              "id": "$",
+              "kind": "folder",
+              "name": "Docs (copy) 38",
+              "parentFolder": null
+            },
+            {
+              "id": "0",
+              "kind": "folder",
+              "name": "Docs (copy) 54",
+              "parentFolder": null
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000000",
+              "kind": "folder",
+              "name": "Docs (copy) 93",
+              "parentFolder": null
+            },
+            {
+              "id": "1",
+              "kind": "folder",
+              "name": "Docs (copy) 46",
+              "parentFolder": null
+            },
+            {
+              "id": "2",
+              "kind": "folder",
+              "name": "Docs (copy) 60",
+              "parentFolder": null
+            },
+            {
+              "id": "3",
+              "kind": "folder",
+              "name": "Docs (copy) 109",
+              "parentFolder": null
+            },
+            {
+              "id": "4",
+              "kind": "folder",
+              "name": "Docs (copy) 27",
+              "parentFolder": null
+            },
+            {
+              "id": "5",
+              "kind": "folder",
+              "name": "Docs (copy) 85",
+              "parentFolder": null
+            },
+            {
+              "id": "6",
+              "kind": "folder",
+              "name": "Docs (copy) 94",
+              "parentFolder": null
+            },
+            {
+              "id": "7",
+              "kind": "folder",
+              "name": "Docs (copy) 30",
+              "parentFolder": null
+            },
+            {
+              "id": "8",
+              "kind": "folder",
+              "name": "Docs (copy) 86",
+              "parentFolder": null
+            },
+            {
+              "id": "9",
+              "kind": "folder",
+              "name": "Docs (copy) 2",
+              "parentFolder": null
+            },
+            {
+              "id": "a",
+              "kind": "folder",
+              "name": "Docs (copy) 65",
+              "parentFolder": null
+            },
+            {
+              "id": "A",
+              "kind": "folder",
+              "name": "Docs (copy) 92",
+              "parentFolder": null
+            },
+            {
+              "id": "a b",
+              "kind": "folder",
+              "name": "Docs (copy) 58",
+              "parentFolder": null
+            },
+            {
+              "id": "a-b",
+              "kind": "folder",
+              "name": "Docs (copy) 36",
+              "parentFolder": null
+            },
+            {
+              "id": "a1",
+              "kind": "folder",
+              "name": "Docs (copy) 34",
+              "parentFolder": null
+            },
+            {
+              "id": "a10",
+              "kind": "folder",
+              "name": "Docs (copy) 83",
+              "parentFolder": null
+            },
+            {
+              "id": "a2",
+              "kind": "folder",
+              "name": "Docs (copy) 70",
+              "parentFolder": null
+            },
+            {
+              "id": "ab",
+              "kind": "folder",
+              "name": "Docs (copy) 75",
+              "parentFolder": null
+            },
+            {
+              "id": "aB",
+              "kind": "folder",
+              "name": "Docs (copy) 72",
+              "parentFolder": null
+            },
+            {
+              "id": "Ab",
+              "kind": "folder",
+              "name": "Docs (copy) 101",
+              "parentFolder": null
+            },
+            {
+              "id": "AB",
+              "kind": "folder",
+              "name": "Docs (copy) 12",
+              "parentFolder": null
+            },
+            {
+              "id": "ab-",
+              "kind": "folder",
+              "name": "Docs (copy) 102",
+              "parentFolder": null
+            },
+            {
+              "id": "abc",
+              "kind": "folder",
+              "name": "Docs (copy) 21",
+              "parentFolder": null
+            },
+            {
+              "id": "b",
+              "kind": "folder",
+              "name": "Docs (copy) 98",
+              "parentFolder": null
+            },
+            {
+              "id": "B",
+              "kind": "folder",
+              "name": "Docs (copy) 87",
+              "parentFolder": null
+            },
+            {
+              "id": "b1",
+              "kind": "folder",
+              "name": "Docs (copy) 51",
+              "parentFolder": null
+            },
+            {
+              "id": "B1",
+              "kind": "folder",
+              "name": "Docs (copy) 52",
+              "parentFolder": null
+            },
+            {
+              "id": "c",
+              "kind": "folder",
+              "name": "Docs",
+              "parentFolder": null
+            },
+            {
+              "id": "C",
+              "kind": "folder",
+              "name": "Docs (copy) 95",
+              "parentFolder": null
+            },
+            {
+              "id": "d",
+              "kind": "folder",
+              "name": "Docs (copy) 97",
+              "parentFolder": null
+            },
+            {
+              "id": "D",
+              "kind": "folder",
+              "name": "Docs (copy) 11",
+              "parentFolder": null
+            },
+            {
+              "id": "e",
+              "kind": "folder",
+              "name": "Docs (copy) 61",
+              "parentFolder": null
+            },
+            {
+              "id": "E",
+              "kind": "folder",
+              "name": "Docs (copy) 103",
+              "parentFolder": null
+            },
+            {
+              "id": "f",
+              "kind": "folder",
+              "name": "Docs (copy) 104",
+              "parentFolder": null
+            },
+            {
+              "id": "F",
+              "kind": "folder",
+              "name": "Docs (copy) 114",
+              "parentFolder": null
+            },
+            {
+              "id": "ffffffff-0000-4000-8000-000000000000",
+              "kind": "folder",
+              "name": "Docs (copy) 69",
+              "parentFolder": null
+            },
+            {
+              "id": "FFFFFFFF-0000-4000-8000-000000000001",
+              "kind": "folder",
+              "name": "Docs (copy) 42",
+              "parentFolder": null
+            },
+            {
+              "id": "folder_1",
+              "kind": "folder",
+              "name": "Docs (copy) 15",
+              "parentFolder": null
+            },
+            {
+              "id": "folder-1",
+              "kind": "folder",
+              "name": "Docs (copy) 14",
+              "parentFolder": null
+            },
+            {
+              "id": "Folder-2",
+              "kind": "folder",
+              "name": "Docs (copy) 62",
+              "parentFolder": null
+            },
+            {
+              "id": "g",
+              "kind": "folder",
+              "name": "Docs (copy) 33",
+              "parentFolder": null
+            },
+            {
+              "id": "G",
+              "kind": "folder",
+              "name": "Docs (copy) 84",
+              "parentFolder": null
+            },
+            {
+              "id": "h",
+              "kind": "folder",
+              "name": "Docs (copy) 24",
+              "parentFolder": null
+            },
+            {
+              "id": "H",
+              "kind": "folder",
+              "name": "Docs (copy) 47",
+              "parentFolder": null
+            },
+            {
+              "id": "i",
+              "kind": "folder",
+              "name": "Docs (copy) 29",
+              "parentFolder": null
+            },
+            {
+              "id": "I",
+              "kind": "folder",
+              "name": "Docs (copy) 43",
+              "parentFolder": null
+            },
+            {
+              "id": "j",
+              "kind": "folder",
+              "name": "Docs (copy) 3",
+              "parentFolder": null
+            },
+            {
+              "id": "J",
+              "kind": "folder",
+              "name": "Docs (copy) 17",
+              "parentFolder": null
+            },
+            {
+              "id": "k",
+              "kind": "folder",
+              "name": "Docs (copy) 32",
+              "parentFolder": null
+            },
+            {
+              "id": "K",
+              "kind": "folder",
+              "name": "Docs (copy) 79",
+              "parentFolder": null
+            },
+            {
+              "id": "l",
+              "kind": "folder",
+              "name": "Docs (copy) 74",
+              "parentFolder": null
+            },
+            {
+              "id": "L",
+              "kind": "folder",
+              "name": "Docs (copy) 26",
+              "parentFolder": null
+            },
+            {
+              "id": "m",
+              "kind": "folder",
+              "name": "Docs (copy) 80",
+              "parentFolder": null
+            },
+            {
+              "id": "M",
+              "kind": "folder",
+              "name": "Docs (copy) 6",
+              "parentFolder": null
+            },
+            {
+              "id": "n",
+              "kind": "folder",
+              "name": "Docs (copy) 5",
+              "parentFolder": null
+            },
+            {
+              "id": "N",
+              "kind": "folder",
+              "name": "Docs (copy) 96",
+              "parentFolder": null
+            },
+            {
+              "id": "o",
+              "kind": "folder",
+              "name": "Docs (copy) 18",
+              "parentFolder": null
+            },
+            {
+              "id": "O",
+              "kind": "folder",
+              "name": "Docs (copy) 82",
+              "parentFolder": null
+            },
+            {
+              "id": "p",
+              "kind": "folder",
+              "name": "Docs (copy) 55",
+              "parentFolder": null
+            },
+            {
+              "id": "P",
+              "kind": "folder",
+              "name": "Docs (copy) 19",
+              "parentFolder": null
+            },
+            {
+              "id": "q",
+              "kind": "folder",
+              "name": "Docs (copy) 71",
+              "parentFolder": null
+            },
+            {
+              "id": "q\u0001",
+              "kind": "folder",
+              "name": "Docs (copy) 81",
+              "parentFolder": null
+            },
+            {
+              "id": "Q",
+              "kind": "folder",
+              "name": "Docs (copy) 78",
+              "parentFolder": null
+            },
+            {
+              "id": "r",
+              "kind": "folder",
+              "name": "Docs (copy) 89",
+              "parentFolder": null
+            },
+            {
+              "id": "R",
+              "kind": "folder",
+              "name": "Docs (copy) 111",
+              "parentFolder": null
+            },
+            {
+              "id": "s",
+              "kind": "folder",
+              "name": "Docs (copy) 16",
+              "parentFolder": null
+            },
+            {
+              "id": "S",
+              "kind": "folder",
+              "name": "Docs (copy) 105",
+              "parentFolder": null
+            },
+            {
+              "id": "t",
+              "kind": "folder",
+              "name": "Docs (copy) 67",
+              "parentFolder": null
+            },
+            {
+              "id": "T",
+              "kind": "folder",
+              "name": "Docs (copy) 63",
+              "parentFolder": null
+            },
+            {
+              "id": "u",
+              "kind": "folder",
+              "name": "Docs (copy) 66",
+              "parentFolder": null
+            },
+            {
+              "id": "U",
+              "kind": "folder",
+              "name": "Docs (copy) 49",
+              "parentFolder": null
+            },
+            {
+              "id": "v",
+              "kind": "folder",
+              "name": "Docs (copy) 41",
+              "parentFolder": null
+            },
+            {
+              "id": "V",
+              "kind": "folder",
+              "name": "Docs (copy) 7",
+              "parentFolder": null
+            },
+            {
+              "id": "w",
+              "kind": "folder",
+              "name": "Docs (copy) 64",
+              "parentFolder": null
+            },
+            {
+              "id": "W",
+              "kind": "folder",
+              "name": "Docs (copy) 13",
+              "parentFolder": null
+            },
+            {
+              "id": "x",
+              "kind": "folder",
+              "name": "Docs (copy) 44",
+              "parentFolder": null
+            },
+            {
+              "id": "X",
+              "kind": "folder",
+              "name": "Docs (copy) 8",
+              "parentFolder": null
+            },
+            {
+              "id": "y",
+              "kind": "folder",
+              "name": "Docs (copy) 45",
+              "parentFolder": null
+            },
+            {
+              "id": "Y",
+              "kind": "folder",
+              "name": "Docs (copy) 28",
+              "parentFolder": null
+            },
+            {
+              "id": "z",
+              "kind": "folder",
+              "name": "Docs (copy) 1",
+              "parentFolder": null
+            },
+            {
+              "id": "Z",
+              "kind": "folder",
+              "name": "Docs (copy) 35",
+              "parentFolder": null
+            }
+          ]
+        },
+        "local": {
+          "triggers": [],
+          "listeners": [],
+          "sharingType": "private",
+          "availableOffline": false
+        }
+      }
+    }
+  ]
+}

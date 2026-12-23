@@ -1,0 +1,218 @@
+{
+  "kind": "powerhouse.document-model",
+  "formatVersion": 1,
+  "compatibility": {
+    "identity": "derived-v1",
+    "scalarCoercion": "catalog-v1",
+    "serialization": "canonical-v1"
+  },
+  "model": {
+    "documentType": "lab/form",
+    "graphQLName": "Form",
+    "name": "Form",
+    "description": "Input defaults",
+    "extension": "form",
+    "author": { "name": "Powerhouse Rust Lab", "website": null }
+  },
+  "specifications": [
+    {
+      "version": 1,
+      "scalars": [],
+      "graphQLCompatibility": null,
+      "types": [
+        {
+          "kind": "object",
+          "name": "FormState",
+          "description": null,
+          "fields": [
+            {
+              "key": "tags",
+              "name": "tags",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": true,
+                "item": { "kind": "scalar", "name": "String", "required": true }
+              }
+            },
+            {
+              "key": "days",
+              "name": "days",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "Int", "required": false }
+            },
+            {
+              "key": "priorities",
+              "name": "priorities",
+              "description": null,
+              "deprecated": null,
+              "type": {
+                "kind": "list",
+                "required": false,
+                "item": {
+                  "kind": "named",
+                  "name": "FormPriority",
+                  "required": true
+                }
+              }
+            },
+            {
+              "key": "note",
+              "name": "note",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "String", "required": false }
+            }
+          ]
+        },
+        {
+          "kind": "enum",
+          "name": "FormPriority",
+          "description": null,
+          "values": [
+            { "name": "LOW", "description": null, "deprecated": null },
+            { "name": "HIGH", "description": null, "deprecated": null }
+          ]
+        },
+        {
+          "kind": "input",
+          "name": "FormWindowInput",
+          "description": null,
+          "unknownKeys": "preserve",
+          "fields": [
+            {
+              "key": "label",
+              "name": "label",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "String", "required": false }
+            },
+            {
+              "key": "days",
+              "name": "days",
+              "description": null,
+              "deprecated": null,
+              "type": { "kind": "scalar", "name": "Int", "required": true },
+              "defaultValue": 7
+            }
+          ]
+        }
+      ],
+      "state": {
+        "global": {
+          "root": { "kind": "named", "name": "FormState", "required": true },
+          "initialValue": {
+            "tags": [],
+            "days": 0,
+            "priorities": [],
+            "note": ""
+          },
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": {
+            "schema": "type FormState {\n  tags: [String!]!\n  days: Int\n  priorities: [FormPriority!]\n  note: String\n}\n\nenum FormPriority {\n  LOW\n  HIGH\n}\n",
+            "initialValue": "{\"tags\":[],\"days\":0,\"priorities\":[],\"note\":\"\"}",
+            "examples": []
+          }
+        },
+        "local": {
+          "root": null,
+          "initialValue": {},
+          "examples": [],
+          "unknownKeys": "preserve",
+          "materialized": { "schema": "", "initialValue": "{}", "examples": [] }
+        }
+      },
+      "modules": [
+        {
+          "id": "7f01c49c-871d-5663-9c65-0e87829aad3b",
+          "key": "operations",
+          "name": "operations",
+          "description": null,
+          "operations": [
+            {
+              "id": "4cf32725-9471-50b4-8d8b-860495f62bd9",
+              "key": "fill",
+              "name": "FILL",
+              "description": null,
+              "actionType": "FILL",
+              "creatorKey": "fill",
+              "scope": "global",
+              "input": {
+                "kind": "input",
+                "name": "FillInput",
+                "description": null,
+                "unknownKeys": "preserve",
+                "fields": [
+                  {
+                    "key": "tags",
+                    "name": "tags",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "list",
+                      "required": true,
+                      "item": {
+                        "kind": "scalar",
+                        "name": "String",
+                        "required": true
+                      }
+                    },
+                    "defaultValue": ["new", "open"]
+                  },
+                  {
+                    "key": "window",
+                    "name": "window",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "named",
+                      "name": "FormWindowInput",
+                      "required": true
+                    },
+                    "defaultValue": { "label": "short", "days": 3 }
+                  },
+                  {
+                    "key": "priorities",
+                    "name": "priorities",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "list",
+                      "required": false,
+                      "item": {
+                        "kind": "named",
+                        "name": "FormPriority",
+                        "required": true
+                      }
+                    },
+                    "defaultValue": ["HIGH"]
+                  },
+                  {
+                    "key": "note",
+                    "name": "note",
+                    "description": null,
+                    "deprecated": null,
+                    "type": {
+                      "kind": "scalar",
+                      "name": "String",
+                      "required": false
+                    },
+                    "defaultValue": "none"
+                  }
+                ]
+              },
+              "errors": [],
+              "examples": [],
+              "template": null,
+              "reducer": null
+            }
+          ]
+        }
+      ],
+      "changeLog": []
+    }
+  ]
+}

@@ -23,6 +23,7 @@ const source = entries.length
   : [
       await import("./sprint.ts"),
       await import("./reference-ledger.ts"),
+      await import("./form.ts"),
       await import("../crates/ph-model-js/tests/fixtures/family.ts"),
     ];
 const models = await host.open({

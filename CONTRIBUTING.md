@@ -67,7 +67,7 @@ Change `channel` in `rust-toolchain.toml` in its own pull request, and fix the n
 
 ## Prepare a release
 
-Users [install from the Git repository](docs/install.md). Nothing else is published, and no workflow publishes. To prepare a version:
+Users [install from the Git repository](docs/install.md). Nothing else is published, and no workflow publishes. A maintainer can start the [workflow of the contract kit](contracts/README.md#publish-the-kit), which adds the archive to a draft release. To prepare a version:
 
 1. Start the nightly workflow on the release commit. Every job must pass.
 2. Run the [release rehearsals](docs/qualification.md#release-rehearsals) for each platform.

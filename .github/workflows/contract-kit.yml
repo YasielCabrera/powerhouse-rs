@@ -1,0 +1,102 @@
+name: Contract kit
+
+# Builds the archive of the contract kit on three systems, which must give the
+# same bytes. It starts only by hand. With `attach`, it also adds the files to
+# a draft release. It never publishes: only a person can publish the draft.
+on:
+  workflow_dispatch:
+    inputs:
+      attach:
+        description: Add the files to a draft release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-kit
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build on ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-26.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run contracts:pack -- --output kit
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kit-${{ matrix.runner }}
+          path: kit
+          if-no-files-found: error
+
+  compare:
+    name: The same bytes on every system
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kit-*
+      - run: |
+          diff -r kit-ubuntu-26.04 kit-macos-26
+          diff -r kit-ubuntu-26.04 kit-windows-2025
+          cat kit-ubuntu-26.04/*.sha256
+
+  attach:
+    name: Add the files to a draft release
+    if: inputs.attach
+    needs: compare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Start the workflow on main to add files to a release"
+          exit 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-ubuntu-26.04
+          path: kit
+      - run: |
+          archive="$(basename kit/*.zip .zip)"
+          version="${archive#powerhouse-contracts-}"
+          tag="contracts-v$version"
+          notes="Built from commit $GITHUB_SHA. KIT.md in the archive says how to check and use it."
+          # Several drafts can have one tag. A published release always wins.
+          draft="$(gh release list --limit 1000 --json tagName,isDraft \
+            --jq "[.[] | select(.tagName == \"$tag\") | .isDraft]
+              | if length == 0 then \"none\" else all end")"
+          case "$draft" in
+            true) ;;
+            false)
+              echo "::error::$tag is published, and a published kit does not change"
+              exit 1
+              ;;
+            none)
+              gh release create "$tag" --draft --prerelease --latest=false \
+                --target "$GITHUB_SHA" --title "Compatibility kit $version" \
+                --notes "$notes"
+              ;;
+          esac
+          # A draft keeps the commit of its first build, so set it each time.
+          gh release edit "$tag" --draft --target "$GITHUB_SHA" --notes "$notes"
+          gh release upload "$tag" kit/* --clobber
