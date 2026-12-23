@@ -286,6 +286,97 @@ function check(title, inputs, queries) {
   check("a cleared source with its paths", cleared(true), [PATHS, both]);
 }
 
+// The other differences that docs/qualification.md lists.
+{
+  const until = (end, dimensions) =>
+    series({
+      end,
+      granularity: "monthly",
+      metrics: ["Budget"],
+      dimensions: dimensions ?? [{ name: "team", select: "dev", lod: 2 }],
+    });
+  const web = { team: "dev/web" };
+  check(
+    "no start, and the first stored row is not the earliest",
+    [row("2024-02-01", 2, web), row("2024-01-10", 1, web)],
+    [
+      differs(
+        until("2024-03-01"),
+        ["2024/01: dev/web 1 of 1", "2024/02: dev/web 2 of 3"],
+        ["2024/02: dev/web 2 of 3"],
+      ),
+    ],
+  );
+  check(
+    "no start, and a value that is spread over a year",
+    [
+      row("2024-01-01", 366, web, {
+        end: date("2025-01-01"),
+        fn: "DssVest",
+        params: { cliff: "2024-01-01" },
+      }),
+    ],
+    [
+      differs(
+        until("2024-03-01"),
+        ["2024/01: dev/web 31 of 31", "2024/02: dev/web 29 of 60"],
+        [
+          "2024/01: dev/web 31 of 31",
+          "2024/02: dev/web 29 of 60",
+          "2024/03: dev/web 31 of 91",
+          "2024/04: dev/web 30 of 121",
+          "2024/05: dev/web 31 of 152",
+          "2024/06: dev/web 30 of 182",
+          "2024/07: dev/web 31 of 213",
+          "2024/08: dev/web 31 of 244",
+          "2024/09: dev/web 30 of 274",
+          "2024/10: dev/web 31 of 305",
+          "2024/11: dev/web 30 of 335",
+          "2024/12: dev/web 31 of 366",
+        ],
+      ),
+    ],
+  );
+  const teams = [
+    row("2024-01-01", 1, web),
+    row("2024-01-01", 2, { team: "dev/mobile" }),
+    row("2024-01-01", 4, { team: "dev/api" }),
+  ];
+  const select = (select) =>
+    until("2024-02-01", [{ name: "team", select, lod: 2 }]);
+  check("patterns in a dimension filter", teams, [
+    differs(
+      select("dev/*"),
+      ["2024/01: dev/api 4 of 4, dev/mobile 2 of 2, dev/web 1 of 1"],
+      [],
+    ),
+    differs(
+      select("dev/web,mobile"),
+      ["2024/01: dev/mobile 2 of 2, dev/web 1 of 1"],
+      [],
+    ),
+  ]);
+  const labeled = (dimensions, path_, label) =>
+    row("2024-01-01", 1, dimensions, {
+      dimensionMetadata: { path: path(path_), label },
+    });
+  const both = { ...web, area: "north" };
+  check(
+    "two dimensions with labels",
+    [labeled(both, "dev/web", "Web"), labeled(both, "north", "North")],
+    [
+      differs(
+        until("2024-02-01", [
+          { name: "team", select: "dev", lod: 2 },
+          { name: "area", select: "north", lod: 1 },
+        ]),
+        ["2024/01: dev/web=Web+north=North 2 of 2"],
+        ["2024/01: dev/web=North+north=North 2 of 2"],
+      ),
+    ],
+  );
+}
+
 const schema = buildSchema("scalar DateTime type Query " + typedefs);
 for (const [type, fields] of Object.entries(AnalyticsResolvers))
   for (const [name, resolve] of Object.entries(fields))
