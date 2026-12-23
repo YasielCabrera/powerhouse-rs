@@ -146,7 +146,7 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
         fs::write(src.join(name), name)?;
     }
     let manifest = serde_json::json!({"format":"ph-connect-shell","license":"AGPL-3.0-only",
-        "schemaVersion":1,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
+        "schemaVersion":2,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
     fs::write(src.join("ph-shell.json"), manifest.to_string())?;
     let record = Shell::pack(&src, &target)?;
     let batch = Shell::open(&target, Some(&record.sha256))?;
@@ -172,9 +172,15 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
         assert!(!invalid.exists());
         fs::remove_file(src.join(name))?;
     }
-    let mut wrong = manifest;
-    wrong["rpc"] = 3.into();
-    fs::write(src.join("ph-shell.json"), wrong.to_string())?;
-    assert!(Shell::pack(&src, &invalid).is_err());
+    for (key, value, reason) in [
+        ("rpc", 3, "unsupported Connect shell"),
+        ("schemaVersion", 1, "Build it again"),
+    ] {
+        let mut wrong = manifest.clone();
+        wrong[key] = value.into();
+        fs::write(src.join("ph-shell.json"), wrong.to_string())?;
+        let error = Shell::pack(&src, &invalid).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
     Ok(())
 }

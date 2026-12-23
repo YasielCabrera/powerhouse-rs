@@ -968,6 +968,12 @@ export class Connection {
       if (k !== "admin" || msg.method !== "info") this.host.authorize();
       if (k === "admin") return this.host.admin(msg.method);
       if (k === "register-packages" || k === "unregister-packages") {
+        // Code from an address would bypass the approved catalog.
+        if (msg.sources?.length)
+          throw Error(
+            "PackagesFixedAtBuildTime: the packages of this site are fixed when it is built, so it cannot load " +
+              msg.sources.map((source) => source?.name).join(", "),
+          );
         const names = new Set(this.host.names);
         for (const item of msg.specs ?? []) names.add(item);
         for (const item of msg.names ?? []) names.delete(item);

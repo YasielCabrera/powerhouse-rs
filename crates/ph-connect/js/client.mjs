@@ -13,6 +13,27 @@ import { resolve, join } from "node:path";
 import { createRequire } from "node:module";
 import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
+// The packages of a site are fixed when it is built. Connect's read-only list
+// of packages replaces the screen that installs them.
+const fixedPackages = {
+  "settings-tabs.ts": [
+    [
+      '"package-manager": tab({',
+      '"package-manager": tab({\n    enabled: () => false,',
+    ],
+  ],
+  "ui.tsx": [
+    ['"/_app/settings/packages": { staticData: { settings: undefined } },', ""],
+  ],
+  "editors/editors.tsx": [
+    ['settings: "package-manager"', 'settings: "packages"'],
+    ["Open package manager", "Show packages"],
+  ],
+  "modals/DocumentVersionUnsupportedModal.tsx": [
+    ['settings: "package-manager"', 'settings: "packages"'],
+    ["Open package manager", "Show packages"],
+  ],
+};
 // All generated assets go into the chosen output directory. The TypeScript
 // checkout supplies the official shell, styles and generic drive explorer.
 export async function buildClient({
@@ -35,6 +56,7 @@ export async function buildClient({
   // macOS temporary directories for shell archives.
   const app = realpathSync(shell ?? resolve(root, "apps/connect"));
   let boundFiles = false;
+  const unpatched = new Set(shell ? [] : Object.keys(fixedPackages));
   mkdirSync(out, { recursive: true });
   const entry = join(app, shell ? "connect.js" : "main.tsx");
   const version = JSON.parse(
@@ -122,6 +144,23 @@ export async function buildClient({
       {
         name: "code-first-project",
         setup(b) {
+          for (const name of [...unpatched]) {
+            const path = join(app, "src/generic", name);
+            const filter = RegExp(
+              "[/\\\\]" + name.replaceAll("/", "[/\\\\]") + "$",
+            );
+            b.onLoad({ filter, namespace: "file" }, (args) => {
+              if (args.path !== path) return;
+              let contents = readFileSync(path, "utf8");
+              for (const [from, to] of fixedPackages[name]) {
+                if (contents.split(from).length !== 2)
+                  throw Error("Unknown package controls in " + path);
+                contents = contents.replace(from, to);
+              }
+              unpatched.delete(name);
+              return { contents, loader: name.endsWith("x") ? "tsx" : "ts" };
+            });
+          }
           if (localAttachments) {
             // The stock Connect store installs its HTTP adapter after the
             // worker handshake. Route that same setter to the active worker
@@ -347,6 +386,8 @@ export async function buildClient({
     );
   if (process.env.PH_DEBUG_BROWSER)
     console.log("Optional imports", [...new Set(imports.map((i) => i.path))]);
+  if (unpatched.size)
+    throw Error("Missing package controls " + [...unpatched].join(", "));
   if (localAttachments && !boundFiles)
     throw Error(
       "Unable to bind the Connect file service to the selected worker",

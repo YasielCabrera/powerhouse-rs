@@ -34,7 +34,7 @@ ph-rs connect shell --source "$PH_TS_SOURCE" -o target/connect-shell.zip
 ph-rs connect inspect target/connect-shell.zip --shell
 ```
 
-The shell contains `licenses.json`, a list of the npm packages that it bundles. A shell from an earlier version does not have this file and must be built again. `ph-rs connect build` adds the packages of your project and writes `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt` into the site ZIP. [License notices](desktop.md#license-notices) describes the list. `ph-rs connect pack` packs your own files. It warns when the list is missing.
+The shell contains `licenses.json`, a list of the npm packages that it bundles. A shell of an earlier release does not work with this one. `ph-rs connect build` then asks you to build the shell again. `ph-rs connect build` adds the packages of your project and writes `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt` into the site ZIP. [License notices](desktop.md#license-notices) describes the list. `ph-rs connect pack` packs your own files. It warns when the list is missing.
 
 Give developers the shell and its SHA-256 through an authenticated release channel. A developer with the Rust SDK, its npm dependencies and the Wasm tools can then run the following commands. Set `PH_CONNECT_SHELL_SHA256` to the approved digest from the release channel.
 
@@ -94,6 +94,14 @@ In `worker.mjs` return `attachmentReplication: "auto"` for both directions, `"do
 For a trusted external project run `ph-rs package import PROJECT OUTPUT --discover --connect`. Build the destination with `ph-rs --package OUTPUT/powerhouse.json connect build APP -o site.zip`. Repeat `--package` for dependencies. Use a project with different model IDs from the added packages. Repeat `--wasm FILE` for additional Rust model families. See the [package guide](packages.md) for selecting exports and locking dependencies.
 
 The browser receives selected model and editor builds. Server-only resolvers, Node environments, credentials and database paths stay out of the public package. Anything in an approved browser module is public. Review transitive imports. The CLI inspects the modules at build time, checks family pins and writes `powerhouse.models.json`. Switchboard checks shared versions at startup and during package replacement. A server may host a site with a client-only model. To synchronize that model, register it on both peers and run its behavior cases.
+
+### The packages of a site are fixed
+
+A site contains only the packages of its build, so its ZIP and digest describe all the code that it runs. Nobody can add a package from a registry later, and Connect does not offer it. **Settings > Packages** shows a read-only list of the packages, document models and editors in place of the TypeScript package manager. To change a package, build and deploy the site again.
+
+- `ph-rs connect build` stops when `packages` in `powerhouse.config.json` names a package that is not in the build. Add it with `--package`, or remove it from the list.
+- The build leaves out `packageRegistryUrl`, because other Powerhouse tools read the same key. It sets `connect.packages.externalEnabled` to `false`.
+- The worker refuses a request to load a package from an address with `PackagesFixedAtBuildTime`.
 
 ## Select a deployment
 

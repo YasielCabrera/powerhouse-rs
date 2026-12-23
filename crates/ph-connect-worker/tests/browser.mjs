@@ -472,12 +472,19 @@ try {
       reason(() => client.write.createEmpty("forbidden")),
       reason(() => session.query("SELECT body FROM ph_records")),
       reason(() => session.packages(["unknown"])),
+      reason(() =>
+        session.packages(
+          [],
+          [{ name: "@acme/todo", url: "https://packages.example/todo.js" }],
+        ),
+      ),
     ]);
   });
   assert.equal(denied[0][0], "AbortError");
   assert.match(denied[1][1], /SignatureDeclined/);
   assert.match(denied[2][1], /QueryNotApproved/);
   assert.match(denied[3][1], /Unapproved package/);
+  assert.match(denied[4][1], /fixed when it is built.*@acme\/todo/);
   const contender = await tab();
   await contender.evaluate((ns) => {
     globalThis.opened = false;

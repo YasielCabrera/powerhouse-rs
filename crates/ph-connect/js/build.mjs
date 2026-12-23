@@ -142,14 +142,24 @@ try {
   if (storeless && packages.some((p) => p.processors?.length))
     throw Error("A remote-only site cannot run local processors");
   const names = new Set(packages.map((p) => p.name));
-  config.packages = [
-    ...config.packages.filter((p) => !names.has(p.packageName)),
-    ...packages.map((p) => ({
-      packageName: p.name,
-      provider: "local",
-      ...(p.version ? { version: p.version } : {}),
-    })),
-  ];
+  const absent = config.packages.filter((p) => !names.has(p.packageName));
+  if (absent.length)
+    throw Error(
+      "packages names " +
+        absent.map((p) => p.packageName).join(", ") +
+        ". The packages of a site are fixed when it is built, and this build does not include them. Add each one with ph-rs --package FILE connect build, or remove it from packages",
+    );
+  config.packages = packages.map((p) => ({
+    packageName: p.name,
+    provider: "local",
+    ...(p.version ? { version: p.version } : {}),
+  }));
+  // Connect must not offer an install that this site refuses.
+  delete config.packageRegistryUrl;
+  config.connect.packages = {
+    ...config.connect.packages,
+    externalEnabled: false,
+  };
   // Share exactly one approved model list across the editor and owner.
   writeFileSync(
     local("models"),

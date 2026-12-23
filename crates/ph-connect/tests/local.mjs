@@ -27,6 +27,12 @@ export async function author({
     await node.getByRole("button").click();
     await page.getByRole("menuitem", { name: action, exact: true }).click();
   };
+  // The packages are fixed at build time. No screen may offer to install one.
+  await page.goto(origin + "/settings/packages");
+  await page.getByRole("listitem", { name: "@lab/" }).first().waitFor();
+  assert.equal(await find("Package Manager").count(), 0);
+  await page.goto(origin + "/settings/package-manager");
+  await find("Default Editor Selection").waitFor();
   await page.goto(origin);
   await page.getByRole("heading", { name: "Create New Drive" }).click();
   if (checkTools) {

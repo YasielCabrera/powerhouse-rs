@@ -56,7 +56,10 @@ export function compose(ph, archive, discover) {
       app,
       'export const manifest={name:"@lab/empty",category:"app"};export const editors=[];\n',
     );
-    const build = (file) =>
+    const build = (
+      file,
+      settings = "examples/field-notes/powerhouse.config.json",
+    ) =>
       ph(
         "--package",
         manifest,
@@ -67,15 +70,30 @@ export function compose(ph, archive, discover) {
         "--wasm",
         "target/wasm32-unknown-unknown/release/ph_field_notes.wasm",
         "--settings",
-        "examples/field-notes/powerhouse.config.json",
+        settings,
         "-o",
         file,
       );
+    const invalid = join(dir, "invalid.zip");
+    const registry = join(dir, "registry.json");
+    writeFileSync(
+      registry,
+      JSON.stringify({
+        connect: { instance: { namespace: "registry", reactorWorker: true } },
+        packages: [
+          { packageName: receipt.name },
+          { packageName: "@acme/todo" },
+        ],
+      }),
+    );
+    assert.throws(
+      () => build(invalid, registry),
+      /packages names @acme\/todo\. The packages of a site are fixed/,
+    );
     const result = build(archive);
     const pkg = JSON.parse(readFileSync(manifest));
     pkg.models[0].provides[0].definitionSha256 = "0".repeat(64);
     writeFileSync(manifest, JSON.stringify(pkg));
-    const invalid = join(dir, "invalid.zip");
     assert.throws(
       () => build(invalid),
       /browser model definitions differ from approval/,
