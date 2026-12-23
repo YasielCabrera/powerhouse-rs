@@ -149,6 +149,8 @@ pub async fn removal_plan(
 }
 
 impl Client {
+    /// Delete a document and, with [`Propagation::Cascade`], its children.
+    /// Gives the number of documents.
     pub async fn delete(&self, key: &DocumentKey, propagation: Propagation) -> Result<usize> {
         self.delete_with_options(key, propagation, false).await
     }

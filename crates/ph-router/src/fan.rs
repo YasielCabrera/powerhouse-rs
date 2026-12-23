@@ -14,14 +14,19 @@ use std::{
 
 const PREFIX: &str = "router:v1:";
 const MAX_RETRY: Duration = Duration::from_secs(30);
+/// Where the next page of one backend starts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cursor {
+    /// The name of the backend.
     pub backend: String,
+    /// The cursor of that backend.
     pub cursor: String,
 }
+/// Make one cursor from the cursors of several backends.
 pub fn encode_cursor(items: &[Cursor]) -> Result<String> {
     Ok(format!("{PREFIX}{}", serde_json::to_string(items)?))
 }
+/// Read the cursors of the backends from a cursor of [`encode_cursor`].
 pub fn decode_cursor(s: &str) -> Result<Vec<Cursor>> {
     ensure!(s.len() <= 1024 * 1024, Error::InvalidCursor);
     let cursors: Vec<Cursor> =
@@ -37,17 +42,24 @@ pub fn decode_cursor(s: &str) -> Result<Vec<Cursor>> {
     );
     Ok(cursors)
 }
+/// What a list does when a backend fails.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// The list fails.
     #[default]
     Strict,
+    /// The list has the other backends, and names the failure.
     Tolerant,
 }
+/// One page from several backends.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
+    /// The items.
     pub results: Vec<Value>,
+    /// Where the next page starts.
     pub next_cursor: Option<String>,
+    /// The backends that failed, with [`Mode::Tolerant`].
     pub failures: Vec<Failure>,
 }
 #[derive(Deserialize)]
@@ -192,6 +204,7 @@ impl Router {
         )
         .await
     }
+    /// List the document models of all backends.
     pub async fn models(
         &self,
         namespace: Option<&str>,

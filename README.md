@@ -54,7 +54,9 @@ Add to the project later with `ph-rs generate document-model`, `editor`, `web-ed
 
 | Goal | Starting point |
 | --- | --- |
+| Learn the words of Powerhouse | [Powerhouse in five minutes](docs/concepts.md) |
 | Install the command line tool and the server | [Install guide](docs/install.md) |
+| Move from the TypeScript CLI and servers | [Moving guide](docs/moving.md) |
 | Build a Rust model, editor, processor and subgraph | [Application guide](docs/applications.md) and [runnable tracker](crates/ph-tracker) |
 | Ship a desktop application or embed Switchboard | [Desktop guide](docs/desktop.md) and [native workspace](crates/ph-desktop) |
 | Find a command of the TypeScript CLI | [Command map](docs/commands.md) |
@@ -63,6 +65,8 @@ Add to the project later with `ph-rs generate document-model`, `editor`, `web-ed
 | Consume a TypeScript model through typed Rust commands | [Rust bindings](docs/packages.md#generate-rust-bindings) and [typed client](interop/typed-client/main.rs) |
 | Ship a Rust model to Node and browsers | [Export an npm package](docs/packages.md#export-an-npm-package) and [consumer test](interop/npm.mjs) |
 | Host GraphQL, replicate a drive, back up or restore | [Operations guide](docs/operations.md) and [Switchboard](crates/ph-switchboard) |
+| Find a setting or an environment variable | [Settings](docs/settings.md) |
+| Find the cause of a problem | [Troubleshooting](docs/troubleshooting.md) |
 | Run a server in a container | [Deployment guide](docs/deployment.md) and [compose file](docker/compose.yml) |
 | Add a runtime or database | [Implementation map](docs/implementation.md) and [portable contracts](contracts/README.md) |
 | Run the compatibility suite | [Qualification guide](docs/qualification.md) and [runner](scripts/verify.mjs) |

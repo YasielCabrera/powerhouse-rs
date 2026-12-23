@@ -5,6 +5,7 @@
 //! bytes from `output()`. Refresh memory views after every guest call.
 use crate::{Model, ModelError, Registry, Result, Value, catch_host, json};
 
+/// The version of the functions that a WebAssembly model exports.
 pub const ABI_VERSION: u32 = 1;
 
 fn invoke(models: &[Model], request: &Value) -> Result<Value> {

@@ -20,10 +20,15 @@ pub const SCHEMA: &str = include_str!("../schema/privacy.graphql");
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
+    /// The most operations that one purge removes without `allowLarge`.
     pub max_purge_operations: u64,
+    /// The time between two looks at open requests.
     pub interval_ms: u64,
+    /// How long an erasure waits for peers that did not confirm it.
     pub marker_grace_ms: u64,
+    /// The time for a request, if the request names none.
     pub deadline_ms: u64,
+    /// The time for the purge of one document.
     pub purge_timeout_ms: u64,
 }
 const DAY: u64 = 86_400_000;

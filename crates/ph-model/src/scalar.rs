@@ -3,12 +3,18 @@
 use crate::{Value, json};
 use std::sync::Arc;
 
+/// How JSON holds the value of a scalar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Representation {
+    /// A text.
     String,
+    /// A number.
     Number,
+    /// `true` or `false`.
     Boolean,
+    /// An object.
     Object,
+    /// Any JSON value.
     Json,
 }
 
@@ -24,6 +30,7 @@ impl Representation {
     }
 }
 
+/// A type of value that a package defines, such as an email address.
 #[derive(Clone)]
 pub struct Scalar {
     pub(crate) name: String,
@@ -33,6 +40,7 @@ pub struct Scalar {
 }
 
 impl Scalar {
+    /// Define a scalar. `validate` decides which values are correct.
     pub fn new(
         name: impl Into<String>,
         representation: Representation,
@@ -46,6 +54,7 @@ impl Scalar {
         }
     }
 
+    /// Describe the scalar.
     pub fn description(mut self, text: impl Into<String>) -> Self {
         self.description = text.into();
         self

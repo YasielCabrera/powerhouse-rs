@@ -1,3 +1,4 @@
+#![warn(missing_docs)]
 #![doc=include_str!("../README.md")]
 extern crate self as ph_model;
 mod author;
@@ -33,14 +34,19 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 
+/// An error that a reducer gives on purpose. The operation stays in the
+/// history with it.
 #[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{message}")]
 pub struct DomainError {
+    /// The code that the model declares.
     pub code: String,
+    /// The text for a person.
     pub message: String,
 }
 
 impl DomainError {
+    /// Make an error with a code of the model.
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -49,14 +55,19 @@ impl DomainError {
     }
 }
 
+/// Why a model could not do something.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ModelError {
+    /// The reducer refused the action.
     #[error(transparent)]
     Domain(#[from] DomainError),
+    /// The declaration, the state or the input is wrong.
     #[error("{0}")]
     Invalid(String),
+    /// The process or the sandbox of the model failed.
     #[error("model host failed: {0}")]
     Host(String),
+    /// There is no model of this type and version.
     #[error("model unavailable: {0}")]
     Unavailable(String),
     /// The host did not answer in its time.
@@ -89,17 +100,22 @@ pub fn limit(what: impl std::fmt::Display, setting: &str, value: impl std::fmt::
     format!("{what}. The limit node.modelLimits.{setting} is {value}")
 }
 
+/// The result of a model function.
 pub type Result<T> = std::result::Result<T, ModelError>;
 
+/// The result of a reducer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Transition {
+    /// The state after the action.
     pub state: Value,
+    /// More actions that the reducer asks for.
     #[serde(default)]
     pub dispatches: Vec<Value>,
 }
 
 impl Transition {
+    /// A new state without more actions.
     pub fn new(state: Value) -> Self {
         Self {
             state,
@@ -114,6 +130,7 @@ type Reducer = dyn Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Syn
 type Health = dyn Fn() -> Option<String> + Send + Sync;
 pub(crate) type Migration = dyn Fn(&Value, &Value) -> Result<Value> + Send + Sync;
 
+/// One version of a document model that can run. [`ModelBuilder`] makes one.
 #[derive(Clone)]
 pub struct Model {
     definition: Arc<Value>,
@@ -251,30 +268,37 @@ impl Model {
         self
     }
 
+    /// The document type.
     pub fn id(&self) -> &str {
         &self.contract.id
     }
 
+    /// The version.
     pub fn version(&self) -> u32 {
         self.contract.version
     }
 
+    /// The version that this one can upgrade.
     pub fn upgrade_from(&self) -> Option<u32> {
         self.upgrade.as_ref().map(|(version, _)| *version)
     }
 
+    /// The state of a new document in a scope.
     pub fn initial(&self, scope: &str) -> &Value {
         &self.specification()["state"][scope]["initialValue"]
     }
 
+    /// The whole definition, with all versions, as TypeScript has it.
     pub fn definition(&self) -> &Value {
         &self.definition
     }
 
+    /// The specification of this version.
     pub fn specification(&self) -> &Value {
         &self.definition["specifications"][self.index]
     }
 
+    /// The specification of an operation.
     pub fn operation(&self, action_type: &str) -> Option<&Value> {
         let (module, operation) = self.contract.operations.get(action_type)?;
         Some(&self.specification()["modules"][*module]["operations"][*operation])
@@ -315,6 +339,7 @@ impl Model {
         self.contract.accepts_scalar(name, value)
     }
 
+    /// Check a state against the schema.
     pub fn validate(&self, scope: &str, state: &Value) -> Result<()> {
         self.contract
             .validate_scope(self.specification(), scope, state)?;
@@ -333,6 +358,7 @@ impl Model {
         object(scope, state)
     }
 
+    /// Check the input of an action against the schema.
     pub fn validate_input(&self, scope: &str, action_type: &str, input: &Value) -> Result<()> {
         let op = self.scoped_operation(scope, action_type)?;
         self.check_input(op, input)

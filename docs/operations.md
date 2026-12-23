@@ -446,7 +446,7 @@ A `node.drives` declaration such as `[{"slug":"projects","name":"Projects"}]` se
 
 ## Configuration and services
 
-`ph-rs --config runtime.json` and the desktop app take a [runtime configuration](../crates/ph-runtime/src/lib.rs) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](../crates/ph-switchboard/src/config.rs) with that same object under `node`. Relative paths resolve from the configuration file.
+`ph-rs --config runtime.json` and the desktop app take a [runtime configuration](settings.md#node) with `dataDir` at the top level. `ph-switchboard --config team.json` and `ph-rs --switchboard-config team.json` take a [server configuration](settings.md#settings-file) with that same object under `node`. Relative paths resolve from the configuration file.
 
 A `ph-rs` command accepts only the runtime options that it uses, before or after its name. Any other option is an error, for example `--data-dir` with `ph-rs init`. `ph-rs COMMAND --help` lists the options of a command:
 
@@ -481,8 +481,8 @@ A server combines these layers. Each layer wins over the layers above it in the 
 | --- | --- |
 | Defaults | The values in this guide |
 | `powerhouse.config.json` in the working directory | The [keys that a server shares](#the-project-file) with TypeScript |
-| `--config` file | Every setting |
-| `.env` in the working directory | Environment variables |
+| `--config` file | [Every setting](settings.md#settings-file) |
+| `.env` in the working directory | [Environment variables](settings.md#environment-variables) |
 | Shell | Environment variables |
 | Command-line options | See `ph-switchboard --help` |
 
@@ -1052,32 +1052,7 @@ Earlier versions stored an error for some folder changes that TypeScript accepts
 
 Set `node.workers`, `--workers` or `REACTOR_WORKERS` to size the execution pool. An omitted native limit uses available parallelism minus two, clamped to 1–8. Zero serializes execution. A positive explicit value can be at most 256. Jobs targeting the same document wait for their predecessors. `node.projectionWorker`, `--projection-worker` or `REACTOR_PROJECTION_WORKER` moves publication onto a separate task and releases the executor permit before publishing. The originating job still waits for visibility. Watch active workers, pending keys, retries and projection progress in `/operations`. Measure capacity with your real reducers and database before changing limits.
 
-The [environment adapter](../crates/ph-switchboard/src/config/environment.rs) accepts `BASE_PATH`, `PUBLIC_URL`, `AUTH_ENABLED`, `ADMINS`, `DOCUMENT_PERMISSIONS_ENABLED`, `DEFAULT_PROTECTION`, `INSPECTION_ADMIN_ENABLED`, `PH_WORKFLOWS_ENABLED` and `PH_PRIVACY_ENABLED`. Use `true` or `false` for booleans, and a comma-separated list for admins. Conflicting policy selectors fail startup. Skipping credential verification is unsupported. `PUBLIC_URL` can be a bare domain, which then gets `https://`. Privacy timings are `PH_PRIVACY_INTERVAL_MS`, `PH_PRIVACY_DEADLINE_DAYS`, `PH_PRIVACY_MARKER_GRACE_DAYS` and `PH_PRIVACY_PURGE_TIMEOUT_MINUTES`. Validation with `--check` is particularly important when reusing a TypeScript deployment environment.
-
-More TypeScript names map onto a Rust option:
-
-| Setting | Effect |
-| --- | --- |
-| `REACTOR_DB_POOL_SIZE_HOST`, `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresConnections` (default 8) and `node.postgresAcquireTimeoutMs` (default 30,000) |
-| `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase`, only in this port. See [move from TypeScript](#move-the-documents-of-a-typescript-server) |
-| `PH_LEASE_WAIT_MS` | `server.leaseWaitMs`, only in this port. See [one writer for each store](#one-writer-for-each-store) |
-| `MAX_SKIP_THRESHOLD` | `node.maxRewind` (default 1,000), the most operations one late edit may reorder |
-| `PH_CONNECT_CONFIG_JSON` | `server.connect.settings`, as JSON. See [the settings of one deployment](connect.md#change-the-settings-of-one-deployment) |
-| `PH_CONNECT_CONTENT_SECURITY_POLICY` | `server.connect.contentSecurityPolicy`, only in this port. See [the policy of the pages](connect.md#limit-what-the-pages-can-load) |
-| `PH_CONNECT_BUNDLE`, `PH_CONNECT_SHA256` | `server.connect.bundle` and `server.connect.sha256`, only in this port |
-| `PH_KEYFRAMES` | `node.keyframes`, as JSON |
-| `DOCUMENT_MODEL_SUBGRAPHS_ENABLED`, `INSPECTION_ENABLED` | `server.modelGraphs` and `server.inspection` |
-| `PH_WORKFLOWS_DOCUMENTS` | `workflowDocuments`, only in this port. See [workflow documents](#run-workflow-documents) |
-| Other `PH_WORKFLOWS_*` names | [`workflowLimits`](#workflow-limits-and-addresses) |
-| `PH_ANALYTICS_ENABLED` | `analytics`, only in this port. See [analytics](#analytics) |
-| `MCP_ENABLED` | `false` turns `mcp` off. MCP is on without it, as in TypeScript. See [MCP tools](#mcp-tools) |
-| `PH_MCP_ALLOW_WRITES` | `mcp.allowWrites`, only in this port. See [MCP tools](#mcp-tools) |
-| `PH_INSPECTION_CALLS_PER_MINUTE` | `server.inspectionCallsPerMinute` (default 6). Operators have no limit |
-| `RENOWN_URL`, `SWITCHBOARD_URL` | `node.renown`. `SWITCHBOARD_URL` wins when both are set |
-| `PH_RENOWN_PRIVATE_KEY` | The application key, as a JSON Web Key pair. It replaces the key file in `node.dataDir` |
-| `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` |
-| `LOG_LEVEL` | Log level when `RUST_LOG` is not set |
-| `PH_PACKAGES`, `PH_REGISTRY_PACKAGES`, `DYNAMIC_MODEL_LOADING` | No effect, because the server never downloads packages. Startup logs a warning with the command to use: [`ph-rs package add NAME --at-start`](packages.md#add-a-published-package-to-a-server) |
+[Settings and environment variables](settings.md#environment-variables) lists every variable with its setting. Most names are the ones of the TypeScript server. Conflicting policy selectors stop the start. Run `ph-switchboard --check` with the environment of a TypeScript deployment before you reuse it.
 
 A TypeScript setting with no Rust counterpart logs a warning at startup that names the setting and what to use instead. Read those warnings before moving traffic. `DATABASE_URL` selects the [database for the tables of packages](#store-the-tables-of-packages) if it has a PostgreSQL URL, and logs such a warning otherwise. A test holds this rule for [every name that the TypeScript server reads](../crates/ph-switchboard/src/config/typescript-environment.txt).
 

@@ -15,12 +15,20 @@ pub const PACKAGE: &str = "@powerhousedao/switchboard";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Options {
+    /// The model for a request that names none. The gateway needs it.
     pub default_model: String,
+    /// The address of a service with the interface of OpenRouter.
     pub upstream_url: String,
+    /// The name of this application for that service.
     pub app_title: String,
+    /// The site of this application for that service.
     pub app_url: String,
+    /// The most tokens in one answer.
     pub max_output_tokens: u32,
+    /// Offer the gateway on an `OPEN` server too. Everybody who reaches it can
+    /// then use and change the key, so it needs a loopback address.
     pub allow_without_auth: bool,
+    /// A file with a key that an operator can take over.
     pub demo_key_file: Option<PathBuf>,
 }
 

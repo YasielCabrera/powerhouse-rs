@@ -23,7 +23,7 @@ AUTH_ENABLED=true
 ADMINS=0x1111111111111111111111111111111111111111
 ```
 
-`docker/.env` has the values that the compose file names. Put any other [variable of the server](operations.md#configuration-and-services) in `docker/switchboard.env`. A variable that the compose file names, such as `AUTH_ENABLED`, has no effect there. Both files can have secrets, and git ignores them.
+`docker/.env` has the values that the compose file names. Put any other [variable of the server](settings.md#environment-variables) in `docker/switchboard.env`. A variable that the compose file names, such as `AUTH_ENABLED`, has no effect there. Both files can have secrets, and git ignores them.
 
 ## Use the image
 

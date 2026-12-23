@@ -2,32 +2,45 @@ use crate::{ModelError, Result, Value, contract, json};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Where a type is used.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Usage {
+    /// In the state of a document.
     State,
+    /// In the input of an operation.
     Input,
 }
 
+/// A Rust type that a schema can have. Derive it with `#[derive(ModelType)]`.
 pub trait ModelType: 'static {
+    /// Whether a value must be present. An `Option` sets `false`.
     const REQUIRED: bool = true;
+    /// The description in the schema.
     const DESCRIPTION: Option<&'static str> = None;
+    /// Whether the type is a list.
     const LIST: bool = false;
     /// Fill primitive defaults on the private input passed to a typed reducer.
     /// The signed action in ReducerContext remains unchanged.
     fn input_defaults(_value: &mut Value) {}
+    /// The reference to a scalar of this name with this type.
     fn as_scalar(name: &str) -> Value {
         TypeSet::scalar(name, Self::REQUIRED)
     }
+    /// Add the type to the schema and give a reference to it.
     fn reference(types: &mut TypeSet, usage: Usage) -> Value;
 }
 
+/// A type with named fields.
 pub trait Record: ModelType {
+    /// Whether the schema has it as an interface.
     const INTERFACE: bool = false;
+    /// References to the interfaces that the type has.
     fn interfaces(_types: &mut TypeSet) -> Vec<Value> {
         vec![]
     }
     /// Add types to the schema that no field of the state uses.
     fn auxiliary(_types: &mut TypeSet) {}
+    /// The fields of the type.
     fn fields(types: &mut TypeSet, usage: Usage) -> Vec<Value>;
 }
 
@@ -114,6 +127,7 @@ impl<T: ModelType> ModelType for Vec<T> {
     }
 }
 
+/// The types of one schema.
 #[derive(Default)]
 pub struct TypeSet {
     pub(crate) types: Vec<Value>,
@@ -123,15 +137,19 @@ pub struct TypeSet {
 }
 
 impl TypeSet {
+    /// The reference to a scalar.
     pub fn scalar(name: &str, required: bool) -> Value {
         json!({"kind":"scalar","name":name,"required":required})
     }
+    /// A field of an object or an input.
     pub fn field(key: &str, reference: Value) -> Value {
         json!({"key":key,"name":key,"description":null,"deprecated":null,"type":reference})
     }
+    /// The reference to a type by its name.
     pub fn named(name: &str) -> Value {
         json!({"kind":"named","name":name,"required":true})
     }
+    /// Add an object, an interface or an input type.
     pub fn record<T: Record>(&mut self, name: &str, usage: Usage) -> Value {
         let actual = if usage == Usage::Input && !name.ends_with("Input") {
             format!("{name}Input")
@@ -173,6 +191,7 @@ impl TypeSet {
             }
         }
     }
+    /// Add a union.
     pub fn union<T: ModelType>(
         &mut self,
         name: &str,
@@ -189,6 +208,7 @@ impl TypeSet {
         Self::named(name)
     }
 
+    /// Add an enum by the names of its values.
     pub fn enumeration<T: ModelType>(&mut self, name: &str, options: &[&str]) -> Value {
         let values = options
             .iter()
@@ -197,6 +217,7 @@ impl TypeSet {
         self.enum_values::<T>(name, &values)
     }
 
+    /// Add an enum whose values have a description and a deprecation reason.
     pub fn enum_values<T: ModelType>(
         &mut self,
         name: &str,

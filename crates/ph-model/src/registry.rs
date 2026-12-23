@@ -1,6 +1,7 @@
 use crate::{Model, ModelError, Result, Value, catch_host, json};
 use std::collections::BTreeMap;
 
+/// The models that a program can run.
 #[derive(Debug, Default, Clone)]
 pub struct Registry {
     order: Vec<(String, u32)>,
@@ -8,10 +9,12 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// A registry without models.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Add a model. The same type and version twice is an error.
     pub fn register(&mut self, model: Model) -> Result<()> {
         let version = model.version();
         let id = model.id();
@@ -58,6 +61,7 @@ impl Registry {
         Ok(())
     }
 
+    /// Add several models, or none of them if one is wrong.
     pub fn register_all(&mut self, models: impl IntoIterator<Item = Model>) -> Result<()> {
         let mut draft = self.clone();
         for model in models {
@@ -67,10 +71,12 @@ impl Registry {
         Ok(())
     }
 
+    /// The model of a type and version.
     pub fn get(&self, id: &str, version: u32) -> Option<&Model> {
         self.families.get(id)?.get(&version)
     }
 
+    /// The highest version of a type.
     pub fn latest(&self, id: &str) -> Option<&Model> {
         self.families
             .get(id)?
@@ -86,6 +92,7 @@ impl Registry {
             .filter_map(|(id, version)| self.get(id, *version))
     }
 
+    /// All models.
     pub fn iter(&self) -> impl Iterator<Item = &Model> {
         self.families.values().flat_map(|family| family.values())
     }
@@ -103,6 +110,7 @@ impl Registry {
             && (from..to).all(|v| family.get(&(v + 1)).and_then(Model::upgrade_from) == Some(v))
     }
 
+    /// Upgrade a state from one version to a later one.
     pub fn migrate(&self, id: &str, from: u32, to: u32, state: &Value) -> Result<Value> {
         let doc = json!({"header":{"documentType":id},"state":state,"initialState":state});
         let action = json!({

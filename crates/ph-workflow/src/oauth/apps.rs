@@ -30,7 +30,9 @@ pub struct Relay {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    /// The OAuth applications.
     pub apps: Vec<App>,
+    /// The connections that an account can authorize.
     pub connections: Vec<Connection>,
 }
 

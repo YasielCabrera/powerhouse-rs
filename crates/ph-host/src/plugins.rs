@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
+    /// The name of the plugin module.
     pub module: String,
+    /// The settings of the plugin.
     #[serde(default)]
     pub config: serde_json::Map<String, Value>,
 }

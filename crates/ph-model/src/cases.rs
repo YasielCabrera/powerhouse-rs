@@ -3,6 +3,7 @@
 use crate::{ModelError, Registry, Result, Value, json};
 use serde::{Deserialize, Serialize};
 
+/// The value of `format` in a file of cases.
 pub const FORMAT: &str = "powerhouse.model-cases/1";
 fn invalid(message: impl Into<String>) -> ModelError {
     ModelError::Invalid(message.into())
@@ -21,6 +22,7 @@ struct Step {
     send: Request,
     expect: Value,
 }
+/// One step of a case.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
     tag = "op",
@@ -29,11 +31,28 @@ struct Step {
     deny_unknown_fields
 )]
 pub enum Request {
-    Open { document_type: String, version: u32 },
-    Apply { action: String, input: Value },
-    Upgrade { version: u32 },
+    /// Start with a new document.
+    Open {
+        /// The document type.
+        document_type: String,
+        /// The version of the model.
+        version: u32,
+    },
+    /// Run one action.
+    Apply {
+        /// The type of the action.
+        action: String,
+        /// Its input.
+        input: Value,
+    },
+    /// Upgrade the document.
+    Upgrade {
+        /// The new version of the model.
+        version: u32,
+    },
 }
 
+/// Runs the steps of a case against the models of a registry.
 #[derive(Default)]
 pub struct Driver {
     model: Option<String>,
@@ -44,6 +63,7 @@ pub struct Driver {
     index: u32,
 }
 impl Driver {
+    /// Run one step and give the result that a case compares.
     pub fn observe(&mut self, registry: &Registry, request: Request) -> Result<Value> {
         let mut dispatches = vec![];
         let mut error = None;
@@ -162,6 +182,8 @@ pub fn verify(registry: &Registry, bytes: &[u8]) -> Result<Value> {
 
 use std::io::{self, BufRead, Write};
 
+/// Answer steps from standard input, one JSON value per line. The case runner
+/// of another language uses this.
 pub fn drive(registry: &Registry) -> std::io::Result<()> {
     let mut driver = Driver::default();
     let mut out = io::BufWriter::new(io::stdout().lock());

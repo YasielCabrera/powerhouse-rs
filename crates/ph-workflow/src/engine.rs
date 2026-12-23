@@ -38,6 +38,7 @@ type Blocks = BTreeMap<(String, String, String), Arc<dyn Action>>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
+    /// How long a run stays reserved after its server stops.
     pub lease_ms: u64,
     /// Runs executing at once on this server.
     pub max_parallel: usize,
@@ -45,24 +46,30 @@ pub struct Limits {
     pub max_queued: usize,
     /// More queued runs of one workflow are recorded as cancelled.
     pub max_queued_per_workflow: usize,
+    /// The largest input of a run.
     pub input_bytes: usize,
+    /// The largest output of a step.
     pub output_bytes: usize,
     /// The size of the step records of one run at which its loops stop. The
     /// steps outside loops can use as much again.
     pub journal_bytes: usize,
+    /// The largest file of a piece.
     pub file_bytes: usize,
     /// The number of step records of one run at which its loops stop.
     pub max_steps: usize,
+    /// The time for a step that sets none.
     #[serde(with = "millis", rename = "stepTimeoutMs")]
     pub step_timeout: Duration,
     /// How long a synchronous webhook or resume request is held.
     #[serde(with = "millis", rename = "webhookTimeoutMs")]
     pub webhook_timeout: Duration,
+    /// The time between two polls of a trigger.
     #[serde(with = "millis", rename = "pollIntervalMs")]
     pub poll_interval: Duration,
     /// Webhook triggers also poll, to find deliveries their sender dropped.
     #[serde(with = "millis", rename = "webhookReconcileMs")]
     pub webhook_reconcile: Duration,
+    /// Days to keep a finished run. `null` keeps every run.
     pub retention_days: Option<u32>,
     /// Private addresses every piece may connect to, as IPs or CIDR ranges.
     pub allow_addresses: Vec<String>,

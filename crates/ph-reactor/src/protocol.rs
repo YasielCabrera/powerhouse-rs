@@ -19,14 +19,19 @@ const PROFILE: &str = "replay";
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct FeatureFlags {
+    /// Decide about each operation from the rules in its document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_decisions: Option<bool>,
+    /// Refuse operations that the permissions of a document do not allow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_enforcement: Option<bool>,
+    /// Use group documents in permissions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_groups: Option<bool>,
+    /// Use conditions in permissions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_conditions: Option<bool>,
+    /// The undo of base reducer 3. Only `true` is supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_v3: Option<bool>,
 }
@@ -63,10 +68,16 @@ impl FeatureFlags {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Protocol {
+    /// Without this object the first four flags are on. In an object, a missing
+    /// flag is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_flags: Option<FeatureFlags>,
+    /// The signature that a new document needs. Only `v2-required` is
+    /// supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_signature_policy: Option<String>,
+    /// What to do with stored documents of an older protocol. Only `refuse` is
+    /// supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_stored_documents: Option<String>,
 }

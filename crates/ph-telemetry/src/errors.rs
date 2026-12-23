@@ -30,7 +30,9 @@ const FLUSH: Duration = Duration::from_secs(3);
 pub struct ErrorReports {
     /// Where to send events. It has a key, so do not log it.
     pub dsn: String,
+    /// The environment in each report, such as `production`.
     pub environment: Option<String>,
+    /// The release in each report.
     pub release: Option<String>,
 }
 impl std::fmt::Debug for ErrorReports {

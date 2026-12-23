@@ -36,12 +36,16 @@ use std::{collections::BTreeSet, sync::Arc};
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
     /// Offer the tools that change documents. A server that leaves this out
-    /// offers them only on a loopback address, and [`router`] alone never does.
+    /// offers them only on a loopback address.
+    ///
+    /// [`router`] alone never does.
     pub allow_writes: Option<bool>,
     /// `false` leaves out the tools that delete. Otherwise they follow
     /// `allow_writes`.
     pub allow_delete: Option<bool>,
+    /// Only these action types, if set.
     pub allowed_action_types: Option<BTreeSet<String>>,
+    /// More host names for `/mcp` alone.
     pub allowed_hosts: Vec<String>,
 }
 impl Options {

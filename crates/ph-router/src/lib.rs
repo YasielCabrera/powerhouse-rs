@@ -1,6 +1,7 @@
 //! Request-scoped routing over embedded and remote GraphQL Reactors.
 //! Create one router per principal. Route caches and streams must never
 //! move between users or grant authority of their own.
+#![warn(missing_docs)]
 mod backend;
 mod client;
 mod dispatch;
@@ -26,14 +27,21 @@ use std::{
 use table::Table;
 use tokio::sync::broadcast;
 
+/// One GraphQL request.
 #[derive(Clone)]
 pub struct Request {
+    /// The field whose value is the answer.
     pub field: String,
+    /// The query or the mutation.
     pub query: String,
+    /// The variables.
     pub variables: Value,
+    /// The drive that the request is about, for a balancer in front of the
+    /// backend.
     pub drive: Option<String>,
 }
 impl Request {
+    /// A request that names no drive.
     pub fn new(field: &str, query: impl Into<String>, variables: Value) -> Self {
         Self {
             field: field.to_owned(),
@@ -55,48 +63,83 @@ pub struct Refused {
     pub document: Option<String>,
 }
 
+/// Why the router could not run a request.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// No backend has this name.
     #[error("unknown backend {0}")]
     UnknownBackend(String),
+    /// No backend meets the requirements of a drive.
     #[error("no eligible backend for {collection}: {reasons:?}")]
     NoEligible {
+        /// The drive, with its branch.
         collection: String,
+        /// The reason for each backend.
         reasons: Vec<String>,
     },
+    /// Every backend that was asked refused the document.
     #[error("no backend accepted the request for {0}")]
     MisrouteUnresolved(String),
+    /// No backend has the document, or you cannot read it.
     #[error("document unavailable")]
     Unavailable,
+    /// The backend of a document has no model for it.
     #[error("backend {backend} has no document model for {types:?}")]
-    ModelUnavailable { backend: String, types: Vec<String> },
+    ModelUnavailable {
+        /// The name of the backend.
+        backend: String,
+        /// The document types without a model.
+        types: Vec<String>,
+    },
+    /// The documents of a batch are on several backends.
     #[error("a batch cannot span Reactors")]
     CrossBackendBatch,
+    /// The documents of a relationship are on different backends.
     #[error("a relationship cannot span Reactors")]
     CrossBackendRelationship,
+    /// Some backends failed, with [`Mode::Strict`].
     #[error("incomplete backend results: {0:?}")]
     Partial(Vec<Failure>),
+    /// The cursor is not from this router.
     #[error("invalid router cursor")]
     InvalidCursor,
 }
 
+/// A backend that failed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Failure {
+    /// The name of the backend.
     pub backend: String,
+    /// The reason.
     pub reason: String,
 }
+/// How the router chooses a backend.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// The backend for requests that are about no document. The default is the
+    /// first one.
     pub primary_backend: Option<String>,
+    /// The backend for a document that has no other rule.
     pub default_backend: Option<String>,
+    /// The backend of each drive, by its ID or by the result of
+    /// [`collection`].
     pub collections: BTreeMap<String, String>,
+    /// The backend of single documents, by their ID.
     pub documents: BTreeMap<String, String>,
+    /// What each drive needs from its backend.
     pub requirements: BTreeMap<String, Requirements>,
+    /// What every other drive needs.
     pub default_requirements: Requirements,
+    /// How long to wait for a backend that is asked whether it has a document.
     pub probe_timeout: Duration,
+    /// How many backends to try in total, when one refuses.
     pub attempts: usize,
+    /// How many documents the router remembers.
     pub document_capacity: usize,
+    /// How many jobs the router remembers.
     pub job_capacity: usize,
+    /// How many events a subscription remembers, so that it gives each one
+    /// once.
     pub subscription_capacity: usize,
     /// How long the router uses a backend that it found while an earlier one
     /// in the list gave no answer or did not have the document.
@@ -124,17 +167,25 @@ impl Default for Options {
         }
     }
 }
+/// Where a document goes, and why.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Route {
+    /// The name of the backend.
     pub backend: String,
+    /// What decided it.
     pub source: String,
+    /// The backend in the options, if there is one.
     pub configured: Option<String>,
 }
+/// A route that is not valid any more.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
+    /// The document or the drive.
     pub key: String,
+    /// What changed.
     pub reason: String,
 }
+/// Sends each request to the backend that has the document.
 #[derive(Clone)]
 pub struct Router {
     backends: Arc<Vec<Backend>>,
@@ -153,6 +204,7 @@ pub fn bucket(key: &str, size: usize) -> Result<usize> {
     });
     Ok(hash as usize % size)
 }
+/// The name of a drive with its branch, as the routes use it.
 pub fn collection(drive: &DocumentKey) -> Result<String> {
     drive.validate()?;
     ensure!(
@@ -166,6 +218,8 @@ fn cap(n: usize) -> Result<NonZeroUsize> {
 }
 
 impl Router {
+    /// A router over these backends. A name in the options that no backend has
+    /// is an error.
     pub fn new(backends: Vec<Backend>, options: Options) -> Result<Self> {
         ensure!(
             !backends.is_empty() && options.attempts > 0 && !options.probe_timeout.is_zero(),
@@ -216,6 +270,7 @@ impl Router {
     fn table(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// Follow the routes that change.
     pub fn changes(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
     }
@@ -225,12 +280,14 @@ impl Router {
             reason: reason.into(),
         });
     }
+    /// Find a backend by its name.
     pub fn backend(&self, name: &str) -> Result<&Backend> {
         self.backends
             .iter()
             .find(|b| b.name == name)
             .ok_or_else(|| Error::UnknownBackend(name.to_owned()).into())
     }
+    /// The backend for requests that are about no document.
     pub fn primary(&self) -> &Backend {
         self.options
             .primary_backend
@@ -238,6 +295,7 @@ impl Router {
             .and_then(|s| self.backend(s).ok())
             .unwrap_or(&self.backends[0])
     }
+    /// The current routes as JSON, for a status page.
     pub fn snapshot(&self) -> Value {
         let configured = self.options.collections.keys().filter_map(|key| {
             let known = key.starts_with("drive.").then(|| key.clone());

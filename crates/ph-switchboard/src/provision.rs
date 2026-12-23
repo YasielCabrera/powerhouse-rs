@@ -31,6 +31,7 @@ pub struct ExtensionLimits {
     pub call_seconds: Option<u64>,
     /// One operation in a processor.
     pub processor_seconds: Option<u64>,
+    /// The JavaScript heap of the process in MiB.
     pub worker_memory_mb: Option<u32>,
     /// One message between the server and the process, in each direction.
     pub max_message_bytes: Option<usize>,

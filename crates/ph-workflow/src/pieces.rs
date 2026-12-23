@@ -21,8 +21,11 @@ use std::{
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Grant {
+    /// The connection that the pieces of the workflow can use.
     pub connection_id: Option<String>,
+    /// Let the pieces change documents.
     pub write: bool,
+    /// The package routes that the pieces can query.
     pub indexes: BTreeSet<String>,
 }
 

@@ -37,6 +37,7 @@ impl Client {
     }
 }
 impl Job {
+    /// An error if the job failed or an action had no effect.
     pub fn ensure_applied(&self) -> Result<()> {
         ensure!(
             matches!(
@@ -66,11 +67,14 @@ impl Job {
 pub struct WriteHandle {
     pub(crate) client: Client,
     pub(crate) timeout: Duration,
+    /// The ID and the branch of the document.
     pub key: DocumentKey,
+    /// The job, as the server accepted it.
     pub accepted: Job,
 }
 
 impl WriteHandle {
+    /// The ID of the job.
     pub fn id(&self) -> &str {
         &self.accepted.id
     }
@@ -85,12 +89,15 @@ impl WriteHandle {
         );
         Ok(job)
     }
+    /// Wait until the job is stored.
     pub async fn written(&self) -> Result<Job> {
         self.wait(false).await
     }
+    /// Wait until reads have the result of the job.
     pub async fn readable(&self) -> Result<Job> {
         self.wait(true).await
     }
+    /// Wait, and read the document. A refused action is an error.
     pub async fn document(&self) -> Result<Document> {
         let job = self.readable().await?;
         job.ensure_applied()?;

@@ -17,7 +17,7 @@ fn boolean(read: Read<'_>, name: &str) -> Result<Option<bool>> {
 
 /// TypeScript settings that name something this server does not have. Report
 /// each one that is set, so a moved deployment never loses a choice silently.
-const IGNORED: &[(&[&str], &str)] = &[
+pub(super) const IGNORED: &[(&[&str], &str)] = &[
     (
         &["PH_CONNECT_BASE_PATH"],
         "the base path of a Connect site is fixed when the site is built. Set connect.app.basePath in its powerhouse.config.json",

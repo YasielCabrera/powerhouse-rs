@@ -18,37 +18,62 @@ use std::sync::Arc;
     rename_all_fields = "camelCase"
 )]
 pub enum Signal {
-    CreateChildDocument { id: String, document_type: String },
-    DeleteChildDocument { id: String },
-    CopyChildDocument { id: String, new_id: String },
+    /// Create a child.
+    CreateChildDocument {
+        /// The ID of the new document.
+        id: String,
+        /// Its document type.
+        document_type: String,
+    },
+    /// Delete a child.
+    DeleteChildDocument {
+        /// The ID of the child.
+        id: String,
+    },
+    /// Copy a child.
+    CopyChildDocument {
+        /// The ID of the child.
+        id: String,
+        /// The ID of the copy.
+        new_id: String,
+    },
 }
 
+/// What a typed reducer gets besides the state and its input.
 pub struct ReducerContext<'a> {
+    /// The signed action, with its ID, timestamp and context.
     pub action: &'a Value,
+    /// The document before this action.
     pub document: &'a Value,
     dispatches: Vec<Value>,
 }
 
 impl ReducerContext<'_> {
+    /// Ask the Reactor to create, delete or copy a child document.
     pub fn signal(&mut self, signal: Signal) {
         self.dispatch(json!(signal));
     }
+    /// Send another action after this one.
     pub fn dispatch(&mut self, action: Value) {
         self.dispatches.push(action);
     }
 }
 
+/// A state or an input without fields.
 #[derive(Default, Serialize, serde::Deserialize, ph_model_derive::ModelType)]
 pub struct Empty {}
 
 /// A stable example key and the exact JSON string stored with the model.
 #[derive(Debug, Clone)]
 pub struct Example {
+    /// The name of the example. It must be unique in its place.
     pub key: String,
+    /// The example as JSON text.
     pub value: String,
 }
 
 impl Example {
+    /// Encode a value as an example.
     pub fn new(key: impl Into<String>, value: impl Serialize) -> Result<Self> {
         Ok(Self {
             key: key.into(),
@@ -57,12 +82,18 @@ impl Example {
     }
 }
 
+/// Texts and examples of one operation. Generators and editors read them.
 #[derive(Debug, Clone, Default)]
 pub struct OperationInfo {
+    /// What the operation does.
     pub description: Option<String>,
+    /// What the input holds.
     pub input_description: Option<String>,
+    /// A template for a generated description.
     pub template: Option<String>,
+    /// A template for the source of the reducer.
     pub reducer_template: Option<String>,
+    /// Example inputs.
     pub examples: Vec<Example>,
 }
 
@@ -78,6 +109,7 @@ fn examples(id: &str, kind: &str, path: &[&str], examples: &[Example]) -> Result
         .collect()
 }
 
+/// Declares a model: its states, its operations and their reducers.
 pub struct ModelBuilder<G, L = Empty> {
     inner: Declaration,
     marker: PhantomData<fn() -> (G, L)>,
@@ -148,6 +180,8 @@ fn state<S: Record + Serialize + DeserializeOwned>(
 }
 
 impl<G: Record + Serialize + DeserializeOwned> ModelBuilder<G> {
+    /// Start a model without a local state. `initial` is the global state of a
+    /// new document.
     pub fn new(id: impl Into<String>, name: impl Into<String>, version: u32, initial: G) -> Self {
         let id = id.into();
         let name = name.into();
@@ -185,6 +219,7 @@ impl<G: Record + Serialize + DeserializeOwned> ModelBuilder<G> {
         }
     }
 
+    /// Add a state for the scope `local`, with its own history.
     pub fn local_state<L: Record + Serialize + DeserializeOwned>(
         mut self,
         initial: L,
@@ -202,6 +237,7 @@ impl<G: Record + Serialize + DeserializeOwned> ModelBuilder<G> {
 }
 
 impl<G: Record + Serialize + DeserializeOwned, L> ModelBuilder<G, L> {
+    /// Add an operation that changes the global state.
     pub fn global<I: Record + DeserializeOwned>(
         mut self,
         module: &str,
@@ -216,6 +252,7 @@ impl<G: Record + Serialize + DeserializeOwned, L> ModelBuilder<G, L> {
     }
 }
 impl<G, L: Record + Serialize + DeserializeOwned> ModelBuilder<G, L> {
+    /// Add an operation that changes the local state.
     pub fn local<I: Record + DeserializeOwned>(
         mut self,
         module: &str,
@@ -264,40 +301,49 @@ impl<G: Serialize, L: Serialize> ModelBuilder<G, L> {
 }
 
 impl<G, L> ModelBuilder<G, L> {
+    /// Describe the model.
     pub fn description(mut self, text: impl Into<String>) -> Self {
         self.inner.description = text.into();
         self
     }
+    /// The file extension of an exported document.
     pub fn extension(mut self, extension: impl Into<String>) -> Self {
         self.inner.extension = extension.into();
         self
     }
+    /// The name of the author.
     pub fn author(mut self, name: impl Into<String>) -> Self {
         self.inner.author = name.into();
         self
     }
+    /// The site of the author.
     pub fn website(mut self, url: impl Into<String>) -> Self {
         self.inner.website = Some(url.into());
         self
     }
+    /// Add a line to the change log of this version.
     pub fn change(mut self, text: impl Into<String>) -> Self {
         self.inner.changes.push(text.into());
         self
     }
+    /// Add a scalar of the package, with the check for its values.
     pub fn scalar(mut self, scalar: crate::Scalar) -> Self {
         self.inner.scalars.push(scalar);
         self
     }
+    /// Describe a group of operations.
     pub fn module_description(mut self, key: &str, description: impl Into<String>) -> Self {
         self.inner
             .module_descriptions
             .insert(key.into(), description.into());
         self
     }
+    /// Add texts and examples to an operation.
     pub fn operation_info(mut self, key: &str, info: OperationInfo) -> Self {
         self.inner.operation_info.insert(key.into(), info);
         self
     }
+    /// Add an example state for a scope.
     pub fn state_example(mut self, scope: &str, example: Example) -> Self {
         self.inner
             .state_examples
@@ -306,6 +352,7 @@ impl<G, L> ModelBuilder<G, L> {
             .push(example);
         self
     }
+    /// As [`Self::error`], with a description.
     pub fn described_error(
         mut self,
         operation_key: &str,
@@ -321,12 +368,14 @@ impl<G, L> ModelBuilder<G, L> {
         ));
         self
     }
+    /// Declare an error that an operation can give.
     pub fn error(mut self, operation_key: &str, name: &str, code: &str) -> Self {
         self.inner
             .errors
             .push((operation_key.into(), name.into(), code.into(), None));
         self
     }
+    /// Check the declaration and make the model.
     pub fn build(self) -> Result<Model> {
         self.inner.build()
     }

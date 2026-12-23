@@ -17,6 +17,8 @@ mod project;
 pub use approvals::{Approvals, FOLDER as PACKAGES_FOLDER, project_catalog};
 pub(crate) use project::FILE as PROJECT_FILE;
 #[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;
 use clap::Parser;
 use ph_identity::{Authorization, AuthorizationPolicy, TokenRules};
@@ -32,11 +34,18 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    /// The store, the identity and the models. `ph-rs --config` and the desktop
+    /// app read this object alone.
     #[serde(deserialize_with = "server_node")]
     pub node: NodeConfig,
+    /// The HTTP server.
     pub server: ServerConfig,
+    /// Who can use the server.
     pub authorization: Access,
+    /// The files of documents.
     pub attachments: Attachments,
+    /// The graph that erases documents. It is off without this object, and
+    /// needs an administrator.
     pub privacy: Option<ph_privacy::Options>,
     /// The tools for MCP clients at `/mcp`, which a server has unless this is
     /// `false`. `true` takes the defaults of an absent setting.
@@ -46,38 +55,46 @@ pub struct Config {
     /// server has unless this is false. `true` also adds a `Count` row for
     /// each document, which TypeScript does not have.
     pub analytics: Option<bool>,
+    /// The gateway to a language model. It is off without this object.
     pub ai: Option<ph_ai::Options>,
+    /// Send metrics and traces to an OpenTelemetry collector. It is off without
+    /// this object.
     pub telemetry: Option<ph_telemetry::Options>,
     /// Report failures to a service that understands the Sentry protocol.
     pub error_reports: Option<ph_telemetry::ErrorReports>,
-    /// Absent activates all static plugin exports. An explicit list selects
-    /// only the named plugin modules in the given order.
+    /// The lifecycle plugins to run, in this order. Without a list, all
+    /// plugins of the packages run.
     pub host_plugins: Option<Vec<ph_host::plugins::Selection>>,
-    /// Package name to operator-supplied PostgreSQL environment variable.
-    /// The code of the package can read this URL.
+    /// The variable with the PostgreSQL URL for the tables of a package, by
+    /// package name. The code of the package can read this URL.
     pub extension_databases: std::collections::BTreeMap<String, String>,
     /// The variable with the PostgreSQL URL for the tables of all packages
     /// that `extension_databases` does not name.
     pub extension_database: Option<String>,
-    /// Package name to the variables of this server that its code can read.
-    /// This holds names, never values.
+    /// The variables of this server that the code of a package can read, by
+    /// package name. This holds names, never values.
     pub extension_environment: std::collections::BTreeMap<String, Vec<String>>,
     /// Stop the start when a package subgraph fails. Without it the server
     /// leaves such a subgraph out.
     pub strict_extensions: bool,
     /// Limits of each process of package code.
     pub extension_limits: crate::ExtensionLimits,
+    /// Workflow definitions that this server runs.
     pub workflows: Vec<ph_workflow::Workflow>,
-    /// An explicit host plugin can mount the runtime before any definitions
-    /// are installed. Serving workflows always requires an administrator.
+    /// Run workflows, also before there is a definition. `false` refuses the
+    /// workflows of the settings. Workflows need an administrator.
     pub workflow_runtime: Option<bool>,
     /// Also run the published version of each `powerhouse/workflow` document.
     /// Otherwise a server only stores and syncs these documents.
     /// `workflowRuntime: false` wins.
     pub workflow_documents: bool,
+    /// OAuth applications and connections for workflow pieces.
     pub workflow_oauth: Option<ph_workflow::oauth::Settings>,
+    /// What each workflow can use, by workflow ID.
     pub workflow_access: std::collections::BTreeMap<String, ph_workflow::pieces::Grant>,
+    /// Limits of workflow runs.
     pub workflow_limits: ph_workflow::Limits,
+    /// Other servers to synchronize with.
     pub peers: Vec<Peer>,
     /// Where an administrator can load newly approved packages from.
     #[serde(skip)]
@@ -238,19 +255,28 @@ impl ConfigFile {
 pub struct ServerConfig {
     /// A public Connect site. GraphiQL remains available at /explorer.
     pub connect: Option<Connect>,
+    /// The address to listen on.
     pub host: IpAddr,
+    /// The port to listen on. 0 takes a free one.
     pub port: u16,
+    /// Accept the policy `OPEN` on a network address. Everybody who reaches it
+    /// can then read and write.
     pub allow_public_open: bool,
+    /// The origin that clients use, such as `https://docs.example.org`.
     pub public_url: Option<String>,
+    /// Take the client address, host and protocol from the headers of a proxy.
     pub trust_forwarded_headers: bool,
     /// Origins of the web pages that can use this server, or `*` for all.
     pub origins: Vec<String>,
-    /// More host names that requests can use, or `*` for all. See
-    /// [`Config::trust`].
+    /// More host names that requests can use, or `*` for all.
+    ///
+    /// See [`Config::trust`].
     pub allowed_hosts: Vec<String>,
+    /// Serve a GraphQL schema for each document model.
     pub model_graphs: bool,
     /// Serve drives as paged trees at `/graphql/reactor-drive-nodes`.
     pub drive_nodes: bool,
+    /// Serve `/metrics`.
     pub metrics: bool,
     /// The variable with a token that can read `/metrics` and nothing else.
     /// The default is `PH_METRICS_TOKEN`, which can be missing.
@@ -259,21 +285,26 @@ pub struct ServerConfig {
     /// Another listener that only serves `/metrics`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics_address: Option<SocketAddr>,
-    /// Mutating inspection endpoints also require a verified listed admin.
     /// Serve the read-only integrity and progress graph.
     pub inspection: bool,
+    /// Also serve the inspection calls that change something. They need a
+    /// listed administrator.
     pub inspection_admin: bool,
     /// Integrity checks that one caller may start in a minute. Operators have
     /// no limit.
     pub inspection_calls_per_minute: u32,
+    /// How long a stop waits for requests in progress.
     pub drain_seconds: u64,
+    /// The time for a response to start.
     pub request_seconds: u64,
     /// How long a start waits for another server that has the store. 0 does
     /// not wait. The default is 5 seconds more than `node.leaseMs`, so that
     /// one start after a crash succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_wait_ms: Option<u64>,
+    /// What one client can ask for.
     pub limits: ph_api::Limits,
+    /// The path below which all routes are, such as `/api`.
     pub prefix: String,
 }
 impl Default for ServerConfig {
@@ -336,6 +367,7 @@ pub struct Connect {
     /// The ZIP of the site. The command line or the environment can name it
     /// for the other settings.
     pub bundle: PathBuf,
+    /// The digest that the ZIP must have.
     pub sha256: Option<String>,
     /// Changes to the public `powerhouse.config.json` of the site for this
     /// deployment, in the shape of the whole file.
@@ -397,10 +429,16 @@ pub enum AccessMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccessControl {
+    /// `licensed` asks a gate service about each caller.
     pub mode: AccessMode,
+    /// The address of the gate service. `licensed` needs it.
     pub gate_url: Option<String>,
+    /// The variable with the token for the gate service.
     pub gate_token_env: String,
+    /// The ID of this application at the gate service.
     pub app_id: Option<String>,
+    /// How long an earlier answer counts while the gate service does not
+    /// answer.
     pub grace_ms: u64,
 }
 impl Default for AccessControl {
@@ -418,12 +456,22 @@ impl Default for AccessControl {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Access {
+    /// Ask an external service who can use this server.
     pub access: AccessControl,
+    /// Refuse every request without a valid token.
     pub require_authenticated_caller: bool,
+    /// Exact paths that need no token then.
     pub require_authenticated_caller_exempt_paths: Vec<String>,
+    /// The `did:key` of each server whose purge messages this one follows. A
+    /// purge cannot be undone.
     pub purge_authorities: Vec<String>,
+    /// `OPEN` checks nobody, `ADMIN_ONLY` accepts the administrators, and
+    /// `DOCUMENT_PERMISSIONS` follows the grants of each document.
     pub policy: AuthorizationPolicy,
+    /// The addresses of the administrators.
     pub admins: Vec<String>,
+    /// Refuse callers without a grant on documents that have no permissions of
+    /// their own.
     pub protected_by_default: bool,
     /// The name that every token must have as its audience. Without it, a
     /// token without an audience is accepted too, because Connect sends none.
@@ -487,13 +535,23 @@ impl Access {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attachments {
+    /// Store and serve files.
     pub enabled: bool,
+    /// The S3 bucket for the files.
     pub bucket: Option<String>,
+    /// Let clients upload to S3 directly.
     pub s3: Option<ph_attachments::S3Config>,
+    /// The folder for the files. The default is `attachments` in
+    /// `node.dataDir`.
     pub directory: Option<PathBuf>,
+    /// The largest file.
     pub max_bytes: u64,
+    /// The variable with the secret that signs download links, at least 32
+    /// characters.
     pub signing_secret_env: String,
+    /// How long a download link works.
     pub download_ttl_seconds: u32,
+    /// How long an upload can take to start or, with S3, to finish.
     pub reservation_ttl_seconds: u32,
     /// Reservations that one account can have open. 0 turns the limit off.
     pub max_open_reservations: u32,
@@ -1097,12 +1155,16 @@ pub struct Options {
     /// JSON settings. Relative paths resolve from this file.
     #[arg(short, long, env = "PH_SWITCHBOARD_CONFIG")]
     pub config: Option<PathBuf>,
+    /// The address to listen on.
     #[arg(long)]
     pub host: Option<IpAddr>,
+    /// The port to listen on. 0 takes a free one.
     #[arg(short, long)]
     pub port: Option<u16>,
+    /// The folder of the store, the keys and the attachments.
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
+    /// Keep all documents in memory. They are gone after a stop.
     #[arg(long)]
     pub memory: bool,
     /// Serve the example models of the tutorials.
@@ -1111,27 +1173,29 @@ pub struct Options {
     /// Remove the example models that the settings file enables.
     #[arg(long, conflicts_with = "examples")]
     pub no_examples: bool,
+    /// Do not store or serve files.
     #[arg(long)]
     pub no_attachments: bool,
-    /// Serve an immutable Connect web application at the server root.
+    /// Serve the ZIP of a Connect web application at the root of the server.
     #[arg(long)]
     pub connect: Option<PathBuf>,
-    /// Require this exact bundle digest on startup.
+    /// The digest that the web application must have.
     #[arg(long, requires = "connect")]
     pub connect_sha256: Option<String>,
+    /// Apply the stored operations of every document again at the start.
     #[arg(long)]
     pub rebuild: bool,
     /// Accept, for this start, access settings that open documents which were
     /// protected before. Later starts do not need it.
     #[arg(long)]
     pub confirm_open: bool,
-    /// Maximum concurrent reductions. Zero selects serial execution.
+    /// The most reducers at the same time. 0 runs one after the other.
     #[arg(long)]
     pub workers: Option<usize>,
-    /// Publish committed snapshots on an independent worker.
+    /// Update the read models in a separate task.
     #[arg(long, num_args=0..=1, default_missing_value="true",require_equals=true)]
     pub projection_worker: Option<bool>,
-    /// Digest-pinned package manifest, repeatable.
+    /// The `powerhouse.json` of a package. Repeat it for more packages.
     #[arg(long)]
     pub package: Vec<PathBuf>,
     /// Prepare the store, models and schemas and exit without listening.

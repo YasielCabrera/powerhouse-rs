@@ -34,6 +34,7 @@ jobs:
           cache: clippy
           save-cache: true
       - run: npm run check
+      - run: npm run docs
 
   # `rust` and `hosts` are the two halves of `npm run verify -- core`.
   rust:

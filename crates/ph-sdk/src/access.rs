@@ -13,10 +13,15 @@ use std::collections::BTreeSet;
 /// A principal is a single account, app key, group, predicate or everyone.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Principal {
+    /// An account, by its address.
     Address(String),
+    /// An app key, as a `did:key`.
     Key(String),
+    /// The members of a group document, by its ID.
     Group(String),
+    /// Every caller for whom the condition is true.
     Match(Value),
+    /// Every caller, also without a sign-in.
     Anyone,
 }
 impl Principal {
@@ -52,6 +57,7 @@ impl Grant {
             "capability":{"can":can,"scope":scope}
         }))
     }
+    /// Let a principal read a scope.
     pub fn read(id: &str, principal: Principal, scope: &str) -> Self {
         Self::allow(id, principal, scope, "read")
     }
@@ -60,25 +66,32 @@ impl Grant {
     pub fn execute(id: &str, principal: Principal, scope: &str) -> Self {
         Self::allow(id, principal, scope, "execute")
     }
+    /// Replace the description, which is the ID at first.
     pub fn description(mut self, description: &str) -> Self {
         self.0["description"] = description.into();
         self
     }
+    /// Limit the grant to these operations.
     pub fn operations(mut self, operations: &[&str]) -> Self {
         self.0["capability"]["operation"] = json!(operations);
         self
     }
+    /// Refuse what the grant describes, instead of allowing it.
     pub fn deny(mut self) -> Self {
         self.0["effect"] = "deny".into();
         self
     }
+    /// Apply the grant only when the condition is true.
     pub fn when(mut self, condition: Value) -> Self {
         self.0["where"] = condition;
         self
     }
+    /// The grant as JSON.
     pub fn value(&self) -> &Value {
         &self.0
     }
+    /// Check the grant for a document type. An empty type skips the check of
+    /// the operations.
     pub fn validate(&self, model: &str) -> Result<()> {
         validate_grant(&self.0, model)?;
         Ok(())
@@ -102,6 +115,7 @@ fn policy(model: &str, creator: &str, grants: Vec<Grant>) -> Result<Value> {
 }
 
 impl Client {
+    /// The permissions of a document.
     pub fn sharing(&self, key: &DocumentKey) -> Sharing {
         Sharing {
             client: self.clone(),
@@ -146,9 +160,11 @@ impl Client {
         Ok(())
     }
 
+    /// Create a document that only this app key can use at first.
     pub async fn create_protected(&self, model: &str, options: Creation) -> Result<WriteHandle> {
         self.create_protected_at(model, None, options).await
     }
+    /// As [`Self::create_protected`], with a version of the model.
     pub async fn create_protected_at(
         &self,
         model: &str,
@@ -216,6 +232,7 @@ impl Client {
         Ok(options)
     }
 
+    /// The members of a group document.
     pub fn roster(&self, key: &DocumentKey) -> Roster {
         Roster {
             client: self.clone(),
@@ -233,6 +250,7 @@ pub struct Sharing {
 }
 
 impl Sharing {
+    /// The current permissions as JSON.
     pub async fn policy(&self) -> Result<Value> {
         Ok(self.client.read().require(&self.key).await?.state[AUTH].clone())
     }
@@ -273,9 +291,11 @@ impl Sharing {
         self.submit(Action::scoped(AUTH, "INITIALIZE_AUTH", auth))
             .await
     }
+    /// Protect an open document, with a grant for this app key alone.
     pub async fn protect(&self) -> Result<Job> {
         self.initialize(vec![self.client.owner_grant()]).await
     }
+    /// Add a grant, or replace the one with the same ID.
     pub async fn set(&self, grant: Grant) -> Result<Job> {
         self.client.check_policy_features(grant.value())?;
         if let Some(doc) = self.client.read().get(&self.key).await? {
@@ -287,6 +307,7 @@ impl Sharing {
         }
         self.submit(grant.action()?).await
     }
+    /// Move a grant to another position. A later grant wins.
     pub async fn move_to(&self, id: &str, index: u32) -> Result<Job> {
         self.submit(Action::scoped(
             AUTH,
@@ -295,12 +316,14 @@ impl Sharing {
         ))
         .await
     }
+    /// Remove a grant.
     pub async fn remove(&self, id: &str) -> Result<Job> {
         self.submit(Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":id})))
             .await
     }
 }
 
+/// The members of a group document. Grants can name the group.
 #[derive(Clone)]
 pub struct Roster {
     client: Client,
@@ -315,6 +338,7 @@ impl Roster {
         );
         Ok(doc)
     }
+    /// The addresses of the members.
     pub async fn members(&self) -> Result<Vec<String>> {
         let doc = self.document().await?;
         Ok(serde_json::from_value(
@@ -334,9 +358,11 @@ impl Roster {
             .apply(&key, Action::new(operation, json!({"address":address})))
             .await
     }
+    /// Add an account.
     pub async fn add(&self, address: &str) -> Result<Document> {
         self.change("ADD_MEMBER", address).await
     }
+    /// Remove an account.
     pub async fn remove(&self, address: &str) -> Result<Document> {
         self.change("REMOVE_MEMBER", address).await
     }

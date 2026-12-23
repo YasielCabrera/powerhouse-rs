@@ -1,3 +1,5 @@
+//! The derive macro of `ph-model`. Use it as `ph_model::ModelType`.
+#![warn(missing_docs)]
 use proc_macro::TokenStream;
 use quote::quote;
 use serde_rename_rule::RenameRule;
@@ -6,6 +8,7 @@ use syn::{
     punctuated::Punctuated,
 };
 
+/// Describe a Rust type in the schema of a document model.
 #[proc_macro_derive(ModelType, attributes(ph, serde))]
 pub fn derive_model_type(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

@@ -31,8 +31,10 @@ fn keep<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Option<u3
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Override {
+    /// Operations between two keyframes. 10 when nothing sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<u32>,
+    /// The number of newest keyframes to keep. `null` keeps all.
     #[serde(deserialize_with = "keep", skip_serializing_if = "Option::is_none")]
     pub keep: Option<Option<u32>>,
 }
@@ -48,7 +50,9 @@ impl Override {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// The rule for every document type.
     pub default: Override,
+    /// Other rules by document type.
     pub types: BTreeMap<String, Override>,
 }
 impl Settings {
