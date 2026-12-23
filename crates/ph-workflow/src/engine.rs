@@ -13,6 +13,7 @@ use crate::{
     template::step_input,
 };
 use anyhow::{Context, bail, ensure};
+use futures::future::BoxFuture;
 use ph_extensions::{CancellationToken, Task, async_trait};
 use ph_sdk::reactor::{Observation, Observer};
 use ph_store::{Lease, Store};
@@ -606,17 +607,20 @@ impl Engine {
         }
     }
     /// End a run because of its workflow's state or policy, not its work.
-    async fn stop_run(
-        &self,
+    fn stop_run<'a>(
+        &'a self,
         job: Job,
-        lease: &Lease,
-        name: &str,
+        lease: &'a Lease,
+        name: &'a str,
         reason: impl Into<String>,
-    ) -> Result<Run> {
-        let mut job = self.complete(job).await?;
-        job.entry.run.error_name = Some(name.into());
-        self.finish(job, lease, Status::Cancelled, Some(reason.into()))
-            .await
+    ) -> BoxFuture<'a, Result<Run>> {
+        let reason = reason.into();
+        Box::pin(async move {
+            let mut job = self.complete(job).await?;
+            job.entry.run.error_name = Some(name.into());
+            self.finish(job, lease, Status::Cancelled, Some(reason))
+                .await
+        })
     }
     /// Tell the operator about a failed run, as `onFailure` asks.
     async fn report_failure(&self, run: &Run) -> Result<()> {
@@ -642,7 +646,17 @@ impl Engine {
         }
         Ok(())
     }
-    async fn finish(
+    /// Boxed, so that it takes no room on the stack below a step.
+    fn finish<'a>(
+        &'a self,
+        job: Job,
+        lease: &'a Lease,
+        status: Status,
+        error: Option<String>,
+    ) -> BoxFuture<'a, Result<Run>> {
+        Box::pin(self.record_end(job, lease, status, error))
+    }
+    async fn record_end(
         &self,
         job: Job,
         lease: &Lease,

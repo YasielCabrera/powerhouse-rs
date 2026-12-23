@@ -1,10 +1,8 @@
 //! One workflow calling another, as Activepieces' subflows piece does it. Its
 //! requests go to an address that only this host answers.
 use crate::{
-    Answer, Engine, Parent, Result, Services, Value, Workflow, json,
-    sealed::Given,
-    services::HOST_ORIGIN,
-    sources::{SourceStatus, callable},
+    Answer, Engine, Parent, Result, Services, Value, Workflow, json, sealed::Given,
+    services::HOST_ORIGIN, sources::callable,
 };
 use anyhow::Context;
 use ph_sdk::Subject;
@@ -142,11 +140,7 @@ impl Engine {
         {
             return Ok(message(403, "A run can only call on its own behalf"));
         }
-        let enabled = self
-            .source(&flow.id)
-            .await?
-            .is_some_and(|s| s.status == SourceStatus::Enabled);
-        if !enabled {
+        if !self.enabled(&flow.id).await? {
             return Ok(message(
                 409,
                 format!("Workflow \"{}\" is not enabled", flow.id),
@@ -181,10 +175,12 @@ impl Engine {
             run_id: run.id.clone(),
             waitpoint_id,
         });
-        Ok(match self.deliver_now(&flow.id, given, parent).await {
-            Ok(runs) => reply(200, json!({"runId":runs.first()})),
-            Err(error) => message(500, error.to_string()),
-        })
+        Ok(
+            match Box::pin(self.deliver_now(&flow.id, given, parent)).await {
+                Ok(runs) => reply(200, json!({"runId":runs.first()})),
+                Err(error) => message(500, error.to_string()),
+            },
+        )
     }
     /// The token of a resume URL that this host handed out.
     fn callback_token(&self, url: &str) -> Option<String> {
