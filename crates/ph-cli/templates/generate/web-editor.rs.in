@@ -9,6 +9,8 @@ pub const NAME: &str = "@TITLE@";
 // Read the state into the model's own type with props.document.global. Send
 // a change with props.dispatch.send("ACTION", &Input { ... }).await, and the
 // component renders again with the resulting document.
+// props.context has undo, attached files, the user, the theme and the other
+// documents of the drive.
 #[function_component]
 pub fn Editor(props: &EditorProps) -> Html {
     let state = &props.document.state["global"];

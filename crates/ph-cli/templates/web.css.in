@@ -10,7 +10,8 @@
   align-items: center;
   gap: .5rem;
 }
-.ph-note header { justify-content: space-between; color: #116455; font-weight: 600; }
+.ph-note header { color: #116455; font-weight: 600; }
+.ph-note header span { margin-right: auto; }
 .ph-note h2 { margin: 1rem 0; font: 600 clamp(24px, 4vw, 34px)/1.15 Georgia, serif; overflow-wrap: anywhere; }
 .ph-note textarea {
   width: 100%;

@@ -28,12 +28,14 @@ const dispatchDenied = () =>
   Error(
     "ProcessorDispatchDenied: set allowDispatch: true on the processor to write through dispatch",
   );
+// The hooks of Connect know these errors only by the name in TypeScript.
+const names = { AUTH_EVALUATION_UNSUPPORTED: "AuthEnforcementDisabledError" };
 const errorInfo = (error) => {
   const message = String(error?.message ?? error);
   const first = message.split(":")[0];
   const name = /^[A-Za-z]+Error$/.test(first)
     ? first
-    : (error?.name ?? "Error");
+    : (names[first] ?? error?.name ?? "Error");
   if (name === "OperationRejectedError") {
     try {
       return {

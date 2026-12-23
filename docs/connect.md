@@ -75,6 +75,59 @@ A generated project keeps each component in `web/src/editors` and `ph-rs generat
 
 A component takes `&ph_web::EditorProps`. Read typed state with `props.document.global::<State>()`. Clone `props.dispatch` into the event handler. Await `dispatch.send("SET_TEXT", &input)` for a single edit or `dispatch.batch(&actions)` for a group. The returned document is the read result of the write. Display errors to the user and keep their draft. The adapter updates a component in place, releases it when selection changes and refuses stale writes.
 
+`props.context` is what the page offers besides the document. It is an `Option`, so a component that passes only the document and the dispatcher to another component still compiles. Connect always sets it. `context.state()` and `context.nodes()` return what the page knows now. A component that has read one of them renders again when it changes. The first call of `nodes` loads the list of the drive. The methods run in the page with its session and its worker, as the hooks of a React editor do, so they have the same rights and no other way to the store. A call for a document that is no longer open returns an error.
+
+```rust
+let Some(context) = props.context.clone() else { return html! {} };
+let undo = {
+    let context = context.clone();
+    move |_| {
+        let context = context.clone();
+        spawn_local(async move { let _ = context.undo().await; });
+    }
+};
+html! { <button onclick={undo} disabled={!context.state().can_undo}>{"Undo"}</button> }
+```
+
+To write a drive app, export the component with the document type `ph_web::DRIVE`. It opens drives of both kinds, `powerhouse/document-drive` and `powerhouse/reactor-drive`. `props.document` is the drive. Connect uses the app for a drive whose preferred editor is the id of the app, and offers it in **Create New Drive**.
+
+```rust
+ph_web::export_editors!(
+    (Notes, TYPE, "notes-editor", "Notes"),
+    (Home, ph_web::DRIVE, "team-home", "Team home"),
+);
+```
+
+| Feature | In a Yew component |
+| --- | --- |
+| Undo and redo | `context.undo()`, `context.redo()`, `state.can_undo` and `state.can_redo`, for the `global` scope as in the toolbar of Connect |
+| Read-only page | `state.read_only`: Connect shows an earlier revision, or the site does not let this user edit |
+| Permission for an action | `context.allowed(&actions)`, as `useCanExecute`. `None` is no verdict: the site does not enforce policies, or its client cannot ask, as in the `remote` mode. Ask again when the user or the document changes |
+| User | `state.user` with the address, DID, name and image. It has no credential |
+| Attached files | `context.upload`, `context.download`, `context.save` and `state.attachments`. Send the returned reference in an action |
+| Documents of the drive | `context.nodes()` lists them with their folders. `context.read(id)` reads the state of one, `context.open(id)` opens one and `context.open_drive()` goes to the root |
+| Drive app | `ph_web::DRIVE`, `state.drive` with the open folder |
+| Theme | `state.theme` |
+| `DocumentToolbar` and the other components of the design system | React only. Build the controls in Yew |
+| Revision history screen, and the state at an earlier revision | React only. The component gets `read_only` and the current state |
+| Updates of another document while it is on the screen | React only. `read` answers once |
+| Create, rename, move or delete documents and folders | React only |
+| Drag and drop of files, dialogs and messages of Connect | React only |
+| Settings of an editor or a drive app, such as external controls and allowed document types | React only |
+| State of the connection and the synchronization | React only |
+| Sign-in and sign-out | React only. Connect has its own button |
+| Progress and cancellation of an upload | React only |
+| Analytics hooks, tables of processors and tools of the assistant | React only |
+
+These decisions can still change:
+
+- `read_only` does not include the policy of the document. A verdict can depend on the input of an action, so a component asks with `allowed`. Only the write itself decides.
+- An open document takes the place of a Yew drive app. The app stays mounted and hidden, and keeps its state. A React app can show its own frame around the document.
+- The page passes the state and the nodes as two texts, so that an undo does not parse a large drive again.
+- A component gets the list of the whole drive, not of the open folder.
+
+A component of an earlier version needs no change, and it still renders only for its document. Only code that names every field of `EditorProps` has to add `context`.
+
 ### A TypeScript editor and a Rust model
 
 ![Field Notes with the Sprint checklist open](images/field-notes.png)
