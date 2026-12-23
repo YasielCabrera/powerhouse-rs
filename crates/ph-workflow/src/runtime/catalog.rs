@@ -1,5 +1,9 @@
 use super::*;
-use crate::{CORE, redact::Known};
+use crate::{
+    CORE,
+    redact::Known,
+    versions::{Fit, is_host_bound},
+};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 fn nodes(v: &Value, depth: usize) -> Vec<Value> {
@@ -260,18 +264,32 @@ impl RuntimeGraph {
         let versions = versions.filter_map(|v| Some((semver::Version::parse(v).ok()?, v)));
         versions.max().map(|(_, version)| version)
     }
-    /// A block and its piece. Every version of the core piece is the one here.
+    /// The installed version that runs a block.
+    fn resolution(&self, [piece, version, name, kind]: [&str; 4]) -> Fit {
+        if piece != CORE {
+            return self.engine.resolve_block(kind, piece, version, name);
+        }
+        let core = self.latest(CORE).unwrap_or_default();
+        let has = LISTS.iter().any(|(own, list)| {
+            let known = self.pieces.get(&(CORE.to_owned(), core.to_owned()));
+            *own == kind && known.is_some_and(|known| named(&known[*list], name).is_some())
+        });
+        Fit::installed(piece, (kind, name), version, has.then_some(core), core)
+    }
+    /// A block and the version of its piece that runs it.
     fn block(&self, b: &Value) -> Result<Option<(Listed<'_>, &Value)>> {
         let (piece, version) = (text(b, "pieceName")?, text(b, "pieceVersion")?);
         let (name, kind) = (text(b, "name")?, text(b, "kind")?);
-        let found = self
-            .listed()
-            .into_iter()
-            .find(|p| p.name == piece && (piece == CORE || p.version == version));
-        let key = LISTS.iter().find(|(name, _)| *name == kind);
+        let Some((_, key)) = LISTS.iter().find(|(name, _)| *name == kind) else {
+            return Ok(None);
+        };
+        let Some(version) = self.resolution([piece, version, name, kind]).version else {
+            return Ok(None);
+        };
+        let mut pieces = self.listed().into_iter();
+        let found = pieces.find(|p| p.name == piece && p.version == version);
         Ok(found
-            .zip(key)
-            .and_then(|(piece, (_, key))| Some((named(&piece.piece[*key], name)?, piece)))
+            .and_then(|piece| Some((named(&piece.piece[*key], name)?, piece)))
             .map(|(entry, piece)| (piece, entry)))
     }
     fn descriptor(&self, b: &Value) -> Result<Value> {
@@ -388,6 +406,14 @@ impl RuntimeGraph {
         secret: Option<&crate::Secret>,
         editing: Option<&crate::Editing<'_>>,
     ) -> Result<Option<Value>> {
+        let (piece, pinned, name) = block;
+        let found = kind
+            .as_str()
+            .map(|kind| self.resolution([piece, pinned, name, kind]));
+        let Some(version) = found.and_then(|found| found.version) else {
+            return Ok(None);
+        };
+        let block = &(piece.clone(), version, name.clone());
         let action = if kind == "trigger" {
             let trigger = self.engine.piece_triggers.get(block);
             trigger.map(|t| t as &dyn crate::Action)
@@ -507,41 +533,11 @@ impl RuntimeGraph {
                     self.engine.workflow(id)?.definition.clone()
                 };
                 let row = |id: &str, piece: &str, version: &str, name: &str, kind: &str| {
-                    let b =
-                        json!({"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind});
-                    let found = self
-                        .block(&b)
-                        .ok()
-                        .flatten()
-                        .map(|(piece, _)| piece.version);
-                    let mut row = json!({"stepId":id,"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,
-                        "resolvedVersion":found,"source":found.map(|_|"local"),
-                        "match":if found.is_some(){"exact"}else{"missing"}});
-                    let latest = self.latest(piece);
-                    row["latestVersion"] = json!(latest);
-                    if piece == CORE && found.is_some() {
-                        row["match"] = json!("installed");
-                    }
-                    let has = |version| {
-                        let key = (piece.to_owned(), String::from(version));
-                        self.pieces.contains_key(&key)
-                    };
-                    row["note"] = json!(match (found, latest) {
-                        (Some(own), _) if own != version => Some(format!(
-                            "Runs the installed {own}; the block pins {version}"
-                        )),
-                        (Some(_), _) => None,
-                        (None, None) => Some(format!("No source has the piece {piece}")),
-                        (None, Some(own)) if piece == CORE =>
-                            Some(format!("{piece}@{own} has no {kind} \"{name}\"")),
-                        (None, Some(_)) if has(version) =>
-                            Some(format!("{piece}@{version} has no {kind} \"{name}\"")),
-                        // This server runs no other version than the pinned one.
-                        (None, Some(own)) => Some(format!(
-                            "Pinned {version} is not available; this server has {own}"
-                        )),
-                    });
-                    row
+                    let found = self.resolution([piece, version, name, kind]);
+                    let source = found.version.is_some().then_some("local");
+                    json!({"stepId":id,"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,
+                        "resolvedVersion":found.version,"source":source,"match":found.matched,
+                        "note":found.note,"latestVersion":self.latest(piece)})
                 };
                 let mut result = vec![];
                 if let Some(t) = &definition.trigger {
@@ -598,7 +594,7 @@ impl RuntimeGraph {
         let version = a["version"].as_str();
         let found = pieces.iter().find(|p| {
             a["packageName"] == p.name
-                && (p.name == CORE || version.is_none_or(|version| version == p.version))
+                && (is_host_bound(p.name) || version.is_none_or(|version| version == p.version))
         });
         Ok(found.map_or(Value::Null, |piece| match field {
             "pieceActions" => piece.blocks("actions"),

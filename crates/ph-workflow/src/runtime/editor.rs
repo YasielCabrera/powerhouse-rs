@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
-    CORE, Schedule, Step, Workflow,
+    CORE, Schedule, Step, Trigger, VersionMatch, Workflow,
     blocks::iso,
     erasure::{began_with, mentions},
     journal::{Job, RUNS, Test},
     redact::Known,
+    versions::Fit,
 };
 use ph_sdk::{GLOBAL, system_models::connection};
 use ph_store::Commit;
@@ -105,6 +106,14 @@ impl Workflow {
         Ok(flow)
     }
 }
+/// The version that runs a trigger, how it fits and why.
+fn version_of(engine: &Engine, t: &Trigger) -> (String, VersionMatch, Option<String>) {
+    let fit = engine.trigger_version(t);
+    let core = fit.is_none().then_some(VersionMatch::Installed);
+    let (version, matched, note) = Fit::parts(fit, &t.piece_version);
+    let matched = matched.or(core).unwrap_or(VersionMatch::Exact);
+    (version, matched, note)
+}
 impl Engine {
     /// Show what a running step has reported so far.
     pub(super) fn live(&self, mut run: Run) -> Run {
@@ -128,10 +137,15 @@ impl Engine {
             .await
             .map_err(|_| anyhow::anyhow!("Credential unavailable"))?;
         let flow = self.workflow(flow)?;
-        let versions = flow.definition.versions_of(piece);
+        let d = &flow.definition;
+        let steps = d.steps.iter().filter(|step| step.piece_name == piece);
+        let trigger = d.trigger.iter().filter(|t| t.piece_name == piece);
+        let versions = steps.filter_map(|step| self.step_version(step)?.version);
+        let versions = versions.chain(trigger.filter_map(|t| self.trigger_version(t)?.version));
+        let versions: BTreeSet<_> = versions.collect();
         let node = self
             .piece_blocks()
-            .find(|(name, version, _)| *name == piece && versions.contains(version))
+            .find(|(name, version, _)| *name == piece && versions.contains(*version))
             .map(|(_, _, block)| block);
         let Some(block) = node else {
             return Ok(json!({"ok":true,"detail":"Credential available"}));
@@ -492,6 +506,7 @@ impl RuntimeGraph {
                 if !self.reads(ctx, &flow.id).await? {
                     continue;
                 }
+                let (version, matched, note) = version_of(e, t);
                 if e.piece_trigger(&flow.id).is_some() {
                     let row = e.source(&flow.id).await?;
                     let row = row.as_ref();
@@ -502,7 +517,7 @@ impl RuntimeGraph {
                     };
                     let time = |at: Option<u64>| at.map(iso).transpose();
                     states.push(json!({"workflowId":flow.id,"pieceName":t.piece_name,"triggerName":t.trigger_name,
-                        "pieceVersion":t.piece_version,"pieceSource":"local","versionMatch":"exact","status":status,
+                        "pieceVersion":version,"pieceSource":"local","versionMatch":matched,"versionNote":note,"status":status,
                         "intervalMs":row.map_or(0,|r|r.interval.min(i32::MAX as u64)),
                         "nextPollAt":time(row.and_then(|r|r.next))?,"lastPollAt":time(row.and_then(|r|r.last))?,
                         "lastError":row.and_then(|r|r.error.as_ref()),"consecutiveFailures":row.map_or(0,|r|r.failures),
@@ -524,18 +539,25 @@ impl RuntimeGraph {
                 } else {
                     0
                 };
+                let missing = matched == VersionMatch::Missing;
+                let status = match parked.contains(&flow.id) {
+                    true => "PARKED",
+                    false if missing => "ERROR",
+                    false => "ENABLED",
+                };
                 states.push(json!({"workflowId":flow.id,"pieceName":t.piece_name,"triggerName":t.trigger_name,
-                    "intervalMs":interval,"nextPollAt":next.map(iso).transpose()?,"consecutiveFailures":0,"renewFailures":0,
-                    "pieceVersion":t.piece_version,"pieceSource":"local","versionMatch":"exact",
-                    "status":if parked.contains(&flow.id){"PARKED"}else{"ENABLED"}}));
+                    "lastError":note.as_ref().filter(|_| missing),"intervalMs":interval,"nextPollAt":next.map(iso).transpose()?,"consecutiveFailures":0,"renewFailures":0,
+                    "pieceVersion":version,"pieceSource":"local","versionMatch":matched,"versionNote":note,
+                    "status":status}));
             }
             for (flow, reason) in e.refused() {
                 let Some(t) = &flow.definition.trigger else {
                     continue;
                 };
                 if self.reads(ctx, &flow.id).await? {
+                    let (version, matched, note) = version_of(e, t);
                     states.push(json!({"workflowId":flow.id,"pieceName":t.piece_name,"triggerName":t.trigger_name,
-                        "pieceVersion":t.piece_version,"pieceSource":"local","versionMatch":"exact","status":"ERROR",
+                        "pieceVersion":version,"pieceSource":"local","versionMatch":matched,"versionNote":note,"status":"ERROR",
                         "intervalMs":0,"lastError":reason,"consecutiveFailures":0,"renewFailures":0}));
                 }
             }

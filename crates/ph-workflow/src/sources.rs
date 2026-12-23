@@ -46,6 +46,10 @@ pub(crate) enum SourceStatus {
 pub(crate) struct Source {
     /// Digest of what it was enabled with. Any difference enables it again.
     version: String,
+    /// The version of the piece that enabled it. A row of an earlier server
+    /// ran the one that the trigger names.
+    #[serde(default)]
+    piece_version: Option<String>,
     trigger: Trigger,
     pub status: SourceStatus,
     webhook: bool,
@@ -66,6 +70,13 @@ pub(crate) struct Source {
     batch: Option<Batch>,
     /// The hook may have registered with its provider before it failed.
     release: bool,
+}
+impl Source {
+    fn is_from(&self, version: &str, piece_version: Option<&str>) -> bool {
+        let named = &self.trigger.piece_version;
+        let own = self.piece_version.as_ref().unwrap_or(named);
+        self.version == version && Some(&**own) == piece_version
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Batch {
@@ -103,6 +114,8 @@ struct Hook<'a> {
     person: Option<&'a Subject>,
     /// Gets the documents that the trigger has data of, also if it fails.
     documents: Option<&'a mut BTreeSet<String>>,
+    /// Another version of the piece takes over the registration.
+    republish: bool,
 }
 impl Hook<'_> {
     fn new(task: &str) -> Hook<'_> {
@@ -115,6 +128,7 @@ impl Hook<'_> {
             known: Known::default(),
             person: None,
             documents: None,
+            republish: false,
         }
     }
 }
@@ -177,11 +191,9 @@ fn config(message: impl Into<String>) -> Failure {
 
 impl Engine {
     pub(crate) fn trigger_block(&self, t: &Trigger) -> Option<&Block> {
-        self.piece_triggers.get(&(
-            t.piece_name.clone(),
-            t.piece_version.clone(),
-            t.trigger_name.clone(),
-        ))
+        let version = self.runs(t)?;
+        let key = (t.piece_name.clone(), version, t.trigger_name.clone());
+        self.piece_triggers.get(&key)
     }
     /// The trigger of a workflow that a piece hook serves.
     pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(Trigger, &Block)> {
@@ -207,6 +219,10 @@ impl Engine {
             return digest(&(t, base, entry.enabled.as_ref().map(|(id, _)| id)));
         }
         digest(&(t, base))
+    }
+    /// The installed version of the piece that runs a trigger.
+    fn runs(&self, t: &Trigger) -> Option<String> {
+        self.trigger_version(t)?.version
     }
     pub(crate) async fn source(&self, flow: &str) -> Result<Option<Source>> {
         Ok(self.source_row(flow).await?.1)
@@ -299,7 +315,7 @@ impl Engine {
         let context = json!({"workflowId":flow,"runId":hook.run,"stepPath":t.id,"propsValue":props,
             "schemas":crate::dynamic::schemas(settings),
             "credential":secret.as_ref().map(|secret| block.reads(secret)),"payload":hook.payload,
-            "webhookUrl":hook.token.and_then(|token|self.hook_url(token)),"isRepublish":false,
+            "webhookUrl":hook.token.and_then(|token|self.hook_url(token)),"isRepublish":hook.republish,
             "publicUrl":self.public_url,"maxFileBytes":self.limits.file_bytes});
         let reply = block
             .invoke(
@@ -478,7 +494,8 @@ impl Engine {
         };
         let Some(row) = row else { return Ok(true) };
         let now = self.store.now_ms().await?;
-        Ok(row.version != self.source_version(flow, &t, block)?
+        let version = self.source_version(flow, &t, block)?;
+        Ok(!row.is_from(&version, self.runs(&t).as_deref())
             || row.batch.is_some()
             || row.next.is_some_and(|at| at <= now)
             || row.renew_at.is_some_and(|at| at <= now)
@@ -544,8 +561,9 @@ impl Engine {
         let t = &t;
         let version = self.source_version(flow, t, block)?;
         let now = self.store.now_ms().await?;
+        let piece_version = self.runs(t);
         let current = row.filter(|row| {
-            row.version == version
+            row.is_from(&version, piece_version.as_deref())
                 && (row.status == SourceStatus::Enabled || row.next.is_none_or(|at| at > now))
         });
         let mut source = match current {
@@ -607,15 +625,23 @@ impl Engine {
             .as_ref()
             .filter(|p| p.version == version)
             .map_or(0, |p| p.failures);
-        if let Some(previous) = &previous {
-            self.release(flow, previous, lease).await?;
+        // The same trigger, with another version of its piece. It keeps its
+        // cursor and its registration, and the piece brings them up to date.
+        let republish = previous
+            .as_ref()
+            .is_some_and(|p| p.version == version && p.status == SourceStatus::Enabled);
+        if !republish {
+            if let Some(previous) = &previous {
+                self.release(flow, previous, lease).await?;
+            }
+            // A new configuration never inherits another one's cursor.
+            self.clear_values(flow, None).await?;
         }
-        // A new configuration never inherits another one's cursor.
-        self.clear_values(flow, None).await?;
         let webhook = block.webhook() && !callable(t);
         let now = self.store.now_ms().await?;
         // The address survives an edit, so a provider that only knows the URL
         // keeps working.
+        let before = previous.as_ref().filter(|_| republish).map(|p| p.created);
         let known = previous.and_then(|p| p.token);
         let token = match (webhook, known) {
             (false, _) => None,
@@ -626,6 +652,7 @@ impl Engine {
         };
         let mut source = Source {
             version,
+            piece_version: self.runs(t),
             trigger: t.clone(),
             status: SourceStatus::Error,
             webhook,
@@ -637,7 +664,7 @@ impl Engine {
             error: None,
             failures,
             token,
-            created: now,
+            created: before.unwrap_or(now),
             renew_at: None,
             renew_error: None,
             renew_failures: 0,
@@ -658,10 +685,14 @@ impl Engine {
             if let Some(token) = &source.token {
                 batch.put(TOKENS, digest(token)?, json!(flow));
             }
-            self.store.commit(batch).await?;
+            // Until the piece answers, the old registration counts.
+            if !republish {
+                self.store.commit(batch).await?;
+            }
             source.next = None;
             let hook = Hook {
                 token: source.token.as_deref(),
+                republish,
                 ..Hook::new("onEnable")
             };
             let work = self.call_hook(flow, t, hook, None);

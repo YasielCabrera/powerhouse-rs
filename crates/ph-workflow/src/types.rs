@@ -27,20 +27,6 @@ pub struct Definition {
     #[serde(default)]
     pub variables: Vec<Variable>,
 }
-impl Definition {
-    pub(crate) fn versions_of(&self, piece: &str) -> BTreeSet<&str> {
-        let steps = self.steps.iter();
-        steps
-            .map(|s| (s.piece_name.as_str(), s.piece_version.as_str()))
-            .chain(
-                self.trigger
-                    .iter()
-                    .map(|t| (t.piece_name.as_str(), t.piece_version.as_str())),
-            )
-            .filter_map(|(name, version)| (name == piece).then_some(version))
-            .collect()
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Trigger {
@@ -314,6 +300,12 @@ pub struct StepRecord {
     /// Set when a person decided the outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled: Option<crate::Settlement>,
+    /// How `piece_version`, which ran, fits the version that the workflow
+    /// names. None if it is that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_match: Option<crate::VersionMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_note: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

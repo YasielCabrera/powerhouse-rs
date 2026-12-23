@@ -316,6 +316,7 @@ impl Engine {
                 self.block(s)?.validate(&f.id, s)?;
             }
         }
+        self.report_versions(f);
         Ok(())
     }
     /// The same for a document. Its editor needs the names of what is missing.
@@ -364,13 +365,10 @@ impl Engine {
             ensure!(s.effect.is_none(), "core steps do not take an effect");
             Ok(Arc::new(Core(s.action_name.clone())))
         } else {
-            self.blocks
-                .get(&(
-                    s.piece_name.clone(),
-                    s.piece_version.clone(),
-                    s.action_name.clone(),
-                ))
-                .cloned()
+            let version = self.step_version(s).and_then(|found| found.version);
+            let key = |version| (s.piece_name.clone(), version, s.action_name.clone());
+            version
+                .and_then(|version| self.blocks.get(&key(version)).cloned())
                 .context("unregistered workflow block or version")
         }
     }
@@ -774,10 +772,13 @@ impl Engine {
                 step.effect_of(self.block(step)?.as_ref(), &input)
             };
             let hash = crate::replay::fingerprint(d, step)?;
+            let fits = (!skip).then(|| self.step_version(step)).flatten();
+            let (version, version_match, version_note) =
+                crate::versions::Fit::parts(fits, &step.piece_version);
             let mut entry = StepRecord {
                 step_id: step.id.clone(),
                 piece_name: step.piece_name.clone(),
-                piece_version: step.piece_version.clone(),
+                piece_version: version,
                 block_name: step.action_name.clone(),
                 key: step.key.clone(),
                 status: StepStatus::Running,
@@ -794,6 +795,8 @@ impl Engine {
                 config_hash: hash,
                 idempotency_key: key,
                 settled: None,
+                version_match,
+                version_note,
             };
             let repeats = !skip && !step.is_core("loop") && effect != Effect::Read;
             let old = if repeats {

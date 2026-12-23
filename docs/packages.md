@@ -480,14 +480,27 @@ A processor can also define `onPurge(documentId)`. Only Rust hosts call it, so p
 
 ### Use a published workflow piece
 
-Activepieces packages run without changes. Install the exact version with your package manager, then import the piece by its export name:
+Activepieces packages run without changes. Run one command in the project folder, and restart the server:
 
 ```sh
-npm install --save-exact @activepieces/piece-http@0.13.8
-ph-rs package import @activepieces/piece-http target/http-piece --no-models --piece http
+ph-rs package add @activepieces/piece-http@0.13.8 --registry https://registry.npmjs.org --piece http
 ```
 
-Start Switchboard with `--package target/http-piece/powerhouse.json`. A step selects the piece with `pieceName`, `pieceVersion` and `actionName`. Import again after you change the version, because a step names the version it was written for.
+`--piece` is the name of the export. [Add a published package to a server](#add-a-published-package-to-a-server) describes the command and its options.
+
+**A server never downloads a piece on its own.** An operator approves each one with this command. A TypeScript server downloads a piece when a workflow names it. This difference is permanent, because a piece runs with the credentials of your connections. `searchPieces` and the piece picker in the editor therefore list only installed pieces. To look for others, use the [list of Activepieces](https://www.activepieces.com/pieces).
+
+A step selects the piece with `pieceName`, `pieceVersion` and `actionName`. **If the server has another version, it runs the closest one**, with the rules of TypeScript:
+
+| `match` | Which installed version runs |
+| --- | --- |
+| `exact` | The one that the step names |
+| `compatible` | The newest one above it without a breaking change. For 0.13.7 this is 0.13.8, but not 0.14.0. For 1.2.0 it is also 1.3.0 |
+| `fallback` | Without a compatible one, the newest older one of the same line. Without that, the newest of all. It can behave differently, so the log has a warning and the run counts it in `warnings` |
+| `installed` | The one that belongs to the server, for `@powerhousedao/piece-core` and `@powerhousedao/piece-reactor` |
+| `missing` | None. The workflow does not start. If only the trigger of a workflow in the settings is missing, the workflow can still be started by hand, and `triggerStates` has the status `ERROR` |
+
+A version without the action or trigger is skipped. `pieceVersion` must be a complete version, not a range. [`blockResolutions`](operations.md#test-a-draft) shows the match and the reason for each block before you publish. The steps of a run and `triggerStates` have them as `versionMatch` and `versionNote`. When you add another version of a piece, it replaces the one before it, and the workflows go on with the new one. A trigger registers again with the new version (`isRepublish`) and keeps its place, so it finds no item twice.
 
 Some actions have fields that depend on other fields, such as the body of an HTTP request. Put the resolved fields in the step's `propertySettings`. The engine uses them to refuse a missing required field and to open the files of a form upload. The [engine tests](../crates/ph-workflow/tests/activepieces.rs) and [server test](../crates/ph-switchboard/tests/workflow_pieces.rs) run five published packages. [Workflow limits and addresses](operations.md#workflow-limits-and-addresses) covers network access.
 

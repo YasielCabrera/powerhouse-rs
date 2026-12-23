@@ -39,6 +39,7 @@ mod runtime;
 mod types;
 mod unconfirmed;
 mod variables;
+mod versions;
 mod waits;
 pub use anyhow::Result;
 pub use async_trait::async_trait;
@@ -58,6 +59,7 @@ use sha2::{Digest, Sha256};
 pub use template::{condition, resolve};
 pub use types::*;
 pub use unconfirmed::{Settled, Settlement};
+pub use versions::VersionMatch;
 
 pub const CORE: &str = "@powerhousedao/piece-core";
 pub(crate) const SUBFLOWS: &str = "@activepieces/piece-subflows";

@@ -320,12 +320,117 @@ async fn the_versions_of_a_draft_say_what_this_server_has() -> Result<()> {
     };
     let one = || json!("1.0.0");
     answer("ok", "exact", Value::Null, one());
-    let note = "Pinned 0.9.0 is not available; this server has 1.0.0";
-    answer("old", "missing", json!(note), one());
+    let note = "Pinned 0.9.0 is not available; runs 1.0.0 from local";
+    answer("old", "fallback", json!(note), one());
     let note = "piece-test@1.0.0 has no action \"gone\"";
     answer("name", "missing", json!(note), one());
     let note = "No source has the piece piece-unknown";
     answer("piece", "missing", json!(note), Value::Null);
+    s.stop().await
+}
+
+/// A workflow names the version that its author had. The server has another.
+#[tokio::test]
+async fn a_workflow_runs_on_the_closest_installed_version() -> Result<()> {
+    let mut w = World::new().await?;
+    w.installed = "0.13.8";
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let key = s.create(me, WORKFLOW, "Versions").await?;
+    let id = &key.document_id;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    for (name, version) in [("same", "0.13.8"), ("patch", "0.13.7"), ("minor", "0.12.0")] {
+        let mut step = step(name, "piece-test", "props", json!({"name":"x"}));
+        step["pieceVersion"] = json!(version);
+        edits.extend(add(step));
+    }
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+
+    let ran = |version: &str| format!("Pinned {version} is not available; runs 0.13.8 from local");
+    let field = format!(
+        r#"blockResolutions(workflowId:"{id}"){{stepId pieceVersion resolvedVersion source match note}}"#
+    );
+    let rows = s.ask(me, &field).await?;
+    let row = |step: &str, wanted: &str, found: &str, note: Value| {
+        json!({"stepId":step,"pieceVersion":wanted,"resolvedVersion":"0.13.8",
+            "source":"local","match":found,"note":note})
+    };
+    let expected = json!([
+        row("same", "0.13.8", "exact", Value::Null),
+        row("patch", "0.13.7", "compatible", json!(ran("0.13.7"))),
+        row("minor", "0.12.0", "fallback", json!(ran("0.12.0"))),
+    ]);
+    let steps = rows.as_array().context("rows")?.iter();
+    let steps: Vec<_> = steps.filter(|row| row["stepId"] != "start").collect();
+    assert_eq!(json!(steps), expected);
+
+    let run = s.fire(me, &key).await?;
+    assert_eq!(run["status"], "SUCCEEDED", "{run}");
+    let field = format!(
+        r#"run(id:"{}"){{warnings warningNotes steps{{stepKey pieceVersion versionMatch versionNote}}}}"#,
+        run["runId"].as_str().context("run")?
+    );
+    let mut run = s.ask(me, &field).await?;
+    let steps = run["steps"].as_array_mut().context("steps")?;
+    steps.sort_by_key(|step| step["stepKey"].to_string());
+    let row = |step: &str, found: &str, note: Value| json!({"stepKey":step,"pieceVersion":"0.13.8","versionMatch":found,"versionNote":note});
+    let expected = json!({
+        "warnings":1,
+        "warningNotes":["Step \"minor\" ran 0.13.8, a fallback for the version it pins"],
+        "steps":[
+            row("minor", "fallback", json!(ran("0.12.0"))),
+            row("patch", "compatible", json!(ran("0.13.7"))),
+            row("same", "exact", Value::Null),
+        ],
+    });
+    assert_eq!(run, expected);
+
+    // A trigger follows the same rules.
+    let polls = s.create(me, WORKFLOW, "Polls").await?;
+    let mut on = trigger("piece-test", "feed", json!({}));
+    on.input["pieceVersion"] = json!("0.13.7");
+    let mut edits = vec![on];
+    edits.extend(add(step("say", CORE, "assert", json!({"value":"x"}))));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &polls, edits).await?;
+    let field = "triggerStates{workflowId status pieceVersion versionMatch versionNote}";
+    let state = until("the trigger is on", async || {
+        let states = s.ask(me, field).await?;
+        let mut states = states.as_array().context("states")?.iter();
+        let own = states.find(|state| state["workflowId"] == polls.document_id);
+        Ok(own.filter(|state| state["status"] == "ENABLED").cloned())
+    })
+    .await?;
+    let expected = json!({"workflowId":polls.document_id,"status":"ENABLED",
+        "pieceVersion":"0.13.8","versionMatch":"compatible","versionNote":ran("0.13.7")});
+    assert_eq!(state, expected);
+    s.stop().await
+}
+
+/// The trigger goes on where the former version of its piece stopped.
+#[tokio::test]
+async fn a_trigger_keeps_its_place_when_its_piece_changes() -> Result<()> {
+    let mut w = World::new().await?;
+    let counts = json!({"id":"counts","definition":{"trigger":{"id":"start",
+        "pieceName":"piece-test","pieceVersion":"1.0.0","triggerName":"counts",
+        "config":{"pollEverySeconds":1}},"steps":[],"edges":[]}});
+    let counts: Workflow = serde_json::from_value(counts)?;
+    let found = async |s: &Server, republished: bool| {
+        until("a poll", async || {
+            let runs = s.engine.list(None, 100).await?.into_iter();
+            let mut runs = runs.map(|run| run.trigger);
+            Ok(runs.find(|item| item["republished"] == republished))
+        })
+        .await
+    };
+    let s = w.serve(vec![counts.clone()], true).await?;
+    assert_eq!(found(&s, false).await?["next"], 0);
+    s.stop().await?;
+    w.installed = "1.0.1";
+    let s = w.serve(vec![counts], true).await?;
+    let next = found(&s, true).await?["next"].as_u64().context("next")?;
+    assert!(next > 0);
     s.stop().await
 }
 
