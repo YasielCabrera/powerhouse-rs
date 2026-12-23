@@ -1386,7 +1386,7 @@ Every server stores and synchronizes documents of the types `powerhouse/workflow
 | The environment | `PH_WORKFLOWS_DOCUMENTS=true` |
 | `powerhouse.config.json` | `"workflows": { "documents": true }` |
 
-A project from `ph-rs new` has the setting. The server also needs an administrator and a policy other than `OPEN`, as for [the first workflow](#run-the-first-workflow). Without them it starts, logs a message and only stores the documents. `workflowRuntime: false` or `PH_WORKFLOWS_ENABLED=false` turns off the whole runtime.
+A project from `ph-rs init` has the setting. The server also needs an administrator and a policy other than `OPEN`, as for [the first workflow](#run-the-first-workflow). Without them it starts, logs a message and only stores the documents. `workflowRuntime: false` or `PH_WORKFLOWS_ENABLED=false` turns off the whole runtime.
 
 The document decides what runs, and no change needs a restart:
 
