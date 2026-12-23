@@ -302,6 +302,7 @@ impl Engine {
         crate::triggers::validate(&f.definition.trigger)?;
         if let Some(t) = &f.definition.trigger {
             if let Some(block) = self.trigger_block(t) {
+                block.check_piece(&t.piece_name)?;
                 block.check(&f.id, t.reactor_connection_id.as_deref())?;
             } else {
                 ensure!(

@@ -3,7 +3,7 @@
 //! items a hook returns are committed together with the values it stored, so a
 //! crash neither loses an item nor starts it twice.
 use crate::{
-    CORE, Definition, Engine, Failure, Parent, Result, Schedule, Secret, Services, Trigger, Value,
+    CORE, Definition, Engine, Failure, Parent, Result, Schedule, Services, Trigger, Value,
     Workflow, digest,
     engine::pause,
     journal::Job,
@@ -298,7 +298,7 @@ impl Engine {
         }
         let context = json!({"workflowId":flow,"runId":hook.run,"stepPath":t.id,"propsValue":props,
             "schemas":crate::dynamic::schemas(settings),
-            "credential":secret.as_ref().map(Secret::expose),"payload":hook.payload,
+            "credential":secret.as_ref().map(|secret| block.reads(secret)),"payload":hook.payload,
             "webhookUrl":hook.token.and_then(|token|self.hook_url(token)),"isRepublish":false,
             "publicUrl":self.public_url,"maxFileBytes":self.limits.file_bytes});
         let reply = block

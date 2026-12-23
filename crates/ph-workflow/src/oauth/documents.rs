@@ -32,7 +32,7 @@ const CHANGED: &str = "The connection changed during sign-in; try again";
 
 /// Who vouches for the client.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
-enum Client {
+pub(super) enum Client {
     /// The connection has an ID and a secret of its own.
     Own,
     /// An app of the server, and the name of its secret in the vault.
@@ -42,12 +42,12 @@ enum Client {
 }
 /// Where the server gets tokens for a connection.
 #[derive(Serialize, Deserialize, Clone)]
-struct Source {
-    client: Client,
-    client_id: String,
-    token_url: String,
+pub(super) struct Source {
+    pub client: Client,
+    pub client_id: String,
+    pub token_url: String,
     /// `HEADER` or `BODY`.
-    method: Option<String>,
+    pub method: Option<String>,
 }
 /// What an attempt keeps for the exchange of the code.
 #[derive(Serialize, Deserialize, Clone)]
@@ -74,6 +74,11 @@ struct Refused {
     code: Option<String>,
     message: String,
 }
+/// Whether the provider ended the sign-in, and not only this request.
+pub(super) fn ends_sign_in(error: &anyhow::Error) -> bool {
+    let refused = error.downcast_ref::<Refused>();
+    refused.is_some_and(|error| error.code.as_deref() == Some("invalid_grant"))
+}
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -97,8 +102,8 @@ fn encoded(text: &str) -> String {
     });
     bytes.collect()
 }
-/// Put the settings of the connection into an address of the piece.
-fn fill(template: &str, props: &Map<String, Value>) -> Result<Url> {
+/// Put the settings of the connection into an address.
+pub(super) fn complete(template: &str, props: &Map<String, Value>) -> Result<String> {
     let mut filled = String::new();
     let mut rest = template;
     while let Some((before, after)) = rest.split_once('{') {
@@ -120,6 +125,11 @@ fn fill(template: &str, props: &Map<String, Value>) -> Result<Url> {
         rest = after;
     }
     filled.push_str(rest);
+    Ok(filled)
+}
+/// The same for an address of the piece.
+fn fill(template: &str, props: &Map<String, Value>) -> Result<Url> {
+    let filled = complete(template, props)?;
     let url = Url::parse(&filled).ok();
     let url = url.filter(|url| {
         matches!(url.scheme(), "http" | "https")
@@ -167,7 +177,7 @@ fn shown(text: &str, sent: &[&str]) -> String {
     text.chars().take(300).collect()
 }
 /// The fields of a token answer, or why there is no token.
-fn fields(answer: &Answer, sent: &[&str]) -> Result<Map<String, Value>> {
+pub(super) fn fields(answer: &Answer, sent: &[&str]) -> Result<Map<String, Value>> {
     let status = answer.status;
     let form = "application/x-www-form-urlencoded";
     let fields = if answer.content_type.contains(form) {
@@ -203,7 +213,7 @@ fn fields(answer: &Answer, sent: &[&str]) -> Result<Map<String, Value>> {
     Ok(fields)
 }
 /// The stored form of TypeScript, which the pieces read.
-fn token_set(
+pub(super) fn token_set(
     answer: Map<String, Value>,
     source: &Source,
     redirect_uri: &str,
@@ -280,7 +290,7 @@ impl Manager {
         Ok(self.0.store.now_ms().await? as f64 / 1000.)
     }
 }
-fn client_of(app: &Registration) -> Client {
+pub(super) fn client_of(app: &Registration) -> Client {
     match app.mode {
         "RELAY" => Client::Relay,
         _ => Client::App(app.secret_label.clone()),
@@ -709,8 +719,7 @@ impl Engine {
             Err(error) if error.is::<StoreError>() => return Err(error),
             Err(error) => {
                 let message = format!("Refreshing the OAuth2 token failed; reconnect: {error}");
-                let refused = error.downcast_ref::<Refused>();
-                if refused.is_some_and(|error| error.code.as_deref() == Some("invalid_grant")) {
+                if ends_sign_in(&error) {
                     self.note_refusal(id, &message).await;
                 }
                 if now < grant.ends {

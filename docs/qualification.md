@@ -32,6 +32,7 @@ The [differences from TypeScript](differences.md) are on a page of their own, wi
   - `checkConnection` does not change a connection that somebody revoked while the check ran. TypeScript writes the result over it. Both ask for `READ` and `WRITE` of the connection.
   - A test of a draft needs `WRITE` for the workflow, because the test changes the document. In TypeScript `READ` is enough. In both, the caller must be able to read each connection of the block, and the test has the access of the caller. If a step reads a value that the last test of another block has only redacted, its test is a failed run in Rust. TypeScript refuses it without a run.
   - `blockResolutions` compares a block with the installed pieces only, because this server never downloads one.
+  - A workflow with a piece that cannot run here, for example because it signs in with OAuth2 client credentials, is refused when the server loads it. In TypeScript its steps fail.
   - A draft never starts. TypeScript can start the draft of a workflow without a published version.
   - The publisher needs access to every connection of the workflow, and the server checks it again before each run. TypeScript does so only for connections to the Reactor.
   - A workflow with an unknown piece or a connection that the publisher cannot use does not start. In TypeScript it starts and fails at the step.
@@ -42,6 +43,7 @@ The [differences from TypeScript](differences.md) are on a page of their own, wi
 - A workflow of the Rust settings is no document. Only a grant for its own ID gives access, not a drive, an owner or missing protection. In TypeScript the workflow is a document with the usual rules. These parts of the `workflow-runtime` graph also differ (see [who may use a workflow](operations.md#who-may-use-a-workflow)):
   - Each field except `health` and `authEnforcement` needs a signed-in caller, or is `null`. TypeScript serves the catalog of pieces to everyone.
   - `fire`, `rerun`, `testStep`, `testTrigger`, `cancelTriggerTest`, `pollNow`, `webhookEndpoint`, `connections`, `checkConnection` and the options of a piece need `WRITE`. In TypeScript `READ` is enough for most of them.
+  - A piece does not get the refresh token of an [OAuth connection of the settings](operations.md#oauth-connections-of-the-settings), and the provider must grant every scope that such a connection asks for. For a connection document both are as in TypeScript.
   - The OAuth fields for the connections of the settings, and options that a piece reads from the Reactor, are only for administrators. TypeScript reads such options with the access of the caller.
   - Administrators see every run, also one with data of a document whose signed policy hides it from them. Everyone else needs the same access to the documents of a run as in TypeScript. A run that did not record its documents is only for administrators. The result of an action hides the data of documents that the caller cannot read.
   - The token in the address of a webhook or a waiting run is replaced in every other field.

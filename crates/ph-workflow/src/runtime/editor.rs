@@ -362,10 +362,17 @@ impl RuntimeGraph {
                     .resolve(&flow.id, piece, id)
                     .await
                     .is_ok();
+                let mut status = if ok { "ACTIVE" } else { "MISSING" };
+                // The next refresh cannot work, also if the token still does.
+                if let (Some(manager), Some(c)) = (&self.engine.oauth, oauth)
+                    && manager.is_refused(c).await
+                {
+                    status = "ERROR";
+                }
                 found.insert(
                     id,
                     json!({"id":id,"name":name,"connectorId":piece,"authType":if oauth.is_some(){"OAUTH2"}else{"SECRET"},
-                    "status":if ok{"ACTIVE"}else{"MISSING"}}),
+                    "status":status}),
                 );
             }
         }

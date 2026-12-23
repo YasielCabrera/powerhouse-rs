@@ -17,6 +17,8 @@ use std::{
 };
 #[path = "documents/arrival.rs"]
 mod arrival;
+#[path = "documents/clock.rs"]
+mod clock;
 #[path = "documents/connections.rs"]
 mod connections;
 #[path = "documents/drafts.rs"]
@@ -93,7 +95,9 @@ struct Server {
 }
 impl World {
     async fn new() -> Result<Self> {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+        Self::on(Arc::new(MemoryStore::default())).await
+    }
+    async fn on(store: Arc<dyn Store>) -> Result<Self> {
         Ok(Self {
             vault: Vault::open(store.clone(), MasterKey::generate()).await?,
             store,
@@ -143,7 +147,10 @@ impl World {
             public,
         }) = self.sign_ins.clone()
         {
-            pieces = vec![("signin.mjs", "piece-signin")];
+            pieces = vec![
+                ("signin.mjs", "piece-signin"),
+                ("api-key.mjs", "piece-api-key"),
+            ];
             let (store, vault) = (self.store.clone(), self.vault.clone());
             let manager =
                 oauth::Manager::open(settings, store, vault, public.as_deref(), "").await?;

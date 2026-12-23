@@ -1455,6 +1455,39 @@ The document only has a reference to the token. The value stays in the encrypted
 
 The addresses of the provider come from the piece and the config of the connection, so the server applies the [address rules of the pieces](#workflow-limits-and-addresses) to them. It connects to no private, loopback or link-local address unless `allowAddresses` has it, and uses plain HTTP only for the addresses in that list. A redirect is an error, and an answer may take 15 seconds and have 1 MiB. The address of a relay comes from the settings of the server, so it can also be a private one with HTTPS.
 
+### OAuth connections of the settings
+
+A workflow of the settings gets its OAuth connections from `workflowOauth.connections`, and an administrator signs them in with `startOAuth`. This connection is for the workflow `orders`:
+
+```json
+"workflowOauth": {
+  "apps": [{ "id": "shops", "clients": { "web": "client.json" } }],
+  "connections": [
+    {
+      "id": "shop",
+      "name": "Team shop",
+      "appId": "shops",
+      "workflowId": "orders",
+      "connectorId": "@acme/piece-shop",
+      "authUrl": "https://{shop}.example.com/oauth/authorize",
+      "tokenUrl": "https://{shop}.example.com/oauth/token",
+      "config": { "shop": "acme" },
+      "scopes": ["read_orders"]
+    }
+  ]
+}
+```
+
+- `config` has the fields of the connection. `{shop}` in an address is the field `shop`, and the piece reads it as `auth.props.shop`. Do not put a secret there. If you change a field, the connection needs a new sign-in.
+- The piece also gets the whole answer of the provider as `auth.data`, such as `auth.data.team.id`. A provider can answer with any token type. The refresh token is the exception: it stays in the encrypted store, and the piece does not see it.
+- The server refreshes the token at most 15 minutes before it ends. If that fails, steps use the old token until its end, and then they fail.
+- `connections` shows the status `ERROR` when the provider no longer accepts the sign-in, also while the old token still works. Sign in again to repair it. `MISSING` means that there is no usable token.
+- The provider must grant every scope in `scopes`. Otherwise the sign-in fails.
+- An earlier version of the server did not keep the whole answer of the provider. A sign-in from then goes on, but `auth.data` has only the fields of later refreshes. If the piece needs others, sign in again.
+- A piece that does not declare an OAuth2 sign-in gets only the token.
+
+**Client credentials.** A piece whose OAuth2 sign-in has the grant type `client_credentials` cannot run here. Neither can one with an OIDC sign-in, or with fields of its own that it refreshes itself (`CUSTOM_AUTH` with `refresh`). A server does not start if a workflow of its settings uses such a piece, and the error names the piece. A workflow document that uses it does not start, and `triggerStates` has the reason.
+
 ### Who may use a workflow
 
 This section is about the workflows of the settings. For the others, read [workflow documents](#run-workflow-documents).

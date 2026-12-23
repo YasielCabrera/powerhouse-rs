@@ -56,7 +56,7 @@ fn shape(state: &Value, secrets: BTreeMap<String, String>) -> Result<Option<Secr
 }
 /// A connection keeps `client_id` in its settings. `client_secret` and the
 /// tokens of the sign-in are secrets. The others are fields of the piece.
-fn signed_in(state: &Value, mut secrets: BTreeMap<String, String>) -> Result<Secret> {
+pub(crate) fn signed_in(state: &Value, mut secrets: BTreeMap<String, String>) -> Result<Secret> {
     let client_secret = secrets.remove("client_secret").unwrap_or_default();
     let token = secrets.remove("token");
     let token = token.context("This OAuth2 connection is not signed in; connect it first")?;

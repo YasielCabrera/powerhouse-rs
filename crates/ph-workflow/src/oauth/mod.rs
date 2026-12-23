@@ -1,6 +1,7 @@
 //! Host-owned OAuth2 connections. The caller sees status and the browser
 //! authorization URL. Only the registered action for the owning workflow
-//! receives the access token. Refresh tokens never leave the encrypted host.
+//! receives the access token. The refresh token that the host uses never leaves
+//! the encrypted store, except in a connection document.
 mod apps;
 mod callback;
 mod documents;
@@ -31,7 +32,6 @@ struct Host {
     callback: String,
     issuers: BTreeMap<String, Publisher>,
     connections: BTreeMap<String, Connection>,
-    http: reqwest::Client,
 }
 impl Manager {
     pub async fn open(
@@ -69,17 +69,12 @@ impl Manager {
             .into_iter()
             .map(|c| (c.id.clone(), c))
             .collect();
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
         Ok(Self(Arc::new(Host {
             store,
             vault,
             callback,
             issuers,
             connections,
-            http,
         })))
     }
     pub fn callback_url(&self) -> &str {
@@ -111,10 +106,11 @@ impl Manager {
         app.registration(&url, "").map_or("NONE", |c| c.mode)
     }
     fn registration(&self, connection: &Connection, callback: &Url) -> Result<Registration> {
+        let token_url = connection.token_address()?;
         self.0
             .issuers
             .get(&connection.app_id)
-            .and_then(|app| app.registration(callback, &connection.token_url))
+            .and_then(|app| app.registration(callback, &token_url))
             .context("no matching OAuth client for this host")
     }
     fn open_record<T: DeserializeOwned>(

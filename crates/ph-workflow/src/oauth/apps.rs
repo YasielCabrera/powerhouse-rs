@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Map;
 use std::path::{Path, PathBuf};
 
 /// Deployment-only client registrations. Client secrets live in files and in
@@ -54,16 +55,33 @@ pub struct Settings {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connection {
+    /// The ID that a step or trigger has as its `connectionId`.
     pub id: String,
+    /// The name that an editor shows.
     pub name: String,
+    /// The workflow that may use the connection.
     pub workflow_id: String,
+    /// The name of the piece that gets the token.
     pub connector_id: String,
+    /// The app that signs in.
     pub app_id: String,
+    /// Where a person signs in. `{shop}` stands for the field `shop` of
+    /// `config`.
     pub auth_url: String,
+    /// Where the server gets and refreshes the tokens. It can also have fields
+    /// of `config`.
     pub token_url: String,
+    /// The fields of the connection, such as the name of a shop. The piece gets
+    /// them as `auth.props`. Do not put a secret here.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub config: Map<String, Value>,
+    /// The scopes to ask for. The provider must grant all of them.
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// The `prompt` of the sign-in. `omit` sends none. The default is
+    /// `consent`.
     pub prompt: Option<String>,
+    /// Send the client ID and its secret in the `Authorization` header.
     #[serde(default)]
     pub basic_auth: bool,
     /// Providers using a shared callback can supply the issuer response
@@ -102,6 +120,17 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._@/".contains(&b))
+}
+
+impl Connection {
+    /// The filled `auth_url`.
+    pub(super) fn sign_in_address(&self) -> Result<String> {
+        documents::complete(&self.auth_url, &self.config)
+    }
+    /// The filled `token_url`.
+    pub(super) fn token_address(&self) -> Result<String> {
+        documents::complete(&self.token_url, &self.config)
+    }
 }
 
 impl Settings {
@@ -161,7 +190,7 @@ impl Settings {
                         .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))),
                 "invalid OAuth scope"
             );
-            let auth = endpoint(&c.auth_url)?;
+            let auth = endpoint(&c.sign_in_address()?)?;
             ensure!(
                 !auth.query_pairs().any(|(k, _)| matches!(
                     k.as_ref(),
@@ -178,7 +207,7 @@ impl Settings {
                 )),
                 "duplicate OAuth parameter"
             );
-            let token = endpoint(&c.token_url)?;
+            let token = endpoint(&c.token_address()?)?;
             ensure!(
                 loopback(&auth) == loopback(&token),
                 "OAuth endpoints must agree on loopback"

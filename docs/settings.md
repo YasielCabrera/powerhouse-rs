@@ -575,6 +575,18 @@ OAuth applications and connections for workflow pieces. See [the sign-in of a co
 | `workflowOauth.apps[].relay.tokenUrl` | text | Required | Where the relay gives out and refreshes the tokens, with HTTPS. |
 | `workflowOauth.apps[].tokenHosts` | list of text |  | Where the secret of a client may go for a connection document, as `host` or `host:port`. Somebody who edits such a document can choose another provider, and the provider can take its host from the document. |
 | `workflowOauth.connections` | list of object | Required | The connections that an account can authorize. |
+| `workflowOauth.connections[].id` | text | Required | The ID that a step or trigger has as its `connectionId`. |
+| `workflowOauth.connections[].name` | text | Required | The name that an editor shows. |
+| `workflowOauth.connections[].workflowId` | text | Required | The workflow that may use the connection. |
+| `workflowOauth.connections[].connectorId` | text | Required | The name of the piece that gets the token. |
+| `workflowOauth.connections[].appId` | text | Required | The app that signs in. |
+| `workflowOauth.connections[].authUrl` | text | Required | Where a person signs in. `{shop}` stands for the field `shop` of `config`. |
+| `workflowOauth.connections[].tokenUrl` | text | Required | Where the server gets and refreshes the tokens. It can also have fields of `config`. |
+| `workflowOauth.connections[].config` | object |  | The fields of the connection, such as the name of a shop. The piece gets them as `auth.props`. Do not put a secret here. |
+| `workflowOauth.connections[].scopes` | list of text |  | The scopes to ask for. The provider must grant all of them. |
+| `workflowOauth.connections[].prompt` | text |  | The `prompt` of the sign-in. `omit` sends none. The default is `consent`. |
+| `workflowOauth.connections[].basicAuth` | `true` or `false` | `false` | Send the client ID and its secret in the `Authorization` header. |
+| `workflowOauth.connections[].issuer` | text |  | Providers using a shared callback can supply the issuer response parameter. Require an exact match when an issuer is configured. |
 
 ### `workflowAccess`
 

@@ -16,9 +16,8 @@ use std::{
 use syn::{Attribute, Expr, Fields, GenericArgument, Item, Lit, Meta, PathArguments, Type};
 
 /// The types that another guide describes, with the text for their value.
-const OPAQUE: [(&str, &str); 5] = [
+const OPAQUE: [(&str, &str); 4] = [
     ("Workflow", "object"),
-    ("Connection", "object"),
     ("ProjectHash", "object"),
     ("RemoteDrive", "object"),
     ("Value", "JSON"),

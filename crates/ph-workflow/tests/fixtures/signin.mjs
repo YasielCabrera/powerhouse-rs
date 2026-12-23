@@ -28,6 +28,10 @@ export const piece = {
       run: async ({ auth }) => ({
         refreshed: auth.access_token === "access-refreshed",
         echo: auth.access_token,
+        shop: auth.props.shop,
+        team: auth.data.team?.id,
+        // The server keeps what it needs for the next token.
+        refresh: Boolean(auth.refresh_token || auth.data.refresh_token),
       }),
     },
     compare: {
@@ -61,5 +65,20 @@ export const piece = {
       },
     },
   }),
-  triggers: () => ({}),
+  triggers: () => ({
+    orders: {
+      name: "orders",
+      displayName: "Orders",
+      description: "Orders",
+      type: "POLLING",
+      requireAuth: true,
+      props: {},
+      sampleData: {},
+      onEnable: async () => {},
+      onDisable: async () => {},
+      run: async ({ auth }) => [
+        { shop: auth.props.shop, team: auth.data.team?.id },
+      ],
+    },
+  }),
 };
