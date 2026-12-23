@@ -264,8 +264,6 @@ async fn the_signed_policy_of_a_document_also_hides_its_runs() -> Result<()> {
 #[tokio::test]
 async fn the_answer_of_a_called_workflow_stays_with_its_documents() -> Result<()> {
     let s = Setup::start().await?;
-    // The callable trigger must be on before anybody can call it.
-    s.enabled("child").await?;
     let run = s.engine.fire("parent", "1", json!({})).await?;
     let run = ended(&s.engine, &run.id).await?;
     assert_eq!(run.status, Status::Succeeded, "{run:?}");
@@ -278,6 +276,26 @@ async fn the_answer_of_a_called_workflow_stays_with_its_documents() -> Result<()
     assert!(s.visible(&s.reader).await?.is_empty());
     s.share().await?;
     assert_eq!(s.visible(&s.reader).await?.len(), all.len());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_new_workflow_can_be_called_before_its_trigger_is_on() -> Result<()> {
+    let s = Setup::start().await?;
+    s.enabled("child").await?;
+    // As right after a start: the trigger is not on, and enabling it takes a while.
+    let lease = s
+        .store
+        .acquire_lease("workflow/source/child", "test", 60_000)
+        .await?;
+    let mut batch = Commit::default();
+    batch.fence(&lease).delete("workflow.sources", "child");
+    s.store.commit(batch).await?;
+    let run = s.engine.fire("parent", "1", json!({})).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    s.store.release_lease(&lease).await?;
+    let run = ended(&s.engine, &run.id).await?;
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
     s.stop().await
 }
 

@@ -444,6 +444,22 @@ impl Engine {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    /// Whether a workflow can be called. A trigger that is not on yet, because
+    /// the workflow is new or the server just started, is enabled right away.
+    pub(crate) async fn enabled(&self, flow: &str) -> Result<bool> {
+        let on = async || -> Result<bool> {
+            let source = self.source(flow).await?;
+            Ok(source.is_some_and(|s| s.status == SourceStatus::Enabled))
+        };
+        if on().await? {
+            return Ok(true);
+        }
+        let mut lease = self.own_source(flow).await?;
+        let result = Box::pin(self.advance(flow, &mut lease)).await;
+        self.store.release_lease(&lease).await?;
+        result?;
+        on().await
+    }
     async fn serve(&self, flow: &str) -> Result<()> {
         if !self.source_due(flow).await? {
             return Ok(());
@@ -496,6 +512,8 @@ impl Engine {
         self.store.commit(batch).await?;
         Ok(())
     }
+    /// Its parts are in boxes, because a step that calls another workflow gets
+    /// here when it is already deep in the stack.
     async fn advance(&self, flow: &str, lease: &mut Lease) -> Result<()> {
         let mut row = self.source(flow).await?;
         let parked = self.parked().await?.contains(flow);
@@ -532,21 +550,20 @@ impl Engine {
         });
         let mut source = match current {
             Some(source) => source,
-            None => self.enable(flow, t, block, version, lease).await?,
+            None => Box::pin(self.enable(flow, t, block, version, lease)).await?,
         };
         if source.status != SourceStatus::Enabled {
             return Ok(());
         }
         if source.renew_at.is_some_and(|at| at <= now) {
-            self.renew_source(flow, t, block, &mut source, lease)
-                .await?;
+            Box::pin(self.renew_source(flow, t, block, &mut source, lease)).await?;
         }
         if parked {
             return Ok(());
         }
-        self.deliver_inbox(flow, t, &mut source, lease).await?;
+        Box::pin(self.deliver_inbox(flow, t, &mut source, lease)).await?;
         if source.next.is_some_and(|at| at <= now) && !self.saturated(flow).await? {
-            self.poll(flow, t, &mut source, lease).await?;
+            Box::pin(self.poll(flow, t, &mut source, lease)).await?;
         }
         Ok(())
     }
