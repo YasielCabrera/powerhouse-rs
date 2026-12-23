@@ -17,7 +17,7 @@ mod subgraph;
 pub use database::{Database, Modules, Storage};
 pub use node::{
     ByteStream, HttpReply, Node, NodeOptions, Output, PackageEntry, PieceCall, PieceHost,
-    execute_package, invoke,
+    PieceProcess, execute_package, invoke,
 };
 use ph_api::RequestContext;
 pub use ph_model_js::Crashed;

@@ -836,9 +836,10 @@ impl Engine {
         let record = &run.steps[job.entry.working.context("missing active step")?];
         // Nothing was sent yet, so this failure is no unknown outcome.
         let ready = self.holding(lease, Duration::MAX, action.prepare()).await?;
-        if let Some(Err(error)) = ready {
-            return Ok(Err(Failure::new("WorkerError", error.to_string())));
-        }
+        let process = match ready.transpose() {
+            Ok(process) => process.flatten(),
+            Err(error) => return Ok(Err(Failure::new("WorkerError", error.to_string()))),
+        };
         let now = self.store.now_ms().await?;
         let timeout = step
             .timeout_seconds
@@ -891,6 +892,7 @@ impl Engine {
                 now_ms: now,
                 timeout,
                 services: &services,
+                process,
             };
             let mut outcome = action.execute(call).await;
             if let Some(s) = &secret {
