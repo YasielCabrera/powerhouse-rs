@@ -1,0 +1,1215 @@
+{
+  "format": "powerhouse.operation-cases/1",
+  "name": "reactor-drive",
+  "steps": [
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/reactor-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "" },
+        "local": { "sharingType": "private", "availableOffline": false }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "b", "name": "Docs", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Docs", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "Docs", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Docs", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "c", "name": "Docs", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Docs", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "c",
+          "name": "Docs (3)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": {
+              "folderId": "d",
+              "name": "Docs (2)",
+              "parentFolderId": null
+            }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Docs", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "c",
+          "name": "Docs (3)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "b", "name": "Other" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Other", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "c",
+          "name": "Docs (3)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "e", "name": "Docs", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Other", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "c",
+          "name": "Docs (3)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        { "id": "e", "name": "Docs", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "REMOVE_FOLDER",
+            "input": { "folderId": "e" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Other", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "c",
+          "name": "Docs (3)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "c", "name": "Docs" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Other", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        { "id": "c", "name": "Docs", "kind": "folder", "parentFolder": null },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "in", "name": "Docs", "parentFolderId": "b" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Other", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        { "id": "c", "name": "Docs", "kind": "folder", "parentFolder": null },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        { "id": "in", "name": "Docs", "kind": "folder", "parentFolder": "b" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "in", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "b", "name": "Other", "kind": "folder", "parentFolder": null },
+        {
+          "id": "a",
+          "name": "Docs (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        { "id": "c", "name": "Docs", "kind": "folder", "parentFolder": null },
+        {
+          "id": "d",
+          "name": "Docs (2) (2)",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        {
+          "id": "in",
+          "name": "Docs (3)",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "REMOVE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null }
+        ],
+        "global": [],
+        "local": []
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/reactor-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "" },
+        "local": { "sharingType": "private", "availableOffline": false }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "A", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "p", "name": "P", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null },
+        { "id": "p", "name": "P", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "A2", "parentFolderId": "p" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A2", "kind": "folder", "parentFolder": "p" },
+        { "id": "p", "name": "P", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "A", "parentFolderId": "p" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "p" },
+        { "id": "p", "name": "P", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "P", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "P (2)", "kind": "folder", "parentFolder": null },
+        { "id": "p", "name": "P", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null }
+        ],
+        "global": [],
+        "local": []
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/reactor-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "" },
+        "local": { "sharingType": "private", "availableOffline": false }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "x", "name": "Early" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    { "send": { "op": "listing" }, "expect": [] },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "x", "name": "X", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "x", "name": "X", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "REMOVE_FOLDER",
+            "input": { "folderId": "x" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    { "send": { "op": "listing" }, "expect": [] },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "x", "name": "Late", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    { "send": { "op": "listing" }, "expect": [] },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "REMOVE_FOLDER",
+            "input": { "folderId": "x" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    { "send": { "op": "listing" }, "expect": [] },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "x" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    { "send": { "op": "listing" }, "expect": [] },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "REMOVE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "REMOVE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null }
+        ],
+        "global": [],
+        "local": []
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/reactor-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "" },
+        "local": { "sharingType": "private", "availableOffline": false }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "A", "parentFolderId": "nope" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "nope" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": {
+              "folderId": "nope",
+              "name": "Found",
+              "parentFolderId": null
+            }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "nope" },
+        {
+          "id": "nope",
+          "name": "Found",
+          "kind": "folder",
+          "parentFolder": null
+        }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "b", "name": "A", "parentFolderId": "nope" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "nope" },
+        {
+          "id": "nope",
+          "name": "Found",
+          "kind": "folder",
+          "parentFolder": null
+        },
+        { "id": "b", "name": "A (2)", "kind": "folder", "parentFolder": "nope" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "REMOVE_FOLDER",
+            "input": { "folderId": "nope" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "nope" },
+        { "id": "b", "name": "A (2)", "kind": "folder", "parentFolder": "nope" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "b", "parentFolderId": "gone" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "nope" },
+        { "id": "b", "name": "A", "kind": "folder", "parentFolder": "gone" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "a", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": "A", "kind": "folder", "parentFolder": "gone" }
+      ]
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "REMOVE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null }
+        ],
+        "global": [],
+        "local": []
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/reactor-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "" },
+        "local": { "sharingType": "private", "availableOffline": false }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "A", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "b", "name": "B", "parentFolderId": "a" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": "B", "kind": "folder", "parentFolder": "a" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "c", "name": "C", "parentFolderId": "b" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": "B", "kind": "folder", "parentFolder": "a" },
+        { "id": "c", "name": "C", "kind": "folder", "parentFolder": "b" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "a", "parentFolderId": "c" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "c" },
+        { "id": "b", "name": "B", "kind": "folder", "parentFolder": "a" },
+        { "id": "c", "name": "C", "kind": "folder", "parentFolder": "b" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "d", "name": "A", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "c" },
+        { "id": "b", "name": "B", "kind": "folder", "parentFolder": "a" },
+        { "id": "c", "name": "C", "kind": "folder", "parentFolder": "b" },
+        { "id": "d", "name": "A", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "d", "parentFolderId": "d" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": "c" },
+        { "id": "b", "name": "B", "kind": "folder", "parentFolder": "a" },
+        { "id": "c", "name": "C", "kind": "folder", "parentFolder": "b" },
+        { "id": "d", "name": "A", "kind": "folder", "parentFolder": "d" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "a", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "A", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": "B", "kind": "folder", "parentFolder": "a" },
+        { "id": "c", "name": "C", "kind": "folder", "parentFolder": "b" },
+        { "id": "d", "name": "A", "kind": "folder", "parentFolder": "d" }
+      ]
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null }
+        ],
+        "global": [],
+        "local": []
+      }
+    },
+    {
+      "send": {
+        "op": "open",
+        "documentType": "powerhouse/reactor-drive",
+        "version": 1
+      },
+      "expect": {
+        "global": { "icon": null, "name": "" },
+        "local": { "sharingType": "private", "availableOffline": false }
+      }
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "a", "name": "", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "b", "name": "", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "c", "name": " \t", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "folderId": "d", "name": "D", "parentFolderId": "" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "D", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "d", "name": "" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "name": "x" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          { "scope": "document", "type": "REMOVE_FOLDER", "input": {} }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "REMOVE_FOLDER",
+            "input": { "folderId": "" }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "d", "name": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "UPDATE_FOLDER",
+            "input": { "folderId": "d", "name": 7 }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": {
+        "op": "execute",
+        "actions": [
+          {
+            "scope": "document",
+            "type": "ADD_FOLDER",
+            "input": { "name": "No id", "parentFolderId": null }
+          }
+        ]
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "listing" },
+      "expect": [
+        { "id": "a", "name": "", "kind": "folder", "parentFolder": null },
+        { "id": "b", "name": " (2)", "kind": "folder", "parentFolder": null },
+        { "id": "c", "name": " \t", "kind": "folder", "parentFolder": null },
+        { "id": "d", "name": "", "kind": "folder", "parentFolder": "" }
+      ]
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "REMOVE_FOLDER", "error": null, "hash": null },
+          { "type": "REMOVE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "UPDATE_FOLDER", "error": null, "hash": null },
+          { "type": "ADD_FOLDER", "error": null, "hash": null }
+        ],
+        "global": [],
+        "local": []
+      }
+    }
+  ]
+}

@@ -30,6 +30,17 @@ export function firstDiff(expected, actual, path = "$") {
   return { path, expected, actual: actual === undefined ? "<absent>" : actual };
 }
 
+/** The request that a driver gets for the `send` of an operation case. */
+export function expand({ repeat, ...send }) {
+  if (!repeat) return send;
+  const [action] = send.actions;
+  const actions = Array.from({ length: repeat.count }, (_, index) => ({
+    ...action,
+    offset: action.offset + index * repeat.every,
+  }));
+  return { ...send, actions };
+}
+
 function bounded(promise, label) {
   let timer;
   return Promise.race([

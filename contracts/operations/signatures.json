@@ -1,0 +1,1542 @@
+{
+  "format": "powerhouse.operation-cases/1",
+  "name": "signature-refusals",
+  "steps": [
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "index": 0,
+          "timestampUtcMs": "2026-12-22T08:56:34.678Z",
+          "hash": "",
+          "skip": 0,
+          "id": "b50d7629ce83a810c8785fe6243ef8c6",
+          "action": {
+            "id": "01a29cf7-7c76-7656-b953-92de2ccc1a5d",
+            "type": "CREATE_DOCUMENT",
+            "timestampUtcMs": "2026-12-22T08:56:34.678Z",
+            "input": {
+              "meta": {},
+              "name": "",
+              "slug": "",
+              "model": "lab/points-ledger",
+              "branch": "main",
+              "signing": {
+                "nonce": "91da7993-baa7-4933-81aa-f93aad77dd79",
+                "publicKey": {},
+                "signature": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+                "documentType": "lab/points-ledger",
+                "createdAtUtcIso": "2026-12-22T08:56:34.678Z"
+              },
+              "version": 0,
+              "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+              "protocolVersions": { "signature": 2, "base-reducer": 3 }
+            },
+            "scope": "document",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:mQa1U73gRcRxhktJUwXHkuwIVvoesK_XPkeUPLy-Lec, , 0xa82f736ccdc185cfd06fde729ff05dfa2918460642a334ecf51d93b588a567b0b549419692351ac013ec164a246dcb0333fdf2ab25c407f9899df41afa12d619"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "index": 1,
+          "timestampUtcMs": "2026-12-22T08:56:34.678Z",
+          "hash": "",
+          "skip": 0,
+          "id": "5a8f43acdb5178c7f0dbd4a7e676cfee",
+          "action": {
+            "id": "01a29cf7-7c76-7657-8182-e01e53d6d413",
+            "type": "UPGRADE_DOCUMENT",
+            "timestampUtcMs": "2026-12-22T08:56:34.678Z",
+            "input": {
+              "model": "lab/points-ledger",
+              "toVersion": 1,
+              "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+              "fromVersion": 0,
+              "initialState": {
+                "auth": { "grants": [], "version": 0 },
+                "local": {},
+                "global": { "title": "", "total": 0, "entries": [] },
+                "document": {
+                  "hash": { "encoding": "base64", "algorithm": "sha1" },
+                  "version": 1
+                }
+              }
+            },
+            "scope": "document",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:tK_eQheUCDr0_v91Wm5l94RD6mVonppgMDasmNi17fg, , 0x0dec08071eb3c359b68873e26fbf828cfc7f1a199853ea31deffd76604a5ef4f03e9e26948c7f122dc3f01b1e51b0a10b49c1fef626a1ae1787ed84ffda7c330"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": null, "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "252c5022e6248a73be7e2a50c0e28036",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+          "action": {
+            "id": "34dcfa72-04e7-4634-9214-eb513fff16c5",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+            "input": {
+              "id": "de793f26-4233-4461-9c48-d85e79ee58c7",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:IcrOujl9miV-EGlrJouvt6Ecc66Iz8B6ugRd4Jwhmi8, , 0x76e0db48bce6360fce72a214abca472fc125027a41e46b12ea2bb6dc972beb4239a0e658b4cfa8725247cf390f461c80e78cd8390ec17521fe4acb3ae3caf43f"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "JcmB8Bh/8n5UwxjcvYDa84kw2kA="
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "252c5022e6248a73be7e2a50c0e28036",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+          "action": {
+            "id": "34dcfa72-04e7-4634-9214-eb513fff16c5",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+            "input": {
+              "id": "de793f26-4233-4461-9c48-d85e79ee58c7",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:IcrOujl9miV-EGlrJouvt6Ecc66Iz8B6ugRd4Jwhmi8, , 0x76e0db48bce6360fce72a214abca472fc125027a41e46b12ea2bb6dc972beb4239a0e658b4cfa8725247cf390f461c80e78cd8390ec17521fe4acb3ae3caf43f"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "JcmB8Bh/8n5UwxjcvYDa84kw2kA="
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "252c5022e6248a73be7e2a50c0e28036",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+          "action": {
+            "id": "34dcfa72-04e7-4634-9214-eb513fff16c5",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+            "input": {
+              "id": "3c71eadb-3231-4dec-97a5-c8735a8a31e0",
+              "label": "x",
+              "points": 2
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:FPUbgC7P-Z1J0wB0OeMWa7j_W-ucrdtTnG7vz1Fg1Ks, , 0xe9eb0c46e90ee1249f0b31c831ff0ccb1f51741323b51d0cefe74319e1b16c6bd14746a100e34d45718c15d42df878397d3d04497195cbd20ba21fa77f728eab"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "DUPLICATE_ACTION", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "252c5022e6248a73be7e2a50c0e28036",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+          "action": {
+            "id": "34dcfa72-04e7-4634-9214-eb513fff16c5",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+            "input": {
+              "id": "3c71eadb-3231-4dec-97a5-c8735a8a31e0",
+              "label": "x",
+              "points": 2
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:FPUbgC7P-Z1J0wB0OeMWa7j_W-ucrdtTnG7vz1Fg1Ks, , 0xe9eb0c46e90ee1249f0b31c831ff0ccb1f51741323b51d0cefe74319e1b16c6bd14746a100e34d45718c15d42df878397d3d04497195cbd20ba21fa77f728eab"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "JcmB8Bh/8n5UwxjcvYDa84kw2kA="
+      }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "252c5022e6248a73be7e2a50c0e28036",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+          "action": {
+            "id": "34dcfa72-04e7-4634-9214-eb513fff16c5",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+            "input": {
+              "id": "de793f26-4233-4461-9c48-d85e79ee58c7",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ, v2:qcRgCS5tfMHaIS5obhoqHgdEmptDd3ja8chWQI8nS_k, , 0xeba7f74f78fc3db091b1bf8c84fe0a2f529c3e8360fd5d5ee00c686e64cf8a7ad2c4d6e1c26238700900faf642bca425d8e69a45aedc89bfc7e5c519eaf1e6fd"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "JcmB8Bh/8n5UwxjcvYDa84kw2kA="
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "17ebbd695212578031216c0424a019d1",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+          "action": {
+            "id": "eed22629-bb3e-41cb-b91c-55fe2a571f8c",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:34.698Z",
+            "input": {
+              "id": "05b31169-998d-44ac-bcf0-4aeaabfb1815",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929795, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:eNBH1PQuYCgB5SVqdwBnX11MJWOYRlcWn1Pon_MjwVQ, , 0xbe1fb1e85059acb14e4eaf4c6fb246b43a04d9528be3fbbf718d97dd49683926c36860dfd43d9b7457b9693a586a4b67edf287feacacfee5c50f6570f384526a",
+                  "1797929796, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:eNBH1PQuYCgB5SVqdwBnX11MJWOYRlcWn1Pon_MjwVQ, , 0xe7caedd82168ecc06c240ca0e52c946cd0b6402a365921829fa68c0ef1f0b96b377885e6b6889b94d2070901de803ce1058fc729e2af002ebce0993fd57819b2"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "ifizfYgpddCwlkfO5HSeH7O/T5s="
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "4bfecac7a01d75f78c1e560423efefc6",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:35.802Z",
+          "action": {
+            "id": "ad380dfe-2380-4f0c-8e9a-da7358d60ad0",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:35.802Z",
+            "input": {
+              "id": "fa065596-5a4d-4f3c-a853-9c7a7844689f",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ"
+                },
+                "signatures": [
+                  "1797929796, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:ai9YMvvZkoSaW8qhYaR8pK1c5bW-YKS_3m80ih0QeQc, , 0xc0709a6fc67a26957e842df080890bc2e5d4dfaa5ea1aba1d748f332dcb7a9e5c9a89cd8364eb104e5958f755306cb95693d11cc025113c0d5aeba7a24055fb4",
+                  "1797929796, did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ, v2:Oa7hEfCwPlEn_BwrOjft3ZCqmtrS8COz3_LXeo0RrP8, , 0x0a62556a10a019cab0df53c6e1ac063f3a2bf0cdcf8b444605bfc88312dd52c754341a3039b1e49414219926a4c68110488d2ba81347404c94b0c80e57ad40df"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "uqUS+EVGpgqMkANJ7H8lMw+9Pkk="
+      }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "d55ef4ba65346e4539f0dbb755e247aa",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:35.803Z",
+          "action": {
+            "id": "ebf00368-ac16-4793-9136-d5f65d314c8f",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:35.803Z",
+            "input": {
+              "id": "6cc501e2-4c9b-4169-9d45-13eebc9f56c5",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929796, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:onvHa9VzVjmMfPIWTocQvQzrM6mOeVRKi6zxCo_16Lk, , 0xac05077888db86a420e1ed1917b776f91205380bedd4f4e7af90376894b1b33e2b4f4accedf5ad0908ce96c3631cfa4d79cd6ed6ae8aba118a6f27cb0cb2b4d0",
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:onvHa9VzVjmMfPIWTocQvQzrM6mOeVRKi6zxCo_16Lk, , 0x0ec72b5673f03ffee6da4cb23d96416e24530331e43f3bac47c5f06e807966a98bd7449e53ed619e214241df4b4ce8cb54b1cfa0023516f09bf71e031bf788db"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "H3QKtgReItmCFcS702UWJV9ahXY="
+      }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "c317c56fea4c69d4d094f226c258aa1e",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.907Z",
+          "action": {
+            "id": "dc36ada1-9b86-4555-8d95-186c110c02fa",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.907Z",
+            "input": {
+              "id": "87d755b8-1012-49af-b173-1e342a8228c2",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:MBsLhEnRUVuD48XHLTXPBtsEJQFcZbbG82mkpClGAX4, , 0x3fe47f591683f745610722eadd9edbb7626b8b33d79fe0880d863035e7218442cba2df862bc65d6495ad10a930d67e8b86d943148870e199f405a16c6c95d242",
+                  "1797929797, did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ, v2:jW30FkSD8cbfdMM6TK2MI1i0VkcZM0aha8YBqfj_8QU, , 0x267d38c13403fb29489d4728fcf68f8dbbb36d69ff776881bc10b9bbba4ce3b30e42c3d072a91f8d51a3034970ee8c791b93f600e7d0518b377ae3d1a3cd39f9"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "Wdz54QBJkday0FvuA2iYJJdw2TQ="
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "348b57611ecc5240586debed7d007914",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.908Z",
+          "action": {
+            "id": "06106f03-d465-460f-8db4-6ea5eb80d14f",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.908Z",
+            "input": {
+              "id": "6b5ec753-c2f0-4413-b7e7-c18b410dc49a",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:I7JQgtiLJRJ5jTYRh5q_VQb6unIBAnEFigr6XWb_ELY, , 0x4eeffec33660821651bd7d830b915fa87bed2d318d015f3b9cae4611104220717c79d28e5e1b6fc9982a416a99c8f563859e64d5ce6d8cf839190357f43fc6af",
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:I7JQgtiLJRJ5jTYRh5q_VQb6unIBAnEFigr6XWb_ELY, , 0x11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "BAD_SIGNATURE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "348b57611ecc5240586debed7d007914",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.908Z",
+          "action": {
+            "id": "06106f03-d465-460f-8db4-6ea5eb80d14f",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.908Z",
+            "input": {
+              "id": "6b5ec753-c2f0-4413-b7e7-c18b410dc49a",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:I7JQgtiLJRJ5jTYRh5q_VQb6unIBAnEFigr6XWb_ELY, , 0x11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:I7JQgtiLJRJ5jTYRh5q_VQb6unIBAnEFigr6XWb_ELY, , 0x4eeffec33660821651bd7d830b915fa87bed2d318d015f3b9cae4611104220717c79d28e5e1b6fc9982a416a99c8f563859e64d5ce6d8cf839190357f43fc6af"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": null,
+        "error": null,
+        "hash": "pc7tIYEtskgV/UVAaJkrefxrCME="
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "e18212eae232bdf5ec0ac0f47f9af598",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+          "action": {
+            "id": "642af5cd-3e1a-4171-9416-a38282fd9bdb",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+            "input": {
+              "id": "db661008-309f-4ace-81e0-ea97c6b94ca3",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:b7OVWsFnYceYqkZXk6mEMvEsobnEr2AjxU2uIczKvlA, , 0x758d1f7ecbbbb769a6cf6b88d08e3856fc3ad02ee8f509a50bb05031c544bade8b0abe1efa6f4a4461417f9ea0fa9a8cbb5709c33c513c1eca258d181cc3107b",
+                  "1797929797, did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ, v2:UUi5cvdg0DpRXTIC5mMV69uUPUt9WJ3CwAvYIshjbWE, , 0xea1bab1937016d2a993b85f35b26f45bf63a90bc37cdf4f734798db201f07d9a69439273cd0109a8900e14dc87ded4c2363d8989407ad95ab85c9e78e27a6c82"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "KEY_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "9b3e7a91ec8131071ee98d3eb450ce11",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+          "action": {
+            "id": "4c378008-33cb-4b02-87c7-3db823f3dd17",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+            "input": {
+              "id": "a8bb9d68-3cc7-487b-8669-7f0b53dec0f5",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global"
+          }
+        }
+      },
+      "expect": { "refused": "UNSIGNED_REQUIRED", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "5f8ac1582c4848f041e690e2e5ab1c7c",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+          "action": {
+            "id": "8a8a4741-8b06-4985-80f6-a7b3bf714aa1",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+            "input": {
+              "id": "a591a963-0abc-4dc6-9fd2-4d494cdec4e9",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": { "name": "x", "key": "" },
+                "signatures": []
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "UNSIGNED_REQUIRED", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "d2e374940a3816443e4ca94932a2ac50",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+          "action": {
+            "id": "507bd057-6901-4b76-85bd-7cbbc0fafe47",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.909Z",
+            "input": {
+              "id": "1a7c3c8b-c234-4bf8-99ca-aec9abf7c207",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": []
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "MALFORMED_TUPLE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "68113a8f5905effcfcaa86bba35973ae",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.910Z",
+          "action": {
+            "id": "070d4a74-63de-4993-bf37-b67b7f9ce142",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.910Z",
+            "input": {
+              "id": "b09f63f4-4d11-4aeb-8713-50c967ec026a",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:LYn4rBZfJODYQA71dULpJebTuAJW7W_j2eJqDsxwPd0, , 0x11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "BAD_SIGNATURE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "3d509b4d267c72e0bbe9e176ffaf0bd5",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.910Z",
+          "action": {
+            "id": "ad48d8ca-5b83-43db-96c3-af6ce4654458",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.910Z",
+            "input": {
+              "id": "1e924064-79d6-427d-a8d2-eb55d4947377",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:kNfsIqDJHjmTX_mh4rFoVIQLdIDFxNlXQ8SQTTMRjN0, , "
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "MALFORMED_TUPLE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "28e43a5bcb384d92f331195a67a45f52",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.910Z",
+          "action": {
+            "id": "2700af24-1c9f-4200-8096-8be3a903549a",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.910Z",
+            "input": {
+              "id": "a54df62b-c19b-4aee-b7c5-9ff31551e991",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:FyEQwWU2ebNu_ucpgFjSKd25LwWwleCwX-Bb0T24ZJI, , 0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "MALFORMED_TUPLE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "08c4966d8d25f0aca1fa50552f6c75e9",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+          "action": {
+            "id": "1e566c90-cc86-45c5-bc0e-f37ae2b54b5c",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+            "input": {
+              "id": "8a887bba-e655-4696-bf34-ee034409dd51",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "now, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:ZbZFkRaqOHmYQEHaUHnPG5KNCDJ15uZPhmfXDhqGRKU, , 0x03a2326246896f20f945f86d6ee39ec4b9eb1fc74f55233f8c364535b703f0ce31fce4fde37a174a33e238618b92f41912226cd587b57472b59e1491f3841d82"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "MALFORMED_TUPLE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "abf6328fe2cd09c4d64b90335c17dd70",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+          "action": {
+            "id": "d10a205f-df30-4f62-bee2-aca2e62ebc01",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+            "input": {
+              "id": "3c5e7205-5951-4f0f-95ea-7d7ba855822e",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:short, , 0x3a6acc83aebce460a56cd71973ba0f2eedd0b31162abbec3f1e82f91d95a95e80483cad5363f718a08883a714aad30a8de377f4372d3212a789b01be8e486bd6"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "MALFORMED_TUPLE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "6202d92b1acdaf8bca2d397b3a84c5aa",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+          "action": {
+            "id": "25a72725-d874-416e-b38c-08fd773bf5c8",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+            "input": {
+              "id": "27e0438a-f945-4bf4-a276-6f747897ae01",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, aaaaaaaaaaaaaaaaaaaaaaaaaaa=, , 0xcf0a2ef3f0ab63ef0eedbca7cb5efe8d86fb129acad84f30db2ffb5ee85d0c172cee324d99e9f19fee9334be30800d263071e6b9f1431b74b92cb638dbdd5a40"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "refused": "SCHEME_BELOW_POLICY",
+        "error": null,
+        "hash": null
+      }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "62ba4cb32b334e6a2aecccfb5a61993c",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+          "action": {
+            "id": "3c5dac71-01f4-4732-ad84-63bab4e742e4",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+            "input": {
+              "id": "d60e3f16-15e9-40d0-99aa-209d44abc265",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeed8XoQGQp5MRCxA6xUwFre6dPQdyVkCqWNJZaw3XXShJ, v2:uz51Em0AySE5fk3GT-TFuOQh5UqknAsMDcQtUHJUmuw, , 0xc58d369ee3c170fcbaa0cff5873828c9caf3641223ed197f29eecbbd7ce1dcea23abc81896110866c1e6694a7eb999cb7f35f61bc9aca9564286f02b3a28b733"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "KEY_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "62c98d0c80766e12753621496972d0c5",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+          "action": {
+            "id": "3ccf6f1e-47e9-4d2a-b4ce-0eed50f160a1",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.911Z",
+            "input": {
+              "id": "42e8b43a-0197-4544-8691-9cff28e00c56",
+              "label": "x",
+              "points": 9
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:So_sF2DSsRKc6DQoDM0Kwff3om_Mzm3zZ8bs6ZRS8sw, , 0xaf7061dbfe6e7e922bba94b69b17a83ccdb38dc4d89ffc94d2e67342567f66b1f3939c9a7d6a97ff7f3653fa6dd340148c11a48b788f0d45e5780605a5f31fd8"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "HASH_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "9ff08240d152cf22337edc155153fad4",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+          "action": {
+            "id": "a6c12097-d105-4120-9c89-0032da2a5108",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+            "input": {
+              "id": "83ec9525-fa96-4736-8774-7c71dc036793",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x2222222222222222222222222222222222222222",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:7IVOr5Ai2GC-yDAyCN1CmjGXqF9FUdNLMI9olgPFXZA, , 0x2788fce67c112c48b5933f1b4c5313449ab5051441dd5ba5e3e70971d5e4bb598c768cae18fcfb33f0c708c61c883a9def0a01c708b0e52883c687df40a41bd3"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "HASH_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "8eff58f199c0240265deabb63261afb7",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+          "action": {
+            "id": "be7b8fec-fd05-4690-8821-dfbd3e7c110e",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+            "input": {
+              "id": "f653d8c4-efe5-4057-8534-b27b2fce4d00",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": { "name": "Signature cases", "key": "did:key:zNotAKey" },
+                "signatures": [
+                  "1797929797, did:key:zNotAKey, v2:0RXsH8ZTj72Z8vRyizLevXL_Cnf5IHz3eYj_arFnLPA, , 0x97763e9219905f85b81a0c11203f38dea2e5f89c6ef34c433aebce9e39de26c9b7eea8fb9862191c1298a549f435a3ffec22ad280902bc9e6773bf0ce8924e02"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "MALFORMED_TUPLE", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "0d240a7e7e41bd094024fe6c95f8503e",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+          "action": {
+            "id": "c500a995-443c-4a4f-995e-4c35eddbea78",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+            "input": {
+              "id": "9b3349a4-3a83-4997-86ae-aea77f9b6834",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:65nyoF5vNeH1kNOzNQ23Qn44NPSLSkvqApQL9nK8VXo, , 0xb64faeca0c9d9e2e2be7f436e7b59f5fa03917a2293eed627d5fa5e7673895d3833048d716a1cce256282dc6c39cfd0a946b95fb017108ca5db9f2bada4595f0"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "HASH_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "9c48bb5df15c62c677fbf539f9a787df",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-01-01T00:00:00.000Z",
+          "action": {
+            "id": "59cd8624-a360-43f0-a462-fcaddcee6c21",
+            "type": "ADD_ENTRY",
+            "timestampUtcMs": "2026-12-22T08:56:36.912Z",
+            "input": {
+              "id": "326f10ed-6d7e-4d00-853d-911956bbe3a5",
+              "label": "x",
+              "points": 1
+            },
+            "scope": "global",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:MuEDIViTRsbm70oyVIniCZloiueKap2XmQjVP1dQM2Q, , 0xa153473075eafa8432c2e2b21ec969c01612dd1aa9aedd45b51a17411026ab044d6ff933c65c1f66dd38f967e46ac385b81da38f4e2c7159f56c0f95e4f82ff4"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "TIMESTAMP_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "submit",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "6ff62c8e68fd6006dbde4e8241dbf263",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.913Z",
+          "action": {
+            "id": "20f53c5a-e6da-4803-b7b7-02fedcaf4896",
+            "type": "CREATE_DOCUMENT",
+            "timestampUtcMs": "2026-12-22T08:56:36.913Z",
+            "input": {
+              "meta": {},
+              "name": "",
+              "slug": "",
+              "model": "lab/points-ledger",
+              "branch": "main",
+              "signing": {
+                "nonce": "37e1201e-3c3f-43eb-bd54-d7baf1989e0c",
+                "publicKey": {},
+                "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "documentType": "lab/points-ledger",
+                "createdAtUtcIso": "2026-12-22T08:56:34.678Z"
+              },
+              "version": 0,
+              "documentId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "protocolVersions": { "signature": 2, "base-reducer": 3 }
+            },
+            "scope": "document",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:ryIGD-HV7odv2_mwf2659sJJdrHl8D-kZ5a8__Qd71g, , 0xa85c0374880b3bd536ef05c1314afbd328fc16a8113cf27c83400d88e5daa93f7288ce7b20e1d20e487d025cb32df1a7b3ac9a361a0e72a6684c0b51952fca44"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "ID_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": {
+        "op": "load",
+        "documentId": "LIo_9FWwGAMjGozzb6cBnO0MeDsoPNNJdlgeTOVSOaY",
+        "documentType": "lab/points-ledger",
+        "operation": {
+          "id": "49b0fe476bdd1b9fa869f47f43538cf1",
+          "index": 0,
+          "skip": 0,
+          "hash": "",
+          "timestampUtcMs": "2026-12-22T08:56:36.913Z",
+          "action": {
+            "id": "7a88bfb7-de83-40ee-a7ad-41a77aa8fafa",
+            "type": "CREATE_DOCUMENT",
+            "timestampUtcMs": "2026-12-22T08:56:36.913Z",
+            "input": {
+              "meta": {},
+              "name": "",
+              "slug": "",
+              "model": "lab/points-ledger",
+              "branch": "main",
+              "signing": {
+                "nonce": "93b40f3c-21d2-4ffd-9f04-8ffe8222507e",
+                "publicKey": {},
+                "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "documentType": "lab/points-ledger",
+                "createdAtUtcIso": "2026-12-22T08:56:34.678Z"
+              },
+              "version": 0,
+              "documentId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "protocolVersions": { "signature": 2, "base-reducer": 3 }
+            },
+            "scope": "document",
+            "context": {
+              "signer": {
+                "user": {
+                  "address": "0x3bd3Ea2e30aa761142a76Bf0d8F3C7F1682Aa190",
+                  "networkId": "eip155",
+                  "chainId": 1
+                },
+                "app": {
+                  "name": "Signature cases",
+                  "key": "did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3"
+                },
+                "signatures": [
+                  "1797929797, did:key:zDnaeQuuAz7YAganfyRoN1uUAFoKFERUiFyS1onqt1Cwm4kt3, v2:jfPSMy2T3lWzQsXyc4sROuFph5RQ--JiJe24-BTAOhk, , 0x9e8a384b82582e4d60da962a1a1a88cdaf868465ab58d564d3334d653091ef70023e571c1b7586a208f1beecded2babd2c5c388ce20aa12608dd8a3dcc04c288"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "expect": { "refused": "ID_MISMATCH", "error": null, "hash": null }
+    },
+    {
+      "send": { "op": "state" },
+      "expect": {
+        "global": {
+          "title": "",
+          "total": 6,
+          "entries": [
+            {
+              "id": "de793f26-4233-4461-9c48-d85e79ee58c7",
+              "label": "x",
+              "points": 1
+            },
+            {
+              "id": "05b31169-998d-44ac-bcf0-4aeaabfb1815",
+              "label": "x",
+              "points": 1
+            },
+            {
+              "id": "fa065596-5a4d-4f3c-a853-9c7a7844689f",
+              "label": "x",
+              "points": 1
+            },
+            {
+              "id": "6cc501e2-4c9b-4169-9d45-13eebc9f56c5",
+              "label": "x",
+              "points": 1
+            },
+            {
+              "id": "87d755b8-1012-49af-b173-1e342a8228c2",
+              "label": "x",
+              "points": 1
+            },
+            {
+              "id": "6b5ec753-c2f0-4413-b7e7-c18b410dc49a",
+              "label": "x",
+              "points": 1
+            }
+          ]
+        },
+        "local": {}
+      }
+    },
+    {
+      "send": { "op": "history" },
+      "expect": {
+        "document": [
+          { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+          { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null }
+        ],
+        "global": [
+          {
+            "type": "ADD_ENTRY",
+            "error": null,
+            "hash": "JcmB8Bh/8n5UwxjcvYDa84kw2kA="
+          },
+          {
+            "type": "ADD_ENTRY",
+            "error": null,
+            "hash": "ifizfYgpddCwlkfO5HSeH7O/T5s="
+          },
+          {
+            "type": "ADD_ENTRY",
+            "error": null,
+            "hash": "uqUS+EVGpgqMkANJ7H8lMw+9Pkk="
+          },
+          {
+            "type": "ADD_ENTRY",
+            "error": null,
+            "hash": "H3QKtgReItmCFcS702UWJV9ahXY="
+          },
+          {
+            "type": "ADD_ENTRY",
+            "error": null,
+            "hash": "Wdz54QBJkday0FvuA2iYJJdw2TQ="
+          },
+          {
+            "type": "ADD_ENTRY",
+            "error": null,
+            "hash": "pc7tIYEtskgV/UVAaJkrefxrCME="
+          }
+        ],
+        "local": []
+      }
+    },
+    {
+      "send": { "op": "replicate" },
+      "expect": {
+        "state": {
+          "global": {
+            "title": "",
+            "total": 6,
+            "entries": [
+              {
+                "id": "de793f26-4233-4461-9c48-d85e79ee58c7",
+                "label": "x",
+                "points": 1
+              },
+              {
+                "id": "05b31169-998d-44ac-bcf0-4aeaabfb1815",
+                "label": "x",
+                "points": 1
+              },
+              {
+                "id": "fa065596-5a4d-4f3c-a853-9c7a7844689f",
+                "label": "x",
+                "points": 1
+              },
+              {
+                "id": "6cc501e2-4c9b-4169-9d45-13eebc9f56c5",
+                "label": "x",
+                "points": 1
+              },
+              {
+                "id": "87d755b8-1012-49af-b173-1e342a8228c2",
+                "label": "x",
+                "points": 1
+              },
+              {
+                "id": "6b5ec753-c2f0-4413-b7e7-c18b410dc49a",
+                "label": "x",
+                "points": 1
+              }
+            ]
+          },
+          "local": {}
+        },
+        "history": {
+          "document": [
+            { "type": "CREATE_DOCUMENT", "error": null, "hash": null },
+            { "type": "UPGRADE_DOCUMENT", "error": null, "hash": null }
+          ],
+          "global": [
+            {
+              "type": "ADD_ENTRY",
+              "error": null,
+              "hash": "JcmB8Bh/8n5UwxjcvYDa84kw2kA="
+            },
+            {
+              "type": "ADD_ENTRY",
+              "error": null,
+              "hash": "ifizfYgpddCwlkfO5HSeH7O/T5s="
+            },
+            {
+              "type": "ADD_ENTRY",
+              "error": null,
+              "hash": "uqUS+EVGpgqMkANJ7H8lMw+9Pkk="
+            },
+            {
+              "type": "ADD_ENTRY",
+              "error": null,
+              "hash": "H3QKtgReItmCFcS702UWJV9ahXY="
+            },
+            {
+              "type": "ADD_ENTRY",
+              "error": null,
+              "hash": "Wdz54QBJkday0FvuA2iYJJdw2TQ="
+            },
+            {
+              "type": "ADD_ENTRY",
+              "error": null,
+              "hash": "pc7tIYEtskgV/UVAaJkrefxrCME="
+            }
+          ],
+          "local": []
+        }
+      }
+    }
+  ]
+}

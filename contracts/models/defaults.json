@@ -1,0 +1,159 @@
+{
+  "format": "powerhouse.model-cases/1",
+  "name": "input-defaults",
+  "steps": [
+    {
+      "send": { "op": "open", "documentType": "lab/form", "version": 1 },
+      "expect": {
+        "version": 1,
+        "global": { "tags": [], "days": 0, "priorities": [], "note": "" },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": { "op": "apply", "action": "FILL", "input": {} },
+      "expect": {
+        "version": 1,
+        "global": { "tags": [], "days": 0, "priorities": [], "note": "" },
+        "local": {},
+        "dispatches": [],
+        "error": { "kind": "invalid" }
+      }
+    },
+    {
+      "send": { "op": "apply", "action": "FILL", "input": { "tags": ["a"] } },
+      "expect": {
+        "version": 1,
+        "global": { "tags": [], "days": 0, "priorities": [], "note": "" },
+        "local": {},
+        "dispatches": [],
+        "error": { "kind": "invalid" }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "FILL",
+        "input": { "tags": ["a"], "window": {} }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "tags": ["a"],
+          "days": null,
+          "priorities": null,
+          "note": null
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "FILL",
+        "input": {
+          "tags": [],
+          "window": { "label": null, "days": 1 },
+          "priorities": ["LOW"],
+          "note": ""
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": { "tags": [], "days": 1, "priorities": ["LOW"], "note": "" },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "FILL",
+        "input": {
+          "tags": ["b"],
+          "window": { "label": null, "days": 1 },
+          "priorities": null,
+          "note": null
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "tags": ["b"],
+          "days": 1,
+          "priorities": null,
+          "note": null
+        },
+        "local": {},
+        "dispatches": [],
+        "error": null
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "FILL",
+        "input": { "tags": null, "window": { "label": null, "days": 1 } }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "tags": ["b"],
+          "days": 1,
+          "priorities": null,
+          "note": null
+        },
+        "local": {},
+        "dispatches": [],
+        "error": { "kind": "invalid" }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "FILL",
+        "input": { "tags": ["a"], "window": { "days": "one" } }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "tags": ["b"],
+          "days": 1,
+          "priorities": null,
+          "note": null
+        },
+        "local": {},
+        "dispatches": [],
+        "error": { "kind": "invalid" }
+      }
+    },
+    {
+      "send": {
+        "op": "apply",
+        "action": "FILL",
+        "input": {
+          "tags": ["a"],
+          "window": { "label": null, "days": 1 },
+          "priorities": ["NONE"]
+        }
+      },
+      "expect": {
+        "version": 1,
+        "global": {
+          "tags": ["b"],
+          "days": 1,
+          "priorities": null,
+          "note": null
+        },
+        "local": {},
+        "dispatches": [],
+        "error": { "kind": "invalid" }
+      }
+    }
+  ]
+}

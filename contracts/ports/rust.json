@@ -2,6 +2,7 @@
   "format": "powerhouse.port/1",
   "name": "rust",
   "model": ["target/debug/examples/model_driver"],
+  "operations": ["target/debug/examples/operations_driver"],
   "history": ["target/debug/ph-conformance"],
   "client": ["target/debug/examples/contract_peer"],
   "server": ["target/debug/examples/contract_peer"]

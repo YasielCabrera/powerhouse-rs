@@ -43,7 +43,7 @@ export function inventory(dir) {
 export function checkKit(dir, expected) {
   const bytes = read(dir, "inventory.json");
   const pin = hash(bytes);
-  if (expected) assert.equal(pin, expected, "wrong inventory");
+  if (expected !== undefined) assert.equal(pin, expected, "wrong inventory");
   const index = JSON.parse(bytes);
   assert.equal(index.format, "powerhouse.kit/1");
   assert.deepEqual(
@@ -80,10 +80,11 @@ export function checkReport(file, catalogDir = import.meta.dirname) {
     profiles.flatMap((p) => catalog.profiles[p].rules),
   );
   const required = new Map();
-  if (profiles.includes("model")) {
+  for (const profile of ["model", "operations", "drives"]) {
+    if (!profiles.includes(profile)) continue;
     for (const port of ports)
-      for (const c of catalog.profiles.model.cases) {
-        required.set("model/" + port + "/" + c.name + ".json", (r) => {
+      for (const c of catalog.profiles[profile].cases) {
+        required.set(profile + "/" + port + "/" + c.name + ".json", (r) => {
           assert.equal(r.driver, port);
           assert.equal(r.name, c.name);
           assert.equal(r.sha256, catalog.inputs[c.path]);
@@ -96,14 +97,14 @@ export function checkReport(file, catalogDir = import.meta.dirname) {
   if (profiles.includes("history")) {
     const profile = catalog.profiles.history;
     for (const port of ports)
-      for (const name of profile.schedules) {
+      for (const [name, expected] of Object.entries(profile.schedules)) {
         required.set(name + "/" + port + ".json", (r) => {
           assert.equal(r.driver, port);
           assert.equal(r.case, profile.case);
           assert.equal(r.manifest, catalog.inputs["v1/manifest.json"]);
           assert.equal(r.controls.length, 6);
-          assert.equal(r.observations.length, profile.steps);
-          assert.deepEqual(r.rules, profile.rules);
+          assert.equal(r.observations.length, expected.steps);
+          assert.deepEqual(r.rules, expected.rules);
           assert.deepEqual(
             r.schedule.filter((s) => s.op === "SIGKILL").map((s) => s.after),
             name === "crash" ? [3, 10] : [],
@@ -171,7 +172,10 @@ if (import.meta.main) {
     values.kit || values.report,
     "provide --kit DIRECTORY or --report RESULT",
   );
-  assert.ok(!values.expected || values.kit, "--expected requires --kit");
+  assert.ok(
+    values.expected === undefined || values.kit,
+    "--expected requires --kit",
+  );
   if (values.kit)
     console.log("Verified kit", checkKit(resolve(values.kit), values.expected));
   if (values.report)

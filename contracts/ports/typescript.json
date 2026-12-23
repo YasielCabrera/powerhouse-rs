@@ -2,6 +2,7 @@
   "format": "powerhouse.port/1",
   "name": "typescript",
   "model": ["node", "interop/model-driver.mjs"],
+  "operations": ["node", "interop/operations-driver.mjs"],
   "history": ["node", "interop/conformance.mjs"],
   "client": ["node", "interop/live-driver.mjs"],
   "server": ["node", "interop/live-driver.mjs"]

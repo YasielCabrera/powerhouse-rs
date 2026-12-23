@@ -77,7 +77,7 @@
     "build:workspace": "node scripts/verify.mjs build",
     "build:browser": "node crates/ph-connect-worker/js/build.mjs",
     "test:models": "cargo build --locked -p ph-conformance --example model_driver && node contracts/models.mjs",
-    "test:contracts": "npm run build:wasm && cargo build --locked -p ph-switchboard -p ph-conformance --bins --example model_driver --example contract_peer --target-dir target && node contracts/qualify.mjs --port contracts/ports/rust.json --port contracts/ports/typescript.json",
+    "test:contracts": "npm run build:wasm && cargo build --locked -p ph-switchboard -p ph-conformance --bins --example model_driver --example operations_driver --example contract_peer --target-dir target && node contracts/qualify.mjs --port contracts/ports/rust.json --port contracts/ports/typescript.json",
     "contracts:pack": "node scripts/pack-contracts.mjs",
     "dependencies": "node scripts/dependencies.mjs",
     "docs": "cargo doc --locked --no-deps --all-features --config \"build.rustdocflags=['-D','warnings']\" -p ph-model -p ph-model-derive -p ph-sdk -p ph-remote -p ph-router",

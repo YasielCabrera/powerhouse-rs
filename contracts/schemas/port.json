@@ -4,11 +4,12 @@
   "type":"object",
   "additionalProperties":false,
   "required":["format","name"],
-  "anyOf":[{"required":["model"]},{"required":["history"]},{"required":["client"]},{"required":["server"]}],
+  "anyOf":[{"required":["model"]},{"required":["operations"]},{"required":["history"]},{"required":["client"]},{"required":["server"]}],
   "properties":{
     "format":{"const":"powerhouse.port/1"},
     "name":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"},
     "model":{"$ref":"#/$defs/argv"},
+    "operations":{"$ref":"#/$defs/argv"},
     "history":{"$ref":"#/$defs/argv"},
     "client":{"$ref":"#/$defs/argv"},
     "server":{"$ref":"#/$defs/argv"}

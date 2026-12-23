@@ -242,6 +242,7 @@ if (hosts) {
   play("Proof journeys", "demo.ts");
   js("Portable contract kit", "scripts/pack-contracts.mjs", "--test");
   js("Portable model cases", "contracts/models.mjs");
+  js("Portable operation cases", "contracts/operations.mjs");
   js(
     "Wasm model cases in TypeScript",
     "contracts/models.mjs",
@@ -267,6 +268,13 @@ if (hosts) {
     "--reports",
     "target/conformance/crash",
     "--crash",
+  );
+  js(
+    "Paged conformance",
+    "contracts/run.mjs",
+    "--reports",
+    "target/conformance/paged",
+    "--paged",
   );
 }
 if (pg && !ignored) {

@@ -24,7 +24,7 @@ const { values } = parseArgs({
 });
 if (values.help) {
   console.log(
-    "Usage: node qualify.mjs --port FILE [--port FILE]... [--profile model|history|live]... [--out NEW_DIR]",
+    "Usage: node qualify.mjs --port FILE [--port FILE]... [--profile model|operations|drives|history|live]... [--out NEW_DIR]",
   );
   process.exit(0);
 }
@@ -36,6 +36,7 @@ for (const [name, checksum] of Object.entries(catalog.inputs))
   );
 const profiles = values.profile ?? Object.keys(catalog.profiles);
 assert.deepEqual([...new Set(profiles)], profiles, "duplicate profile");
+const ROLES = ["model", "operations", "history", "client", "server"];
 const roles = new Set();
 for (const profile of profiles) {
   assert(
@@ -51,11 +52,8 @@ for (const file of values.port ?? []) {
   assert.match(port.name, /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/);
   assert(!ports.has(port.name), "duplicate driver name");
   for (const k of Object.keys(port))
-    assert(
-      ["format", "name", "model", "history", "client", "server"].includes(k),
-      "unknown port field " + k,
-    );
-  for (const role of ["model", "history", "client", "server"]) {
+    assert(["format", "name", ...ROLES].includes(k), "unknown port field " + k);
+  for (const role of ROLES) {
     const cmd = port[role];
     if (cmd === undefined && !roles.has(role)) continue;
     assert(
@@ -140,24 +138,29 @@ async function run(name, program, args, expectations) {
   save();
 }
 
-if (profiles.includes("model")) {
-  const { cases } = catalog.profiles.model;
+for (const [profile, role, program] of [
+  ["model", "model", "models.mjs"],
+  ["operations", "operations", "operations.mjs"],
+  ["drives", "operations", "operations.mjs"],
+]) {
+  if (!profiles.includes(profile)) continue;
+  const { cases } = catalog.profiles[profile];
   await run(
-    "model",
-    "models.mjs",
+    profile,
+    program,
     [
-      ...argv("model"),
+      ...argv(role),
       "--reports",
-      join(out, "model"),
+      join(out, profile),
       ...cases.flatMap((c) => ["--suite", join(here, c.path)]),
     ],
     names.flatMap((name) =>
-      cases.map((c) => "model/" + name + "/" + c.name + ".json"),
+      cases.map((c) => profile + "/" + name + "/" + c.name + ".json"),
     ),
   );
 }
 if (profiles.includes("history")) {
-  for (const schedule of catalog.profiles.history.schedules) {
+  for (const schedule of Object.keys(catalog.profiles.history.schedules)) {
     await run(
       "history-" + schedule,
       "run.mjs",
@@ -167,7 +170,7 @@ if (profiles.includes("history")) {
         join(here, "v1"),
         "--reports",
         join(out, schedule),
-        ...(schedule === "crash" ? ["--crash"] : []),
+        ...(schedule === "graceful" ? [] : ["--" + schedule]),
       ],
       names.map((name) => schedule + "/" + name + ".json"),
     );
