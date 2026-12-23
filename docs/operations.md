@@ -946,6 +946,10 @@ Pieces cannot connect to private or loopback addresses. List the ones they need,
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
 
+### Deliveries that start a workflow
+
+Each accepted delivery of a workflow webhook starts a run, also when an equal one came just before. If the sender repeats deliveries, set `dedupeField` of the trigger to the field with the ID of the event. An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or a full queue refuses the run. The run is then `CANCELLED` with the reason.
+
 ### Wait for a workflow run
 
 The server executes a run by itself. `fire`, `rerun` and `testStep` of the `workflowRuntime` graph only wait for the result, so a closed browser or a proxy timeout stops nothing. They answer when the run ends or pauses, at the latest just before `server.requestSeconds` ends. A run that is still at work then has the status `RUNNING` or `PENDING`. Read it later with `run(id)`. `cancelRun` waits in the same way, but answers at once if a step is running. The run ends after that step.

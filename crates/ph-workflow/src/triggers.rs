@@ -493,8 +493,9 @@ async fn receive(
             })
             .ok_or(StatusCode::BAD_REQUEST)?
     } else {
-        let window = (now / 1000) / hook.dedupe_ttl_seconds.unwrap_or(300);
-        digest(&(window, method.as_str(), &query, &value)).map_err(|_| StatusCode::BAD_REQUEST)?
+        // Equal deliveries can be two events. Only the author knows the field
+        // that tells them apart.
+        uuid::Uuid::new_v4().to_string()
     };
     let delivery = format!(
         "webhook/{}",
