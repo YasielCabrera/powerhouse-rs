@@ -97,6 +97,12 @@ impl Config {
         self.data_dir.join("reactor.sqlite3")
     }
 
+    /// The database file of this profile. Close it before you move the file:
+    /// `Store::close` keeps the connections, and Windows moves no open file.
+    pub async fn open_sqlite(&self) -> Result<ph_store_sqlite::SqliteStore> {
+        Ok(ph_store_sqlite::SqliteStore::open(self.sqlite()).await?)
+    }
+
     /// For offline restore and migration tools. Application code should use
     /// Runtime::open so every commit includes a live ownership fence.
     pub async fn database(&self) -> Result<Arc<dyn Store>> {
@@ -117,8 +123,6 @@ impl Config {
         if let Some(name) = &self.postgres_env {
             anyhow::bail!("rebuild with the postgres feature to use {name}");
         }
-        Ok(Arc::new(
-            ph_store_sqlite::SqliteStore::open(self.sqlite()).await?,
-        ))
+        Ok(Arc::new(self.open_sqlite().await?))
     }
 }

@@ -73,15 +73,14 @@ impl Options {
         closed?;
         let state = stage.export().await?;
         state.validate()?;
-        let database = config.database().await?;
+        let database = config.open_sqlite().await?;
         let result = if state.head == 0 {
             Ok(())
         } else {
             database.restore(state).await
         };
-        let closed = database.close().await;
+        database.close().await;
         result?;
-        closed?;
         fs::rename(staging.path(), &target)
             .with_context(|| format!("could not create {}", target.display()))?;
         Ok(report)

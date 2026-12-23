@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { requestStop } from "@powerhousedao/host-core";
 import { Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
 import { fingerprint, inOrder } from "./earlier-desktop.mjs";
@@ -283,9 +284,11 @@ try {
     nodes.map(({ id, name: title }) => [id, title]),
     [[ids.kept, "Kept"]],
   );
+  // A server that ends by itself gives its lease back. Windows has no signal
+  // for that.
   const closed = once(host, "close");
-  host.kill();
-  await closed;
+  assert(await requestStop(host.pid));
+  assert.equal((await closed)[0], 0);
   host = undefined;
 
   for (const { id, name: which, history } of store.documents) {
