@@ -225,6 +225,8 @@ mod tests {
         // Each letter stands for the option at that position in ALL.
         for (used, line) in [
             ("------------", "init app"),
+            ("------------", "use v1"),
+            ("------------", "use-local sdk"),
             ("------------", "generate index"),
             ("------------", "licenses a.json app out"),
             ("------------", "ps"),

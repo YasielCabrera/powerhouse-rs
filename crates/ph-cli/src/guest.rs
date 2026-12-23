@@ -67,7 +67,7 @@ impl Guest {
 }
 
 /// The Rust project that contains this folder.
-fn root(folder: &Path) -> Result<Option<PathBuf>> {
+pub fn root(folder: &Path) -> Result<Option<PathBuf>> {
     let folder = dunce::canonicalize(folder)
         .with_context(|| format!("missing project folder {}", folder.display()))?;
     let found = project::enclosing(&folder).map(Path::to_owned);

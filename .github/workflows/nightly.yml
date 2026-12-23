@@ -104,6 +104,9 @@ jobs:
         shell: bash
         # Some stack traces contain whole bundles. Uncut, they hold up the log.
         run: npm run verify -- $PROFILES --keep-going 2>&1 | cut -c 1-2000
+      - name: Image of a generated project
+        if: matrix.name == 'projects'
+        run: node scripts/project-image.mjs "$GITHUB_SHA"
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,15 @@
+# A new folder stays out until it is listed here, so that local data, keys and
+# secrets never reach an image.
+*
+!.cargo
+!Cargo.lock
+!Cargo.toml
+!powerhouse.config.json
+!ph-packages
+!rust-toolchain.toml
+!src
+!web
+**/.env
+**/*.env
+**/node_modules
+**/target

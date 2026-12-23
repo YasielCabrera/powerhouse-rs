@@ -1,6 +1,6 @@
 # @PROJECT@
 
-This app uses one Rust code-first note model for a desktop editor, a Switchboard node and a Wasm package. The generated Cargo manifest points to the Powerhouse checkout used at creation time. Change those dependency paths together if you move it.
+This app uses one Rust code-first note model for a desktop editor, a Switchboard node and a Wasm package.
 
 ## Start locally
 
@@ -55,6 +55,28 @@ ph-rs connect build . -o site.zip
 ph-rs run switchboard --connect site.zip
 ```
  To share an existing drive on this server, set `connect.drives.defaultDrives` in `powerhouse.config.json` to `[{"url":"${origin}/d/DRIVE_ID"}]` with the desired ID and build a fresh ZIP. Keep `${origin}` literal. The CLI compiles the model and editor separately. The model runs without host imports and the editor needs browser APIs.
+
+## Move to another computer
+
+The SDK comes from the folder in `Cargo.toml`, which exists only on this computer. Select a revision of its public repository before you push the project, build an image or work on another computer. Then commit `Cargo.lock`.
+
+```sh
+ph-rs use REVISION
+cargo test --all-features
+```
+
+`REVISION` is a commit or a tag. The same command later changes the version of the SDK, and `ph-rs use-local PATH` selects a checkout again.
+
+`.github/workflows/ci.yml` then checks each pull request. `AGENTS.md` lists the same commands. `rust-toolchain.toml` pins the compiler. The project has no license file, so choose one before you publish it.
+
+## Deploy the server
+
+```sh
+docker build -t @PROJECT@ .
+docker run --init -p 127.0.0.1:4001:4001 -e PH_ALLOW_PUBLIC_OPEN=true -v @PROJECT@:/data @PROJECT@
+```
+
+The volume keeps the documents and the signing key. `PH_ALLOW_PUBLIC_OPEN` lets everybody who reaches the port read and write, and the command opens the port on this computer only. Configure authentication before you open it to others. The address `/health` tells whether the server runs.
 
 ## Distribute the model
 

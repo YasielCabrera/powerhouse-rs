@@ -10,15 +10,37 @@ use std::{
 /// The generated binaries start the same servers as this workspace.
 const STACK: &str = include_str!("../../../.cargo/config.toml");
 
+/// The compiler of the SDK, which its crates are tested with.
+const TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
+
+/// What Clippy checks beyond its default lints. Each package has the table,
+/// because Cargo warns about crates of the SDK that do not inherit one.
+const LINTS: &str = "\n[lints.clippy]\ndbg_macro = \"warn\"\ntodo = \"warn\"\nundocumented_unsafe_blocks = \"warn\"\n";
+
 /// Build output, and the data directories that a command of the project can
 /// create. Those hold signing keys.
 const IGNORED: &str = include_str!("../templates/gitignore.in");
 
-const TEMPLATES: &[(&str, &str)] = &[
+/// The files that each project gets, whatever its template is.
+const COMMON: &[(&str, &str)] = &[
     (".cargo/config.toml", STACK),
+    (".gitignore", IGNORED),
+    ("rust-toolchain.toml", TOOLCHAIN),
+    ("AGENTS.md", include_str!("../templates/AGENTS.md.in")),
+    (
+        ".github/workflows/ci.yml",
+        include_str!("../templates/ci.yml.in"),
+    ),
+    ("Dockerfile", include_str!("../templates/Dockerfile.in")),
+    (
+        ".dockerignore",
+        include_str!("../templates/dockerignore.in"),
+    ),
+];
+
+const TEMPLATES: &[(&str, &str)] = &[
     ("Cargo.toml", include_str!("../templates/Cargo.toml.in")),
     ("README.md", include_str!("../templates/README.md.in")),
-    (".gitignore", IGNORED),
     ("cases/note.json", include_str!("../templates/note.json.in")),
     ("src/lib.rs", include_str!("../templates/lib.rs.in")),
     (
@@ -76,7 +98,6 @@ macro_rules! source {
 }
 // Embed the application that is exercised by native and cross-host tests.
 const TRACKER: &[(&str, &str)] = &[
-    (".cargo/config.toml", STACK),
     source!("Cargo.toml"),
     source!("cases/board.json"),
     source!("web/Cargo.toml"),
@@ -95,7 +116,6 @@ const TRACKER: &[(&str, &str)] = &[
     source!("src/bin/tracker.rs"),
     source!("src/bin/service.rs"),
     ("README.md", include_str!("../templates/tracker.md.in")),
-    (".gitignore", IGNORED),
 ];
 
 const KEYWORDS: &str = "as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while abstract become box do final macro override priv try typeof unsized virtual yield";
@@ -161,30 +181,10 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
         .map(capitalize)
         .collect::<Vec<_>>()
         .join(" ");
-    let sdk = match sdk {
-        Some(path) => path.to_path_buf(),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-    };
-    let sdk = dunce::canonicalize(sdk.join("crates"))
-        .context("pass --sdk PATH to the Powerhouse Rust checkout")?;
-    for dep in [
-        "ph-model",
-        "ph-runtime",
-        "ph-sdk",
-        "ph-api",
-        "ph-desktop",
-        "ph-web",
-        "ph-switchboard",
-    ] {
-        ensure!(
-            sdk.join(dep).join("Cargo.toml").is_file(),
-            "missing {dep} in SDK"
-        );
-    }
-    let sdk = sdk
-        .to_str()
-        .context("non UTF-8 SDK path")?
-        .replace('\\', "/");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sdk = crate::sdk::crates(sdk.unwrap_or(&checkout));
+    let sdk = sdk.context("pass --sdk PATH to the Powerhouse Rust checkout")?;
+    let sdk = crate::sdk::spelling(&sdk)?;
     let encoded = serde_json::to_string(&sdk)?;
     let parent = destination
         .parent()
@@ -201,7 +201,11 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
         Template::Notes => TEMPLATES,
         Template::Tracker => TRACKER,
     };
-    for &(file, body) in files {
+    let server = match template {
+        Template::Notes => "switchboard".into(),
+        Template::Tracker => format!("{name}-service"),
+    };
+    for &(file, body) in COMMON.iter().chain(files) {
         let mut source = body.to_owned();
         if matches!(template, Template::Tracker) {
             source = source
@@ -235,7 +239,11 @@ pub fn create(destination: &Path, sdk: Option<&Path>, template: Template) -> Res
                 source.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"web\"]\ndefault-members = [\".\"]\n\n[profile.dev]\ndebug = 0\nincremental = false\n\n# Unoptimized, these interpreters are slow and can use up their stack.\n[profile.dev.package.rquickjs-sys]\nopt-level = 2\n\n[profile.dev.package.wasmi]\nopt-level = 2\n\n[profile.release]\nopt-level = \"s\"\nlto = \"thin\"\nstrip = \"symbols\"\n\n[profile.release.package.\"@PROJECT@-web\"]\nstrip = \"debuginfo\"\n");
             }
         }
+        if file.ends_with("Cargo.toml") {
+            source.push_str(LINTS);
+        }
         let mut rendered = source
+            .replace("@SERVER@", &server)
             .replace("@PROJECT@", name)
             .replace("@TITLE@", &title)
             .replace("@CRATE@", &crate_name)
@@ -268,13 +276,13 @@ mod tests {
         create(&output, None, Template::Notes)?;
         assert!(create(&output, None, Template::Notes).is_err());
         assert!(create(&dir.path().join("self"), None, Template::Tracker).is_err());
-        for &(path, _) in TEMPLATES {
+        for &(path, _) in COMMON.iter().chain(TEMPLATES) {
             assert!(!fs::read_to_string(output.join(path))?.contains("@PROJECT@"));
         }
         let app = dir.path().join("team-tracker");
         let response = create(&app, None, Template::Tracker)?;
         assert_eq!(response["model"], "team-tracker/project-board");
-        for &(file, _) in TRACKER {
+        for &(file, _) in COMMON.iter().chain(TRACKER) {
             let text = fs::read_to_string(app.join(file))?;
             assert!(
                 !text.contains("@SDK@")

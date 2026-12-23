@@ -45,6 +45,7 @@ ph-attachments = { path = "../ph-attachments" }
 sha2.workspace = true
 hex.workspace = true
 tempfile.workspace = true
+toml_edit.workspace = true
 resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["ico","png"] }
 

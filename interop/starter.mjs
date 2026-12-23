@@ -11,14 +11,20 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { resolve, join } from "node:path";
+import { basename, resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
 import { reduceOne, stateReducerOf } from "document-model";
+import {
+  forgetRepository,
+  runWorkflow,
+  sdkRepository,
+} from "./generated-project.mjs";
 
 const target = resolve(process.env.CARGO_TARGET_DIR ?? "target");
 const dir = mkdtempSync(join(tmpdir(), "ph-generated-"));
 const project = join(dir, "team-notes");
+const sdk = join(dir, basename(dir) + "-sdk");
 const guest = process.env.PH_STARTER_BUILT
   ? join(target, "wasm32-unknown-unknown/release/team_notes.wasm")
   : join(project, "dist/package/model.wasm");
@@ -151,15 +157,29 @@ try {
       ["processor", "report-index"],
     ])
       generate(kind, name, "--model", "sprint-report");
-    cargo("fmt", "--all", "--check");
-    cargo("test", "--all-features");
-    cargo(
-      "build",
-      "-p",
-      "team-notes-web",
-      "--target",
-      "wasm32-unknown-unknown",
+    // Another computer has no checkout of the SDK. The rest of this test uses
+    // the project as it is there.
+    const repository = sdkRepository(sdk, "v-test");
+    const selected = JSON.parse(
+      execFileSync(
+        exe("ph-rs"),
+        ["use", "v-test", "--repository", repository, "--project", project],
+        { env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+      ),
     );
+    assert.deepEqual(selected.sdk, { git: repository, tag: "v-test" });
+    for (const file of ["Cargo.toml", "web/Cargo.toml"]) {
+      const text = readFileSync(join(project, file), "utf8");
+      const lines = text.split("\n").filter((line) => /^ph-/.test(line));
+      assert(lines.length > 0);
+      for (const line of lines) assert(line.includes('tag = "v-test"'), line);
+      assert.equal(
+        selected.dependencies.filter((one) => one.file === file).length,
+        lines.length,
+      );
+    }
+    runWorkflow(project, target);
+    console.log("PASS ph-rs use moved every crate of the SDK to a revision");
     cargo("run", "--", "Notes from Rust");
     cargo("build", "--features", "desktop", "--bin", "desktop");
     execFileSync(exe("ph-rs"), ["run", ...app, "build"], {
@@ -392,5 +412,6 @@ try {
     server.kill();
     await closed;
   }
+  forgetRepository(sdk);
   rmSync(dir, { recursive: true, force: true });
 }
