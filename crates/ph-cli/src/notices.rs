@@ -19,7 +19,7 @@ pub const THIRD_PARTY: &str = "THIRD-PARTY-LICENSES.txt";
 pub const RECORD: &str = "licenses.json";
 const SDK: &str = "AGPL-3.0-only";
 const LICENSE: &str = include_str!("../../../LICENSE");
-const REPOSITORY: &str = "https://github.com/YasielCabrera/powerhouse-rs";
+pub const REPOSITORY: &str = "https://github.com/YasielCabrera/powerhouse-rs";
 /// Many packages name one of these licenses and ship no copy of its text. A
 /// package with a choice of both appears under the first.
 const STANDARD: [(&str, &str); 2] = [

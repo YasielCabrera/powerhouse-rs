@@ -28,6 +28,7 @@ mod processors;
 mod project;
 mod registry;
 mod scaffold;
+mod sdk;
 mod server_import;
 mod shared;
 mod typescript_store;
@@ -114,6 +115,11 @@ enum Command {
         #[arg(long, value_enum, default_value = "notes")]
         template: scaffold::Template,
     },
+    /// Take the SDK crates of a project from a tag or commit of the public Git
+    /// repository of this SDK.
+    Use(sdk::Use),
+    /// Take the SDK crates of a project from a checkout on this computer.
+    UseLocal(sdk::UseLocal),
     /// Add a model, editor, app, subgraph, processor or piece to a Rust project.
     Generate(generate::Generate),
     /// Print the modules of a Rust project with their files, as JSON.
@@ -588,6 +594,8 @@ async fn execute(options: Options) -> Result<()> {
             let path = Path::new(name.get());
             return print(&scaffold::create(path, sdk.as_deref(), *template)?);
         }
+        Command::Use(revision) => return print(&revision.run().await?),
+        Command::UseLocal(checkout) => return print(&checkout.run().await?),
         Command::Build(build) => return print(&build.run()?),
         Command::Model(guest::Model::Check(check)) => return Box::pin(check.run()).await,
         Command::List { project } => return print(&guest::packages(project)?),

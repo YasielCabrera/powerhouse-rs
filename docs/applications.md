@@ -72,7 +72,7 @@ cargo test --all-features
 cargo run -- "Design review"
 ```
 
-Choose a new lowercase project name. Use `ph-rs init ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest pins paths to the SDK. Keep the SDK revision alongside your application's lockfile and adjust the paths when moving machines.
+Choose a new lowercase project name. Use `ph-rs init ../team-notes --sdk /path/to/powerhouse-rs` when the binary has moved away from its build checkout. The Cargo manifest has the paths of this checkout, so the project builds on this computer only. Select a [revision of the SDK](#change-the-version-of-the-sdk) before you move it to another one, push it or build an image.
 
 The first command-line edit creates a note. Later runs edit the same note. The desktop opens the same SQLite profile in `.notes`, so quit the command-line app before launching it. Open the note, change the text, pin it, then undo and redo. The server has its own `.server` profile. To synchronize notes, create a drive and work inside it. An unlinked document stays outside the drive collection.
 
@@ -342,3 +342,44 @@ The command prints one result for each version of a model, and reports all probl
 ```
 
 `problems` at the top has what belongs to no model, for example a case file for a model that does not exist, or a file in `src/models` that the index does not name. If the project does not compile or a model does not load, `models` is empty. If something is wrong, `status` is `failed` there and at the model, stderr lists the problems, and the exit code is 1.
+
+### Change the version of the SDK
+
+All `ph-*` crates of a project come from one place. A new project takes them from the checkout of `ph-rs`. Two commands change that in every `Cargo.toml` of the project:
+
+```sh
+ph-rs use 09d9aec755afb5825afdec0236df35b031b63c87
+ph-rs use-local ../powerhouse-rs
+```
+
+- **`ph-rs use REVISION`** selects a tag or a commit of the [public Git repository](https://github.com/YasielCabrera/powerhouse-rs). 7 to 40 hexadecimal digits are a commit, and every other name is a tag. `--repository URL` selects a fork.
+- **`ph-rs use-local PATH`** selects a checkout on this computer.
+
+The command then lets Cargo load the crates and update `Cargo.lock`. The versions of the other dependencies stay. If that fails or you press Ctrl+C, all files are as before. `--skip-install` only changes the manifests. The command also changes the compiler in `rust-toolchain.toml` to the one of the SDK. It finds the crates by the place of `ph-model`, so another crate can have a name that starts with `ph-`.
+
+Use the `ph-rs` of the same revision, because it builds the browser app with its own checkout. Then run the tests of the project, and read the [changelog](../CHANGELOG.md).
+
+### Check each change on GitHub
+
+A new project has `.github/workflows/ci.yml`. It checks the format, runs Clippy and all tests, and builds the models and the web editors for WebAssembly, with the compiler in `rust-toolchain.toml`. Before you push:
+
+1. Select a revision of the SDK with `ph-rs use REVISION`. A path does not exist on another computer.
+2. Run `cargo test --all-features`, which also writes `Cargo.lock`, and commit that file.
+
+`[lints.clippy]` in `Cargo.toml` and `web/Cargo.toml` has the lint settings. `AGENTS.md` tells a coding agent how to check a change and which rules the models have.
+
+### Build an image of the server
+
+The `Dockerfile` of a new project builds its server with the revision that `ph-rs use` selected. Commit or create `Cargo.lock` first.
+
+```sh
+docker build -t team-notes .
+docker run --init -p 127.0.0.1:4001:4001 -e PH_ALLOW_PUBLIC_OPEN=true -v team-notes:/data team-notes
+```
+
+- The volume at `/data` keeps the documents and the signing key of the server. Without it, both are lost with the container.
+- `PH_ALLOW_PUBLIC_OPEN` lets everybody who reaches the port read and write. The command above opens the port on this computer only. For other users, configure [authentication](operations.md#choose-the-trust-boundary) instead. The server takes the same variables as the [image of the SDK](deployment.md).
+- `GET /health` answers while the server runs. Docker reads it too, and shows the container as healthy.
+- `.dockerignore` lets only the listed folders into the image. Add a folder there if the server needs it to build. To run approved TypeScript packages, also enable the line for `ph-packages` in the `Dockerfile`.
+
+A project from an earlier version has none of these files. Create a new project with the same name in another folder, and copy the ones that you want.

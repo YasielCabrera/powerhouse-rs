@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+# The server of this project. An image cannot use an SDK in a folder of your
+# computer, so select a revision first with `ph-rs use REVISION`. README.md
+# tells how to start it.
+
+FROM rust:slim-trixie AS build
+# A compiler job can need 1 GB of memory. Use fewer jobs on a small machine.
+ARG CARGO_BUILD_JOBS
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake g++ make perl pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /project
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install --no-self-update
+COPY . .
+# Cargo compares the times of files, and the cache can have a newer build of
+# older source. So it always builds the project itself again.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/project/target,id=@PROJECT@-$TARGETARCH \
+    if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi \
+ && find src -type f -exec touch {} + \
+ && cargo build --locked --release --no-default-features --features server --bin @SERVER@ \
+ && cp target/release/@SERVER@ /server
+
+# Node runs the TypeScript packages that the project approves.
+FROM node:24-trixie-slim
+# Without certificates the server cannot start a client for HTTP or HTTPS.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /data && chown 1000:1000 /data
+COPY --from=build /server /usr/local/bin/server
+WORKDIR /app
+COPY powerhouse.config.json ./
+# After `ph-rs package add`, copy the approved packages too.
+# COPY ph-packages ./ph-packages
+ENV NODE_ENV=production \
+    PH_SWITCHBOARD_HOST=0.0.0.0 \
+    PH_SWITCHBOARD_PORT=4001 \
+    PH_USER_DATA_DIR=/data
+VOLUME /data
+EXPOSE 4001
+USER 1000:1000
+# /health also answers while the server waits for its store. Use /ready to
+# decide about traffic.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --start-interval=2s --retries=3 \
+    CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PH_SWITCHBOARD_PORT}/health`).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+ENTRYPOINT ["server"]

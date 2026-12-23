@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { runWorkflow } from "./generated-project.mjs";
 import { loadRustModel } from "../crates/ph-model-wasm/js/model.mjs";
 const target = resolve(process.env.CARGO_TARGET_DIR ?? "target");
 const root = mkdtempSync(join(tmpdir(), "ph-board-"));
@@ -26,7 +27,8 @@ try {
     execFileSync(exe("ph-rs"), ["init", "--template", "tracker", project], {
       stdio: "inherit",
     });
-    cargo("test", "--all-features");
+    cargo("generate-lockfile");
+    runWorkflow(project, target);
     const desktop = ["--no-default-features", "--features", "desktop"];
     cargo("build", "--bin", "team-planner", ...desktop);
     execFileSync(exe("ph-rs"), run("switchboard", "build"), {

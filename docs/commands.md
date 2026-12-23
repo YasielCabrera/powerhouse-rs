@@ -15,7 +15,7 @@ An option that Rust does not have is an error.
 
 | Command | Status | In Rust |
 | --- | --- | --- |
-| `init` | Different | `ph-rs init my-app` or `ph-rs init --name my-app` creates a Rust project in `./my-app`. It needs a name, because it asks no questions. `--template` selects notes or the tracker, and `--sdk` the checkout of the SDK |
+| `init` | Different | `ph-rs init my-app` or `ph-rs init --name my-app` creates a Rust project in `./my-app`, with a CI workflow, a Dockerfile, a pinned compiler, lint settings and `AGENTS.md`. It writes no license, because the author chooses it. It needs a name, because it asks no questions. `--template` selects notes or the tracker, and `--sdk` the checkout of the SDK |
 | `generate` | Different | Each command below works on a Rust project, in the folder of `--project` |
 | `generate all` | Not applicable | Each command writes complete code. `ph-rs generate index` refreshes the indexes after you rename a module |
 | `generate document-model` | Different | Also `generate doc`. It writes the Rust source of a model and its cases. It reads no `.phdm` file. `--type` sets the document type |
@@ -45,7 +45,7 @@ An option that Rust does not have is an error.
 | `keyframes` | Different | `--url` and `--token-env` select the server and the token, as for the other commands. A token on the command line works with `--token`, but other users of the computer can read it there. See [Clean up keyframes](operations.md#clean-up-keyframes) |
 | `list` | Different | Also `l`. It prints JSON with the approved packages in `ph-packages/catalog.json` and the packages of `powerhouse.config.json`. `approved` tells which ones a Rust server loads |
 | `mcp` | Different | It connects to the running server of `--url` and starts none. See [MCP tools](operations.md#mcp-tools) |
-| `migrate` | Not applicable | The SDK crates in `Cargo.toml` decide the version of a project |
+| `migrate` | Not applicable | `ph-rs use REVISION` changes the version of the SDK, and nothing else in a project depends on it |
 | `model` | Different | Each command below compiles the models of a Rust project to WebAssembly first |
 | `model check` | Different | It is always the release check, so there is no `--release`. It also runs the cases in `cases/`, and builds and loads the package. It prints JSON without `--json`. A wrong model and a project that does not compile are both exit code 1. See [Check the models before a release](applications.md#check-the-models-before-a-release) |
 | `model inspect` | Different | With `TYPE` or `TYPE@VERSION` it prints the definition, also of an installed model. `--sdl` prints the GraphQL schema |
@@ -58,11 +58,11 @@ An option that Rust does not have is an error.
 | `host` | Different | The group has `export`, and `import`, `inspect`, `resolve` and `protocol` of Rust alone |
 | `host check` | Not yet available | Use `ph-rs run NAME --check` |
 | `host export` | Different | It writes the file of `--out` or `--output`, and never prints the host |
-| `use` | Not applicable | `Cargo.toml` decides the version |
-| `update` | Not applicable | The same |
+| `use` | Different | `ph-rs use REVISION` selects a tag or a commit of the Git repository of this SDK, because nothing is published. There are no `latest` and `dev`. See [Change the version of the SDK](applications.md#change-the-version-of-the-sdk) |
+| `update` | Not applicable | Name the new revision in `ph-rs use REVISION` |
 | `self-update` | Not applicable | Build `ph-rs` again from the checkout that you want |
 | `setup-globals` | Not applicable | `ph-rs` works without a global project |
-| `use-local` | Not applicable | A project always uses a checkout. `ph-rs init --sdk PATH` selects it |
+| `use-local` | Different | `ph-rs use-local PATH` selects a checkout of the Rust SDK. `ph-rs init --sdk PATH` does it for a new project |
 
 ## Commands of Rust alone
 

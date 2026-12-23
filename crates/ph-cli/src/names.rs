@@ -43,9 +43,9 @@ use Reason::{NotHere, NotYet};
 /// The command, its other names, why it is missing, and what to use.
 struct Missing(&'static str, &'static [&'static str], Reason, &'static str);
 
-const SDK: &str = "The SDK crates in Cargo.toml decide the version of a project";
+const SDK: &str = "`ph-rs use REVISION` changes the version of the SDK in Cargo.toml";
 /// Commands of the TypeScript CLI.
-const TYPESCRIPT: [Missing; 21] = [
+const TYPESCRIPT: [Missing; 19] = [
     Missing(
         "generate all",
         &[],
@@ -132,7 +132,6 @@ const TYPESCRIPT: [Missing; 21] = [
         NotYet,
         "`ph-rs run NAME --check` prepares a host without a start",
     ),
-    Missing("use", &[], NotHere, SDK),
     Missing("update", &[], NotHere, SDK),
     Missing(
         "self-update",
@@ -145,12 +144,6 @@ const TYPESCRIPT: [Missing; 21] = [
         &[],
         NotHere,
         "`ph-rs` works without a global project",
-    ),
-    Missing(
-        "use-local",
-        &[],
-        NotHere,
-        "A project always uses a checkout of the SDK. `ph-rs init --sdk PATH` selects it",
     ),
 ];
 
