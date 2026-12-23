@@ -209,8 +209,13 @@ The worker syncs each remote on its own schedule. An application can set these v
 | `channelConfig.parameters.retryMaxDelayMs` | 300000 | Limit for the retry delay |
 | `channelConfig.parameters.requestTimeoutMs` | 15000 | Time for one request, at most 60000. A sign-out waits for a request that runs |
 | `options.pollBehavior` | `"auto"` | `"manual"` exchanges only after `sync.triggerPull` and for an edit |
+| `options.sinceTimestampUtcMs` | `"0"` | Start time, such as `"2026-01-31T00:00:00.000Z"`. The browser does not send older operations of its own |
 
-A retry waits for a random time between half of its delay and all of it, so that many clients do not come back to a server at the same moment. The delay starts again when the browser is online again, when a tab starts the worker and with each new edit. An edit never waits longer than the interval of the site, also for a manual remote.
+`sync.add` fails for any other option or parameter that does not have its default value of TypeScript, and the message names it. Examples are `persistence: "session"` and `maxQueueDepth`.
+
+**A start time limits what the browser sends, not what it receives.** This is the behavior of TypeScript too. A document without its first operations has no valid state, so the server sends the whole history. A document that had to wait because the server did not know its model is sent whole.
+
+A retry waits for a random time between half of its delay and all of it, so that many clients do not come back to a server at the same moment. The delay starts again when the browser is online again, when a tab starts the worker and with each new edit for that server. An edit is sent within the interval of the site, also to a manual remote.
 
 ### When a server refuses a drive
 

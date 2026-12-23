@@ -314,6 +314,7 @@ if (profiles.has("interop")) {
     "licensed.mjs",
     "mesh.mjs",
     "late-edit.mjs",
+    "start-time.mjs",
     "cutover.mjs",
     "hypercore.mjs",
     "desktop-import.mjs",

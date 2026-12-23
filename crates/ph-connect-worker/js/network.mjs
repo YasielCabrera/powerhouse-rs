@@ -60,6 +60,13 @@ export class Network {
   async open() {
     const raw = await this.host.journal.settings("remotes", "[]");
     for (const entry of JSON.parse(raw)) {
+      // Earlier versions stored every option and used none.
+      try {
+        entry.options = remoteOptions(entry.options);
+      } catch (error) {
+        console.warn(`The remote ${entry.name} continues: ${error.message}`);
+        entry.options = {};
+      }
       // A settings update and a channel commit can be interrupted separately.
       // Reopen the existing cursor or recover a newly configured channel.
       await this.host.call("network", "sync.register", [entry]);

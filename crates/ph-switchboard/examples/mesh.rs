@@ -155,6 +155,15 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 "sharedOperations":rows.iter().filter(|r|r.operation.action.scope!=ph_sdk::LOCAL).map(|r|&r.operation.id).collect::<Vec<_>>() }),
             )
         }
+        "goals" => Ok(r
+            .history(&key()?)
+            .await?
+            .streams
+            .get(GLOBAL)
+            .into_iter()
+            .flatten()
+            .filter_map(|op| op.action.input.get("goal").cloned())
+            .collect()),
         "rows" => {
             let filter = OperationFilter::default();
             let rows = c.read().operations(&key()?, &filter).await?;
@@ -190,7 +199,13 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 peer.url.starts_with("http://127.0.0.1:"),
                 "only local test instances"
             );
-            Ok(json!(peer.sync(rt, sync, Duration::from_secs(12)).await?))
+            let limit = Duration::from_secs(12);
+            if let Some(since) = req["since"].as_i64() {
+                let remote = peer.remote().since(since);
+                let transport = peer.transport(rt)?;
+                return Ok(json!(sync.sync(&remote, &transport, limit).await?));
+            }
+            Ok(json!(peer.sync(rt, sync, limit).await?))
         }
         _ => bail!("unknown control operation"),
     }

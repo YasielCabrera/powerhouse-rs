@@ -698,7 +698,44 @@ test("the delays of a remote and invalid settings", async (t) => {
     for (const value of ["5", -1, NaN])
       await assert.rejects(add({ [name]: value }), RegExp(`"${name}" param`));
   await assert.rejects(add({}, { pollBehavior: "never" }), /"pollBehavior"/);
+  for (const value of [0, 60_001])
+    await assert.rejects(add({ requestTimeoutMs: value }), /between 1 and/);
+  for (const since of [5, "", "yesterday", "2026-13-41T00:00:00Z"])
+    await assert.rejects(
+      add({}, { sinceTimestampUtcMs: since }),
+      /"sinceTimestampUtcMs"/,
+    );
+  const refused = (name) =>
+    RegExp(`^Error: UnsupportedRemoteOption: .*"${name}"`);
+  for (const name of ["maxQueueDepth", "backpressureCheckIntervalMs", "color"])
+    await assert.rejects(add({ [name]: 7 }), refused(name));
+  await assert.rejects(add({}, { persistence: "session" }), /persistence.*dur/);
+  await assert.rejects(
+    add({}, { boundAddress: "0x1" }),
+    refused("boundAddress"),
+  );
   assert.equal(network.list().length, 1);
+  // The defaults of TypeScript change nothing.
+  await add(
+    { maxQueueDepth: 100, backpressureCheckIntervalMs: 500 },
+    { persistence: "durable", sinceTimestampUtcMs: "0", pollBehavior: null },
+  );
+  assert.equal(network.list().length, 2);
+});
+
+test("a stored remote with an unsupported option still opens", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const remote = (name, options) => ({ name, options });
+  const { network } = polled(t, [
+    remote("old", { persistence: "session" }),
+    remote("new", { sinceTimestampUtcMs: "2026-01-31T00:00Z" }),
+  ]);
+  await network.open();
+  assert.match(warn.mock.calls[0].arguments[0], /old.*persistence/);
+  assert.deepEqual(
+    network.list().map(({ meta }) => meta.options),
+    [{}, { sinceTimestampUtcMs: "2026-01-31T00:00:00.000Z" }],
+  );
 });
 
 test("the peers of an account limit only a signed-in user", async (t) => {

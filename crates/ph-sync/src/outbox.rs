@@ -23,7 +23,14 @@ impl Channel {
         {
             return Ok(false);
         }
-        Ok(may_send(allowed, &event_row(event)?.operation))
+        let operation = event_row(event)?.operation;
+        if let Some(since) = self.since
+            && !self.was_held.contains(&event.stream.document_id)
+            && ph_wire::parse_millis(&operation.timestamp_utc_ms)? < since
+        {
+            return Ok(false);
+        }
+        Ok(may_send(allowed, &operation))
     }
 }
 impl SyncManager {
@@ -98,6 +105,9 @@ impl SyncManager {
                     })
                 }) {
                     retained.insert(id.clone());
+                    if ch.since.is_some() {
+                        ch.was_held.insert(id.clone());
+                    }
                     ch.holds.entry(id.clone()).or_insert_with(|| Hold {
                         remote_name: ch.name.clone(),
                         document_id: id.clone(),

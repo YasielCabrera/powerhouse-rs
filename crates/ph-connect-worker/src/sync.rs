@@ -6,6 +6,20 @@ use std::time::Duration;
 /// The longest time for one exchange, unless one request can take longer.
 const EXCHANGE: Duration = Duration::from_secs(20);
 
+/// `options.sinceTimestampUtcMs`: a number of milliseconds as text, as
+/// TypeScript describes it, or the form that operations have.
+fn since(options: &Value) -> Result<Option<i64>> {
+    let text = match &options["sinceTimestampUtcMs"] {
+        Value::Null => return Ok(None),
+        Value::String(text) if text == "0" => return Ok(None),
+        Value::String(text) => text,
+        _ => anyhow::bail!("sinceTimestampUtcMs must be a text"),
+    };
+    let millis = text.parse().or_else(|_| ph_wire::parse_millis(text));
+    millis
+        .map(Some)
+        .context("sinceTimestampUtcMs must be milliseconds since 1970 or an ISO 8601 time")
+}
 pub(crate) fn remote(config: &Value) -> Result<Remote> {
     let id = text(&config["id"])?;
     let collection = config["collectionId"]
@@ -33,6 +47,7 @@ pub(crate) fn remote(config: &Value) -> Result<Remote> {
     if config["filter"].is_object() {
         remote.filter = serde_json::from_value(config["filter"].clone())?;
     }
+    remote.since = since(&config["options"])?;
     Ok(remote)
 }
 impl Service {
@@ -202,5 +217,29 @@ impl Service {
             "manifest" => json!(self.sync.manifest()),
             _ => anyhow::bail!("UnknownSyncMethod: {name}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_time_has_the_form_of_an_operation_or_is_in_milliseconds() -> Result<()> {
+        let parse = |options: Value| {
+            let config = json!({"id":"a","collectionId":"drive.main.b","options":options});
+            remote(&config).map(|remote| remote.since)
+        };
+        let start = Some(1_675_209_600_500);
+        for (text, expected) in [
+            ("2023-02-01T00:00:00.500Z", start),
+            ("1675209600500", start),
+            ("0", None),
+        ] {
+            assert_eq!(parse(json!({"sinceTimestampUtcMs":text}))?, expected);
+        }
+        assert_eq!(parse(Value::Null)?, None);
+        assert!(parse(json!({"sinceTimestampUtcMs":"soon"})).is_err());
+        Ok(())
     }
 }
