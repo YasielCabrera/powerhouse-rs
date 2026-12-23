@@ -1,9 +1,16 @@
+import type { IReactorClient } from "@powerhousedao/reactor";
 import type { IHttpScope } from "@powerhousedao/shared/processors";
 import { once } from "node:events";
 
 // A package factory can mount ordinary Fetch and Node handlers as well as
 // resolvers. Only the active package can address its webhook registration.
-export async function Routes({ http }: { http: IHttpScope }) {
+export async function Routes({
+  http,
+  reactorClient,
+}: {
+  http: IHttpScope;
+  reactorClient: IReactorClient;
+}) {
   const route: ReturnType<IHttpScope["get"]> = http.get(
     "projects/:id",
     { auth: "public" },
@@ -102,12 +109,18 @@ export async function Routes({ http }: { http: IHttpScope }) {
         { headers: { "content-type": "text/event-stream" } },
       ),
   );
+  let held = 0;
+  let handled = 0;
+  let release = () => {};
   http.get("status", { auth: "public" }, () =>
-    Response.json({ running, aborted }),
+    Response.json({ running, aborted, held, handled }),
   );
+  http.get("release", { auth: "public" }, () => {
+    release();
+    return new Response();
+  });
   const stale = http.get("old", { auth: "public" }, () => new Response("old"));
   stale.dispose();
-  let handled = 0;
   const hooks = await http.webhooks.register({
     name: "confirm",
     defaults: {
@@ -126,7 +139,17 @@ export async function Routes({ http }: { http: IHttpScope }) {
         },
       };
     },
-    onRequest({ key, raw, headers, body, queryParams }) {
+    async onRequest({ key, raw, headers, body, queryParams }) {
+      if (queryParams.fail === "exit") process.exit(1);
+      if (queryParams.fail === "throw") throw new Error("broken handler");
+      if (queryParams.fail === "hold") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          held++;
+        });
+        // A call that the host ended can use no service.
+        await reactorClient.getDocumentModelModules();
+      }
       if (queryParams.skip === "true")
         return { status: 503, unprocessed: true };
       return {

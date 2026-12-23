@@ -373,6 +373,93 @@ async fn webhook_keys_survive_restarts_and_verify_before_dedupe() -> Result<()> 
     app.stop().await
 }
 
+/// Sends signed events to the armed webhook of a server.
+struct Sender {
+    http: reqwest::Client,
+    base: String,
+    token: String,
+}
+impl Sender {
+    async fn new(app: &Switchboard, bearer: &str) -> Result<Self> {
+        let entry = arm(app, bearer).await?;
+        Ok(Self {
+            http: reqwest::Client::new(),
+            base: app.url().to_string(),
+            token: entry["token"].as_str().context("token")?.into(),
+        })
+    }
+    fn event(&self, id: u32, query: &str) -> reqwest::RequestBuilder {
+        let body = serde_json::json!({"event":{"id":id}}).to_string();
+        self.http
+            .post(format!("{}/webhooks/{}{query}", self.base, self.token))
+            .header("x-confirm", signed(&body, now()))
+            .header("content-type", "application/json")
+            .body(body)
+    }
+    async fn status(&self, id: u32, query: &str) -> Result<u16> {
+        Ok(self.event(id, query).send().await?.status().as_u16())
+    }
+    fn route(&self, name: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(format!("{}/api/@sample/rest/{name}", self.base))
+    }
+    async fn count(&self, name: &str) -> Result<u64> {
+        let status: Value = self.route("status").send().await?.json().await?;
+        status[name].as_u64().context("count")
+    }
+    async fn above(&self, name: &str, before: u64) -> Result<()> {
+        use tokio::time::{Duration, sleep, timeout};
+        timeout(Duration::from_secs(20), async {
+            while self.count(name).await? <= before {
+                sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .with_context(|| format!("{name} stays at {before}"))?
+    }
+}
+
+#[tokio::test]
+async fn a_failed_webhook_call_leaves_its_event_for_the_retry() -> Result<()> {
+    let tmp = scratch()?;
+    let (cfg, bearer) = configure(tmp.path(), "Routes")?;
+    let app = start(cfg).await?;
+    let sender = Sender::new(&app, &bearer).await?;
+    // The process ended, so nobody answered for the event.
+    assert_eq!(sender.status(1, "?fail=exit").await?, 500);
+    assert_eq!(sender.status(1, "").await?, 202);
+    assert_eq!(sender.status(1, "").await?, 200);
+    // The handler itself failed. TypeScript keeps such an event, too.
+    assert_eq!(sender.status(2, "?fail=throw").await?, 500);
+    assert_eq!(sender.status(2, "").await?, 200);
+
+    // The work goes on after the sender has hung up.
+    let (held, handled) = (sender.count("held").await?, sender.count("handled").await?);
+    let impatient = tokio::spawn(sender.event(3, "?fail=hold").send());
+    sender.above("held", held).await?;
+    impatient.abort();
+    // Time for the server to notice it.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    sender.route("release").send().await?.error_for_status()?;
+    sender.above("handled", handled).await?;
+    assert_eq!(sender.status(3, "").await?, 200);
+    app.stop().await
+}
+
+#[tokio::test]
+async fn a_webhook_call_that_takes_too_long_leaves_its_event_for_the_retry() -> Result<()> {
+    let tmp = scratch()?;
+    let (mut cfg, bearer) = configure(tmp.path(), "Routes")?;
+    cfg.extension_limits.call_seconds = Some(3);
+    let app = start(cfg).await?;
+    let sender = Sender::new(&app, &bearer).await?;
+    assert_eq!(sender.status(1, "?fail=hold").await?, 500);
+    assert_eq!(sender.status(1, "").await?, 202);
+    assert_eq!(sender.status(1, "").await?, 200);
+    app.stop().await
+}
+
 #[tokio::test]
 async fn streaming_fetch_and_node_have_bounded_frames_cancellation_and_parallel_calls() -> Result<()>
 {
