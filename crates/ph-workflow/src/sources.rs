@@ -247,8 +247,16 @@ impl Engine {
         };
         let installed = self.definition(flow);
         let installed = installed.as_ref().map(|flow| &flow.definition);
-        let definition = hook.definition.or(installed);
-        let mut known = hook.known.clone();
+        let variables = hook.definition.or(installed);
+        let variables = variables.map_or(&[][..], |definition| &definition.variables);
+        let opened = self.open_variables(flow, variables).await;
+        // Teardown is never refused.
+        let teardown = hook.task == "onDisable";
+        let (variables, mut known) = match opened {
+            Err(_) if teardown => (variables.to_vec(), Known::default()),
+            opened => opened.map_err(|error| config(error.to_string()))?,
+        };
+        known.join(&hook.known);
         if let Some(secret) = &secret {
             known.join(secret.known());
         }
@@ -266,18 +274,14 @@ impl Engine {
             connection: t.reactor_connection_id.as_deref(),
             handed: Default::default(),
         };
-        let mut variables = json!({});
-        for v in definition.into_iter().flat_map(|d| &d.variables) {
-            variables[&v.key] = v.value.clone();
-        }
+        let variables: Value = variables.into_iter().map(|v| (v.key, v.value)).collect();
         let mut props = crate::resolve(&json!({"variables":variables}), &t.config)
             .map_err(|e| config(e.to_string()))?;
         if let Some(map) = props.as_object_mut() {
             map.remove("pollEverySeconds");
         }
         let settings = t.property_settings.as_deref();
-        // Teardown is never refused.
-        if hook.task != "onDisable" {
+        if !teardown {
             crate::dynamic::check(&props, settings)?;
         }
         let context = json!({"workflowId":flow,"runId":hook.run,"stepPath":t.id,"propsValue":props,

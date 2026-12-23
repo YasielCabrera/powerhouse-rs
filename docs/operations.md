@@ -1388,9 +1388,8 @@ A document does not start in these cases, and the log names the reason:
 - A workflow of the settings has the same ID. The one of the settings runs.
 - The server does not have a piece or block that the published version uses.
 - The published version has a loop without an end, a missing connection or another mistake that no run could finish. A variable with a value that does not fit its type is one such case.
-- The published version has a variable of the type `SECRET`. Use a connection for it.
 
-In the last three cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
+In the last two cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
 
 **These functions of the graph do not cover the documents yet:** `testStep`, `testTrigger`, `stepOutputTree` and `blockResolutions` do not read a draft. `connections`, `checkConnection` and `startOAuth` know only the connections of the settings, and `blockOptions` cannot use a connection document. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
 
@@ -1467,13 +1466,30 @@ An answer of GraphQL does not have every step of a long loop. `run`, `fire`, `re
 
 ### Secrets in workflows
 
+A variable of the type `SECRET` holds the reference of a secret, and never the secret. A step reads it with `{{variables.key}}`, for example in a header. Create the secret with an owner that is the ID of the workflow, and put the reference from the answer into the variable:
+
+```graphql
+mutation { workflowRuntime { createSecret(documentId: "WORKFLOW", value: "...") { ref } } }
+```
+
+```json
+"variables": [
+  { "key": "apiKey", "type": "SECRET", "value": "secret://v1:..." },
+  { "key": "pageSize", "type": "NUMBER", "value": "50" }
+]
+```
+
+This works the same in a workflow document and in the settings. The server reads the secret each time that the run starts or goes on, so a changed secret applies at once. A run fails if the secret does not exist or belongs to another workflow, and the history has this run with the reason. If the `value` is not a reference, the server refuses the workflow, and its message does not repeat the value.
+
+A `NUMBER`, `BOOLEAN` or `JSON` variable gets its type when the server loads the workflow, so `"50"` arrives as the number 50. With a value that does not fit, a server does not start if the workflow is in its settings. A workflow document then does not start.
+
 **Steps get the real values, and the history does not.** The run history, the samples of tests, the answers of the graph and the log have a copy without these values:
 
 | What is replaced | Mark in the copy |
 | --- | --- |
 | A field or header with a name such as `password`, `access_token`, `apiKey`, `authorization` or `cookie` | `[redacted:access_token]`, with the name in lower case |
 | Credentials in the address or the query of a URL, a `Bearer`, `Basic` or `Token` value, and a text such as `password=...` | The same, with the name in the text |
-| Every secret part of a connection that the run used, in any field or text | `[redacted:secret]` |
+| Every secret variable and every secret part of a connection that the run used, in any field or text | `[redacted:secret]` |
 
 The rules are those of TypeScript. The user name of a `BASIC_AUTH` connection is no secret, and neither is a URL in the settings of a connection. Values shorter than four characters are not searched for. A token that a step fetched is recognized only by its name or its form. If you copy it into a field with another name, such as `value`, the history shows it. The text of an error is always the copy, also for a step that reads `{{steps.key.error}}`.
 
@@ -1544,6 +1560,7 @@ So stop the earlier servers soon. A return to the earlier version has the same e
 - A run that waits goes on with the values that are stored. The next change of the run stores them without secrets. If a step needs a value that the earlier version replaced with `[REDACTED]`, it fails. Start such a workflow again.
 - Do not return to an earlier version while runs wait. It would give the mark to their steps as a value.
 - Expressions, texts and programs that look for `[REDACTED]` in a run must look for `[redacted:` now.
+- A typed variable in the settings now has the value of its type, for example 5 and not `"5"`. A server with a value that does not fit does not start. The workflow counts as changed, so its parked state ends.
 
 ### Wait for a workflow run
 

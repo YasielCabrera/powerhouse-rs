@@ -11,7 +11,7 @@ use support::{Log, ended, flow, until};
 
 const PASSWORD: &str = "correct-horse-battery";
 const TOKEN: &str = "tok-fetched-at-runtime-123456";
-const KEY: &str = "key-of-the-sender-7890";
+const KEY: &str = "key-in-a-variable-7890";
 
 /// Without a vault, nothing can encrypt what a run needs later.
 struct Keys(Option<Vault>);
@@ -451,6 +451,112 @@ async fn the_log_of_a_failed_run_has_no_secret() -> Result<()> {
     for secret in [PASSWORD, TOKEN, KEY] {
         assert!(!log.contains(secret), "{log}");
     }
+    Ok(())
+}
+
+fn variables(flow: &mut Workflow, list: Value) -> Result<()> {
+    flow.definition.variables = serde_json::from_value(list)?;
+    Ok(())
+}
+#[tokio::test]
+async fn a_step_sends_a_secret_variable_in_a_header() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let vault = s.vault.as_ref().context("vault")?;
+    let own = vault.create(Some("flow"), None, None, KEY).await?.reference;
+    let other = vault.create(Some("other"), None, None, KEY).await?;
+    let headers = json!({"x-key":"{{variables.key}}"});
+    let mut flow = flow(
+        "flow",
+        Value::Null,
+        vec![
+            step("one", "send", json!({"headers":headers})),
+            pause(),
+            step("two", "send", json!({"headers":headers,"fail":true})),
+        ],
+    )?;
+    let secret = |value: &str| json!([{"key":"key","type":"SECRET","value":value}]);
+    variables(&mut flow, secret(&own))?;
+    // The sender can know the secret as well.
+    let payload = json!({"password":"another","note":format!("key {KEY}")});
+    let engine = s.engine(&flow)?;
+    let first = engine.run("flow", "1", payload.clone()).await?;
+    assert_eq!(first.status, Status::Waiting, "{first:?}");
+    assert_eq!(first.trigger["note"], "key [redacted:secret]");
+    assert_eq!(engine.fire("flow", "1", payload).await?.id, first.id);
+    s.assert_hidden(&first).await?;
+    let run = approve(&s.engine(&flow)?, &first).await?;
+    let sent = s.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|input| input["headers"]["x-key"] == KEY));
+    assert_eq!(run.error.as_deref(), Some("401 for \"[redacted:secret]\""));
+    s.assert_hidden(&run).await?;
+
+    // The entry of another workflow stays closed.
+    variables(&mut flow, secret(&other.reference))?;
+    let run = s.engine(&flow)?.run("flow", "2", json!({})).await?;
+    assert_eq!(run.status, Status::Failed);
+    let error = run.error.context("error")?;
+    let expected = "Secret variable \"key\" could not be resolved: ";
+    assert!(error.starts_with(expected), "{error}");
+    assert!(s.sent().is_empty());
+
+    // A secret in the place of its reference must not get into a definition.
+    variables(&mut flow, secret(KEY))?;
+    let error = s.engine(&flow).err().context("loaded")?.to_string();
+    assert_eq!(
+        error,
+        "Variable \"key\" is a SECRET, but its value is not a secret reference"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_condition_after_the_trigger_reads_a_secret_variable() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let vault = s.vault.as_ref().context("vault")?;
+    let own = vault.create(Some("flow"), None, None, KEY).await?.reference;
+    let done = core("done", "assert", json!({"value":"yes"}));
+    let mut flow = flow("flow", Value::Null, vec![done])?;
+    flow.definition.edges[0].condition = Some("{{variables.key}}".into());
+    for (value, status) in [
+        (json!(own), StepStatus::Succeeded),
+        (Value::Null, StepStatus::Skipped),
+    ] {
+        variables(
+            &mut flow,
+            json!([{"key":"key","type":"SECRET","value":value}]),
+        )?;
+        let delivery = format!("{status:?}");
+        let run = s.engine(&flow)?.run("flow", &delivery, json!({})).await?;
+        assert_eq!(run.steps[0].status, status, "{run:?}");
+    }
+    // The history shows why nothing happened.
+    let missing = json!([{"key":"key","type":"SECRET","value":"secret://v1:none"}]);
+    variables(&mut flow, missing)?;
+    let run = s.engine(&flow)?.run("flow", "gone", json!({})).await?;
+    assert_eq!(run.status, Status::Failed);
+    let error = run.error.context("error")?;
+    assert!(error.contains("could not be resolved"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_typed_variable_of_the_settings_is_checked_and_converted() -> Result<()> {
+    let s = Setup::new(false).await?;
+    let config = json!({"n":"{{variables.n}}","on":"{{variables.on}}","list":"{{variables.list}}"});
+    let mut flow = flow("flow", Value::Null, vec![step("send", "send", config)])?;
+    variables(
+        &mut flow,
+        json!([{"key":"n","type":"NUMBER","value":"5"},{"key":"on","type":"BOOLEAN","value":"true"},
+            {"key":"list","type":"JSON","value":"[1]"}]),
+    )?;
+    s.engine(&flow)?.run("flow", "1", json!({})).await?;
+    assert_eq!(s.sent(), [json!({"n":5,"on":true,"list":[1]})]);
+    variables(&mut flow, json!([{"key":"n","type":"NUMBER","value":"x"}]))?;
+    assert_eq!(
+        s.engine(&flow).err().context("loaded")?.to_string(),
+        "Variable \"n\" is a NUMBER, but its value \"x\" is not a number"
+    );
     Ok(())
 }
 

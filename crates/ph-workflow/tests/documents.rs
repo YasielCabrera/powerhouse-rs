@@ -711,6 +711,45 @@ async fn a_piece_trigger_is_released_with_its_connection() -> Result<()> {
     s.stop().await
 }
 
+#[tokio::test]
+async fn a_document_uses_a_secret_and_a_typed_variable() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let key = s.create(me, WORKFLOW, "Variables").await?;
+    let id = &key.document_id;
+    let secret = "value-of-a-secret-variable";
+    let create = format!(
+        r#"mutation{{workflowRuntime{{createSecret(documentId:"{id}",value:"{secret}"){{ref}}}}}}"#
+    );
+    let reference = s.call(me, &create).await?["createSecret"]["ref"].take();
+    let variable = |kind: &str, value: &Value| {
+        let input = json!({"id":kind,"key":kind.to_ascii_lowercase(),"type":kind,"value":value});
+        Edit::new("SET_VARIABLE", input)
+    };
+    let mut edits = vec![
+        trigger(CORE, "manual", json!({})),
+        variable("SECRET", &reference),
+        variable("NUMBER", &json!("5")),
+    ];
+    let value = json!({"x-key":"{{variables.secret}}","n":"{{variables.number}}"});
+    edits.extend(add(step("say", CORE, "assert", json!({"value":value}))));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    let run = s.fire(me, &key).await?;
+    assert_eq!(run["status"], "SUCCEEDED", "{run}");
+    let shown = json!({"x-key":"[redacted:secret]","n":5});
+    assert_eq!(output(&run), &shown);
+    let stored = serde_json::to_string(&w.store.export().await?)?;
+    assert!(!stored.contains(secret));
+
+    s.edit(me, &key, vec![variable("NUMBER", &json!("x")), publish()])
+        .await?;
+    let reason = "Variable \"number\" is a NUMBER, but its value \"x\" is not a number";
+    s.refused(me, &key, reason).await?;
+    s.stop().await
+}
+
 /// What the graph shows of a token that a step got.
 #[tokio::test]
 async fn no_answer_of_the_graph_has_a_token_of_a_step() -> Result<()> {

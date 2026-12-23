@@ -215,8 +215,9 @@ impl Builder {
         self.0.observer = observer;
         self
     }
-    pub fn workflow(mut self, flow: Workflow) -> Result<Self> {
+    pub fn workflow(mut self, mut flow: Workflow) -> Result<Self> {
         flow.validate()?;
+        flow.definition.convert()?;
         ensure!(
             self.0
                 .flows
@@ -295,6 +296,7 @@ impl Builder {
 impl Engine {
     /// Whether this server has every block of a workflow.
     fn check(&self, f: &Workflow) -> Result<()> {
+        self.check_references(&f.definition)?;
         crate::triggers::validate(&f.definition.trigger)?;
         if let Some(t) = &f.definition.trigger {
             if let Some(block) = self.trigger_block(t) {
@@ -511,6 +513,19 @@ impl Engine {
         }
         job = self.complete(job).await?;
         self.reveal(&mut job).await?;
+        let variables = &flow.definition.variables;
+        match self.open_variables(&flow.id, variables).await {
+            Ok((variables, known)) => {
+                job.learn(&known);
+                flow.definition.variables = variables;
+            }
+            Err(error) if error.is::<ph_store::StoreError>() => return Err(error),
+            Err(error) => {
+                return self
+                    .finish(job, lease, Status::Failed, Some(error.to_string()))
+                    .await;
+            }
+        }
         job.entry.restore(&flow.definition);
         if !job.entry.started
             && let Err(error) = job.entry.enter(&flow.definition)
