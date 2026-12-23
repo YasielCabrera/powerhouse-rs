@@ -87,3 +87,37 @@ pub async fn ended(engine: &Engine, id: &str) -> Result<Run> {
         Err(e) => Err(e.context(format!("{:?}", engine.get(id).await?))),
     }
 }
+
+/// The messages of a level and of the more serious ones.
+#[derive(Clone)]
+pub struct Log(Arc<std::sync::Mutex<Vec<String>>>, tracing::Level);
+impl Log {
+    pub fn of(level: tracing::Level) -> Self {
+        Self(Default::default(), level)
+    }
+    pub fn text(&self) -> String {
+        self.0.lock().unwrap().join(" ")
+    }
+}
+impl tracing::field::Visit for Log {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let line = format!("{field}={value:?}");
+        self.0.lock().unwrap().push(line);
+    }
+}
+impl tracing::Subscriber for Log {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= self.1
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut self.clone());
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}

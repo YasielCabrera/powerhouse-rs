@@ -1,6 +1,8 @@
 //! What a running step or trigger hook may ask of its host. Native actions
 //! use it directly, and piece code reaches the same methods over the bridge.
-use crate::{Engine, Result, Run, StepRecord, Value, WaitKind, async_trait, digest, json};
+use crate::{
+    Engine, Result, Run, StepRecord, Value, WaitKind, async_trait, digest, json, redact::Known,
+};
 use anyhow::{Context, bail, ensure};
 use ph_extensions::PieceHost;
 use ph_store::Commit;
@@ -41,6 +43,10 @@ pub struct Services<'a> {
     pub(crate) step: Option<(&'a Run, &'a StepRecord)>,
     pub(crate) pending: Option<Pending>,
     pub(crate) secret: Option<&'a crate::Secret>,
+    /// What must not show in the history.
+    pub(crate) known: Known,
+    /// Goes to the request that the run holds, once it pauses.
+    pub(crate) answer: Mutex<Option<crate::RunResponse>>,
     pub(crate) access: Option<&'a crate::pieces::Access>,
     pub(crate) connection: Option<&'a str>,
     /// Already recorded for this step.
@@ -85,6 +91,7 @@ impl Engine {
     /// What is kept next to the record of a run.
     pub(crate) async fn clear_run(&self, run: &str) -> Result<()> {
         self.clear(FILES, &format!("{run}/")).await?;
+        self.forget_values(&format!("{run}/")).await?;
         self.clear(DOCUMENTS, &format!("{run}/")).await
     }
     /// The documents that a run has data of. `None` if nobody knows them all.
@@ -260,7 +267,7 @@ impl Services<'_> {
                 return files.read(reference).await;
             }
             owner = match self.engine.contains_run(&id).await? {
-                true => self.engine.get(&id).await?.previous,
+                true => self.engine.state(&id).await?.previous,
                 false => None,
             };
         }
@@ -395,10 +402,7 @@ impl PieceHost for Services<'_> {
                         },
                         resume_at: a["resumeAt"].as_f64().map(|n| n.max(0.) as u64),
                         expires_at: None,
-                        response: serde_json::from_value::<Option<crate::RunResponse>>(
-                            a["response"].take(),
-                        )?
-                        .map(|r| self.secret.map_or(r.clone(), |s| s.scrubbed(&r))),
+                        response: serde_json::from_value(a["response"].take())?,
                         token: a["token"].as_str().map(str::to_owned),
                     })
                     .await?;
@@ -406,10 +410,7 @@ impl PieceHost for Services<'_> {
             }
             "progress" => {
                 let (run, step) = self.step.context("no step is running")?;
-                let mut value = a["value"].take();
-                if let Some(secret) = self.secret {
-                    secret.scrub(&mut value);
-                }
+                let value = self.known.value(&a["value"].take());
                 ensure!(
                     serde_json::to_vec(&value)?.len() <= self.engine.limits.output_bytes,
                     "progress update is too large"

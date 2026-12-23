@@ -19,9 +19,11 @@ const CHECK: &str = "host.secrets.v1.check";
 /// The records of an OAuth connection and of a sign-in that is not finished.
 pub const OAUTH_GRANTS: &str = "workflow.oauth.grant.v1";
 pub const OAUTH_ATTEMPTS: &str = "workflow.oauth.attempt.v1";
+/// What an unfinished workflow run still needs, but its history must not show.
+pub const RUN_VALUES: &str = "workflow.run.values.v1";
 /// Every namespace that `seal_record` accepts. A record holds the encrypted
 /// text as `sealed`, so that a new master key can encrypt it again.
-const SEALED: [&str; 2] = [OAUTH_GRANTS, OAUTH_ATTEMPTS];
+const SEALED: [&str; 3] = [OAUTH_GRANTS, OAUTH_ATTEMPTS, RUN_VALUES];
 const PREFIX: &str = "secret://v1:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

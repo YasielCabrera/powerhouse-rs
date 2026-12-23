@@ -183,4 +183,7 @@ impl Secrets for Provider {
         );
         self.0.credential(c).await
     }
+    fn vault(&self) -> Option<&ph_secrets::Vault> {
+        self.1.vault()
+    }
 }

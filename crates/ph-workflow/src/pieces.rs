@@ -3,7 +3,7 @@
 //! Neither a step input nor a package can grant itself a client.
 use crate::{
     Action, Builder, Call, Effect, Failure, Outcome, Result, Retry, RunResponse, Services, Step,
-    Value, async_trait, documents::Documents, json,
+    Value, async_trait, documents::Documents, json, redact::Known,
 };
 use anyhow::{Context, ensure};
 use futures::FutureExt;
@@ -436,20 +436,13 @@ impl Action for Block {
         }
         let context = json!({"workflowId":workflow,"propsValue":input,"searchValue":search,
             "credential":secret.map(crate::Secret::expose)});
+        let known = secret.map_or_else(Known::default, |secret| secret.known().clone());
         match self
             .invoke("options", context, Some(property), None, None, None)
             .await
         {
-            Ok(mut reply) => {
-                if let Some(s) = secret {
-                    s.scrub(&mut reply.value)
-                }
-                Ok(Some(reply.value))
-            }
-            Err(e) => {
-                let message = secret.map_or(e.message.clone(), |s| s.redact(&e.message));
-                anyhow::bail!("{message}")
-            }
+            Ok(reply) => Ok(Some(known.value(&reply.value))),
+            Err(e) => anyhow::bail!("{}", known.text(&e.message)),
         }
     }
     fn reactor_access(&self) -> Option<&Access> {

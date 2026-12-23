@@ -1,5 +1,10 @@
 use super::*;
-use crate::{CORE, Schedule, Step, Workflow, blocks::iso, journal::Test};
+use crate::{
+    CORE, Schedule, Step, Workflow,
+    blocks::iso,
+    journal::{Job, Test},
+    redact::Known,
+};
 use ph_store::Commit;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,8 +102,8 @@ impl Engine {
             return Ok(json!({"ok":true,"detail":"Credential available"}));
         };
         let result = block.check_auth(&secret).await;
-        let mut result = result.map_err(|e| anyhow::anyhow!("{}", secret.redact(&e.message)))?;
-        secret.scrub(&mut result);
+        let result = result.map_err(|e| anyhow::anyhow!("{}", secret.known().text(&e.message)))?;
+        let result = secret.known().value(&result);
         let detail = match (&result["ok"], &result["checked"]) {
             (Value::Bool(false), _) => result["detail"].clone(),
             (_, Value::Bool(true)) => json!("The piece accepted this credential"),
@@ -208,7 +213,8 @@ impl Engine {
     }
     /// The output of a finished test is the sample for the tests of later
     /// steps. The values that it stored were its own.
-    pub(crate) async fn keep_test(&self, run: &Run) -> Result<()> {
+    pub(crate) async fn keep_test(&self, job: &Job) -> Result<()> {
+        let run = &job.entry.run;
         self.clear_values(&run.workflow_id, Some(&run.id)).await?;
         if let Some(s) = run
             .steps
@@ -216,7 +222,9 @@ impl Engine {
             .filter(|s| s.status == crate::StepStatus::Succeeded)
         {
             let documents = self.documents_of(run).await?;
-            self.save_sample(&run.workflow_id, Some(&s.step_id), &s.output, documents)
+            // Like the history, a sample is without secrets.
+            let output = job.known.value(&s.output);
+            self.save_sample(&run.workflow_id, Some(&s.step_id), &output, documents)
                 .await?;
         }
         Ok(())
@@ -512,6 +520,7 @@ impl RuntimeGraph {
                         .await?;
                     json!(true)
                 } else {
+                    let sample = Known::default().value(&sample);
                     e.save_sample(id, None, &sample, Some(documents)).await?;
                     sample
                 }

@@ -2,6 +2,7 @@
 //! requests go to an address that only this host answers.
 use crate::{
     Answer, Engine, Parent, Result, Services, Value, Workflow, json,
+    sealed::Given,
     services::HOST_ORIGIN,
     sources::{SourceStatus, callable},
 };
@@ -89,7 +90,8 @@ impl Engine {
                 {
                     self.share_documents(run, &row.link.run).await?;
                 }
-                let status = match self.answer(token, payload).await? {
+                let given = Given::new(payload, from.known.clone());
+                let status = match self.answer_with(token, given).await? {
                     Answer::Resumed { .. } => "resumed",
                     Answer::Already => "already",
                     Answer::Gone | Answer::Unknown => "gone",
@@ -168,11 +170,12 @@ impl Engine {
         }
         let payload = json!({"method":"POST","path":format!("/v1/webhooks/{}",flow.id),
             "headers":headers,"queryParams":{},"body":called});
+        let given = Given::new(payload, from.known.clone());
         let parent = run.map(|run| Parent {
             run_id: run.id.clone(),
             waitpoint_id,
         });
-        Ok(match self.deliver_now(&flow.id, payload, parent).await {
+        Ok(match self.deliver_now(&flow.id, given, parent).await {
             Ok(runs) => reply(200, json!({"runId":runs.first()})),
             Err(error) => message(500, error.to_string()),
         })

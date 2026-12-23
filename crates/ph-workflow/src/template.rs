@@ -1,5 +1,9 @@
 //! Data-only workflow expressions. No JavaScript execution or host globals.
-use crate::{Failure, Step, conditions::asks_existence};
+use crate::{
+    Failure, Step,
+    conditions::asks_existence,
+    redact::{unavailable, withheld},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
@@ -78,6 +82,9 @@ fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
     let mut rest = path;
     let mut depth = 0;
     while !rest.is_empty() {
+        if let Some(why) = current.and_then(withheld) {
+            bail!("{why}");
+        }
         depth += 1;
         ensure!(depth <= 64, "expression path too deep");
         if let Some(tail) = rest.strip_prefix('[') {
@@ -113,6 +120,9 @@ fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
         }
     }
     ensure!(depth > 0, "empty expression path");
+    if let Some(why) = current.and_then(unavailable) {
+        bail!("{why}");
+    }
     Ok(current)
 }
 fn eval(scope: &Value, s: &str) -> Result<Value> {

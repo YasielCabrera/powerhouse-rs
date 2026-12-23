@@ -2,8 +2,25 @@
 use crate::{
     Definition, Engine, Journal, Result, Run, Step, StepRecord, StepStatus, Value, dag, digest,
     json,
+    redact::{Known, is_marked, was_marked},
 };
+use anyhow::ensure;
 use std::collections::HashMap;
+
+/// The history has a result only without its secrets, so nobody can use it
+/// again. The step must not run twice either, because it had effects.
+#[derive(Debug)]
+pub(crate) struct Redacted(String);
+impl std::fmt::Display for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} and cannot be replayed; fire the workflow again instead of rerunning it",
+            self.0
+        )
+    }
+}
+impl std::error::Error for Redacted {}
 
 /// What a step runs from: its block, input, connections and dynamic schemas.
 /// A loop also covers the shape of its body. Names, timeouts and retries are
@@ -41,15 +58,35 @@ impl Engine {
         before: &mut Before,
         step: &Step,
         record: &StepRecord,
+        known: &Known,
     ) -> Result<Option<StepRecord>> {
         for depth in 0.. {
             if depth == before.runs.len() && !self.look_back(before).await? {
                 break;
             }
             let run = &before.runs[depth];
-            let old = journal.repeats(run, step, record)?;
+            let old = journal.repeats(run, step, record, known)?;
             if let Some(old) = old.filter(|old| depth == 0 || old.settled.is_some()) {
-                return Ok(Some(old.clone()));
+                let (old, items) = (old.clone(), journal.redacted_items(run));
+                let port = old
+                    .port
+                    .as_ref()
+                    .is_some_and(|port| (run.marked)(&json!(port)));
+                ensure!(
+                    !port && !(run.marked)(&old.output),
+                    Redacted(format!(
+                        "Journaled output of step \"{}\" was redacted",
+                        old.key
+                    ))
+                );
+                ensure!(
+                    !items,
+                    Redacted(format!(
+                        "Journaled items of the loop around step \"{}\" were redacted",
+                        old.key
+                    ))
+                );
+                return Ok(Some(old));
             }
             let old = run.step(record);
             if old.is_some_and(|old| old.status != StepStatus::Skipped) {
@@ -66,7 +103,8 @@ impl Engine {
         if !before.runs.is_empty() && !self.contains_run(&id).await? {
             return Ok(false);
         }
-        let run = self.get(&id).await?;
+        let job = self.read(&id).await?;
+        let (sealed, run) = (job.entry.sealed, job.entry.run);
         before.next.clone_from(&run.previous);
         let direct = before.runs.is_empty();
         let steps = run.steps.iter().map(|step| {
@@ -81,6 +119,7 @@ impl Engine {
         before.runs.push(Earlier {
             steps: steps.collect(),
             revision: run.revision,
+            marked: if sealed { is_marked } else { was_marked },
         });
         Ok(true)
     }
@@ -102,6 +141,8 @@ impl Before {
 }
 pub(crate) struct Earlier {
     revision: String,
+    /// Whether the history has a value of this run only without its secrets.
+    marked: fn(&Value) -> bool,
     /// By path. A run has only one record for each.
     steps: HashMap<String, StepRecord>,
 }
@@ -119,6 +160,7 @@ impl Journal {
         previous: &'a Earlier,
         step: &Step,
         record: &StepRecord,
+        known: &Known,
     ) -> Result<Option<&'a StepRecord>> {
         let Some(old) = previous.step(record) else {
             return Ok(None);
@@ -127,20 +169,34 @@ impl Journal {
         let same = self.unchanged(previous, old, record)
             || old.config_hash == digest(&(step, &record.input, &previous.revision))?;
         let finished = matches!(old.status, StepStatus::Succeeded | StepStatus::Replayed);
-        Ok((finished && same && self.same_items(previous)).then_some(old))
+        Ok((finished && same && self.same_items(previous, known)).then_some(old))
     }
     fn unchanged(&self, previous: &Earlier, old: &StepRecord, record: &StepRecord) -> bool {
         previous.revision == self.run.revision || old.config_hash == record.config_hash
     }
     /// Every loop around the current step is the same and has the same item.
-    fn same_items(&self, previous: &Earlier) -> bool {
+    fn same_items(&self, previous: &Earlier, known: &Known) -> bool {
         let mut loops = self.frames.iter().filter_map(|f| f.owner.as_ref());
         loops.all(|it| {
             let now = &self.run.steps[it.record];
             let item = |s: &StepRecord| s.input["items"].get(it.index - 1).cloned();
             previous.step(now).is_some_and(|old| {
-                self.unchanged(previous, old, now) && item(old).is_some() && item(old) == item(now)
+                let same = |old: &Value, new: &Value| {
+                    old == new || ((previous.marked)(old) && *old == known.value(new))
+                };
+                self.unchanged(previous, old, now)
+                    && item(old).zip(item(now)).is_some_and(|(a, b)| same(&a, &b))
             })
+        })
+    }
+    /// The current items look like those of `previous`, but nobody can say
+    /// whether their secrets are the same.
+    fn redacted_items(&self, previous: &Earlier) -> bool {
+        let mut loops = self.frames.iter().filter_map(|f| f.owner.as_ref());
+        loops.any(|it| {
+            let old = previous.step(&self.run.steps[it.record]);
+            old.and_then(|old| old.input["items"].get(it.index - 1))
+                .is_some_and(previous.marked)
         })
     }
 }

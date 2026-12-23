@@ -191,7 +191,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OAUTH_ATTEMPTS, OAUTH_GRANTS};
+    use crate::{OAUTH_ATTEMPTS, OAUTH_GRANTS, RUN_VALUES};
     use ph_store::MemoryStore;
 
     /// More rows than one page, a named setting, a deleted secret and OAuth.
@@ -208,7 +208,7 @@ mod tests {
         vault.update(&gone.reference, Some("doc"), 1, None).await?;
         vault.set("setting", Some("named"), None).await?;
         let mut changes = Commit::default();
-        for space in [OAUTH_GRANTS, OAUTH_ATTEMPTS] {
+        for space in SEALED {
             let sealed = vault.seal_record(space, "row", space)?;
             changes.put(space, "row", json!({"sealed": sealed, "expires": 7}));
         }
@@ -221,7 +221,7 @@ mod tests {
             assert_eq!(value.expose(), format!("value {i}"));
         }
         assert_eq!(vault.setting("setting").await?.unwrap().1.expose(), "named");
-        for space in [OAUTH_GRANTS, OAUTH_ATTEMPTS] {
+        for space in SEALED {
             let row = vault.store.get(space, "row").await?.value.unwrap();
             assert_eq!(row["expires"], 7);
             let text = vault.open_record(space, "row", row["sealed"].as_str().unwrap())?;
@@ -236,6 +236,7 @@ mod tests {
             (RECORDS, "enc"),
             (OAUTH_GRANTS, "sealed"),
             (OAUTH_ATTEMPTS, "sealed"),
+            (RUN_VALUES, "sealed"),
         ] {
             for entry in store.scan(space, "", None, 1000).await? {
                 found.extend(entry.value[field].as_str().map(str::to_owned));
@@ -252,11 +253,11 @@ mod tests {
         let old = std::fs::read_to_string(&path)?;
         let before = encrypted(store.as_ref()).await?;
         let result = Vault::rotate(store.clone(), Some(folder.path())).await?;
-        assert_eq!((result.values, result.resumed), (303, false));
+        assert_eq!((result.values, result.resumed), (304, false));
         assert_ne!(old, std::fs::read_to_string(&path)?);
         assert!(!folder.path().join(NEXT).exists());
         let after = encrypted(store.as_ref()).await?;
-        assert_eq!((before.len(), after.len()), (303, 303));
+        assert_eq!((before.len(), after.len()), (304, 304));
         assert!(after.iter().all(|text| !before.contains(text)));
 
         let vault = Vault::load(store.clone(), Some(folder.path()), false).await?;

@@ -7,7 +7,9 @@ use crate::{
     documents::Documents,
     journal::{Job, PARKED, PARKED_NAME, Slot},
     observe::Leg,
-    replay::Before,
+    redact::Known,
+    replay::{Before, Redacted},
+    sealed::missing,
     template::step_input,
 };
 use anyhow::{Context, bail, ensure};
@@ -167,6 +169,9 @@ pub struct Engine {
     pub(crate) progress: Arc<Mutex<BTreeMap<String, (String, Value)>>>,
     pub(crate) previews: crate::runtime::Previews,
     pub(crate) observer: Option<Arc<dyn Observer>>,
+    /// The real values of unfinished runs, on a server without a vault.
+    pub(crate) memory: crate::sealed::Memory,
+    pub(crate) answers: crate::sealed::Answers,
 }
 pub struct Builder(pub(crate) Engine, Option<ph_api::Host>);
 impl Builder {
@@ -190,6 +195,8 @@ impl Builder {
             progress: Default::default(),
             previews: Default::default(),
             observer: None,
+            memory: Default::default(),
+            answers: Default::default(),
         };
         Self(engine, None)
     }
@@ -399,11 +406,8 @@ impl Engine {
     /// scheduler. Dropping the future abandons the step that it is in, so a
     /// request must leave the run to the scheduler and use [`Self::wait`].
     pub async fn drive(&self, id: &str) -> Result<Run> {
-        let run = self.drive_until(id, &CancellationToken::new()).await?;
-        if run.status.terminal() {
-            return Ok(run);
-        }
-        // Without this, a run that waits has no steps here.
+        self.drive_until(id, &CancellationToken::new()).await?;
+        // What the history shows, and also the steps of a run that waits.
         self.get(id).await
     }
     /// Stops between steps when `stop` is cancelled. The run stays active and
@@ -506,13 +510,21 @@ impl Engine {
             }
         }
         job = self.complete(job).await?;
+        self.reveal(&mut job).await?;
         job.entry.restore(&flow.definition);
+        if !job.entry.started
+            && let Err(error) = job.entry.enter(&flow.definition)
+        {
+            return self
+                .finish(job, lease, Status::Failed, Some(error.to_string()))
+                .await;
+        }
         let mut before = Before::new(&job.entry.run);
         job.entry.run.status = Status::Running;
         self.phase("journal.start", self.save(&mut job, lease))
             .await?;
         if !job.entry.started {
-            if let Err(failure) = self.start_trigger(&job.entry.run, &flow, lease).await? {
+            if let Err(failure) = self.start_trigger(&job, &flow, lease).await? {
                 let error = format!("the trigger could not start this run: {failure}");
                 return self.finish(job, lease, Status::Failed, Some(error)).await;
             }
@@ -645,7 +657,7 @@ impl Engine {
             step.ended_at = Some(now);
         }
         r.status = status;
-        r.error = error;
+        r.error = error.map(|error| job.known.text(&error));
         r.finished_at = Some(now);
         let resolution = match r.error_name.as_deref() {
             Some(EXPIRED | DEADLINE) => crate::Resolution::Expired,
@@ -656,10 +668,14 @@ impl Engine {
         job.entry.interrupted();
         job.entry.resume = None;
         if job.entry.run.test_step.is_some() {
-            self.keep_test(&job.entry.run).await?;
+            self.keep_test(&job).await?;
         }
         self.phase("journal.finish", self.save(&mut job, lease))
             .await?;
+        // Nothing reads them any more. The cleanup repeats what fails here.
+        if let Err(error) = self.forget_values(&format!("{}/", job.entry.run.id)).await {
+            tracing::warn!(%error, "sealed values of an ended run could not be deleted");
+        }
         self.leg_ended(leg, status, now);
         self.wake.notify_one();
         self.report_failure(&job.entry.run).await?;
@@ -738,7 +754,15 @@ impl Engine {
             };
             let repeats = !skip && !step.is_core("loop") && effect != Effect::Read;
             let old = if repeats {
-                self.finished(state, before, step, &entry).await?
+                match self.finished(state, before, step, &entry, &job.known).await {
+                    Err(error) if error.is::<Redacted>() => {
+                        entry.fail(Failure::new("Error", error.to_string()));
+                        entry.ended_at = Some(now);
+                        state.run.steps.push(entry);
+                        return Err(error);
+                    }
+                    old => old?,
+                }
             } else {
                 None
             };
@@ -750,7 +774,7 @@ impl Engine {
                 entry.output = old.output.clone();
                 entry.port = old.port.clone();
             } else if let Some(failure) = refused {
-                entry.fail(failure);
+                entry.fail(job.known.failure(failure));
             }
             let i = state.run.steps.len();
             let invoke = entry.status == StepStatus::Running;
@@ -783,10 +807,22 @@ impl Engine {
         record.status = StepStatus::Running;
         record.error = None;
         record.error_name = None;
+        // The answer is all that a built-in step still needs.
+        let answered = resumed && record.piece_name == CORE;
+        let gone = missing(&record.input, None).filter(|_| !answered);
         // The intent, resolved input and stable key are durable before calling out.
         self.phase("journal.step", self.save(job, lease)).await?;
         let started = Instant::now();
-        let outcome = self.invoke(job, step, block.as_ref(), lease).await?;
+        let gone = gone.or_else(|| missing(&Value::Null, job.entry.resume.as_ref()));
+        let outcome = match gone {
+            Some(failure) => Err(failure),
+            None => {
+                let used = Mutex::new(job.known.clone());
+                let outcome = self.invoke(job, step, block.as_ref(), lease, &used).await;
+                job.learn(&used.into_inner().unwrap_or_else(|e| e.into_inner()));
+                outcome?
+            }
+        };
         if !matches!(outcome, Ok(Outcome::Loop)) {
             self.observe(Observation::WorkflowStep {
                 piece: &step.piece_name,
@@ -887,6 +923,8 @@ impl Engine {
                     .as_ref()
                     .or(default.as_ref())
                     .and_then(|r| r.delay(record.attempts, &f.name, &f.message));
+                // As in TypeScript, later steps read the text of the history.
+                let f = job.known.failure(f);
                 record.error = Some(f.message);
                 record.error_name = Some(f.name);
                 if f.indeterminate {
@@ -950,6 +988,7 @@ impl Engine {
         step: &Step,
         action: &dyn Action,
         lease: &mut Lease,
+        used: &Mutex<Known>,
     ) -> Result<std::result::Result<Outcome, Failure>> {
         let run = &job.entry.run;
         let record = &run.steps[job.entry.working.context("missing active step")?];
@@ -978,13 +1017,22 @@ impl Engine {
             } else {
                 None
             };
+            let known = {
+                let mut used = used.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(secret) = &secret {
+                    used.join(secret.known());
+                }
+                used.clone()
+            };
             let services = Services {
+                known,
+                answer: Default::default(),
+                secret: secret.as_ref(),
                 engine: self,
                 flow: &run.workflow_id,
                 sandbox: run.test_step.is_some().then_some(run.id.as_str()),
                 step: Some((run, record)),
                 pending: None,
-                secret: secret.as_ref(),
                 access: action.reactor_access(),
                 connection: step.reactor_connection_id.as_deref(),
                 handed: Default::default(),
@@ -1005,31 +1053,12 @@ impl Engine {
                 process,
             };
             let mut outcome = action.execute(call).await;
-            if let Some(s) = &secret {
-                match &mut outcome {
-                    Ok(Outcome::Output { value, port }) => {
-                        s.scrub(value);
-                        *port = s.redact(port);
-                    }
-                    Ok(Outcome::Stop(value)) => s.scrub(value),
-                    Ok(Outcome::Suspend {
-                        value, response, ..
-                    }) => {
-                        s.scrub(value);
-                        *response = response.as_ref().map(|r| s.scrubbed(r));
-                    }
-                    Ok(Outcome::Respond {
-                        value, response, ..
-                    }) => {
-                        s.scrub(value);
-                        *response = s.scrubbed(response);
-                    }
-                    Err(f) => {
-                        f.name = s.redact(&f.name);
-                        f.message = s.redact(&f.message);
-                    }
-                    _ => {}
-                }
+            if let Ok(Outcome::Suspend { response, .. }) = &mut outcome
+                && response.is_none()
+            {
+                // The link of the waitpoint has it only without secrets.
+                let given = services.answer.into_inner();
+                *response = given.unwrap_or_else(|e| e.into_inner());
             }
             let size = match &outcome {
                 Ok(Outcome::Output { value, port }) => serde_json::to_vec(value)

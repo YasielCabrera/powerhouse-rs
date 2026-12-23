@@ -234,7 +234,7 @@ async fn a_workflow_reads_the_headers_but_not_the_credentials() -> Result<()> {
         ] {
             assert_eq!(headers[name], "[redacted]", "{name}");
         }
-        assert_eq!(headers["x-echo"], "key [REDACTED]");
+        assert_eq!(headers["x-echo"], "key [redacted:secret]");
     }
     let rows = site.store.scan("workflow.runs", "", None, 10).await?;
     let stored = rows.iter().map(|r| r.value.to_string()).collect::<String>();

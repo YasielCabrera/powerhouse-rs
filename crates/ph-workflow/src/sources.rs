@@ -3,12 +3,15 @@
 //! items a hook returns are committed together with the values it stored, so a
 //! crash neither loses an item nor starts it twice.
 use crate::{
-    CORE, Definition, Engine, Failure, Parent, Result, Run, Schedule, Secret, Services, Trigger,
-    Value, Workflow, digest,
+    CORE, Definition, Engine, Failure, Parent, Result, Schedule, Secret, Services, Trigger, Value,
+    Workflow, digest,
     engine::pause,
+    journal::Job,
     json,
     links::random_token,
     pieces::{Block, Reply},
+    redact::{Known, is_marked},
+    sealed::{Given, missing, texts},
     services::VALUES,
 };
 use anyhow::{Context, bail, ensure};
@@ -34,7 +37,7 @@ pub(crate) enum SourceStatus {
     Enabled,
     Error,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
     /// Digest of what it was enabled with. Any difference enables it again.
@@ -60,11 +63,21 @@ pub(crate) struct Source {
     /// The hook may have registered with its provider before it failed.
     release: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Batch {
     id: String,
     items: Vec<Value>,
     parent: Option<Parent>,
+    /// The items in the store are without their secrets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sealed: bool,
+    #[serde(skip)]
+    known: Known,
+}
+impl Batch {
+    fn prefix(&self) -> String {
+        format!("batch/{}/", self.id)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Delivery {
@@ -80,6 +93,8 @@ struct Hook<'a> {
     /// None is the installed one.
     definition: Option<&'a Definition>,
     token: Option<&'a str>,
+    /// What the run that starts knows.
+    known: Known,
 }
 impl Hook<'_> {
     fn new(task: &str) -> Hook<'_> {
@@ -89,12 +104,13 @@ impl Hook<'_> {
             run: None,
             definition: None,
             token: None,
+            known: Known::default(),
         }
     }
 }
 /// Pieces such as Catch Webhook hand on the whole request. What proved the
 /// sender's identity has no place in the journal.
-fn caller_secrets(headers: &Value) -> Vec<Secret> {
+fn caller_secrets(headers: &Value) -> impl Iterator<Item = String> {
     let private = |name: &str| {
         [
             "authorization",
@@ -111,9 +127,8 @@ fn caller_secrets(headers: &Value) -> Vec<Secret> {
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(name, _)| private(name))
-        .filter_map(|(_, value)| Secret::new(value.as_str()?.to_owned()).ok())
-        .collect()
+        .filter(move |(name, _)| private(name))
+        .filter_map(|(_, value)| value.as_str().map(str::to_owned))
 }
 type Values = BTreeMap<String, Option<Value>>;
 
@@ -215,7 +230,7 @@ impl Engine {
         t: &Trigger,
         hook: Hook<'_>,
         sandbox: Option<&str>,
-    ) -> std::result::Result<(Reply, Values), Failure> {
+    ) -> std::result::Result<(Reply, Values, Known), Failure> {
         let block = self
             .trigger_block(t)
             .ok_or_else(|| config("this trigger's piece is no longer installed"))?;
@@ -230,27 +245,29 @@ impl Engine {
             }
             None => None,
         };
+        let installed = self.definition(flow);
+        let installed = installed.as_ref().map(|flow| &flow.definition);
+        let definition = hook.definition.or(installed);
+        let mut known = hook.known.clone();
+        if let Some(secret) = &secret {
+            known.join(secret.known());
+        }
         let services = Services {
+            known: known.clone(),
+            answer: Default::default(),
+            secret: secret.as_ref(),
             engine: self,
             flow,
             sandbox,
             step: None,
             // A poll only moves its cursor together with the items it found.
             pending: (hook.task == "run").then(Default::default),
-            secret: secret.as_ref(),
             access: None,
             connection: t.reactor_connection_id.as_deref(),
             handed: Default::default(),
         };
         let mut variables = json!({});
-        let installed = self.definition(flow);
-        let installed = installed.as_ref().map(|flow| &flow.definition);
-        for v in hook
-            .definition
-            .or(installed)
-            .into_iter()
-            .flat_map(|definition| &definition.variables)
-        {
+        for v in definition.into_iter().flat_map(|d| &d.variables) {
             variables[&v.key] = v.value.clone();
         }
         let mut props = crate::resolve(&json!({"variables":variables}), &t.config)
@@ -279,31 +296,24 @@ impl Engine {
             )
             .await;
         match reply {
-            Ok(mut reply) => {
-                if let Some(secret) = &secret {
-                    secret.scrub(&mut reply.value);
-                }
+            Ok(reply) => {
                 let values = services
                     .pending
                     .map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))
                     .unwrap_or_default();
-                Ok((reply, values))
+                Ok((reply, values, known))
             }
-            Err(mut failure) => {
-                if let Some(secret) = &secret {
-                    failure.message = secret.redact(&failure.message);
-                }
-                Err(failure)
-            }
+            Err(failure) => Err(known.failure(failure)),
         }
     }
     /// Give the trigger its chance to prepare a run, before the first step.
     pub(crate) async fn start_trigger(
         &self,
-        run: &Run,
+        job: &Job,
         flow: &Workflow,
         lease: &mut Lease,
     ) -> Result<std::result::Result<(), Failure>> {
+        let run = &job.entry.run;
         let Some((t, block)) = self
             .piece_trigger_of(&flow.definition)
             .filter(|_| run.test_step.is_none())
@@ -313,10 +323,14 @@ impl Engine {
         if !block.hook("onStart") {
             return Ok(Ok(()));
         }
+        if let Some(gone) = missing(&run.trigger, None) {
+            return Ok(Err(gone));
+        }
         let hook = Hook {
             payload: run.trigger.clone(),
             run: Some(&run.id),
             definition: Some(&flow.definition),
+            known: job.known.clone(),
             ..Hook::new("onStart")
         };
         let work = self.call_hook(&run.workflow_id, t, hook, None);
@@ -437,6 +451,24 @@ impl Engine {
                 .scan(INBOX, &format!("{flow}/"), None, 1)
                 .await?
                 .is_empty())
+    }
+    /// Whether a source still has to start runs for this batch.
+    pub(crate) async fn owes(&self, prefix: &str) -> Result<bool> {
+        let mut after = None;
+        loop {
+            let rows = self.store.scan(SOURCES, "", after.as_deref(), 256).await?;
+            let last = rows.len() < 256;
+            for row in rows {
+                let source: Source = serde_json::from_value(row.value)?;
+                if source.batch.is_some_and(|batch| batch.prefix() == prefix) {
+                    return Ok(true);
+                }
+                after = Some(row.key);
+            }
+            if last {
+                return Ok(false);
+            }
+        }
     }
     async fn put_source(&self, flow: &str, source: &Source, lease: &Lease) -> Result<()> {
         let mut batch = Commit::default();
@@ -606,7 +638,7 @@ impl Engine {
         };
         let now = self.store.now_ms().await?;
         match result {
-            Ok((reply, _)) => {
+            Ok((reply, ..)) => {
                 source.status = SourceStatus::Enabled;
                 source.failures = 0;
                 if webhook {
@@ -746,12 +778,14 @@ impl Engine {
         Ok(match done {
             None => Err(Failure::new("TimeoutError", "the trigger took too long")),
             Some(Err(failure)) => Err(failure),
-            Some(Ok((reply, values))) => match reply.value {
+            Some(Ok((reply, values, known))) => match reply.value {
                 Value::Array(items) => {
                     let batch = Batch {
                         id: Uuid::now_v7().to_string(),
                         items,
                         parent,
+                        sealed: false,
+                        known,
                     };
                     Ok((batch, values))
                 }
@@ -771,7 +805,20 @@ impl Engine {
         lease: &Lease,
     ) -> Result<()> {
         let mut commit = Commit::default();
-        commit.fence(lease).put(SOURCES, flow, json!(source));
+        let mut stored = source.clone();
+        if let Some(batch) = &mut stored.batch {
+            let items = json!(batch.items);
+            let copy = batch.known.value(&items);
+            let known: Vec<_> = batch.known.values().collect();
+            if is_marked(&copy) || !known.is_empty() {
+                let key = format!("{}items", batch.prefix());
+                let real = json!({"items":items,"known":known});
+                self.keeper().put(&mut commit, key, &real)?;
+                batch.items = serde_json::from_value(copy)?;
+                batch.sealed = true;
+            }
+        }
+        commit.fence(lease).put(SOURCES, flow, json!(stored));
         for (key, value) in values {
             match value {
                 Some(value) => commit.put(VALUES, key, value),
@@ -790,9 +837,21 @@ impl Engine {
         source: &mut Source,
         lease: &mut Lease,
     ) -> Result<Vec<String>> {
-        let Some(batch) = source.batch.clone() else {
+        let Some(mut batch) = source.batch.clone() else {
             return Ok(vec![]);
         };
+        let prefix = batch.prefix();
+        let mut partial = false;
+        if batch.sealed {
+            // From before a restart.
+            match self.kept(&prefix).await?.remove("items") {
+                Some(mut real) => {
+                    batch.items = serde_json::from_value(real["items"].take())?;
+                    batch.known = Known::of(texts(&real["known"]));
+                }
+                None => partial = true,
+            }
+        }
         let mut runs = vec![];
         for (index, mut item) in batch.items.into_iter().enumerate() {
             self.renew(lease).await?;
@@ -800,6 +859,7 @@ impl Engine {
             if let Some(key) = item
                 .as_object_mut()
                 .and_then(|item| item.remove("_dedupe_key"))
+                .filter(|key| !partial || !is_marked(key))
                 .and_then(|key| key.as_str().map(str::to_owned))
             {
                 let key = format!("{}/{}", digest(&flow)?, digest(&key)?);
@@ -826,14 +886,20 @@ impl Engine {
                 continue;
             }
             let id = format!("piece/{}/{index}", batch.id);
+            let copy = batch.known.value(&item);
+            let given = Given {
+                partial: partial && is_marked(&item),
+                ..Given::new(item, batch.known.clone())
+            };
             let run = self
-                .admit(flow, &id, item.clone(), None, None, batch.parent.clone())
+                .admit(flow, &id, given, None, None, batch.parent.clone())
                 .await?;
-            self.previews.deliver(flow, item);
+            self.previews.deliver(flow, copy);
             runs.push(run.id);
         }
         source.batch = None;
         self.put_source(flow, source, lease).await?;
+        self.forget_values(&prefix).await?;
         self.forget_seen(flow).await?;
         Ok(runs)
     }
@@ -894,7 +960,7 @@ impl Engine {
             ..Hook::new("onHandshake")
         };
         match self.call_hook(flow, &t, hook, None).await {
-            Ok((reply, _)) => Ok(Some(reply.value)),
+            Ok((reply, ..)) => Ok(Some(reply.value)),
             Err(failure) => bail!("the trigger could not answer a probe: {failure}"),
         }
     }
@@ -946,9 +1012,8 @@ impl Engine {
                 .await?
             {
                 Ok((mut batch, values)) => {
-                    for secret in caller_secrets(&delivery.payload["headers"]) {
-                        batch.items.iter_mut().for_each(|item| secret.scrub(item));
-                    }
+                    let secrets = caller_secrets(&delivery.payload["headers"]);
+                    batch.known.extend(secrets);
                     source.last = Some(now);
                     source.error = None;
                     source.batch = Some(batch);
@@ -979,7 +1044,7 @@ impl Engine {
     pub(crate) async fn deliver_now(
         &self,
         flow: &str,
-        payload: Value,
+        given: Given,
         parent: Option<Parent>,
     ) -> Result<Vec<String>> {
         let mut lease = self.own_source(flow).await?;
@@ -993,10 +1058,11 @@ impl Engine {
                 .filter(|s| s.status == SourceStatus::Enabled)
                 .context("the called workflow is not enabled")?;
             self.fire_batch(flow, &mut source, &mut lease).await?;
-            let (batch, values) = self
-                .run_hook(flow, &t, &source, payload, parent, &mut lease)
+            let (mut batch, values) = self
+                .run_hook(flow, &t, &source, given.payload, parent, &mut lease)
                 .await?
                 .map_err(|failure| anyhow::anyhow!("{failure}"))?;
+            batch.known.join(&given.known);
             source.batch = Some(batch);
             self.commit_batch(flow, &source, values, None, &lease)
                 .await?;
@@ -1038,7 +1104,7 @@ impl Engine {
             .await;
         self.clear_values(flow, Some(&sandbox)).await?;
         match result {
-            Ok((reply, _)) => Ok(reply.value),
+            Ok((reply, _, known)) => Ok(known.value(&reply.value)),
             Err(failure) => bail!("{failure}"),
         }
     }

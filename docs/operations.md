@@ -1465,6 +1465,25 @@ A loop has no fixed number of items, but the list must fit in 1 MiB, like every 
 
 An answer of GraphQL does not have every step of a long loop. `run`, `fire`, `rerun` and `workflowRun` show the first 1,000 steps of loop bodies, and also the last step that failed. `iterationsTotal` is the number of all when there are more. The lists of runs show only the steps outside loops, the last 100 waits of each run and, in the `workflowRuntime` graph, the steps of the last item. One answer has at most 64 MiB of payloads, inputs, outputs and errors. A longer value that no longer fits is replaced with the mark that TypeScript uses for values that are too large, and an error is cut.
 
+### Secrets in workflows
+
+**Steps get the real values, and the history does not.** The run history, the samples of tests, the answers of the graph and the log have a copy without these values:
+
+| What is replaced | Mark in the copy |
+| --- | --- |
+| Every secret part of a connection that the run used, in any field or text | `[redacted:secret]` |
+
+The user name of a `BASIC_AUTH` connection is no secret, and neither is a URL in the settings of a connection. Values shorter than four characters are not searched for. The text of an error is always the copy, also for a step that reads `{{steps.key.error}}`.
+
+A webhook delivery for a piece trigger waits in the database as it came, until the trigger has processed it or has failed several times. So the database can have the credentials in its headers in clear text for this time.
+
+**After a pause or a restart.** While a run is not finished, the server keeps the real values that it still needs, encrypted with the [secrets key](#configuration-and-services). It deletes them when the run ends, and also with a run that `retentionDays` or a purge removes. If a step needs a value that is gone, for example because the database is a copy with another key, the step fails with `... is unavailable: the run journal holds it redacted`. No step, condition, loop or rerun gets the mark as a value. A program that uses `ph-workflow` without a vault keeps the values in memory, so its runs cannot use them after a restart.
+
+A rerun starts from the history, so it cannot repeat what is not there:
+
+- If the trigger payload had such a value, `rerun` is refused. Start the workflow again. Headers with credentials of a webhook are the exception. They have the value `[redacted]` for the steps too, so such a run can be repeated.
+- If a step that the rerun does not repeat had such a value in its output, the rerun fails at this step.
+
 ### Workflow limits and addresses
 
 `workflowLimits` in the Switchboard settings holds the limits. The TypeScript names set the same values:
@@ -1516,6 +1535,13 @@ If a server of an earlier version uses the same PostgreSQL database during the u
 - A run that the earlier server is executing stays with it until it pauses, ends or loses its lease.
 
 So stop the earlier servers soon. A return to the earlier version has the same effect: it cannot read the runs that this version stored.
+
+**Secrets in stored runs.** Earlier versions replaced only the values of connections, also in what the next step got, and stored everything else as it was.
+
+- The graph now hides secrets in the runs of earlier versions too. Their rows in the database, and backups of it, still have them in clear text until `retentionDays` deletes the runs. If tokens can be in there, replace them at their providers, or set a shorter `retentionDays`.
+- A run that waits goes on with the values that are stored. The next change of the run stores them without secrets. If a step needs a value that the earlier version replaced with `[REDACTED]`, it fails. Start such a workflow again.
+- Do not return to an earlier version while runs wait. It would give the mark to their steps as a value.
+- Expressions, texts and programs that look for `[REDACTED]` in a run must look for `[redacted:` now.
 
 ### Wait for a workflow run
 
@@ -1624,7 +1650,7 @@ Use this guide if somebody else could have read the data directory, a backup of 
 | Key | What a thief can do with it | Command |
 | --- | --- | --- |
 | Signing key: `app-key.der` or `PH_RENOWN_PRIVATE_KEY` | Act as this server on every server that trusts it, and sign operations in its name | `ph-rs identity rotate` |
-| Secrets key: `secrets.key` or `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Decrypt the credentials of workflows and of the AI gateway in a copy of the database | `ph-rs workflow secrets rotate` |
+| Secrets key: `secrets.key` or `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Decrypt the credentials of workflows and of the AI gateway, and the secrets of unfinished workflow runs, in a copy of the database | `ph-rs workflow secrets rotate` |
 
 Both commands need a stopped server, and they refuse while a server has the store open. Give them the same settings file and storage options as the server, because they look for a running server and for protected documents only in the store that you name. They refuse a store that does not exist, but they cannot see that another one is in use. The examples use `team.json` from [above](#enroll-a-client-and-synchronize-a-private-drive).
 
@@ -1652,7 +1678,7 @@ ph-rs --switchboard-config team.json identity login
 ```
 
 - `identity rotate` writes a new `app-key.der`, signs the server out, and revokes the old key in `credentials.json`. It prints the old key as `previousAppKey`. You need it in step 3. The old wallet credential stays as `previousCredential`. It is a public proof of who signed the earlier operations, and no server starts with it. The history stays valid.
-- `workflow secrets rotate` encrypts every stored credential again. A server without `secrets.key` does not need it.
+- `workflow secrets rotate` encrypts every stored credential and the secrets of unfinished workflow runs again. A server without `secrets.key` does not need it.
 - `identity login` signs the server in again with its wallet. A server that uses no wallet skips it. Its account address then changes too, because the address comes from the key.
 - If `revokedBindings` is not `0`, this server also accepted requests from its own key. Save the new credential with `identity credential` and approve it with `identity grant`.
 

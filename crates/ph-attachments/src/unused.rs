@@ -39,6 +39,8 @@ const WAITING: &[&str] = &[
     "workflow.definitions",
     "workflow.links",
     "workflow.callbacks",
+    // Sealed, with the names of the files next to it.
+    "workflow.run.values.v1",
     "workflow.samples",
     "workflow.test.samples",
     "workflow.piece.values",

@@ -1,6 +1,7 @@
 use crate::{
     Result, RunResponse, Services, Value, WaitKind, WaitRequest, async_trait, conditions, ecma,
     json,
+    redact::{Known, parts_of},
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::{NodeOptions, Output, PieceProcess, execute_package};
@@ -24,94 +25,58 @@ pub enum Effect {
 
 pub struct Secret {
     value: Zeroizing<String>,
-    /// The fields of a structured credential. A piece echoes one of them, not
-    /// the JSON they are stored as.
-    parts: Vec<Zeroizing<String>>,
+    /// The secret fields of a structured credential. A piece echoes one of
+    /// them, not the JSON they are stored as.
+    known: Known,
 }
 impl Secret {
     pub fn new(value: String) -> Result<Self> {
         ensure!(!value.is_empty(), "missing credential");
-        let mut parts = vec![];
+        let mut parts = vec![value.clone()];
         if value.trim_start().starts_with('{')
-            && let Ok(mut fields) = serde_json::from_str::<Value>(&value)
+            && let Ok(fields) = serde_json::from_str::<Value>(&value)
         {
-            // The method name is public.
-            if let Some(map) = fields.as_object_mut() {
-                map.remove("type");
-            }
-            leaves(&fields, &mut parts);
-            // Longest first, so a shorter field can't split a longer one.
-            parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            parts.extend(parts_of(&fields));
         }
         Ok(Self {
             value: Zeroizing::new(value),
-            parts,
+            known: Known::of(parts),
         })
     }
     /// A credential of which only these parts are secret.
     pub(crate) fn of(value: &Value, parts: Vec<String>) -> Result<Self> {
-        let mut secret = Self {
-            parts: vec![],
-            ..Self::new(value.to_string())?
-        };
-        let parts = parts.into_iter().filter(|part| !part.is_empty());
-        secret.parts = parts.map(Zeroizing::new).collect();
-        secret.parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        Ok(secret)
+        let value = value.to_string();
+        let whole = [value.clone()];
+        Ok(Self {
+            value: Zeroizing::new(value),
+            known: Known::of(whole.into_iter().chain(parts)),
+        })
     }
     pub fn expose(&self) -> &str {
         &self.value
     }
-    pub(crate) fn redact(&self, text: &str) -> String {
-        self.parts
-            .iter()
-            .fold(text.replace(self.expose(), "[REDACTED]"), |text, part| {
-                text.replace(part.as_str(), "[REDACTED]")
-            })
-    }
-    pub(crate) fn scrubbed(&self, response: &RunResponse) -> RunResponse {
-        let mut value = serde_json::to_value(response).unwrap_or_default();
-        self.scrub(&mut value);
-        serde_json::from_value(value).unwrap_or_default()
-    }
-    pub(crate) fn scrub(&self, value: &mut Value) {
-        match value {
-            Value::String(v) => *v = self.redact(v),
-            Value::Object(map) => {
-                for (k, mut v) in std::mem::take(map) {
-                    self.scrub(&mut v);
-                    map.insert(self.redact(&k), v);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    self.scrub(item)
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn leaves(value: &Value, found: &mut Vec<Zeroizing<String>>) {
-    match value {
-        // Shorter values are words such as "eu" that would blank other text.
-        Value::String(text) if text.len() >= 6 => found.push(Zeroizing::new(text.clone())),
-        Value::Object(map) => map.values().for_each(|value| leaves(value, found)),
-        Value::Array(items) => items.iter().for_each(|value| leaves(value, found)),
-        _ => {}
+    pub(crate) fn known(&self) -> &Known {
+        &self.known
     }
 }
 
 #[async_trait]
 pub trait Secrets: Send + Sync + 'static {
     async fn resolve(&self, workflow: &str, piece: &str, id: &str) -> Result<Secret>;
+    /// Encrypts what an unfinished run needs after a restart. Without it, such
+    /// values stay in the memory of the process.
+    fn vault(&self) -> Option<&ph_secrets::Vault> {
+        None
+    }
 }
 #[async_trait]
 impl Secrets for ph_secrets::Vault {
     async fn resolve(&self, workflow: &str, _piece: &str, id: &str) -> Result<Secret> {
         let value = self.get(id, Some(workflow)).await?;
         Secret::new(value.expose().to_owned())
+    }
+    fn vault(&self) -> Option<&ph_secrets::Vault> {
+        Some(self)
     }
 }
 #[derive(Default)]
