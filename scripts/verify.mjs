@@ -236,6 +236,7 @@ if (hosts) {
     "interop/*.test.ts",
     "crates/ph-*/js/*.test.mjs",
     "crates/ph-*/tests/*.test.mjs",
+    "scripts/load/*.test.mjs",
   ]).sort();
   if (!files.length) throw Error("Missing interop tests");
   add("JavaScript hosts and journals", node, ["--test", ...files]);
