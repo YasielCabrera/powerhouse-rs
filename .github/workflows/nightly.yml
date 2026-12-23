@@ -23,7 +23,9 @@ jobs:
   linux:
     name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 180
+    # Normally 3 to 10 minutes, and 20 to 40 for a browser. A cold build cache
+    # adds up to 20, and a step that hangs 30.
+    timeout-minutes: ${{ matrix.browser && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +114,8 @@ jobs:
   macos:
     name: core on macOS arm64
     runs-on: macos-26
-    timeout-minutes: 180
+    # Normally 10 minutes.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -132,7 +135,8 @@ jobs:
   container:
     name: container for ${{ matrix.architecture }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    # Normally 4 to 7 minutes.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
