@@ -137,8 +137,7 @@ impl Subgraph for AuthGraph {
             let Some(user) = ctx.subject.address.as_deref().map(str::to_ascii_lowercase) else {
                 return Ok(json!([]));
             };
-            let policy = ctx.host.authorization()?;
-            return Ok(Value::Array(
+            let rows = ctx.host.read_permissions(|policy| {
                 policy
                     .permission_rows()
                     .filter_map(|(id, row)| {
@@ -146,8 +145,9 @@ impl Subgraph for AuthGraph {
                             .get(&user)
                             .map(|level| document(id, row, &user, *level))
                     })
-                    .collect(),
-            ));
+                    .collect()
+            })?;
+            return Ok(Value::Array(rows));
         }
         let alias = crate::reactor::id(args, &["documentIdOrSlug", "documentId"])?;
         let key = ctx.host.reactor.resolve(&DocumentKey::main(alias)).await?;
@@ -169,12 +169,12 @@ impl Subgraph for AuthGraph {
                 .manage(id, |policy, who| change(policy, who, id, field, args))
                 .await;
         }
-        let policy = ctx.host.authorization()?;
+        ctx.host.read_permissions(|policy| {
         ensure!(policy.can_manage(id, Some(actor)), Fault::FORBIDDEN);
         let empty = DocumentPermissions::default();
         let row = policy.permissions(id).unwrap_or(&empty);
         match field {
-            "documentProtection" => Ok(protection(id, &policy)),
+            "documentProtection" => Ok(protection(id, policy)),
             "documentAccess" => Ok(json!({"documentId":id,"permissions":row.grants.iter()
                 .map(|(user,level)|document(id,row,user,*level)).collect::<Vec<_>>()})),
             "operationPermissions" => {
@@ -186,5 +186,6 @@ impl Subgraph for AuthGraph {
             }
             _ => bail!("unknown permission query"),
         }
+        })?
     }
 }

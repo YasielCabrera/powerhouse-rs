@@ -16,7 +16,8 @@ use std::{
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
 const GUEST: &str = "0x000000000000000000000000000000000000bbbb";
-const POLICY: &str = "switchboard.authorization";
+/// Where the store keeps who may use each document.
+const PERMISSIONS: &str = "switchboard.permissions";
 
 fn login(host: &Host, address: &str) -> Result<Identity> {
     let app = AppKey::generate();
@@ -60,7 +61,7 @@ async fn a_revoked_grant_ends_although_the_answer_was_lost() -> Result<()> {
     ctx.grant(&id, GUEST, level).await?;
     assert!(mutable(&host));
 
-    store.lose(POLICY);
+    store.lose(PERMISSIONS);
     assert!(ctx.revoke(&id, GUEST).await.is_err());
     assert!(!mutable(&host));
 
@@ -87,7 +88,7 @@ async fn a_new_document_appears_with_its_owner_after_a_lost_answer() -> Result<(
     let store = Outage::new();
     // Everyone can read a document without permissions of its own.
     let (host, owner, guest) = open(&store, false)?;
-    store.lose(POLICY);
+    store.lose(PERMISSIONS);
     let ctx = host.request(owner);
     let created = ctx.create(ph_examples::SPRINT, sprint());
     assert!(created.await.is_err());

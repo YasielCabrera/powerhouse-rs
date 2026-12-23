@@ -37,10 +37,9 @@ impl RequestContext {
         draft: &Value,
     ) -> Result<(DocumentKey, Vec<ph_sdk::Action>)> {
         self.valid()?;
+        let user = self.subject.address.as_deref();
         ensure!(
-            self.host
-                .authorization()?
-                .can_create(self.subject.address.as_deref()),
+            self.host.read_permissions(|auth| auth.can_create(user))?,
             Fault::FORBIDDEN
         );
         let prepared = Client::new(self.host.reactor.clone()).prepare_document(draft)?;
