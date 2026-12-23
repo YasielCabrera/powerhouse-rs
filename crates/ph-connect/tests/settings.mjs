@@ -357,14 +357,22 @@ try {
       return !!window.foreign;
     });
     assert.equal(ran, false);
+    const refused =
+      !policy &&
+      page.waitForEvent("requestfailed", (request) => request.url() === home);
     await page.goto(outside + "/?site=" + encodeURIComponent(home));
     const frame = page
       .frameLocator("iframe")
       .getByRole("heading", { name: "Create New Drive" });
     if (policy) await frame.waitFor();
     else {
-      // The browser shows its own error page instead of the site.
-      const inner = () => page.frames().find((f) => f.parentFrame());
+      await refused;
+      // The browser shows its own error page instead of the site. WebKit shows
+      // an empty page and leaves the address of the site on it.
+      const inner = () =>
+        browserName === "webkit"
+          ? undefined
+          : page.frames().find((f) => f.parentFrame());
       await page.waitForFunction(() => document.readyState === "complete");
       assert(!inner()?.url().startsWith(home), inner()?.url());
       // Firefox never answers a question about its error page, so the question
