@@ -182,6 +182,7 @@ impl Packages {
                 package.name
             ))
         );
+        self.0.provision.check_analytics(&package);
         let mut running = Running::default();
         let host = &self.0.host;
         for (index, extension) in package.extensions.iter().enumerate() {

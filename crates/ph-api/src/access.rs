@@ -392,7 +392,8 @@ impl Host {
     /// The server's own reads for an approved package processor. Package code
     /// already runs with the server's trust, so a processor sees every
     /// document, as in TypeScript. The context has no identity: a write still
-    /// needs what an anonymous caller may do, and it administers nothing.
+    /// needs what an anonymous caller may do, and it administers nothing. Only
+    /// the analytics of the host are open to it, for reads and writes.
     /// Never hand it to a request, a subgraph or another caller.
     pub fn processor_context(&self) -> RequestContext {
         let mut ctx = self.request(Identity::default());
@@ -693,6 +694,10 @@ impl RequestContext {
     pub fn valid(&self) -> Result<()> {
         ensure!(self.host.current(&self.identity)?, Fault::UNAUTHENTICATED);
         Ok(())
+    }
+    /// Whether the server itself asks, for a processor of a package.
+    pub fn is_server(&self) -> bool {
+        self.server
     }
     pub fn can_read(&self, id: &str) -> bool {
         self.reader()(id)

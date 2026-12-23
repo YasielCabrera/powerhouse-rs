@@ -1,9 +1,10 @@
 //! What the operator gives to the processes of package code. A process starts
 //! without any variable of this server, and only the settings add to it.
 use crate::{Config, dotenv};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ph_extensions::{Database, Modules, NodeOptions, PackageEntry, Storage};
 use ph_packages::VerifiedPackage;
+use ph_sdk::Fault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -60,12 +61,29 @@ impl ExtensionLimits {
     }
 }
 
+const ANALYTICS_OFF: &str = "analytics is off on this server. Remove `\"analytics\": false` from its settings, or set PH_ANALYTICS_ENABLED=true, and restart it";
+/// Answers in place of the analytics that the operator turned off.
+pub(crate) struct NoAnalytics;
+#[ph_api::async_trait]
+impl ph_api::PackageService for NoAnalytics {
+    async fn call(
+        &self,
+        _: &ph_api::RequestContext,
+        _: &str,
+        _: ph_api::Value,
+        _: bool,
+    ) -> Result<ph_api::Value> {
+        bail!(Fault::INTERNAL.because(ANALYTICS_OFF))
+    }
+}
+
 type Variables = BTreeMap<OsString, OsString>;
 
 #[derive(Clone)]
 pub(crate) struct Provision {
     base: NodeOptions,
     environment: BTreeMap<String, Variables>,
+    analytics: bool,
     databases: BTreeMap<String, String>,
     processor_time: Duration,
     tables: Tables,
@@ -159,11 +177,20 @@ impl Provision {
         Ok(Self {
             base,
             environment,
+            analytics: config.analytics != Some(false),
             databases: config.extension_databases.clone(),
             processor_time,
             tables: Tables::new(config)?,
             open: Default::default(),
         })
+    }
+    /// Name a package that uses the analytics store while it is off. Its code
+    /// starts anyway, because the store may be only a part of its work.
+    pub fn check_analytics(&self, package: &VerifiedPackage) {
+        if !self.analytics && package.mentions("analyticsStore") {
+            let package = &package.name;
+            tracing::warn!("{package} uses analyticsStore, but {ANALYTICS_OFF}");
+        }
     }
     /// One export of a package, with everything that its process gets.
     pub fn entry(

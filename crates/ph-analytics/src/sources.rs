@@ -26,7 +26,8 @@ impl Access<'_> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Request(ctx) => {
-                ensure!(ctx.is_admin()?, Fault::FORBIDDEN);
+                ctx.valid()?;
+                ensure!(ctx.is_server() || ctx.is_admin()?, Fault::FORBIDDEN);
                 Ok(())
             }
             Self::Owner(reactor) => reactor.check_author(),

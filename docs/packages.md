@@ -245,7 +245,7 @@ A processor has [its own table](#write-a-processor). Jobs and functions receive 
 | `readableDocuments` | `filterFor`, and with it `readableFilter`, `applyReadableFilter`, `isDocumentListed` and `defineIndexSubgraph` |
 | `documentPermissionService` | Permissions, protection and operation permissions of documents, by the rules of the `auth` subgraph. As in TypeScript, only with the policy `DOCUMENT_PERMISSIONS`. Other members are not supported |
 | `relationalDb` | [Tables of this package only](#store-tables), which all its subgraphs, processors and plugins share |
-| `analyticsStore` | The analytics store of the host |
+| `analyticsStore` | The [analytics store of the host](operations.md#analytics). Writes need a mutation. Unless the policy is `OPEN`, the caller must be a supreme administrator |
 | `attachments` | The attachment service, if the host has one |
 | `http` | Routes below the prefix of the package |
 | `path` | The `path` option of the package, or an empty string |
@@ -375,7 +375,7 @@ The factory receives this host object:
 | `processorApp` | `switchboard` on a server, `connect` in the browser |
 | `config` | The `config` object of the package options, as a `Map` |
 | `relationalDb` | [Tables of this package](#store-tables) |
-| `analyticsStore` | The analytics store of the host |
+| `analyticsStore` | The [analytics store of the host](operations.md#analytics), for reads and writes with every policy |
 | `attachments` | The attachment service, if the host has one |
 | `http` | Routes of the package, on a server only |
 | `getReadModel` | `document-view` only. Instead of `document-indexer`, call `read.getOutgoingRelationshipEdges` and `read.getIncomingRelationshipEdges`. Give other read models their own table in `relationalDb` |

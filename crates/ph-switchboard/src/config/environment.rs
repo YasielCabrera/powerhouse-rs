@@ -369,6 +369,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     if let Some(enabled) = boolean(read, "INSPECTION_ENABLED")? {
         config.server.inspection = enabled;
     }
+    if let Some(enabled) = boolean(read, "PH_ANALYTICS_ENABLED")? {
+        config.analytics = Some(enabled);
+    }
     match boolean(read, "MCP_ENABLED")? {
         // Tools stay read-only until the configuration allows writes.
         Some(true) => {

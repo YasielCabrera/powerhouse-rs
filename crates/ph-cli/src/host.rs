@@ -136,7 +136,7 @@ fn config(s: &ph_host::Server, manifests: &[PathBuf]) -> Result<ph_switchboard::
     server.attachments.enabled = s.attachments;
     server.workflow_runtime = s.workflows.then_some(true);
     server.ai = s.ai.clone().map(serde_json::from_value).transpose()?;
-    server.analytics = s.analytics;
+    server.analytics = s.analytics.then_some(true);
     server.validate()?;
     Ok(server)
 }

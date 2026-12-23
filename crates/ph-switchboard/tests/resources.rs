@@ -28,7 +28,6 @@ async fn packages_share_analytics_and_chunked_authorized_attachments() -> Result
     cfg.server.port = 0;
     cfg.server.public_url = Some("https://switchboard.test".into());
     cfg.node.packages.push(file);
-    cfg.analytics = true;
     cfg.authorization.audience = Some("resources".into());
     let key = AppKey::generate();
     let address = "0x0000000000000000000000000000000000001234";

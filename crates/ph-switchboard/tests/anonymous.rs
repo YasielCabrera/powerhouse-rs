@@ -47,7 +47,6 @@ async fn server(change: impl FnOnce(&mut Config)) -> Result<Server> {
     config.server.port = 0;
     config.server.drive_nodes = true;
     config.server.inspection_admin = true;
-    config.analytics = true;
     config.workflow_runtime = Some(true);
     config.mcp = Some(Default::default());
     config.authorization.admins = vec![ADMIN.into()];
