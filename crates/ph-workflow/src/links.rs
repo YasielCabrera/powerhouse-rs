@@ -4,6 +4,7 @@
 use crate::{
     Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest,
     engine::Results,
+    erasure::ERASED,
     json,
     redact::{Known, is_marked},
     sealed::{Given, texts, withhold_all},
@@ -412,17 +413,16 @@ impl Engine {
         let text = |name: &str| callback[name].as_str().context("invalid callback");
         // The message can have data of the failed run.
         let failed = &callback["payload"]["body"]["data"]["runId"];
-        if let Some(failed) = failed.as_str()
-            && let Some(failed) = self.find(failed).await?
-        {
-            self.share_documents(&failed, text("run")?).await?;
+        let mut payload = callback["payload"].clone();
+        if let Some(failed) = failed.as_str() {
+            match self.find(failed).await? {
+                Some(failed) => self.share_documents(&failed, text("run")?).await?,
+                // Nobody knows any more of which documents the message is.
+                None => payload["body"]["data"]["message"] = json!(ERASED),
+            }
         }
         let answer = self
-            .answer_waitpoint(
-                text("run")?,
-                text("waitpoint")?,
-                callback["payload"].clone().into(),
-            )
+            .answer_waitpoint(text("run")?, text("waitpoint")?, payload.into())
             .await?;
         tracing::debug!(?answer, "reported a failed workflow call");
         let mut batch = Commit::default();

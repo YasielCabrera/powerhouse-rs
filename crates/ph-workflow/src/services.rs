@@ -1,7 +1,8 @@
 //! What a running step or trigger hook may ask of its host. Native actions
 //! use it directly, and piece code reaches the same methods over the bridge.
 use crate::{
-    Engine, Result, Run, StepRecord, Value, WaitKind, async_trait, digest, json, redact::Known,
+    Engine, Result, Run, StepRecord, Value, WaitKind, async_trait, digest, erasure::ERASED, json,
+    redact::Known,
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::PieceHost;
@@ -14,7 +15,8 @@ use std::{
 pub(crate) const VALUES: &str = "workflow.piece.values";
 const FILES: &str = "workflow.piece.files";
 /// The documents that a run has data of. `null` stands for unknown ones.
-const DOCUMENTS: &str = "workflow.run.documents";
+pub(crate) const DOCUMENTS: &str = "workflow.run.documents";
+pub(crate) const UNKNOWN: &str = "unknown";
 const KEY_LENGTH: usize = 128;
 /// Never resolvable. Calls between workflows stay inside the host.
 pub(crate) const HOST_ORIGIN: &str = "http://reactor.invalid";
@@ -91,6 +93,11 @@ impl Engine {
     /// What is kept next to the record of a run.
     pub(crate) async fn clear_run(&self, run: &str) -> Result<()> {
         self.clear(FILES, &format!("{run}/")).await?;
+        let mut batch = Commit::default();
+        self.remove_links(run, &mut batch).await?;
+        if !batch.changes.is_empty() {
+            self.store.commit(batch).await?;
+        }
         self.forget_values(&format!("{run}/")).await?;
         self.clear(DOCUMENTS, &format!("{run}/")).await
     }
@@ -127,7 +134,7 @@ impl Engine {
         documents: Option<&BTreeSet<String>>,
     ) -> Result<()> {
         let Some(documents) = documents else {
-            batch.put(DOCUMENTS, format!("{run}/unknown"), Value::Null);
+            batch.put(DOCUMENTS, format!("{run}/{UNKNOWN}"), Value::Null);
             return Ok(());
         };
         for id in documents {
@@ -143,6 +150,8 @@ impl Engine {
         if !batch.changes.is_empty() {
             self.store.commit(batch).await?;
         }
+        // A purge deletes the record of the documents with the first run.
+        ensure!(self.contains_run(&from.id).await?, ERASED);
         Ok(())
     }
     /// A value that a step or trigger of this workflow stored.
@@ -443,6 +452,13 @@ impl PieceHost for Services<'_> {
         let mut batch = Commit::default();
         Engine::note_documents(&mut batch, &run.id, Some(&new))?;
         self.engine.store.commit(batch).await?;
+        for document in &new {
+            // The purge can have looked at this run before.
+            ensure!(
+                !self.engine.store.is_purged(document).await?,
+                "document {document} was erased"
+            );
+        }
         self.handed
             .lock()
             .unwrap_or_else(|e| e.into_inner())

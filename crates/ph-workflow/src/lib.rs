@@ -11,6 +11,7 @@ mod documents;
 mod dynamic;
 mod ecma;
 mod engine;
+mod erasure;
 mod events;
 mod graph;
 mod history;

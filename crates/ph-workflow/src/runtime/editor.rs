@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     CORE, Schedule, Step, Workflow,
     blocks::iso,
-    journal::{Job, Test},
+    erasure::{began_with, mentions},
+    journal::{Job, RUNS, Test},
     redact::Known,
 };
 use ph_store::Commit;
@@ -117,6 +118,7 @@ impl Engine {
         step: Option<&str>,
         output: &Value,
         documents: Option<BTreeSet<String>>,
+        test: Option<&Run>,
     ) -> Result<()> {
         ensure!(
             serde_json::to_vec(output)?.len() <= self.limits.output_bytes,
@@ -124,6 +126,12 @@ impl Engine {
         );
         let key = crate::digest(&(id, step))?;
         let mut commit = Commit::default();
+        if let Some(run) = test {
+            // A purge that deletes the test also looks for its sample.
+            let row = self.store.get(RUNS, &run.id).await?;
+            ensure!(row.value.is_some(), "workflow run not found");
+            commit.guard(RUNS, &run.id, row.revision);
+        }
         commit
             .put(
                 SAMPLES,
@@ -134,17 +142,45 @@ impl Engine {
         self.store.commit(commit).await?;
         Ok(())
     }
-    pub(crate) async fn discard_samples(&self, flow: &str, document: &str) -> Result<()> {
-        let trigger = self.sample(flow, None).await?;
-        if trigger.is_some_and(|sample| sample.output["documentId"] == document) {
-            let mut batch = Commit::default();
-            let definition = self.definition(flow);
-            let steps = definition.iter().flat_map(|flow| &flow.definition.steps);
-            for step in [None].into_iter().chain(steps.map(|s| Some(&s.id))) {
-                let key = crate::digest(&(flow, step))?;
-                batch.delete(SAMPLES, &key).delete(OLD_SAMPLES, key);
+    /// Delete the samples that have data of an erased document.
+    pub(crate) async fn discard_samples(&self, document: &str) -> Result<()> {
+        for flow in self.flows() {
+            let trigger = self.sample(&flow.id, None).await?;
+            if trigger.is_some_and(|sample| began_with(&sample.output, document)) {
+                let mut batch = Commit::default();
+                let steps = flow.definition.steps.iter().map(|step| Some(&step.id));
+                for step in [None].into_iter().chain(steps) {
+                    let key = crate::digest(&(&flow.id, step))?;
+                    batch.delete(SAMPLES, &key).delete(OLD_SAMPLES, key);
+                }
+                self.store.commit(batch).await?;
             }
-            self.store.commit(batch).await?;
+        }
+        for namespace in [SAMPLES, OLD_SAMPLES] {
+            let mut after = None;
+            loop {
+                let rows = self.store.scan(namespace, "", after.as_deref(), 64).await?;
+                let last = rows.len() < 64;
+                let mut batch = Commit::default();
+                for row in rows {
+                    let recorded = row.value["documents"].as_array();
+                    let has = match recorded.filter(|_| namespace == SAMPLES) {
+                        Some(documents) => documents.iter().any(|id| id == document),
+                        None => mentions(&row.value, document),
+                    };
+                    if has {
+                        batch.guard(namespace, &row.key, row.revision);
+                        batch.delete(namespace, &row.key);
+                    }
+                    after = Some(row.key);
+                }
+                if !batch.changes.is_empty() {
+                    self.store.commit(batch).await?;
+                }
+                if last {
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -224,8 +260,14 @@ impl Engine {
             let documents = self.documents_of(run).await?;
             // Like the history, a sample is without secrets.
             let output = job.known.value(&s.output);
-            self.save_sample(&run.workflow_id, Some(&s.step_id), &output, documents)
-                .await?;
+            self.save_sample(
+                &run.workflow_id,
+                Some(&s.step_id),
+                &output,
+                documents,
+                Some(run),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -521,7 +563,8 @@ impl RuntimeGraph {
                     json!(true)
                 } else {
                     let sample = Known::default().value(&sample);
-                    e.save_sample(id, None, &sample, Some(documents)).await?;
+                    e.save_sample(id, None, &sample, Some(documents), None)
+                        .await?;
                     sample
                 }
             }

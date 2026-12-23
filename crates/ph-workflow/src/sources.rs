@@ -845,6 +845,15 @@ impl Engine {
             return Ok(vec![]);
         };
         let prefix = batch.prefix();
+        if let Some(parent) = &batch.parent
+            && !self.contains_run(&parent.run_id).await?
+        {
+            // Nobody waits for these runs, and their documents are unknown.
+            source.batch = None;
+            self.put_source(flow, source, lease).await?;
+            self.forget_values(&prefix).await?;
+            return Ok(vec![]);
+        }
         let mut partial = false;
         if batch.sealed {
             // From before a restart.

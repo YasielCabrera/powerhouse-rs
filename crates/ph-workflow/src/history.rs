@@ -167,16 +167,20 @@ pub(crate) struct Listed {
     pub revision: u64,
     /// An earlier version stored this run, and everything is in this row.
     pub complete: bool,
+    /// An earlier version started it, and may not know all of its documents.
+    pub earlier: bool,
 }
 impl Listed {
     pub(crate) fn decode(mut row: Value, revision: u64) -> Result<Self> {
         let complete = is_complete(&row);
+        let earlier = started_earlier(&row);
         let mut run: Run = serde_json::from_value(row["run"].take())?;
         if complete {
             run.note_plain();
         }
         Ok(Self {
             complete,
+            earlier,
             run,
             claim: serde_json::from_value(row["claim"].take())?,
             revision,
@@ -185,6 +189,9 @@ impl Listed {
 }
 fn is_complete(row: &Value) -> bool {
     row.get("frames").is_some()
+}
+fn started_earlier(row: &Value) -> bool {
+    row["earlier"] == true || row["run"]["documentsRecorded"] != true
 }
 /// The fields of a run that can change. The payload never does.
 fn state_of(row: &mut Value) -> Value {
@@ -204,6 +211,7 @@ impl Job {
     ) -> Result<Self> {
         let progressed = progress.as_ref().map_or(0, |entry| entry.revision);
         let complete = is_complete(&row);
+        let earlier = started_earlier(&row);
         let state = state_of(&mut row);
         if !complete {
             let progress = progress.context("the progress of this run is missing")?;
@@ -251,6 +259,7 @@ impl Job {
             // An earlier version stored the values as they were.
             real: complete,
             answered: false,
+            earlier,
             copy: None,
             trigger_kept: false,
         })
@@ -334,6 +343,9 @@ impl Job {
             keeper.put(&mut rows, format!("{id}/known"), &json!(known))?;
         }
         let mut state = json!({"run":progress["run"].take(),"claim":progress["claim"].take()});
+        if self.earlier {
+            state["earlier"] = json!(true);
+        }
         // An earlier version refuses a row without them, so it cannot take the
         // run for one that has no steps.
         for part in ["steps", "waitpoints"] {

@@ -432,6 +432,10 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         let result = self.execute(id, &mut lease, stop).await;
+        if result.is_err() && !self.contains_run(id).await? {
+            // Its last step still stored something after a purge.
+            self.clear_run(id).await?;
+        }
         let release = self.store.release_lease(&lease).await;
         let result = result?;
         release?;

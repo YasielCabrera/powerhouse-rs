@@ -1502,6 +1502,17 @@ A rerun starts from the history, so it cannot repeat what is not there:
 - If the trigger payload had such a value, `rerun` is refused. Start the workflow again. Headers with credentials of a webhook are the exception. They have the value `[redacted]` for the steps too, so such a run can be repeated.
 - If a step that the rerun does not repeat had such a value in its output, the rerun fails at this step.
 
+### Erased documents in workflow runs
+
+When a document is [erased](#an-erasure-that-does-not-finish), the server deletes each run that has data of it, also a run that is not finished:
+
+- Runs in which a step read or changed the document, and runs that got such data from another workflow.
+- Runs whose trigger names the document as `documentId`, `driveId` or `parentId`.
+- Every run of a workflow document that is erased itself.
+- All reruns of these runs.
+
+The samples of tests with data of the document go too. A step that is at work finishes its call, but its result is not stored. If a workflow waits for the answer of a deleted run, it gets an error. The delivery of a deleted run is forgotten as well, so its sender can start a new run with it. A run of an earlier version that did not record its documents is deleted when its data has the ID of the document. Other runs stay. What a piece stored itself and what a step sent to another service also stay.
+
 ### Workflow limits and addresses
 
 `workflowLimits` in the Switchboard settings holds the limits. The TypeScript names set the same values:
@@ -1560,6 +1571,7 @@ So stop the earlier servers soon. A return to the earlier version has the same e
 - A run that waits goes on with the values that are stored. The next change of the run stores them without secrets. If a step needs a value that the earlier version replaced with `[REDACTED]`, it fails. Start such a workflow again.
 - Do not return to an earlier version while runs wait. It would give the mark to their steps as a value.
 - Expressions, texts and programs that look for `[REDACTED]` in a run must look for `[redacted:` now.
+- The first start also deletes the runs with data of documents that were erased before the upgrade.
 - A typed variable in the settings now has the value of its type, for example 5 and not `"5"`. A server with a value that does not fit does not start. The workflow counts as changed, so its parked state ends.
 
 ### Wait for a workflow run
