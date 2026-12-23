@@ -21,6 +21,8 @@ const load = async (options) => {
   return import("data:text/javascript;base64," + text);
 };
 const reference = await load({
+  // TypeScript prints a stack trace for each value that is not a date.
+  drop: ["console"],
   entryPoints: [
     join(
       source,
