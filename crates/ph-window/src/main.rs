@@ -60,6 +60,8 @@ struct Options {
     /// cancelled.
     #[arg(long, requires = "probe")]
     probe_save: Option<PathBuf>,
+    /// Import these .phd or .phdm files.
+    files: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -192,7 +194,7 @@ fn run(args: Options) -> Result<()> {
     }
     node.directory()?;
     let root = dunce::canonicalize(&node.data_dir)?;
-    let Some(mut instance) = Instance::claim(&root)? else {
+    let Some(mut instance) = Instance::claim(&root, args.files)? else {
         return Ok(());
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()

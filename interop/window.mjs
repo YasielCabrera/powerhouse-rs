@@ -7,6 +7,7 @@ import { createServer } from "node:net";
 import { createServer as createSite } from "node:http";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import {
+  copyFileSync,
   mkdtempSync,
   readFileSync,
   writeFileSync,
@@ -249,6 +250,7 @@ async function verifyConnect(renown, settings) {
         "--probe-script",
         file,
         ...(options.save ? ["--probe-save", files] : []),
+        ...(options.open ?? []),
       ],
       { cwd: root, env, onEvent: options.onEvent },
     );
@@ -417,6 +419,89 @@ async function verifyConnect(renown, settings) {
   ]);
   console.log(
     "PASS  Renown sign-in through the system browser that survives a restart, a link in a document, saved exports, and imports in a new profile",
+  );
+  await verifyOpenedFiles(run, files, archives);
+}
+
+// The system starts the app with a document, or sends it to the open window.
+async function verifyOpenedFiles(run, files, [cold, warm]) {
+  const options = { profile: "opened" };
+  await run(
+    "drive",
+    async ({ click, fill, find }) => {
+      await click("button", "Create New Drive");
+      await fill('input[placeholder="Drive name"]', "Opened");
+      await click("button", "Create new drive");
+      await find("button", "Create New Document");
+    },
+    options,
+  );
+  const notes = join(files, "notes.txt");
+  writeFileSync(notes, "Not a document");
+  const last = join(files, "From the system.sprint.phd");
+  copyFileSync(join(files, warm), last);
+  const opened = await run(
+    "open",
+    async ({ click, find, until }, cold, last) => {
+      const { read } = window.ph.reactorClient;
+      const imported = async (count) => {
+        // The label depends on whether the drive already has the document.
+        const button = await until(
+          () =>
+            [...document.querySelectorAll("button")].find((node) =>
+              ["Import", "Rename and import"].includes(node.textContent.trim()),
+            ),
+          "import of document " + count,
+        );
+        await until(() => !button.disabled, "a checked document");
+        button.click();
+        await until(async () => {
+          const { results } = await read.find({ type: "lab/sprint" });
+          return results.length === count;
+        }, count + " documents");
+      };
+      await find("span", cold);
+      await imported(1);
+      // Tell the test to start the second program.
+      await window.phDesktop.openExternal("https://example.org/next");
+      await imported(2);
+      if (!last) return;
+      window.ipc.postMessage(JSON.stringify({ finder: last }));
+      await imported(3);
+    },
+    {
+      ...options,
+      open: [join(files, cold), notes],
+      onEvent: async (event) => {
+        if (!event.opened) return;
+        const second = await promisify(execFile)(
+          bin("ph-window"),
+          [
+            "--connect",
+            site,
+            "--data-dir",
+            join(root, options.profile),
+            "--probe",
+            warm,
+          ],
+          { cwd: files, env, timeout: 60000 },
+        );
+        assert.deepEqual(second, { stdout: "", stderr: "" });
+      },
+    },
+    cold,
+    mac ? last : undefined,
+  );
+  assert.deepEqual(list(opened.events, "document"), [
+    cold,
+    warm,
+    ...(mac ? ["From the system.sprint.phd"] : []),
+  ]);
+  assert.deepEqual(list(opened.events, "message"), [
+    "notes.txt is not a Powerhouse document. Open a .phd or .phdm file",
+  ]);
+  console.log(
+    `PASS  Documents that open at the start, through a second start${mac ? " and through an event of the system" : ""}, and a refused file`,
   );
 }
 

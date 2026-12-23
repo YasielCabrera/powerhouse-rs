@@ -5,16 +5,18 @@
 //! `phDesktop.openExternal`, which opens a web page in the system browser.
 use crate::{
     egui,
-    start::{Instance, Raised},
+    start::{self, Arrival, Instance, Offer, Raised},
     theme,
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use ph_sdk::CancellationToken;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cell::{OnceCell, RefCell},
-    path::PathBuf,
+    collections::VecDeque,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::mpsc,
     time::{Duration, Instant},
@@ -58,10 +60,15 @@ enum Event {
     Failed(String),
     /// Another start asked for this window.
     Raised(Raised),
+    /// The page can take documents now.
+    Ready,
+    /// A document for the page, or why the page does not get it.
+    Document(Result<Document, String>),
 }
 impl Event {
-    fn to_json(&self) -> Value {
-        match self {
+    /// What a test sees of the event.
+    fn to_json(&self) -> Option<Value> {
+        Some(match self {
             Self::Opened(url) => json!({"opened":url}),
             Self::Saved(path) => json!({"saved":path}),
             Self::Cancelled(name) => json!({"cancelled":name}),
@@ -69,7 +76,10 @@ impl Event {
             Self::Raised(Raised { focused, minimized }) => {
                 json!({"raised":{"focused":focused,"minimized":minimized}})
             }
-        }
+            Self::Document(Ok(document)) => json!({"document":document.name}),
+            Self::Document(Err(message)) => json!({"message":message}),
+            Self::Ready => return None,
+        })
     }
 }
 #[derive(Clone)]
@@ -91,13 +101,69 @@ impl Events {
     }
 }
 
-/// The message of `bridge.js`. It is the only one that the host acts on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Document {
+    name: String,
+    /// Milliseconds since 1970. Connect compares it to find a file that the
+    /// person opens two times.
+    modified: u128,
+    parts: Vec<String>,
+}
+impl Document {
+    fn read(path: &Path) -> Result<Self> {
+        start::open::check(path)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bytes = std::fs::read(path).with_context(|| format!("cannot read {name}"))?;
+        let modified = std::fs::metadata(path)?.modified()?;
+        // An empty file has one part too.
+        let mut parts: Vec<_> = bytes.chunks(3 << 20).map(|b| BASE64.encode(b)).collect();
+        if parts.is_empty() {
+            parts.push(String::new());
+        }
+        Ok(Self {
+            name: name.into(),
+            modified: modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            parts,
+        })
+    }
+    fn send(&self, view: &WebView) -> Result<()> {
+        let last = self.parts.len() - 1;
+        for (number, part) in self.parts.iter().enumerate() {
+            let end = if number == last {
+                format!(",{},{}", json!(self.name), self.modified)
+            } else {
+                String::new()
+            };
+            view.evaluate_script(&format!("__phDesktopFile(\"{part}\"{end})"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The messages of `bridge.js`. The host acts on no other one.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Call {
-    token: String,
-    id: String,
-    open: String,
+#[serde(untagged, deny_unknown_fields)]
+enum Call {
+    Open {
+        token: String,
+        id: String,
+        open: String,
+    },
+    Files {
+        token: String,
+        #[serde(rename = "files")]
+        _files: bool,
+    },
+}
+impl Call {
+    fn token(&self) -> &str {
+        match self {
+            Self::Open { token, .. } | Self::Files { token, .. } => token,
+        }
+    }
 }
 fn open_external(address: &str, probe: bool, events: &Events) -> Result<()> {
     let result = external::permit(address).and_then(|url| {
@@ -218,23 +284,33 @@ impl WebWindow {
         #[cfg(target_os = "linux")]
         let options = crate::web::linux_webview(options)?;
         let checking = self.probe.is_some();
+        start::open::watch();
         let (tx, rx) = mpsc::channel();
         eframe::run_native(
             &title,
             options,
             Box::new(move |cc| {
                 let (events, received) = Events::new(cc.egui_ctx.clone());
+                let (offer, offers) = mpsc::channel();
                 if let Some(instance) = instance {
                     let events = events.clone();
-                    instance.show(cc.egui_ctx.clone(), move |raised| {
-                        events.send(Event::Raised(raised));
+                    instance.show(cc.egui_ctx.clone(), move |arrival| match arrival {
+                        Arrival::Files(files) => {
+                            let _ = offer.send(files);
+                            events.wake();
+                        }
+                        Arrival::Raised(raised) => events.send(Event::Raised(raised)),
                     });
                 }
                 Ok(Box::new(Shell {
                     downloads: Rc::new(RefCell::new(Downloads::new(events.clone())?)),
                     events,
                     received,
+                    offers,
                     notice: None,
+                    ready: false,
+                    files: VecDeque::new(),
+                    reading: false,
                     config: self,
                     stop,
                     result: Some(tx),
@@ -270,8 +346,13 @@ struct Shell {
     downloads: Rc<RefCell<Downloads>>,
     events: Events,
     received: mpsc::Receiver<Event>,
+    offers: mpsc::Receiver<Offer>,
     /// A failure that the user has not closed yet.
     notice: Option<String>,
+    /// The page takes documents. Until then they wait here.
+    ready: bool,
+    files: VecDeque<PathBuf>,
+    reading: bool,
     started: Instant,
     reply: Option<(Instant, Value)>,
     #[cfg(target_os = "macos")]
@@ -338,7 +419,7 @@ impl Shell {
                     return;
                 }
                 let call = serde_json::from_str::<Call>(message.body());
-                let Some(call) = call.ok().filter(|call| call.token == token) else {
+                let Some(call) = call.ok().filter(|call| call.token() == token) else {
                     let report = serde_json::from_str::<Value>(message.body());
                     let Some(report) = report.ok().filter(|_| probe) else {
                         return;
@@ -351,16 +432,26 @@ impl Shell {
                         // A minimized window draws no frame that prints events.
                         println!("{}", json!({"minimized":true}));
                     }
+                    #[cfg(target_os = "macos")]
+                    if let Some(path) = report["finder"].as_str()
+                        && let Err(error) = start::open::send(&[path.into()])
+                    {
+                        events.send(Event::Failed(format!("{error:#}")));
+                    }
+                    return;
+                };
+                let Call::Open { id, open, .. } = call else {
+                    events.send(Event::Ready);
                     return;
                 };
                 // Answer now. A window behind the browser gets no new frames.
-                let error = open_external(&call.open, probe, &events)
+                let error = open_external(&open, probe, &events)
                     .err()
                     .map(|e| format!("{e:#}"));
                 if let Some(view) = caller.get().and_then(Weak::upgrade) {
                     let _ = view.evaluate_script(&format!(
                         "__phDesktopReply({},{})",
-                        json!(call.id),
+                        json!(id),
                         json!(error)
                     ));
                 }
@@ -460,20 +551,43 @@ impl Shell {
                 None => download::dialog(name, frame),
             });
         while let Ok(event) = self.received.try_recv() {
-            if self.config.probe.is_some() {
-                let report = event.to_json();
+            if self.config.probe.is_some()
+                && let Some(report) = event.to_json()
+            {
                 println!("{report}");
                 child.view.evaluate_script(&format!(
                     "dispatchEvent(new CustomEvent('ph-probe',{{detail:{report}}}))"
                 ))?;
             }
-            if let Event::Failed(message) = event {
+            match &event {
+                Event::Ready => self.ready = true,
+                Event::Document(document) => {
+                    self.reading = false;
+                    if let Ok(document) = document {
+                        document.send(&child.view)?;
+                    }
+                }
+                _ => {}
+            }
+            if let Event::Failed(message) | Event::Document(Err(message)) = event {
                 eprintln!("{message}");
                 // The message can have the name of a document.
                 tracing::warn!("the window shows a message about a page or a file");
                 self.notice = Some(message);
                 ctx.request_repaint();
             }
+        }
+        if self.ready
+            && !self.reading
+            && let Some(path) = self.files.pop_front()
+        {
+            // One at a time, because each of them can have 64 MiB.
+            self.reading = true;
+            let events = self.events.clone();
+            std::thread::spawn(move || {
+                let document = Document::read(&path).map_err(|e| format!("{e:#}"));
+                events.send(Event::Document(document));
+            });
         }
         let Some(probe) = &self.config.probe else {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -527,6 +641,14 @@ impl Shell {
     }
 }
 impl eframe::App for Shell {
+    /// This also runs for a window that shows no frames.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // A window that closes leaves each offer to the program that made it.
+        if self.result.is_some() && !ctx.input(|i| i.viewport().close_requested()) {
+            self.files
+                .extend(self.offers.try_iter().flat_map(Offer::take));
+        }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if self.result.is_some() {
             let result = match self.tick(ui, frame) {

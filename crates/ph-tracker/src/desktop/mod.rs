@@ -53,6 +53,8 @@ pub struct Options {
     exercise: bool,
     #[arg(long, hide = true, requires = "capture", conflicts_with = "exercise")]
     reconnect: bool,
+    /// Import these .phd or .phdm files.
+    files: Vec<PathBuf>,
 }
 impl Options {
     /// A captured window is a test, so it opens no dialog.
@@ -154,7 +156,8 @@ pub fn run(opts: Options) -> Result<()> {
     let app = Desktop::new(cfg)
         .model(model()?)?
         .title(title)
-        .window_size(opts.width.into(), opts.height.into());
+        .window_size(opts.width.into(), opts.height.into())
+        .open(opts.files.iter().cloned());
     let (tx, rx) = mpsc::channel();
     let capture = opts.capture.clone();
     let testing = capture.is_some();

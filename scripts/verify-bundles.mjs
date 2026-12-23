@@ -8,6 +8,7 @@ import {
   writeFileSync,
   appendFileSync,
   mkdirSync,
+  readdirSync,
   rmSync,
   statSync,
   copyFileSync,
@@ -117,6 +118,49 @@ try {
   invoke(process.execPath, ["interop/tracker.mjs", tracker], {
     stdio: "inherit",
   });
+  // Read the declaration of the installer. Do not start this app, because the
+  // system could then use it for the documents of this computer.
+  const kinds = join(root, "files.json");
+  writeFileSync(
+    kinds,
+    JSON.stringify([{ ext: ["phd", "phdm"], name: "Field Note" }]),
+  );
+  const associated = bundle(
+    "crates/ph-tracker",
+    "associated",
+    "tracker",
+    "--identifier",
+    "org.example.associated",
+    "--file-associations",
+    kinds,
+  );
+  const mime = "application/vnd.powerhouse.document+zip";
+  if (debian) {
+    const usr = join(associated, "../..");
+    const [entry] = readdirSync(join(usr, "share/applications"));
+    const desktop = readFileSync(join(usr, "share/applications", entry));
+    assert.match(String(desktop), /^Exec=.*%F$/m);
+    assert(String(desktop).includes("MimeType=" + mime));
+    const types = join(usr, "share/mime/packages/org.example.associated.xml");
+    assert.match(readFileSync(types, "utf8"), /pattern="\*\.phdm"/);
+  } else {
+    const types = invoke("/usr/bin/plutil", [
+      "-extract",
+      "CFBundleDocumentTypes",
+      "json",
+      "-o",
+      "-",
+      join(associated, "../../Info.plist"),
+    ]);
+    assert.deepEqual(JSON.parse(types), [
+      {
+        CFBundleTypeExtensions: ["phd", "phdm"],
+        CFBundleTypeName: "Field Note",
+        CFBundleTypeRole: "Editor",
+      },
+    ]);
+  }
+  console.log("PASS  File associations in the installer");
   const project = join(root, "source");
   mkdirSync(project);
   copyFileSync("interop/sprint.ts", join(project, "sprint.ts"));

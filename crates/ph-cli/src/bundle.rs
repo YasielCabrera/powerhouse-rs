@@ -1,9 +1,11 @@
 //! Package a native application through cargo-packager. Cargo selects the
 //! executable. The application embeds the exact receipts for local resources.
 use anyhow::{Context, Result, bail, ensure};
+use ph_host::window::FileAssociation;
 use ph_packages::archive::{Application, pack};
 use serde::Deserialize;
 use serde_json::{Value, json};
+mod files;
 mod tauri;
 use crate::notices::{self, Notices, THIRD_PARTY};
 use std::{
@@ -33,6 +35,10 @@ pub struct Options {
     /// Window title and dimensions, in app.json window format.
     #[arg(long, requires = "connect")]
     pub window: Option<PathBuf>,
+    /// The documents that the installed app opens, in app.json fileAssociations
+    /// format. Replaces fileAssociations in Cargo.toml.
+    #[arg(long, value_name = "FILE")]
+    pub file_associations: Option<PathBuf>,
 }
 #[derive(Clone, clap::Args)]
 pub struct Platform {
@@ -87,6 +93,8 @@ struct Desktop {
     packages: Vec<PathBuf>,
     #[serde(default)]
     deb_dependencies: Vec<String>,
+    #[serde(default)]
+    file_associations: Vec<FileAssociation>,
 }
 impl Desktop {
     fn features(&self) -> Vec<String> {
@@ -357,6 +365,11 @@ impl Options {
             "use --services for server packages and the Node runtime. Browser packages are part of the site"
         );
         let format = target(self.format.as_deref())?;
+        if let Some(path) = &self.file_associations {
+            settings.file_associations = serde_json::from_slice(&fs::read(path)?)
+                .context("expected a list of file associations")?;
+        }
+        files::check(&settings.file_associations, format)?;
         let output = self
             .output
             .clone()
@@ -474,6 +487,12 @@ impl Options {
                 config["authors"] = json!([app.product_name]);
             }
         }
+        files::declare(
+            &settings.file_associations,
+            &app.identifier,
+            &work,
+            &mut config,
+        )?;
         package(&self.packager, &work, &config)?;
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(&dest)? {

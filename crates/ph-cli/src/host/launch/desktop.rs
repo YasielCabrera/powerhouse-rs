@@ -1,7 +1,7 @@
 //! Native desktop verbs share host resolution, package approval, the
 //! service lifetime and installer tooling with the headless commands.
 use super::*;
-use ph_host::window::{Application, Window};
+use ph_host::window::{Application, FileAssociation, TAURI, Window};
 use ph_sdk::CancellationToken;
 use std::{process::Stdio, time::Duration};
 use tokio::process::Command;
@@ -11,6 +11,7 @@ struct Metadata {
     identifier: Option<String>,
     icon: Option<PathBuf>,
     window: Window,
+    files: Vec<FileAssociation>,
 }
 impl Metadata {
     fn read(root: &Path, export: &Export, path: Option<&Path>, tauri: bool) -> Result<Self> {
@@ -21,12 +22,8 @@ impl Metadata {
         );
         let runner = &export.host.runner["shell"];
         ensure!(
-            tauri
-                || runner["tray"] != true
-                    && runner["fileAssociations"]
-                        .as_array()
-                        .is_none_or(Vec::is_empty),
-            "this window host does not support tray icons or file associations"
+            tauri || runner["tray"] != true,
+            "this window host has no tray icon. {TAURI} for an app with a tray"
         );
         let profile = &export.host.profile;
         let mut out = Self {
@@ -34,6 +31,7 @@ impl Metadata {
             identifier: profile["appId"].as_str().map(String::from),
             icon: None,
             window: Window::default(),
+            files: vec![],
         };
         let default_path = root.join("hosts").join(key).join("app.json");
         if let Some(path) =
@@ -43,6 +41,7 @@ impl Metadata {
                 serde_json::from_slice(&fs::read(path).context("read desktop app.json")?)?;
             if !tauri {
                 settings.validate()?;
+                out.files = settings.associations()?;
             }
             let directory = dunce::canonicalize(path)?
                 .parent()
@@ -55,6 +54,21 @@ impl Metadata {
             out.name = Some(settings.product_name);
             out.identifier = Some(settings.identifier);
             out.window = settings.window.unwrap_or_default();
+        }
+        // The profile of a host names the extensions alone, with a dot.
+        if !tauri
+            && out.files.is_empty()
+            && let Some(names) = runner["fileAssociations"].as_array()
+            && !names.is_empty()
+        {
+            let ext = names.iter().filter_map(Value::as_str);
+            out.files = vec![FileAssociation {
+                ext: ext.map(|e| e.trim_start_matches('.').into()).collect(),
+                name: "Powerhouse Document".into(),
+                description: None,
+                mime_type: None,
+            }];
+            FileAssociation::validate(&out.files)?;
         }
         if let Some(overlay) = runner["window"].as_object() {
             let mut current = serde_json::to_value(&out.window)?;
@@ -321,12 +335,15 @@ impl Build {
             &[]
         };
         let project = sdk.join("crates/ph-window");
+        let files = work.path().join("files.json");
+        save(&files, &serde_json::to_value(&meta.files)?)?;
         let installer = crate::bundle::Options {
             project,
             platform,
             connect: Some(site),
             window: Some(window),
             services,
+            file_associations: Some(files),
         };
         let mut result =
             installer.build_with_shell(packages, options.shared.no_examples, shell.as_ref())?;

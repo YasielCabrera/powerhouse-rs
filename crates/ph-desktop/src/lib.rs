@@ -32,6 +32,7 @@ use anyhow::{Context, Result};
 pub use editor::{Editor, EditorContext};
 pub use ph_runtime::{self as runtime, Config};
 pub use session::{Commands, ModelInfo, Session, Update};
+use start::{Arrival, Instance};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 pub use workspace::{Command, Workspace};
 
@@ -50,6 +51,7 @@ pub struct Desktop {
     smoke_sharing: bool,
     smoke_export: Option<PathBuf>,
     initial_size: [f32; 2],
+    files: Vec<PathBuf>,
 }
 impl Desktop {
     pub fn new(config: Config) -> Self {
@@ -64,6 +66,7 @@ impl Desktop {
             smoke_sharing: false,
             smoke_export: None,
             initial_size: [1200., 780.],
+            files: vec![],
         }
         .editor(editor::SprintEditor::default)
         .editor(editor::LedgerEditor::default)
@@ -75,6 +78,12 @@ impl Desktop {
     }
     pub fn window_size(mut self, width: f32, height: f32) -> Self {
         self.initial_size = [width, height];
+        self
+    }
+    /// Import these documents when the window is ready. The system starts an
+    /// app with them for its file associations.
+    pub fn open(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.files.extend(files);
         self
     }
     pub fn demo(mut self, enabled: bool) -> Self {
@@ -156,14 +165,16 @@ impl Desktop {
         create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
     ) -> Result<()> {
         let config = &self.runtime.config;
-        let mut instance = None;
-        if !config.memory {
+        let mut instance = if config.memory {
+            Instance::alone(self.files)
+        } else {
             config.directory()?;
-            instance = start::Instance::claim(&config.data_dir)?;
-            if instance.is_none() {
-                return Ok(());
+            match Instance::claim(&config.data_dir, self.files)? {
+                Some(instance) => instance,
+                None => return Ok(()),
             }
-        }
+        };
+        start::open::watch();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
@@ -212,17 +223,20 @@ impl Desktop {
             native,
             Box::new(|cc| {
                 theme::configure(&cc.egui_ctx);
-                if let Some(instance) = &instance {
-                    instance.show(cc.egui_ctx.clone(), |_| {});
-                }
                 let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));
+                let commands = session.commands.clone();
+                instance.show(cc.egui_ctx.clone(), move |arrival| {
+                    if let Arrival::Files(offer) = arrival {
+                        for path in offer.take() {
+                            commands.send(Command::Import(path));
+                        }
+                    }
+                });
                 create(cc, session).map_err(Into::into)
             }),
         );
-        if let Some(instance) = &mut instance {
-            instance.close();
-        }
+        instance.close();
         if let Some((task, commands)) = actor {
             commands.send(Command::Close);
             rt.block_on(task)??;

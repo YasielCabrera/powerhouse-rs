@@ -20,7 +20,11 @@ fn run() -> anyhow::Result<()> {
         config, "Notes", std::env::var_os("PH_USER_DATA_DIR").map(Into::into),
         option_env!("PH_DESKTOP_BUNDLE"),
     )?;
-    let mut desktop = Desktop::new(config).title(title).embedded(|_| {
+    let mut desktop = Desktop::new(config)
+        .title(title)
+        // The system starts the app with the documents that a person opens.
+        .open(std::env::args_os().skip(1).map(Into::into))
+        .embedded(|_| {
         let services = switchboard::Builder::new(Default::default());
         Ok(processors::install(subgraphs::install(services)))
     });

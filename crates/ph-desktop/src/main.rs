@@ -54,6 +54,8 @@ struct Options {
     width: u16,
     #[arg(long, default_value_t = 780)]
     height: u16,
+    /// Import these .phd or .phdm files.
+    files: Vec<PathBuf>,
 }
 fn main() -> ExitCode {
     start::console();
@@ -100,6 +102,7 @@ fn run(args: Options) -> Result<()> {
     let mut app = Desktop::new(config)
         .title(title)
         .demo(args.demo)
+        .open(args.files)
         .window_size(args.width.into(), args.height.into());
     #[cfg(feature = "embedded")]
     if args.embedded || services.is_some() {
