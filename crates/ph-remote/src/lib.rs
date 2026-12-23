@@ -8,14 +8,18 @@ pub use ph_sync_graphql::{DriveInfo, Graphql};
 pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 mod catalog;
 mod commands;
 mod handle;
+mod link;
 mod placements;
 mod prediction;
 pub use commands::{UpgradeOptions, Writer};
 pub use handle::WriteHandle;
+pub use link::Link;
+use link::Wire;
 pub use ph_history::Creation;
 pub use ph_signing::Identity;
 pub use placements::Drive;
@@ -174,17 +178,26 @@ fn paging(cursor: &str, limit: u32) -> Result<Value> {
 }
 
 #[derive(Clone)]
-pub struct Client(Graphql);
+pub struct Client(Wire);
 impl Client {
     pub async fn from_drive_link(url: &str) -> Result<(Self, DriveInfo)> {
         let (peer, info) = Graphql::new(url)?.discover_drive().await?;
         Ok((peer.for_drive(&info.id)?.into(), info))
     }
     pub fn new(url: &str) -> Result<Self> {
-        Ok(Self(Graphql::new(url)?))
+        Ok(Graphql::new(url)?.into())
     }
-    pub fn transport(&self) -> &Graphql {
-        &self.0
+    /// A client whose requests the caller carries itself.
+    pub fn over(link: impl Link + 'static) -> Self {
+        Self(Wire::Link(Arc::new(link)))
+    }
+    /// The connection to the server, unless the client was made with
+    /// [`Self::over`].
+    pub fn transport(&self) -> Option<&Graphql> {
+        match &self.0 {
+            Wire::Http(http) => Some(http),
+            Wire::Link(_) => None,
+        }
     }
     pub fn for_drive(&self, drive: &str) -> Result<Self> {
         Ok(Self(self.0.for_drive(drive)?))
@@ -302,6 +315,6 @@ impl Client {
 }
 impl From<Graphql> for Client {
     fn from(peer: Graphql) -> Self {
-        Self(peer)
+        Self(Wire::Http(peer))
     }
 }

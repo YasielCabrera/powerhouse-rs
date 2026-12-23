@@ -3,13 +3,16 @@
 //! move between users or grant authority of their own.
 mod backend;
 mod client;
+mod dispatch;
+mod drives;
 mod fan;
+mod table;
 pub use anyhow::Result;
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 pub use backend::{Backend, Endpoint, Facts, Requirements};
+pub use drives::Drive;
 pub use fan::{Cursor, Mode, Page, decode_cursor, encode_cursor};
-use futures::{StreamExt, stream};
-use lru::LruCache;
+pub use ph_remote::{self as remote, Identity as Signer, Propagation, Relationship};
 pub use ph_sdk::{Action, DocumentKey, Filter, OperationFilter, Plan};
 pub use ph_sync_graphql::{Changes, Graphql};
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
+use table::Table;
 use tokio::sync::broadcast;
 
 #[derive(Clone)]
@@ -41,10 +45,14 @@ impl Request {
 }
 
 /// An endpoint may return this only *before* a resolver starts.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Default, thiserror::Error)]
 #[error("wrong-backend: operation not executed")]
 pub struct Refused {
+    /// The name of the backend that holds the document. A name that the router
+    /// does not know changes nothing.
     pub owner_hint: Option<String>,
+    /// The document that was refused, when a request names more than one.
+    pub document: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +68,8 @@ pub enum Error {
     MisrouteUnresolved(String),
     #[error("document unavailable")]
     Unavailable,
+    #[error("backend {backend} has no document model for {types:?}")]
+    ModelUnavailable { backend: String, types: Vec<String> },
     #[error("a batch cannot span Reactors")]
     CrossBackendBatch,
     #[error("a relationship cannot span Reactors")]
@@ -88,6 +98,12 @@ pub struct Options {
     pub document_capacity: usize,
     pub job_capacity: usize,
     pub subscription_capacity: usize,
+    /// How long the router uses a backend that it found while an earlier one
+    /// in the list gave no answer or did not have the document.
+    pub provisional_route: Duration,
+    /// The first delay before a watch follows a failed backend again. It
+    /// doubles up to 30 seconds.
+    pub watch_retry: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -103,6 +119,8 @@ impl Default for Options {
             document_capacity: 10_000,
             job_capacity: 2000,
             subscription_capacity: 2048,
+            provisional_route: Duration::from_secs(30),
+            watch_retry: Duration::from_millis(500),
         }
     }
 }
@@ -117,17 +135,14 @@ pub struct Change {
     pub key: String,
     pub reason: String,
 }
-struct Table {
-    collections: BTreeMap<String, Route>,
-    documents: LruCache<String, String>,
-    jobs: LruCache<String, String>,
-}
 #[derive(Clone)]
 pub struct Router {
     backends: Arc<Vec<Backend>>,
     options: Arc<Options>,
     table: Arc<Mutex<Table>>,
     changes: broadcast::Sender<Change>,
+    /// Signs and predicts the edits of the operations that build them here.
+    writer: ph_remote::Writer,
 }
 
 /// JavaScript's charCodeAt walks UTF-16 units, including surrogate pairs.
@@ -173,22 +188,30 @@ impl Router {
             }
         }
         cap(options.subscription_capacity)?;
-        let mut table = Table {
-            jobs: LruCache::new(cap(options.job_capacity)?),
-            documents: LruCache::new(cap(options.document_capacity)?),
-            collections: Default::default(),
-        };
-        for (k, b) in &options.documents {
-            table
-                .documents
-                .put(DocumentKey::main(k).storage_key(), b.clone());
-        }
+        let table = Table::new(&options)?;
         Ok(Self {
             backends: Arc::new(backends),
             options: Arc::new(options),
             table: Arc::new(Mutex::new(table)),
             changes: broadcast::channel(256).0,
+            writer: ph_remote::Client::over(dispatch::Nowhere).writer(),
         })
+    }
+    /// Sign the edits of this router with the key of the caller. Without it, a
+    /// server receives actions that have only the signatures of the caller.
+    pub fn signed_by(mut self, signer: Signer) -> Self {
+        self.writer = self.writer.signed_by(signer);
+        self
+    }
+    /// The models that a signed write with more than one action needs.
+    pub fn with_models(mut self, models: ph_sdk::Registry) -> Self {
+        self.writer = self.writer.with_models(models);
+        self
+    }
+    /// How long a write that waits for its job waits. 30 seconds by default.
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.writer = self.writer.timeout(timeout);
+        self
     }
     fn table(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
@@ -216,11 +239,27 @@ impl Router {
             .unwrap_or(&self.backends[0])
     }
     pub fn snapshot(&self) -> Value {
+        let configured = self.options.collections.keys().filter_map(|key| {
+            let known = key.starts_with("drive.").then(|| key.clone());
+            known.or_else(|| collection(&DocumentKey::main(key)).ok())
+        });
+        let keys: BTreeSet<_> = self
+            .table()
+            .collections()
+            .into_iter()
+            .chain(configured)
+            .collect();
+        let routes = keys.into_iter().filter_map(|key| {
+            let drive = key.rsplit_once('.')?.1;
+            let route = self.known(&key, drive, &BTreeSet::new())?;
+            Some(json!({"collectionId":key,"backend":route.backend,"source":route.source,"configured":route.configured}))
+        });
+        let routes: Vec<_> = routes.collect();
         let table = self.table();
         json!({"backends":self.backends.iter().map(|b|&b.name).collect::<Vec<_>>(),
             "health":self.backends.iter().map(|b|json!({"backend":b.name,"health":if b.available(){"up"}else{"down"}})).collect::<Vec<_>>(),
-            "collections":table.collections.iter().map(|(k,v)|json!({"collectionId":k,"backend":v.backend,"source":v.source,"configured":v.configured})).collect::<Vec<_>>(),
-            "documents":table.documents.iter().map(|(k,v)|json!({"identifier":k,"backend":v})).collect::<Vec<_>>(),
+            "collections":routes,
+            "documents":table.documents().map(|(k,v)|json!({"identifier":k,"backend":v})).collect::<Vec<_>>(),
             "jobs":table.jobs.iter().map(|(k,v)|json!({"jobId":k,"backend":v})).collect::<Vec<_>>()})
     }
     fn required(&self, key: &str, drive: &str) -> &Requirements {
@@ -230,234 +269,93 @@ impl Router {
             .or_else(|| self.options.requirements.get(drive))
             .unwrap_or(&self.options.default_requirements)
     }
+    /// Send this drive to this backend, whatever the options say. A refusal of
+    /// the backend still corrects the route. When the drive has requirements,
+    /// the facts must be known. Call [`Self::refresh_facts`] first.
     pub fn set_placement(&self, drive: &DocumentKey, backend: &str) -> Result<()> {
         let key = collection(drive)?;
         let b = self.backend(backend)?;
-        if let Some(reason) = b.facts.missing(self.required(&key, &drive.document_id)) {
+        if let Some(reason) = b.missing(self.required(&key, &drive.document_id)) {
             return Err(Error::NoEligible {
                 collection: key,
                 reasons: vec![reason],
             }
             .into());
         }
-        self.table().collections.insert(
-            key.clone(),
-            Route {
-                backend: b.name.clone(),
-                source: "override".into(),
-                configured: Some(b.name.clone()),
-            },
-        );
-        self.remember(drive, b);
+        self.table().place(&key, Some(&b.name), &self.options);
         self.notify(&key, "placement");
         Ok(())
     }
+    /// Take back [`Self::set_placement`].
+    pub fn clear_placement(&self, drive: &DocumentKey) -> Result<()> {
+        let key = collection(drive)?;
+        self.table().place(&key, None, &self.options);
+        self.notify(&key, "placement");
+        Ok(())
+    }
+    /// Forget where this document and its collection are, with a placement
+    /// that [`Self::set_placement`] made.
     pub fn forget(&self, k: &DocumentKey) {
         let mut t = self.table();
-        t.documents.pop(&k.storage_key());
+        t.forget_document(&k.storage_key());
         if let Ok(key) = collection(k) {
-            t.collections.remove(&key);
+            t.forget_collection(&key);
         }
         drop(t);
         self.notify(&k.document_id, "forgotten");
     }
+    /// The backend that gets this drive when nobody is asked whether it has it.
     pub fn place(&self, drive: &DocumentKey) -> Result<&Backend> {
-        let id = &drive.document_id;
-        let k = collection(drive)?;
-        if let Some(cached) = self.table().collections.get(&k) {
-            return self.backend(&cached.backend);
+        self.place_without(drive, &BTreeSet::new())
+    }
+    fn place_without(&self, drive: &DocumentKey, excluded: &BTreeSet<String>) -> Result<&Backend> {
+        let key = collection(drive)?;
+        if let Some(route) = self.known(&key, &drive.document_id, excluded) {
+            return self.backend(&route.backend);
         }
-        let req = self.required(&k, id);
-        let pinned = self
-            .options
-            .collections
-            .get(&k)
-            .or_else(|| self.options.collections.get(id));
+        let required = self.required(&key, &drive.document_id);
         let mut reasons = vec![];
         let mut choices = vec![];
         for b in self.backends.iter() {
-            if let Some(reason) = b.facts.missing(req) {
-                reasons.push(format!("{} {reason}", b.name));
-            } else {
-                choices.push(b)
+            match b.missing(required) {
+                _ if excluded.contains(&b.name) => reasons.push(format!("{} refused", b.name)),
+                Some(reason) => reasons.push(format!("{} {reason}", b.name)),
+                None => choices.push(b),
             }
         }
         if choices.is_empty() {
             return Err(Error::NoEligible {
-                collection: k,
+                collection: key,
                 reasons,
             }
             .into());
         }
-        let target = if let Some(name) = pinned.or(self.options.default_backend.as_ref())
-            && let Some(eligible) = choices.iter().find(|b| &b.name == name)
-        {
-            *eligible
-        } else {
-            choices[bucket(&k, choices.len())?]
-        };
-        self.table().collections.insert(
-            k.clone(),
-            Route {
-                backend: target.name.clone(),
-                source: if pinned == Some(&target.name) {
-                    "override"
-                } else {
-                    "placed"
-                }
-                .into(),
-                configured: pinned.cloned(),
-            },
-        );
-        self.notify(&k, "placement");
-        Ok(target)
-    }
-    fn remember(&self, key: &DocumentKey, b: &Backend) {
-        let previous = self
-            .table()
-            .documents
-            .put(key.storage_key(), b.name.clone());
-        if previous.as_ref() != Some(&b.name) {
-            self.notify(
-                &key.document_id,
-                if previous.is_some() {
-                    "corrected"
-                } else {
-                    "learned"
-                },
-            )
+        let default = self.options.default_backend.as_ref();
+        match choices.iter().find(|b| Some(&b.name) == default) {
+            Some(chosen) => Ok(chosen),
+            None => Ok(choices[bucket(&key, choices.len())?]),
         }
     }
-    fn cached(&self, key: &DocumentKey) -> Option<&Backend> {
-        let name = self.table().documents.get(&key.storage_key()).cloned()?;
-        self.backend(&name).ok()
+    /// The route that a refusal, an operator or an answer decided.
+    fn known(&self, key: &str, drive: &str, excluded: &BTreeSet<String>) -> Option<Route> {
+        let configured = self.options.collections.get(key);
+        let configured = configured.or_else(|| self.options.collections.get(drive));
+        let route = self.table().known(key, configured, excluded)?;
+        Some(Route {
+            configured: route.configured.or_else(|| configured.cloned()),
+            ..route
+        })
     }
-    async fn probes(
-        &self,
-        key: &DocumentKey,
-        exclude: &BTreeSet<String>,
-    ) -> Result<Option<&Backend>> {
-        let request = Request::new(
-            "documentServed",
-            "query Probe($id:String!,$view:ViewFilterInput){documentServed(idOrSlug:$id,view:$view)}",
-            json!({"id":key.document_id,"view":{"branch":key.branch}}),
-        );
-        let results = stream::iter(self.backends.iter().filter(|b| !exclude.contains(&b.name)))
-            .map(|b| {
-                let op = &request;
-                async move {
-                    let result = tokio::time::timeout(self.options.probe_timeout, b.execute(op))
-                        .await
-                        .context("probe timeout")
-                        .and_then(|r| r);
-                    (b, result)
-                }
-            })
-            .buffered(self.backends.len())
-            .collect::<Vec<_>>()
-            .await;
-        let mut failed = vec![];
-        for (b, v) in results {
-            match v {
-                Ok(Value::Bool(true)) => {
-                    self.remember(key, b);
-                    return Ok(Some(b));
-                }
-                Ok(Value::Bool(false)) => {}
-                other => failed.push(Failure {
-                    backend: b.name.clone(),
-                    reason: other
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "bad probe result".into()),
-                }),
+    /// Ask every backend again what it can do.
+    pub async fn refresh_facts(&self) {
+        let asked = self.backends.iter().map(|b| async move {
+            let answer = b.within(self.options.probe_timeout, b.refresh_facts());
+            (b, answer.await)
+        });
+        for (b, answer) in futures::future::join_all(asked).await {
+            if answer.is_err() {
+                self.notify(&b.name, "facts unavailable");
             }
         }
-        if !failed.is_empty() {
-            return Err(Error::Partial(failed).into());
-        }
-        Ok(None)
-    }
-    pub async fn has(&self, key: &DocumentKey) -> Result<bool> {
-        key.validate()?;
-        Ok(self.probes(key, &BTreeSet::new()).await?.is_some())
-    }
-    pub async fn locate(&self, key: &DocumentKey) -> Result<&Backend> {
-        key.validate()?;
-        if let Some(b) = self.cached(key) {
-            return Ok(b);
-        }
-        self.probes(key, &BTreeSet::new())
-            .await?
-            .context(Error::Unavailable)
-    }
-    /// A mutation is attempted again only on an explicit pre-execution
-    /// refusal. A timeout, transport error or GraphQL error is propagated.
-    pub async fn dispatch(
-        &self,
-        key: &DocumentKey,
-        drive: Option<&DocumentKey>,
-        mut request: Request,
-    ) -> Result<Value> {
-        key.validate()?;
-        let initial = if let Some(d) = drive {
-            request.drive = Some(d.document_id.clone());
-            self.place(d)?
-        } else {
-            self.locate(key).await?
-        };
-        let mut target = initial;
-        let mut rejected = BTreeSet::new();
-        for attempt in 0..self.options.attempts {
-            let result = target.execute(&request).await;
-            let refusal = match result {
-                Ok(value) => {
-                    self.remember(key, target);
-                    if let Some(drive) = drive {
-                        self.remember(drive, target);
-                        if !rejected.is_empty() {
-                            let k = collection(drive)?;
-                            self.table().collections.insert(
-                                k.clone(),
-                                Route {
-                                    backend: target.name.clone(),
-                                    source: "corrected".into(),
-                                    configured: Some(initial.name.clone()),
-                                },
-                            );
-                            self.notify(&k, "corrected");
-                        }
-                    }
-                    return Ok(value);
-                }
-                Err(e) => match e.downcast::<Refused>() {
-                    Ok(r) => r,
-                    Err(e) => return Err(e),
-                },
-            };
-            rejected.insert(target.name.clone());
-            if attempt + 1 == self.options.attempts {
-                break;
-            }
-            target = if let Some(hint) = refusal.owner_hint.filter(|name| !rejected.contains(name))
-            {
-                self.backend(&hint)?
-            } else if let Some(b) = self.probes(drive.unwrap_or(key), &rejected).await? {
-                b
-            } else {
-                break;
-            };
-            if let Some(d) = drive
-                && let Some(reason) = target
-                    .facts
-                    .missing(self.required(&collection(d)?, &d.document_id))
-            {
-                bail!(Error::NoEligible {
-                    collection: collection(d)?,
-                    reasons: vec![reason]
-                })
-            }
-        }
-        Err(Error::MisrouteUnresolved(key.document_id.clone()).into())
     }
 }

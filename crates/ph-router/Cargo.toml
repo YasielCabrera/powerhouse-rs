@@ -12,6 +12,7 @@ async-stream.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 ph-api = { path = "../ph-api" }
+ph-remote = { path = "../ph-remote" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
 ph-wire = { path = "../ph-wire" }
@@ -26,3 +27,4 @@ ph-examples={path="../ph-examples"}
 ph-identity={path="../ph-identity"}
 reqwest.workspace=true
 axum.workspace=true
+ph-sync={path="../ph-sync"}

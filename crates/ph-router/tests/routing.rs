@@ -189,8 +189,11 @@ async fn decline_spanning_writes_before_admission() -> Result<()> {
 struct Timeout(Arc<AtomicUsize>);
 #[async_trait]
 impl Endpoint for Timeout {
-    async fn call(&self, _: &Request) -> Result<Value> {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    async fn call(&self, request: &Request) -> Result<Value> {
+        // The router may ask who has the document. Only a write may not repeat.
+        if request.field == "execute" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
         anyhow::bail!("timeout after submission")
     }
 }

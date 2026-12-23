@@ -42,6 +42,20 @@ pub struct Refused {
     text: String,
 }
 
+/// Whether the server gave no usable answer: the network failed, the time ran
+/// out, or the status is 500 or more. A write can still have happened.
+pub fn is_outage(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if cause.is::<reqwest::Error>() {
+            return true;
+        }
+        cause
+            .downcast_ref::<Refused>()
+            .is_some_and(|refused| refused.status >= 500)
+    })
+}
+
 /// Whether the body of an answer tells more than its status. A server refuses
 /// an invalid request with 400 and a wrong backend with 421.
 fn explained(status: http::StatusCode) -> bool {

@@ -59,6 +59,7 @@ ph-sprint-example={path="../ph-sprint-example"}
 ph-signing={path="../ph-signing"}
 ph-drive={path="../ph-drive"}
 ph-processors={path="../ph-processors"}
+ph-router={path="../ph-router"}
 ph-store-sqlite={path="../ph-store-sqlite"}
 opentelemetry-proto={version="0.33.1",default-features=false,features=["gen-tonic-messages","metrics","trace"]}
 prost="0.14"

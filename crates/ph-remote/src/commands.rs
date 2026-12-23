@@ -64,6 +64,16 @@ impl Writer {
     pub fn client(&self) -> &Client {
         &self.client
     }
+    /// The same signer, models and order of undo, for another connection.
+    pub fn on(&self, client: Client) -> Self {
+        Self {
+            client,
+            ..self.clone()
+        }
+    }
+    pub fn is_signed(&self) -> bool {
+        self.signer.is_some()
+    }
 
     /// A server can supply policy and protocols, never an executable model.
     pub async fn new_document(
