@@ -177,11 +177,11 @@ impl Subgraph for Inspector {
             "documentModels" => return Ok(report::models(ctx.models())),
             "loadsModelsOnDemand" => return Ok(json!(false)),
             "drives" => {
-                return report::drives(
-                    ctx.find(&report::drive_filter()).await?,
-                    &args["cursor"],
-                    &args["limit"],
-                );
+                let mut drives = vec![];
+                for filter in report::drive_filters() {
+                    drives.extend(ctx.find(&filter).await?);
+                }
+                return report::drives(drives, &args["cursor"], &args["limit"]);
             }
             "driveIntegrity" => {
                 let _slot = self.limit(ctx)?;

@@ -1,6 +1,7 @@
 //! Portable inspector views for a code-first Reactor. Storage and authority
 //! stay with the host. Pass documents obtained through the caller's read gate.
 use anyhow::{Context, Result, ensure};
+use ph_drive::document_drive;
 use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry};
 use ph_sync::{Channel, Health, Role};
 use ph_wire::Fault;
@@ -32,25 +33,68 @@ pub fn models(registry: &Registry) -> Value {
     )
 }
 
-pub fn drive_filter() -> Filter {
-    Filter {
-        document_type: Some(ph_drive::DRIVE.into()),
+/// The two types of a drive. `powerhouse/document-drive` keeps its files and
+/// folders in its state, and `powerhouse/reactor-drive` in its history.
+const DRIVES: [&str; 2] = [ph_drive::DRIVE, document_drive::ID];
+
+/// One search for each type of drive.
+pub fn drive_filters() -> [Filter; 2] {
+    DRIVES.map(|document_type| Filter {
+        document_type: Some(document_type.into()),
         ..Default::default()
-    }
+    })
 }
 
-fn file_refs(drive: &Document) -> BTreeMap<&str, &str> {
-    drive
-        .relationships
-        .iter()
+/// What a drive lists.
+#[derive(Default)]
+struct Entries<'a> {
+    total: usize,
+    /// The ID and the declared type of each file.
+    files: Vec<(&'a str, &'a str)>,
+    folders: usize,
+    other: usize,
+    unreadable: usize,
+}
+fn entries(drive: &Document) -> Result<Entries<'_>> {
+    if drive.header.document_type == document_drive::ID {
+        return Ok(declared(&drive.state["global"]["nodes"]));
+    }
+    let children = drive.relationships.iter();
+    let files: BTreeMap<_, _> = children
         .filter(|e| matches!(e.relationship_type.as_str(), ph_drive::CHILD | "child"))
         .map(|e| {
-            (
-                e.target_id.as_str(),
-                e.metadata["documentType"].as_str().unwrap_or_default(),
-            )
+            let ty = e.metadata["documentType"].as_str().unwrap_or_default();
+            (e.target_id.as_str(), ty)
         })
-        .collect()
+        .collect();
+    let folders = DriveLayout::read(drive)?.folders().list(None, None).len();
+    Ok(Entries {
+        total: files.len() + folders,
+        files: files.into_iter().collect(),
+        folders,
+        ..Default::default()
+    })
+}
+/// The nodes in the state of a document-drive. An old or damaged node is
+/// counted and never fails the report.
+fn declared(nodes: &Value) -> Entries<'_> {
+    let nodes = nodes.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut found = Entries {
+        total: nodes.len(),
+        ..Default::default()
+    };
+    for node in nodes {
+        match (node["id"].as_str(), node["kind"].as_str()) {
+            (Some(id), Some("file")) => {
+                let ty = node["documentType"].as_str().unwrap_or_default();
+                found.files.push((id, ty));
+            }
+            (Some(_), Some("folder")) => found.folders += 1,
+            (Some(_), Some(_)) => found.other += 1,
+            _ => found.unreadable += 1,
+        }
+    }
+    found
 }
 
 pub fn page(mut rows: Vec<Value>, cursor: &Value, limit: &Value) -> Result<Value> {
@@ -83,11 +127,10 @@ pub fn drives(mut docs: Vec<Document>, cursor: &Value, limit: &Value) -> Result<
     docs.sort_unstable_by(|a, b| a.header.id.cmp(&b.header.id));
     let rows = docs
         .into_iter()
-        .filter(|d| d.header.document_type == ph_drive::DRIVE)
+        .filter(|d| DRIVES.contains(&d.header.document_type.as_str()))
         .map(|d| {
             let h = &d.header;
-            let files = file_refs(&d).len();
-            let folders = DriveLayout::read(&d)?.folders().list(None, None).len();
+            let entries = entries(&d)?;
             let global = &d.state["global"];
             let name = global["name"]
                 .as_str()
@@ -95,8 +138,9 @@ pub fn drives(mut docs: Vec<Document>, cursor: &Value, limit: &Value) -> Result<
                 .unwrap_or(&h.name);
             Ok(json!({"driveId":h.id,"name":name, "branch":h.branch,
             "collectionId":ph_drive::collection(&h.id,&h.branch),"documentType":h.document_type,
-            "nodeCount":files+folders,"fileCount":files,"folderCount":folders,"otherNodeCount":0,
-            "unreadableNodeCount":0,"icon":global["icon"]}))
+            "nodeCount":entries.total,"fileCount":entries.files.len(),"folderCount":entries.folders,
+            "otherNodeCount":entries.other,"unreadableNodeCount":entries.unreadable,
+            "icon":global["icon"].as_str()}))
         })
         .collect::<Result<_>>()?;
     page(rows, cursor, limit)
@@ -110,13 +154,13 @@ where
     Fut: Future<Output = Result<Option<Document>>>,
 {
     ensure!(
-        drive.header.document_type == ph_drive::DRIVE,
+        DRIVES.contains(&drive.header.document_type.as_str()),
         Fault::BAD_USER_INPUT.because("expected a drive")
     );
-    let files = file_refs(drive);
+    let files = entries(drive)?.files;
     let mut missing = Vec::new();
     let mut unsupported = Vec::new();
-    for (&id, &declared) in &files {
+    for &(id, declared) in &files {
         let found = read(DocumentKey::new(id, &drive.header.branch)).await?;
         let ty = found
             .as_ref()
@@ -175,7 +219,8 @@ pub fn select<'a>(channels: &'a [Channel], id: &str) -> Result<&'a Channel> {
     let mut selected = channels
         .iter()
         .filter(|c| c.name == id || c.id == id || c.storage_key() == id);
-    let one = selected.next().context("RemoteNotFoundError")?;
+    let unknown = || Fault::REMOTE_NOT_FOUND.because(format!("Remote not found: {id}"));
+    let one = selected.next().with_context(unknown)?;
     ensure!(
         selected.next().is_none(),
         Fault::BAD_USER_INPUT.because("specify role and channel ID")
