@@ -135,7 +135,7 @@ struct Directory {
 }
 /// Writes the body of an index from the names of its modules.
 type Render = fn(&[String]) -> String;
-const PIECES: &str = "src/pieces";
+pub const PIECES: &str = "src/pieces";
 const fn at(path: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(path)
 }
@@ -500,7 +500,7 @@ fn files(
 }
 
 /// Module names in an index directory, in a stable order.
-fn modules(dir: &Path) -> Result<Vec<String>> {
+pub fn modules(dir: &Path) -> Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -519,6 +519,15 @@ fn modules(dir: &Path) -> Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+/// The file of a module that `modules` found.
+pub fn source_file(dir: &Path, module: &str) -> PathBuf {
+    let file = dir.join(module).with_extension("rs");
+    if file.is_file() {
+        return file;
+    }
+    dir.join(module).join("mod.rs")
 }
 
 /// What a new module belongs to: the directory, the option and the command.

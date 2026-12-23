@@ -20,6 +20,7 @@ mod names;
 mod notices;
 mod npmrc;
 mod online;
+mod outline;
 mod packages;
 mod processors;
 mod project;
@@ -111,8 +112,10 @@ enum Command {
         #[arg(long, value_enum, default_value = "notes")]
         template: scaffold::Template,
     },
-    /// Add a model, editor, subgraph or processor to a Rust project.
+    /// Add a model, editor, app, subgraph, processor or piece to a Rust project.
     Generate(generate::Generate),
+    /// Print the modules of a Rust project with their files, as JSON.
+    Outline(outline::Options),
     /// Sign in with a wallet on the console page of Renown.
     #[command(args = uses(shared::IDENTITY))]
     Login(identity::Login),
@@ -584,6 +587,7 @@ async fn execute(options: Options) -> Result<()> {
         Command::List { project } => return print(&guest::packages(project)?),
         Command::Inspect { name, project } => return print(&guest::package(name, project)?),
         Command::Generate(generate) => return print(&generate.run()?),
+        Command::Outline(outline) => return print(&outline.run()?),
         Command::Bundle(bundle) => {
             return print(&bundle.build(&options.shared.package, options.shared.no_examples)?);
         }
