@@ -35,6 +35,10 @@ const actions = {
     },
     async ({ propsValue }) => propsValue,
   ),
+  measure: block("measure", { text: text(true) }, async ({ propsValue }) => ({
+    text: propsValue.text,
+    length: propsValue.text.length,
+  })),
   flaky: block(
     "flaky",
     {},
@@ -64,6 +68,9 @@ const actions = {
     },
     { requireAuth: true },
   ),
+  whoami: block("whoami", {}, async ({ auth }) => auth.props, {
+    requireAuth: true,
+  }),
   store: block(
     "store",
     { add: number, scope: text() },
@@ -231,6 +238,15 @@ const triggers = {
         }
         return Array.from({ length: size }, (_, i) => ({ id: from + i }));
       },
+    },
+  ),
+  measured: trigger(
+    "measured",
+    "POLLING",
+    { text: text(true) },
+    {
+      test: async ({ propsValue: { text } }) => [{ text, length: text.length }],
+      run: async () => [],
     },
   ),
   registers: trigger(

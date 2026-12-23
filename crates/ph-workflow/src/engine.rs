@@ -696,6 +696,12 @@ impl Engine {
         if let Err(error) = self.forget_values(&format!("{}/", job.entry.run.id)).await {
             tracing::warn!(%error, "sealed values of an ended run could not be deleted");
         }
+        // An editor reads the run as soon as the document names it.
+        let run = &job.entry.run;
+        if let Some(step) = run.steps.last().filter(|_| run.tests_draft()) {
+            self.note_test(&run.workflow_id, &step.step_id, &run.id)
+                .await;
+        }
         self.leg_ended(leg, status, now);
         self.wake.notify_one();
         self.report_failure(&job.entry.run).await?;

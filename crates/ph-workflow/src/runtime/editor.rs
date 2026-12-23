@@ -291,11 +291,7 @@ impl Engine {
         let run = &job.entry.run;
         self.clear_values(&run.workflow_id, Some(&run.id)).await?;
         if run.tests_draft() {
-            // The document names the run, and the run has the output.
-            if let Some(step) = run.steps.last() {
-                self.note_test(&run.workflow_id, &step.step_id, &run.id)
-                    .await;
-            }
+            // The document will name the run, and the run has the output.
             return Ok(());
         }
         if let Some(s) = run
@@ -544,7 +540,12 @@ impl RuntimeGraph {
         if e.is_document(id) {
             match field {
                 "cancelTriggerTest" => return Ok(json!(e.previews.cancel(id))),
-                "webhookEndpoint" if e.flow(id).is_none() => {
+                // The published version can have another trigger.
+                "webhookEndpoint"
+                    if e.flow(id).is_none()
+                        || (e.piece_trigger(id).is_none()
+                            && e.webhook_path(id).await?.is_none()) =>
+                {
                     return self.draft_webhook(ctx, id).await;
                 }
                 // Nothing runs, so there is nothing to poll.

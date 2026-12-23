@@ -230,10 +230,11 @@ async fn a_draft_webhook_receives_a_delivery_only_for_its_test() -> Result<()> {
     let field = format!(r#"webhookEndpoint(workflowId:"{id}"){{url armed}}"#);
     let endpoint = s.ask(me, &field).await?;
     assert_eq!(endpoint["armed"], false, "{endpoint}");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    let http = ph_api::serve_router(webhooks(s.engine.clone()), port).await?;
+    let routes = webhooks(s.engine.clone());
+    let http = ph_api::serve_router(routes, "127.0.0.1:0".parse()?).await?;
     let url = format!(
-        "http://{port}{}",
+        "http://{}{}",
+        http.address,
         endpoint["url"].as_str().context("address")?
     );
     let send = async || {
@@ -268,6 +269,18 @@ async fn a_draft_webhook_receives_a_delivery_only_for_its_test() -> Result<()> {
     says_why(stopped, "Trigger test cancelled")?;
     let late = s.test_trigger(me, &key, ",timeoutSeconds:1").await;
     says_why(late, "No webhook delivery arrived within 1s")?;
+
+    // The address is also there while an earlier version runs with another
+    // trigger.
+    let open = json!({"verification":{"scheme":"none"},"scheme":"none"});
+    let edits = vec![
+        trigger(CORE, "manual", json!({})),
+        publish(),
+        status("ENABLED"),
+        trigger(CORE, "webhook", open),
+    ];
+    s.edit(me, &key, edits).await?;
+    assert_eq!(s.ask(me, &field).await?, endpoint);
     http.stop().await?;
     s.stop().await
 }
@@ -313,5 +326,148 @@ async fn the_versions_of_a_draft_say_what_this_server_has() -> Result<()> {
     answer("name", "missing", json!(note), one());
     let note = "No source has the piece piece-unknown";
     answer("piece", "missing", json!(note), Value::Null);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_test_does_not_use_the_mark_of_a_secret_as_a_value() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let connection = s.account(me, "hunter2-secret").await?;
+    let key = s.create(me, WORKFLOW, "Secret").await?;
+    let mut login = step("login", "piece-test", "whoami", json!({}));
+    login["connectionId"] = json!(connection.document_id);
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(login));
+    let reads = json!({"value":"as {{steps.login.output.password}}"});
+    edits.extend(add(step("use", CORE, "assert", reads)));
+    let reads = json!({"value":"{{steps.login.output.user}}"});
+    edits.extend(add(step("name", CORE, "assert", reads)));
+    s.edit(me, &key, edits).await?;
+    let login = s.test_step(me, &key, "login").await?;
+    let shown = json!({"user":"me","password":"[redacted:password]"});
+    assert_eq!(login["output"], shown, "{login}");
+    let refused = s.test_step(me, &key, "use").await?;
+    let reason =
+        "\"use\" reads a value redacted from the last test of login at \"output.password\"";
+    assert_eq!(
+        (&refused["errorName"], &refused["error"]),
+        (&json!("ExpressionError"), &json!(reason))
+    );
+    let name = s.test_step(me, &key, "name").await?;
+    assert_eq!(name["output"]["value"], "me", "{name}");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_draft_uses_its_secret_variable_and_does_not_show_it() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let key = s.create(me, WORKFLOW, "Variables").await?;
+    let secret = "value-of-a-secret-variable";
+    let create = format!(
+        r#"mutation{{workflowRuntime{{createSecret(documentId:"{}",value:"{secret}"){{ref}}}}}}"#,
+        key.document_id
+    );
+    let reference = s.call(me, &create).await?["createSecret"]["ref"].take();
+    let variable = json!({"id":"v","key":"key","type":"SECRET","value":reference});
+    let reads = json!({"text":"{{variables.key}}"});
+    let mut edits = vec![
+        Edit::new("SET_VARIABLE", variable),
+        trigger("piece-test", "measured", reads.clone()),
+    ];
+    edits.extend(add(step("say", "piece-test", "measure", reads)));
+    let text = json!({"text":"{{trigger.payload.text}}"});
+    edits.extend(add(step("text", "piece-test", "measure", text)));
+    let length = json!({"text":"{{trigger.payload.length}}"});
+    edits.extend(add(step("length", "piece-test", "measure", length)));
+    s.edit(me, &key, edits).await?;
+
+    // The blocks measured the real value.
+    let shown = json!({"length":secret.len(),"text":"[redacted:secret]"});
+    let sample = s.test_trigger(me, &key, "").await?;
+    assert_eq!(sample, json!([shown]));
+    let said = s.test_step(me, &key, "say").await?;
+    assert_eq!(said["output"], shown, "{said}");
+    let text = s.test_step(me, &key, "text").await?;
+    let reason =
+        "The trigger payload is unavailable: the run journal holds it redacted at \"text\"";
+    assert_eq!(text["error"], reason, "{text}");
+    let length = s.test_step(me, &key, "length").await?;
+    assert_eq!(length["output"]["text"], "26", "{length}");
+    for block in ["start", "say"] {
+        let tree = s.tree(me, &key, block).await?;
+        assert_eq!(tree["source"], "test", "{tree}");
+        assert!(!tree.to_string().contains(secret), "{tree}");
+    }
+    let stored = serde_json::to_string(&w.store.export().await?)?;
+    assert!(!stored.contains(secret));
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_purge_deletes_the_tests_of_a_draft() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let (admin, me) = (s.acts(&w.admin)?, &w.admin);
+    let sprint = s.create(me, "lab/sprint", "Private").await?;
+    let goal = Edit::new("SET_GOAL", json!({"goal":"only for some"}));
+    s.edit(me, &sprint, vec![goal]).await?;
+    let [key, _] = reads(&s, me, &sprint).await?;
+    s.test_trigger(me, &key, r#",payload:{name:"Ada"}"#).await?;
+    let read = s.test_step(me, &key, "get").await?;
+    assert_eq!(read["output"]["goal"], "only for some", "{read}");
+    let tests = async || {
+        let runs = s.engine.list(None, 100).await?.into_iter();
+        anyhow::Ok(runs.filter_map(|run| run.test_step).collect::<Vec<_>>())
+    };
+    let purge = async |document: &DocumentKey| {
+        let id = &document.document_id;
+        admin.delete(vec![id.clone()], false).await?;
+        s.api.host.reactor.purge(id).await?;
+        s.feed().await
+    };
+    assert_eq!(tests().await?.len(), 2);
+
+    purge(&sprint).await?;
+    assert_eq!(tests().await?, ["start"]);
+    assert_ne!(s.tree(me, &key, "get").await?["source"], "test");
+    assert_eq!(s.tree(me, &key, "start").await?["source"], "test");
+    purge(&key).await?;
+    assert!(tests().await?.is_empty());
+    for namespace in ["runs", "steps", "run.documents", "run.values.v1"] {
+        let namespace = format!("workflow.{namespace}");
+        let left = w.store.scan(&namespace, "", None, 256).await?;
+        assert!(left.is_empty(), "{namespace}");
+    }
+    s.stop().await
+}
+
+#[tokio::test]
+async fn later_steps_can_pick_the_inputs_of_a_manual_trigger() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let key = s.create(me, WORKFLOW, "Form").await?;
+    let inputs = json!({"inputs":[
+        {"name":"title","type":"text","required":true,"description":"What it is about"},
+        {"name":"count","type":"number"},
+    ]});
+    s.edit(me, &key, vec![trigger(CORE, "manual", inputs)])
+        .await?;
+    let tree = s.tree(me, &key, "start").await?;
+    let nodes = json!([{"name":"title","type":"String!","description":"What it is about"},
+        {"name":"count","type":"Float"}]);
+    assert_eq!(
+        (&tree["source"], &tree["nodes"]),
+        (&json!("static"), &nodes)
+    );
+    let block = format!(
+        r#"blockOutputTree(block:{{pieceName:"{CORE}",pieceVersion:"1.0.0",name:"manual",kind:"trigger"}},config:{{inputs:[{{name:"on",type:"toggle"}}]}})"#
+    );
+    let tree = s.ask(me, &block).await?;
+    assert_eq!(tree["nodes"], json!([{"name":"on","type":"Boolean"}]));
     s.stop().await
 }
