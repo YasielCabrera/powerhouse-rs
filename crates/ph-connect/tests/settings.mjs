@@ -367,7 +367,9 @@ try {
       const inner = () => page.frames().find((f) => f.parentFrame());
       await page.waitForFunction(() => document.readyState === "complete");
       assert(!inner()?.url().startsWith(home), inner()?.url());
-      assert.equal(await frame.count(), 0);
+      // Firefox never answers a question about its error page, so the question
+      // needs a limit of its own.
+      await assert.rejects(frame.waitFor({ timeout: 3000 }), /Timeout/);
     }
     await context.close();
     await stop();
