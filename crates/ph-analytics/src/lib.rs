@@ -175,8 +175,13 @@ pub struct Row {
     pub dimensions: Vec<SelectedDimension>,
     pub metric: String,
     pub unit: Option<String>,
+    /// NaN if the price for a conversion is missing. JSON has null for it.
+    #[serde(deserialize_with = "or_nan")]
     pub value: f64,
     pub sum: f64,
+}
+fn or_nan<'de, D: serde::Deserializer<'de>>(value: D) -> Result<f64, D::Error> {
+    Ok(Option::deserialize(value)?.unwrap_or(f64::NAN))
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SelectedDimension {

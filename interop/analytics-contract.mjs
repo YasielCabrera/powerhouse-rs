@@ -47,6 +47,12 @@ const converted = (filter) => ({
   variables: { filter },
 });
 
+/** A difference that docs/qualification.md lists, with both results. */
+const differs = (query, rust, typescript) => ({
+  ...query,
+  differs: { rust, typescript },
+});
+
 /** Rows of a case, its queries, and what the console says about it. */
 const cases = [];
 function check(title, inputs, queries) {
@@ -135,6 +141,71 @@ function check(title, inputs, queries) {
   );
 }
 
+{
+  const team = (start, value) => row(start, value, { team: "ops" });
+  const month = (filter) =>
+    series({
+      end: "2024-04-01",
+      granularity: "monthly",
+      metrics: ["Budget"],
+      dimensions: [{ name: "team", select: "ops", lod: 1 }],
+      ...filter,
+    });
+  const starts = [
+    ...["2024", "2024-02", "20240201", "2024-W05", "2024W053", "2024-032"],
+    ...["2024-02-01T00:00", "2024-02-01T00", "2024-02-01T000000.000"],
+    ...["2024-02-10T02:30+02", "20240210T0230-0130", "2024-02-09T24:00"],
+  ];
+  check(
+    "short ISO dates",
+    [
+      team("2024-01-02", 1),
+      team("2024-01-30", 2),
+      team("2024-02-01", 4),
+      team("2024-02-10T02:00", 8),
+      team("2024-03-31", 16),
+    ],
+    [
+      ...starts.map((start) => month({ start })),
+      month({ start: "2024", end: "2024-W06" }),
+      ...["yesterday", "2024-02-30"].map((start) =>
+        differs(month({ start }), `"${start}" is not an ISO date or time`, [
+          "2024/01: ops 3 of 3",
+          "2024/02: ops 12 of 15",
+          "2024/03: ops 16 of 31",
+        ]),
+      ),
+    ],
+  );
+}
+{
+  const team = (start, value, unit) =>
+    row(start, value, { team: "ops" }, { unit });
+  const price = (start, value) =>
+    row(start, value, { priceData: "atlas" }, { metric: "MkrRate" });
+  const months = (metric, start) =>
+    converted({
+      start,
+      end: "2024-05-01",
+      granularity: "monthly",
+      metrics: ["Budget"],
+      currency: "DAI",
+      dimensions: [{ name: "team", select: "ops", lod: 1 }],
+      conversions: [{ sourceCurrency: "MKR", metric }],
+    });
+  check(
+    "a conversion without a price for the first month, and without any",
+    [
+      team("2024-01-05", 3, "MKR"),
+      team("2024-02-05", 5, "MKR"),
+      team("2024-03-05", 7, "MKR"),
+      price("2024-02-01", 2),
+      price("2024-03-01", 1),
+    ],
+    [months("MkrRate"), months("NoRate"), months("MkrRate", "2024-01-01")],
+  );
+}
+
 const schema = buildSchema("scalar DateTime type Query " + typedefs);
 for (const [type, fields] of Object.entries(AnalyticsResolvers))
   for (const [name, resolve] of Object.entries(fields))
@@ -164,7 +235,10 @@ async function typescript({ inputs, queries }) {
       variableValues: variables,
       contextValue,
     });
-    const [error] = answer.errors ?? [];
+    // GraphQL reports each value that is not a number, and answers with null.
+    const [error] = (answer.errors ?? []).filter(
+      (error) => error.path?.at(-1) !== "value",
+    );
     answers.push(error ? { error: error.message } : answer.data.analytics);
   }
   await store.destroy();
@@ -198,14 +272,38 @@ function canonical(answer) {
   return result;
 }
 
+/** One line for each period: the labels and paths, the value and the sum. */
+function short({ error, series, multiCurrencySeries }) {
+  if (error) return error;
+  return (series ?? multiCurrencySeries).map(({ period, rows }) => {
+    const texts = rows.map(({ dimensions, value, sum }) => {
+      const names = dimensions.map((d) => d.path + (d.label && `=${d.label}`));
+      return `${names.join("+")} ${value} of ${sum}`;
+    });
+    return `${period}: ${texts.join(", ")}`;
+  });
+}
+
 const [ours, theirs] = await Promise.all([
   rust(cases),
   Promise.all(cases.map(typescript)),
 ]);
 for (const [i, { title, queries }] of cases.entries()) {
-  for (const [n, { variables }] of queries.entries()) {
+  for (const [n, { variables, differs }] of queries.entries()) {
     const label = title + ": " + JSON.stringify(variables);
-    assert.deepEqual(canonical(ours[i][n]), canonical(theirs[i][n]), label);
+    const [rust, typescript] = [ours, theirs].map((all) =>
+      canonical(all[i][n]),
+    );
+    if (!differs) {
+      assert.deepEqual(rust, typescript, label);
+      continue;
+    }
+    assert.deepEqual(short(rust), differs.rust, "Rust, " + label);
+    assert.deepEqual(
+      short(typescript),
+      differs.typescript,
+      "TypeScript, " + label,
+    );
   }
   console.log("PASS analytics:", queries.length, "queries,", title);
 }

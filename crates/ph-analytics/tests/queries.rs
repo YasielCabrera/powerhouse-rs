@@ -193,3 +193,31 @@ async fn correct_rewind_rebuild_and_revoke_before_processor() -> Result<()> {
     assert!(a.series(&ctx, &filter()).await?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_missing_price_leaves_the_other_periods() -> Result<()> {
+    let points = vec![
+        sample("2024-02-28", 2.).unit("MKR"),
+        sample("2024-02-29", 3.).unit("MKR"),
+        Series::single("price", "2024-02-29", "Price", 5.)
+            .dimension("priceData", "atlas")
+            .unit("DAI"),
+    ];
+    let q = Filter {
+        start: None,
+        currency: Some("DAI".into()),
+        conversions: vec![Conversion {
+            metric: "Price".into(),
+            source_currency: "MKR".into(),
+        }],
+        ..filter()
+    };
+    let data = json!(multi_currency(&points, &q)?);
+    let periods = data.as_array().unwrap().iter();
+    let values: Vec<_> = periods.map(|p| &p["rows"][0]["value"]).collect();
+    assert_eq!(json!(values), json!([null, 15., 0.]));
+    // A client in Rust reads the same answer.
+    let read: Vec<ph_analytics::Period> = serde_json::from_value(data)?;
+    assert!(read[0].rows[0].value.is_nan() && read[1].rows[0].value == 15.);
+    Ok(())
+}
