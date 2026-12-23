@@ -22,7 +22,8 @@ struct Stored {
 }
 
 /// Everything that decides which documents a channel exchanges, apart from
-/// its fixed owner and filter. Read it before the documents.
+/// its filter and its owner, whose change clears it. Read it before the
+/// documents.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Basis {
     /// The last event. Each change of a document or a purge adds one.

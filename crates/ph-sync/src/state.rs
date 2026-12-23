@@ -192,6 +192,14 @@ impl Channel {
     pub fn transport_id(&self) -> &str {
         self.replacement_id.as_deref().unwrap_or(&self.id)
     }
+    /// A channel belongs to an address, whatever its letter case and the key
+    /// that signs for it. Without an address it belongs to exactly its subject.
+    pub fn is_owned_by(&self, subject: &Subject) -> bool {
+        match (&self.owner.address, &subject.address) {
+            (Some(own), Some(other)) => own.eq_ignore_ascii_case(other),
+            _ => self.owner == *subject,
+        }
+    }
     /// Port transports are scoped to the owning process. A new browser
     /// session retires these saved queues before it opens new links.
     pub fn is_local_port(&self) -> bool {

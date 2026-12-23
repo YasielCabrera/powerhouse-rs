@@ -701,7 +701,11 @@ When the peer refuses a document from this server, only that document stops. Its
 
 Clients keep their channel when a server restarts with other features, gets an older copy of its data, or is replaced by another server with the same drive. They need no new registration by hand, and they send again what the server has not confirmed. **A client does not send again what the earlier server had confirmed.** After you restore an older copy, connect a Rust peer that has the later edits under a **new** channel ID. It then sends its whole history. A reset of its old channel is not enough, because a channel never returns the edits that it received from that server.
 
+**A channel belongs to the address of the user who opened it.** The same user can continue it with a new key, and the letter case of the address does not matter. The server then checks permissions with the key of the current request. The first signed-in user who uses a channel that was opened without a sign-in becomes its owner. After that, a request without a sign-in or from another address gets `ChannelOwnerMismatchError`. This also holds on a server that lets everybody read.
+
 ### Drives from TypeScript
+
+**Give each device its own channel ID.** A channel has one position. Two devices of one user with the same `--channel` or peer `id` share it, and then each of them misses edits that the other one received. The server does not refuse this, because it cannot tell a second device from a new key.
 
 TypeScript's `client.drives.create` and Connect make a `powerhouse/document-drive`. Before you synchronize or import one, set `node.documentDrive` to `true` in a server configuration, or `documentDrive` in a runtime configuration. Without the setting, Rust refuses the drive with `ModelUnavailable: powerhouse/document-drive`. The setting replaces the `lab/drive` example, because both use the GraphQL name `DocumentDrive`. A `powerhouse/reactor-drive` needs no setting.
 
@@ -1184,7 +1188,7 @@ The new key does not stop the old one elsewhere. Do this on every server that tr
 3. Remove the old credential file from `node.issuedCredentials`, add the new one, and restart the server. Do this on your own server too, if it lists its own credential. Operations that a server already stores stay valid. A new server that starts without a backup needs the old file for them. See [Add a replica after a credential ended](#add-a-replica-after-a-credential-ended).
 4. Replace the old key in `authorization.purgeAuthorities`.
 5. Remove the grants of the old key from the documents: `ph-rs access '<document ID>' revoke owner`, or the ID of the grant.
-6. On your server, give each connection that signs in a new ID: `id` in `peers`, or `--channel` of `ph-rs sync`. A channel belongs to the key that opened it, so the old ID now fails with `ChannelOwnerMismatchError` or `ChannelBindingMismatchError`. The new channel synchronizes everything again and stores nothing twice.
+6. If the new key signs in with another wallet address, give each connection of your server that signs in a new ID: `id` in `peers`, or `--channel` of `ph-rs sync`. A channel belongs to an address, so the old ID fails with `ChannelOwnerMismatchError`. The new channel synchronizes everything again and stores nothing twice. With the same address, the connections continue without a change.
 
 **Two rights of the old key remain, as in TypeScript.** Revoking a key ends its sign-in, but operations carry their own signature, and only the signer states their time:
 
