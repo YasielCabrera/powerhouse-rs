@@ -453,6 +453,9 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
     assert_eq!((a.max_account_bytes, a.max_total_bytes), (2, 3));
     assert_eq!(a.max_bytes, 5);
     assert!(environment(&[("PH_ATTACHMENT_UNUSED_DAYS", "-1")]).is_err());
+    let (config, _) = environment(&[("PH_TOKEN_MAX_SECONDS", "600")]).unwrap();
+    assert_eq!(config.authorization.max_token_seconds, 600);
+    assert!(environment(&[("PH_TOKEN_MAX_SECONDS", "never")]).is_err());
     let (config, _) = environment(&s3).unwrap();
     let text = view(&config).to_string();
     assert_eq!(config.attachments.reservation_ttl_seconds, 77);

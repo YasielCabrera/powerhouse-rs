@@ -486,7 +486,6 @@ impl Installation {
             .sync
             .with_purge_authorities(settings.purge_authorities.clone())?
             .with_max_push(config.server.limits.max_push_operations);
-        host.audience = settings.audience.clone();
         host.require_authenticated = settings.require_authenticated_caller;
         host.auth_exempt_paths = settings
             .require_authenticated_caller_exempt_paths
@@ -511,6 +510,14 @@ impl Installation {
         }
         host.trust = config.trust()?;
         host.prefix = config.server.prefix.clone();
+        host.tokens = ph_identity::TokenRules {
+            audience: settings.audience.clone(),
+            address: host
+                .trust
+                .public()
+                .map(|origin| format!("{origin}{}", host.prefix)),
+            max_seconds: settings.max_token_seconds,
+        };
         host.limits = Arc::new(config.server.limits.clone());
         host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
         let hooks = package_http::WebhookStore::new(&host);
@@ -566,7 +573,7 @@ impl Installation {
         let mut workflow_engine = None;
         let piece_access = workflow::pieces::Access::new(
             config.workflow_access.clone(),
-            runtime.token_provider(60, host.audience.clone()),
+            runtime.token_provider(60, host.tokens.audience.clone()),
         );
         let ai_config = config.ai.as_ref().filter(|opts| {
             if settings.policy == ph_identity::AuthorizationPolicy::Open && !opts.allow_without_auth

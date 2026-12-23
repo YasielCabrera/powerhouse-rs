@@ -1,6 +1,8 @@
 //! Verify live and historical Renown bindings independently. Remote cache
 //! entries are transient and never become local grants on disk.
-use crate::{Claims, IdentityError, RenownClient, Result, credentials::Binding, verify_bearer};
+use crate::{
+    Claims, IdentityError, RenownClient, Result, TokenRules, credentials::Binding, verify_bearer,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -145,9 +147,9 @@ impl Authority {
         &self,
         header: &str,
         now: i64,
-        audience: Option<&str>,
+        rules: &TokenRules,
     ) -> Result<(Claims, RemoteGrant)> {
-        let claims = verify_bearer(header, now, audience)?;
+        let claims = verify_bearer(header, now, rules)?;
         let binding = Binding::from(&claims);
         let grant = RemoteGrant {
             slot: self.slot(&binding)?,

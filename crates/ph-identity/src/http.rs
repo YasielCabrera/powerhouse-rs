@@ -1,8 +1,8 @@
 //! Async Renown authority adapter for native hosts. The endpoint is configured
 //! by the operator and never taken from a bearer or document.
 use crate::{
-    Claims, IdentityError, RenownSource, Result, switchboard_credentials_query, verify_bearer,
-    verify_issued_response, verify_renown_response,
+    Claims, IdentityError, RenownSource, Result, TokenRules, switchboard_credentials_query,
+    verify_bearer, verify_issued_response, verify_renown_response,
 };
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde_json::Value;
@@ -114,9 +114,9 @@ impl RenownClient {
         &self,
         authorization: &str,
         now_seconds: i64,
-        audience: Option<&str>,
+        rules: &TokenRules,
     ) -> Result<Claims> {
-        let candidate = verify_bearer(authorization, now_seconds, audience)?;
+        let candidate = verify_bearer(authorization, now_seconds, rules)?;
         self.recheck(&candidate, now_seconds).await
     }
 

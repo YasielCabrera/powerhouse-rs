@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use ph_identity::{Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel};
+use ph_identity::{
+    Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel, TokenRules,
+};
 use ph_reactor::{Action, Admission, Document, DocumentKey, Reactor, Subject, View, WriteHandle};
 use ph_store::Commit;
 use ph_sync::{Access, SyncManager};
@@ -177,7 +179,8 @@ pub struct Host {
     pub sync: SyncManager,
     pub credentials: Credentials,
     pub authority: Option<ph_identity::Authority>,
-    pub audience: Option<String>,
+    /// Which bearer tokens every route accepts.
+    pub tokens: TokenRules,
     pub require_authenticated: bool,
     /// Exact HTTP GraphQL paths, including any mount prefix.
     pub auth_exempt_paths: std::collections::BTreeSet<String>,
@@ -223,7 +226,7 @@ impl Host {
             sync,
             credentials,
             authority: None,
-            audience: None,
+            tokens: TokenRules::default(),
             require_authenticated: false,
             auth_exempt_paths: Default::default(),
             access_gate: None,
@@ -241,7 +244,7 @@ impl Host {
         }
     }
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
-        self.audience = Some(audience.into());
+        self.tokens.audience = Some(audience.into());
         self
     }
     pub fn provide(&mut self, name: &str, service: impl PackageService) -> Result<()> {
@@ -269,11 +272,9 @@ impl Host {
             "remote identity requires authenticate_request"
         );
         Ok(Identity {
-            claims: self.credentials.authenticate_optional(
-                header,
-                seconds(),
-                self.audience.as_deref(),
-            )?,
+            claims: self
+                .credentials
+                .authenticate_optional(header, seconds(), &self.tokens)?,
             remote: None,
         })
     }
@@ -283,7 +284,7 @@ impl Host {
     pub async fn authenticate_request(&self, header: Option<&str>) -> Result<Identity> {
         if let (Some(authority), Some(header)) = (&self.authority, header) {
             let (claims, remote) = authority
-                .authenticate(header, seconds(), self.audience.as_deref())
+                .authenticate(header, seconds(), &self.tokens)
                 .await?;
             Ok(Identity {
                 claims: Some(claims),

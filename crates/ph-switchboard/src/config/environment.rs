@@ -434,6 +434,8 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>) -> Result<()> {
     ] {
         number(read, name, limit)?;
     }
+    let auth = &mut config.authorization;
+    number(read, "PH_TOKEN_MAX_SECONDS", &mut auth.max_token_seconds)?;
     if let Some(prefix) = read("BASE_PATH") {
         config.server.prefix = prefix.trim_end_matches('/').into();
     }

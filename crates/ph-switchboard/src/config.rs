@@ -17,7 +17,7 @@ pub(crate) use project::FILE as PROJECT_FILE;
 #[cfg(test)]
 mod tests;
 use clap::Parser;
-use ph_identity::{Authorization, AuthorizationPolicy};
+use ph_identity::{Authorization, AuthorizationPolicy, TokenRules};
 use ph_runtime::{Config as NodeConfig, Peer};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
@@ -308,7 +308,11 @@ pub struct Access {
     pub policy: AuthorizationPolicy,
     pub admins: Vec<String>,
     pub protected_by_default: bool,
+    /// The name that every token must have as its audience. Without it, a
+    /// token without an audience is accepted too, because Connect sends none.
     pub audience: Option<String>,
+    /// The longest time that a token can still be valid.
+    pub max_token_seconds: u32,
     /// Set by `--confirm-open` for one start. A settings file cannot hold it,
     /// because it would then also accept a later mistake.
     #[serde(skip)]
@@ -325,6 +329,7 @@ impl Default for Access {
             admins: vec![],
             protected_by_default: true,
             audience: None,
+            max_token_seconds: TokenRules::DEFAULT_MAX_SECONDS,
             confirm_open: false,
         }
     }
@@ -702,6 +707,10 @@ impl Config {
                 .as_deref()
                 .is_none_or(|s| !s.is_empty()),
             "empty audience"
+        );
+        ensure!(
+            self.authorization.max_token_seconds >= 60,
+            "authorization.maxTokenSeconds must be at least 60"
         );
         if let Some(base) = &s.public_url {
             check_origin("server.publicUrl", base)?;

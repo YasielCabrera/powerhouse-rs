@@ -162,7 +162,7 @@ impl Workspace {
             .await?;
         let bearer = self
             .runtime
-            .token_provider(60, host.api.host.audience.clone());
+            .token_provider(60, host.api.host.tokens.audience.clone());
         let timeout = host.request_timeout();
         self.sync = host.api.host.sync.clone();
         let api = host.api.clone();

@@ -33,7 +33,7 @@ mod renown;
 pub use authorization::{
     Authorization, AuthorizationPolicy, DocumentPermissions, GrantRecord, PermissionLevel,
 };
-pub use bearer::{Claims, verify_bearer, websocket_authorization};
+pub use bearer::{Claims, TokenRules, verify_bearer, websocket_authorization};
 pub use credentials::{Credentials, IssuedCredentials};
 pub use delegation::{Delegation, delegation_binding, verify_delegated_action, verify_delegation};
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
@@ -55,6 +55,10 @@ pub enum IdentityError {
     Signature,
     #[error("credential is not valid at the requested time")]
     Time,
+    #[error("the token has no end time")]
+    Unlimited,
+    #[error("the token is valid for longer than the {0} seconds that this server accepts")]
+    TooLong(u32),
     #[error("invalid credential subject")]
     Subject,
     #[error("credential audience mismatch")]

@@ -1,7 +1,7 @@
 use crate::directory::{Directory, Enrollment};
 use crate::{
-    Claims, IdentityError, Result, bearer::Account, key::store::LockedFile, verify_bearer,
-    verify_credential,
+    Claims, IdentityError, Result, TokenRules, bearer::Account, key::store::LockedFile,
+    verify_bearer, verify_credential,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -261,9 +261,9 @@ impl Credentials {
         &self,
         authorization: &str,
         now_seconds: i64,
-        audience: Option<&str>,
+        rules: &TokenRules,
     ) -> Result<Claims> {
-        let claims = verify_bearer(authorization, now_seconds, audience)?;
+        let claims = verify_bearer(authorization, now_seconds, rules)?;
         self.authorize(claims, now_seconds)
     }
 
@@ -273,10 +273,10 @@ impl Credentials {
         &self,
         authorization: Option<&str>,
         now_seconds: i64,
-        audience: Option<&str>,
+        rules: &TokenRules,
     ) -> Result<Option<Claims>> {
         authorization
-            .map(|header| self.authenticate(header, now_seconds, audience))
+            .map(|header| self.authenticate(header, now_seconds, rules))
             .transpose()
     }
 
@@ -284,13 +284,9 @@ impl Credentials {
         &self,
         params: &Value,
         now_seconds: i64,
-        audience: Option<&str>,
+        rules: &TokenRules,
     ) -> Result<Option<Claims>> {
-        self.authenticate_optional(
-            crate::websocket_authorization(params)?,
-            now_seconds,
-            audience,
-        )
+        self.authenticate_optional(crate::websocket_authorization(params)?, now_seconds, rules)
     }
 
     /// Check a previously signature-verified ordinary action against the local

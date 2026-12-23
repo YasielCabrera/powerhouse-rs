@@ -121,6 +121,27 @@ try {
   console.log(
     "PASS  Signed account binding required for protected reads and group membership",
   );
+  // What Connect and the TypeScript CLI ask the SDK for, without an audience.
+  // `getBearerToken` without options creates a token without an end time.
+  for (const [options, status] of [
+    [{ expiresIn: 10 }, 200],
+    [{ expiresIn: 600 }, 200],
+    [{ expiresIn: 7 * 24 * 60 * 60 }, 200],
+    [{ expiresIn: 30 * 24 * 60 * 60 }, 401],
+    [undefined, 401],
+  ]) {
+    const response = await fetch(host.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization:
+          "Bearer " + (await keys.getBearerToken(address, options)),
+      },
+      body: JSON.stringify({ query: "{__typename}" }),
+    });
+    assert.equal(response.status, status, JSON.stringify(options));
+  }
+  console.log("PASS  Tokens of stock clients work, and endless tokens do not");
   client = await startConnect(host.url, drive, models, {
     keys,
     address,

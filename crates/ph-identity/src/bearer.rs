@@ -217,13 +217,67 @@ impl AppKey {
     }
 }
 
+/// The clock of a client can be this far ahead of the clock of the server
+/// without making the longest allowed token too long.
+const CLOCK_SKEW_SECONDS: i64 = 300;
+/// The routes below the address of a server that clients name as the audience.
+const ROUTES: [&str; 4] = ["graphql", "attachments", "mcp", "d"];
+
+/// Which tokens a server accepts. A token always needs an end time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenRules {
+    /// A token must name exactly this audience.
+    pub audience: Option<String>,
+    /// The public address of the server, with its mount path. Without an
+    /// `audience`, a token can name this address, the address of one of the
+    /// server's routes, or no audience.
+    pub address: Option<String>,
+    /// The longest time from now to the end of a token.
+    pub max_seconds: u32,
+}
+impl TokenRules {
+    /// The longest token that the TypeScript CLI and the Renown session hook
+    /// create without an option of the user.
+    pub const DEFAULT_MAX_SECONDS: u32 = 7 * 24 * 60 * 60;
+
+    pub fn audience(audience: impl Into<String>) -> Self {
+        Self {
+            audience: Some(audience.into()),
+            ..Default::default()
+        }
+    }
+    fn check_audience(&self, named: Option<&str>) -> Result<()> {
+        let accepted = match (&self.audience, named) {
+            (Some(own), named) => !own.is_empty() && named == Some(own),
+            (None, None) => true,
+            // Without an address, the server cannot know whether it is meant.
+            (None, Some(named)) => self.address.as_deref().is_some_and(|own| {
+                let own = own.trim_end_matches('/');
+                named.strip_prefix(own).is_some_and(|rest| {
+                    let mut parts = rest.split('/');
+                    parts.next() == Some("")
+                        && parts
+                            .next()
+                            .is_none_or(|route| route.is_empty() || ROUTES.contains(&route))
+                })
+            }),
+        };
+        accepted.then_some(()).ok_or(IdentityError::Audience)
+    }
+}
+impl Default for TokenRules {
+    fn default() -> Self {
+        Self {
+            audience: None,
+            address: None,
+            max_seconds: Self::DEFAULT_MAX_SECONDS,
+        }
+    }
+}
+
 /// Verify the Renown VC-JWT header, signature, clock bounds and app DID.
 /// This authenticates the carrier only. The VC subject is still a claim.
-pub fn verify_bearer(
-    authorization: &str,
-    now_seconds: i64,
-    audience: Option<&str>,
-) -> Result<Claims> {
+pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) -> Result<Claims> {
     let (scheme, token) = authorization
         .split_once(' ')
         .ok_or(IdentityError::Carrier)?;
@@ -231,8 +285,11 @@ pub fn verify_bearer(
         return Err(IdentityError::Carrier);
     }
     let claims = verify_jws::<Carrier>(token, JWT_TYPE)?;
-    let expires_at = claims.expiration.map(|t| t.timestamp());
-    if expires_at.is_some_and(|end| now_seconds >= end)
+    let end = claims
+        .expiration
+        .ok_or(IdentityError::Unlimited)?
+        .timestamp();
+    if now_seconds >= end
         || claims
             .issued_at
             .is_some_and(|start| now_seconds < start.timestamp())
@@ -242,10 +299,13 @@ pub fn verify_bearer(
     {
         return Err(IdentityError::Time);
     }
-    let carrier = claims.custom;
-    if carrier.aud.as_deref() != audience || audience.is_some_and(str::is_empty) {
-        return Err(IdentityError::Audience);
+    // The pinned SDK leaves out the time of issue, so count from now.
+    let longest = i64::from(rules.max_seconds) + CLOCK_SKEW_SECONDS;
+    if end.saturating_sub(now_seconds) > longest {
+        return Err(IdentityError::TooLong(rules.max_seconds));
     }
+    let carrier = claims.custom;
+    rules.check_audience(carrier.aud.as_deref())?;
     if carrier.sub != carrier.iss
         || carrier.vc.context != [VC_CONTEXT]
         || carrier.vc.types != [VC_TYPE]
@@ -259,6 +319,6 @@ pub fn verify_bearer(
         chain_id: account.chain_id,
         network_id: account.network_id,
         app_key: carrier.iss,
-        expires_at,
+        expires_at: Some(end),
     })
 }
