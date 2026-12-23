@@ -1,6 +1,8 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use oauth2::{CsrfToken, PkceCodeChallenge, Scope};
+use oauth2::{
+    AuthUrl, ClientId, CsrfToken, PkceCodeChallenge, RedirectUrl, Scope, basic::BasicClient,
+};
 use zeroize::Zeroize;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -84,7 +86,9 @@ impl Manager {
         let callback = self.redirect(args["redirectUri"].as_str())?;
         let app = self.registration(c, &callback)?;
         let back = back(args, origin)?;
-        let client = token::client(c, &app)?;
+        let client = BasicClient::new(ClientId::new(app.client_id.clone()))
+            .set_auth_uri(AuthUrl::new(c.sign_in_address()?)?)
+            .set_redirect_uri(RedirectUrl::new(app.redirect_uri.clone())?);
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let (authorization, state) = {
             let mut request = client
@@ -117,7 +121,7 @@ impl Manager {
             connection: c.id.clone(),
             actor: actor.to_lowercase(),
             callback: callback.to_string(),
-            binding: digest(&(c, &app))?,
+            binding: token::binding(c, &app)?,
             token_revision: self.0.store.get(TOKENS, &c.id).await?.revision,
             return_url: back,
             verifier: verifier.secret().clone(),
@@ -257,7 +261,10 @@ impl Manager {
         );
         let callback = self.redirect(Some(&row.callback))?;
         let app = self.registration(c, &callback)?;
-        ensure!(row.binding == digest(&(c, &app))?, "registration changed");
+        ensure!(
+            row.binding == token::binding(c, &app)?,
+            "registration changed"
+        );
         let token = self
             .exchange(c, &callback, &app, code, &row.verifier)
             .await?;

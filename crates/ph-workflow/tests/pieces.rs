@@ -32,12 +32,15 @@ async fn builder(store: Arc<dyn Store>) -> Result<Builder> {
     piece(Builder::new(store), options).await
 }
 async fn piece(builder: Builder, package: Value) -> Result<Builder> {
+    fixture(builder, "piece.mjs", package).await
+}
+async fn fixture(builder: Builder, file: &str, package: Value) -> Result<Builder> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let options = NodeOptions {
         project_root: root.join("../..").canonicalize()?,
         ..Default::default()
     };
-    let path = root.join("tests/fixtures/piece.mjs");
+    let path = root.join("tests/fixtures").join(file);
     let entry = PackageEntry::trusted(path.to_str().context("path")?, "piece", "piece", package);
     let access = Access::new(BTreeMap::new(), || anyhow::bail!("no identity"));
     builder
@@ -788,5 +791,21 @@ async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Res
             .contains("timed out after 1000ms")
     );
     assert!(started.elapsed() < Duration::from_secs(15));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_piece_with_client_credentials_is_refused_at_the_start() -> Result<()> {
+    let action = step("a", "go", json!({}));
+    for flow in [
+        flow("step", Value::Null, vec![action])?,
+        flow("trigger", trigger("go", json!({})), vec![])?,
+    ] {
+        let package = json!({"name":PIECE,"version":"1"});
+        let builder = fixture(Builder::new(memory()), "client-credentials.mjs", package).await?;
+        let error = builder.workflow(flow)?.build().err().context("started")?;
+        let reason = "the piece \"@test/piece\" cannot run here: OAuth2 client credentials is not supported yet";
+        assert!(error.to_string().starts_with(reason), "{error}");
+    }
     Ok(())
 }

@@ -213,6 +213,26 @@ impl Block {
     pub(crate) fn unsupported(&self) -> Option<&str> {
         self.descriptor["unsupported"]["reason"].as_str()
     }
+    /// Refuse a workflow whose every run would fail with this.
+    pub(crate) fn check_piece(&self, piece: &str) -> Result<()> {
+        let reason = self.piece["unsupported"]["reason"].as_str();
+        if let Some(reason) = reason {
+            anyhow::bail!("the piece \"{piece}\" cannot run here: {reason}");
+        }
+        Ok(())
+    }
+    /// A credential in the form that this piece reads. One with an API key gets
+    /// only the token of a sign-in.
+    pub(crate) fn reads<'a>(&self, secret: &'a crate::Secret) -> &'a str {
+        let auth = &self.piece["auth"];
+        let methods = auth
+            .as_array()
+            .map_or(std::slice::from_ref(auth), |all| all);
+        match methods.iter().any(|method| method["type"] == "OAUTH2") {
+            true => secret.for_piece(),
+            false => secret.expose(),
+        }
+    }
     fn allows(&self, effect: Effect) -> bool {
         self.declaration() != Some("write")
             || matches!(effect, Effect::Idempotent | Effect::External)
@@ -259,7 +279,7 @@ impl Block {
         &self,
         secret: Option<&crate::Secret>,
     ) -> std::result::Result<Value, Failure> {
-        let context = json!({"credential":secret.map(crate::Secret::expose)});
+        let context = json!({"credential":secret.map(|secret| self.reads(secret))});
         let arguments =
             json!({"task":"connection","kind":self.kind,"name":self.name,"context":context});
         let Runner::Node(node) = &self.runner else {
@@ -441,6 +461,7 @@ impl Action for Block {
             "step \"{}\" writes to the Reactor, so its effect is IDEMPOTENT or EXTERNAL",
             step.key
         );
+        self.check_piece(&step.piece_name)?;
         self.check(id, step.reactor_connection_id.as_deref())
     }
     fn effect(&self) -> Effect {
@@ -476,7 +497,7 @@ impl Action for Block {
             return Ok(None);
         };
         let context = json!({"workflowId":workflow,"propsValue":input,"searchValue":search,
-            "credential":secret.map(crate::Secret::expose)});
+            "credential":secret.map(|secret| self.reads(secret))});
         let reply = match editing {
             None => {
                 self.invoke("options", context, Some(property), None, None, None)
@@ -532,7 +553,7 @@ impl Action for Block {
         let message = json!({"workflowId":c.workflow_id,"runId":c.run_id,"stepPath":c.path,"attempt":c.attempt,
             "propsValue":c.input,"schemas":crate::dynamic::schemas(c.property_settings),"idempotencyKey":c.idempotency_key,
             "executionType":if c.resume.is_some(){"RESUME"}else{"BEGIN"},"resumePayload":c.resume,
-            "credential":c.credential.map(crate::Secret::expose),
+            "credential":c.credential.map(|secret| self.reads(secret)),
             "canPause":c.services.sandbox.is_none(),
             "resumeBaseUrl":public.map(|url|format!("{url}/workflows/waitpoints")),
             "publicUrl":public,"maxFileBytes":c.services.engine.limits.file_bytes});

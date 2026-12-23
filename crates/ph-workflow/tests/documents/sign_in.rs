@@ -1,7 +1,12 @@
 //! The OAuth2 sign-in of connection documents, with a provider on this
 //! computer.
 use super::{drafts::says_why, *};
-use axum::{Json, Router, extract::RawForm, http::HeaderMap, routing::post};
+use axum::{
+    Json, Router,
+    extract::RawForm,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oauth2::url::Url;
 use sha2::{Digest, Sha256};
@@ -27,7 +32,10 @@ impl Provider {
             }
             me.sent.lock().unwrap().push(sent);
             let answer = me.answers.lock().unwrap().pop();
-            Json(answer.unwrap_or(json!({"error":"server_error"})))
+            match answer {
+                Some(answer) => (StatusCode::OK, Json(answer)),
+                None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))),
+            }
         };
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = tcp.local_addr()?.port();
@@ -58,7 +66,16 @@ impl Desk {
     async fn open(w: &World) -> Result<Self> {
         let provider = Provider::default();
         let port = provider.listen().await?;
-        let s = w.serve(vec![], true).await?;
+        Self::run_flows(w, vec![], provider, port).await
+    }
+    /// Also with workflows in the settings.
+    async fn run_flows(
+        w: &World,
+        flows: Vec<Workflow>,
+        provider: Provider,
+        port: u16,
+    ) -> Result<Self> {
+        let s = w.serve(flows, true).await?;
         let routes = oauth::router(s.engine.clone());
         let callback = ph_api::serve_router(routes, "127.0.0.1:0".parse()?).await?;
         Ok(Self {
@@ -95,9 +112,12 @@ impl Desk {
         self.s.edit(me, key, vec![edit]).await
     }
     async fn start(&self, me: &Person, key: &DocumentKey) -> Result<(String, Sent)> {
+        self.start_id(me, &key.document_id).await
+    }
+    async fn start_id(&self, me: &Person, id: &str) -> Result<(String, Sent)> {
         let query = format!(
             r#"mutation{{workflowRuntime{{startOAuth(connectionId:"{}",redirectUri:"{}"){{state authorizationUrl}}}}}}"#,
-            key.document_id,
+            id,
             self.redirect()
         );
         let start = self.s.call(me, &query).await?["startOAuth"].take();
@@ -303,7 +323,8 @@ async fn nothing_shows_a_token_and_the_next_step_gets_it() -> Result<()> {
     assert_eq!(run["steps"][2]["error"], "refused [redacted:secret]");
 
     let who = s.test_step(me, &workflow, "who").await?;
-    assert_eq!(who["output"], json!({"refreshed":true,"echo":hidden}));
+    assert_eq!(who["output"]["echo"], hidden, "{who}");
+    assert_eq!(who["output"]["refreshed"], true);
     let compared = s.test_step(me, &workflow, "compare").await?;
     let reason = "\"compare\" reads a value redacted from the last test of who at \"output.echo\"";
     assert_eq!(compared["error"], reason, "{compared}");
@@ -474,5 +495,177 @@ async fn an_app_of_the_server_keeps_its_secret() -> Result<()> {
     let now = d.s.state(&key).await?["secretRefs"][0]["ref"].take();
     assert_ne!(now, reference);
     assert_eq!(w.vault.stat(reference).await?.version, 2);
+    d.stop().await
+}
+
+/// A connection of the settings for the workflows `shop` and what they share.
+fn shop(port: u16, client: &std::path::Path, connection: Value) -> Result<SignIns> {
+    let mut shop = json!({"id":"shop","name":"Shop","appId":"team","workflowId":"orders",
+        "connectorId":PIECE,"config":{"port":port,"shop":"acme"},"scopes":["read"],
+        "authUrl":"http://127.0.0.1:{port}/authorize?shop={shop}",
+        "tokenUrl":"http://127.0.0.1:{port}/token"});
+    for (name, value) in connection.as_object().context("connection")? {
+        shop[name] = value.clone();
+    }
+    let client_file = json!({"installed":{"client_id":"app-client","client_secret":"app+secret"}});
+    std::fs::write(client, client_file.to_string())?;
+    let apps = json!({"apps":[{"id":"team","clients":{"desktop":client}}],"connections":[shop]});
+    Ok(SignIns {
+        settings: serde_json::from_value(apps)?,
+        ..local_only()
+    })
+}
+/// A workflow of the settings that uses the connection `shop`.
+fn orders(id: &str) -> Result<Workflow> {
+    let mut who = step("who", PIECE, "whoami", json!({}));
+    who["connectionId"] = json!("shop");
+    Ok(serde_json::from_value(json!({"id":id,"definition":{
+        "trigger":{"id":"start","pieceName":CORE,"pieceVersion":"1","triggerName":"manual"},
+        "steps":[who],"edges":[{"id":"go","from":"start","to":"who","port":"next"}]}}))?)
+}
+fn named(id: &str) -> DocumentKey {
+    DocumentKey::main(id)
+}
+/// The token of a shop, in the form of a provider that has more to say.
+fn shop_tokens(name: &str, refresh: &str, seconds: u32) -> Value {
+    json!({"access_token":name,"refresh_token":refresh,"expires_in":seconds,"token_type":"user",
+        "scope":"read","team":{"id":"T42"}})
+}
+
+/// The connections of the settings and those in documents do the same.
+#[tokio::test]
+async fn a_failed_refresh_matters_when_the_token_ends() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let provider = Provider::default();
+    let port = provider.listen().await?;
+    let clock = Arc::new(clock::Clock::default());
+    let mut w = World::on(clock.clone()).await?;
+    let client = folder.path().join("client.json");
+    w.sign_ins = Some(shop(port, &client, json!({}))?);
+    let d = Desk::run_flows(&w, vec![orders("orders")?], provider, port).await?;
+    let (admin, me) = (&w.admin, &w.editor);
+    let document = d.connection(me).await?;
+    d.client_secret(me, &document).await?;
+    let acme = json!({"name":"shop","value":"acme"});
+    let edit = Edit::new("SET_CONFIG_VALUE", acme);
+    d.s.edit(me, &document, vec![edit]).await?;
+    let mine = d.workflow(me, &document).await?;
+    let both = [(admin, named("orders")), (me, mine)];
+
+    let (theirs, _) = d.start(me, &document).await?;
+    let (state, asked) = d.start_id(admin, "shop").await?;
+    assert_eq!(asked["shop"], "acme", "{asked:?}");
+    d.provider
+        .says(shop_tokens("access-first", "for-document", 3600));
+    assert_eq!(d.back(&theirs).await?, 200);
+    d.provider
+        .says(shop_tokens("access-first", "for-settings", 3600));
+    assert_eq!(d.back(&state).await?, 200);
+    let exchange = d.provider.heard().pop().context("no exchange")?;
+    assert_eq!(exchange["client_id"], "app-client");
+    assert_eq!(exchange["client_secret"], "app+secret");
+
+    let works = async || {
+        for (person, workflow) in &both {
+            let run = d.run(person, workflow).await?;
+            assert_eq!(run["status"], "SUCCEEDED", "{run}");
+            assert_eq!(run["output"]["shop"], "acme");
+            assert_eq!(run["output"]["team"], "T42");
+            assert_eq!(run["output"]["echo"], "[redacted:secret]");
+            let documents = workflow.document_id != "orders";
+            assert_eq!(run["output"]["refresh"], documents);
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let connections = async || {
+        let list = d.s.ask(admin, "connections{id status}").await?;
+        let list = list.as_array().context("connections")?.iter();
+        let states = list.map(|c| (c["id"].to_string(), c["status"].clone()));
+        let states: BTreeMap<_, _> = states.collect();
+        let of = |id: &str| states[&json!(id).to_string()].clone();
+        Ok::<_, anyhow::Error>([of("shop"), of(&document.document_id)])
+    };
+    works().await?;
+    assert!(d.provider.heard().is_empty());
+    // The server asks 15 minutes before the end, and the provider answers 500.
+    clock.pass(3100);
+    works().await?;
+    let sent = d.provider.heard();
+    let asked: std::collections::BTreeSet<_> =
+        sent.iter().map(|sent| &*sent["refresh_token"]).collect();
+    assert_eq!(asked, ["for-document", "for-settings"].into());
+    assert_eq!(connections().await?, ["ACTIVE", "OK"]);
+
+    // The provider ends both. The tokens are still good, and everybody can see
+    // that they are the last ones.
+    let refusal = json!({"error":"invalid_grant"});
+    // It does not get in the way of an administrator who is signing in again.
+    let (state, _) = d.start_id(admin, "shop").await?;
+    d.provider
+        .answers
+        .lock()
+        .unwrap()
+        .extend([refusal.clone(), refusal]);
+    works().await?;
+    assert_eq!(connections().await?, ["ERROR", "ERROR"]);
+    clock.pass(550);
+    for (person, workflow) in &both {
+        let run = d.run(person, workflow).await?;
+        assert_eq!(run["status"], "FAILED", "{run}");
+    }
+    assert_eq!(connections().await?, ["ERROR", "ERROR"]);
+
+    d.provider.answers.lock().unwrap().clear();
+    d.provider
+        .says(shop_tokens("access-next", "for-settings", 3600));
+    assert_eq!(d.back(&state).await?, 200);
+    assert_eq!(connections().await?[0], "ACTIVE");
+    let export = serde_json::to_string(&w.store.export().await?)?;
+    for secret in ["access-first", "access-next", "for-settings", "app+secret"] {
+        assert!(!export.contains(secret), "{secret}");
+    }
+    d.stop().await
+}
+
+/// A trigger reads the same as a step, and a piece with an API key the token.
+#[tokio::test]
+async fn each_piece_gets_a_sign_in_in_its_form() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let provider = Provider::default();
+    let port = provider.listen().await?;
+    let client = folder.path().join("client.json");
+    let keyed = json!({"id":"key","workflowId":"keyed","connectorId":"piece-api-key"});
+    let mut sign_ins = shop(port, &client, json!({}))?;
+    let keyed = shop(port, &client, keyed)?.settings.connections;
+    sign_ins.settings.connections.extend(keyed);
+    let mut w = World::new().await?;
+    w.sign_ins = Some(sign_ins);
+    let polls = json!({"id":"orders","definition":{"trigger":{"id":"start","pieceName":PIECE,
+        "pieceVersion":"1.0.0","triggerName":"orders","config":{"pollEverySeconds":1},
+        "connectionId":"shop"},"steps":[],"edges":[]}});
+    let mut knows = step(
+        "knows",
+        "piece-api-key",
+        "knows",
+        json!({"guess":"access-key"}),
+    );
+    knows["connectionId"] = json!("key");
+    let keyed = flow("keyed", Value::Null, vec![knows])?;
+    let flows = vec![serde_json::from_value(polls)?, keyed];
+    let d = Desk::run_flows(&w, flows, provider, port).await?;
+    for (id, token) in [("shop", "access-shop"), ("key", "access-key")] {
+        let (state, _) = d.start_id(&w.admin, id).await?;
+        d.provider.says(shop_tokens(token, "for-later", 3600));
+        assert_eq!(d.back(&state).await?, 200);
+    }
+    let run = d.run(&w.admin, &named("keyed")).await?;
+    assert_eq!(run["output"], json!({"right":true}), "{run}");
+    let found = until("a poll", async || {
+        let mut runs = d.s.engine.list(None, 20).await?.into_iter();
+        Ok(runs.find(|run| run.workflow_id == "orders"))
+    })
+    .await?;
+    let found = d.s.engine.get(&found.id).await?.trigger;
+    assert_eq!(found, json!({"shop":"acme","team":"T42"}));
     d.stop().await
 }

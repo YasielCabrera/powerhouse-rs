@@ -1,23 +1,32 @@
 use super::*;
-use oauth2::{
-    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, EndpointNotSet, EndpointSet,
-    HttpRequest, HttpResponse, PkceCodeVerifier, RedirectUrl, RefreshToken, TokenResponse,
-    TokenUrl,
-    basic::{BasicClient, BasicTokenResponse, BasicTokenType},
-};
+use crate::egress::{Egress, post_form};
+use documents::{Source, client_of, ends_sign_in, fields, token_set};
+use oauth2::url::form_urlencoded::byte_serialize;
 use ph_store::{Lease, StoreError};
-use std::{io, time::Duration};
+use serde_json::Map;
+use std::time::Duration;
 use zeroize::Zeroize;
 
-type Client = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+/// Which stored sign-ins the provider ended. Their tokens can still work for a
+/// while. A row of its own does not disturb a new sign-in, which ends if the
+/// row of the old one changes.
+const REFUSED: &str = "workflow.oauth.refused";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Grant {
     binding: String,
     callback: String,
     access: String,
     refresh: Option<String>,
+    /// When to ask for the next token.
     renew_after: Option<u64>,
+    /// When this one ends. A grant of an earlier version does not have this
+    /// and the next fields. Its token is good until `renew_after`.
+    #[serde(default)]
+    ends: Option<u64>,
+    /// What the provider answered, for the piece.
+    #[serde(default)]
+    tokens: Value,
 }
 impl Drop for Grant {
     fn drop(&mut self) {
@@ -25,101 +34,109 @@ impl Drop for Grant {
         self.refresh.zeroize();
     }
 }
-
-pub(super) fn client(c: &Connection, app: &Registration) -> Result<Client> {
-    Ok(BasicClient::new(ClientId::new(app.client_id.clone()))
-        .set_auth_uri(AuthUrl::new(c.auth_url.clone())?)
-        .set_token_uri(TokenUrl::new(app.token_url.clone())?)
-        .set_redirect_uri(RedirectUrl::new(app.redirect_uri.clone())?)
-        .set_auth_type(if c.basic_auth {
-            AuthType::BasicAuth
-        } else {
-            AuthType::RequestBody
-        }))
+impl Grant {
+    fn is_due(&self, now: u64) -> bool {
+        self.renew_after.is_some_and(|due| now >= due)
+    }
+    fn is_over(&self, now: u64) -> bool {
+        let ends = self.ends.or(self.renew_after);
+        ends.is_some_and(|ends| now >= ends)
+    }
+    /// The same as from a connection document, but without the refresh token.
+    fn secret(&self, c: &Connection) -> Result<Secret> {
+        let mut tokens = self.tokens.clone();
+        if tokens.is_null() {
+            tokens = json!({"access_token":self.access});
+        }
+        let secrets = BTreeMap::from([("token".to_owned(), tokens.to_string())]);
+        let whole = crate::connections::signed_in(&json!({"config":c.config}), secrets)?;
+        Ok(whole.with_token(self.access.clone()))
+    }
 }
 
-async fn request(http: reqwest::Client, request: HttpRequest) -> io::Result<HttpResponse> {
-    let invalid = || io::Error::other("OAuth token service unavailable");
-    let (parts, body) = request.into_parts();
-    let mut reply = http
-        .request(parts.method, parts.uri.to_string())
-        .headers(parts.headers)
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| invalid())?;
-    let mut response = oauth2::http::Response::builder().status(reply.status());
-    *response.headers_mut().ok_or_else(invalid)? = reply.headers().clone();
-    let mut bytes = Vec::new();
-    while let Some(part) = reply.chunk().await.map_err(|_| invalid())? {
-        if bytes.len().saturating_add(part.len()) > 1024 * 1024 {
-            return Err(invalid());
-        }
-        bytes.extend_from_slice(&part);
-    }
-    response.body(bytes).map_err(|_| invalid())
+/// Which client and connection a grant is for. Another one needs a new sign-in.
+pub(super) fn binding(c: &Connection, app: &Registration) -> Result<String> {
+    digest(&(c, app))
 }
 
 impl Manager {
-    async fn token_client(&self, c: &Connection, app: &Registration) -> Result<Client> {
-        let client = client(c, app)?;
-        if let Some(label) = &app.secret_label {
-            let (_, secret) = self
-                .0
-                .vault
-                .setting(label)
-                .await?
-                .context("missing OAuth client registration")?;
-            Ok(client.set_client_secret(ClientSecret::new(secret.expose().to_owned())))
-        } else {
-            Ok(client)
+    /// Ask the provider for a token. The settings name its address, so the
+    /// rules for the address of a connection document do not apply.
+    async fn ask(
+        &self,
+        c: &Connection,
+        app: &Registration,
+        form: &[(&str, &str)],
+    ) -> Result<Map<String, Value>> {
+        let secret = match &app.secret_label {
+            Some(label) => {
+                let secret = self.0.vault.setting(label).await?;
+                Some(secret.context("missing OAuth client registration")?.1)
+            }
+            None => None,
+        };
+        let secret = secret.as_ref().map(|secret| secret.expose());
+        let mut sent: Vec<_> = form.iter().map(|(_, value)| *value).collect();
+        sent.extend(secret);
+        let mut form = form.to_vec();
+        // RFC 6749 asks for this form of the two values in the header.
+        let encoded = |text: &str| byte_serialize(text.as_bytes()).collect::<String>();
+        let basic = secret.filter(|_| c.basic_auth);
+        let basic = basic.map(|secret| (encoded(&app.client_id), encoded(secret)));
+        if basic.is_none() {
+            form.push(("client_id", &app.client_id));
+            form.extend(secret.map(|secret| ("client_secret", secret)));
         }
+        let basic = basic.as_ref().map(|(id, secret)| (&**id, &**secret));
+        let url = Url::parse(&app.token_url)?;
+        let answer = post_form(url, Egress::operator(), &form, basic).await?;
+        fields(&answer, &sent)
     }
     async fn grant(
         &self,
-        connection: &Connection,
+        c: &Connection,
         callback: &Url,
         app: &Registration,
-        result: BasicTokenResponse,
-        old: Option<&str>,
+        answer: Map<String, Value>,
+        old: Option<&Grant>,
     ) -> Result<Grant> {
-        ensure!(
-            result.token_type() == &BasicTokenType::Bearer
-                && !result.access_token().secret().is_empty(),
-            "provider did not return a bearer token"
-        );
-        if let Some(scopes) = result.scopes() {
+        if let Some(granted) = answer.get("scope").and_then(Value::as_str) {
+            let granted: Vec<_> = granted.split([' ', ',']).collect();
             ensure!(
-                connection.scopes.iter().all(|s| scopes
-                    .iter()
-                    .any(|t| t.as_str().split(',').any(|part| part == s))),
+                c.scopes.iter().all(|scope| granted.contains(&&**scope)),
                 "provider withheld requested scopes"
             );
         }
-        let refresh = result
-            .refresh_token()
-            .map(|r| r.secret().as_str())
-            .or(old)
-            .map(str::to_owned);
         let now = self.0.store.now_ms().await?;
-        let renew_after = if let Some(ttl) = result.expires_in() {
-            let ms = u64::try_from(ttl.as_millis())?;
-            ensure!(ms > 0, "expired access token");
-            let early = if refresh.is_some() {
-                (ms / 2).min(900_000)
-            } else {
-                0
-            };
-            Some(now.saturating_add(ms - early))
-        } else {
-            None
+        let source = Source {
+            client: client_of(app),
+            client_id: app.client_id.clone(),
+            token_url: app.token_url.clone(),
+            method: c.basic_auth.then(|| "HEADER".into()),
+        };
+        let before = old.map(|old| &old.tokens);
+        let mut tokens = token_set(answer, &source, &app.redirect_uri, before, now / 1000);
+        let text = |name: &str| tokens[name].as_str().map(str::to_owned);
+        let access = text("access_token").context("missing access token")?;
+        let refresh = text("refresh_token").or_else(|| old?.refresh.clone());
+        for path in ["", "/data"] {
+            let fields = tokens.pointer_mut(path).and_then(Value::as_object_mut);
+            fields.map(|fields| fields.remove("refresh_token"));
+        }
+        let life = tokens["expires_in"].as_f64();
+        let life = life.map(|seconds| (seconds * 1000.) as u64);
+        let early = |life: u64| match refresh {
+            Some(_) => (life / 2).min(900_000),
+            None => 0,
         };
         Ok(Grant {
-            binding: digest(&(connection, app))?,
+            binding: binding(c, app)?,
             callback: callback.to_string(),
-            access: result.access_token().secret().clone(),
+            access,
+            renew_after: life.map(|life| now.saturating_add(life - early(life))),
+            ends: life.map(|life| now.saturating_add(life)),
             refresh,
-            renew_after,
+            tokens,
         })
     }
     pub(super) async fn exchange(
@@ -130,14 +147,14 @@ impl Manager {
         code: &str,
         verifier: &str,
     ) -> Result<Grant> {
-        let client = self.token_client(c, app).await?;
-        let out = client
-            .exchange_code(AuthorizationCode::new(code.into()))
-            .set_pkce_verifier(PkceCodeVerifier::new(verifier.into()))
-            .request_async(&|req| request(self.0.http.clone(), req))
-            .await
-            .map_err(|_| anyhow::anyhow!("token exchange failed"))?;
-        self.grant(c, callback, app, out, None).await
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &app.redirect_uri),
+            ("code_verifier", verifier),
+        ];
+        let answer = self.ask(c, app, &form).await?;
+        self.grant(c, callback, app, answer, None).await
     }
     async fn current(&self, c: &Connection) -> Result<(Grant, u64)> {
         let row = self.0.store.get(TOKENS, &c.id).await?;
@@ -145,40 +162,99 @@ impl Manager {
             self.open_record(TOKENS, &c.id, &row.value.context("sign-in required")?)?;
         let app = self.registration(c, &self.redirect(Some(&grant.callback))?)?;
         ensure!(
-            grant.binding == digest(&(c, &app))?,
+            grant.binding == binding(c, &app)?,
             "connection changed, sign in again"
         );
         Ok((grant, row.revision))
     }
-    async fn fresh(&self, grant: &Grant) -> Result<bool> {
-        Ok(match grant.renew_after {
-            Some(t) => self.0.store.now_ms().await? < t,
-            None => true,
-        })
-    }
-    async fn refresh(&self, c: &Connection, lease: &Lease) -> Result<Secret> {
-        let (grant, revision) = self.current(c).await?;
-        if self.fresh(&grant).await? {
-            return Secret::new(grant.access.clone());
+    /// Whether the provider no longer accepts the sign-in.
+    pub(crate) async fn is_refused(&self, c: &Connection) -> bool {
+        let store = &self.0.store;
+        if self.current(c).await.is_err() {
+            return false;
         }
-        let callback = self.redirect(Some(&grant.callback))?;
-        let app = self.registration(c, &callback)?;
-        let refresh = grant.refresh.as_deref().context("sign-in expired")?;
-        let client = self.token_client(c, &app).await?;
-        let new = client
-            .exchange_refresh_token(&RefreshToken::new(refresh.into()))
-            .request_async(&|req| request(self.0.http.clone(), req))
-            .await
-            .map_err(|_| anyhow::anyhow!("token refresh failed"))?;
-        let refreshed = self.grant(c, &callback, &app, new, Some(refresh)).await?;
+        let mark = async {
+            let mark = store.get(REFUSED, &c.id).await.ok()?.value?;
+            let row = store.get(TOKENS, &c.id).await.ok()?.value?;
+            Some(mark == json!(digest(&row).ok()?))
+        };
+        mark.await.unwrap_or(false)
+    }
+    /// Remember that the provider ended the sign-in with this revision.
+    async fn refuse(&self, c: &Connection, revision: u64) -> Result<()> {
+        let row = self.0.store.get(TOKENS, &c.id).await?;
+        let mark = json!(digest(&row.value)?);
+        if row.revision == revision && !self.is_refused(c).await {
+            let mut commit = Commit::default();
+            commit.put(REFUSED, &c.id, mark);
+            self.0.store.commit(commit).await?;
+        }
+        Ok(())
+    }
+    async fn keep(
+        &self,
+        c: &Connection,
+        grant: &Grant,
+        revision: u64,
+        lease: &Lease,
+    ) -> Result<()> {
         let mut commit = Commit::default();
         commit.fence(lease).guard(TOKENS, &c.id, revision).put(
             TOKENS,
             &c.id,
-            self.sealed(TOKENS, &c.id, &refreshed)?,
+            self.sealed(TOKENS, &c.id, grant)?,
         );
         self.0.store.commit(commit).await?;
-        Secret::new(refreshed.access.clone())
+        Ok(())
+    }
+    async fn refresh(&self, c: &Connection, lease: &Lease) -> Result<Secret> {
+        let (grant, revision) = self.current(c).await?;
+        if !grant.is_due(self.0.store.now_ms().await?) {
+            return grant.secret(c);
+        }
+        let callback = self.redirect(Some(&grant.callback))?;
+        let app = self.registration(c, &callback)?;
+        let refresh = grant.refresh.as_deref().context("sign-in expired")?;
+        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+        let renewed = async {
+            let answer = self.ask(c, &app, &form).await?;
+            self.grant(c, &callback, &app, answer, Some(&grant)).await
+        };
+        let error = match renewed.await {
+            Ok(renewed) => {
+                let kept = self.keep(c, &renewed, revision, lease).await;
+                return match kept.err().map(|error| error.downcast::<StoreError>()) {
+                    None => renewed.secret(c),
+                    // Somebody signed in while the provider answered.
+                    Some(Ok(error)) if error.is_conflict() => {
+                        let (newer, now) = (self.current(c).await?.0, self.0.store.now_ms().await?);
+                        ensure!(!newer.is_over(now), "token refresh failed: {error}");
+                        newer.secret(c)
+                    }
+                    Some(Ok(error)) => Err(error.into()),
+                    Some(Err(error)) => Err(error),
+                };
+            }
+            Err(error) if error.is::<StoreError>() => return Err(error),
+            Err(error) => error,
+        };
+        if ends_sign_in(&error)
+            && let Err(error) = self.refuse(c, revision).await
+        {
+            tracing::warn!(connection = c.id, %error, "a refused sign-in could not be recorded");
+        }
+        if grant.is_over(self.0.store.now_ms().await?) {
+            tracing::warn!(
+                connection = c.id,
+                "an OAuth2 token could not be refreshed: {error}"
+            );
+            return Err(error.context("token refresh failed"));
+        }
+        tracing::warn!(
+            connection = c.id,
+            "an OAuth2 token could not be refreshed and is used until it ends: {error}"
+        );
+        grant.secret(c)
     }
     pub(super) async fn credential(&self, c: &Connection) -> Result<Secret> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
@@ -186,11 +262,14 @@ impl Manager {
         let actor = uuid::Uuid::new_v4().to_string();
         loop {
             let (grant, _) = self.current(c).await?;
-            if self.fresh(&grant).await? {
-                return Secret::new(grant.access.clone());
+            let now = self.0.store.now_ms().await?;
+            if !grant.is_due(now) {
+                return grant.secret(c);
             }
             let lease = match self.0.store.acquire_lease(&name, &actor, 20_000).await {
                 Ok(lease) => lease,
+                // Somebody else gets the next one.
+                Err(StoreError::Conflict(_)) if !grant.is_over(now) => return grant.secret(c),
                 Err(StoreError::Conflict(_)) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     continue;
@@ -208,6 +287,27 @@ impl Manager {
         let mut commit = Commit::default();
         commit.guard(TOKENS, id, row.revision).delete(TOKENS, id);
         self.0.store.commit(commit).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grant_of_an_earlier_version_still_works() -> Result<()> {
+        let stored =
+            r#"{"binding":"b","callback":"c","access":"at","refresh":"rt","renew_after":5}"#;
+        let grant: Grant = serde_json::from_str(stored)?;
+        assert!(!grant.is_due(4) && grant.is_due(5) && grant.is_over(5));
+        let connection = json!({"id":"mail","name":"Mail","workflowId":"w","connectorId":"p",
+            "appId":"a","authUrl":"https://x.test/a","tokenUrl":"https://x.test/t"});
+        let secret = grant.secret(&serde_json::from_value(connection)?)?;
+        assert_eq!(secret.expose(), "at");
+        let whole: Value = serde_json::from_str(secret.for_piece())?;
+        assert_eq!(whole["access_token"], "at");
+        assert_eq!(whole["refresh_token"], "");
         Ok(())
     }
 }

@@ -66,6 +66,8 @@ pub(crate) struct Egress {
     allowed: Arc<Vec<(IpAddr, u8)>>,
     /// Also the addresses that are not named.
     others: Others,
+    /// Whether the proxy of the environment may look up the name instead.
+    proxy: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Others {
@@ -98,7 +100,16 @@ impl Egress {
         Ok(Self {
             allowed: Arc::new(allowed.iter().map(range).collect::<Result<_>>()?),
             others,
+            proxy: false,
         })
+    }
+    /// For a URL that an operator wrote in the settings.
+    pub fn operator() -> Self {
+        Self {
+            allowed: Default::default(),
+            others: Others::All,
+            proxy: true,
+        }
     }
     fn permits(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
@@ -168,9 +179,12 @@ pub(crate) async fn post_form(
     if let Some(ip) = literal {
         ensure!(egress.permits(ip), "{}", Refused(ip.to_string()));
     }
-    // A proxy would look up the name itself, without the rules.
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let mut client = reqwest::Client::builder();
+    if !egress.proxy {
+        // A proxy would look up the name itself, without the rules.
+        client = client.no_proxy();
+    }
+    let client = client
         .redirect(reqwest::redirect::Policy::none())
         .timeout(ANSWER_TIME)
         .dns_resolver(egress)

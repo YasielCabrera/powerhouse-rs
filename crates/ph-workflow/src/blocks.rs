@@ -25,6 +25,8 @@ pub enum Effect {
 
 pub struct Secret {
     value: Zeroizing<String>,
+    /// What a piece in JavaScript gets instead of a bare token.
+    fields: Option<Zeroizing<String>>,
     /// The secret fields of a structured credential. A piece echoes one of
     /// them, not the JSON they are stored as.
     known: Known,
@@ -40,6 +42,7 @@ impl Secret {
         }
         Ok(Self {
             value: Zeroizing::new(value),
+            fields: None,
             known: Known::of(parts),
         })
     }
@@ -49,8 +52,20 @@ impl Secret {
         let whole = [value.clone()];
         Ok(Self {
             value: Zeroizing::new(value),
+            fields: None,
             known: Known::of(whole.into_iter().chain(parts)),
         })
+    }
+    /// The same credential for a block in Rust that takes only the token.
+    pub(crate) fn with_token(self, token: String) -> Self {
+        Self {
+            value: Zeroizing::new(token),
+            fields: Some(self.value),
+            known: self.known,
+        }
+    }
+    pub(crate) fn for_piece(&self) -> &str {
+        self.fields.as_ref().unwrap_or(&self.value)
     }
     pub fn expose(&self) -> &str {
         &self.value
