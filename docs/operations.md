@@ -1417,18 +1417,18 @@ If several servers share a PostgreSQL database, the server that writes also runs
 
 A test calls the real service once, without the retries of the step. The server keeps the result as a run of the kind `test`, and writes the ID of this run and the time to the document as `lastTest`. The document never gets the output. `stepOutputTree` gives it to those who can read the workflow and every document that the test read.
 
-A step gets the last tested outputs of the trigger and the steps that it reads. If one of them has no successful test, or changed since, the test does not start and the error names the block. A step that you turned off gives nothing, as in a run.
+A step gets the last tested outputs of the trigger and the steps that it reads. If one of them has no successful test, or changed since, the test does not start and the error names the block. A step that you turned off gives nothing, as in a run. The block gets the real values of its connection and of [secret variables](#secrets-in-workflows), but the result of a test has only the copy without them. So the test of a step that reads such a value of an earlier test fails. Test it in a run of the published workflow. A purge of a document also deletes the tests that read it, and a purge of the workflow deletes all its tests.
 
 Some blocks have rules of their own:
 
-- `testTrigger` of a webhook waits up to `timeoutSeconds` for a delivery to the address from `webhookEndpoint`. The delivery starts no run. Without a test, the webhook of an unpublished workflow answers 404. `cancelTriggerTest` or a second test ends the wait.
+- `testTrigger` of a webhook waits for a delivery to the address from `webhookEndpoint`: up to `timeoutSeconds`, at most 300 seconds, and never longer than [the server may take for an answer](#request-limits). If the published version has a webhook too, and the workflow is enabled, the delivery also starts a run of that version. Otherwise it starts no run. Without a test, the webhook of an unpublished workflow answers 404. `cancelTriggerTest` or a second test ends the wait.
 - A delay, an approval and `waitForWebhook` cannot be tested, because only a run can wait.
 
 `blockResolutions` shows for each block of the draft whether this server has its piece, and which version is the newest here.
 
 #### Check a connection
 
-`connections` also lists the connection documents that the caller can read. `checkConnection` asks the piece whether it accepts the connection, for at most 30 seconds. It needs `READ` and `WRITE` for the connection, because the server writes the result to the document: the status `OK` or `ERROR`, the time, the reason, and the name of the account if the piece gives one. For a connection to the Reactor it checks only the settings. A check never changes a connection with the status `REVOKED`.
+`connections` also lists the connection documents that the caller can read. `checkConnection` asks the piece whether it accepts the connection, for at most 30 seconds. It needs `READ` and `WRITE` for the connection, because the server writes the result to the document: the status `OK` or `ERROR`, the time, the reason, and the name of the account if the piece gives one. For a connection to the Reactor it checks only the settings. A check does not change a connection that has the status `REVOKED` when the result arrives.
 
 `blockOptions` works for a block that is in no published workflow. It needs `READ` for the connections that the request names, and options from the Reactor have the access of the caller. If the caller cannot read `workflowId`, or the workflow did not synchronize yet, only the list of callable workflows is missing. A request that names nothing the caller can read needs the right to create documents.
 

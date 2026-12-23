@@ -19,6 +19,7 @@ struct Input {
     kind: String,
     required: bool,
     default: Option<String>,
+    description: Option<String>,
     /// The label and the value of each choice.
     options: Vec<(String, String)>,
 }
@@ -80,10 +81,31 @@ fn inputs(config: &Value) -> Vec<Input> {
             kind: kind.to_owned(),
             required: row["required"] == true,
             default: default_text(&row["defaultValue"]),
+            description: text(&row["description"]),
             options: options(&row["options"]),
         });
     }
     inputs
+}
+/// What later steps can read of the payload, with the type names of
+/// TypeScript.
+pub(crate) fn output(config: &Value) -> Vec<Value> {
+    let node = |input: Input| {
+        let kind = match input.kind.as_str() {
+            "number" => "Float",
+            "toggle" => "Boolean",
+            "date" => "DateTime",
+            "json" => "JSON",
+            _ => "String",
+        };
+        let end = if input.required { "!" } else { "" };
+        let mut node = json!({"name":input.name,"type":format!("{kind}{end}")});
+        if let Some(description) = input.description {
+            node["description"] = json!(description);
+        }
+        node
+    };
+    inputs(config).into_iter().map(node).collect()
 }
 /// `YYYY-MM-DD`, also with a time and an offset. This refuses the other forms
 /// that JavaScript can read.

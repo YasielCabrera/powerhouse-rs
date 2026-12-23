@@ -27,8 +27,13 @@ impl RuntimeGraph {
         }
     }
     /// The next look, or the end of the wait.
-    async fn pause(&self, ctx: &RequestContext, end: Instant) -> Result<bool> {
-        let next = Instant::now() + PAUSE;
+    pub(super) async fn pause(
+        &self,
+        ctx: &RequestContext,
+        end: Instant,
+        pause: Duration,
+    ) -> Result<bool> {
+        let next = Instant::now() + pause;
         tokio::select! {
             _ = self.options.shutdown.cancelled() => return Ok(false),
             _ = tokio::time::sleep_until(next.min(end)) => {}
@@ -51,7 +56,7 @@ impl RuntimeGraph {
         }
         let end = self.end();
         let mut absent = true;
-        while self.pause(ctx, end).await? {
+        while self.pause(ctx, end, PAUSE).await? {
             absent = absent && self.is_absent(id).await?;
             // Its permissions can arrive after the document.
             if !absent && ctx.can_open(id).await? {
@@ -66,7 +71,7 @@ impl RuntimeGraph {
     pub(super) async fn owner_arrives(&self, ctx: &RequestContext, id: &str) -> Result<()> {
         let end = self.end();
         while self.is_absent(id).await? {
-            ensure!(self.pause(ctx, end).await?, syncing());
+            ensure!(self.pause(ctx, end, PAUSE).await?, syncing());
         }
         Ok(())
     }

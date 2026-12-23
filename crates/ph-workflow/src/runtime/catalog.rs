@@ -290,8 +290,13 @@ impl RuntimeGraph {
         Ok(out)
     }
     /// The authored shape of what a block gives to later steps.
-    fn output_tree(&self, block: &Value) -> Result<Value> {
+    fn output_tree(&self, block: &Value, config: &Value) -> Result<Value> {
         let core = block["pieceName"] == CORE;
+        if core && block["kind"] == "trigger" && block["name"] == "manual" {
+            let fields = crate::manual::output(config);
+            let source = if fields.is_empty() { "none" } else { "static" };
+            return Ok(json!({"source":source,"nodes":fields}));
+        }
         let desc = self.block(block)?.map_or(&Value::Null, |(_, entry)| entry);
         if !desc["outputTree"].is_null() {
             return Ok(desc["outputTree"].clone());
@@ -461,7 +466,7 @@ impl RuntimeGraph {
                     _ => Value::Null,
                 }
             }
-            "blockOutputTree" => self.output_tree(block)?,
+            "blockOutputTree" => self.output_tree(block, &a["config"])?,
             "stepOutputTree" => {
                 let id = text(a, "workflowId")?;
                 let step = text(a, "stepId")?;
@@ -472,7 +477,7 @@ impl RuntimeGraph {
                             tested["nodes"] = json!(nodes(&tested["sample"], 0));
                             Ok(tested)
                         }
-                        Err(block) => self.output_tree(&block),
+                        Err(block) => self.output_tree(&block, &block["config"]),
                     };
                 }
                 let f = self.engine.workflow(id)?;

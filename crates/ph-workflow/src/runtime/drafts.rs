@@ -11,6 +11,10 @@ use crate::{
 };
 use std::collections::{BTreeSet, VecDeque};
 
+/// How long the answer to a test waits for the note of it on the document.
+const NOTE_LIMIT: Duration = Duration::from_secs(3);
+const NOTE_PAUSE: Duration = Duration::from_millis(20);
+
 /// The last test of a block, as its document records it.
 pub(super) enum Sample {
     Untested,
@@ -249,7 +253,30 @@ impl RuntimeGraph {
             flow: Arc::new(draft.flow),
         };
         let run = self.engine.preview(before.trigger, test).await?;
-        self.tested(ctx, &run.id, known).await
+        let answer = self.tested(ctx, &run.id, known).await?;
+        self.test_is_noted(ctx, id, step, &run.id).await?;
+        Ok(answer)
+    }
+    /// The document names the test right after its run ended. The next test can
+    /// need it, so the answer waits for it.
+    async fn test_is_noted(
+        &self,
+        ctx: &RequestContext,
+        id: &str,
+        step: &str,
+        run: &str,
+    ) -> Result<()> {
+        if !self.engine.state(run).await?.status.terminal() {
+            return Ok(());
+        }
+        let end = tokio::time::Instant::now() + NOTE_LIMIT;
+        while let Ok(draft) = self.draft(ctx, id).await {
+            let noted = draft.tests.get(step).is_some_and(|(noted, _)| noted == run);
+            if noted || !self.pause(ctx, end, NOTE_PAUSE).await? {
+                break;
+            }
+        }
+        Ok(())
     }
     pub(super) async fn test_draft_trigger(
         &self,
@@ -442,8 +469,9 @@ impl RuntimeGraph {
             return Ok(Ok(json!({"sample":sample,"testedAt":at,"runId":run})));
         }
         let (piece, name) = block;
+        let config = trigger.map(|t| &t.config);
         Ok(Err(
-            json!({"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind}),
+            json!({"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,"config":config}),
         ))
     }
 }
