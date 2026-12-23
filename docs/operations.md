@@ -1377,7 +1377,7 @@ The document decides what runs, and no change needs a restart:
 | Access to the document | What it allows |
 | --- | --- |
 | `READ` | See the runs and triggers, start and rerun the workflow, and read the address of its webhook. A payload that starts a manual workflow must fit the inputs that its trigger declares |
-| `WRITE` | Also cancel a run and decide its approvals. The right to publish and enable is the right to execute these operations |
+| `WRITE` | Also cancel a run, decide its approvals and [test the draft](#test-a-draft). The right to publish and enable is the right to execute these operations |
 
 **A workflow acts for the person who published it.** The server takes this person from the signature of the last `PUBLISH_WORKFLOW` operation, and only if it verified the key of the account. Steps read and change documents through a connection of the type `REACTOR`, with the access that this person has at that moment. A connection with the access `read` never writes. If nobody signed the publication, or only the server did, the workflow cannot use such a connection.
 
@@ -1391,9 +1391,24 @@ A document does not start in these cases, and the log names the reason:
 
 In the last two cases, and if the publisher cannot use a connection, `triggerStates` also shows the trigger of the workflow with the status `ERROR` and the reason.
 
-**These functions of the graph do not cover the documents yet:** `testStep`, `testTrigger`, `stepOutputTree` and `blockResolutions` do not read a draft. `connections`, `checkConnection` and `startOAuth` know only the connections of the settings, and `blockOptions` cannot use a connection document. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
+**These functions of the graph do not cover the documents yet:** `connections`, `checkConnection` and `startOAuth` know only the connections of the settings, and `blockOptions` cannot use a connection document. A connection document can use a token of an OAuth2 sign-in, but this server does not refresh the token.
 
 If several servers share a PostgreSQL database, the server that writes also runs the workflows. The next one takes over with the same workflows and waiting runs. If a drive synchronizes between servers with separate databases, each of them that has the setting runs the workflow. Turn the setting on for only one of them.
+
+#### Test a draft
+
+`testStep` and `testTrigger` use the draft of a workflow document, so you can test it before you publish it. A test acts for the person who starts it, never for the publisher or for the server. This person must be able to change the workflow and to read each connection that the block uses. A step that reads or changes documents has their access.
+
+A test calls the real service once, without the retries of the step. The server keeps the result as a run of the kind `test`, and writes the ID of this run and the time to the document as `lastTest`. The document never gets the output. `stepOutputTree` gives it to those who can read the workflow and every document that the test read.
+
+A step gets the last tested outputs of the trigger and the steps that it reads. If one of them has no successful test, or changed since, the test does not start and the error names the block. A step that you turned off gives nothing, as in a run.
+
+Some blocks have rules of their own:
+
+- `testTrigger` of a webhook waits up to `timeoutSeconds` for a delivery to the address from `webhookEndpoint`. The delivery starts no run. Without a test, the webhook of an unpublished workflow answers 404. `cancelTriggerTest` or a second test ends the wait.
+- A delay, an approval and `waitForWebhook` cannot be tested, because only a run can wait.
+
+`blockResolutions` shows for each block of the draft whether this server has its piece, and which version is the newest here.
 
 ### Who may use a workflow
 

@@ -22,9 +22,9 @@ impl Engine {
     /// Workflows in the caller's drive that start with a Callable Flow trigger.
     async fn callable_from(&self, from: &Services<'_>) -> Result<Vec<Arc<Workflow>>> {
         let caller = from.flow;
-        let own = self.definition(caller).context("workflow not registered")?;
         let callable = |flow: &Workflow| flow.definition.trigger.as_ref().is_some_and(callable);
         let Some(docs) = self.documents.as_ref().filter(|docs| docs.covers(caller)) else {
+            let own = self.definition(caller).context("workflow not registered")?;
             let flows = self
                 .flows
                 .values()
@@ -34,11 +34,8 @@ impl Engine {
         self.follow().await?;
         let mut found = vec![];
         let drives = docs.drives(caller).await?;
-        let publisher = match from.step {
-            Some((run, _)) => run.publisher.clone(),
-            None => self.publisher(caller),
-        };
-        let reader = docs.acting_for(&publisher.unwrap_or_default());
+        let person = from.person.clone().or_else(|| self.publisher(caller));
+        let reader = docs.acting_for(&person.unwrap_or_default());
         for flow in self.flows() {
             if docs.covers(&flow.id)
                 && callable(&flow)

@@ -51,6 +51,9 @@ pub struct Services<'a> {
     pub(crate) answer: Mutex<Option<crate::RunResponse>>,
     pub(crate) access: Option<&'a crate::pieces::Access>,
     pub(crate) connection: Option<&'a str>,
+    /// Whom a piece of a workflow document acts for. None is the publisher of
+    /// the current version.
+    pub(crate) person: Option<ph_sdk::Subject>,
     /// Already recorded for this step.
     pub(crate) handed: Mutex<BTreeSet<String>>,
 }
@@ -282,7 +285,7 @@ impl Services<'_> {
         }
         if let Some(access) = self.access
             && let Ok((ctx, _)) = access
-                .authorize(self.flow, Some(run), false, self.connection)
+                .authorize(self.flow, self.person.as_ref(), false, self.connection)
                 .await
         {
             for document in documents(run) {
@@ -438,6 +441,8 @@ impl PieceHost for Services<'_> {
     }
     async fn handed(&self, documents: BTreeSet<String>) -> Result<()> {
         let Some((run, _)) = self.step else {
+            let mut handed = self.handed.lock().unwrap_or_else(|e| e.into_inner());
+            handed.extend(documents);
             return Ok(());
         };
         let known = self

@@ -252,6 +252,14 @@ impl RuntimeGraph {
         pieces.sort_by_key(|piece| piece.title().to_lowercase());
         pieces
     }
+    /// The newest installed version of a piece.
+    fn latest(&self, piece: &str) -> Option<&str> {
+        let versions = self.pieces.keys().filter(|(name, _)| name == piece);
+        let versions = versions.map(|(_, version)| version.as_str());
+        // Without a valid version it is no candidate, as in TypeScript.
+        let versions = versions.filter_map(|v| Some((semver::Version::parse(v).ok()?, v)));
+        versions.max().map(|(_, version)| version)
+    }
     /// A block and its piece. Every version of the core piece is the one here.
     fn block(&self, b: &Value) -> Result<Option<(Listed<'_>, &Value)>> {
         let (piece, version) = (text(b, "pieceName")?, text(b, "pieceVersion")?);
@@ -280,6 +288,28 @@ impl RuntimeGraph {
         put(&mut out, "logoUrl", &piece.piece["logoUrl"]);
         put(&mut out, text(b, "kind")?, entry);
         Ok(out)
+    }
+    /// The authored shape of what a block gives to later steps.
+    fn output_tree(&self, block: &Value) -> Result<Value> {
+        let core = block["pieceName"] == CORE;
+        let desc = self.block(block)?.map_or(&Value::Null, |(_, entry)| entry);
+        if !desc["outputTree"].is_null() {
+            return Ok(desc["outputTree"].clone());
+        }
+        let sample = if core {
+            core_output(or(&desc["name"], ""))
+        } else {
+            desc["sampleData"].clone()
+        };
+        let fields = nodes(&sample, 0);
+        let source = if fields.is_empty() {
+            "none"
+        } else if core {
+            "static"
+        } else {
+            "sample"
+        };
+        Ok(json!({"source":source,"nodes":fields}))
     }
     /// The options of a piece come from its code, which can use a credential.
     /// Options that it reads from the Reactor have the access of this host.
@@ -361,24 +391,20 @@ impl RuntimeGraph {
                     _ => Value::Null,
                 }
             }
-            "blockOutputTree" => {
-                let core = block["pieceName"] == CORE;
-                let desc = self.block(block)?.map_or(&Value::Null, |(_, entry)| entry);
-                if !desc["outputTree"].is_null() {
-                    desc["outputTree"].clone()
-                } else {
-                    let sample = if core {
-                        core_output(or(&desc["name"], ""))
-                    } else {
-                        desc["sampleData"].clone()
-                    };
-                    let fields = nodes(&sample, 0);
-                    json!({"source":if fields.is_empty(){"none"}else if core{"static"}else{"sample"},"nodes":fields})
-                }
-            }
+            "blockOutputTree" => self.output_tree(block)?,
             "stepOutputTree" => {
                 let id = text(a, "workflowId")?;
                 let step = text(a, "stepId")?;
+                if self.engine.is_document(id) {
+                    return match self.draft_output(ctx, id, step).await? {
+                        Ok(mut tested) => {
+                            tested["source"] = json!("test");
+                            tested["nodes"] = json!(nodes(&tested["sample"], 0));
+                            Ok(tested)
+                        }
+                        Err(block) => self.output_tree(&block),
+                    };
+                }
                 let f = self.engine.workflow(id)?;
                 let which = if f.definition.trigger.as_ref().is_some_and(|t| t.id == step) {
                     None
@@ -399,7 +425,12 @@ impl RuntimeGraph {
                 }
             }
             "blockResolutions" => {
-                let flow = self.engine.workflow(text(a, "workflowId")?)?;
+                let id = text(a, "workflowId")?;
+                let definition = if self.engine.is_document(id) {
+                    self.draft(ctx, id).await?.flow.definition
+                } else {
+                    self.engine.workflow(id)?.definition.clone()
+                };
                 let row = |id: &str, piece: &str, version: &str, name: &str, kind: &str| {
                     let b =
                         json!({"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind});
@@ -411,19 +442,34 @@ impl RuntimeGraph {
                     let mut row = json!({"stepId":id,"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,
                         "resolvedVersion":found,"source":found.map(|_|"local"),
                         "match":if found.is_some(){"exact"}else{"missing"}});
-                    if let Some(own) = found.filter(|_| piece == CORE) {
+                    let latest = self.latest(piece);
+                    row["latestVersion"] = json!(latest);
+                    if piece == CORE && found.is_some() {
                         row["match"] = json!("installed");
-                        row["latestVersion"] = json!(own);
-                        if own != version {
-                            row["note"] = json!(format!(
-                                "Runs the installed {own}; the block pins {version}"
-                            ));
-                        }
                     }
+                    let has = |version| {
+                        let key = (piece.to_owned(), String::from(version));
+                        self.pieces.contains_key(&key)
+                    };
+                    row["note"] = json!(match (found, latest) {
+                        (Some(own), _) if own != version => Some(format!(
+                            "Runs the installed {own}; the block pins {version}"
+                        )),
+                        (Some(_), _) => None,
+                        (None, None) => Some(format!("No source has the piece {piece}")),
+                        (None, Some(own)) if piece == CORE =>
+                            Some(format!("{piece}@{own} has no {kind} \"{name}\"")),
+                        (None, Some(_)) if has(version) =>
+                            Some(format!("{piece}@{version} has no {kind} \"{name}\"")),
+                        // This server runs no other version than the pinned one.
+                        (None, Some(own)) => Some(format!(
+                            "Pinned {version} is not available; this server has {own}"
+                        )),
+                    });
                     row
                 };
                 let mut result = vec![];
-                if let Some(t) = &flow.definition.trigger {
+                if let Some(t) = &definition.trigger {
                     result.push(row(
                         &t.id,
                         &t.piece_name,
@@ -432,7 +478,7 @@ impl RuntimeGraph {
                         "trigger",
                     ));
                 }
-                for s in &flow.definition.steps {
+                for s in &definition.steps {
                     result.push(row(
                         &s.id,
                         &s.piece_name,

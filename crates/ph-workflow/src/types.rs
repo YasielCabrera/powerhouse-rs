@@ -401,14 +401,24 @@ pub struct Run {
     /// earlier versions.
     #[serde(default)]
     pub documents_recorded: bool,
-    /// Who published the workflow document that this run executes. The run has
-    /// the access of this person until it ends, also if somebody else publishes
-    /// the next version. None for a workflow of the settings.
+    /// Who published the workflow document that this run executes, or who tests
+    /// a block of its draft. The run has the access of this person until it
+    /// ends, also if somebody else publishes the next version. None for a
+    /// workflow of the settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<ph_sdk::Subject>,
 }
 pub(crate) fn automatic(trigger_kind: &str) -> bool {
     !matches!(trigger_kind, "manual" | "rerun" | "test")
+}
+/// Where the runs of a workflow wait for each other. The policy of the
+/// published version says nothing about a test of the draft, and such a test
+/// must not hold up its runs.
+pub(crate) fn queue_of(workflow: &str, tests_draft: bool) -> String {
+    match tests_draft {
+        true => format!("test/{workflow}"),
+        false => workflow.to_owned(),
+    }
 }
 /// The run that called this one, and the wait to end if this one fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +439,13 @@ impl Run {
             self.trigger_kind.as_str(),
             "manual" | "rerun" | "test" | "webhook" | "schedule" | "piece"
         )
+    }
+    /// The test of a block of a draft, which nobody published.
+    pub(crate) fn tests_draft(&self) -> bool {
+        self.test_step.is_some() && self.publisher.is_some()
+    }
+    pub(crate) fn queue(&self) -> String {
+        queue_of(&self.workflow_id, self.tests_draft())
     }
     pub fn step(&self, key: &str) -> Option<&StepRecord> {
         self.steps.iter().rev().find(|s| s.key == key)
