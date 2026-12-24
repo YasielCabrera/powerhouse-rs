@@ -43,7 +43,9 @@ impl SyncManager {
                 let retry = matches!(action, Repair::Retry(_));
                 let refused = |r: &Rejection| r.job == job && !r.reported;
                 if ch.rejected.get(document).is_some_and(refused) {
-                    ch.offer_document(document);
+                    if !ch.wait_again(document) {
+                        ch.offer_document(document);
+                    }
                 } else if ch.quarantined.get(document).is_some_and(|q| q.job == job) {
                     if !retry {
                         self.skip(&mut ch, document).await?;
@@ -65,6 +67,7 @@ impl SyncManager {
                 }
             }
             Repair::Rebuild => {
+                ch.send_taken_again();
                 self.retry_documents(&mut ch).await?;
                 // Re-enumerate currently authorized rows. Existing unacked
                 // pointers stay durable until the replacement scan commits.

@@ -141,6 +141,7 @@ impl SyncManager {
             id: event.stream.document_id,
             scope: event.stream.scope,
             sent: false,
+            taken: false,
         });
         Ok(())
     }
@@ -161,7 +162,11 @@ impl SyncManager {
             ch.catch_up.retain(|k, _| visible.contains_key(k));
             for (id, scopes) in &visible {
                 if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
-                    ch.catch_up.insert(id.clone(), 0);
+                    // A document that continues after a stop knows its place.
+                    let from = ch.catch_up.entry(id.clone()).or_insert(0);
+                    if ch.visible.contains_key(id) {
+                        *from = 0;
+                    }
                     ch.outbox.retain(|p| p.id != *id);
                 }
             }
@@ -225,7 +230,7 @@ impl SyncManager {
         let mut result = Vec::<Row>::new();
         let mut retired = BTreeSet::new();
         let mut bytes = 0;
-        let mut pointers = ch.outbox.iter_mut();
+        let mut pointers = ch.outbox.iter_mut().filter(|p| !p.taken);
         // Fetch exact source positions in bounded groups. Backfill and
         // per-peer ordering mean the ordinals need not be contiguous.
         'page: while result.len() < self.page_size {
@@ -293,7 +298,8 @@ impl SyncManager {
             }
         }
         ch.outbox.retain(|p| !retired.contains(&p.source));
-        let has_more = ch.outbox.len() > result.len()
+        let waiting = ch.outbox.iter().filter(|p| !p.taken).count();
+        let has_more = waiting > result.len()
             || !ch.catch_up.is_empty()
             || ch.progress.scanned < self.reactor.store().head().await?;
         // A transport envelope contains one document, branch and scope.

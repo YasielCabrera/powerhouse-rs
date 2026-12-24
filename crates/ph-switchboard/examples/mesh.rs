@@ -124,6 +124,10 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
             }
             Ok(json!(d.header.id))
         }
+        "link" => {
+            let edge = Relationship::new(&key()?, field("target")?, "child");
+            Ok(json!(c.link(&edge).await?))
+        }
         "apply" => {
             let mut action = Action::new(field("kind")?, req["input"].clone());
             if let Some(time) = req["time"].as_str() {
@@ -198,6 +202,10 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 .map(|c| c.info())
                 .collect::<Vec<_>>()
         )),
+        "letters" => {
+            let channel = sync.load(ph_sync::Role::Request, field("id")?).await?;
+            Ok(json!(channel.dead_letters))
+        }
         "sync" => {
             let peer: Peer = serde_json::from_value(req["peer"].clone())?;
             ensure!(
@@ -205,7 +213,7 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 "only local test instances"
             );
             // A debug build needs about 14 seconds for a late edit on a slow computer.
-            let limit = Duration::from_secs(50);
+            let limit = Duration::from_secs(req["limit"].as_u64().unwrap_or(50));
             if let Some(since) = req["since"].as_i64() {
                 let remote = peer.remote().since(since);
                 let transport = peer.transport(rt)?;

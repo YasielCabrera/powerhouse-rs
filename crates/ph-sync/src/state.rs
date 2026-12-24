@@ -1,6 +1,7 @@
 use crate::{
     Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     quarantine::{Quarantine, Rejection},
+    unconfirmed::Unconfirmed,
     visible::{Basis, Visible},
 };
 use anyhow::{Context, Result, ensure};
@@ -80,6 +81,9 @@ pub(crate) struct Pointer {
     pub id: String,
     pub scope: String,
     pub sent: bool,
+    /// A sent marker that the peer does not confirm now. See `Unconfirmed`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +165,8 @@ pub struct Channel {
     /// Documents that the peer refuses.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) rejected: BTreeMap<String, Rejection>,
+    #[serde(default, skip_serializing_if = "Unconfirmed::is_empty")]
+    pub(crate) unconfirmed: Unconfirmed,
     #[serde(default)]
     pub(crate) catch_up: BTreeMap<String, u64>,
     /// See `Remote::since`.
@@ -257,7 +263,7 @@ impl Channel {
             role: self.role,
             collection_id: self.collection_id.clone(),
             progress: self.progress.clone(),
-            pending: self.outbox.len(),
+            pending: self.outbox.len() + self.unconfirmed.rows(),
             staged: self.staged,
             held: self.holds.len(),
             failed: self.dead_letters.len(),
@@ -309,6 +315,7 @@ impl Channel {
             refused: BTreeSet::new(),
             quarantined: BTreeMap::new(),
             rejected: BTreeMap::new(),
+            unconfirmed: Unconfirmed::default(),
             agreed: BTreeMap::new(),
             refusals: vec![],
             marker_acks: BTreeMap::new(),

@@ -75,6 +75,7 @@ impl SyncManager {
         mail.failed
             .extend(letters.chain(ch.rejected.keys()).cloned());
         let queued = ch.outbox.iter().map(|p| &p.id);
+        let queued = queued.chain(ch.unconfirmed.documents());
         mail.outgoing.extend(queued.chain(ch.holds.keys()).cloned());
         for id in ch.visible.keys() {
             known.insert(id.clone());

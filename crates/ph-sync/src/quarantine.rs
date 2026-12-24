@@ -37,6 +37,19 @@ pub(crate) struct Quarantine {
     retry: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Cause {
+    /// The peer takes nothing for the document.
+    #[default]
+    Refused,
+    /// Some operations failed at the peer. It still takes later ones, because
+    /// they can repair the failure.
+    Repairable,
+    /// The peer holds back the document and does not say why.
+    Unconfirmed,
+}
+
 /// A document that the peer refuses. Access can be granted at any time, so an
 /// exchange tries it again now and then.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,12 +60,23 @@ pub(crate) struct Rejection {
     /// The channel sends the document at the moment.
     pub open: bool,
     attempts: u32,
-    next_attempt: i64,
+    pub next_attempt: i64,
+    #[serde(default)]
+    pub cause: Cause,
     /// The peer keeps the document stopped until somebody repairs it there. A
     /// TypeScript peer parks everything that arrives for it meanwhile, and then
     /// confirms no later operation of the channel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reported: bool,
+    /// What the channel sent of the document before it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<BTreeSet<String>>,
+}
+impl Rejection {
+    /// The channel sends nothing for the document at the moment.
+    pub fn stops(&self) -> bool {
+        !self.open && self.cause != Cause::Repairable
+    }
 }
 
 /// The rows of a document that failed, and why.
@@ -98,22 +122,22 @@ fn repairable(kind: &str) -> bool {
         "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | UNSUPPORTED
     )
 }
-/// Whether the peer holds back everything for this document until somebody
-/// repairs it there. A TypeScript server does, unless later traffic can repair
-/// the failure, and it writes the error in this form. A Rust server takes later
-/// operations and keeps them in order, so they can still be sent.
-fn stops_at_peer(letter: &DeadLetter) -> bool {
-    letter.error.starts_with("ChannelError[")
-        && !matches!(
-            letter.error_type.as_str(),
-            "AUTH_TIMESTAMP_NOT_MONOTONIC"
-                | "UNSUPPORTED_PROTOCOL"
-                | "PEER_PROTOCOL_UNSUPPORTED"
-                | "DOCUMENT_PURGED"
-                | "PURGE_PRECONDITION"
-                | "MARKER_REFUSED"
-                | "MISSING_OPERATIONS"
-        )
+/// What a dead letter of a TypeScript server, which writes the error in this
+/// form, means for its document. The server holds back everything for it until
+/// somebody repairs it there, unless later traffic can repair the failure. A
+/// Rust server keeps the operations in order and continues by itself.
+fn cause(letter: &DeadLetter) -> Option<Cause> {
+    if !letter.error.starts_with("ChannelError[") {
+        return None;
+    }
+    match letter.error_type.as_str() {
+        "DOCUMENT_PURGED" | "PURGE_PRECONDITION" | "MARKER_REFUSED" => None,
+        "AUTH_TIMESTAMP_NOT_MONOTONIC"
+        | "UNSUPPORTED_PROTOCOL"
+        | "PEER_PROTOCOL_UNSUPPORTED"
+        | "MISSING_OPERATIONS" => Some(Cause::Repairable),
+        _ => Some(Cause::Refused),
+    }
 }
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
@@ -429,36 +453,62 @@ impl SyncManager {
         rows: &[Row],
         error: &anyhow::Error,
     ) -> Result<()> {
-        self.reject_letter(ch, letter(rows, error)?, false).await
+        self.reject_letter(ch, letter(rows, error)?, Cause::Refused, false)
+            .await
     }
     /// The peer stopped these documents. Stop them here too, as a TypeScript
-    /// client does. Returns whether one of them has operations that the peer
-    /// has not confirmed, because it never will.
+    /// client does. The peer never confirms the operations that failed.
     pub(crate) async fn reject_reported(
         &self,
         ch: &mut Channel,
         reported: &[DeadLetter],
-    ) -> Result<bool> {
-        let mut unconfirmed = false;
-        for letter in reported {
-            let id = &letter.document_id;
-            if stops_at_peer(letter) && !ch.is_rejected(id) {
-                unconfirmed |= ch.outbox.iter().any(|p| p.sent && !p.marker && p.id == *id);
-                self.reject_letter(ch, letter.clone(), true).await?;
+    ) -> Result<()> {
+        for (id, rejection) in &mut ch.rejected {
+            let mut causes = reported
+                .iter()
+                .filter(|d| d.document_id == *id)
+                .filter_map(cause)
+                .peekable();
+            // Somebody repaired the other failures of the document, and later
+            // operations can repair the ones that are left.
+            if rejection.reported
+                && causes.peek().is_some()
+                && causes.all(|cause| cause == Cause::Repairable)
+            {
+                rejection.cause = Cause::Repairable;
             }
         }
-        Ok(unconfirmed)
+        for letter in reported {
+            let Some(cause) = cause(letter) else { continue };
+            ch.drop_failed(letter);
+            let id = &letter.document_id;
+            let known = |r: &Rejection| {
+                let refused = r.cause == Cause::Refused;
+                let same = r.reported && (refused || r.cause == cause);
+                // The peer can also refuse the calls for this document.
+                !r.open && (same || refused && cause == Cause::Repairable)
+            };
+            if ch.rejected.get(id).is_some_and(known) {
+                continue;
+            }
+            if cause == Cause::Refused {
+                ch.leave(u64::MAX, Some(id));
+            }
+            self.reject_letter(ch, letter.clone(), cause, true).await?;
+        }
+        Ok(())
     }
-    async fn reject_letter(
+    pub(crate) async fn reject_letter(
         &self,
         ch: &mut Channel,
         letter: DeadLetter,
+        cause: Cause,
         reported: bool,
     ) -> Result<()> {
         tracing::error!(
             channel = ch.name,
             document = letter.document_id,
-            "the peer refuses a document: {}",
+            "the peer does not accept a document: {}",
             ph_wire::redact(&letter.error)
         );
         let id = letter.document_id.clone();
@@ -475,7 +525,11 @@ impl SyncManager {
             open: false,
             attempts,
             next_attempt: parse_millis(&timestamp())? + seconds * 1000,
+            cause,
             reported,
+            scopes: (cause == Cause::Unconfirmed)
+                .then(|| ch.visible.get(&id).cloned())
+                .flatten(),
         };
         if let Some(previous) = previous {
             ch.dead_letters
@@ -502,30 +556,21 @@ impl Channel {
     }
     /// Try all documents that the peer refused once more.
     pub(crate) fn offer_again(&mut self) {
-        self.offer(|r| !r.reported);
+        self.offer(|_| true);
         for rejection in self.rejected.values_mut() {
             rejection.attempts = 0;
         }
     }
     pub(crate) fn offer_due(&mut self) -> Result<()> {
         let now = parse_millis(&timestamp())?;
-        self.offer(|r| !r.reported && r.next_attempt <= now);
+        self.offer(|r| r.next_attempt <= now);
         Ok(())
-    }
-    /// The next exchange sends a document again that the peer does not report
-    /// any more.
-    pub(crate) fn note_reports(&mut self, reported: &[DeadLetter]) {
-        for (id, rejection) in &mut self.rejected {
-            if rejection.reported && !reported.iter().any(|d| d.document_id == *id) {
-                rejection.reported = false;
-                rejection.next_attempt = 0;
-            }
-        }
     }
     fn offer(&mut self, due: impl Fn(&Rejection) -> bool) {
         let mut offered = vec![];
         for (id, rejection) in &mut self.rejected {
-            if !rejection.open && due(rejection) {
+            let stays = rejection.reported || rejection.cause == Cause::Unconfirmed;
+            if !rejection.open && !stays && due(rejection) {
                 rejection.open = true;
                 offered.push(id.clone());
             }
@@ -541,9 +586,9 @@ impl Channel {
             self.send_again(id);
         }
     }
-    /// Everything was sent, so the peer accepts the documents now.
+    /// Everything was sent and confirmed, so the peer accepts the documents now.
     pub(crate) fn settle_offers(&mut self) {
-        let open = |r: &&String| self.rejected[*r].open;
+        let open = |r: &&String| self.rejected[*r].open && !self.unconfirmed.holds(r);
         for id in self
             .rejected
             .keys()
@@ -556,13 +601,13 @@ impl Channel {
             }
         }
     }
-    fn forget_rejection(&mut self, id: &str, rejection: &Rejection) {
+    pub(crate) fn forget_rejection(&mut self, id: &str, rejection: &Rejection) {
         self.dead_letters
             .retain(|d| d.document_id != id || d.job_id != rejection.job);
     }
     /// The peer refuses the document, and no attempt runs at the moment.
     pub(crate) fn is_rejected(&self, id: &str) -> bool {
-        self.rejected.get(id).is_some_and(|r| !r.open)
+        self.rejected.get(id).is_some_and(Rejection::stops)
     }
     /// A server cannot refuse what it has received. Report rows that nobody
     /// asked for, without keeping them.

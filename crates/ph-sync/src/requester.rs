@@ -1,3 +1,4 @@
+use crate::quarantine::Cause;
 use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
@@ -114,6 +115,10 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     .any(|reason| message.contains(reason))
 }
 
+/// How long a peer can take to apply what it received, before the channel looks
+/// for a document that the peer holds back.
+const PATIENCE: Duration = Duration::from_secs(8);
+
 async fn delay(ms: u32) {
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep(Duration::from_millis(ms.into())).await;
@@ -213,11 +218,14 @@ impl SyncManager {
             };
             ch.outbox.clear();
             ch.catch_up.clear();
+            ch.unconfirmed = Default::default();
             reply = fresh;
         }
         let revision = reply.manifest.as_ref().map(|m| m.revision.clone());
         ch.negotiate(reply.manifest)?;
-        ch.ack(reply.ack_ordinal)?;
+        // A new start can confirm later rows, but it lost the ones before them.
+        ch.meet(revision.as_ref());
+        ch.confirm(reply.ack_ordinal)?;
         self.save(ch, Commit::default()).await?;
         Ok(revision)
     }
@@ -310,6 +318,9 @@ impl SyncManager {
         let mut result = Exchange::default();
         let mut awaiting = 0;
         let mut idle = 0;
+        // The last time that the peer took or confirmed something.
+        let mut progress = Instant::now();
+        let patience = PATIENCE.min(timeout / 3);
         loop {
             ensure!(started.elapsed() < timeout, "SyncTimeoutError");
             let poll = Poll {
@@ -339,7 +350,7 @@ impl SyncManager {
             }
             ch.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
             let before = ch.progress.acknowledged;
-            ch.ack(page.ack_ordinal)?;
+            ch.confirm(page.ack_ordinal)?;
             let mut reported = vec![];
             for dead in page.dead_letters {
                 let letter: crate::DeadLetter = serde_json::from_value(dead)?;
@@ -358,8 +369,10 @@ impl SyncManager {
                 }
             }
             ch.note_reports(&reported);
-            if self.reject_reported(&mut ch, &reported).await? {
-                awaiting = 0;
+            self.reject_reported(&mut ch, &reported).await?;
+            awaiting = ch.awaited(awaiting);
+            if before != ch.progress.acknowledged {
+                progress = Instant::now();
             }
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
             if count > 0 {
@@ -374,6 +387,19 @@ impl SyncManager {
                 if count == 0 {
                     delay(15).await;
                 }
+                continue;
+            }
+            if awaiting > ch.progress.acknowledged
+                && (ch.is_pinned() || progress.elapsed() >= patience)
+            {
+                ch.leave(awaiting, None);
+                let held = if ch.is_pinned() { None } else { ch.pin() };
+                if let Some(letter) = held {
+                    self.reject_letter(&mut ch, letter, Cause::Unconfirmed, false)
+                        .await?;
+                }
+                self.save(&mut ch, Commit::default()).await?;
+                awaiting = 0;
                 continue;
             }
             if awaiting > ch.progress.acknowledged {
@@ -413,9 +439,11 @@ impl SyncManager {
                         self.push_ended(&ch.id, true);
                         result.pushed += pushed;
                         awaiting = highest;
+                        progress = Instant::now();
                         continue;
                     }
                     Err(error) if is_refusal(&error) => {
+                        progress = Instant::now();
                         awaiting = if let [only] = envelopes.as_slice() {
                             self.reject(&mut ch, only.rows(), &error).await?;
                             0
@@ -451,7 +479,7 @@ impl SyncManager {
             }
             ch.settle_offers();
             self.save(&mut ch, Commit::default()).await?;
-            result.pending = ch.outbox.len();
+            result.pending = ch.unsettled();
             result.held = ch.holds.len();
             result.dead_letters = ch.dead_letters.len();
             result.processed = ch.progress.processed;
