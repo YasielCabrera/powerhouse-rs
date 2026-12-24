@@ -481,6 +481,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " long history",
+      node,
+      ["crates/ph-connect-worker/tests/history.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " wallet session",
       node,
       ["crates/ph-connect-worker/tests/protected.mjs"],

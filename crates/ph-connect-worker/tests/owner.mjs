@@ -148,7 +148,8 @@ async function purge(journal, id, type) {
 }
 // Replaces one record again and again without a cleanup, as releases before
 // the cleanup did. The last value stays and must be valid.
-async function fill({ copies, size, broken }) {
+async function fill({ copies, size, broken, space }) {
+  if (space !== undefined) limitSpace(space);
   const record = (value) =>
     JSON.stringify({ namespace: "test", key: "fill", revision: 1, value });
   await host.journal.transaction(async (tx) => {
@@ -167,6 +168,29 @@ async function fill({ copies, size, broken }) {
       await tx.query("INSERT INTO ph_records VALUES ('test','broken','{')");
   });
 }
+// Refuses values as a browser without space does, until this worker ends.
+function limitSpace(values) {
+  const { put } = IDBObjectStore.prototype;
+  IDBObjectStore.prototype.put = function (...entry) {
+    if (values-- > 0) return put.apply(this, entry);
+    throw new DOMException("no space", "QuotaExceededError");
+  };
+}
+// Writes this number of parts and one more, but never lets the browser finish.
+// So the worker ends in the middle of the change when its page closes.
+function neverFinish(parts) {
+  const { put } = IDBObjectStore.prototype;
+  IDBObjectStore.prototype.put = function (value, key) {
+    const request = put.call(this, value, key);
+    if (!String(key).includes("\n") || parts-- !== 0) return request;
+    const more = () => (this.count().onsuccess = more);
+    more();
+    new BroadcastChannel("test-held").postMessage(parts);
+    return request;
+  };
+}
+if (searchParams.has("space")) limitSpace(Number(searchParams.get("space")));
+if (searchParams.has("hold")) neverFinish(Number(searchParams.get("hold")));
 async function open(port) {
   port.addEventListener("message", async (e) => {
     if (e.data?.k === "test-approve") approval.resolve();

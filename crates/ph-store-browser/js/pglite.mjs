@@ -2,13 +2,7 @@
 // is never opened. Only this worker has a reference to the writer object.
 import { PGlite } from "@electric-sql/pglite";
 import { live } from "@electric-sql/pglite/live";
-import {
-  ProfileFiles,
-  fileLimit,
-  reclaim,
-  removeDatabase,
-  vacuum,
-} from "./files.mjs";
+import { ProfileFiles, reclaim, removeDatabase, vacuum } from "./files.mjs";
 const active = new Map();
 let next = 0;
 const schema = `
@@ -35,6 +29,21 @@ const schema = `
 const version = 1;
 // The size of the record bodies that a session replaces before it cleans up.
 const cleanupBytes = 16 * 1024 * 1024;
+const pageBytes = 16 * 1024 * 1024;
+const pages = {
+  records: {
+    key: "namespace,key",
+    position: "$1::text,$2::text",
+    columns: "namespace,key",
+  },
+  events: {
+    key: "ordinal",
+    position: "$1::bigint",
+    columns: "ordinal::text AS id,document_id",
+  },
+};
+// The worker has every attachment of the profile in its memory.
+const attachmentSpace = 512 * 1024 * 1024;
 function assert(ok, message) {
   if (!ok) throw new Error(message);
 }
@@ -42,6 +51,8 @@ globalThis.phJournal = async (handle, method, payload) => {
   const session = active.get(handle);
   assert(session, "StorageClosed");
   if (method === "load") return JSON.stringify(await session.load());
+  if (method in pages)
+    return JSON.stringify(await session.page(method, JSON.parse(payload)));
   assert(method === "commit", "UnknownJournalCommand");
   return session.commit(...JSON.parse(payload));
 };
@@ -185,6 +196,7 @@ export async function openJournal({
 export async function attachJournal(db, onFault = () => {}) {
   const owner = crypto.randomUUID();
   let replaced = 0;
+  let stored = 0;
   // PGlite 0.3.15 suppresses the normal filesystem sync while its
   // transaction flag is set, including during COMMIT. A worker may be
   // terminated before the next query. Flush before publishing a receipt,
@@ -214,7 +226,7 @@ export async function attachJournal(db, onFault = () => {}) {
     // The owner fully verifies bytes before insertion. Reads (including
     // metadata) must be made through its document authorization boundary.
     async binary({ method, hash, header, content, signal, validUntil }) {
-      return transaction(
+      const result = await transaction(
         async (tx) => {
           const check = () => {
             signal?.throwIfAborted();
@@ -237,15 +249,15 @@ export async function attachJournal(db, onFault = () => {}) {
           }
           if (method === "store") {
             check();
-            // Every attachment is in the same file. Refuse one that cannot be
-            // written, because a failed flush ends the session.
+            // Refuse one that does not fit, because a worker without memory
+            // cannot open the profile again.
             const { rows } = await tx.query(
               "SELECT pg_relation_size(reltoastrelid)::float8 AS size, EXISTS (SELECT 1 FROM ph_binary WHERE hash=$1) AS held FROM pg_class WHERE oid='ph_binary'::regclass",
               [hash],
             );
             assert(
               rows[0].held ||
-                rows[0].size + content.byteLength * 1.05 < fileLimit,
+                rows[0].size + content.byteLength * 1.05 < attachmentSpace,
               "AttachmentStorageFull: this browser has no space for another attached file. Clear Storage removes all of them",
             );
             await tx.query(
@@ -273,6 +285,14 @@ export async function attachJournal(db, onFault = () => {}) {
         },
         method === "store" || method === "remove",
       );
+      // The first cleanup of a page writes it again. After many files that is
+      // another copy of all of them, and the browser can have no space for it.
+      if (method === "store") stored += content.byteLength;
+      if (stored > cleanupBytes) {
+        stored = 0;
+        await vacuum(db);
+      }
+      return result;
     },
     async settings(name, initial) {
       return transaction(async (tx) => {
@@ -286,6 +306,21 @@ export async function attachJournal(db, onFault = () => {}) {
         ).rows[0]?.body;
       }, initial !== undefined);
     },
+    // The records or the events after the last one that the reader has, in
+    // pages. A text with all of them can be longer than a browser permits.
+    async page(table, after) {
+      const { key, position, columns } = pages[table];
+      const { rows } = await db.query(
+        `SELECT ${columns},body FROM (
+           SELECT *,sum(octet_length(body)) OVER (ORDER BY ${key}) AS size FROM (
+             SELECT * FROM ph_${table} ${after.length ? `WHERE (${key})>(${position})` : ""}
+             ORDER BY ${key} LIMIT 5000) page) sized
+         WHERE size-octet_length(body)<${pageBytes} ORDER BY ${key}`,
+        after,
+        { rowMode: "array" },
+      );
+      return rows;
+    },
     async load() {
       return db.transaction(async (tx) => {
         const meta = (
@@ -295,16 +330,6 @@ export async function attachJournal(db, onFault = () => {}) {
           )
         ).rows[0];
         assert(meta, "StorageOwnerLost");
-        const records = await tx.query(
-          "SELECT namespace,key,body FROM ph_records ORDER BY namespace,key",
-          [],
-          { rowMode: "array" },
-        );
-        const events = await tx.query(
-          "SELECT ordinal::text,document_id,body FROM ph_events ORDER BY ph_events.ordinal",
-          [],
-          { rowMode: "array" },
-        );
         const purged = await tx.query(
           "SELECT document_id FROM ph_purged ORDER BY document_id",
         );
@@ -313,8 +338,9 @@ export async function attachJournal(db, onFault = () => {}) {
           position: meta.position,
           data: {
             head: meta.head,
-            records: records.rows,
-            events: events.rows,
+            // The reader asks for their pages.
+            records: [],
+            events: [],
             purged: purged.rows.map((r) => r.document_id),
             validUntil: null,
           },

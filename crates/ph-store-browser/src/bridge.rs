@@ -39,11 +39,41 @@ impl PGlite {
         });
         rx.await.map_err(backend)?
     }
+    /// Reads a table in pages. Each one starts after the last row before it.
+    async fn read(
+        &self,
+        rows: &mut Vec<Row>,
+        table: &'static str,
+        key: fn(&Row) -> Vec<&String>,
+    ) -> Result<()> {
+        loop {
+            let after = rows.last().map(key).unwrap_or_default();
+            let request = serde_json::to_string(&after).map_err(backend)?;
+            let page: Vec<Row> =
+                serde_json::from_str(&self.invoke(table, request).await?).map_err(backend)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            rows.extend(page);
+        }
+    }
 }
+type Row = (String, String, String);
 #[async_trait]
 impl Journal for PGlite {
     async fn load(&self) -> Result<Loaded> {
-        serde_json::from_str(&self.invoke("load", String::new()).await?).map_err(backend)
+        let mut loaded: Loaded =
+            serde_json::from_str(&self.invoke("load", String::new()).await?).map_err(backend)?;
+        let Delta {
+            records, events, ..
+        } = &mut loaded.data;
+        self.read(records, "records", |(namespace, key, _)| {
+            vec![namespace, key]
+        })
+        .await?;
+        self.read(events, "events", |(ordinal, ..)| vec![ordinal])
+            .await?;
+        Ok(loaded)
     }
     fn groups(&self) -> bool {
         true
