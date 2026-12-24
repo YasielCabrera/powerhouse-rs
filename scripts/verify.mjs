@@ -345,6 +345,7 @@ if (profiles.has("interop")) {
     "protected.mjs",
     "deployment.mjs",
     "host-stop.mjs",
+    "store-taken.mjs",
     "renown.mjs",
     "renown-directory.mjs",
     "credential-move.mjs",

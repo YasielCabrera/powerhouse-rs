@@ -1,6 +1,6 @@
 use @CRATE@::{models, pieces, processors, subgraphs};
 use clap::Parser;
-use ph_switchboard::{Builder, Options, dotenv};
+use ph_switchboard::{Builder, Options, dotenv, runtime::LOST};
 use std::{path::Path, pin::pin};
 
 fn main() -> anyhow::Result<()> {
@@ -40,9 +40,11 @@ async fn serve(options: Options) -> anyhow::Result<()> {
         return Ok(());
     };
     println!("Open {}/graphql and run {{ noteStats {{ count pinned }} }}", server.url());
-    tokio::select! {
-        _ = server.lost().cancelled_owned() => (),
-        result = stop => result?,
-    }
-    server.stop().await
+    // When another server takes the store, the error gives an exit code other
+    // than 0, so that a supervisor starts this server again.
+    let result = tokio::select! {
+        _ = server.lost().cancelled_owned() => Err(anyhow::anyhow!(LOST)),
+        result = stop => result,
+    };
+    result.and(server.stop().await)
 }

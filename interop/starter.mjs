@@ -19,6 +19,7 @@ import {
   forgetRepository,
   runWorkflow,
   sdkRepository,
+  takeStore,
 } from "./generated-project.mjs";
 
 const target = resolve(process.env.CARGO_TARGET_DIR ?? "target");
@@ -141,6 +142,17 @@ async function workflow() {
   execFileSync(exe("ph-rs"), ["stop", ...app], { stdio: "ignore" });
   await closed;
   console.log("PASS a workflow used the blocks of a generated Rust piece");
+  // After this exit code, a supervisor starts the server again.
+  const file = join(project, "server.json");
+  const settings = JSON.parse(readFileSync(file, "utf8"));
+  settings.node.leaseMs = 3000;
+  writeFileSync(file, JSON.stringify(settings));
+  await start("--config", "server.json");
+  takeStore(join(project, ".server"));
+  assert.deepEqual(await closed, [1, null]);
+  console.log(
+    "PASS a generated server that lost its store ended with an error",
+  );
 }
 try {
   if (!process.env.PH_STARTER_BUILT) {
