@@ -106,10 +106,9 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         }
         "jobStatus" => {
             let id = id(args, &["jobId"])?;
-            let job = ctx
-                .view
-                .job(id)
-                .await?
+            let job = ctx.view.job(id).await?;
+            ctx.leased()?;
+            let job = job
                 .filter(|job| ctx.can_read(&job.document_id))
                 .unwrap_or_else(|| Job::missing(id));
             Ok(ph_sdk::graphql_job(&job))

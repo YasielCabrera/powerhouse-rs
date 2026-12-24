@@ -806,8 +806,19 @@ impl RequestContext {
         let limit = self.host.limits.max_package_subscriptions;
         Ok(self.host.subscriptions.enter(limit)?)
     }
+    /// Whether the account may still ask, and whether this server can answer.
     pub fn valid(&self) -> Result<()> {
         ensure!(self.host.current(&self.identity)?, Fault::UNAUTHENTICATED);
+        self.leased()
+    }
+    /// Without the lease of the store another server can have changed the
+    /// permissions, so nobody gets an answer from the ones in memory.
+    pub(crate) fn leased(&self) -> Result<()> {
+        let store = self.host.reactor.store();
+        ensure!(
+            store.writable(),
+            StoreError::LeaseLost("permissions".into())
+        );
         Ok(())
     }
     /// Whether the server itself asks, for a processor of a package.
@@ -858,6 +869,7 @@ impl RequestContext {
     }
     pub async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
         let k = self.host.reactor.resolve(key).await?;
+        self.leased()?;
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
@@ -874,6 +886,7 @@ impl RequestContext {
     /// Like `get`, without the relationships and the folders of the document.
     pub async fn get_bare(&self, key: &DocumentKey) -> Result<Option<Document>> {
         let k = self.host.reactor.resolve(key).await?;
+        self.leased()?;
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
@@ -887,6 +900,7 @@ impl RequestContext {
     pub async fn sources(&self, key: &DocumentKey) -> Result<Vec<ph_sdk::reactor::Edge>> {
         self.valid()?;
         let mut edges = self.view.sources(key, None).await?;
+        self.leased()?;
         let readable = self.reader();
         edges.retain(|edge| readable(&edge.source_id) && readable(&edge.target_id));
         Ok(edges)
@@ -901,6 +915,7 @@ impl RequestContext {
             .await?;
         }
         let mut docs = self.view.find(filter).await?;
+        self.leased()?;
         let readable = self.reader();
         docs.retain(|doc| readable(&doc.header.id));
         for doc in &mut docs {

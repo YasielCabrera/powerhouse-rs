@@ -466,7 +466,10 @@ impl ServerHandler for Tools {
         self.host
             .request(id)
             .valid()
-            .map_err(|_| ErrorData::invalid_request("unauthenticated", None))?;
+            .map_err(|error| match ph_api::store_unavailable(&error) {
+                Some(reason) => ErrorData::internal_error(reason, None),
+                None => ErrorData::invalid_request("unauthenticated", None),
+            })?;
         Ok(ListToolsResult::with_all_items(self.tools().to_vec()))
     }
     async fn call_tool(

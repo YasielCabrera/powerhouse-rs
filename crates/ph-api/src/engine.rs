@@ -558,11 +558,10 @@ const SERVER_CODES: [&str; 22] = [
 ];
 
 const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
-/// The server cannot write now. HTTP answers have the status 503.
+/// The server has no lease of its store now. HTTP answers have the status 503.
 pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 /// Why a write is refused while the server has no lease on its store.
-pub const NOT_WRITABLE: &str =
-    "The server cannot write now, because it lost the connection to its store. Try again later.";
+pub const NOT_WRITABLE: &str = "The server cannot check permissions or write now, because it lost the connection to its store. Try again later.";
 
 /// An error with the text, the code and the other fields that a client receives.
 #[derive(Clone, Debug)]
@@ -912,18 +911,13 @@ fn field(
                 let result = async {
                     let (session, request) =
                         context(&ctx, &parent, &name, &catalog.inputs, &declared)?;
-                    let store = session.host.reactor.store().clone();
-                    let refused = || {
-                        let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
-                        Err(graphql_error(refusal.into()))
-                    };
-                    let writes = parent == "Mutation";
-                    if writes && !store.writable() {
-                        return refused();
-                    }
                     let result = graph.resolve(&session, request).await;
-                    if writes && result.is_err() && !store.writable() {
-                        return refused();
+                    // A read without the lease can miss what the caller may
+                    // see. A write that is done stays done.
+                    let sure = result.is_ok() && parent == "Mutation";
+                    if !sure && !session.host.reactor.store().writable() {
+                        let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
+                        return Err(graphql_error(refusal.into()));
                     }
                     let place = Place {
                         graph: graph.as_ref(),

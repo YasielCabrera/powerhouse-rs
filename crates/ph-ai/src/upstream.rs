@@ -163,7 +163,12 @@ impl Gateway {
         // no detached proxy task or buffer of the complete conversation.
         let stream = async_stream::try_stream! {
             while let Some(chunk)=upstream.chunk().await.map_err(|_|std::io::Error::other("provider stream interrupted"))?{
-                if !ctx.is_admin().unwrap_or(false){break;}
+                match ctx.is_admin() {
+                    Ok(true)=>{}
+                    // The answer is not complete, so it must not look like that.
+                    Err(e) if ph_api::store_unavailable(&e).is_some()=>Err(std::io::Error::other("the store is not available"))?,
+                    _=>break,
+                }
                 yield chunk;
             }
         };

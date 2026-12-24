@@ -1063,6 +1063,7 @@ impl Installation {
             // GraphQL and MCP also read with POST. They refuse each write.
             let mixed = path.starts_with("/graphql") || path == "/mcp";
             let writes = !mixed && !req.method().is_safe();
+            let answers = !mixed && path != "/ready";
             let store = store.clone();
             async move {
                 let refuse = || {
@@ -1099,7 +1100,11 @@ impl Installation {
                     ),
                 };
                 controller.request(started.elapsed());
-                if writes && result.status().is_server_error() && !store.writable() {
+                // Without the lease nobody knows what this caller may do, so an
+                // answer such as "not found" is not final.
+                let status = result.status();
+                let failed = status.is_client_error() || status.is_server_error();
+                if answers && failed && !store.writable() {
                     return refuse();
                 }
                 result
