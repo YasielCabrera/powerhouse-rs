@@ -162,6 +162,35 @@ try {
     [false, count, 1],
   );
   assert.match(plan.manual.join("\n"), /lab-reports[^]*lab_reports/);
+  const remotes = Object.fromEntries(plan.remotes.map((r) => [r.name, r]));
+  assert.deepEqual(remotes.partner.peer, {
+    id: "typescript-channel-partner",
+    url: "https://partner.example/graphql",
+    drive: ids.team,
+    branch: "main",
+    documents: [ids.child],
+    scopes: ["global", "document"],
+    authenticated: false,
+    audience: null,
+    attachments: "auto",
+    intervalMs: 9000,
+    allowInsecureHttp: false,
+  });
+  assert.deepEqual(remotes.partner.notKept, [
+    "user and password of url",
+    "query of url",
+    "headers",
+    "requestTimeoutMs",
+    "retryBaseDelayMs",
+  ]);
+  assert.equal(remotes.neighbor.peer.intervalMs, 2000);
+  assert.match(
+    remotes.neighbor.notKept.join("\n"),
+    /pollIntervalMs[^]*allowInsecureHttp/,
+  );
+  assert(!remotes.branch.peer);
+  assert.match(remotes.branch.reason, /did not move/);
+  assert.doesNotMatch(JSON.stringify(plan), /hidden/);
   assert(!existsSync(data));
   if (url) {
     const tables = `SELECT count(*)::int AS n FROM pg_class WHERE relname LIKE 'ph\\_store%'`;
@@ -187,6 +216,7 @@ try {
   assert.notEqual(child.exitCode, 0);
   const report = await move();
   assert.deepEqual(report.skipped, plan.skipped);
+  assert.deepEqual(report.remotes, plan.remotes);
   assert.equal(report.documents + report.unchanged, count);
   assert(report.documents > 0 && report.unchanged > 0, JSON.stringify(report));
   assert.equal(report.rejectedOperations, 1);
@@ -194,7 +224,18 @@ try {
     report.attachments.missing.map(({ hash }) => hash),
     [hashes.lost],
   );
-  const { head } = await ph(...server, "doctor");
+  // The settings accept the entry of a remote as it is.
+  const connected = join(root, "connected.json");
+  const peers = report.remotes.flatMap(({ peer }) => peer ?? []);
+  peers[0].allowInsecureHttp = true;
+  writeFileSync(
+    connected,
+    JSON.stringify({ ...JSON.parse(readFileSync(settings)), peers }),
+  );
+  const { head } = await ph(
+    ...server.map((value) => (value === settings ? connected : value)),
+    "doctor",
+  );
   const again = await move();
   assert.deepEqual(
     ["documents", "erased", "permissions"].map((key) => again[key]),

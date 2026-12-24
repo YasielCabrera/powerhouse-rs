@@ -219,6 +219,46 @@ async function attachments(store) {
     });
 }
 
+// A connection to another server. A value that does not move can be a token, so
+// only its name leaves this program.
+function remote(row) {
+  const lost = [];
+  const { url, pollIntervalMs, ...others } = row.channel_parameters ?? {};
+  // "drive.<branch>.<drive>", and only the branch can contain a dot.
+  const [, branch, drive] =
+    /^drive\.(.+)\.([^.]+)$/s.exec(row.collection_id) ?? [];
+  if (!drive) lost.push("collection_id");
+  else if (branch !== row.filter_branch) lost.push("filter_branch");
+  let address;
+  if (typeof url === "string" && URL.canParse(url)) {
+    const { protocol, host, pathname, username, password, search, hash } =
+      new URL(url);
+    address = `${protocol}//${host}${pathname}`;
+    if (username || password) lost.push("user and password of url");
+    if (search) lost.push("query of url");
+    if (hash) lost.push("fragment of url");
+  } else lost.push("url");
+  const valid =
+    Number.isInteger(pollIntervalMs) &&
+    pollIntervalMs >= 50 &&
+    pollIntervalMs <= 86_400_000;
+  if (pollIntervalMs !== undefined && !valid) lost.push("pollIntervalMs");
+  lost.push(...Object.keys(others).sort());
+  // The store of an earlier release does not have these two columns.
+  if (row.bound_address) lost.push("bound_address");
+  if (row.persistence && row.persistence !== "durable")
+    lost.push("persistence");
+  return {
+    name: row.name,
+    id: row.channel_id || row.name,
+    ...{ drive, branch, url: address },
+    documents: row.filter_document_ids ?? [],
+    scopes: row.filter_scopes ?? [],
+    intervalMs: valid ? pollIntervalMs : undefined,
+    lost,
+  };
+}
+
 // What the formats do not allow to move. It stays work for the operator.
 async function remainder(store, reads) {
   const processors = await store.query(
@@ -232,17 +272,14 @@ async function remainder(store, reads) {
     );
   const remotes = await store.query(
     "sync_remotes",
-    `SELECT collection_id AS id, channel_parameters->>'url' AS url
-     FROM reactor.sync_remotes WHERE channel_type='gql' ORDER BY 1,2`,
+    `SELECT * FROM reactor.sync_remotes WHERE channel_type='gql' ORDER BY name`,
   );
-  for (const { id, url } of remotes) {
-    if (!URL.canParse(url)) continue;
-    const { origin, pathname } = new URL(url);
+  for (const row of remotes) write("remote", remote(row));
+  if (remotes.length)
     write(
       "manual",
-      `The server synchronizes ${id} with ${origin}${pathname}. Connect it again with "ph-rs sync" or in the settings of this server`,
+      `Connections to other servers are not copied: ${remotes.length}. "remotes" has each one. Add its "peer" to "peers" in the settings of this server, with "authenticated" if the other server needs a token`,
     );
-  }
   const { rows } = await reads.query(
     `SELECT DISTINCT table_schema AS name FROM information_schema.tables
      WHERE table_type='BASE TABLE' AND table_schema NOT LIKE 'pg\\_%'

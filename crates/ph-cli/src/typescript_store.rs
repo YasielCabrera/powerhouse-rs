@@ -26,6 +26,7 @@ pub enum Record {
     Marker(Marker),
     Permissions(Permissions),
     Attachment(Header),
+    Remote(Remote),
     /// Work that stays for the operator.
     Manual(String),
 }
@@ -61,6 +62,22 @@ pub struct Permissions {
     pub protected: Option<bool>,
     pub users: Vec<Grant>,
     pub operations: Vec<Grant>,
+}
+/// A connection of the TypeScript server to another one.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Remote {
+    pub name: String,
+    pub id: String,
+    pub drive: Option<String>,
+    pub branch: Option<String>,
+    /// Without credentials.
+    pub url: Option<String>,
+    pub documents: Vec<String>,
+    pub scopes: Vec<String>,
+    pub interval_ms: Option<u64>,
+    /// The names of the settings that have no counterpart here.
+    pub lost: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
