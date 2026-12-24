@@ -1,61 +1,24 @@
-use super::*;
+use super::{
+    outputs::{self, nodes},
+    *,
+};
 use crate::{
     CORE,
     redact::Known,
     versions::{Fit, is_host_bound},
 };
-use std::{collections::BTreeMap, sync::LazyLock};
-
-fn nodes(v: &Value, depth: usize) -> Vec<Value> {
-    if depth > 8 {
-        return vec![];
-    }
-    let one = |k: &str, v: &Value| {
-        let kind = match v {
-            Value::Object(_) => "object",
-            Value::Array(_) => "array",
-            Value::Number(_) => "number",
-            Value::Bool(_) => "boolean",
-            Value::String(_) => "string",
-            Value::Null => "null",
-        };
-        let mut node = json!({"name":k,"type":kind});
-        let children = nodes(v, depth + 1);
-        if !children.is_empty() {
-            node["children"] = json!(children);
-        }
-        node
-    };
-    match v {
-        Value::Array(v) => v.first().map(|n| one("0", n)).into_iter().collect(),
-        Value::Object(v) => v.iter().map(|(k, v)| one(k, v)).collect(),
-        _ => vec![],
-    }
-}
-/// Examples of what the core blocks give to later steps.
-fn core_output(name: &str) -> Value {
-    match name {
-        "branch" => json!({"result":true}),
-        "assert" => json!({"value":""}),
-        "router" => json!({"branch":"","index":0}),
-        "loop" => json!({"iterations":[],"item":null}),
-        "approval" => json!({"approved":false,"reason":"","decidedBy":"","decidedAt":""}),
-        "delay" => json!({"resumedAt":""}),
-        "schedule" => json!({"scheduledFor":"","firedAt":"","timezone":""}),
-        "webhook" => json!({"body":{},"headers":{},"queryParams":{},"method":""}),
-        "waitForWebhook" => json!({"body":{},"headers":{},"queryParams":{}}),
-        _ => Value::Null,
-    }
-}
+use std::{cmp::Reverse, collections::BTreeMap, sync::LazyLock};
 
 /// The descriptor of each installed piece by its name and version, in the shape
 /// of TypeScript.
 pub(super) type Pieces = BTreeMap<(String, String), Value>;
 /// `interop/block-forms.mjs` takes it from TypeScript.
-static CORE_PIECE: LazyLock<Value> = LazyLock::new(|| {
+pub(super) static CORE_PIECE: LazyLock<Value> = LazyLock::new(|| {
     let text = include_str!("../../schema/core-blocks.json");
     serde_json::from_str(text).expect("valid core blocks")
 });
+/// As in TypeScript, how many blocks of one piece a search shows.
+const BLOCKS: usize = 50;
 const LISTS: [(&str, &str); 2] = [("action", "actions"), ("trigger", "triggers")];
 
 pub(super) fn installed(engine: &Engine) -> Pieces {
@@ -212,40 +175,47 @@ impl Listed<'_> {
         }
         out
     }
-    /// The blocks of this kind that have the words, or all if the piece has them.
-    fn matching(&self, kind: &str, search: &str) -> Option<Value> {
+    /// The blocks of this kind that match the words, with the best one first.
+    fn matching(&self, kind: &str, query: &[String]) -> Option<(search::Match, Value)> {
         let key = LISTS.iter().find(|(name, _)| *name == kind)?.1;
-        let has = |text: String| text.to_lowercase().contains(search);
-        let whole = !search.is_empty() && has(format!("{} {}", self.name, self.title()));
-        let mut hits = vec![];
-        for entry in list(&self.piece[key]) {
-            let text = |key: &str| or(&entry[key], "");
-            let (name, title) = (text("name"), text("displayName"));
-            let description = text("description");
-            if !whole && !has(format!("{name} {title} {description}")) {
-                continue;
-            }
-            hits.push(
-                json!({"pieceName":self.name,"pieceVersion":self.version,"name":name,
+        let entries = list(&self.piece[key]);
+        let categories = list(&self.piece["categories"]).iter();
+        let piece = search::Piece {
+            name: self.name,
+            title: self.title(),
+            description: or(&self.piece["description"], ""),
+            categories: categories.filter_map(Value::as_str).collect(),
+            blocks: entries
+                .iter()
+                .map(|entry| search::Block {
+                    name: or(&entry["name"], ""),
+                    title: or(&entry["displayName"], ""),
+                    description: or(&entry["description"], ""),
+                })
+                .collect(),
+        };
+        let found = piece.find(query)?;
+        let hits = found.blocks.iter().take(BLOCKS).map(|at| {
+            let (entry, block) = (&entries[*at], &piece.blocks[*at]);
+            json!({"pieceName":self.name,"pieceVersion":self.version,"name":block.name,
                 "pieceDisplayName":self.title(),"logoUrl":or(&self.piece["logoUrl"],""),
-                "displayName":title,"description":description,"kind":kind,
-                "strategy":entry["strategy"],"unsupported":self.refusal(entry)}),
-            );
-        }
+                "displayName":block.title,"description":block.description,"kind":kind,
+                "strategy":entry["strategy"],"unsupported":self.refusal(entry)})
+        });
         let mut out = self.summary();
         out["pieceName"] = json!(self.name);
         out["pieceVersion"] = json!(self.version);
         out["source"] = json!("local");
         out["unsupported"] = self.refusal(&Value::Null).clone();
-        out["namedPiece"] = json!(whole);
-        out["blocks"] = json!(hits);
-        (!hits.is_empty()).then_some(out)
+        out["namedPiece"] = json!(found.named);
+        out["blocks"] = hits.collect();
+        Some((found, out))
     }
 }
 impl RuntimeGraph {
     /// By title, and the versions of a piece from the last to the first.
     fn listed(&self) -> Vec<Listed<'_>> {
-        let pieces = self.pieces.iter().rev();
+        let pieces = self.pieces.iter();
         let mut pieces = pieces
             .map(|((name, version), piece)| Listed {
                 name,
@@ -253,8 +223,47 @@ impl RuntimeGraph {
                 piece,
             })
             .collect::<Vec<_>>();
-        pieces.sort_by_key(|piece| piece.title().to_lowercase());
+        // One that is no semantic version is older than all others.
+        let age = |version| Reverse((semver::Version::parse(version).ok(), version));
+        pieces.sort_by_cached_key(|piece| (piece.name, age(piece.version)));
+        // All versions of a piece are where the title of the newest one is.
+        let mut titles = BTreeMap::new();
+        for piece in &pieces {
+            let title = || piece.title().to_lowercase();
+            titles.entry(piece.name).or_insert_with(title);
+        }
+        pieces.sort_by(|a, b| (&titles[a.name], a.name).cmp(&(&titles[b.name], b.name)));
         pieces
+    }
+    /// Only the newest version of each piece, because a new step gets that one.
+    /// As in TypeScript, the core blocks are not among them. The editor has its
+    /// own list of these.
+    fn search(&self, a: &Value) -> Value {
+        let query = search::tokens(a["query"].as_str().unwrap_or(""));
+        let limit = a["limit"].as_i64().unwrap_or(20).clamp(1, 50) as usize;
+        // An empty filter permits everything.
+        let permits = |filter: &str, own: &[Value]| {
+            let wanted = list(&a[filter]);
+            wanted.is_empty() || own.iter().any(|v| wanted.contains(v))
+        };
+        let kind = a["kind"].as_str().unwrap_or_default();
+        let mut pieces = self.listed();
+        pieces.dedup_by_key(|piece| piece.name);
+        pieces.retain(|piece| piece.name != CORE);
+        let allowed = pieces.iter().filter(|p| {
+            permits("sources", &[json!("local")])
+                && permits("categories", list(&p.piece["categories"]))
+        });
+        let mut found: Vec<_> = allowed
+            .filter_map(|piece| {
+                let (found, out) = piece.matching(kind, &query)?;
+                let refused = !out["unsupported"].is_null();
+                Some((search::order(found.score, refused, piece.title()), out))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let found: Vec<_> = found.into_iter().take(limit).map(|(_, out)| out).collect();
+        json!({"status":"ready","pieces":found,"indexedPieces":pieces.len(),"error":null})
     }
     /// The newest installed version of a piece.
     pub(super) fn latest(&self, piece: &str) -> Option<&str> {
@@ -319,20 +328,10 @@ impl RuntimeGraph {
         if !desc["outputTree"].is_null() {
             return Ok(desc["outputTree"].clone());
         }
-        let sample = if core {
-            core_output(or(&desc["name"], ""))
-        } else {
-            desc["sampleData"].clone()
-        };
-        let fields = nodes(&sample, 0);
-        let source = if fields.is_empty() {
-            "none"
-        } else if core {
-            "static"
-        } else {
-            "sample"
-        };
-        Ok(json!({"source":source,"nodes":fields}))
+        Ok(match core {
+            true => outputs::core(or(&desc["name"], "")),
+            false => outputs::of_piece(desc),
+        })
     }
     /// The options of a piece come from its code, which can use a credential.
     /// Options that it reads from the Reactor have the access of this host.
@@ -572,24 +571,7 @@ impl RuntimeGraph {
             return Ok(pieces.iter().map(Listed::catalog).collect());
         }
         if field == "searchPieces" {
-            let search = a["query"].as_str().unwrap_or("").trim().to_lowercase();
-            let limit = a["limit"].as_u64().unwrap_or(25).min(250) as usize;
-            // An empty filter permits everything.
-            let permits = |filter: &str, own: &[Value]| {
-                let wanted = list(&a[filter]);
-                wanted.is_empty() || own.iter().any(|v| wanted.contains(v))
-            };
-            let kind = a["kind"].as_str().unwrap_or_default();
-            let matches = pieces
-                .iter()
-                .filter(|p| {
-                    permits("sources", &[json!("local")])
-                        && permits("categories", list(&p.piece["categories"]))
-                })
-                .filter_map(|p| p.matching(kind, &search))
-                .take(limit)
-                .collect::<Vec<_>>();
-            return Ok(json!({"status":"ready","pieces":matches,"indexedPieces":pieces.len()}));
+            return Ok(self.search(a));
         }
         let version = a["version"].as_str();
         let found = pieces.iter().find(|p| {

@@ -1,0 +1,101 @@
+{
+  "schedule": [
+    {
+      "name": "scheduledFor",
+      "type": "DateTime!",
+      "description": "The slot that came due (ISO 8601)"
+    },
+    {
+      "name": "firedAt",
+      "type": "DateTime!",
+      "description": "When the run actually started"
+    },
+    { "name": "timezone", "type": "String!" },
+    { "name": "cron", "type": "String", "description": "Cron mode only" },
+    { "name": "everyMs", "type": "Int", "description": "Interval mode only" }
+  ],
+  "webhook": [
+    {
+      "name": "method",
+      "type": "String!",
+      "description": "Uppercase HTTP method"
+    },
+    { "name": "path", "type": "String!" },
+    {
+      "name": "headers",
+      "type": "JSONObject!",
+      "description": "Lowercased names; credentials redacted"
+    },
+    { "name": "queryParams", "type": "JSONObject!" },
+    {
+      "name": "body",
+      "type": "Unknown",
+      "description": "Parsed JSON or form fields; text otherwise"
+    }
+  ],
+  "branch": [
+    { "name": "operator", "type": "String!" },
+    { "name": "left", "type": "value" },
+    { "name": "right", "type": "value" },
+    { "name": "result", "type": "Boolean!" }
+  ],
+  "router": [
+    {
+      "name": "branch",
+      "type": "String",
+      "description": "The matched branch's name; null for otherwise"
+    },
+    {
+      "name": "index",
+      "type": "Int",
+      "description": "The matched branch, from 1; null for otherwise"
+    }
+  ],
+  "loop": [
+    {
+      "name": "item",
+      "type": "value",
+      "description": "The current item; the last one after the loop"
+    },
+    { "name": "index", "type": "Int!", "description": "From 1" },
+    { "name": "count", "type": "Int", "description": "Set after the loop" },
+    {
+      "name": "iterations",
+      "type": "array",
+      "description": "Set after the loop: each item's step outputs",
+      "children": [
+        { "name": "index", "type": "Int!" },
+        { "name": "item", "type": "value" },
+        { "name": "steps", "type": "JSONObject!" }
+      ]
+    }
+  ],
+  "assert": [{ "name": "value", "type": "value" }],
+  "delay": [{ "name": "resumedAt", "type": "DateTime!" }],
+  "approval": [
+    { "name": "approved", "type": "Boolean!" },
+    { "name": "reason", "type": "String" },
+    {
+      "name": "decidedBy",
+      "type": "String",
+      "description": "The approver's DID"
+    },
+    { "name": "decidedAt", "type": "DateTime!" }
+  ],
+  "stop": [
+    {
+      "name": "response",
+      "type": "JSONObject",
+      "description": "The answer sent, when one was set"
+    }
+  ],
+  "waitForWebhook": [
+    {
+      "name": "body",
+      "type": "Unknown",
+      "description": "The resuming request's body"
+    },
+    { "name": "headers", "type": "JSONObject!" },
+    { "name": "queryParams", "type": "JSONObject!" }
+  ]
+}

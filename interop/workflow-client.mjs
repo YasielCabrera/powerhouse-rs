@@ -216,15 +216,12 @@ try {
   assert.deepEqual(names(triggers), Object.keys(descriptor.triggers).sort());
   assert.equal(summary.actionCount, actions.length);
   assert.equal(summary.triggerCount, triggers.length);
-  for (const [kind, word] of Object.entries({
-    action: "document",
-    trigger: "webhook",
-  })) {
-    const found = await need("searchPieces", word, { kind });
+  for (const kind of ["action", "trigger"]) {
+    const found = await need("searchPieces", "document", { kind });
     assert.equal(found.status, "ready");
     assert(
       found.pieces.some((v) => v.blocks.length),
-      word,
+      kind,
     );
   }
 
