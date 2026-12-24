@@ -14,7 +14,7 @@ features = ["server"]
 port = 3000
 
 [package.metadata.powerhouse.desktop]
-binary = "desktop"
+binary = "@PROJECT@-desktop"
 identifier = "dev.powerhouse.@PROJECT@"
 productName = "@TITLE@"
 features = ["desktop"]
@@ -55,8 +55,9 @@ name = "switchboard"
 path = "src/bin/switchboard.rs"
 required-features = ["server"]
 
+# The installers of two projects on one computer need different names.
 [[bin]]
-name = "desktop"
+name = "@PROJECT@-desktop"
 path = "src/bin/desktop.rs"
 required-features = ["desktop"]
 

@@ -181,7 +181,7 @@ try {
     runWorkflow(project, target);
     console.log("PASS ph-rs use moved every crate of the SDK to a revision");
     cargo("run", "--", "Notes from Rust");
-    cargo("build", "--features", "desktop", "--bin", "desktop");
+    cargo("build", "--features", "desktop", "--bin", "team-notes-desktop");
     execFileSync(exe("ph-rs"), ["run", ...app, "build"], {
       env,
       stdio: ["ignore", "ignore", "inherit"],
