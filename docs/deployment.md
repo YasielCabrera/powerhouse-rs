@@ -77,7 +77,7 @@ You can also mount them read-only at the same paths. The files must be readable 
 One server at a time writes to a store. [One writer for each store](operations.md#one-writer-for-each-store) has the rules. For containers they mean:
 
 - **Stop the old container before the new one starts.** `docker compose up` does this when it replaces a container. In Kubernetes, use one replica and the `Recreate` strategy. A rolling update never ends, because the new server gets ready only after the old one has stopped.
-- **Give the server time to stop.** After `SIGTERM` it waits up to `server.drainSeconds` for the open requests, and then as long for background work. The default is 30. Most stops take less than a second. Docker kills a container after 10 seconds unless you set more. The compose file sets `stop_grace_period: 75s`. Set `terminationGracePeriodSeconds: 75` in Kubernetes.
+- **Give the server time to stop.** After `SIGTERM` it waits up to `server.drainSeconds` for the open requests, and then as long for background work. The default is 30. Most stops take less than a second. A stop during the start also gives the lease back, so the next start does not wait for it. Docker kills a container after 10 seconds unless you set more. The compose file sets `stop_grace_period: 75s`. Set `terminationGracePeriodSeconds: 75` in Kubernetes.
 - **After a crash, wait for the lease.** The new server answers `/health` and waits up to 35 seconds for the lease of the old one.
 - **Use `/health` for restarts and `/ready` for traffic.** `/health` also answers 200 while the server waits for its store or lost its database. A restart would not help then.
 

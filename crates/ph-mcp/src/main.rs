@@ -29,19 +29,29 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let runtime = Runtime::open(Config {
+    // Standard output has the protocol.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .init();
+    // A request to stop also ends a start that is not done.
+    let mut stop = std::pin::pin!(ph_runtime::shutdown_signal());
+    let open = Runtime::open(Config {
         memory: args.memory,
         examples: !args.no_examples,
         packages: args.package,
         ..Config::at(args.data_dir)
-    })
-    .await
-    .map_err(|error| {
+    });
+    let opened = ph_runtime::unless_stopped(open, stop.as_mut()).await;
+    let opened = opened.map_err(|error| {
         if !error.is::<ph_runtime::StoreInUse>() {
             return error;
         }
         error.context("another process uses this store. If it is a server, connect this client to it with `ph-rs mcp --url`, such as `ph-rs mcp --url http://localhost:4001`")
     })?;
+    let Some(runtime) = opened else {
+        return Ok(());
+    };
     let options = Options {
         allow_writes: Some(args.allow_writes),
         allow_delete: Some(args.allow_delete),
@@ -55,8 +65,12 @@ async fn main() -> Result<()> {
         let server = tools.serve(rmcp::transport::stdio()).await?;
         server.waiting().await?;
         Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    runtime.close().await?;
-    service
+    };
+    let stopped = tokio::select! {
+        result = service => return runtime.close().await.and(result),
+        stopped = stop => stopped,
+    };
+    runtime.close().await.and(stopped)?;
+    // A read of standard input still waits, and it would keep the process.
+    std::process::exit(0)
 }

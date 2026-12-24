@@ -21,9 +21,9 @@ async fn serve(options: Options) -> Result<()> {
     }
     // The start can wait for another server, so it also obeys a stop request.
     let mut signal = pin!(ph_switchboard::shutdown_signal());
-    let sb = tokio::select! {
-        sb = builder.start() => sb?,
-        signal = &mut signal => return signal,
+    let start = ph_switchboard::unless_stopped(builder.start(), signal.as_mut());
+    let Some(sb) = start.await? else {
+        return Ok(());
     };
     println!(
         "{}",

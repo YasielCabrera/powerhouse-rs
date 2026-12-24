@@ -141,3 +141,41 @@ fn an_application_keeps_the_graphql_name_of_its_own_model() -> Result<()> {
     assert_eq!(named("powerhouse/connection")?.len(), ids.len());
     Ok(())
 }
+
+/// Each part has a runtime of its own, as two processes have. The first one
+/// ends as soon as the start is given up.
+#[test]
+fn a_start_that_ends_early_gives_the_store_back() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path().join("data"));
+    let process = || tokio::runtime::Runtime::new();
+    for stops in [true, false] {
+        let started = process()?.block_on(async {
+            let opened = tokio::sync::Notify::new();
+            let start = async {
+                let _runtime = Runtime::open(config.clone()).await?;
+                opened.notify_one();
+                if stops {
+                    std::future::pending::<()>().await;
+                }
+                anyhow::bail!("the port is in use")
+            };
+            let mut stop = std::pin::pin!(async {
+                if stops {
+                    opened.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            });
+            ph_runtime::unless_stopped::<()>(start, stop.as_mut()).await
+        });
+        match stops {
+            true => assert!(started?.is_none()),
+            false => assert_eq!(started.unwrap_err().to_string(), "the port is in use"),
+        }
+        // It does not wait for a lease.
+        process()?.block_on(async { Runtime::open(config.clone()).await?.close().await })?;
+    }
+    Ok(())
+}

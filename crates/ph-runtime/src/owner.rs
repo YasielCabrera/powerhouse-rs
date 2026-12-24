@@ -410,14 +410,31 @@ impl Drop for Owner {
             task.abort();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let store = self.store.clone();
-                handle.spawn(async move {
+                let release = handle.spawn(async move {
                     if let Some(term) = store.replace(None) {
                         let lease = term.lease.write().await;
                         let _ = store.backend.release_lease(&lease).await;
                     }
                 });
+                let mut releases = RELEASES.lock().unwrap_or_else(PoisonError::into_inner);
+                releases.retain(|task| !task.is_finished());
+                releases.push(release);
             }
         }
+    }
+}
+/// The leases of owners that ended without `close`, for example because their
+/// start was given up.
+static RELEASES: Mutex<Vec<JoinHandle<()>>> = Mutex::new(vec![]);
+/// Wait until the store has these leases back. A process that ends earlier
+/// leaves them until they run out.
+pub(crate) async fn released() {
+    /// A store that does not answer must not delay the end of the process.
+    const LIMIT: Duration = Duration::from_secs(5);
+    let releases = std::mem::take(&mut *RELEASES.lock().unwrap_or_else(PoisonError::into_inner));
+    let end = Instant::now() + LIMIT;
+    for release in releases {
+        let _ = timeout_at(end, release).await;
     }
 }
 #[async_trait]

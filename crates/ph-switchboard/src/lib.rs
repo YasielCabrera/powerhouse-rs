@@ -43,7 +43,7 @@ use ph_extensions::{
 };
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
-pub use ph_runtime::{self as runtime, Runtime, shutdown_signal};
+pub use ph_runtime::{self as runtime, Runtime, shutdown_signal, unless_stopped};
 pub use ph_sdk as sdk;
 use ph_sdk::CancellationToken;
 use ph_sdk::reactor::Observer;

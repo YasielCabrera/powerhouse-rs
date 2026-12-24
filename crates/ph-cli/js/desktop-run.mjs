@@ -12,8 +12,12 @@ const binary = join(
   process.platform === "win32" ? "ph-stack.exe" : "ph-stack",
 );
 const child = spawn(binary, [], { stdio: "inherit", windowsHide: true });
+// On Windows the console gives Ctrl+C to the program too. A signal from here
+// would end it at once, before it gives its store back.
 for (const signal of ["SIGTERM", "SIGINT"])
-  process.on(signal, () => child.kill(signal));
+  process.on(signal, () => {
+    if (process.platform !== "win32") child.kill(signal);
+  });
 child.on("exit", (code) => {
   process.exitCode = code ?? 1;
 });
