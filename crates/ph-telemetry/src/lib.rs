@@ -315,7 +315,7 @@ impl Telemetry {
             .count();
         m.chain.record(written as u64, &[]);
         let remote_count = SyncManager::new(reactor.clone())
-            .channels()
+            .states()
             .await?
             .iter()
             .filter(|c| c.role == Role::Request)

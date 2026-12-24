@@ -496,6 +496,10 @@ impl Channel {
         self.outbox.retain(|p| p.marker || p.id != id);
         self.catch_up.insert(id.to_owned(), 0);
     }
+    /// Whether a new start can continue something here.
+    pub(crate) fn waits(&self) -> bool {
+        self.parts > 0 || !self.quarantined.is_empty() || !self.rejected.is_empty()
+    }
     /// Try all documents that the peer refused once more.
     pub(crate) fn offer_again(&mut self) {
         self.offer(|r| !r.reported);

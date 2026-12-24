@@ -488,7 +488,7 @@ impl Privacy {
                 if !pending.is_empty() && elapsed < grace {
                     return Ok(None);
                 }
-                for ch in sync.channels().await?.iter().filter(|ch| ch.drive == *id) {
+                for ch in sync.states().await?.iter().filter(|ch| ch.drive == *id) {
                     sync.remove(ch.role, &ch.id).await?;
                 }
                 self.host

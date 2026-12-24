@@ -136,6 +136,17 @@ impl SyncManager {
         }
         Ok(())
     }
+    /// Add the times that this process did not store yet.
+    pub(crate) fn recall_exchanges(&self, channels: &mut [Channel]) {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        for ch in channels {
+            if let Some(known) = known.channels.get(&ch.storage_key())
+                && known.revision == ch.revision
+            {
+                ch.last_exchange_at = ch.last_exchange_at.max(known.last_exchange_at);
+            }
+        }
+    }
     /// The store has this state of the channel now.
     pub(crate) fn remember(&self, ch: &Channel) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());

@@ -337,7 +337,7 @@ async fn authorized(m: &Metrics, headers: &HeaderMap) -> bool {
 }
 async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     let head = m.api.host.reactor.store().head().await?;
-    let channels = m.api.host.sync.channels().await?;
+    let channels = m.api.host.sync.states().await?;
     let mut processors = vec![];
     let mut worst = 0;
     for runner in m.processors.iter().chain(m.managed.runners().iter()) {

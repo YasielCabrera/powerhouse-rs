@@ -368,7 +368,7 @@ impl Workspace {
         }
         let holds = self
             .sync
-            .channels()
+            .states()
             .await?
             .iter()
             .map(|c| c.holds.len())
