@@ -875,7 +875,7 @@ async fn run(
             }
             check.passed()?;
             let verified = check.documents;
-            let channels = sync.channels().await?;
+            let channels = sync.states().await?;
             json!({"head":r.store().head().await?,"key":runtime.key.did(),"address":runtime.account.address,"verifiedDocuments":verified,"models":r.registry().iter().count(),"channels":channels.len(),"held":channels.iter().map(|c|c.holds.len()).sum::<usize>(),"drives":runtime.drives,"replayFingerprint":r.config().replay.fingerprint(),"featureFlags":ph_sdk::FeatureFlags::from(r.config().replay)})
         }
         Command::Document(Document::Create {

@@ -163,7 +163,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             Ok(json!(ctx.host.sync.poll(&ctx.subject, poll).await?))
         }
         "syncHolds" => {
-            let channels = ctx.host.sync.channels().await?;
+            let channels = ctx.host.sync.states().await?;
             let readable = ctx.reader();
             let admin = ctx.is_admin()?;
             let mut result = Vec::new();

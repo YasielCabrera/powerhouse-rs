@@ -27,7 +27,7 @@ impl Subgraph for SyncAdmin {
             return Ok(json!(true));
         }
         let sync = &self.host.sync;
-        let channels = sync.channels().await?;
+        let channels = sync.states().await?;
         let channel = report::select(&channels, text(args, "remoteName")?)?;
         let repair = match request.field.as_str() {
             "syncRequeueDeadLetter" => Repair::Retry(text(args, "id")?),

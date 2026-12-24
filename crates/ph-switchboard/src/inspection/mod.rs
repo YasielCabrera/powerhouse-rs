@@ -227,7 +227,7 @@ impl Subgraph for Inspector {
             "memoryTelemetry" => self.memory.read(args),
             "remotes" | "remote" | "deadLetters" => {
                 let now = r.store().now_ms().await? as i64;
-                let channels = self.host.sync.channels().await?;
+                let channels = self.host.sync.states().await?;
                 let describe = |channel: &ph_sync::Channel| {
                     let health = self.host.sync.health(&channel.id);
                     report::remote(channel, health.as_ref(), now)

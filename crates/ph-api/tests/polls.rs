@@ -1,7 +1,7 @@
 //! A channel remembers which documents it exchanges. Each change that can
 //! affect them must take effect on the next poll.
 use anyhow::Result;
-use ph_api::{Host, sdk};
+use ph_api::{Api, Host, Identity, Request, sdk};
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials, PermissionLevel};
 use ph_reactor::{PurgeOptions, Reactor, Subject};
 use ph_store::{MemoryStore, Store};
@@ -400,6 +400,43 @@ async fn an_idle_poll_writes_nothing_and_is_still_seen() -> Result<()> {
     peers.poll().await?;
     assert_eq!(store.take().written, 0);
     assert!(seen().await? > before);
+    // The list of all channels tells the same time.
+    let listed = peers.host.sync.states().await?;
+    let listed = listed.iter().find(|ch| ch.id == "open").unwrap();
+    assert_eq!(listed.last_exchange_at.unwrap(), seen().await?);
     assert!(peers.delivered(&file, "after the idle polls").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_channels_of_closed_clients_cost_little() -> Result<()> {
+    const CLIENTS: usize = 40;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let peers = Peers::open(store.clone(), AuthorizationPolicy::Open).await?;
+    let file = peers.file("File").await?;
+    for n in 0..CLIENTS {
+        let peer = SyncManager::new(Reactor::memory(models()?)?);
+        let remote = Remote::drive(&format!("client-{n}"), &peers.drive.document_id);
+        peer.sync(&remote, &peers.source, Duration::from_secs(20))
+            .await?;
+    }
+    // The next start of the server.
+    let reactor = Reactor::builder(models()?).store(store.clone()).build()?;
+    let settings = Authorization::new(AuthorizationPolicy::Open, [], false);
+    let host = Host::new(reactor, settings, Credentials::default());
+    host.recover().await?;
+    host.recover().await?;
+    store.take();
+    host.recover().await?;
+    assert_eq!(store.take().written, 0);
+    // Each channel is one record. Its documents are another one.
+    let api = Api::new(host)?;
+    store.take();
+    let query = Request::new("{syncHolds{documentId}}");
+    let answer = api.execute("", Identity::default(), query).await?;
+    assert_eq!(json!(answer), json!({"data":{"syncHolds":[]}}));
+    let read = store.take().read;
+    assert!(read < CLIENTS + 10, "{read}");
+    assert!(peers.delivered(&file, "after the start").await?);
     Ok(())
 }

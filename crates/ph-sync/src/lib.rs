@@ -167,11 +167,21 @@ impl SyncManager {
     /// Reactor and installed the current authorization state. Then retry each
     /// document that waits, because its model or access can be back. A failure
     /// concerns one document, or one channel when its page cannot be read.
-    /// Returns the number of resumed pages and documents.
+    /// Returns the number of resumed pages and documents. A channel where nothing
+    /// waits costs no write, because most belong to clients that are gone.
     pub async fn recover_channels(&self) -> Result<usize> {
-        let states = self.channels().await?;
+        let mut waiting = vec![];
+        for states in self.states().await?.chunks(512) {
+            let keys: Vec<_> = states.iter().map(Channel::storage_key).collect();
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            // An earlier version stored a page as a whole.
+            let pages = self.reactor.store().lookup(INBOX, &keys).await?;
+            let pages: BTreeSet<_> = pages.into_iter().map(|page| page.key).collect();
+            let waits = |ch: &&Channel| ch.waits() || pages.contains(&ch.storage_key());
+            waiting.extend(states.iter().filter(waits).cloned());
+        }
         let mut count = 0;
-        for channel in states {
+        for channel in waiting {
             let _guard = self.lock(&channel.storage_key()).await;
             let mut state = self.load(channel.role, &channel.id).await?;
             let result = match self.resume_inbox(&mut state).await {

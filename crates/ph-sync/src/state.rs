@@ -480,8 +480,9 @@ impl SyncManager {
         }
         Ok(result)
     }
-    /// The channels without their documents.
-    async fn states(&self) -> Result<Vec<Channel>> {
+    /// The channels without their `candidates`, which are a record of their own.
+    /// A server keeps the channel of every client that it ever had.
+    pub async fn states(&self) -> Result<Vec<Channel>> {
         let mut result = vec![];
         let mut after = None;
         loop {
@@ -500,6 +501,7 @@ impl SyncManager {
                 result.push(channel);
             }
             if done {
+                self.recall_exchanges(&mut result);
                 return Ok(result);
             }
         }
@@ -565,7 +567,7 @@ impl SyncManager {
         let mut members = vec![];
         let mut limits = BTreeMap::<String, Vec<String>>::new();
         for ch in self
-            .channels()
+            .states()
             .await?
             .into_iter()
             .filter(|c| c.collection_id == collection)
