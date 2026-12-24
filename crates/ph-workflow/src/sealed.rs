@@ -332,6 +332,7 @@ impl Engine {
     }
     pub(crate) async fn forget_values(&self, prefix: &str) -> Result<()> {
         self.keeper().undo(prefix);
+        self.resting.forget(prefix.trim_end_matches('/'));
         self.clear(RUN_VALUES, prefix).await
     }
     /// Delete what an interruption left behind. `batches` are the ones whose

@@ -187,7 +187,8 @@ impl Services<'_> {
         let copy = wait.response.as_ref().map(|r| self.known.response(r));
         *self.answer.lock().unwrap_or_else(|e| e.into_inner()) = wait.response;
         for _ in 0..8 {
-            let existing = self.engine.links(&run.id).await?.into_iter().find(|row| {
+            let existing = self.engine.open_links(&run.id).await?;
+            let existing = existing.into_iter().find(|row| {
                 row.link.path == step.path && row.link.leg == run.leg && row.link.usable()
             });
             let (key, revision, mut link) = match existing {
@@ -216,6 +217,7 @@ impl Services<'_> {
                     (format!("{}/{id}", run.id), 0, link)
                 }
             };
+            self.engine.resting.opens(&run.id, &key);
             link.tokens.push(hash.clone());
             let id = link.waitpoint.clone();
             let mut batch = Commit::default();
@@ -254,6 +256,31 @@ impl Engine {
                 return Ok(links);
             }
         }
+    }
+    /// The links that nobody used yet, for the server that executes the run.
+    /// Only its steps make new ones, so it reads the used ones once.
+    pub(crate) async fn open_links(&self, run: &str) -> Result<Vec<StoredLink>> {
+        let mut links = vec![];
+        match self.resting.links(run) {
+            None => links = self.links(run).await?,
+            Some(keys) => {
+                let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+                for page in keys.chunks(LINKS_PAGE as usize) {
+                    for row in self.store.lookup(LINKS, page).await? {
+                        links.push(StoredLink {
+                            link: serde_json::from_value(row.value)?,
+                            key: row.key,
+                            revision: row.revision,
+                        });
+                    }
+                }
+            }
+        }
+        let open = |row: &StoredLink| row.link.state == LinkState::Open;
+        let noted = links.iter().map(|row| (row.key.as_str(), open(row)));
+        self.resting.note_links(run, noted);
+        links.retain(open);
+        Ok(links)
     }
     pub(crate) async fn link(&self, run: &str, waitpoint: &str) -> Result<Option<StoredLink>> {
         let key = format!("{run}/{waitpoint}");

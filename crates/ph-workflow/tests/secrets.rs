@@ -404,6 +404,55 @@ async fn a_loop_goes_on_with_the_real_items_after_each_restart() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn a_long_loop_on_one_server_has_the_real_values() -> Result<()> {
+    const ITEMS: usize = 40;
+    for sealed in [true, false] {
+        let s = Setup::new(sealed).await?;
+        let items = json!({"items":"{{trigger.payload.items}}"});
+        let steps = vec![login(), core("each", "loop", items)];
+        let mut flow = flow("flow", Value::Null, steps)?;
+        let sent = json!({"token":"{{steps.login.output.access_token}}",
+            "reason":"{{steps.ask.output.reason}}","note":"{{trigger.payload.note}}"});
+        for step in [pause(), step("item", "send", sent)] {
+            flow.definition.steps.push(serde_json::from_value(step)?);
+        }
+        for (from, port, to) in [("each", "each", "ask"), ("ask", "next", "item")] {
+            let edge = json!({"id":format!("{from}-{to}"),"from":from,"port":port,"to":to});
+            flow.definition.edges.push(serde_json::from_value(edge)?);
+        }
+        let engine = s.engine(&flow)?;
+        let payload = json!({"items":vec![1; ITEMS],"note":format!("for {PASSWORD}")});
+        let mut run = engine.run("flow", "1", payload).await?;
+        for item in 0..ITEMS {
+            let wait = run.waiting.as_ref();
+            let wait = &wait.with_context(|| format!("{run:?}"))?.waitpoint_id;
+            let reason = format!("{item} {PASSWORD}");
+            let answer = json!({"approved":true,"reason":reason});
+            engine.resume(&run.id, wait, answer).await?;
+            run = engine.drive(&run.id).await?;
+            let sent = json!({"token":TOKEN,"reason":reason,"note":format!("for {PASSWORD}")});
+            assert_eq!(s.sent(), [sent], "{item}");
+        }
+        assert_eq!(run.status, Status::Succeeded, "{run:?}");
+        s.assert_hidden(&run).await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn a_payload_with_a_secret_of_a_later_step_stays_for_a_restart() -> Result<()> {
+    let s = Setup::new(true).await?;
+    let sent = json!({"note":"{{trigger.payload.note}}"});
+    let steps = vec![login(), pause(), step("send", "send", sent)];
+    let flow = flow("flow", Value::Null, steps)?;
+    let payload = json!({"note":PASSWORD});
+    let run = s.engine(&flow)?.run("flow", "1", payload.clone()).await?;
+    s.assert_hidden(&run).await?;
+    let run = approve(&s.engine(&flow)?, &run).await?;
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
+    assert_eq!(s.sent(), [payload]);
+    Ok(())
+}
+#[tokio::test]
 async fn a_start_deletes_the_values_that_no_run_needs() -> Result<()> {
     let s = Setup::new(true).await?;
     let flow = flow("flow", Value::Null, vec![login(), pause(), uses()])?;

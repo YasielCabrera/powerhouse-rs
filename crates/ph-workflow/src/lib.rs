@@ -26,6 +26,7 @@ mod observe;
 pub mod pieces;
 mod redact;
 mod replay;
+mod resting;
 #[cfg(test)]
 mod rules;
 mod sealed;
