@@ -51,6 +51,8 @@ The [differences from TypeScript](differences.md) are on a page of their own, wi
   - The token in the address of a webhook or a waiting run is replaced in every other field.
 - A repeated webhook delivery can start a run again when `retentionDays` has removed the first run, even if `dedupeTtlSeconds` is longer. TypeScript keeps the ID for the full time. See [deliveries](operations.md#deliveries-that-start-a-workflow).
 - A core webhook of a parked workflow goes on to accept deliveries in Rust. Each one leaves a `CANCELLED` run. TypeScript removes the webhook when it parks the workflow and then answers 404. Only a delivery that arrives at that moment gets the answer that Rust gives. See [deliveries](operations.md#deliveries-that-start-a-workflow).
+- A text keeps every digit of a whole number, for example of an ID above 2^53. TypeScript rounds it.
+- In an expression, `\n`, `\r` and `\t` in a quoted text are control characters in Rust, and `}}` always ends the expression. In TypeScript they are the letters, and `}}` can be in a quoted text. A `{{` without its end fails the step in Rust and is text in TypeScript.
 - An `approvers` setting that has a value but gives no address fails the step in Rust. TypeScript then lets everyone decide who may change the workflow. See [approvals](operations.md#decide-who-approves).
 - A run of a workflow has [limits for its step records](operations.md#conditions-dates-and-loops) in Rust. At a limit, its loops fail. TypeScript has no such limit.
 - A workflow run that goes on after a pause or a restart gets the real values of its secrets, which Rust stores encrypted until the run ends. TypeScript has only the redacted history then, and fails the step. See [secrets in workflows](operations.md#secrets-in-workflows).

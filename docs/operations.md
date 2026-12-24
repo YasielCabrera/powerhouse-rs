@@ -1569,6 +1569,8 @@ A step can read the steps that ran before it:
 | Is on a branch that was not taken | Fails with `UnresolvedReferenceError` | Fails with `UnresolvedReferenceError` |
 | Has `skip` | `null` | Fails with `UnresolvedReferenceError` |
 
+An expression reads a list with `items[0]` or `items.0`, and the number of its entries with `items.length`. In a text, a number has the form of JavaScript, so `5.0` becomes `5`.
+
 To accept a missing value, give another one with `{{steps.other.output || "none"}}`, or write `{{steps.other.output?}}` for `null`.
 
 A loop runs its steps once for each item. Each item starts without the outputs of the item before. After the loop, `{{steps.loop.output.iterations}}` has the outputs of the items, and the steps after the loop can also read the steps of the last item. The list ends at 240 KiB, and then `iterationsTruncated` is `true`. The history of the run has every step.

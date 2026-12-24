@@ -2,11 +2,15 @@
 use crate::{
     Failure, Step,
     conditions::asks_existence,
+    ecma,
     redact::{unavailable, withheld},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// The value that a path names does not exist.
 #[derive(Debug)]
@@ -124,18 +128,36 @@ fn parts(path: &str) -> Result<Vec<Part>> {
     ensure!(depth > 0, "empty expression path");
     Ok(found)
 }
-fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<&'a Value>> {
-    let mut current = Some(scope);
+/// What an object or a list of JavaScript has under this name. A list also has
+/// its `length`, and a text has nothing.
+fn member<'a>(value: &'a Value, part: &Part) -> Option<Cow<'a, Value>> {
+    let found = match (value, part) {
+        (Value::Array(items), Part::Key(key)) if key == "length" => {
+            return Some(Cow::Owned(items.len().into()));
+        }
+        (Value::Array(items), Part::Key(key)) => {
+            let index: usize = key.parse().ok()?;
+            items.get(index).filter(|_| index.to_string() == *key)
+        }
+        (Value::Object(fields), Part::Index(index)) => fields.get(&index.to_string()),
+        (value, Part::Key(key)) => value.get(key),
+        (value, Part::Index(index)) => value.get(index),
+    };
+    found.map(Cow::Borrowed)
+}
+fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<Cow<'a, Value>>> {
+    let mut current = Some(Cow::Borrowed(scope));
     for part in parts(path)? {
-        if let Some(why) = current.and_then(withheld) {
+        if let Some(why) = current.as_deref().and_then(withheld) {
             bail!("{why}");
         }
-        current = current.and_then(|value| match part {
-            Part::Key(key) => value.get(key),
-            Part::Index(index) => value.get(index),
-        });
+        current = match current {
+            Some(Cow::Borrowed(value)) => member(value, &part),
+            // Only a length, and a number has no parts.
+            _ => None,
+        };
     }
-    if let Some(why) = current.and_then(unavailable) {
+    if let Some(why) = current.as_deref().and_then(unavailable) {
         bail!("{why}");
     }
     Ok(current)
@@ -212,7 +234,7 @@ fn eval(scope: &Value, s: &str) -> Result<Value> {
             Some(Value::String(literal))
         } else {
             let optional = v.strip_suffix('?');
-            let value = read(scope, optional.unwrap_or(v).trim())?.cloned();
+            let value = read(scope, optional.unwrap_or(v).trim())?.map(Cow::into_owned);
             value.or_else(|| optional.map(|_| Value::Null))
         };
         if let Some(value) = val
@@ -243,7 +265,7 @@ fn template(scope: &Value, s: &str) -> Result<Value> {
         match value {
             Value::String(v) => out.push_str(&v),
             Value::Null => {}
-            v => out.push_str(&v.to_string()),
+            v => out.push_str(&ecma::exact_json(&v)),
         }
         rest = after;
         ensure!(out.len() <= 1024 * 1024, "template output too large");
@@ -356,6 +378,38 @@ fn template_rules() -> Result<()> {
     );
     assert!(resolve(&s, &json!("{{x}}")).is_err());
     assert!(!condition(&s, "{{variables.flag}}")?);
+    Ok(())
+}
+#[test]
+fn a_text_and_a_path_read_values_as_in_javascript() -> Result<()> {
+    use serde_json::json;
+    let scope = json!({"n":5.0,"id":1_234_567_890_123_456_789_u64,"big":1e21,"half":0.5,"list":[7,{"n":2.0}],
+        "map":{"0":"zero","length":"own"},"text":"four"});
+    let cases = [
+        ("n: {{n}}", json!("n: 5")),
+        ("{{big}} {{half}}", json!("1e+21 0.5")),
+        ("id {{id}}", json!("id 1234567890123456789")),
+        ("{{list}}!", json!(r#"[7,{"n":2}]!"#)),
+        ("{{list.length}}", json!(2)),
+        ("{{list['length']}} items", json!("2 items")),
+        ("{{list.0}} {{list.1.n}}", json!("7 2")),
+        ("{{map[0]}} {{map.length}}", json!("zero own")),
+    ];
+    for (text, value) in cases {
+        assert_eq!(resolve(&scope, &json!(text))?, value, "{text}");
+    }
+    // Alone, the expression is the value itself.
+    assert_eq!(resolve(&scope, &json!("{{list}}"))?, scope["list"]);
+    for text in [
+        "{{list.00}}",
+        "{{list.2}}",
+        "{{list.length.x}}",
+        "{{text.length}}",
+        "{{text[0]}}",
+    ] {
+        let error = resolve(&scope, &json!(text)).unwrap_err();
+        assert!(error.is::<Unresolved>(), "{text}: {error}");
+    }
     Ok(())
 }
 #[test]

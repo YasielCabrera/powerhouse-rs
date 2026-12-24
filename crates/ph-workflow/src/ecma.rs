@@ -10,6 +10,18 @@ pub(crate) fn trim(text: &str) -> &str {
 }
 /// `JSON.stringify`, but with the keys of an object in alphabetical order.
 pub(crate) fn json(value: &Value) -> String {
+    write(value, number)
+}
+/// The same, but with every digit of a whole number. JavaScript rounds one
+/// above 2^53, and then it is the ID of something else.
+pub(crate) fn exact_json(value: &Value) -> String {
+    write(value, |n| match n.is_f64() {
+        true => number(n),
+        false => n.to_string(),
+    })
+}
+fn write(value: &Value, number: fn(&serde_json::Number) -> String) -> String {
+    let json = |value: &Value| write(value, number);
     match value {
         Value::Number(n) => number(n),
         Value::Array(items) => {
