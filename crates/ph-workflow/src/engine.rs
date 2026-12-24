@@ -174,6 +174,7 @@ pub struct Engine {
     /// The real values of unfinished runs, on a server without a vault.
     pub(crate) memory: crate::sealed::Memory,
     pub(crate) answers: crate::sealed::Answers,
+    pub(crate) resting: crate::resting::Resting,
 }
 pub struct Builder(pub(crate) Engine, Option<ph_api::Host>);
 impl Builder {
@@ -199,6 +200,7 @@ impl Builder {
             observer: None,
             memory: Default::default(),
             answers: Default::default(),
+            resting: Default::default(),
         };
         Self(engine, None)
     }
@@ -415,9 +417,10 @@ impl Engine {
     }
     /// Stops between steps when `stop` is cancelled. The run stays active and
     /// the next start goes on with it.
-    async fn drive_until(&self, id: &str, stop: &CancellationToken) -> Result<Run> {
-        if self.state(id).await?.status.terminal() {
-            return self.get(id).await;
+    async fn drive_until(&self, id: &str, stop: &CancellationToken) -> Result<Status> {
+        let status = self.state(id).await?.status;
+        if status.terminal() {
+            return Ok(status);
         }
         let mut lease = match self
             .store
@@ -429,11 +432,13 @@ impl Engine {
             .await
         {
             Ok(lease) => lease,
-            Err(e) if e.is_conflict() => return self.get(id).await,
+            Err(e) if e.is_conflict() => return Ok(self.state(id).await?.status),
             Err(e) => return Err(e.into()),
         };
+        self.resting.settle(id);
         // The whole work of a run is large, and a caller can start several.
         let result = Box::pin(self.execute(id, &mut lease, stop)).await;
+        self.resting.settle(id);
         if result.is_err() && !self.contains_run(id).await? {
             // Its last step still stored something after a purge.
             self.clear_run(id).await?;
@@ -443,11 +448,16 @@ impl Engine {
         release?;
         Ok(result)
     }
-    async fn execute(&self, id: &str, lease: &mut Lease, stop: &CancellationToken) -> Result<Run> {
+    async fn execute(
+        &self,
+        id: &str,
+        lease: &mut Lease,
+        stop: &CancellationToken,
+    ) -> Result<Status> {
         // A run that waits is looked at often, and needs no steps for that.
         let mut job = self.head(id).await?;
         if job.entry.run.status.terminal() {
-            return Ok(self.complete(job).await?.entry.run);
+            return Ok(job.entry.run.status);
         }
         let now = self.store.now_ms().await?;
         if job.entry.run.status == Status::Running {
@@ -483,14 +493,14 @@ impl Engine {
                 self.save(&mut job, lease).await?;
             }
             if !due {
-                return Ok(job.entry.run);
+                return Ok(job.entry.run.status);
             }
         }
         // Only now, so that a run without its definition can still be cancelled.
         let loading = self.runnable(&job.entry.run);
         let Some(mut flow) = self.phase("load", loading).await? else {
             self.set_aside(&job.entry.run, lease).await?;
-            return Ok(job.entry.run);
+            return Ok(job.entry.run.status);
         };
         if let Some(step) = &job.entry.run.test_step {
             flow = flow.test_definition(step)?;
@@ -512,7 +522,7 @@ impl Engine {
         }
         match self.reserve(&job, &flow, lease).await? {
             Slot::Taken => {}
-            Slot::Busy => return Ok(job.entry.run),
+            Slot::Busy => return Ok(job.entry.run.status),
             Slot::Parked => {
                 return self.stop_run(job, lease, PARKED_NAME, PARKED).await;
             }
@@ -553,7 +563,7 @@ impl Engine {
         }
         loop {
             if stop.is_cancelled() {
-                return Ok(job.entry.run);
+                return Ok(job.entry.run.status);
             }
             self.renew(lease).await?;
             let now = self.store.now_ms().await?;
@@ -601,7 +611,8 @@ impl Engine {
                     .await?;
             }
             if job.entry.run.status == Status::Waiting {
-                return Ok(job.entry.run);
+                self.rest(job).await?;
+                return Ok(Status::Waiting);
             }
         }
     }
@@ -612,7 +623,7 @@ impl Engine {
         lease: &'a Lease,
         name: &'a str,
         reason: impl Into<String>,
-    ) -> BoxFuture<'a, Result<Run>> {
+    ) -> BoxFuture<'a, Result<Status>> {
         let reason = reason.into();
         Box::pin(async move {
             let mut job = self.complete(job).await?;
@@ -652,7 +663,7 @@ impl Engine {
         lease: &'a Lease,
         status: Status,
         error: Option<String>,
-    ) -> BoxFuture<'a, Result<Run>> {
+    ) -> BoxFuture<'a, Result<Status>> {
         Box::pin(self.record_end(job, lease, status, error))
     }
     async fn record_end(
@@ -661,7 +672,7 @@ impl Engine {
         lease: &Lease,
         status: Status,
         error: Option<String>,
-    ) -> Result<Run> {
+    ) -> Result<Status> {
         let mut job = self.complete(job).await?;
         let now = self.store.now_ms().await?;
         if status == Status::Succeeded {
@@ -731,7 +742,7 @@ impl Engine {
         self.leg_ended(leg, status, now);
         self.wake.notify_one();
         self.report_failure(&job.entry.run).await?;
-        Ok(job.entry.run)
+        Ok(status)
     }
     async fn transition(
         &self,
@@ -1176,7 +1187,11 @@ impl Engine {
         let due = self.due(&self.cancellations().await?).await?;
         let count = due.len();
         let errors = stream::iter(due)
-            .map(|id| async move { self.drive(&id).await.map(|_| ()) })
+            .map(|id| async move {
+                self.drive_until(&id, &CancellationToken::new())
+                    .await
+                    .map(|_| ())
+            })
             .buffer_unordered(self.limits.max_parallel)
             .filter_map(|r| async move { r.err() })
             .collect::<Vec<_>>()
@@ -1287,7 +1302,7 @@ impl Engine {
     async fn dispatch(
         &self,
         active: &mut Active,
-        jobs: &mut JoinSet<(String, Result<Run>)>,
+        jobs: &mut JoinSet<(String, Result<Status>)>,
         stop: &CancellationToken,
     ) -> Result<()> {
         self.follow().await?;
@@ -1342,15 +1357,15 @@ impl Active {
     }
     fn finished(
         &mut self,
-        done: std::result::Result<(String, Result<Run>), tokio::task::JoinError>,
+        done: std::result::Result<(String, Result<Status>), tokio::task::JoinError>,
     ) {
         match done {
             Ok((id, result)) => {
                 self.running.remove(&id);
                 match result {
-                    Ok(run) => {
+                    Ok(status) => {
                         self.failing.remove(&id);
-                        if !run.status.terminal() {
+                        if !status.terminal() {
                             self.held.insert(id);
                         }
                     }

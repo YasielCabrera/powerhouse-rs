@@ -734,8 +734,9 @@ impl Engine {
             job.answered = true;
         }
         job.entry.resumed(given.map(|given| given.payload), now);
-        let mut b = job.changes()?;
-        let run = job.entry.run;
+        let changes = job.changes()?;
+        let mut b = changes.clone();
+        let run = &job.entry.run;
         pool.remove(&run.id);
         pool.pending.push((run.id.clone(), run.queue()));
         b.guard(POOL, "slots", revision)
@@ -748,9 +749,13 @@ impl Engine {
                 row.link.clone().consumed()?,
             );
         }
-        self.store.commit(b).await?;
+        let receipt = self.store.commit(b).await?;
+        let (before, known) = ((job.revision, job.progressed), job.waits);
+        job.stored(&changes, &receipt);
+        let waits = &job.entry.run.waitpoints[known..];
+        self.resting.resumed(before, &job, waits);
         self.wake.notify_one();
-        Ok(run)
+        Ok(job.entry.run)
     }
     pub async fn cancel(&self, id: &str) -> Result<()> {
         for _ in 0..32 {
@@ -857,7 +862,7 @@ impl Engine {
     /// so nobody has to send it again.
     pub(crate) async fn suspend(&self, job: &mut Job, lease: &Lease) -> Result<()> {
         for _ in 0..32 {
-            let links = self.links(&job.entry.run.id).await?;
+            let links = self.open_links(&job.entry.run.id).await?;
             let early = links
                 .iter()
                 .find_map(|row| Some((row, row.link.pending(&job.entry.run)?)));

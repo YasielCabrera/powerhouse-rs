@@ -241,6 +241,11 @@ impl Journal {
     /// loops did so far. The store does not have it.
     pub fn restore(&mut self, d: &Definition) {
         let mut scope = first_scope(&self.run, d, &self.samples);
+        if self.scope.is_object() {
+            // This server kept it. Only the variables can have other values.
+            self.scope["variables"] = scope["variables"].take();
+            return;
+        }
         let steps = &self.run.steps;
         let mut loops = BTreeMap::new();
         let mut open: Vec<Iteration> = vec![];

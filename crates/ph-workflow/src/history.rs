@@ -99,6 +99,12 @@ pub(crate) struct Kept {
     /// The last record that failed.
     failed: Option<usize>,
 }
+impl Kept {
+    /// Whether these are all records and former waits of the run.
+    pub fn fits(&self, steps: usize, waits: usize) -> bool {
+        (self.steps, self.waits) == (steps, waits)
+    }
+}
 
 impl StepRecord {
     /// Not in the body of a loop.
@@ -139,7 +145,7 @@ fn row<'a>(namespace: &'a str, key: &str) -> Keys<'a> {
         end: format!("{key}!"),
     }
 }
-fn size(value: &impl Serialize) -> Result<usize> {
+pub(crate) fn size(value: &impl Serialize) -> Result<usize> {
     Ok(serde_json::to_vec(value)?.len())
 }
 /// The records that show what the body of a loop did in this iteration.
@@ -386,7 +392,7 @@ impl Job {
             .is_some_and(|(name, ..)| name == RUNS)
         {
             self.revision = receipt.revisions[0];
-            self.trigger_kept |= self.real;
+            self.trigger_kept |= self.copy.as_ref().is_some_and(is_marked);
         }
         let mut rows = changes.changes.iter().zip(&receipt.revisions);
         if let Some((_, revision)) = rows.find(|((name, ..), _)| name == PROGRESS) {
@@ -587,10 +593,11 @@ impl Engine {
         Ok(job)
     }
     /// The same run with all of its steps and waits.
-    pub(crate) async fn complete(&self, job: Job) -> Result<Job> {
-        if job.complete {
+    pub(crate) async fn complete(&self, mut job: Job) -> Result<Job> {
+        if job.complete || self.rested(&mut job).await? {
             return Ok(job);
         }
+        self.resting.forget(&job.entry.run.id);
         let full = self.read(&job.entry.run.id).await?;
         if (full.revision, full.progressed) != (job.revision, job.progressed) {
             return Err(StoreError::Conflict(job.entry.run.id).into());
