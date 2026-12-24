@@ -20,6 +20,7 @@ import {
   browserName,
   download,
   launch,
+  openDrive,
 } from "../../ph-connect-worker/tests/launch.mjs";
 import { stopServer } from "./stop.mjs";
 
@@ -58,7 +59,7 @@ async function edit(address, log) {
   page.setDefaultTimeout(30000);
   const button = (name) => page.getByRole("button", { name, exact: true });
   await page.goto(address);
-  await page.getByRole("link", { name: "Desk", exact: true }).first().click();
+  await openDrive(page, "Desk");
   await button("Create New Document").click();
   await page.getByRole("textbox", { name: "Document name" }).fill("Packing");
   await page.getByText("Select document type…").first().click();
@@ -302,10 +303,7 @@ try {
     await page.goto(origin);
     await skipped;
     await page.getByRole("button", { name: "Open AI chat" }).waitFor();
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await find("Launch checklist").click();
     await value("Coordinate the test flight.");
     await input.fill("x".repeat(8193));
@@ -334,17 +332,11 @@ try {
       "server subgraph missed pin",
     );
     await page.screenshot({ path: join(target, "notes-" + engine + ".png") });
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await find("Meeting agenda").click();
     await value("");
     await button("Pin note").waitFor();
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await find("Launch checklist").click();
     await value((await state()).text);
     await button("Unpin").waitFor();
@@ -389,10 +381,7 @@ try {
 
     // A generated app works as it is.
     await prefer("team-notes-overview");
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await page
       .getByRole("heading", { name: "Overview of Notebook", exact: true })
       .waitFor();
@@ -402,10 +391,7 @@ try {
 
     // Connect shows the app of the drive in place of its explorer.
     await prefer("team-home");
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await page
       .getByRole("heading", { name: "Team home of Notebook", exact: true })
       .waitFor();
@@ -420,10 +406,7 @@ try {
     await button("Open Launch checklist").click();
     await value((await state()).text);
     assert(await button("Open Launch checklist").isHidden());
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await button("Open Flight papers").click();
     console.log("PASS", engine, "Rust drive app listed, read and opened notes");
 
@@ -453,10 +436,7 @@ try {
 
     // The page changes, and an editor without the context stays as it is. The
     // app around it shows that the change arrived.
-    await page
-      .getByRole("link", { name: "Notebook", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Notebook");
     await button("Open Fuel order").click();
     await says("0 changes");
     await allow(["0x1"]);

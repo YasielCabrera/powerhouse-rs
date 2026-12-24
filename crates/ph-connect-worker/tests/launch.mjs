@@ -89,3 +89,13 @@ export async function download(page, name, click, engine = browserName) {
   assert.equal(download.suggestedFilename(), reported);
   return download;
 }
+
+/** Opens a drive of a server from the sidebar. */
+export async function openDrive(page, name) {
+  const drive = page.getByRole("link", { name, exact: true }).first();
+  // Its icon loads after the link, unlike the one of a local drive. A browser
+  // drops a click when the page replaces the element below the pointer before
+  // the button is up.
+  await drive.locator("svg, img").waitFor();
+  await drive.click();
+}
