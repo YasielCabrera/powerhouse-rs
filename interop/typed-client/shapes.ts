@@ -22,6 +22,10 @@ const Group = ph.object("Group", {
     first: ph.ref(Shape, { required: true }),
   },
 });
+const Point = ph.object("Point", {
+  implements: [Shape],
+  fields: { id: ph.ID({ required: true }) },
+});
 const drawing = defineDocumentModel({
   id: "example/drawing",
   name: "Drawing",
@@ -30,7 +34,7 @@ const drawing = defineDocumentModel({
   extension: "draw",
   author: { name: "Powerhouse" },
   scopes: {
-    auxiliaryTypes: [Circle, Group],
+    auxiliaryTypes: [Circle, Group, Point],
     global: {
       schema: ph.object("DrawingState", {
         fields: {
@@ -60,6 +64,22 @@ const shapes = drawing.module("shapes", {
           id: id + "-group",
           first: circle,
         } as { id: string });
+      },
+    }),
+    // A reducer that does not write the types.
+    addPlain: global({
+      input: ph.input({
+        fields: { id: ph.ID({ required: true }), radius: ph.Float() },
+      }),
+      reduce(state, { id, radius }) {
+        const circle = { id: id + "-circle", radius: radius ?? 1 };
+        state.shapes.push({ id, first: circle } as { id: string });
+      },
+    }),
+    addUnclear: global({
+      input: ph.input({ fields: { id: ph.ID({ required: true }) } }),
+      reduce(state, { id }) {
+        state.shapes.push({ id });
       },
     }),
   }),

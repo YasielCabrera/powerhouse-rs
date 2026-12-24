@@ -85,6 +85,34 @@ impl<'a> Types<'a> {
         Ok((!names.is_empty()).then_some(names))
     }
 
+    /// Each member with the fields that no other member has. They tell the type
+    /// of a value without `__typename`, as `__resolveType` in TypeScript does.
+    fn own_fields(&self, members: &[&str]) -> Result<Vec<TokenStream>> {
+        let keys = |name: &str| -> Result<BTreeSet<&str>> {
+            let ty = self
+                .nodes
+                .get(name)
+                .with_context(|| format!("unresolved type {name}"))?;
+            array(ty, "fields")?
+                .iter()
+                .map(|f| field(f, "key"))
+                .collect()
+        };
+        let fields: Vec<_> = members.iter().map(|m| keys(m)).collect::<Result<_>>()?;
+        let own = |i: usize| {
+            let others = |key: &&&str| {
+                let mut others = fields.iter().enumerate().filter(|(j, _)| *j != i);
+                others.all(|(_, other)| !other.contains(*key))
+            };
+            fields[i].iter().filter(others).copied().collect::<Vec<_>>()
+        };
+        let own = members.iter().enumerate().map(|(i, name)| {
+            let fields = own(i);
+            quote!((#name, &[#(#fields),*]))
+        });
+        Ok(own.collect())
+    }
+
     // A list or a boxed variant already provides indirection. Only box direct
     // record edges that can lead back to the containing record.
     fn reaches(&self, from: &str, to: &str, visited: &mut BTreeSet<String>) -> bool {
@@ -173,39 +201,55 @@ impl<'a> Types<'a> {
         ))
     }
 
-    pub fn definitions(&self) -> Result<TokenStream> {
+    pub fn definitions(&self, model: &str) -> Result<TokenStream> {
         let mut declarations = TokenStream::new();
         for (name, ty) in &self.nodes {
             let ident = self.named(name)?;
             let mut pool = Names::default();
             let mut variants = Vec::new();
-            let tag = if let Some(names) = self.variants(ty)? {
-                for raw in names {
+            if let Some(names) = self.variants(ty)? {
+                for raw in &names {
                     let key = pool.allocate(raw.to_upper_camel_case());
                     let dt = self.named(raw)?;
                     variants.push(quote!(#[serde(rename=#raw)] #key(::std::boxed::Box<#dt>),));
                 }
-                quote!(#[serde(tag="__typename")])
-            } else {
-                match field(ty, "kind")? {
-                    "object" | "input" | "interface" => {
-                        declarations.extend(self.record(ty, ident, true)?);
-                        continue;
-                    }
-                    "enum" => {
-                        for item in array(ty, "values")? {
-                            let raw = field(item, "name")?;
-                            let key = pool.allocate(raw.to_upper_camel_case());
-                            variants.push(quote!(#[serde(rename=#raw)] #key,));
+                let own = self.own_fields(&names)?;
+                // `remote="Self"` makes the derived code functions of the
+                // enum, which the implementations below can then call.
+                declarations.extend(quote!(
+                    #[derive(Clone,Debug,PartialEq,::serde::Serialize,::serde::Deserialize)]
+                    #[serde(tag="__typename",remote="Self")]
+                    pub enum #ident {#(#variants)*}
+                    impl ::serde::Serialize for #ident {
+                        fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                            Self::serialize(self, serializer)
                         }
-                        quote!()
                     }
-                    kind => bail!("unsupported declaration {kind}"),
+                    impl<'de> ::serde::Deserialize<'de> for #ident {
+                        fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> ::core::result::Result<Self, D::Error> {
+                            let value = ::ph_sdk::with_typename(deserializer, #model, #name, &[#(#own),*])?;
+                            Self::deserialize(value).map_err(::serde::de::Error::custom)
+                        }
+                    }
+                ));
+                continue;
+            }
+            match field(ty, "kind")? {
+                "object" | "input" | "interface" => {
+                    declarations.extend(self.record(ty, ident, true)?);
+                    continue;
                 }
-            };
+                "enum" => {
+                    for item in array(ty, "values")? {
+                        let raw = field(item, "name")?;
+                        let key = pool.allocate(raw.to_upper_camel_case());
+                        variants.push(quote!(#[serde(rename=#raw)] #key,));
+                    }
+                }
+                kind => bail!("unsupported declaration {kind}"),
+            }
             declarations.extend(quote!(
                 #[derive(Clone,Debug,PartialEq,::serde::Serialize,::serde::Deserialize)]
-                #tag
                 pub enum #ident {#(#variants)*}
             ));
         }

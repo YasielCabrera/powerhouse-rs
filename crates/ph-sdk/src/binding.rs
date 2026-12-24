@@ -46,6 +46,62 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Field<T> {
     }
 }
 
+/// Read a value of an interface or union, and add `__typename` if it is missing.
+///
+/// `members` has each type with the fields that no other member has. A value
+/// with such fields of exactly one type is of that type. TypeScript takes the
+/// first type when several fit, and this function returns an error that names
+/// them. A `__typename` in the value always wins, also with the name of the
+/// model before it, as in GraphQL. Generated bindings call this.
+pub fn with_typename<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    model: &str,
+    name: &str,
+    members: &[(&str, &[&str])],
+) -> std::result::Result<serde_json::Value, D::Error> {
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    let Some(fields) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    if let Some(declared) = fields.get("__typename").and_then(|v| v.as_str()) {
+        let own = declared
+            .strip_prefix(model)
+            .and_then(|name| name.strip_prefix('_'));
+        let known = |name: &str| members.iter().any(|(member, _)| *member == name);
+        if let Some(own) = own.filter(|own| !known(declared) && known(own)) {
+            let own = own.into();
+            fields.insert("__typename".into(), own);
+        }
+        return Ok(value);
+    }
+    let names = |found: &[&(&str, &[&str])]| {
+        let names: Vec<_> = found.iter().map(|(name, _)| *name).collect();
+        names.join(", ")
+    };
+    let all: Vec<_> = members.iter().collect();
+    let found: Vec<_> = members
+        .iter()
+        .filter(|(_, own)| own.iter().any(|key| fields.contains_key(*key)))
+        .collect();
+    let member = match (&found[..], &all[..]) {
+        ([member], _) | ([], [member]) => member.0,
+        ([], _) => {
+            return Err(serde::de::Error::custom(format!(
+                "a value of {name} has no __typename and no field that only one type has. It can be: {}",
+                names(&all)
+            )));
+        }
+        _ => {
+            return Err(serde::de::Error::custom(format!(
+                "a value of {name} has no __typename and has fields of several types: {}",
+                names(&found)
+            )));
+        }
+    };
+    fields.insert("__typename".into(), member.into());
+    Ok(value)
+}
+
 /// A typed action of a generated binding.
 pub trait Command {
     /// The action for the Reactor.
@@ -193,5 +249,44 @@ mod tests {
             assert_eq!(parsed.owner, expected);
             assert_eq!(serde_json::to_value(parsed).unwrap(), raw);
         }
+    }
+
+    fn read(value: serde_json::Value) -> std::result::Result<serde_json::Value, String> {
+        let members: &[(&str, &[&str])] = &[
+            ("Circle", &["radius"]),
+            ("Group", &["first"]),
+            ("Point", &[]),
+        ];
+        with_typename(value, "Drawing", "Shape", members).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_field_that_only_one_type_has_selects_the_type() {
+        let circle = read(json!({"id":"a","radius":1})).unwrap();
+        assert_eq!(circle["__typename"], "Circle");
+        // TypeScript asks if the field is there, not if it has a value.
+        let group = read(json!({"id":"a","first":null,"__typename":null})).unwrap();
+        assert_eq!(group["__typename"], "Group");
+        // The type in the value wins.
+        let point = json!({"__typename":"Point","radius":1});
+        assert_eq!(read(point.clone()).unwrap(), point);
+        // The name of the type in the GraphQL API.
+        let circle = read(json!({"__typename":"Drawing_Circle","radius":1})).unwrap();
+        assert_eq!(circle["__typename"], "Circle");
+        let only = with_typename(
+            json!({"id":"a"}),
+            "Drawing",
+            "Shape",
+            &[("Circle", &["id"])],
+        );
+        assert_eq!(only.unwrap()["__typename"], "Circle");
+    }
+
+    #[test]
+    fn a_value_that_fits_several_types_is_an_error_that_names_them() {
+        let error = read(json!({"id":"a"})).unwrap_err();
+        assert!(error.contains("Circle, Group, Point"), "{error}");
+        let error = read(json!({"radius":1,"first":null})).unwrap_err();
+        assert!(error.contains("several types: Circle, Group"), "{error}");
     }
 }
