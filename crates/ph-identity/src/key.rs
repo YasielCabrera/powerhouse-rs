@@ -201,7 +201,10 @@ pub(crate) mod store {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
+            #[cfg(not(target_arch = "wasm32"))]
             let mut tmp = crate::private::temporary_in(parent)?;
+            #[cfg(target_arch = "wasm32")]
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             tmp.persist(self.path).map_err(|e| e.error)?;
