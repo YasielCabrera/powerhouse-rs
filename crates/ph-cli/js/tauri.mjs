@@ -9,7 +9,7 @@ import {
   collectRelease,
   releaseBaseUrl,
 } from "@powerhousedao/desktop";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   readFileSync,
   writeFileSync,
@@ -20,6 +20,7 @@ import {
   readdirSync,
   existsSync,
   statSync,
+  symlinkSync,
   realpathSync,
 } from "node:fs";
 import { resolve, join, dirname, basename } from "node:path";
@@ -208,13 +209,16 @@ if (spec.signUpdates && (!app.updates || !env.TAURI_SIGNING_PRIVATE_KEY))
   throw Error(
     "Signing requires the app.json public key, update endpoint and TAURI_SIGNING_PRIVATE_KEY",
   );
-if (["wix", "pacman"].includes(format))
-  throw Error("Choose an installer supported by Tauri");
+if (format === "pacman") throw Error("Choose an installer supported by Tauri");
+// Tauri names the installer, and cargo-packager the tool that builds it.
+const kind = format === "wix" ? "msi" : format;
+if (kind === "deb" && spawnSync("dpkg-deb", ["--version"]).status !== 0)
+  throw Error("Install dpkg-deb, which changes the package of Tauri");
 const started = Date.now();
 tauri([
   "build",
   "--bundles",
-  format,
+  kind,
   "--ci",
   ...(spec.debug ? ["--debug"] : []),
   ...(app.updates && !spec.signUpdates
@@ -224,14 +228,15 @@ tauri([
   "--locked",
 ]);
 const bundleDir = join(target, spec.debug ? "debug" : "release", "bundle");
-const installed = join(bundleDir, format === "app" ? "macos" : format);
+const installed = join(bundleDir, kind === "app" ? "macos" : kind);
 const suffix = {
   app: ".app",
   nsis: ".exe",
+  msi: ".msi",
   appimage: ".appimage",
   deb: ".deb",
   dmg: ".dmg",
-}[format];
+}[kind];
 const found = readdirSync(installed, { withFileTypes: true }).filter(
   (item) =>
     item.name.toLowerCase().endsWith(suffix) &&
@@ -240,10 +245,35 @@ const found = readdirSync(installed, { withFileTypes: true }).filter(
 if (found.length !== 1)
   throw Error("Expected a single fresh installer for " + format);
 const file = found[0].name;
+if (kind === "deb") relocate(join(installed, file));
 cpSync(join(installed, file), join(out, file), {
   recursive: true,
   verbatimSymlinks: true,
 });
+
+// Tauri puts Node and the service into /usr/bin, next to the app. Debian's own
+// Node and each other app of this kind have the same files there, and dpkg
+// refuses the second package. Keep them in the folder of the app.
+function relocate(file) {
+  const dpkg = (...args) =>
+    execFileSync("dpkg-deb", args, { stdio: ["ignore", 2, 2] });
+  const tree = join(work, "deb");
+  dpkg("--raw-extract", file, tree);
+  const home = `usr/lib/${app.productName}/bin/`;
+  mkdirSync(join(tree, home));
+  const sums = join(tree, "DEBIAN/md5sums");
+  let list = readFileSync(sums, "utf8");
+  for (const name of [binName, "node", "ph-stack"]) {
+    renameSync(join(tree, "usr/bin", name), join(tree, home, name));
+    list = list.replace(`  usr/bin/${name}\n`, `  ${home}${name}\n`);
+  }
+  writeFileSync(sums, list);
+  symlinkSync(`../../${home}${binName}`, join(tree, "usr/bin", binName));
+  dpkg("--root-owner-group", "--build", tree, file);
+  if (spec.signUpdates)
+    tauri(["signer", "sign", "--app-version", cfg.version, file]);
+}
+
 let feed = null;
 if (spec.signUpdates) {
   const release = collectRelease({

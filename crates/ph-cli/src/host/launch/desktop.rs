@@ -288,6 +288,10 @@ impl Package {
         let supplied = Supplied::read(options.shared.package.iter().cloned())?;
         run.supplied(&mut deployment, &supplied)?;
         let mut platform = self.platform.clone();
+        ensure!(
+            !self.sign_updates || platform.format.as_deref() != Some("wix"),
+            "the updates of the Powerhouse shell have no MSI. Use --format nsis"
+        );
         let root = run.control.root()?;
         let meta = Metadata::read(&root, &export, self.app_json.as_deref(), self.tauri)?;
         platform.name = platform.name.or(meta.name);
