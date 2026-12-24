@@ -4,7 +4,10 @@ use crate::{connect, project, shared};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use ph_model::Registry;
-use ph_packages::npm::{Details, Distribution};
+use ph_packages::{
+    archive::rename_folder,
+    npm::{Details, Distribution},
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -203,7 +206,7 @@ fn keep(old: &Path, next: &Path, place: &Path, generated: &[String]) -> Result<(
         } else if !next.join(&place).try_exists()? {
             let target = next.join(&place);
             fs::create_dir_all(target.parent().context("missing folder")?)?;
-            fs::rename(entry.path(), target)?;
+            rename_folder(&entry.path(), &target)?;
         }
     }
     Ok(())
@@ -240,9 +243,9 @@ impl Build {
         let digest = package.write(&next)?.digest()?;
         if old {
             keep(&output, &next, Path::new(""), &generated)?;
-            fs::rename(&output, work.path().join("old"))?;
+            rename_folder(&output, &work.path().join("old"))?;
         }
-        fs::rename(&next, &output)?;
+        rename_folder(&next, &output)?;
         Ok(json!({
             "name": name,
             "version": guest.version,

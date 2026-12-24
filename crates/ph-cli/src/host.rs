@@ -317,7 +317,7 @@ fn configs(mut deployment: Deployment, root: &Path, packages: &[PathBuf]) -> Res
     let summary = json!({"project":deployment.project,"name":deployment.name,"files":files,"notices":deployment.notices});
     save(&tmp.path().join("deployment.json"), &summary)?;
     ensure!(!root.try_exists()?, "host output already exists");
-    fs::rename(tmp.path(), root)?;
+    ph_packages::archive::rename_folder(tmp.path(), root)?;
     Ok(summary)
 }
 

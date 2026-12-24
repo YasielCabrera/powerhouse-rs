@@ -10,6 +10,7 @@ import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { browserName, launch } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "ph-upgrade-"));
 const env = Object.fromEntries(
@@ -73,11 +74,7 @@ async function start(port, ...args) {
 }
 async function stop() {
   if (!server) return;
-  const closed = once(server, "close");
-  server.kill("SIGTERM");
-  const timer = setTimeout(() => server.kill("SIGKILL"), 12000);
-  await closed;
-  clearTimeout(timer);
+  await stopServer(server);
   server = undefined;
 }
 

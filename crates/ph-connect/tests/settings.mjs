@@ -17,6 +17,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { crc32, deflateSync } from "node:zlib";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "ph-settings-"));
 // The bundler finds the packages of a project above its folder.
@@ -69,10 +70,9 @@ async function start(settings, port = 0, policy) {
 }
 async function stop() {
   if (!server) return;
-  const { child, done } = server;
+  const { child } = server;
   server = undefined;
-  child.kill();
-  await done;
+  await stopServer(child);
 }
 
 function png(size) {

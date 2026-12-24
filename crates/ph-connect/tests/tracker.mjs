@@ -8,18 +8,19 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 const tmp = mkdtempSync(join(tmpdir(), "tracker-web-"));
 const site = join(tmp, "tracker.zip"),
   settings = join(tmp, "public.json");
-let server, closed, origin, drive, browser, page;
+let server, origin, drive, browser, page;
 async function start(sha) {
   const options = ["--data-dir", join(tmp, "node"), "--port", "0", "--starter"];
   if (sha) options.push("--connect", site, "--connect-sha256", sha);
   server = spawn("target/debug/service", options, {
     stdio: ["ignore", "pipe", "inherit"],
   });
-  closed = once(server, "exit");
+  const closed = once(server, "exit");
   const lines = createInterface({ input: server.stdout });
   const [cmd] = await Promise.race([
     once(lines, "line", { signal: AbortSignal.timeout(30000) }),
@@ -33,13 +34,10 @@ async function start(sha) {
   origin = new URL(url).origin;
 }
 async function stop() {
-  if (!server || server.exitCode !== null) return;
-  server.kill("SIGINT");
-  const timer = setTimeout(() => server.kill("SIGKILL"), 15000);
+  if (!server) return;
   try {
-    assert.equal((await closed)[0], 0);
+    await stopServer(server);
   } finally {
-    clearTimeout(timer);
     server = null;
   }
 }

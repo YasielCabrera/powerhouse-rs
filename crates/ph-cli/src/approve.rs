@@ -388,7 +388,7 @@ impl Task<'_> {
         } else {
             readable(built)?;
             fs::create_dir_all(place.parent().context("missing folder")?)?;
-            fs::rename(built, &place)
+            ph_packages::archive::rename_folder(built, &place)
                 .with_context(|| format!("move the package to {}", place.display()))?;
         }
         let lock = place.with_file_name(format!("{name}.lock.json"));
