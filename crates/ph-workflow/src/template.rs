@@ -22,111 +22,176 @@ impl std::fmt::Display for Unresolved {
 }
 impl std::error::Error for Unresolved {}
 
-fn alternatives(s: &str) -> Result<Vec<&str>> {
-    let mut result = vec![];
-    let mut quote = None;
-    let mut escaped = false;
-    let mut start = 0;
-    let mut it = s.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if quote.is_some() {
-            if quote == Some(c) {
-                quote = None
-            }
-            continue;
-        }
-        if matches!(c, '\'' | '"') {
-            quote = Some(c);
-            continue;
-        }
-        if c == '|' && it.next_if(|(_, c)| *c == '|').is_some() {
-            result.push(s[start..i].trim());
-            start = i + 2;
-        }
-    }
-    ensure!(quote.is_none() && !escaped, "unterminated expression");
-    result.push(s[start..].trim());
-    ensure!(!result.contains(&""), "empty expression");
-    Ok(result)
-}
-
-fn quoted(s: &str) -> Result<(String, &str)> {
-    let mut escaped = false;
-    let quote = s.chars().next().context("missing quote")?;
-    let mut out = String::new();
-    for (i, c) in s.char_indices().skip(1) {
-        if escaped {
-            out.push(match c {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                v => v,
-            });
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true
-        } else if c == quote {
-            return Ok((out, &s[i + 1..]));
-        } else {
-            out.push(c)
-        }
-    }
-    bail!("unterminated quoted value")
-}
-
 enum Part {
     Key(String),
     Index(usize),
 }
-fn parts(path: &str) -> Result<Vec<Part>> {
-    let mut found = vec![];
-    let mut rest = path;
-    let mut depth = 0;
-    while !rest.is_empty() {
-        depth += 1;
-        ensure!(depth <= 64, "expression path too deep");
-        if let Some(tail) = rest.strip_prefix('[') {
-            let inner = tail.trim_start();
-            if inner.starts_with(['\'', '"']) {
-                let (key, tail) = quoted(inner)?;
-                found.push(Part::Key(key));
-                rest = tail
-                    .trim_start()
-                    .strip_prefix(']')
-                    .context("missing closing bracket")?;
-            } else {
-                let (index, tail) = inner.split_once(']').context("missing array index")?;
-                let index: usize = index.trim().parse().context("invalid array index")?;
-                found.push(Part::Index(index));
-                rest = tail;
+enum Term {
+    Path {
+        parts: Vec<Part>,
+        /// With `?`, a value that does not exist is null.
+        optional: bool,
+        source: String,
+    },
+    Text(String),
+}
+/// Reads the terms of an expression as `parseExpression` of TypeScript does.
+struct Parser<'a> {
+    source: &'a str,
+    rest: &'a str,
+}
+impl<'a> Parser<'a> {
+    fn terms(source: &'a str) -> Result<Vec<Term>> {
+        let mut parser = Self {
+            source,
+            rest: source,
+        };
+        let mut terms = vec![parser.term()?];
+        loop {
+            parser.skip_space();
+            if parser.rest.is_empty() {
+                return Ok(terms);
             }
-        } else {
-            if depth > 1 {
-                rest = rest.strip_prefix('.').context("invalid expression path")?;
+            if !parser.take("||") {
+                return parser.fail("expected || or the end");
             }
-            let end = rest.find(['.', '[']).unwrap_or(rest.len());
-            let key = &rest[..end];
-            ensure!(
-                !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '$')),
-                "invalid path component"
-            );
-            found.push(Part::Key(key.to_owned()));
-            rest = &rest[end..];
+            terms.push(parser.term()?);
         }
     }
-    ensure!(depth > 0, "empty expression path");
-    Ok(found)
+    fn fail<T>(&self, detail: &str) -> Result<T> {
+        let read = &self.source[..self.source.len() - self.rest.len()];
+        let at = read.encode_utf16().count();
+        bail!(
+            "Invalid expression {{{{{}}}}}: {detail} at position {at}",
+            self.source
+        )
+    }
+    fn skip_space(&mut self) {
+        self.rest = self.rest.trim_start_matches(ecma::is_space);
+    }
+    fn take(&mut self, token: &str) -> bool {
+        let rest = self.rest.strip_prefix(token);
+        self.rest = rest.unwrap_or(self.rest);
+        rest.is_some()
+    }
+    /// The start of the text for which `belongs` is true.
+    fn take_while(&mut self, belongs: impl Fn(char) -> bool) -> &'a str {
+        let end = self.rest.find(|c| !belongs(c));
+        let (found, rest) = self.rest.split_at(end.unwrap_or(self.rest.len()));
+        self.rest = rest;
+        found
+    }
+    /// A backslash only keeps the character after it, so `\n` is an `n`.
+    fn quoted(&mut self) -> Result<Option<String>> {
+        let mut chars = self.rest.char_indices();
+        let Some((_, quote @ ('\'' | '"'))) = chars.next() else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        while let Some((at, c)) = chars.next() {
+            if c == quote {
+                self.rest = &self.rest[at + 1..];
+                return Ok(Some(text));
+            }
+            match c {
+                '\\' => text.extend(chars.next().map(|(_, c)| c)),
+                c => text.push(c),
+            }
+        }
+        self.fail("unterminated string")
+    }
+    fn name(&mut self) -> Result<Part> {
+        let name = self.take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '$'));
+        if name.is_empty() {
+            return self.fail("expected a name");
+        }
+        Ok(Part::Key(name.to_owned()))
+    }
+    fn term(&mut self) -> Result<Term> {
+        self.skip_space();
+        if let Some(text) = self.quoted()? {
+            return Ok(Term::Text(text));
+        }
+        let start = self.rest;
+        let mut parts = vec![self.name()?];
+        loop {
+            if parts.len() > 64 {
+                return self.fail("the path is too deep");
+            }
+            if self.take(".") {
+                parts.push(self.name()?);
+            } else if self.take("[") {
+                self.skip_space();
+                parts.push(match self.quoted()? {
+                    Some(key) => Part::Key(key),
+                    None => match self.take_while(|c| c.is_ascii_digit()).parse() {
+                        Ok(index) => Part::Index(index),
+                        Err(_) => return self.fail("a bracket takes a quoted key or an index"),
+                    },
+                });
+                self.skip_space();
+                if !self.take("]") {
+                    return self.fail("expected ]");
+                }
+            } else {
+                break;
+            }
+        }
+        let source = &start[..start.len() - self.rest.len()];
+        self.skip_space();
+        Ok(Term::Path {
+            parts,
+            optional: self.take("?"),
+            source: source.to_owned(),
+        })
+    }
+}
+enum Segment<'a> {
+    Text(&'a str),
+    Expression(&'a str),
+}
+/// The text and the expressions of a template. A `\{{` is the text `{{`, and
+/// so is one without its end. A `}}` in a quoted text does not end one.
+fn segments(template: &str) -> Vec<Segment<'_>> {
+    let mut found = vec![];
+    let mut rest = template;
+    let mut searched = 0;
+    while let Some(open) = rest[searched..].find("{{").map(|at| at + searched) {
+        if rest[..open].ends_with('\\') {
+            found.push(Segment::Text(&rest[..open - 1]));
+            rest = &rest[open..];
+            searched = 2;
+            continue;
+        }
+        let body = &rest[open + 2..];
+        let Some(end) = end_of(body) else {
+            break;
+        };
+        found.push(Segment::Text(&rest[..open]));
+        found.push(Segment::Expression(&body[..end]));
+        rest = &body[end + 2..];
+        searched = 0;
+    }
+    found.push(Segment::Text(rest));
+    found.retain(|segment| !matches!(segment, Segment::Text("")));
+    found
+}
+fn end_of(body: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut chars = body.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match quote {
+            Some(_) if c == '\\' => {
+                chars.next();
+            }
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if body[at..].starts_with("}}") => return Some(at),
+            None => {}
+        }
+    }
+    None
 }
 /// What an object or a list of JavaScript has under this name. A list also has
 /// its `length`, and a text has nothing.
@@ -145,14 +210,14 @@ fn member<'a>(value: &'a Value, part: &Part) -> Option<Cow<'a, Value>> {
     };
     found.map(Cow::Borrowed)
 }
-fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<Cow<'a, Value>>> {
+fn read<'a>(scope: &'a Value, path: &[Part]) -> Result<Option<Cow<'a, Value>>> {
     let mut current = Some(Cow::Borrowed(scope));
-    for part in parts(path)? {
+    for part in path {
         if let Some(why) = current.as_deref().and_then(withheld) {
             bail!("{why}");
         }
         current = match current {
-            Some(Cow::Borrowed(value)) => member(value, &part),
+            Some(Cow::Borrowed(value)) => member(value, part),
             // Only a length, and a number has no parts.
             _ => None,
         };
@@ -161,14 +226,6 @@ fn read<'a>(scope: &'a Value, path: &str) -> Result<Option<Cow<'a, Value>>> {
         bail!("{why}");
     }
     Ok(current)
-}
-/// The terms between `||`. A text in quotes reads nothing.
-fn paths(s: &str) -> Result<Vec<Vec<Part>>> {
-    let terms = alternatives(s)?.into_iter();
-    terms
-        .filter(|term| !term.starts_with(['\'', '"']))
-        .map(|term| parts(term.strip_suffix('?').unwrap_or(term).trim()))
-        .collect()
 }
 /// What the expressions of a block read from the blocks before it.
 #[derive(Default)]
@@ -195,17 +252,15 @@ impl References {
         }
     }
     fn scan(&mut self, text: &str) {
-        let mut rest = text;
-        while let Some((before, tail)) = rest.split_once("{{") {
-            if before.ends_with('\\') {
-                rest = tail;
+        for segment in segments(text) {
+            let Segment::Expression(code) = segment else {
                 continue;
-            }
-            let Some((code, after)) = tail.split_once("}}") else {
-                return;
             };
-            for path in paths(code).unwrap_or_default() {
-                let mut path = path.into_iter().map(|part| match part {
+            for term in Parser::terms(code).unwrap_or_default() {
+                let Term::Path { parts, .. } = term else {
+                    continue;
+                };
+                let mut path = parts.into_iter().map(|part| match part {
                     Part::Key(key) => key,
                     Part::Index(index) => index.to_string(),
                 });
@@ -221,56 +276,60 @@ impl References {
                     _ => {}
                 }
             }
-            rest = after;
         }
     }
 }
-fn eval(scope: &Value, s: &str) -> Result<Value> {
-    let terms = alternatives(s)?;
-    for (i, v) in terms.iter().enumerate() {
-        let val = if v.starts_with(['\'', '"']) {
-            let (literal, rest) = quoted(v)?;
-            ensure!(rest.trim().is_empty(), "unexpected text after literal");
-            Some(Value::String(literal))
-        } else {
-            let optional = v.strip_suffix('?');
-            let value = read(scope, optional.unwrap_or(v).trim())?.map(Cow::into_owned);
-            value.or_else(|| optional.map(|_| Value::Null))
+fn eval(scope: &Value, code: &str) -> Result<Value> {
+    let mut missing = None;
+    let mut found = Value::Null;
+    for term in Parser::terms(code)? {
+        missing = None;
+        found = match term {
+            Term::Text(text) => text.into(),
+            Term::Path {
+                parts,
+                optional,
+                source,
+            } => match read(scope, &parts)? {
+                Some(value) => value.into_owned(),
+                None if optional => Value::Null,
+                None => {
+                    missing = Some(source);
+                    continue;
+                }
+            },
         };
-        if let Some(value) = val
-            && (i + 1 == terms.len() || (!value.is_null() && value != ""))
-        {
-            return Ok(value);
+        if !found.is_null() && found != "" {
+            return Ok(found);
         }
     }
     // Only the last one has to exist.
-    bail!(Unresolved(terms.last().copied().unwrap_or(s).to_owned()))
+    match missing {
+        Some(source) => bail!(Unresolved(source)),
+        None => Ok(found),
+    }
 }
-fn template(scope: &Value, s: &str) -> Result<Value> {
+fn template(scope: &Value, text: &str) -> Result<Value> {
+    let segments = segments(text);
+    let mut shown = segments.iter().filter(|segment| match segment {
+        Segment::Text(text) => !ecma::trim(text).is_empty(),
+        Segment::Expression(_) => true,
+    });
+    if let (Some(Segment::Expression(code)), None) = (shown.next(), shown.next()) {
+        return eval(scope, code);
+    }
     let mut out = String::new();
-    let mut rest = s;
-    while let Some((before, tail)) = rest.split_once("{{") {
-        if let Some(prefix) = before.strip_suffix('\\') {
-            out.push_str(prefix);
-            out.push_str("{{");
-            rest = tail;
-            continue;
+    for segment in segments {
+        match segment {
+            Segment::Text(text) => out.push_str(text),
+            Segment::Expression(code) => match eval(scope, code)? {
+                Value::String(text) => out.push_str(&text),
+                Value::Null => {}
+                value => out.push_str(&ecma::exact_json(&value)),
+            },
         }
-        let (code, after) = tail.split_once("}}").context("unterminated template")?;
-        let value = eval(scope, code)?;
-        if out.is_empty() && before.trim().is_empty() && after.trim().is_empty() {
-            return Ok(value);
-        }
-        out.push_str(before);
-        match value {
-            Value::String(v) => out.push_str(&v),
-            Value::Null => {}
-            v => out.push_str(&ecma::exact_json(&v)),
-        }
-        rest = after;
         ensure!(out.len() <= 1024 * 1024, "template output too large");
     }
-    out.push_str(rest);
     Ok(Value::String(out))
 }
 pub fn resolve(scope: &Value, config: &Value) -> Result<Value> {
@@ -412,17 +471,68 @@ fn a_text_and_a_path_read_values_as_in_javascript() -> Result<()> {
     }
     Ok(())
 }
+/// Each value is the result of `resolveExpressions` of TypeScript.
+#[test]
+fn quoted_texts_are_read_as_in_typescript() -> Result<()> {
+    use serde_json::json;
+    let scope = json!({"empty":"","n":5,"o":{"a}}b":1,"it's":2,"n":3,"a||b":4}});
+    let cases = [
+        (r"{{'a\nb\tc\rd'}}", json!("anbtcrd")),
+        (r"{{'\u0041\x41\0'}}", json!("u0041x410")),
+        ("{{'a\nb'}}", json!("a\nb")),
+        (r#"{{'it\'s' || "x"}}"#, json!("it's")),
+        (r#"{{"say \"hi\" \\ 'x'"}}"#, json!(r#"say "hi" \ 'x'"#)),
+        ("{{'\\\u{1f600}'}}", json!("\u{1f600}")),
+        ("{{'}}'}}", json!("}}")),
+        ("<{{empty || '}} {{'}}>", json!("<}} {{>")),
+        (r"{{'\'}}'}} end", json!("'}} end")),
+        ("{{o['a}}b']}}", json!(1)),
+        (r"{{ o[ 'it\'s' ] }}", json!(2)),
+        (r"{{o['\n']}}", json!(3)),
+        ("{{o['a||b']}}", json!(4)),
+        ("{{''}}", json!("")),
+        // Without an end it is text.
+        ("a {{ b", json!("a {{ b")),
+        ("{{n}} {{'}}", json!("5 {{'}}")),
+        (r"{{n\'}}", json!(r"{{n\'}}")),
+        (r"\{{n}} {{n", json!("{{n}} {{n")),
+        (r"\{{{{n}}", json!("{{5")),
+        // Two expressions are a text, also when the first one is empty.
+        ("{{empty}}{{n}}", json!("5")),
+        ("\u{feff}{{n}}\u{a0}", json!(5)),
+    ];
+    for (text, value) in cases {
+        let found = resolve(&scope, &json!(text));
+        assert_eq!(found.with_context(|| text.to_owned())?, value, "{text}");
+    }
+    for text in [
+        r"{{\'n'}}'}}",
+        "{{'a' 'b'}}",
+        "{{'a'?}}",
+        "{{'a' || }}",
+        "{{o['n'}}",
+        "{{o[+1]}}",
+        "{{}}",
+    ] {
+        let error = resolve(&scope, &json!(text)).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Invalid expression {{"),
+            "{text}: {error}"
+        );
+    }
+    Ok(())
+}
 #[test]
 fn the_references_of_a_step() {
     use serde_json::json;
     let config = json!({"a":"{{trigger.payload.id}} and \\{{steps.no}}",
         "b":["{{steps.one.output.x || steps['two words'].error?}}"],"c":"{{steps.three}}",
-        "d":"{{steps.broken","e":"{{'steps.text'}} {{variables.steps}}"});
+        "d":"{{steps.broken","quoted":"{{'}}' || steps.four.output}}","e":"{{'steps.text'}} {{variables.steps}}"});
     let found = References::of(&config);
     assert!(found.trigger && !found.every_step);
     assert_eq!(
         json!(found.steps),
-        json!({"one":["output"],"three":["*"],"two words":["error"]})
+        json!({"four":["output"],"one":["output"],"three":["*"],"two words":["error"]})
     );
     assert!(References::of(&json!("{{ steps }}")).every_step);
 }
