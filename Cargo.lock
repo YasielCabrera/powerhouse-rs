@@ -5943,6 +5943,7 @@ dependencies = [
  "serde_json_path",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ use super::*;
 use crate::watch::Watch;
 use ph_host::runs::{Lease, Records};
 use ph_sdk::CancellationToken;
-use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal};
+use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal, unless_stopped};
 use std::net::{Ipv4Addr, SocketAddr};
 use tempfile::TempDir;
 mod desktop;
@@ -389,9 +389,9 @@ impl Run {
             // The start can wait for another server, so it also obeys a stop.
             let mut signal = std::pin::pin!(shutdown_signal());
             let opened = Box::pin(open(dev, config));
-            let (server, watch) = tokio::select! {
-                opened = opened => opened?,
-                stop = &mut signal => return stop,
+            let started = unless_stopped(opened, signal.as_mut());
+            let Some((server, watch)) = started.await? else {
+                return Ok(());
             };
             let session = Session {
                 export: &export,

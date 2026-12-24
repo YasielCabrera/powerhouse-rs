@@ -751,9 +751,10 @@ async fn execute(options: Options) -> Result<()> {
                 );
             }
             let mut signal = std::pin::pin!(ph_switchboard::shutdown_signal());
-            let server = tokio::select! {
-                server = ph_switchboard::Switchboard::start(settings) => server?,
-                stop = &mut signal => return stop,
+            let start = ph_switchboard::Switchboard::start(settings);
+            let start = ph_switchboard::unless_stopped(start, signal.as_mut());
+            let Some(server) = start.await? else {
+                return Ok(());
             };
             print(&json!({"url":server.url(),"status":server.app.status()}))?;
             let lost = server.lost();

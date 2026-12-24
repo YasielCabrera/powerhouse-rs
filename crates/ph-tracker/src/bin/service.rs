@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use ph_switchboard::Options;
 use ph_tracker::service::{service, starter};
+use std::pin::pin;
 #[derive(Parser)]
 struct Args {
     #[command(flatten)]
@@ -28,19 +29,27 @@ async fn serve(args: Args) -> Result<()> {
         println!("{}", app.status());
         return app.close().await;
     }
-    let app = builder.prepare().await?;
-    let drive = if args.starter {
-        match starter(&app).await {
-            Ok(id) => Some(id),
-            Err(error) => {
-                app.close().await?;
-                return Err(error);
+    // A request to stop also ends a start that is not done.
+    let mut stop = pin!(ph_switchboard::shutdown_signal());
+    let start = async {
+        let app = builder.prepare().await?;
+        let drive = if args.starter {
+            match starter(&app).await {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    app.close().await?;
+                    return Err(error);
+                }
             }
-        }
-    } else {
-        None
+        } else {
+            None
+        };
+        Ok((app.start().await?, drive))
     };
-    let server = app.start().await?;
+    let started = ph_switchboard::unless_stopped(Box::pin(start), stop.as_mut());
+    let Some((server, drive)) = started.await? else {
+        return Ok(());
+    };
     if let Some(id) = drive {
         println!(
             "cargo run -p ph-tracker --bin tracker -- --url {}/graphql/r --drive {id}",
@@ -53,7 +62,7 @@ async fn serve(args: Args) -> Result<()> {
     );
     tokio::select! {
         _=server.lost().cancelled_owned()=>(),
-        result=ph_switchboard::shutdown_signal()=>result?,
+        result=stop=>result?,
     }
     server.stop().await
 }

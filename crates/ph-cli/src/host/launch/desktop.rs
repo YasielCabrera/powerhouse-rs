@@ -136,9 +136,9 @@ impl Dev {
         }
         let mut signal = std::pin::pin!(shutdown_signal());
         let opened = Box::pin(open(Some(self), config));
-        let (server, watch) = tokio::select! {
-            opened = opened => opened?,
-            stop = &mut signal => return stop,
+        let started = unless_stopped(opened, signal.as_mut());
+        let Some((server, watch)) = started.await? else {
+            return Ok(());
         };
         let said = ready(json!({"url":server.url(),"status":server.app.status()}));
         attend(server, watch, |lost| async move {

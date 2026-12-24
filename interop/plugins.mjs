@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { requestStop } from "@powerhousedao/host-core";
 import { createClient } from "graphql-sse";
 import factory, { foundation } from "./plugin.ts";
 import { until } from "./mesh-peer.mjs";
@@ -165,7 +166,7 @@ async function exercise(manifest) {
   } finally {
     for (const w of watchers) w.close();
     lines.close();
-    if (proc.exitCode === null) proc.kill("SIGTERM");
+    if (proc.exitCode === null && !(await requestStop(proc.pid))) proc.kill();
     const [code] = await closed;
     assert.equal(code, 0, "shutdown failed");
   }

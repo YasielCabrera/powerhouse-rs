@@ -1,7 +1,7 @@
 use @CRATE@::{models, pieces, processors, subgraphs};
 use clap::Parser;
 use ph_switchboard::{Builder, Options, dotenv};
-use std::path::Path;
+use std::{path::Path, pin::pin};
 
 fn main() -> anyhow::Result<()> {
     // SAFETY: the runtime of `serve` starts the first threads.
@@ -28,16 +28,21 @@ async fn serve(options: Options) -> anyhow::Result<()> {
         builder = builder.model(model)?;
     }
     let builder = pieces::install(processors::install(subgraphs::install(builder)));
-    let app = builder.prepare().await?;
     if options.check {
+        let app = builder.prepare().await?;
         println!("{}", app.status());
         return app.close().await;
     }
-    let server = app.start().await?;
+    // A request to stop also ends a start that is not done.
+    let mut stop = pin!(ph_switchboard::shutdown_signal());
+    let start = async { builder.prepare().await?.start().await };
+    let Some(server) = ph_switchboard::unless_stopped(start, stop.as_mut()).await? else {
+        return Ok(());
+    };
     println!("Open {}/graphql and run {{ noteStats {{ count pinned }} }}", server.url());
     tokio::select! {
         _ = server.lost().cancelled_owned() => (),
-        result = ph_switchboard::shutdown_signal() => result?,
+        result = stop => result?,
     }
     server.stop().await
 }
