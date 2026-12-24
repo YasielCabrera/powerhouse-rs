@@ -1,7 +1,7 @@
 //! Build the official desktop shell around a digest-pinned Rust service.
-use super::{Application, Options, Signer, sign};
+use super::{Application, Options, Signer, files, sign};
 use anyhow::{Context, Result, ensure};
-use ph_host::Export;
+use ph_host::{Export, window::FileAssociation};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -16,6 +16,7 @@ pub(crate) struct Shell {
     pub sign_in: bool,
     sign_updates: bool,
     version: Option<String>,
+    associations: Vec<FileAssociation>,
 }
 impl Shell {
     pub(crate) fn read(
@@ -59,7 +60,10 @@ impl Shell {
             !sign_updates || app.updates.is_some(),
             "--sign-updates requires app.json updates"
         );
+        let associations = app.file_associations.unwrap_or_default();
         Ok(Self {
+            associations: serde_json::from_value(associations.into())
+                .context("invalid fileAssociations")?,
             path,
             port,
             sign_in: app.sign_in == Some(true),
@@ -125,7 +129,23 @@ impl Shell {
             .as_deref()
             .map(dunce::canonicalize)
             .transpose()?;
+        // Both systems need more than the settings of Tauri can say.
+        let associations = work.join("associations");
+        let mime: Vec<_> = self.associations.iter().map(files::mime).collect();
+        let known = match app.format.as_str() {
+            "nsis" => Some(files::nsis(
+                &self.associations,
+                &app.identifier,
+                files::Script::Tauri,
+            )),
+            "deb" if mime.iter().any(Option::is_some) => Some(files::types(&self.associations)),
+            _ => None,
+        };
+        if let Some(text) = &known {
+            fs::write(&associations, text)?;
+        }
         let input = json!({
+            "associations":known.map(|_|associations),"mimeTypes":mime,
             "source":self.path,"app":app,"port":self.port,"signIn":self.sign_in,
             "version":self.version,"debug":options.debug,"icon":icon,"runtime":runtime,
             "license":license,"binary":binary,"shellLock":self.lock,

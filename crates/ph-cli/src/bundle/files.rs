@@ -17,6 +17,80 @@ pub(super) fn check(list: &[FileAssociation], format: &str) -> Result<()> {
     );
     Ok(())
 }
+
+/// Text in a string of an NSIS script.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '$' => out += "$$",
+            '"' => out += "$\\\"",
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// Which script calls the associations.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Script {
+    Packager,
+    Tauri,
+}
+
+/// The part of an NSIS script that writes and removes the associations. The
+/// registry has one namespace for the names of all apps, and each extension
+/// needs its own. An empty list still removes the ones of an earlier version.
+pub(super) fn nsis(list: &[FileAssociation], identifier: &str, script: Script) -> String {
+    let (mut install, mut forget, mut write) = (vec![], vec![], vec![]);
+    fn call(to: &mut Vec<String>, name: &str, args: &[&str]) {
+        let args: Vec<_> = args.iter().map(|text| quoted(text)).collect();
+        to.push(format!("  !insertmacro {name} {}", args.join(" ")));
+    }
+    for item in list {
+        for ext in &item.ext {
+            let class = format!("{identifier}.{ext}");
+            let description = item.description.as_ref().unwrap_or(&item.name);
+            // The scripts of both tools named the class after the kind of file.
+            call(&mut install, "FILES_UNASSOCIATE", &[ext, &item.name]);
+            call(&mut write, "FILES_ASSOCIATE", &[ext, &class, description]);
+        }
+        call(&mut forget, "FILES_FORGET", &[&item.name]);
+    }
+    let mut uninstall = vec![];
+    call(&mut uninstall, "FILES_SWEEP", &[identifier]);
+    install.extend(forget);
+    install.extend(uninstall.iter().cloned());
+    install.extend(write);
+    let hooks = match script {
+        // cargo-packager has a place for sections before its own, and no other.
+        // Its section can still stop, and then there is no app to open.
+        Script::Packager => {
+            r#"Section "-Associations"
+  !insertmacro FILES_INSTALL
+SectionEnd
+Function .onInstFailed
+  ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro FILES_UNINSTALL
+  ${EndIf}
+FunctionEnd
+Function un.onUninstSuccess
+  !insertmacro FILES_UNINSTALL
+FunctionEnd"#
+        }
+        Script::Tauri => {
+            "!macro NSIS_HOOK_POSTINSTALL\n  !insertmacro FILES_INSTALL\n!macroend\n!macro NSIS_HOOK_POSTUNINSTALL\n  !insertmacro FILES_UNINSTALL\n!macroend"
+        }
+    };
+    // NSIS reads a file without this mark in the code page of the computer.
+    let text = include_str!("../../templates/associations.nsh.in")
+        .replace("__INSTALL__", &install.join("\n"))
+        .replace("__UNINSTALL__", &uninstall.join("\n"))
+        .replace("__HOOKS__", hooks);
+    format!("\u{feff}{text}")
+}
+
 /// Add the associations to the settings of cargo-packager.
 pub(super) fn declare(
     list: &[FileAssociation],
@@ -24,27 +98,24 @@ pub(super) fn declare(
     work: &Path,
     config: &mut Value,
 ) -> Result<()> {
+    let format = config["formats"][0].as_str().unwrap_or_default().to_owned();
+    if format == "nsis" {
+        let file = work.join("associations.nsh");
+        fs::write(&file, nsis(list, identifier, Script::Packager))?;
+        let include = format!("!include \"{}\"", file.display());
+        config["nsis"] = json!({"preinstallSection":include});
+        return Ok(());
+    }
     if list.is_empty() {
         return Ok(());
     }
-    let format = config["formats"][0].as_str().unwrap_or_default().to_owned();
-    let mut entries = vec![];
-    for item in list {
-        let mime = item.mime_type.as_deref().unwrap_or(MIME);
-        if format == "nsis" {
-            // The registry has one namespace for the names of all apps, and
-            // each extension needs its own.
-            for ext in &item.ext {
-                entries.push(json!({
-                    "extensions":[ext],"mimeType":mime,"name":format!("{identifier}.{ext}"),
-                    "description":item.description.as_ref().unwrap_or(&item.name)
-                }));
-            }
-        } else {
-            entries.push(json!({"extensions":item.ext,"mimeType":mime,"name":item.name}));
-        }
-    }
-    config["fileAssociations"] = entries.into();
+    config["fileAssociations"] = list
+        .iter()
+        .map(|item| {
+            let mime = self::mime(item);
+            json!({"extensions":item.ext,"mimeType":mime,"name":item.name})
+        })
+        .collect();
     if matches!(format.as_str(), "deb" | "pacman") {
         // Linux knows no type for these files until a package adds it.
         let file = work.join("mime.xml");
@@ -59,18 +130,31 @@ pub(super) fn declare(
     }
     Ok(())
 }
-fn types(list: &[FileAssociation]) -> String {
+/// The type of the files. Without one in the settings, only documents have it.
+pub(super) fn mime(item: &FileAssociation) -> Option<&str> {
+    let mut ext = item.ext.iter();
+    let documents = ext.all(|ext| matches!(ext.as_str(), "phd" | "phdm"));
+    item.mime_type.as_deref().or(documents.then_some(MIME))
+}
+
+fn escaped(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+    text.replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The types of the files for the database of a Linux system.
+pub(super) fn types(list: &[FileAssociation]) -> String {
     let mut text = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n",
     );
     for item in list {
-        // The check permits no character that XML reserves.
-        let mime = item.mime_type.as_deref().unwrap_or(MIME);
-        text += &format!(
-            "  <mime-type type=\"{mime}\">\n    <comment>{}</comment>\n",
-            item.name
-        );
+        let Some(mime) = self::mime(item).map(escaped) else {
+            continue;
+        };
+        let name = escaped(&item.name);
+        text += &format!("  <mime-type type=\"{mime}\">\n    <comment>{name}</comment>\n");
         for ext in &item.ext {
+            let ext = escaped(ext);
             text += &format!("    <glob pattern=\"*.{ext}\"/>\n");
         }
         text += "  </mime-type>\n";
@@ -106,15 +190,19 @@ mod tests {
             json!([{"extensions":["phd","phdm"],"mimeType":MIME,"name":"Field Note"}])
         );
         let windows = declared("nsis")?;
-        for (entry, ext) in windows["fileAssociations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(["phd", "phdm"])
-        {
-            assert_eq!(entry["extensions"], json!([ext]));
-            assert_eq!(entry["name"], format!("org.example.notes.{ext}"));
-            assert_eq!(entry["description"], "Field Note");
+        assert!(windows["fileAssociations"].is_null());
+        let include = windows["nsis"]["preinstallSection"].as_str().unwrap();
+        let file = include.split('"').nth(1).unwrap();
+        let script = fs::read_to_string(file)?;
+        for part in [
+            r#"FILES_ASSOCIATE "phd" "org.example.notes.phd" "Field Note""#,
+            r#"FILES_SWEEP "org.example.notes""#,
+            // The class that the script of cargo-packager made.
+            r#"FILES_UNASSOCIATE "phd" "Field Note""#,
+            r#"FILES_FORGET "Field Note""#,
+            "Function un.onUninstSuccess",
+        ] {
+            assert!(script.contains(part), "{script}");
         }
         assert!(declared("wix").unwrap_err().to_string().contains("nsis"));
         let debian = declared("deb")?;
@@ -138,6 +226,29 @@ mod tests {
             declared("pacman")?["pacman"]["depends"],
             json!(["shared-mime-info"])
         );
+        // The published shell accepts each name, and used it for the class.
+        let odd = [FileAssociation {
+            ext: vec!["csv".into()],
+            name: "Table \"$5\"".into(),
+            ..list[0].clone()
+        }];
+        let script = nsis(&odd, "org.example.notes", Script::Tauri);
+        let name = r#""Table $\"$$5$\"""#;
+        for part in [
+            format!(r#"FILES_UNASSOCIATE "csv" {name}"#),
+            format!("FILES_FORGET {name}"),
+            format!(r#"FILES_ASSOCIATE "csv" "org.example.notes.csv" {name}"#),
+            "!macro NSIS_HOOK_POSTUNINSTALL".into(),
+        ] {
+            assert!(script.contains(&part), "{script}");
+        }
+        // Another kind of file does not become a document of the system.
+        assert!(!super::types(&odd).contains("mime-type"));
+        // A version without documents gives up the files of the one before.
+        let mut none = json!({"formats":["nsis"]});
+        declare(&[], "org.example.notes", dir.path(), &mut none)?;
+        let script = fs::read_to_string(dir.path().join("associations.nsh"))?;
+        assert!(script.contains("FILES_SWEEP \"org") && !script.contains("FILES_ASSOCIATE \""));
         // An app without documents has the same settings as before.
         let mut plain = json!({"formats":["deb"]});
         declare(&[], "org.example.notes", dir.path(), &mut plain)?;
