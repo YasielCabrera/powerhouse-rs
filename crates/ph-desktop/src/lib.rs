@@ -137,10 +137,14 @@ impl Desktop {
         let sharing = self.smoke_sharing;
         let export = self.smoke_export.take();
         let (tx, rx) = mpsc::channel();
+        let config = &self.runtime.config;
+        let temporary = config.memory.then(tempfile::tempdir).transpose()?;
+        let folder = temporary.as_ref().map_or(&*config.data_dir, |t| t.path());
+        let folder = std::path::absolute(folder)?.join("webview");
         self.run_window(
             async |_| Ok(()),
             move |_, session| {
-                let web = web::Editors::new(web::approved(&session.packages)?);
+                let web = web::Editors::new(web::approved(&session.packages)?, folder);
                 Ok(Box::new(shell::Shell::new(
                     session,
                     title,
@@ -150,6 +154,14 @@ impl Desktop {
                 )))
             },
         )?;
+        if let Some(folder) = temporary {
+            // The processes of WebView2 end a moment after the window.
+            let gone = || std::fs::remove_dir_all(folder.path()).is_ok();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !gone() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         if testing {
             rx.try_recv()
                 .context("the native smoke test was interrupted")??;
