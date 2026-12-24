@@ -1197,7 +1197,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 ```
 
 - A value outside its range stops startup. The error of a limit names the limit, its value and the setting.
-- **Large documents need a higher `maxMessageBytes`.** Each call sends the state of the document twice, as the input of the reducer and in its context. A document of 10 MB therefore needs more than 20 MB for one message. Raise `workerMemoryMb` with it.
+- **Large documents need a higher `maxMessageBytes`.** Each call of a JavaScript model sends the state of the document once, and the answer has it too. A document of 10 MB therefore needs more than 10 MB for one message. A WebAssembly model gets the state twice, as the input of the reducer and in its context, because an installed module can read both. It needs more than 20 MB. Raise `workerMemoryMb` with it.
 - The import of a package has 2 minutes. No setting changes this limit.
 
 ### Temporary failures
