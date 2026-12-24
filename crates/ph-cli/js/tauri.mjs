@@ -97,6 +97,22 @@ if (!app.signIn) {
 cfg.bundle.externalBin.push("binaries/ph-stack");
 for (const [system, settings] of Object.entries(spec.signing ?? {}))
   cfg.bundle[system] = { ...cfg.bundle[system], ...settings };
+const format = spec.app.format;
+if (spec.associations && format === "nsis") {
+  // The script of Tauri takes the files of another app at the removal.
+  delete cfg.bundle.fileAssociations;
+  cfg.bundle.windows = {
+    ...cfg.bundle.windows,
+    nsis: { installerHooks: spec.associations },
+  };
+} else if (process.platform === "linux") {
+  for (const [n, item] of (cfg.bundle.fileAssociations ?? []).entries())
+    item.mimeType ??= spec.mimeTypes[n] ?? undefined;
+}
+if (spec.associations && format === "deb") {
+  const types = `/usr/share/mime/packages/${app.identifier}.xml`;
+  cfg.bundle.linux = { deb: { files: { [types]: spec.associations } } };
+}
 write(shell("tauri.conf.json"), cfg);
 let manifest = readFileSync(shell("Cargo.toml"), "utf8");
 // Keep the generated crate independent of the application's workspace.
@@ -192,7 +208,6 @@ if (spec.signUpdates && (!app.updates || !env.TAURI_SIGNING_PRIVATE_KEY))
   throw Error(
     "Signing requires the app.json public key, update endpoint and TAURI_SIGNING_PRIVATE_KEY",
   );
-const format = spec.app.format;
 if (["wix", "pacman"].includes(format))
   throw Error("Choose an installer supported by Tauri");
 const started = Date.now();

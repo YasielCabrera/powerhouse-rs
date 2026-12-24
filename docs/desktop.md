@@ -294,7 +294,15 @@ An installed app can open `.phd` and `.phdm` files. Declare them, because no app
 fileAssociations = [{ ext = ["phd", "phdm"], name = "Field Notes document" }]
 ```
 
-`description` and `mimeType` are optional. Without a `mimeType`, the app uses the type of the TypeScript scaffold, `application/vnd.powerhouse.document+zip`. A Debian or Pacman package also adds this type to the system. Install an AppImage with a tool that adds it to the desktop. The build refuses associations for `wix`, because cargo-packager 0.11.8 leaves them out of that installer. Its `nsis` uninstaller leaves the registry entries of the association.
+`description` and `mimeType` are optional. Without a `mimeType`, `phd` and `phdm` have the type of the TypeScript scaffold, `application/vnd.powerhouse.document+zip`. An app from `--tauri` can also declare other extensions. On Linux, give these a `mimeType`, or the desktop does not open them with the app. A Debian or Pacman package also adds this type to the system. Install an AppImage with a tool that adds it to the desktop. Without `--tauri`, the build refuses associations for `wix`, because cargo-packager 0.11.8 leaves them out of that installer.
+
+The `nsis` installer makes the app the default one for these files, for the current user. Its entries have the name `<identifier>.<extension>`, for example `dev.example.notes.phd`. An update removes the entries that the new version no longer declares. The uninstaller removes all of them, and only when they start this installation:
+
+- If another app had the extension before, it gets the extension back.
+- If another app took the extension later, that app keeps it.
+- If the user chose an app in Windows, that choice stays. The installer never changes it.
+
+The apps and their installers register no type of link, so an address such as `phd://` does not open them.
 
 A document that opens the app waits until the window is ready. When the app is already open, its window gets the document. In the native workspace and the tracker, the document goes into the current drive. Connect shows its dialog to choose a drive. A site of your own must take the documents with `window.launchQueue.setConsumer`, as Connect does. macOS sends a document as an event. If a second copy of the app gets that event while the first one is open, the document does not reach the window. The path can also be an argument of the program, for example `ph-desktop "Rainfall log.sprint.phd"`. An app of your own passes its arguments to `Desktop::open`.
 

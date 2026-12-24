@@ -1,0 +1,134 @@
+; The file associations of an installer for Windows. The scripts of
+; cargo-packager and Tauri give an extension back to the app that had it
+; before, also when a third app has it now or the earlier one is gone.
+; They define MAINBINARYNAME, and SHCTX is the user or the computer that the
+; installer is for.
+
+; Give up EXT, if CLASS belongs to this installation. An earlier version of
+; cargo-packager's script wrote the command without the first quotes.
+!macro FILES_UNASSOCIATE EXT CLASS
+  ReadRegStr $9 SHCTX "Software\Classes\${CLASS}\shell\open\command" ""
+  ${If} $9 == '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+  ${OrIf} $9 == '$INSTDIR\${MAINBINARYNAME}.exe "%1"'
+    ReadRegStr $8 SHCTX "Software\Classes\.${EXT}" ""
+    ${If} $8 == "${CLASS}"
+      ReadRegStr $9 SHCTX "Software\Classes\.${EXT}" "${CLASS}_backup"
+      StrCpy $8 ""
+      ${If} $9 != ""
+      ${AndIf} $9 != "${CLASS}"
+        EnumRegKey $8 HKCR "$9" 0
+      ${EndIf}
+      ${If} $8 != ""
+        WriteRegStr SHCTX "Software\Classes\.${EXT}" "" "$9"
+      ${Else}
+        DeleteRegValue SHCTX "Software\Classes\.${EXT}" ""
+      ${EndIf}
+    ${EndIf}
+    DeleteRegValue SHCTX "Software\Classes\.${EXT}" "${CLASS}_backup"
+    DeleteRegValue SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "${CLASS}"
+    !insertmacro FILES_DELETE_EMPTY "Software\Classes\.${EXT}\OpenWithProgids"
+    !insertmacro FILES_DELETE_EMPTY "Software\Classes\.${EXT}"
+  ${EndIf}
+!macroend
+
+!macro FILES_DELETE_EMPTY KEY
+  ClearErrors
+  EnumRegValue $8 SHCTX "${KEY}" 0
+  ${If} ${Errors}
+    DeleteRegKey /ifempty SHCTX "${KEY}"
+  ${EndIf}
+  ClearErrors
+!macroend
+
+; Remove CLASS, if it belongs to this installation.
+!macro FILES_FORGET CLASS
+  ReadRegStr $9 SHCTX "Software\Classes\${CLASS}\shell\open\command" ""
+  ${If} $9 == '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+  ${OrIf} $9 == '$INSTDIR\${MAINBINARYNAME}.exe "%1"'
+    DeleteRegKey SHCTX "Software\Classes\${CLASS}"
+  ${EndIf}
+  ClearErrors
+!macroend
+
+; Give up each class of this installation, also one for an extension that this
+; version of the app no longer has. The name of a class is IDENTIFIER.EXT.
+!macro FILES_SWEEP IDENTIFIER
+  StrCpy $7 0
+  ${Do}
+    ClearErrors
+    EnumRegKey $6 SHCTX "Software\Classes" $7
+    ${If} $6 == ""
+      ${ExitDo}
+    ${EndIf}
+    IntOp $7 $7 + 1
+    StrLen $5 "${IDENTIFIER}."
+    StrCpy $4 $6 $5
+    ${If} $4 == "${IDENTIFIER}."
+      StrCpy $5 $6 "" $5
+      !insertmacro FILES_UNASSOCIATE "$5" "$6"
+      !insertmacro FILES_FORGET "$6"
+      ; A class of something else stays, also without any key in it.
+      IntOp $4 $7 - 1
+      EnumRegKey $4 SHCTX "Software\Classes" $4
+      ${If} $4 != "$6"
+        ; The class is gone, so the other keys have new numbers now.
+        StrCpy $7 0
+      ${EndIf}
+    ${EndIf}
+  ${Loop}
+  ClearErrors
+!macroend
+
+; Open EXT with this app. An update keeps the name of the app from before.
+!macro FILES_ASSOCIATE EXT CLASS DESCRIPTION
+  ReadRegStr $8 SHCTX "Software\Classes\.${EXT}" ""
+  ${If} $8 != "${CLASS}"
+    WriteRegStr SHCTX "Software\Classes\.${EXT}" "${CLASS}_backup" "$8"
+  ${EndIf}
+  WriteRegStr SHCTX "Software\Classes\.${EXT}" "" "${CLASS}"
+  WriteRegStr SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "${CLASS}" ""
+  WriteRegStr SHCTX "Software\Classes\${CLASS}" "" "${DESCRIPTION}"
+  WriteRegStr SHCTX "Software\Classes\${CLASS}\DefaultIcon" "" '"$INSTDIR\${MAINBINARYNAME}.exe",0'
+  WriteRegStr SHCTX "Software\Classes\${CLASS}\shell" "" "open"
+  WriteRegStr SHCTX "Software\Classes\${CLASS}\shell\open" "" "Open with ${PRODUCTNAME}"
+  WriteRegStr SHCTX "Software\Classes\${CLASS}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+  ClearErrors
+!macroend
+
+; Explorer reads the associations again.
+!macro FILES_NOTIFY
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+!macroend
+
+; The scripts of the tools use the same registers.
+!macro FILES_SAVE
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+!macroend
+!macro FILES_RESTORE
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+!macroend
+
+!macro FILES_INSTALL
+  !insertmacro FILES_SAVE
+__INSTALL__
+  !insertmacro FILES_NOTIFY
+  !insertmacro FILES_RESTORE
+!macroend
+!macro FILES_UNINSTALL
+  !insertmacro FILES_SAVE
+__UNINSTALL__
+  !insertmacro FILES_NOTIFY
+  !insertmacro FILES_RESTORE
+!macroend
+
+__HOOKS__
