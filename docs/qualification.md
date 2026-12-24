@@ -97,7 +97,7 @@ npm test
 npm run test:contracts
 ```
 
-`npm run check` runs TypeScript checking, formatting checks and workspace Clippy with all features and targets. `npm test` builds the binaries, examples and Wasm guests, runs Rust tests and JavaScript host tests, exercises the original proof and runs portable model and history checks. `npm run test:contracts` includes the live client/server matrix and independently audits the reports. The [test runner](../scripts/verify.mjs) records exit status and elapsed time for every selected step in `target/verification/verify-*.json`. For a step that runs only ignored tests, the output and this file name each test that ran, and the step fails if there was none. Require `complete: true` and every selected status to be `PASS`. A partial run cannot qualify an omitted profile.
+`npm run check` runs TypeScript checking, formatting checks and workspace Clippy with all features and targets. It also runs Clippy on the browser worker for WebAssembly, because a change in a shared crate can break only that build. `npm test` builds the binaries, examples and Wasm guests, runs Rust tests and JavaScript host tests, exercises the original proof and runs portable model and history checks. `npm run test:contracts` includes the live client/server matrix and independently audits the reports. The [test runner](../scripts/verify.mjs) records exit status and elapsed time for every selected step in `target/verification/verify-*.json`. For a step that runs only ignored tests, the output and this file name each test that ran, and the step fails if there was none. Require `complete: true` and every selected status to be `PASS`. A partial run cannot qualify an omitted profile.
 
 | Profile | Extra setup |
 | --- | --- |

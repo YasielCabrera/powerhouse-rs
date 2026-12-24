@@ -72,7 +72,7 @@
     "demo": "npm run build && node interop/demo.ts",
     "demo:source": "npm run build && node interop/from-checkout.mjs",
     "lab": "npm run build && node interop/lab.ts",
-    "check": "tsc --noEmit && prettier --check \"interop/*.{ts,mjs,js}\" \"interop/{live,versions}/*.mjs\" \"crates/**/{js,tests}/**/*.{mjs,mts,ts,tsx}\" \"crates/{ph-extensions,ph-model-js,ph-store-hypercore}/*.mjs\" \"crates/ph-api/assets/graphiql/vendor.mjs\" \"contracts/**/*.mjs\" \"scripts/**/*.mjs\" \"examples/field-notes/*.{mjs,ts,tsx,mts,css,json}\" \"examples/field-notes/ai/*.ts\" && cargo fmt --all --check && cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+    "check": "tsc --noEmit && prettier --check \"interop/*.{ts,mjs,js}\" \"interop/{live,versions}/*.mjs\" \"crates/**/{js,tests}/**/*.{mjs,mts,ts,tsx}\" \"crates/{ph-extensions,ph-model-js,ph-store-hypercore}/*.mjs\" \"crates/ph-api/assets/graphiql/vendor.mjs\" \"contracts/**/*.mjs\" \"scripts/**/*.mjs\" \"examples/field-notes/*.{mjs,ts,tsx,mts,css,json}\" \"examples/field-notes/ai/*.ts\" && cargo fmt --all --check && cargo clippy --locked --workspace --all-features --all-targets -- -D warnings && cargo clippy --locked -p ph-connect-worker --all-features --target wasm32-unknown-unknown -- -D warnings",
     "test": "node scripts/verify.mjs core",
     "build:workspace": "node scripts/verify.mjs build",
     "build:browser": "node crates/ph-connect-worker/js/build.mjs",
