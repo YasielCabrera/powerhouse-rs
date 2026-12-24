@@ -187,6 +187,7 @@ pub(crate) mod store {
         }
 
         /// Delete the file and keep its lock.
+        #[cfg(not(target_arch = "wasm32"))]
         pub fn remove(&self) -> Result<()> {
             match std::fs::remove_file(self.path) {
                 Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),

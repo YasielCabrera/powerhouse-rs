@@ -138,6 +138,7 @@ struct RunningModel {
     version: u32,
 }
 impl WorkerReactor {
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         handle: u32,
         der: &[u8],

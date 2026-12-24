@@ -67,6 +67,11 @@ fn main() -> ExitCode {
     };
     start::run("Powerhouse", report, || run(args))
 }
+/// Only a build with the embedded server reads a profile of services.
+#[cfg(not(feature = "embedded"))]
+fn no_services() -> Option<Config> {
+    None
+}
 fn run(args: Options) -> Result<()> {
     #[cfg(feature = "embedded")]
     let services = args
@@ -77,7 +82,7 @@ fn run(args: Options) -> Result<()> {
     #[cfg(feature = "embedded")]
     let service_profile = services.as_ref().map(|cfg| cfg.node.clone());
     #[cfg(not(feature = "embedded"))]
-    let service_profile: Option<Config> = None;
+    let service_profile = no_services();
     let explicit_profile = args.config.is_some() || service_profile.is_some();
     let config = if let Some(path) = args.config {
         let mut config: Config = serde_json::from_slice(&std::fs::read(&path)?)?;

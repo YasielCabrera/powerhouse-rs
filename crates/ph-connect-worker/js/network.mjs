@@ -439,7 +439,14 @@ export class Network {
           this.host.broadcast({
             k: "bus-event",
             eventType: 20005,
-            event: { remoteName: entry.name, snapshot: state },
+            event: {
+              remoteName: entry.name,
+              remoteId: entry.id,
+              // As in TypeScript, both are the new state.
+              previous: state.state,
+              current: state.state,
+              snapshot: state,
+            },
           });
         this.changed();
       }
