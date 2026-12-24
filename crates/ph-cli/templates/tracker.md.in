@@ -23,7 +23,7 @@ with open access. Use a private development machine and test data. The server
 and the desktop hold separate databases. Use the printed URL and drive ID on
 first launch, then `ph-rs run desktop` to reopen and resume. To test another
 client on the same computer, run the options of the join command with
-`ph-rs run desktop --user-data .second --data-dir .second`.
+`ph-rs run desktop --user-data .second`.
 
 Open the printed GraphiQL URL and try the following query.
 

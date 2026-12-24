@@ -1,7 +1,7 @@
 //! `ph-rs run NAME` for the apps that a Rust project declares in
 //! `[package.metadata.powerhouse]` of its Cargo.toml.
 use crate::{Command, Options, host::Control, project};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{
     Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind, parser::ValueSource,
 };
@@ -9,7 +9,7 @@ use ph_host::{
     Verb,
     runs::{Lease, Records, interrupt},
 };
-use ph_switchboard::shutdown_signal;
+use ph_switchboard::{dotenv, shutdown_signal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -311,6 +311,32 @@ fn misplaced(line: &[OsString]) -> Result<Option<Options>, clap::Error> {
     Ok(None)
 }
 
+/// PH_DATA_DIR selects the data of a server before PH_USER_DATA_DIR does. With
+/// it, two folders of --user-data would have the same documents.
+fn separate(project: &Path, folder: &Path, args: &[OsString]) -> Result<()> {
+    let name = "PH_DATA_DIR";
+    let file = dotenv::read(project)?;
+    let (place, value) = match std::env::var_os(name) {
+        Some(value) => ("the environment", Some(value)),
+        None => (".env", file.get(name).map(Into::into)),
+    };
+    let own = |word: &OsString| {
+        let word = word.to_string_lossy();
+        word == "--data-dir" || word.starts_with("--data-dir=")
+    };
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let selected = project.join(value);
+    ensure!(
+        args.iter().any(own) || std::path::absolute(&selected)? == folder,
+        "{name} in {place} keeps the data of the app in {}, so --user-data {} would not separate it. Remove {name}, or name the folder of the data after the app with --data-dir",
+        selected.display(),
+        folder.display()
+    );
+    Ok(())
+}
+
 /// Take a line that starts an app of a Rust project. `None` is another command,
 /// or a host.
 pub fn read(line: &[OsString]) -> Result<Option<Options>, clap::Error> {
@@ -400,13 +426,24 @@ pub fn read(line: &[OsString]) -> Result<Option<Options>, clap::Error> {
         let message = "the verb `build` takes only '--release' and '--project' for this app";
         return Err(refuse(ErrorKind::UnknownArgument, message));
     }
+    let user_data = control.user_data().map_err(error)?;
+    let run = matches.subcommand_matches("run");
+    let typed = run.and_then(|run| run.value_source("user_data"));
+    if let Some(folder) = &user_data
+        && typed == Some(ValueSource::CommandLine)
+        && name != "desktop"
+        && words.verb != Verb::Build
+        && matches!(app, App::Program(_))
+    {
+        separate(&project.root, folder, &words.app).map_err(error)?;
+    }
     let launch = Launch {
         name: name.into_owned(),
         app,
         verb: words.verb,
         project,
         records: control.records().map_err(error)?,
-        user_data: control.user_data().map_err(error)?,
+        user_data,
         release,
         watch,
         args: words.app,

@@ -29,7 +29,7 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(about = "Project tracker • local-first Powerhouse desktop")]
 pub struct Options {
-    #[arg(long)]
+    #[arg(long, env = "PH_USER_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long)]
     demo: bool,
