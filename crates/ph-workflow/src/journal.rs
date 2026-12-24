@@ -31,6 +31,8 @@ pub(crate) const EVERY_QUEUE_FULL: &str = "workflow queue full";
 pub(crate) const QUEUE_FULL: &str = "too many runs of this workflow are queued";
 pub(crate) const PARKED: &str = "Skipped: this workflow is PARKED";
 pub(crate) const PARKED_NAME: &str = "WorkflowParked";
+/// The payload of this run is lost, because it was larger than a run may have.
+const TOO_LARGE: &str = "TriggerItemTooLarge";
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Pool {
@@ -218,6 +220,16 @@ impl Engine {
             _ => false,
         })
     }
+    fn park_after(&self, run: &Run, pool: &mut Pool) -> Result<()> {
+        if self.parks(run)? {
+            let id = &run.workflow_id;
+            pool.parked.insert(id.clone());
+            if let Some(marker) = self.marker(id)? {
+                pool.parked_revisions.insert(id.clone(), marker);
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn stored_pool(&self) -> Result<(u64, Pool)> {
         let row = self.store.get(POOL, "slots").await?;
         Ok((
@@ -352,6 +364,10 @@ impl Engine {
         let prev = job.entry.run;
         ensure!(prev.status.terminal(), "run is still active");
         ensure!(prev.test_step.is_none(), "rerun a preview using testStep");
+        ensure!(
+            prev.error_name.as_deref() != Some(TOO_LARGE),
+            "Trigger payload of run \"{prior}\" was too large to keep and cannot be replayed; fire the workflow again instead of rerunning it"
+        );
         let mut steps = prev.steps.iter();
         let unknown = steps.find(|step| step.status == crate::StepStatus::Indeterminate);
         if let Some(step) = unknown.filter(|_| !repeat) {
@@ -431,8 +447,11 @@ impl Engine {
                 match known {
                     Known::Same => {
                         let mut stored = self.read(claimed).await?.entry.run;
+                        // The limit for an item can have changed since.
+                        let lost = given.too_large.is_some()
+                            || stored.error_name.as_deref() == Some(TOO_LARGE);
                         ensure!(
-                            given.started(&stored) && stored.previous == previous,
+                            (lost || given.started(&stored)) && stored.previous == previous,
                             "delivery reused with different input"
                         );
                         stored.conceal();
@@ -464,8 +483,16 @@ impl Engine {
             let queue = queue_of(id, test.as_ref().is_some_and(|test| test.person.is_some()));
             let queued = pool.pending.iter().filter(|(_, w)| *w == queue).count();
             // The history shows a firing that was dropped.
+            let lost;
             let parked = pool.parked.contains(id) && automatic(kind);
-            let refused = if parked {
+            let refused = if let Some(size) = given.too_large {
+                // It never gets a place, so it holds up no other run.
+                lost = format!(
+                    "The trigger gave an item of {size} bytes. A run can have {} (inputBytes), so this item is lost",
+                    self.limits.input_bytes
+                );
+                Some(lost.as_str())
+            } else if parked {
                 Some(PARKED)
             } else if policy.concurrency == Concurrency::Singleton
                 && (pool.busy(&queue) > 0 || queued > 0)
@@ -491,17 +518,20 @@ impl Engine {
                 workflow_version: flow.version.unwrap_or(1),
                 trigger_kind: kind.into(),
                 revision: version.clone(),
-                status: if refused.is_some() {
-                    Status::Cancelled
-                } else {
-                    Status::Pending
+                status: match refused {
+                    Some(_) if given.too_large.is_some() => Status::Failed,
+                    Some(_) => Status::Cancelled,
+                    None => Status::Pending,
                 },
                 fired_at: now,
                 deadline,
                 finished_at: refused.map(|_| now),
                 steps: Default::default(),
                 error: refused.map(str::to_owned),
-                error_name: parked.then(|| PARKED_NAME.to_owned()),
+                error_name: match given.too_large {
+                    Some(_) => Some(TOO_LARGE.to_owned()),
+                    None => parked.then(|| PARKED_NAME.to_owned()),
+                },
                 trigger: given.payload.clone(),
                 test_step: test.as_ref().map(|test| test.step.clone()),
                 waiting: None,
@@ -538,6 +568,7 @@ impl Engine {
                 // A purge that deletes it has to see this run as well.
                 b.guard(RUNS, id, revision);
             }
+            self.park_after(&run, &mut pool)?;
             // A workflow that waits for a refused call has to go on.
             if let Some((key, callback)) = failure_callback(&run)? {
                 b.put(CALLBACKS, key, callback);
@@ -551,6 +582,7 @@ impl Engine {
                 Ok(_) => {
                     if run.status.terminal() {
                         self.leg_ended(Leg::of(&run), run.status, now);
+                        Box::pin(self.report_failure(&run)).await?;
                     }
                     self.wake.notify_one();
                     run.conceal();
@@ -892,13 +924,7 @@ impl Engine {
                         .min();
                     pool.waiting.insert(run.id.clone(), due);
                 } else {
-                    if self.parks(run)? {
-                        pool.parked.insert(run.workflow_id.clone());
-                        if let Some(marker) = self.marker(&run.workflow_id)? {
-                            pool.parked_revisions
-                                .insert(run.workflow_id.clone(), marker);
-                        }
-                    }
+                    self.park_after(run, &mut pool)?;
                     b.delete(CANCEL, &run.id);
                 }
                 b.guard(POOL, "slots", rev).put(POOL, "slots", json!(pool));

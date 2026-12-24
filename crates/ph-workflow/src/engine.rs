@@ -622,7 +622,7 @@ impl Engine {
         })
     }
     /// Tell the operator about a failed run, as `onFailure` asks.
-    async fn report_failure(&self, run: &Run) -> Result<()> {
+    pub(crate) async fn report_failure(&self, run: &Run) -> Result<()> {
         if run.status != Status::Failed || !run.automatic() {
             return Ok(());
         }

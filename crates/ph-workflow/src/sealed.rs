@@ -127,6 +127,9 @@ pub(crate) struct Given {
     pub known: Known,
     /// It is only the copy without secrets.
     pub partial: bool,
+    /// The bytes of an item that is too large for a run. The payload only says
+    /// so, and the run fails.
+    pub too_large: Option<usize>,
 }
 impl From<Value> for Given {
     fn from(payload: Value) -> Self {
@@ -139,6 +142,13 @@ impl Given {
             payload,
             known,
             partial: false,
+            too_large: None,
+        }
+    }
+    pub fn too_large(bytes: usize) -> Self {
+        Self {
+            too_large: Some(bytes),
+            ..crate::history::too_large(bytes).into()
         }
     }
     /// Whether `run` started with the same payload.

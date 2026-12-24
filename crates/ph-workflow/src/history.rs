@@ -459,7 +459,7 @@ impl View {
     }
 }
 /// In TypeScript, this key marks a value that was too large to show.
-fn too_large(bytes: usize) -> Value {
+pub(crate) fn too_large(bytes: usize) -> Value {
     json!({"@powerhousedao/reactor-workflow:runJournal":"truncated-payload/v1","bytes":bytes,"prefix":""})
 }
 /// Leave out what no longer fits in the answer.
