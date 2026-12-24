@@ -17,6 +17,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { unzipSync } from "fflate";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 // Inside the repository, because the piece loads npm packages of its project.
 const temp = mkdtempSync(resolve("target", "ph-workflows-"));
@@ -40,7 +41,7 @@ const ph = (...args) =>
 const debug = !!process.env.PH_DEBUG_BROWSER;
 const wallet = privateKeyToAccount(generatePrivateKey());
 const directory = join(temp, "server.json");
-let server, done, context, page, origin;
+let server, context, page, origin;
 
 async function start(site) {
   server = spawn(
@@ -61,7 +62,7 @@ async function start(site) {
       stdio: ["ignore", "pipe", "inherit"],
     },
   );
-  done = once(server, "close");
+  const done = once(server, "close");
   const [line] = await Promise.race([
     once(createInterface({ input: server.stdout }), "line", {
       signal: AbortSignal.timeout(60000),
@@ -74,8 +75,7 @@ async function start(site) {
 }
 async function stop() {
   if (!server) return;
-  server.kill();
-  await done;
+  await stopServer(server);
   server = undefined;
 }
 async function until(check, label) {

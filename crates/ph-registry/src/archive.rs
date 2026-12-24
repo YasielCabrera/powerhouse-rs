@@ -114,7 +114,7 @@ pub(super) fn unpack(release: &Release, bytes: &[u8], destination: &Path) -> Res
         !destination.try_exists()? && !destination.is_symlink(),
         "destination already exists"
     );
-    fs::rename(tmp.path(), destination)?;
+    ph_packages::archive::rename_folder(tmp.path(), destination)?;
     Ok(Receipt {
         name: release.name.clone(),
         version: release.version.clone(),

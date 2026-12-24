@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 import { author } from "./local.mjs";
 import { compose } from "./compose.mjs";
 import { attachments } from "./files.mjs";
@@ -71,7 +72,7 @@ const profile = (root, args) =>
     ? []
     : ["--data-dir", root];
 const ph = (...args) => cli(store, ...args);
-let server, done, context, page, origin, inventory, authority;
+let server, context, page, origin, inventory, authority;
 async function start(path = authority) {
   const args = [
     "--host",
@@ -89,7 +90,7 @@ async function start(path = authority) {
     env: { ...env, RUST_LOG: "error" },
     stdio: ["ignore", "pipe", "inherit"],
   });
-  done = once(server, "close");
+  const done = once(server, "close");
   const lines = createInterface({ input: server.stdout });
   const [line] = await Promise.race([
     once(lines, "line", { signal: AbortSignal.timeout(30000) }),
@@ -104,12 +105,9 @@ async function start(path = authority) {
 }
 async function stop() {
   if (!server) return;
-  server.kill("SIGTERM");
-  const timeout = setTimeout(() => server.kill("SIGKILL"), 12000);
   try {
-    assert.equal((await done)[0], 0);
+    await stopServer(server);
   } finally {
-    clearTimeout(timeout);
     server = null;
   }
 }

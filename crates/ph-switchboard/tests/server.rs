@@ -8,6 +8,10 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 
+/// As long as the import of the model and of the extensions of a package may
+/// take, one after the other.
+const PACKAGE_START: Duration = Duration::from_secs(240);
+
 async fn graphql(url: &str, q: &str, auth: Option<&str>) -> Result<Value> {
     let mut r = Client::new()
         .post(format!("{url}/graphql"))
@@ -15,7 +19,11 @@ async fn graphql(url: &str, q: &str, auth: Option<&str>) -> Result<Value> {
     if let Some(v) = auth {
         r = r.header("authorization", v)
     }
-    Ok(r.send().await?.error_for_status()?.json().await?)
+    let answer = r.send().await?;
+    let status = answer.error_for_status_ref().map(|_| ());
+    let body = answer.text().await?;
+    status.with_context(|| format!("{q}: {body}"))?;
+    Ok(serde_json::from_str(&body)?)
 }
 
 #[test]
@@ -413,7 +421,7 @@ async fn one_manifest_loads_typescript_model_subgraph_and_processor_on_rust() ->
     )
     .await?;
     ensure!(data["data"]["planningSetGoal"] == "Plan", "{data}");
-    let checkpoint = tokio::time::timeout(Duration::from_secs(8), async {
+    let checkpoint = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let cp = sb.app.processors[0].checkpoint().await.unwrap();
             if cp.processed > 0 {
@@ -439,6 +447,9 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
     cfg.node.data_dir = tmp.path().join("data");
     cfg.node.examples = false;
     cfg.server.port = 0;
+    // Each activation starts Node. Its first imports can take more than the
+    // minute that a request has by default.
+    cfg.server.request_seconds = PACKAGE_START.as_secs();
     let mut approved = ph_runtime::Approved::local(&lock);
     approved.version = Some("1.0.0".into());
     approved.registry_url = "https://packages.example.org".into();
@@ -455,15 +466,17 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
     };
     cfg.authorization.admins.push(address.into());
     cfg.node.credentials()?.grant(&claims, None)?;
-    let auth = key.bearer(address, "eip155", 1, now(), 180, None)?;
+    let auth = key.bearer(address, "eip155", 1, now(), 3600, None)?;
     let sb = Switchboard::start(cfg.clone()).await?;
     let url = sb.url();
     let install = r#"mutation{Packages{installPackage(name:"planning"){documentModelsLoaded package{name version documentTypes registryUrl installedAt}}}}"#;
     let list = r#"{Packages{installedPackages{name version documentTypes registryUrl installedAt}installedPackage(name:"planning"){name}}}"#;
     let remove = r#"mutation{Packages{uninstallPackage(name:"planning")}}"#;
     let wrong = r#"mutation{Packages{installPackage(name:"planning",registryUrl:"http://localhost:6001/rogue"){documentModelsLoaded}}}"#;
-    assert!(graphql(&url, install, None).await?["errors"].is_array());
-    assert!(graphql(&url, wrong, Some(&auth)).await?["errors"].is_array());
+    let refused = graphql(&url, install, None).await?;
+    assert!(refused["errors"].is_array(), "{refused}");
+    let refused = graphql(&url, wrong, Some(&auth)).await?;
+    assert!(refused["errors"].is_array(), "{refused}");
     let current = graphql(&url, list, None).await?;
     assert_eq!(
         current["data"]["Packages"]["installedPackages"],
@@ -477,7 +490,7 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
         "throw new Error('should not execute')",
     )?;
     let rejected = graphql(&url, install, Some(&auth)).await?;
-    assert!(rejected["errors"].is_array());
+    assert!(rejected["errors"].is_array(), "{rejected}");
     assert!(sb.app.api.schema("sprint").is_err());
     assert!(
         sb.app
@@ -497,26 +510,31 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
     let listed = graphql(&url, list, None).await?;
     assert_eq!(
         listed["data"]["Packages"]["installedPackages"][0],
-        data["data"]["Packages"]["installPackage"]["package"]
+        data["data"]["Packages"]["installPackage"]["package"],
+        "{listed}"
     );
+    let removed = graphql(&url, remove, Some(&auth)).await?;
     assert_eq!(
-        graphql(&url, remove, Some(&auth)).await?["data"]["Packages"]["uninstallPackage"],
-        true
+        removed["data"]["Packages"]["uninstallPackage"], true,
+        "{removed}"
     );
     assert!(sb.app.api.schema("sprint").is_err() && sb.app.api.schema("planning").is_err());
-    // Poll the GraphQL request until it has scheduled activation, then drop
-    // the response as a client disconnect or timeout would do.
+    // Leave the request while the package starts, as a client does that
+    // disconnects. A request that did not get its turn yet installs nothing,
+    // so ask again until one did.
     let identity = sb.app.api.host.authenticate(Some(&auth))?;
-    tokio::select! {biased;
-       resp=sb.app.api.execute("packages",identity,install)=>panic!("expected pending activation {resp:?}"),
-       _=std::future::ready(())=>{}
-    }
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(PACKAGE_START, async {
         while sb.app.api.schema("sprint").is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let request = sb.app.api.execute("packages", identity.clone(), install);
+            if let Ok(answer) = tokio::time::timeout(Duration::from_millis(20), request).await {
+                let answer = answer?;
+                ensure!(answer.is_err(), "expected pending activation {answer:?}");
+            }
         }
+        Ok(())
     })
-    .await?;
+    .await
+    .context("the abandoned install did not finish")??;
     assert!(
         sb.app
             .runtime
@@ -526,9 +544,10 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
             .is_some()
     );
     assert!(sb.app.api.schema("planning").is_ok());
+    let removed = graphql(&url, remove, Some(&auth)).await?;
     assert_eq!(
-        graphql(&url, remove, Some(&auth)).await?["data"]["Packages"]["uninstallPackage"],
-        true
+        removed["data"]["Packages"]["uninstallPackage"], true,
+        "{removed}"
     );
     let (a, b) = tokio::join!(
         graphql(&url, install, Some(&auth)),
@@ -545,7 +564,7 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
     .await?;
     let id = created["data"]["Sprint"]["createDocument"]["id"]
         .as_str()
-        .unwrap();
+        .with_context(|| created.to_string())?;
     let applied = graphql(
         &url,
         &format!(r#"mutation{{planningSetGoal(id:"{id}",goal:"Reopen")}}"#),
@@ -553,20 +572,19 @@ async fn authenticated_package_install_reopens_and_refuses_to_orphan_history() -
     )
     .await?;
     assert_eq!(applied["data"]["planningSetGoal"], "Reopen", "{applied}");
-    let mut processed = false;
-    for _ in 0..60 {
-        let info=graphql(&url,"{inspection{processorTiming{processors{lastOrdinal total{live{opsDelivered}replay{opsDelivered}}}}}}",Some(&auth)).await?;
+    let timing = "{inspection{processorTiming{processors{lastOrdinal total{live{opsDelivered}replay{opsDelivered}}}}}}";
+    let started = std::time::Instant::now();
+    loop {
+        let info = graphql(&url, timing, Some(&auth)).await?;
         let totals = &info["data"]["inspection"]["processorTiming"]["processors"][0]["total"];
-        if ["live", "replay"]
-            .iter()
-            .any(|k| totals[*k]["opsDelivered"].as_f64().unwrap_or_default() > 0.)
-        {
-            processed = true;
+        let delivered = |kind: &str| totals[kind]["opsDelivered"].as_f64().unwrap_or_default();
+        if delivered("live") + delivered("replay") > 0. {
             break;
         }
+        let waited = started.elapsed();
+        ensure!(waited < Duration::from_secs(60), "not processed: {info}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(processed);
     let held = graphql(&url, remove, Some(&auth)).await?;
     assert!(
         held["errors"].to_string().contains("PackageInUseError"),

@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+ph-packages = { path = "../ph-packages" }
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true

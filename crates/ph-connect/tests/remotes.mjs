@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "ph-remotes-"));
 // The bundler finds the packages of a project above its folder.
@@ -33,8 +34,7 @@ async function serve(store, { port = 0, args = [], variables = {} } = {}) {
   const server = {
     async stop() {
       servers.delete(server);
-      child.kill();
-      await done;
+      await stopServer(child);
     },
   };
   servers.add(server);

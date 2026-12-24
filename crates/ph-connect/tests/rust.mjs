@@ -21,6 +21,7 @@ import {
   download,
   launch,
 } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "ph-ed-")),
   project = join(root, "team-notes");
@@ -46,7 +47,7 @@ async function until(check, message, tries = 140) {
   }
   throw Error(message);
 }
-let server, done, browser, page;
+let server, browser, page;
 /// Change the source of an editor while a page shows a document in it.
 async function edit(address, log) {
   browser = await launch(
@@ -235,7 +236,7 @@ try {
     },
     stdio: ["ignore", "pipe", "inherit"],
   });
-  done = once(server, "exit");
+  const done = once(server, "exit");
   const lines = createInterface({ input: server.stdout });
   const [line] = await Promise.race([
     once(lines, "line", { signal: AbortSignal.timeout(20000) }),
@@ -491,14 +492,6 @@ try {
   throw e;
 } finally {
   await browser?.close();
-  if (server?.pid && server.exitCode === null) {
-    server.kill("SIGINT");
-    const timer = setTimeout(() => server.kill("SIGKILL"), 15000);
-    try {
-      await done;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
+  if (server?.pid) await stopServer(server);
   rmSync(root, { recursive: true, force: true });
 }

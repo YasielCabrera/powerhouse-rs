@@ -184,7 +184,7 @@ impl Shell {
         ensure!(!artifacts.is_empty(), "Tauri emitted no installer");
         artifacts.sort();
         ensure!(!output.try_exists()?, "output already exists");
-        fs::rename(dest, output)?;
+        ph_packages::archive::rename_folder(&dest, output)?;
         Ok(
             json!({"directory":output,"artifacts":artifacts,"application":app,"version":receipt["version"],"debug":options.debug,"shell":receipt["shell"],"signature":signer.map(Signer::describe)}),
         )

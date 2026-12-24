@@ -578,7 +578,7 @@ impl Options {
         artifacts.sort();
         fs::write(dest.join("release.json"), serde_json::to_vec_pretty(&app)?)?;
         ensure!(!output.try_exists()?, "output already exists");
-        fs::rename(&dest, &output)?;
+        ph_packages::archive::rename_folder(&dest, &output)?;
         Ok(
             json!({"directory":output,"artifacts":artifacts,"application":app,"version":pkg["version"],"debug":self.debug,"signature":signer.as_ref().map(Signer::describe)}),
         )

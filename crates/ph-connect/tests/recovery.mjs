@@ -12,6 +12,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { Sprint } from "../../../interop/sprint.ts";
 import { browserName, launch } from "../../ph-connect-worker/tests/launch.mjs";
+import { stopServer } from "./stop.mjs";
 
 const temp = mkdtempSync(join(tmpdir(), "ph-recovery-"));
 const env = Object.fromEntries(
@@ -88,11 +89,7 @@ async function start(site) {
 }
 async function stop() {
   if (!server) return;
-  const closed = once(server, "close");
-  server.kill("SIGTERM");
-  const timer = setTimeout(() => server.kill("SIGKILL"), 12000);
-  await closed;
-  clearTimeout(timer);
+  await stopServer(server);
   server = undefined;
 }
 async function browse(profile, serviceWorkers = "allow") {

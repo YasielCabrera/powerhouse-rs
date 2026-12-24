@@ -68,6 +68,7 @@ impl Site {
         config.node.data_dir = files.path().join("data");
         config.node.packages = vec![manifest];
         config.server.port = 0;
+        config.server.request_seconds = 180;
         config.authorization.policy = policy;
         config.authorization.protected_by_default = true;
         config.authorization.admins = vec![ADMIN.into()];
@@ -82,11 +83,12 @@ impl Site {
                 expires_at: None,
             };
             config.node.credentials()?.grant(&claims, None)?;
-            tokens.push(key.bearer(address, "eip155", 1, now(), 180, None)?);
+            tokens.push(key.bearer(address, "eip155", 1, now(), 3600, None)?);
         }
         let mut builder = Builder::new(config);
         builder.javascript.output = ph_extensions::Output::Print;
-        builder.javascript.timeout = Duration::from_secs(30);
+        // A query with 10,000 checks takes up to 25 seconds in a debug build.
+        builder.javascript.timeout = Duration::from_secs(120);
         if let Some(url) = database {
             builder
                 .javascript
