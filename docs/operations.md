@@ -1665,6 +1665,8 @@ An expression reads a list with `items[0]` or `items.0`, and the number of its e
 
 To accept a missing value, give another one with `{{steps.other.output || "none"}}`, or write `{{steps.other.output?}}` for `null`.
 
+A quoted text in an expression can use `"` or `'` and can contain `}}`. A backslash takes the next character as it is: `\"` is a quote, `\\` is a backslash and `\n` is the letter `n`. For a new line, put a real line break between the quotes, which is `\n` in the JSON of the workflow. A `{{` without its end is ordinary text. These are the rules of TypeScript. In earlier versions of this port, `\n`, `\r` and `\t` in a quoted text were control characters, `}}` always ended the expression, and a mistake after a `||` was not found if an earlier value was used. Look for these before an upgrade, because a run that goes on uses the new rules, too.
+
 A loop runs its steps once for each item. Each item starts without the outputs of the item before. After the loop, `{{steps.loop.output.iterations}}` has the outputs of the items, and the steps after the loop can also read the steps of the last item. The list ends at 240 KiB, and then `iterationsTruncated` is `true`. The history of the run has every step.
 
 A `stop` step in a loop ends the run with success. The loops around it are `SUCCEEDED`, their `iterations` have the items up to this one, and nothing after them runs. If a step fails and has no `error` branch, each loop around it fails and its error names the item, for example `Item 2: Step "send" failed after 3 attempts: 503`. The run has the same error without the item.
