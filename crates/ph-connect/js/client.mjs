@@ -9,7 +9,7 @@ import {
   readdirSync,
   realpathSync,
 } from "node:fs";
-import { dirname, resolve, join } from "node:path";
+import { basename, dirname, resolve, join } from "node:path";
 import { createRequire } from "node:module";
 import { defaultIcons } from "./brand.mjs";
 import { workflowPackage } from "./workflows.mjs";
@@ -20,8 +20,16 @@ const require = createRequire(import.meta.url);
 // The packages of a site are fixed when it is built. Connect's read-only list
 // of packages replaces the screen that installs them. The workflow screens are
 // one of these packages, so the build and not the public settings turns them
-// on.
+// on. The list of the documents in a drive has -1 columns in a window that is
+// narrower than 420 pixels, as on a phone, and then shows nothing.
 const changes = {
+  "../../../packages/powerhouse-vetra-packages/editors/generic-drive-explorer/components/file-content-view.tsx":
+    [
+      [
+        "Math.floor(availableWidth / (ITEM_WIDTH + GAP)) || 1",
+        "Math.max(1, Math.floor(availableWidth / (ITEM_WIDTH + GAP)))",
+      ],
+    ],
   "utils/registerServiceWorker.ts": [
     [
       "import { connectConfig }",
@@ -176,9 +184,7 @@ export async function buildClient({
         setup(b) {
           for (const name of [...unpatched]) {
             const path = join(app, "src", name);
-            const filter = RegExp(
-              "[/\\\\]" + name.replaceAll("/", "[/\\\\]") + "$",
-            );
+            const filter = RegExp("[/\\\\]" + basename(name) + "$");
             b.onLoad({ filter, namespace: "file" }, (args) => {
               if (args.path !== path) return;
               let contents = readFileSync(path, "utf8");
@@ -468,13 +474,16 @@ export async function buildClient({
   copyFileSync(join(app, "dist/style.css"), join(out, "style.css"));
   await recordStyles(join(app, "style.css"));
   const start = capture ? shellBase : base;
+  // Safari on a phone draws its toolbar over the end of a page that is 100vh
+  // high, and there Connect has the links to its drives.
+  const height = "<style>.h-screen{height:100dvh}</style>";
   let html = readFileSync(join(app, "index.html"), "utf8")
     .replace("%BASE_URL%", start)
     .replace('"/style.css"', `"${start}style.css"`)
     .replace("/main.tsx", start + (production ? "bootstrap.js" : "main.js"))
     .replace(
       "</head>",
-      `<link rel="stylesheet" href="${start}main.css"/></head>`,
+      `<link rel="stylesheet" href="${start}main.css"/>${height}</head>`,
     );
   if (production)
     html = html.replace(
