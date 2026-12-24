@@ -1,6 +1,7 @@
 // What a visitor of a packaged site sees when the worker cannot go on: another
-// owner of the profile, a new release, and an account that the site does not
-// verify. Then Settings and the inspector on a site without an admin setting.
+// owner of the profile, a slow page, a new release, and an account that
+// the site does not verify. Then Settings and the inspector on a site without
+// an admin setting.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -189,6 +190,36 @@ async function heldProfile() {
   console.log(
     "PASS a held profile shows the waiting banner without reloads and opens after the release",
   );
+}
+
+async function busyPage() {
+  await browse("busy");
+  const page = await tab();
+  await page.addInitScript(() => {
+    const times = (globalThis.times = {});
+    addEventListener("load", () => (times.loaded = Date.now()));
+    const { register } = ServiceWorkerContainer.prototype;
+    ServiceWorkerContainer.prototype.register = function (...args) {
+      times.registered = Date.now();
+      return register.apply(this, args);
+    };
+    const work = setInterval(() => {
+      for (const end = Date.now() + 300; Date.now() < end;);
+    }, 600);
+    globalThis.rest = () => {
+      clearInterval(work);
+      times.rested = Date.now();
+    };
+  });
+  await page.goto(origin);
+  await home(page);
+  await wait(2000);
+  await page.evaluate(() => globalThis.rest());
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  const { loaded, rested, registered } = await page.evaluate(() => times);
+  // A page that never rests stores its files after ten seconds.
+  assert(registered >= rested || registered - loaded > 9500);
+  console.log("PASS the offline copy waits until the page rests");
 }
 
 async function releases(serviceWorkers) {
@@ -395,6 +426,7 @@ async function account() {
 
 const scenarios = {
   held: heldProfile,
+  busy: busyPage,
   releases: () => releases("block"),
   cached: () => releases("allow"),
   controls,

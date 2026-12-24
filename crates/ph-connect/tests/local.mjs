@@ -8,7 +8,9 @@ import { download } from "../../ph-connect-worker/tests/launch.mjs";
 
 // The service worker stores every file of the site before it takes the page.
 // WebKit needs a minute for that when other tests use the same processors. If
-// it fails, the page does not try again before the next visit.
+// it fails, the page does not try again before the next visit. The first two
+// pages below leave as soon as they show something. A site that installs at
+// once loses its worker in WebKit there, as js/quiet.mjs explains.
 async function controlled(page, errors) {
   try {
     await page.waitForFunction(

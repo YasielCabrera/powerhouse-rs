@@ -15,11 +15,20 @@ import { defaultIcons } from "./brand.mjs";
 import { workflowPackage } from "./workflows.mjs";
 import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
+// What a site changes in the source of Connect. "quiet.mjs" says why the
+// service worker waits.
 // The packages of a site are fixed when it is built. Connect's read-only list
 // of packages replaces the screen that installs them. The workflow screens are
 // one of these packages, so the build and not the public settings turns them
 // on.
-const fixedPackages = {
+const changes = {
+  "utils/registerServiceWorker.ts": [
+    [
+      "import { connectConfig }",
+      `import { quiet } from ${JSON.stringify(resolve("crates/ph-connect/js/quiet.mjs"))};\nimport { connectConfig }`,
+    ],
+    ["this.#register()", "quiet().then(() => this.#register())"],
+  ],
   "connect.config.ts": [
     ["runtime.app?.workflowsEnabled ?? false", "globalThis.__PH_WORKFLOWS__"],
   ],
@@ -71,7 +80,7 @@ export async function buildClient({
   // macOS temporary directories for shell archives.
   const app = realpathSync(shell ?? resolve(root, "apps/connect"));
   let boundFiles = false;
-  const unpatched = new Set(shell ? [] : Object.keys(fixedPackages));
+  const unpatched = new Set(shell ? [] : Object.keys(changes));
   mkdirSync(out, { recursive: true });
   const entry = join(app, shell ? "connect.js" : "main.tsx");
   const version = JSON.parse(
@@ -173,9 +182,9 @@ export async function buildClient({
             b.onLoad({ filter, namespace: "file" }, (args) => {
               if (args.path !== path) return;
               let contents = readFileSync(path, "utf8");
-              for (const [from, to] of fixedPackages[name]) {
+              for (const [from, to] of changes[name]) {
                 if (contents.split(from).length !== 2)
-                  throw Error("Unknown package controls in " + path);
+                  throw Error("Unknown source in " + path);
                 contents = contents.replace(from, to);
               }
               unpatched.delete(name);
