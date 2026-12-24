@@ -134,6 +134,28 @@ jobs:
           name: macos-core
           path: target/verification
 
+  # It fails when the server loses or changes something, or logs an error. The
+  # times of a hosted runner say nothing.
+  load:
+    name: short load test
+    runs-on: ubuntu-26.04
+    # Two minutes, and up to 20 for the release build.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - run: npm run load -- --output target/verification/load.json
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: load
+          path: target/verification
+
   # A computer that has only what docs/install.md names. The commit must be in
   # the public repository, which every commit of a workflow is.
   install:
