@@ -6,19 +6,31 @@ use ph_store::{Store, sql::Backend};
 use ph_store_pg::PgStore;
 use serde_json::json;
 use sqlx::PgPool;
-use std::{fs::OpenOptions, io::Write, sync::Arc, time::Duration};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    sync::Arc,
+    time::Duration,
+};
 
 impl Cluster {
     fn standby(&self) -> Result<Self> {
         let source = self.directory.path();
         let directory = Self::private_dir()?;
         let db = directory.path().join("db");
-        run(command("pg_basebackup")
-            .arg("--host")
-            .arg(source)
+        let mut backup = command("pg_basebackup");
+        if cfg!(windows) {
+            // Both servers have the same accounts.
+            fs::copy(source.join("password"), directory.path().join("password"))?;
+            backup.env("PGPASSWORD", self.password());
+            backup.args(["--host", "127.0.0.1"]);
+        } else {
+            backup.arg("--host").arg(source);
+        }
+        run(backup
             .args([
                 "--port",
-                "55433",
+                &self.port(),
                 "--username",
                 "ph_store_test",
                 "--write-recovery-conf",
@@ -27,12 +39,12 @@ impl Cluster {
                 "--pgdata",
             ])
             .arg(&db));
-        let path = directory.path().to_string_lossy().replace('\'', "''");
         writeln!(
             OpenOptions::new()
                 .append(true)
                 .open(db.join("postgresql.auto.conf"))?,
-            "\nunix_socket_directories = '{path}'"
+            "\n{}",
+            Self::address(directory.path())
         )?;
         run(command("pg_ctl")
             .arg("-D")
@@ -55,7 +67,7 @@ impl Cluster {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }).await??;
-        // Fence the old writer before promotion. No shared TCP port.
+        // Fence the old writer before promotion. Each server has its own address.
         run(command("pg_ctl")
             .arg("-D")
             .arg(primary.directory.path().join("db"))
@@ -75,7 +87,7 @@ impl Cluster {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs PostgreSQL server tools including pg_basebackup. Uses two private Unix sockets"]
+#[ignore = "needs PostgreSQL server tools including pg_basebackup. Uses two private clusters"]
 async fn postgres_replica_promotion() -> Result<()> {
     let primary = Cluster::start();
     let url = primary.url();

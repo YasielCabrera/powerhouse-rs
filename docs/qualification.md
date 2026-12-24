@@ -106,7 +106,7 @@ npm run test:contracts
 | `rust`, `hosts` | The two halves of `core`: the Rust workspace tests, and everything else. They let two machines share the work. `hosts` also runs the workflow tests that a plain `cargo test` ignores, because they need the npm packages and the `ph-rs` program. |
 | `interop` | Launches loopback peers with isolated stores. Standalone npm imports use the cache populated by `npm ci`. |
 | `source` | Set `PH_TS_SOURCE` to a prepared TypeScript checkout. Include installed dependencies, `packages/host-core/dist` and the built `clis/ph-run/dist` runners. |
-| `postgres` | Put PostgreSQL server tools including `initdb`, `pg_ctl` and `pg_basebackup` on `PATH`. The Unix crash tests create temporary clusters. Run as an unprivileged user. PostgreSQL 18 was used in the rehearsal. |
+| `postgres` | Put PostgreSQL server tools including `initdb`, `pg_ctl` and `pg_basebackup` on `PATH`. The tests create temporary clusters, on Unix with a socket and on Windows on a free port of `127.0.0.1` with a random password. Run as an unprivileged user. PostgreSQL 18 was used in the rehearsal. |
 | `versions` | npm obtains a second dependency set under `target/peers/previous`. The workspace installation remains unchanged. |
 | `browser` | Include the source profile prerequisites, generated Connect routes and styles, original offline resources, the matching wasm-bindgen CLI and Playwright browser engines. |
 | `desktop` | A graphical login session or an X11 display with a window manager. Combining with `browser` adds the real Connect window. |

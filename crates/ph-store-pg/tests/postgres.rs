@@ -1,4 +1,3 @@
-#![cfg(unix)]
 #[path = "../../ph-store/tests/common/mod.rs"]
 mod common;
 #[path = "../../ph-store/tests/common/migration.rs"]
@@ -13,7 +12,7 @@ mod support;
 use support::Cluster;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn postgres_contract() -> Result<()> {
     let cluster = Cluster::start();
     let url = cluster.url();
@@ -23,7 +22,9 @@ async fn postgres_contract() -> Result<()> {
     let listeners: String = sqlx::query_scalar("SHOW listen_addresses")
         .fetch_one(a.pool())
         .await?;
-    assert!(listeners.is_empty(), "test cluster must be socket-only");
+    // No other computer reaches the cluster. On Unix no other account does.
+    let expected = if cfg!(windows) { "127.0.0.1" } else { "" };
+    assert_eq!(listeners, expected);
     common::contract(a.clone(), b.clone()).await?;
     let snapshot = a.export().await?;
     let mut blocker = b.pool().begin().await?;
@@ -144,7 +145,7 @@ async fn compacted(store: Arc<dyn Store>) -> anyhow::Result<ph_store::Snapshot> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn both_databases_compact_a_store_of_an_earlier_version() -> anyhow::Result<()> {
     let cluster = Cluster::start();
     let postgres = compacted(Arc::new(PgStore::connect(&cluster.url()).await?)).await?;
@@ -156,7 +157,7 @@ async fn both_databases_compact_a_store_of_an_earlier_version() -> anyhow::Resul
 
 /// Another process converts the same database at the same time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn two_processes_convert_the_links_of_an_earlier_version() -> anyhow::Result<()> {
     let fixture = include_str!("../../ph-reactor/tests/fixtures/inline-links.json");
     let mut fixture: serde_json::Value = serde_json::from_str(fixture)?;
