@@ -64,7 +64,7 @@ const running = () => {
     return [];
   }
 };
-async function until(label, check, seconds = 60) {
+async function until(label, check, seconds = 180) {
   for (let i = 0; i < seconds * 10; i++) {
     if (await check()) return;
     await delay(100);

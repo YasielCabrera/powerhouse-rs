@@ -1,5 +1,7 @@
 // End-to-end desktop journey. All renderer input is delivered by eframe's
 // native event loop. The JS process never opens the Rust SQLite database.
+// Arguments: the program, and for an installed one the home directory of the
+// user. It then keeps its documents where it does so for each user.
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
 import { mkdtemp, stat, rm } from "node:fs/promises";
@@ -8,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { loadRustModel } from "../crates/ph-model-wasm/js/model.mjs";
+import { plainEnvironment } from "../scripts/installation.mjs";
 import { startServer } from "./server.ts";
 import { snapshot, until } from "./mesh-peer.mjs";
 
@@ -22,12 +25,17 @@ const ts = await startServer(
   drive.definition.model.documentType,
 );
 const root = await mkdtemp(join(tmpdir(), "project-tracker-"));
+const [program = "target/debug/tracker", home] = process.argv.slice(2);
 async function launch(name, ...args) {
   const image = join(root, name + ".png");
   const { stdout } = await promisify(execFile)(
-    resolve(process.argv[2] ?? "target/debug/tracker"),
-    ["--data-dir", root, "--capture", image, ...args],
-    { timeout: 50000, cwd: root },
+    resolve(program),
+    [...(home ? [] : ["--data-dir", root]), "--capture", image, ...args],
+    {
+      timeout: 120000,
+      cwd: root,
+      env: home ? plainEnvironment(home) : process.env,
+    },
   );
   assert((await stat(image)).size > 10000);
   const [ready, snapshot] = stdout

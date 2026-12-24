@@ -96,7 +96,8 @@ impl Smoke {
         if self.result.is_none() || ctx.will_discard() || !self.pending.is_empty() {
             return;
         }
-        if error.is_some() || self.start.elapsed() > Duration::from_secs(20) {
+        // A computer that draws without a graphics card needs a long time.
+        if error.is_some() || self.start.elapsed() > Duration::from_secs(75) {
             let sender = self.result.take().unwrap();
             let _ = sender.send(Err(anyhow::anyhow!(
                 "desktop test stopped in stage {} ({})",
