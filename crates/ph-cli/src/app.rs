@@ -20,8 +20,10 @@ use std::{
     time::Duration,
 };
 use tokio::process::Child;
+pub(crate) mod guard;
 mod site;
 mod watch;
+use guard::Guard;
 use site::Site;
 
 /// The time that an app has to end by itself.
@@ -468,10 +470,12 @@ impl Launch {
     async fn run(&self, program: &Program) -> Result<ExitStatus> {
         let mut lease = self.claim()?;
         let binary = self.project.compile(program, self.release)?;
+        let mut guard = Guard::start()?;
         let mut child = self
             .command(&binary, &self.args)
             .spawn()
             .with_context(|| format!("start {}", binary.display()))?;
+        guard.watch(&child)?;
         lease.publish_app(self.verb, None)?;
         tokio::select! {
             status = child.wait() => return Ok(status?),

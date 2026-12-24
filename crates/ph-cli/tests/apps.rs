@@ -73,6 +73,27 @@ fn stop() {
     });
 }
 "#;
+/// Writes a file when somebody asks it to end, like a server that saves.
+#[cfg(unix)]
+const SAVER: &str = r#"
+use std::sync::atomic::{AtomicBool, Ordering};
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+unsafe extern "C" {
+    fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+}
+fn main() {
+    unsafe { signal(2, stop) };
+    println!("ready");
+    // A failed test removes the folder, and nothing else ends this program.
+    while !STOP.load(Ordering::Relaxed) && std::path::Path::new("src").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::write(".saved", "x").unwrap();
+}
+"#;
 const APPS: &str = r#"
 [package.metadata.powerhouse.switchboard]
 binary = "run-probe-service"
@@ -234,6 +255,47 @@ fn a_running_app_is_listed_and_can_be_stopped() -> Result<()> {
     let code = app.0.wait()?.code().context("exit code")?;
     assert_eq!(code, if cfg!(unix) { 128 + 2 } else { 0 });
     assert_eq!(project.running()?, json!({}));
+    Ok(())
+}
+
+#[test]
+fn an_app_ends_cleanly_when_its_starter_is_killed() -> Result<()> {
+    #[cfg(unix)]
+    let source = SAVER.to_owned();
+    #[cfg(windows)]
+    let source = SERVER
+        .replace(
+            "std::process::exit(0)",
+            "std::fs::write(\".saved\", \"x\").unwrap(); std::process::exit(0)",
+        )
+        .replace("println!(\"port=", "println!(\"ready\"); println!(\"port=");
+    let project = Project::new(APPS)?;
+    fs::write(project.root().join("src/main.rs"), source)?;
+    let saved = project.root().join(".saved");
+    for line in [
+        "run switchboard -- --port 0",
+        "run switchboard --watch -- --port 0",
+    ] {
+        let log = File::create(project.root().join(".log"))?;
+        let mut command = project.command(".", line);
+        let mut starter = Running(command.stdout(Stdio::piped()).stderr(log).spawn()?);
+        let mut output = BufReader::new(starter.0.stdout.take().context("output")?);
+        let mut ready = String::new();
+        output.read_line(&mut ready)?;
+        assert_eq!(ready.trim(), "ready", "{line}");
+        assert!(!saved.exists());
+        // This is no request that a program can answer.
+        starter.0.kill()?;
+        starter.0.wait()?;
+        // The app has the other end of the pipe until it ends.
+        let (send, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(output.read_to_string(&mut String::new())));
+        ended
+            .recv_timeout(Duration::from_secs(90))
+            .with_context(|| format!("{line}: the app is still open"))??;
+        assert!(saved.exists(), "{line}: the app ended without a stop");
+        fs::remove_file(&saved)?;
+    }
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,6 +204,54 @@ impl Records {
         }
     }
 }
+/// A running program, and not a later one with the same PID.
+pub struct Program {
+    pid: Pid,
+    started: u64,
+}
+impl Program {
+    /// None if no such program runs.
+    pub fn find(pid: u32) -> Option<Self> {
+        let pid = Pid::from_u32(pid);
+        let started = Self::look(pid, |process| process.start_time())?;
+        Some(Self { pid, started })
+    }
+    fn look<T>(pid: Pid, read: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let process = system.process(pid)?;
+        // One that ended stays in the list until its parent asks for the code.
+        let ended = matches!(
+            process.status(),
+            ProcessStatus::Zombie | ProcessStatus::Dead
+        );
+        (!ended).then(|| read(process))
+    }
+    pub fn pid(&self) -> u32 {
+        self.pid.as_u32()
+    }
+    pub fn runs(&self) -> bool {
+        Self::look(self.pid, |process| self.is(process)) == Some(true)
+    }
+    /// Linux counts the start from the clock of the system, so it moves with a
+    /// change of the clock.
+    fn is(&self, process: &sysinfo::Process) -> bool {
+        process.start_time().abs_diff(self.started) <= 5
+    }
+    /// End it at once. It cannot save anything.
+    pub fn kill(&self) {
+        Self::look(self.pid, |process| {
+            if self.is(process) {
+                process.kill();
+            }
+        });
+    }
+}
+
 /// Ask a program that this process started to end, like Ctrl+C. False when it
 /// does not listen for that yet.
 pub fn interrupt(pid: u32) -> bool {
