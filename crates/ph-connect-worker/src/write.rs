@@ -3,20 +3,26 @@ use crate::jobs::{delivered, group, handle, job, settled};
 use ph_sdk::{Action, Admission, Creation, Plan, Propagation, Relationship, WriteHandle};
 use serde_json::Map;
 
-fn action(value: &Value, identity: &ph_signing::Identity) -> Result<Action> {
+fn action(value: &Value, identity: &ph_signing::Identity, guests_only: bool) -> Result<Action> {
     // Connect's addActionContext supplies a draft signer with no signatures.
     // Only an exact match may request local signing. Imports and signed
     // inputs always go through the normal signature verification path.
+    // A site without a way to verify an account ignores the draft signer: the
+    // page then has an account and a key that this worker does not know. It
+    // signs as the guest, so no signature names an account that nobody checked.
     if let Some(signer) = value.pointer("/context/signer")
         && signer["signatures"].as_array().is_some_and(Vec::is_empty)
     {
-        ensure!(identity.matches_draft(signer), "IdentityMismatch");
+        ensure!(
+            guests_only || identity.matches_draft(signer),
+            "IdentityMismatch"
+        );
         let mut draft = value.clone();
         draft["context"]
             .as_object_mut()
             .context("invalid context")?
             .remove("signer");
-        return action(&draft, identity);
+        return action(&draft, identity, guests_only);
     }
     if value
         .pointer("/context/signer")
@@ -39,11 +45,15 @@ fn action(value: &Value, identity: &ph_signing::Identity) -> Result<Action> {
     a.validate()?;
     Ok(a)
 }
-fn actions(list: &Value, identity: &ph_signing::Identity) -> Result<Vec<Action>> {
+fn actions(
+    list: &Value,
+    identity: &ph_signing::Identity,
+    guests_only: bool,
+) -> Result<Vec<Action>> {
     list.as_array()
         .context("missing actions")?
         .iter()
-        .map(|v| action(v, identity))
+        .map(|v| action(v, identity, guests_only))
         .collect()
 }
 impl Service {
@@ -132,7 +142,10 @@ impl Service {
             "createDocumentInDrive" => {
                 return self.create(call, &a[1], a[0].as_str(), a[2].as_str()).await;
             }
-            "execute" | "executeAsync" => (key(&a[0], &a[1])?, actions(&a[2], r.identity())?),
+            "execute" | "executeAsync" => (
+                key(&a[0], &a[1])?,
+                actions(&a[2], r.identity(), self.guests_only)?,
+            ),
             "executeBatch" => return self.batch(call).await,
             "loadBatch" => return self.load(&a[0]).await,
             "rename" => (
@@ -252,7 +265,11 @@ impl Service {
             if plan["documentIdOrSlug"].is_null() {
                 plan["documentIdOrSlug"] = item["documentId"].clone();
             }
-            plan["actions"] = json!(actions(&item["actions"], self.client.reactor().identity())?);
+            plan["actions"] = json!(actions(
+                &item["actions"],
+                self.client.reactor().identity(),
+                self.guests_only
+            )?);
             plans.push(serde_json::from_value::<Plan>(plan)?);
         }
         let batch = self
@@ -295,15 +312,15 @@ mod tests {
         let mut draft = Action::new("SET_NAME", json!({"name":"Field notes"}));
         identity.sign("document", &mut draft, "")?;
         let signed = json!(draft);
-        let parsed = action(&signed, &identity)?;
+        let parsed = action(&signed, &identity, false)?;
         ph_signing::verify("document", &parsed)?;
         let mut hint = signed.clone();
         hint["context"]["signer"]["signatures"] = json!([]);
-        let mut local = action(&hint, &identity)?;
+        let mut local = action(&hint, &identity, false)?;
         assert!(local.context.as_ref().unwrap().get("signer").is_none());
         identity.sign("document", &mut local, "")?;
         ph_signing::verify("document", &local)?;
-        assert!(action(&hint, &ph_signing::Identity::ephemeral()).is_err());
+        assert!(action(&hint, &ph_signing::Identity::ephemeral(), false).is_err());
         for (a, b) in [
             ("user", "address"),
             ("user", "networkId"),
@@ -313,7 +330,17 @@ mod tests {
         ] {
             let mut forged = hint.clone();
             forged["context"]["signer"][a][b] = json!("someone else");
-            assert!(action(&forged, &identity).is_err());
+            assert!(action(&forged, &identity, false).is_err());
+            let mut guest = action(&forged, &identity, true)?;
+            identity.sign("document", &mut guest, "")?;
+            let signer = guest.context.unwrap()["signer"].clone();
+            assert_eq!(signer["user"], json!(identity.user()));
+            assert_eq!(signer["app"]["key"], identity.did());
+            // A signature of somebody else is never replaced.
+            forged["context"]["signer"]["signatures"] =
+                signed["context"]["signer"]["signatures"].clone();
+            let kept = action(&forged, &identity, true)?;
+            assert_eq!(kept.context.unwrap(), forged["context"]);
         }
         Ok(())
     }

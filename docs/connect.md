@@ -455,7 +455,7 @@ A new tab gets the status of every document at once. In TypeScript it stays empt
 | **An earlier version of this site is still open** | A tab of the TypeScript site uses its worker. Close its tabs, then retry. See [Replace a TypeScript site](#replace-a-typescript-site). |
 | **Waiting for another Connect tab** | Another tab, often of an older release, still owns the store. The page connects when that tab releases it. Close the other tabs if the message stays. |
 | **The local workspace did not open** | The message gives the reason. Retry, or clear the storage of this browser after a confirmation. |
-| **This site cannot use your account for local documents** | The site has no [`rustRenown` entry](#bind-an-account-and-trusted-peers), so the worker cannot verify the account. The page continues with the guest store. |
+| **This site cannot use your account for local documents** | The site has no [`rustRenown` entry](#bind-an-account-and-trusted-peers), so the worker cannot verify the account. The page continues with the guest store. The person can edit local documents, and the signature of an edit names the guest and not the account. In TypeScript it names the account. |
 | **Local storage is unusable** | Writes to the browser failed again after two reloads. Free disk space and reload, or clear the storage. |
 | **Connect tabs are on different builds** | Open tabs of different releases keep replacing the worker. Close the other tabs, then reload. |
 | **The workspace reloads again and again** | The page stopped after five reloads in short succession. The message gives the last reason. |

@@ -356,6 +356,10 @@ export class ReactorHost {
       else await this.eraseFiles();
     }
   }
+  // A person can sign in on a site that has no way to verify the account.
+  guestsOnly(user) {
+    return !user && !this.wallet && !this.options.verifyIdentity;
+  }
   async reconfigure(names, user) {
     const bindings = await bindModels(this.catalog, names);
     const old = this.instance;
@@ -397,6 +401,7 @@ export class ReactorHost {
         old ? JSON.stringify(this.info.models) : undefined,
         this.fileLimits.maxBytes,
         this.options.maxRewind,
+        this.guestsOnly(user),
       );
       // A locked wallet can answer the hello handshake before it owns a
       // session. Only touch its stale broker channels once the credentials
@@ -461,6 +466,7 @@ export class ReactorHost {
             undefined,
             this.fileLimits.maxBytes,
             this.options.maxRewind,
+            this.guestsOnly(this.user),
           );
         } catch (cause) {
           // Without a Reactor this worker must not keep the profile.

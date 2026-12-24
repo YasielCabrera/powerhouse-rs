@@ -266,6 +266,7 @@ impl WorkerReactor {
         running: Option<String>,
         max_attachment_bytes: Option<f64>,
         max_rewind: Option<u32>,
+        guests_only: Option<bool>,
     ) -> std::result::Result<WorkerReactor, JsValue> {
         let mut key = key;
         let result = async {
@@ -295,6 +296,7 @@ impl WorkerReactor {
                 if let Some(limit) = max_attachment_bytes {
                     open.service.max_attachment_bytes = limit as u64;
                 }
+                open.service.guests_only = guests_only.unwrap_or(false);
                 open
             })
         }

@@ -21,6 +21,9 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub struct Service {
     files: attachments::Reservations,
     pub max_attachment_bytes: u64,
+    /// This site cannot verify an account, so everyone edits as the guest. The
+    /// page still names the account in its drafts.
+    pub guests_only: bool,
     pub client: Client,
     pub sync: SyncManager,
     processors: processors::Processors,
@@ -83,6 +86,7 @@ impl Service {
         Self {
             files: Default::default(),
             max_attachment_bytes: attachments::MAX_BYTES,
+            guests_only: false,
             client,
             sync,
             processors: Default::default(),
