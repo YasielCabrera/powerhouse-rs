@@ -12,7 +12,7 @@ const SECRET: &str = "[redacted:secret]";
 /// What earlier versions wrote, also into the values that later steps read.
 const FORMER: &str = "[REDACTED]";
 /// This key marks a value that the history has only in part.
-const UNAVAILABLE: &str = "@powerhousedao/reactor-workflow:unavailable";
+pub(crate) const UNAVAILABLE: &str = "@powerhousedao/reactor-workflow:unavailable";
 
 /// Names of fields, without their separators and in lower case.
 const SENSITIVE: [&str; 24] = [

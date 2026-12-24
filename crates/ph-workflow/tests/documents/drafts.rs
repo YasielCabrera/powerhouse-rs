@@ -458,7 +458,7 @@ async fn a_test_does_not_use_the_mark_of_a_secret_as_a_value() -> Result<()> {
         "\"use\" reads a value redacted from the last test of login at \"output.password\"";
     assert_eq!(
         (&refused["errorName"], &refused["error"]),
-        (&json!("ExpressionError"), &json!(reason))
+        (&json!("UnavailableValueError"), &json!(reason))
     );
     let name = s.test_step(me, &key, "name").await?;
     assert_eq!(name["output"]["value"], "me", "{name}");

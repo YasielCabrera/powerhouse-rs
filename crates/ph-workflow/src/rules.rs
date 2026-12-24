@@ -171,3 +171,16 @@ async fn a_loop_output_stops_growing_where_it_does_in_typescript() -> Result<()>
     assert_eq!(found, record["truncation"]);
     Ok(())
 }
+
+#[test]
+fn the_errors_of_expressions_have_the_names_of_typescript() {
+    let scope = json!({"trigger":{"payload":{"name":"a"}},"variables":{},
+        "steps":{"gone":{"output":{(crate::redact::UNAVAILABLE):"gone"}}}});
+    for case in record()["mistakes"].as_array().unwrap() {
+        let step: Step = serde_json::from_value(json!({"id":"s","key":"s","pieceName":crate::CORE,
+            "pieceVersion":"1","actionName":"assert","config":{"text":case[0]}}))
+        .unwrap();
+        let name = step_input(&scope, &step).err().map(|failure| failure.name);
+        assert_eq!(json!(name), case[1], "{}", case[0]);
+    }
+}

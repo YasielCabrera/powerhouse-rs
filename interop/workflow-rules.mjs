@@ -22,6 +22,7 @@ const result = await build({
       from("corePiece", pieces, "core/index.ts"),
       from("runWorkflow", pieces, "engine/coordinator.ts"),
       from("resolveStepInput", pieces, "engine/step-input.ts"),
+      from("unavailableValue", pieces, "engine/expressions.ts"),
       from(
         "parseManualInputs, coerceManualPayload",
         framework,
@@ -557,6 +558,36 @@ async function run(flow) {
   });
   return { status, steps: journal };
 }
+/** The names of the errors of expressions. `gone` stands for a lost value. */
+const mistakes = [
+  "{{trigger.payload.name}}",
+  "{{trigger.payload.none}}",
+  "{{trigger.payload.none?}}",
+  "{{trigger.payload.none || 'a'}}",
+  "{{}}",
+  "{{'a' 'b'}}",
+  "{{trigger[}}",
+  "{{trigger[+1]}}",
+  "{{trigger.payload | upper}}",
+  "text {{'a' || }}",
+  "{{steps.gone.output}}",
+  "{{steps.gone.output.name}}",
+  "{{steps.gone}}",
+  "{{steps.gone.none || 'a'}}",
+].map((text) => {
+  const scope = {
+    trigger: { payload: { name: "a" } },
+    steps: { gone: { output: ts.unavailableValue("gone") } },
+    variables: {},
+  };
+  const step = { pieceName: CORE, actionName: "assert", config: { text } };
+  try {
+    ts.resolveStepInput(step, scope);
+    return [text, null];
+  } catch (error) {
+    return [text, error.name];
+  }
+});
 /** How many of 300 items the output of a loop shows. */
 async function truncation() {
   const item = "x".repeat(1000);
@@ -651,6 +682,7 @@ const observed = plain({
     })),
   ),
   truncation: await truncation(),
+  mistakes,
   dates: dates(),
 });
 /** JSON with a line for each case. */
