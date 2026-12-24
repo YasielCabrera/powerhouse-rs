@@ -12,11 +12,11 @@ import {
   rm,
   appendFile,
   rename,
-  cp,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { requestStop } from "@powerhousedao/host-core";
 import { fixture, confirmFactory, negativeCases } from "./discovery.mjs";
@@ -55,6 +55,26 @@ if (standalone) {
   env.HOME = env.LOCALAPPDATA = join(source, "home");
 }
 const manifest = "bundle/powerhouse.json";
+/** Rename a folder. Windows refuses it while a scanner reads one of the files. */
+async function place(from, to) {
+  const end = Date.now() + 60_000;
+  for (;;) {
+    try {
+      return await rename(from, to);
+    } catch (error) {
+      const busy = ["EPERM", "EACCES", "EBUSY"].includes(error.code);
+      if (process.platform !== "win32" || !busy || Date.now() > end)
+        throw error;
+    }
+    await delay(100);
+  }
+}
+// A copy to another drive opens each of the many files again, which takes
+// minutes on Windows. So the build is on the drive of its later place.
+const built = standalone
+  ? await mkdtemp(join(tmpdir(), "ph-built-"))
+  : undefined;
+const output = built ? join(built, "bundle") : "bundle";
 try {
   await mkdir(root, { recursive: true });
   await writeFile(
@@ -94,10 +114,10 @@ try {
       join(source, "studio.json"),
       JSON.stringify({ extensions: [editor] }),
     );
-  const built = await exec(
+  const imported = await exec(
     "import",
     "@sample/studio",
-    "bundle",
+    output,
     ...(discover
       ? ["--discover"]
       : [
@@ -123,25 +143,25 @@ try {
         ]
       : []),
   );
-  assert.equal(built.name, "@sample/studio");
-  assert.equal(built.version, "2.0.1");
-  assert.equal(built.models.length, 1);
-  assert.equal(built.extensions.length, standalone ? 5 : 4);
+  assert.equal(imported.name, "@sample/studio");
+  assert.equal(imported.version, "2.0.1");
+  assert.equal(imported.models.length, 1);
+  assert.equal(imported.extensions.length, standalone ? 5 : 4);
   if (discover) {
     assert.equal(
-      built.extensions.find((e) => e.kind === "editor").options.editorId,
+      imported.extensions.find((e) => e.kind === "editor").options.editorId,
       "studio-editor",
     );
     assert.equal(
-      built.extensions.find((e) => e.kind === "processor").export,
+      imported.extensions.find((e) => e.kind === "processor").export,
       "processorFactory",
     );
     assert.match(
-      built.extensions.find((e) => e.kind === "subgraph").export,
+      imported.extensions.find((e) => e.kind === "subgraph").export,
       /\.Planning$/,
     );
   }
-  assert.ok(built.external.includes("document-model"));
+  assert.ok(imported.external.includes("document-model"));
   if (!standalone) {
     await copyFile(
       "crates/ph-extensions/tests/fixtures/entities.ts",
@@ -162,7 +182,7 @@ try {
     await exec("import", "./entities.ts", "plain", ...plain);
   }
   await assert.rejects(
-    exec("import", "@sample/studio", "bundle"),
+    exec("import", "@sample/studio", output),
     /already exists/,
   );
   await assert.rejects(
@@ -181,15 +201,9 @@ try {
     /No matching export|Missing/,
   );
   if (standalone) {
-    assert.ok(built.nodeTree.entries > 0);
+    assert.ok(imported.nodeTree.entries > 0);
     cwd = await mkdtemp(join(tmpdir(), "ph-deployed-"));
-    const dest = join(cwd, "bundle");
-    try {
-      await rename(join(source, "bundle"), dest);
-    } catch (e) {
-      if (e.code !== "EXDEV") throw e;
-      await cp(join(source, "bundle"), dest, { recursive: true });
-    }
+    await place(output, join(cwd, "bundle"));
     await rm(source, { recursive: true, force: true });
     // Materialize an ancestor dependency that must never be visible to this package.
     const leak = join(cwd, "node_modules", "ambient-only");
@@ -208,7 +222,7 @@ try {
   }
   const checked = await exec("verify", manifest);
   assert.equal(checked.verified, true);
-  assert.equal(checked.digest, built.digest);
+  assert.equal(checked.digest, imported.digest);
   assert.deepEqual(await exec("call", manifest, "greet", '["switchboard"]'), {
     hello: "switchboard",
   });
@@ -335,7 +349,7 @@ try {
         );
       }
     }
-    const entry = built.extensions.find((e) => e.kind === "function");
+    const entry = imported.extensions.find((e) => e.kind === "function");
     await appendFile(join(cwd, "bundle", entry.path), "\n// changed\n");
     await assert.rejects(
       exec("call", manifest, "greet", '["x"]'),
@@ -354,4 +368,5 @@ try {
 } finally {
   await rm(cwd, { recursive: true, force: true });
   if (cwd !== source) await rm(source, { recursive: true, force: true });
+  if (built) await rm(built, { recursive: true, force: true });
 }
