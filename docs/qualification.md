@@ -160,9 +160,26 @@ One document in one browser profile got edits of 2 MB until the browser refused 
 
 Before the files had parts, Chrome accepted no more edits when the history reached about 120 MiB, and an edit took longer as the file grew: from 124 ms at 26 MiB to 239 ms at 70 MiB. 4,000 small edits open in 0.7 to 1.3 seconds. A profile of 300,000 small edits was not measured. [The test](../crates/ph-connect-worker/tests/history.mjs) covers the change of an existing profile, a page that closes in the middle of it, and 480 MiB of attachments.
 
+### Load test
+
+```sh
+npm run load                       # SQLite, two minutes with the build of the server
+npm run load -- --profile long     # 10,000 documents, 200 drives, 100 clients, 45 minutes
+npm run load -- --store postgres   # needs initdb and pg_ctl on PATH
+npm run load -- --help             # sizes, rates and limits
+```
+
+[The script](../scripts/load.mjs) starts the release build of `ph-switchboard` with document permissions, fills it, and then runs clients with their own accounts, connections and replicas. They edit on the server and in the replica, read, list, create, upload, start workflow runs and follow a subscription. The rates are fixed, so the test shows the answer times at this load and not the most that a server can do.
+
+The run fails when a request has an error, an accepted edit is missing on the server, also after a restart, a replica differs from the server, no subscriber hears of an edit, the server logs an error, or its memory still grows in the second half of the run. A short run cannot show a slow leak. It stops early and cleanly at `--max-memory-mb`, `--max-store-gb` or `--min-free-gb`, or with Ctrl+C. The result is `target/load/result.json`, and `result.samples.jsonl` has a line for each minute of a long run. [Tested load](operations.md#tested-load) has the published numbers, and [results.json](../scripts/load/results.json) their data. For a run of a day, add `--minutes 1440`. The programs of the test need more memory with time, about 70 MB per hour, because the replicas keep the whole history of their drives.
+
+A disk can take 30 times longer for a commit in one minute than in the next. Compare `diskFlushMs` before you compare the times of two versions, and repeat each run.
+
+The test is not part of the checks of a pull request. The nightly workflow runs the short profile.
+
 ### Hosted checks
 
-The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, `npm run docs`, the [license and source check of the dependencies](../CONTRIBUTING.md#check-the-dependencies), the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects` and `desktop` on Linux x64, and `core` on macOS arm64. After `projects` it builds and starts the [image of a generated project](../scripts/project-image.mjs). Another job checks the dependencies for known advisories. A job without a checkout of the SDK follows the [install guide](install.md) in a new container: [the script](../scripts/install.mjs) installs the programs from Git, creates a project and runs its tests. It also builds the [container image](deployment.md) for amd64 and arm64 and runs [its check](../scripts/container.mjs) and [two servers behind the TypeScript balancer](../interop/balancer.mjs). A [separate workflow](../.github/workflows/container.yml) does the same for amd64 on a pull request that changes the image. The nightly workflow builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.
+The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, `npm run docs`, the [license and source check of the dependencies](../CONTRIBUTING.md#check-the-dependencies), the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects`, `desktop` and the short [load test](#load-test) on Linux x64, and `core` on macOS arm64. After `projects` it builds and starts the [image of a generated project](../scripts/project-image.mjs). Another job checks the dependencies for known advisories. A job without a checkout of the SDK follows the [install guide](install.md) in a new container: [the script](../scripts/install.mjs) installs the programs from Git, creates a project and runs its tests. It also builds the [container image](deployment.md) for amd64 and arm64 and runs [its check](../scripts/container.mjs) and [two servers behind the TypeScript balancer](../interop/balancer.mjs). A [separate workflow](../.github/workflows/container.yml) does the same for amd64 on a pull request that changes the image. The nightly workflow builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.
 
 ### Installers
 
