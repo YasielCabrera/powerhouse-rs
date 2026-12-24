@@ -52,7 +52,8 @@ impl Test {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(32));
-        if notice.is_some() || self.start.elapsed() > Duration::from_secs(20) {
+        // A computer that draws without a graphics card needs a long time.
+        if notice.is_some() || self.start.elapsed() > Duration::from_secs(75) {
             let _ = self.tx.take().unwrap().send(Err(anyhow::anyhow!(
                 "Native input failed at step {} ({})",
                 self.step,
@@ -72,17 +73,24 @@ impl Test {
         };
         let card = cards.iter().find(|c| c["title"] == TITLE);
         match self.step {
+            // A press that takes longer than 0.8 s is no click, and a slow
+            // computer needs that long for a frame. So this is one frame.
             0 => {
                 if let Some(pos) = t.new {
-                    self.button(pos, true);
+                    self.click(pos);
                 } else {
                     return;
                 }
             }
             1 => {
-                if let Some(pos) = t.new {
-                    self.button(pos, false);
-                } else {
+                if t.title.is_none() {
+                    // The button moves when a new state arrives before the click.
+                    if let Some(pos) = t.new
+                        && self.transition.elapsed() > Duration::from_secs(5)
+                    {
+                        self.click(pos);
+                        self.transition = Instant::now();
+                    }
                     return;
                 }
             }

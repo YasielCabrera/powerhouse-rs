@@ -35,7 +35,7 @@ A pull request that changes the container image also starts the [container workf
 
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
-The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, the advisories of the dependencies, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover.
+The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, the advisories of the dependencies, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover. The [installers workflow](.github/workflows/installers.yml) builds the desktop installers and [installs, uses and removes them](docs/qualification.md#installers) on Windows, Linux and an Intel Mac. Start it for a change of the packaging.
 
 ## API documentation
 
@@ -69,7 +69,7 @@ Change `channel` in `rust-toolchain.toml` in its own pull request, and fix the n
 
 Users [install from the Git repository](docs/install.md). Nothing else is published, and no workflow publishes. A maintainer can start the [workflow of the contract kit](contracts/README.md#publish-the-kit), which adds the archive to a draft release. To prepare a version:
 
-1. Start the nightly workflow on the release commit. Every job must pass.
+1. Start the nightly workflow and the installers workflow on the release commit. Every job must pass.
 2. Run the [release rehearsals](docs/qualification.md#release-rehearsals) for each platform.
 3. In a pull request, move the entries under "Unreleased" in `CHANGELOG.md` to the new version and date. Add an entry for each merged pull request that users can notice. Name the TypeScript version that the release was compared with.
 4. In the same pull request, set the version in `Cargo.toml` for the workspace and the root package, and update `Cargo.lock`.

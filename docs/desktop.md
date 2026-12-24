@@ -310,9 +310,33 @@ The app refuses each other type of file, a folder and a file of more than 64 MiB
 
 These apps have no update feed and no tray icon. `ph-rs run HOST build --tauri` is the only route for both. Otherwise, people install each new version themselves.
 
+## Install and remove an app
+
+| Installer | For | App | Rights of an administrator |
+| --- | --- | --- | --- |
+| `nsis` | The current user | `%LOCALAPPDATA%\<product name>` | No |
+| `wix` | All users | `C:\Program Files\<product name>` | Yes |
+| `deb` | All users | `/usr/lib/<product name>` with `--tauri`, otherwise `/usr/lib/<program>`, and a program in `/usr/bin` | Yes |
+| `appimage` | The user who has the file | One file. It needs FUSE 2, which is `libfuse2t64` on Ubuntu | No |
+| `app`, `dmg` | The user who copies the app | The app bundle | No |
+
+An app keeps its documents and keys in another folder, one for each user:
+
+| System | With `--tauri` | Otherwise |
+| --- | --- | --- |
+| Windows | `%APPDATA%\<identifier>` | `%LOCALAPPDATA%\<identifier>` |
+| Linux | `~/.local/share/<identifier>` | `~/.local/share/<identifier>` |
+| macOS | `~/Library/Application Support/<identifier>` | `~/Library/Application Support/<identifier>` |
+
+**A removal keeps the documents.** A later installation with the same identifier opens them again. To delete them too, delete this folder after the removal. The `nsis` uninstaller of an app from `--tauri` also has a box to delete the data of the app. It is off, and a removal with `/S` leaves it off. This is a decision of this project, and it can change.
+
+Two apps with the same product name use the same folder on Windows, and the second one replaces the first one. Give each app its own product name and identifier. Without `--tauri`, each app of `ph-rs run HOST build` has the program `ph-window`, so a Debian system can have only one of these packages at a time.
+
+An installer without a certificate shows its user a warning about an unknown publisher. [Sign it](#sign-an-installer) before you give it to other people.
+
 ## Platform requirements
 
-The Rust UI uses [eframe](https://docs.rs/eframe/latest/eframe/). On macOS install the Xcode command line tools. On Windows provide a working Rust MSVC toolchain and WebView2. On Linux native editors work under X11 or Wayland. Wry requires X11 or XWayland, GTK 3 and WebKitGTK 4.1. A complete Connect site also needs an engine with the browser capabilities in the [Connect guide](connect.md). On Debian the development dependencies for a full workspace build include the following packages.
+The Rust UI uses [eframe](https://docs.rs/eframe/latest/eframe/). On macOS install the Xcode command line tools. On Windows provide a working Rust MSVC toolchain and WebView2. An app without `--tauri` that has Rust widgets also needs a graphics driver with OpenGL 2.0 or later. A virtual machine or a remote session often has none. On Linux native editors work under X11 or Wayland. Wry requires X11 or XWayland, GTK 3 and WebKitGTK 4.1. A complete Connect site also needs an engine with the browser capabilities in the [Connect guide](connect.md). On Debian the development dependencies for a full workspace build include the following packages.
 
 ```sh
 sudo apt-get install build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
@@ -348,11 +372,13 @@ The application embeds the receipts for the approved package archives and option
 
 | Host | Default format | Other CLI choices | Test coverage |
 | --- | --- | --- | --- |
-| macOS | `app` | `dmg` | Local Apple Silicon app launch and restart |
-| Linux | `deb` | `appimage`, `pacman` | Debian 12 arm64, X11, native tracker and workspace with React editor |
-| Windows | `nsis` | `wix` | Requires testing on the target system |
+| macOS | `app` | `dmg` | `app` on Apple Silicon and Intel. `dmg` is not tested |
+| Linux | `deb` | `appimage`, `pacman` | `deb` and `appimage` on x64 under X11. The unpacked `deb` also on Debian 12 arm64. `pacman` and Wayland are not tested |
+| Windows | `nsis` | `wix` | Both on x64. Windows on ARM is not tested |
 
-Without a certificate the macOS bundle has an ad hoc signature, which is for local use, and the Windows installer has none. [Sign the installer](#sign-an-installer) before you give it to other people, and review the licenses of the dependencies. The CLI does not publish the installer. Run `npm run test:bundles` on macOS with the packaging tools available. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.
+[The checks of the installers](qualification.md#installers) have the versions and dates.
+
+Without a certificate the macOS bundle has an ad hoc signature, which is for local use, and the Windows installer has none. [Sign the installer](#sign-an-installer) before you give it to other people, and review the licenses of the dependencies. The CLI does not publish the installer. Run `npm run test:bundles` on macOS or Debian with the packaging tools available. Windows and an installed Debian package need `--install` and a disposable computer. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.
 
 ### Sign an installer
 
@@ -416,7 +442,7 @@ Then check the installer with `signtool verify /pa /v FILE`, or read the publish
 
 #### What is tested
 
-The tests on macOS use ad hoc signatures and a certificate that they create themselves. They check the order, the hardened runtime, the entitlements, `codesign --verify --deep --strict`, a start of the installed app with Node, a refusal by a stand-in for the notary service and that the list of keychains stays the same. Nobody has yet used a certificate from Apple, the notary service, or a certificate for Windows with this build. Intel Macs are also untested.
+The tests on macOS use ad hoc signatures and a certificate that they create themselves. They check the order, the hardened runtime, the entitlements, `codesign --verify --deep --strict`, a start of the installed app with Node, a refusal by a stand-in for the notary service and that the list of keychains stays the same. Nobody has yet used a certificate from Apple, the notary service, or a certificate for Windows with this build.
 
 ### License notices
 

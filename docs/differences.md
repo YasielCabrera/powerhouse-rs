@@ -291,8 +291,8 @@ These points are open. Decide yourself if you need them before you depend on thi
 | --- | --- |
 | Independent security review | Nobody outside the project has reviewed the code. The [tests](qualification.md#what-is-compared) check expected decisions only |
 | Signed desktop releases | No release is signed or notarized for macOS or Windows. The [publisher](desktop.md#package-an-application) must do it |
-| Updates of a desktop app | Tested with a throwaway key and a feed on the same computer, never from a hosted feed |
-| Desktop apps on Windows and Linux | The Windows installers and the [Powerhouse shell](desktop.md#keep-the-powerhouse-shell) on Windows and Linux were never installed and tested |
+| Updates of a desktop app | Tested on macOS with a throwaway key and a feed on the same computer, never from a hosted feed. Windows and Linux never installed one |
+| Desktop apps on Windows and Linux | [Installed and used on test runners](qualification.md#installers), never by a person on a computer in use. Wayland, `pacman` and ARM are not tested, except an unpacked Debian package on ARM |
 | Live provider accounts | OAuth, workflow pieces, S3, Renown, the licence check and AI models ran against local replacements. Try each provider that you need |
 | Safari and Firefox | The tests use the WebKit and Firefox engines of Playwright. The released browsers were never tested |
 | Long load | There is no test that runs for days or with many real users. [The benchmarks](qualification.md#growth-with-the-size-of-a-server) are short |

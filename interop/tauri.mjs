@@ -2,6 +2,8 @@
 // helper, Rust service, Connect worker and GraphQL client. A disposable
 // browser replaces the OS command IPC with a test bridge. Only the official
 // helper creates credentials and only the packaged Rust process serves data.
+// Arguments: the output of the build and, for an app that an installer put
+// somewhere, the JSON file that scripts/verify-tauri.mjs writes about it.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -16,6 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
+import { plainEnvironment } from "../scripts/installation.mjs";
 import { tmpdir } from "node:os";
 import { writeEarlierStore } from "./earlier-desktop.mjs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -24,16 +27,27 @@ import {
   browserName,
 } from "../crates/ph-connect-worker/tests/launch.mjs";
 
-const bundle = realpathSync(resolve(process.argv[2]));
+const bundle = realpathSync.native(resolve(process.argv[2]));
 const read = (file) => JSON.parse(readFileSync(file));
 const { shell } = read(join(bundle, "release.json"));
 assert.equal(shell.runtime, "tauri");
-const app = join(bundle, shell.installer);
-execFileSync("codesign", ["--verify", "--strict", "--deep", app]);
-const root = mkdtempSync(join(tmpdir(), "ph-desktop-"));
-const binaries = join(app, "Contents/MacOS"),
-  stack = join(app, "Contents/Resources/stack"),
-  node = join(binaries, "node"),
+const windows = process.platform === "win32";
+const suffix = windows ? ".exe" : "";
+let installed;
+if (process.argv[3]) installed = read(process.argv[3]);
+else {
+  const app = join(bundle, shell.installer);
+  installed = {
+    program: join(app, "Contents/MacOS", shell.binary),
+    programs: join(app, "Contents/MacOS"),
+    files: join(app, "Contents/Resources"),
+  };
+  execFileSync("codesign", ["--verify", "--strict", "--deep", app]);
+}
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ph-desktop-")));
+const binaries = installed.programs,
+  stack = join(installed.files, "stack"),
+  node = join(binaries, "node" + suffix),
   launcher = join(stack, "node_modules/@powerhousedao/ph-run/dist/cli.mjs"),
   origin = "http://127.0.0.1:" + shell.connectPort;
 for (const name of ["powerhouse-LICENSE", "THIRD-PARTY-LICENSES.txt"])
@@ -42,16 +56,14 @@ const credentialsPath = join(root, "local/.ph/.credentials.json"),
   keyPath = join(root, "local-key.json");
 mkdirSync(dirname(credentialsPath), { recursive: true });
 const env = {
-  PATH: "/usr/bin:/bin",
-  HOME: root,
-  TMPDIR: root,
+  ...plainEnvironment(root),
   PH_DESKTOP_ROOT: root,
   PH_WIN_DATA_DIR: join(root, "local/pglite"),
   PH_WIN_CONNECT_PORT: String(shell.connectPort),
 };
 let application, exited, service, closed, browser, account, did;
 const waitFor = async (path, label, processExit) => {
-  for (let i = 0; i < 380; i++) {
+  for (let i = 0; i < 900; i++) {
     const response = await Promise.race([
       fetch(origin + path, { signal: AbortSignal.timeout(1500) }).catch(
         () => undefined,
@@ -68,7 +80,7 @@ const waitFor = async (path, label, processExit) => {
 const stopApp = async () => {
   if (!application) return;
   application.kill("SIGTERM");
-  const timeout = setTimeout(() => application?.kill("SIGKILL"), 6000);
+  const timeout = setTimeout(() => application?.kill("SIGKILL"), 30000);
   try {
     await exited;
   } finally {
@@ -122,7 +134,7 @@ async function replacesEarlierApp() {
   const command = page.match(/<code>ph-rs (.*?)<\/code>/)[1];
   const args = command.match(/"[^"]*"|\S+/g).map((x) => x.replaceAll('"', ""));
   const report = JSON.parse(
-    execFileSync("target/debug/ph-rs", ["--examples", ...args], {
+    execFileSync("target/debug/ph-rs" + suffix, ["--examples", ...args], {
       encoding: "utf8",
     }),
   );
@@ -155,7 +167,7 @@ async function replacesEarlierApp() {
 async function stop() {
   if (!service) return;
   service.stdin.end("stop\n");
-  const limit = setTimeout(() => service?.kill("SIGKILL"), 14000);
+  const limit = setTimeout(() => service?.kill("SIGKILL"), 30000);
   try {
     assert.equal((await closed)[0], 0);
   } finally {
@@ -174,6 +186,66 @@ function helper(command, input) {
       timeout: 60000,
     }),
   );
+}
+const launchApp = (env) => {
+  application = spawn(installed.program, [], {
+    cwd: root,
+    env,
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  exited = once(application, "exit");
+};
+const portIsFree = async () => {
+  const ready = () =>
+    fetch(origin + "/ready", { signal: AbortSignal.timeout(2000) });
+  for (let n = 0; n < 200; n++) {
+    if (!(await ready().catch(() => null))) break;
+    await delay(100);
+  }
+  await assert.rejects(ready());
+};
+// Start the app as its user does, without the variables of a test. It keeps its
+// documents in the folder that it has for each user.
+async function keepsDocuments(home) {
+  const ask = async (query) => {
+    const response = await fetch(origin + "/graphql/r", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    const { data, errors } = await response.json();
+    assert(!errors, JSON.stringify(errors));
+    return data;
+  };
+  launchApp(plainEnvironment(home));
+  await waitFor("/ready", "installed app", exited);
+  const { createEmptyDocument } = await ask(
+    'mutation{createEmptyDocument(documentType:"powerhouse/workflow"){id}}',
+  );
+  const id = JSON.stringify(createEmptyDocument.id);
+  await ask(
+    `mutation{renameDocument(documentIdOrSlug:${id},name:"Travel log"){id}}`,
+  );
+  const stored = () =>
+    ask(
+      `{document(idOrSlug:${id}){document{id name state revisionsList{scope revision}}}` +
+        `documentOperations(filter:{documentIdOrSlug:${id}}){items{id hash action{type context{signer{app{key} signatures}}}}}}`,
+    );
+  const before = await stored();
+  assert.equal(before.document.document.name, "Travel log");
+  const rename = before.documentOperations.items.find(
+    ({ action }) => action.type === "SET_NAME",
+  );
+  assert.match(rename.action.context.signer.app.key, /^did:key:/);
+  assert(rename.action.context.signer.signatures.length > 0);
+  await stopApp();
+  await portIsFree();
+  launchApp(plainEnvironment(home));
+  await waitFor("/ready", "restarted app", exited);
+  assert.deepEqual(await stored(), before);
+  await stopApp();
+  await portIsFree();
+  console.log("PASS a signed document of the user after a restart of the app");
 }
 async function signIn(page) {
   await page.exposeFunction("desktopCommand", async (name, args) => {
@@ -252,7 +324,7 @@ async function denied() {
   const wrong = supervisor("0x" + "11".repeat(20));
   let error = "";
   wrong.stderr.on("data", (chunk) => (error += chunk));
-  const timer = setTimeout(() => wrong.stdin.end(), 8000);
+  const timer = setTimeout(() => wrong.stdin.end(), 60000);
   try {
     const [exit] = await once(wrong, "exit");
     assert.notEqual(exit, 0);
@@ -326,12 +398,7 @@ try {
     "The desktop test needs an unused port",
   );
   if (!shell.signIn) await replacesEarlierApp();
-  application = spawn(join(binaries, shell.binary), [], {
-    cwd: root,
-    env,
-    stdio: ["ignore", "ignore", "inherit"],
-  });
-  exited = once(application, "exit");
+  launchApp(env);
   const response = await waitFor(
     shell.signIn ? "/sign-in.html" : "/ready",
     "installed shell",
@@ -347,22 +414,16 @@ try {
     loopbackOnly: true,
   });
   const page = await browser.newPage();
-  page.setDefaultTimeout(40000);
+  page.setDefaultTimeout(180000);
   page.on("pageerror", (error) => console.error(error.message.slice(0, 180)));
   if (!shell.signIn) {
     await enter(page);
     await stopApp();
-    for (let n = 0; n < 80; n++) {
-      const live = await fetch(origin + "/ready", {
-        signal: AbortSignal.timeout(2000),
-      }).catch(() => null);
-      if (!live) break;
-      await delay(100);
-    }
-    await assert.rejects(fetch(origin + "/ready"));
+    await portIsFree();
     console.log(
       "PASS original supervisor launched the installed Rust service and closed the listener on exit",
     );
+    if (installed.home) await keepsDocuments(installed.home);
   } else {
     await signIn(page);
     await stopApp();
@@ -422,5 +483,5 @@ try {
   await browser?.close();
   await stopApp();
   await stop();
-  rmSync(root, { force: true, recursive: true });
+  rmSync(root, { force: true, recursive: true, maxRetries: 20 });
 }

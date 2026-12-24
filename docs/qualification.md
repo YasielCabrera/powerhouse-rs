@@ -80,7 +80,7 @@ These differences are on purpose too:
 ### Platforms and limits of the tests
 
 - Node is required for Node-based packages, the optional Hypercore bridge and the reference tools. A React editor or browser app needs a web engine. Code relying on undocumented host objects, custom native modules or another runtime's build hooks needs an adapter. Use [approved exports](packages.md#mount-a-package-with-several-roles), lock dependencies and test the actual package. The Node host executes trusted code.
-- The main rehearsal platform is macOS on Apple Silicon. Every pull request also builds the workspace on Linux x64, macOS arm64 and Windows x64. It runs the `core` profile on Linux x64 and the Rust tests on Windows x64. Debian 12 arm64 under X11 was exercised for the native workspace, React editor and staged Debian installs. Windows installer execution, public signing, notarization, live cloud credentials, operating-system auto-update and long-duration production load remain separate release checks. WebKit in Playwright and the macOS OS webview are distinct targets.
+- The main rehearsal platform is macOS on Apple Silicon. Every pull request also builds the workspace on Linux x64, macOS arm64 and Windows x64. It runs the `core` profile on Linux x64 and the Rust tests on Windows x64. The [installers workflow](#installers) installs and uses the apps on Windows x64, Linux x64 and an Intel Mac each night. Debian 12 arm64 under X11 was exercised for the native workspace, React editor and staged Debian installs. Public signing, notarization, live cloud credentials, operating-system auto-update and long-duration production load remain separate release checks. WebKit in Playwright and the macOS OS webview are distinct targets.
 - All shipped examples use development data. The security cases exercise expected authorization decisions. They do not constitute an independent security assessment, compliance certification or proof of erasure from downstream backups.
 
 ## Reproduce the checks
@@ -149,6 +149,41 @@ The query for one day also needs the balance of everything before that day. It r
 
 The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, `npm run docs`, the [license and source check of the dependencies](../CONTRIBUTING.md#check-the-dependencies), the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects` and `desktop` on Linux x64, and `core` on macOS arm64. After `projects` it builds and starts the [image of a generated project](../scripts/project-image.mjs). Another job checks the dependencies for known advisories. A job without a checkout of the SDK follows the [install guide](install.md) in a new container: [the script](../scripts/install.mjs) installs the programs from Git, creates a project and runs its tests. It also builds the [container image](deployment.md) for amd64 and arm64 and runs [its check](../scripts/container.mjs) and [two servers behind the TypeScript balancer](../interop/balancer.mjs). A [separate workflow](../.github/workflows/container.yml) does the same for amd64 on a pull request that changes the image. The nightly workflow builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.
 
+### Installers
+
+The [installers workflow](../.github/workflows/installers.yml) builds real installers and runs [verify-bundles.mjs](../scripts/verify-bundles.mjs) and [verify-tauri.mjs](../scripts/verify-tauri.mjs) with them on new runners each night. A maintainer can also start it with `gh workflow run installers.yml --ref <branch>`. For each installer a script does the following:
+
+1. It builds the installer and installs it without questions.
+2. It starts the installed app with no Node on `PATH`, and creates a document. The operations have a signature.
+3. It restarts the app. The document has the same state, history and signing key.
+4. It removes the app with its own uninstaller. An AppImage and a Mac app have none, so the script deletes them. The program, its shortcuts and its [file associations](desktop.md#open-documents-from-the-file-manager) are gone. The documents of the user are still there.
+
+The apps are debug builds without a certificate. A run of the scripts on your own computer installs apps, also for all users, so they need `--install`. Use a disposable computer:
+
+```sh
+node scripts/verify-bundles.mjs --install --format nsis
+node scripts/verify-tauri.mjs --install --format nsis
+```
+
+On 2026-12-23 [all of these passed](https://github.com/YasielCabrera/powerhouse-rs/actions/runs/51486674490), each as an app without the Powerhouse shell and as one with `--tauri`:
+
+| System | Installers | Version of the runner |
+| --- | --- | --- |
+| Windows Server 2025 x64 | `nsis`, `wix` | `windows-2025-vs2026` 20261213.340.1 |
+| Ubuntu 26.04.1 x64, X11 with Xvfb | `deb`, `appimage` | `ubuntu-26.04` 20261214.36.1 |
+| macOS 26.7.3 on Intel | `app` | `macos-26` 20261215.0952.1 |
+
+The tools were cargo-packager 0.11.8, `@tauri-apps/cli` 2.13.1 and version 0.1.2 of the shell. Windows had the OpenGL of Mesa 26.3.2, because the runner has no graphics card. The Intel Mac also ran the update check.
+
+These parts were not run:
+
+- Clicks in the own window of an app from `--tauri`. The installed app starts with its service, and a test browser uses its pages.
+- An update that an installed app gets by itself on Windows or Linux. The script checks the signature of the archive and the feed there.
+- Linux with Wayland, a `pacman` package, and a `dmg`.
+- Installed apps on ARM with Windows or Linux.
+- An installer with a certificate from Apple or for Windows, and the warnings that a person sees without one.
+- Windows 10 or 11 on the computer of a person. There, another program can protect folders or the registry.
+
 ### Release rehearsals
 
 Run these separately from the workspace suite. The installer checks build dedicated Cargo profiles. Install cargo-packager first. The S3 check requires `uv` and uses [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html) on loopback. It verifies actual multipart transfers, direct staged upload, canonical object keys, download and backup restoration in separate buckets. It never contacts AWS.
@@ -161,7 +196,7 @@ npm run test:window:bundle
 npm run test:tauri
 ```
 
-The last two need macOS and `PH_TS_SOURCE`. The window check uses an app bundle, the TypeScript desktop export fixture and compiled browser assets from the full build. It starts the installed binary without access to Node on the shell path, reopens a document and verifies changed settings fail startup. The Tauri check builds [four installers](desktop.md#keep-the-powerhouse-shell), signs an update with a disposable key and serves it from an HTTPS feed on loopback. On 2026-12-23 the update check passed on macOS arm64 with debug and with release builds: version 0.1.2 of the shell, an interrupted download, and a document from before the update. No update from a hosted feed was tested, and none on Windows. [The checklist](desktop.md#release-an-update) has the steps. Use a new output directory for each manual package. Preserve `release.json` alongside the installation.
+The last two need `PH_TS_SOURCE`, and these commands are for macOS. [Installers](#installers) has the ones for Windows and Linux. The window check uses an app bundle, the TypeScript desktop export fixture and compiled browser assets from the full build. It starts the installed binary without access to Node on the shell path, reopens a document and verifies changed settings fail startup. The Tauri check builds [four installers](desktop.md#keep-the-powerhouse-shell), signs an update with a disposable key and serves it from an HTTPS feed on loopback. On 2026-12-23 the update check passed on macOS arm64 with debug and with release builds: version 0.1.2 of the shell, an interrupted download, and a document from before the update. No update from a hosted feed was tested, and none on Windows. [The checklist](desktop.md#release-an-update) has the steps. Use a new output directory for each manual package. Preserve `release.json` alongside the installation.
 
 For repeatable local measurements, the [write/replay example](../crates/ph-switchboard/examples/measure.rs) checks the state and hash after reopening SQLite and catching up a second GraphQL peer. The [burst example](../crates/ph-reactor/examples/burst.rs) checks queued writes to one document and a set of independent documents, including reducer calls and replay.
 
