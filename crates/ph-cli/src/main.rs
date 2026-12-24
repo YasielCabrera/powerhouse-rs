@@ -601,6 +601,10 @@ fn print(value: &Value) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     let read = || Options::read(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let mut options = read();

@@ -51,6 +51,10 @@ uuid.workspace = true
 resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["ico","png"] }
 
+# The reason is in crates/ph-switchboard/Cargo.toml.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+mimalloc.workspace = true
+
 [[bin]]
 name = "ph-rs"
 path = "src/main.rs"

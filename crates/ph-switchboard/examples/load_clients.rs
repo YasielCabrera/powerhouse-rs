@@ -28,6 +28,11 @@ use std::{
 };
 use tokio::{task::JoinSet, time::MissedTickBehavior};
 
+// As in the server.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const TOKEN_SECONDS: u64 = 3600;
 /// The accepted edits that the end of the run looks for on the server.
 const KEPT_EDITS: usize = 20_000;

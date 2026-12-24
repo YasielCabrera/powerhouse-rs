@@ -53,6 +53,11 @@ regex = "1"
 [features]
 default = ["s3"]
 s3 = ["ph-attachments/s3"]
+# glibc keeps the memory of closed connections. After 14,000 clients, a server
+# with 60 MB of data had 760 MB of it, and with this allocator 280 MB.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 # It reads the settings types for docs/settings.md.
 syn = { version = "2", features = ["full"] }
