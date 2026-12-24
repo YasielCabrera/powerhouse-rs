@@ -14,7 +14,7 @@ use ph_sdk::DocumentKey;
 use ph_wire::Fault;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 pub(super) use sync_admin::SyncAdmin;

@@ -1,9 +1,15 @@
 use super::*;
+use crate::remotes::RemoteDrives;
 use ph_sync::Repair;
 use ph_wire::Fault;
 
-/// Lets an operator repair one document of a sync channel without a restart.
-pub(crate) struct SyncAdmin(pub(crate) Host);
+/// Lets an operator repair one document of a sync channel, or end a connection,
+/// without a restart.
+pub(crate) struct SyncAdmin {
+    pub host: Host,
+    /// Loaded after this graph. A desktop app has none.
+    pub remotes: Arc<OnceLock<Arc<RemoteDrives>>>,
+}
 #[async_trait]
 impl Subgraph for SyncAdmin {
     fn name(&self) -> &str {
@@ -15,7 +21,12 @@ impl Subgraph for SyncAdmin {
     async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value> {
         ensure!(ctx.is_operator()?, Fault::FORBIDDEN);
         let args = &request.arguments;
-        let sync = &self.0.sync;
+        if request.field == "syncDisconnectRemoteDrive" {
+            let remotes = self.remotes.get().context("no remote drives")?;
+            remotes.disconnect(text(args, "driveId")?).await?;
+            return Ok(json!(true));
+        }
+        let sync = &self.host.sync;
         let channels = sync.channels().await?;
         let channel = report::select(&channels, text(args, "remoteName")?)?;
         let repair = match request.field.as_str() {

@@ -16,4 +16,10 @@ type Mutation {
   Retries every waiting document of a channel and sends all documents again.
   """
   syncResetChannel(remoteName: String!): Boolean!
+  """
+  Ends the connection that the MCP tool addRemoteDrive made for this drive, also
+  after a restart. The drive and its documents stay on both servers. The tool can
+  connect the drive again.
+  """
+  syncDisconnectRemoteDrive(driveId: String!): Boolean!
 }
