@@ -1,6 +1,6 @@
 // A workflow piece in the shape Activepieces publishes. Each block exercises
 // one part of the context that the host provides.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 
 const text = (required = false, extra = {}) => ({
   type: "SHORT_TEXT",
@@ -203,11 +203,17 @@ const actions = {
     }),
     { classification: "READ" },
   ),
-  progress: block("progress", {}, async ({ output }) => {
-    await output.update({ percent: 40 });
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    return { percent: 100 };
-  }),
+  // Ends when the test creates the file.
+  progress: block(
+    "progress",
+    { file: text(true) },
+    async ({ output, propsValue: { file } }) => {
+      await output.update({ percent: 40 });
+      while (!existsSync(file))
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      return { percent: 100 };
+    },
+  ),
 };
 
 const trigger = (name, type, props, hooks) => ({
