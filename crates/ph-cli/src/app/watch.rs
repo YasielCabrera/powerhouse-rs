@@ -158,9 +158,7 @@ impl Launch {
         let mut start = |copy: &Copy| {
             let mut command = self.command(&copy.binary, &args);
             command.envs(port.iter().map(|port| ("PORT", port)));
-            let child = command.spawn().context("start the app")?;
-            guard.watch(&child)?;
-            anyhow::Ok(child)
+            guard.spawn(command).context("start the app")
         };
         let mut current = build().await?;
         current.clean(&self.name);

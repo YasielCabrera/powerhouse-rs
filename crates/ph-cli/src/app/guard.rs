@@ -12,6 +12,7 @@ use std::{
     process::{ChildStdin, Command, Stdio},
     time::{Duration, Instant},
 };
+use tokio::process::Child;
 
 pub struct Guard(ChildStdin);
 impl Guard {
@@ -40,11 +41,36 @@ impl Guard {
         let mut child = command.spawn().context("start the guard of the app")?;
         Ok(Self(child.stdin.take().context("missing input")?))
     }
-    /// Look after this app, and no longer after the one before it.
-    pub fn watch(&mut self, app: &tokio::process::Child) -> Result<()> {
+    /// Start an app and look after it, and no longer after the one before it.
+    pub fn spawn(&mut self, mut command: tokio::process::Command) -> Result<Child> {
+        #[cfg(unix)]
+        self.tell_from_app(&mut command)?;
+        let app = command.spawn()?;
+        // Windows has no step between the two, so a very short time without a
+        // guard remains there.
+        #[cfg(windows)]
         if let Some(pid) = app.id() {
             writeln!(self.0, "{pid}").context("the guard of the app ended")?;
         }
+        Ok(app)
+    }
+    /// Let the new process tell its own PID before the program starts, because
+    /// `ph-rs run` can be killed before it knows that PID.
+    #[cfg(unix)]
+    fn tell_from_app(&self, command: &mut tokio::process::Command) -> Result<()> {
+        let input = std::os::fd::AsFd::as_fd(&self.0).try_clone_to_owned()?;
+        let input = std::fs::File::from(input);
+        let tell = move || {
+            // The longest PID and the end of the line.
+            let mut line = [0; 11];
+            let mut rest = &mut line[..];
+            writeln!(rest, "{}", std::process::id())?;
+            let free = rest.len();
+            (&input).write_all(&line[..line.len() - free])
+        };
+        // SAFETY: between fork and exec, `tell` only calls getpid and write, and
+        // writes digits to the stack. It allocates nothing and takes no lock.
+        unsafe { command.pre_exec(tell) };
         Ok(())
     }
 }
