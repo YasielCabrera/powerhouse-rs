@@ -398,7 +398,8 @@ async fn route(
                 (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
             }
             _ => {
-                if !error.is::<ph_api::Consequence>() {
+                let lost = ph_api::store_unavailable(&error).is_some();
+                if !lost && !error.is::<ph_api::Consequence>() {
                     let package = endpoint.node.package().unwrap_or_default();
                     tracing::warn!("an HTTP route of {package} failed: {error:#}");
                     let failure = Failure::Route { package };

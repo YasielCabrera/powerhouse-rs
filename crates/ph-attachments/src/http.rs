@@ -214,6 +214,9 @@ impl IntoResponse for Failure {
                 403,
                 json!({"error":Fault::of(&self.0).and_then(Fault::detail)}),
             ),
+            None if ph_api::store_unavailable(&self.0).is_some() => {
+                (503, json!({"error":"The store is not available"}))
+            }
             None => (500, json!({"error":"Internal error"})),
         };
         (

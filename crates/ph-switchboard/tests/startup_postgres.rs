@@ -280,3 +280,112 @@ async fn a_second_server_takes_over_the_workflow_documents() -> Result<()> {
     child.kill().await?;
     Ok(())
 }
+
+/// A server that cannot reach the database loses its lease, and the next one
+/// can change the permissions. The first one must not answer with the
+/// permissions from before, also not in the moment when it reaches the
+/// database again. It then finds the other server and stops.
+#[tokio::test]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn a_revoked_grant_ends_on_a_server_that_lost_its_store() -> Result<()> {
+    let pg = Cluster::start();
+    // Only the first server uses this role, so the test can lock it out.
+    let mut own = reqwest::Url::parse(&pg.url())?;
+    let password = own.password().unwrap_or("unused").to_owned();
+    pg.sql(
+        "postgres",
+        &format!("CREATE ROLE first_server SUPERUSER LOGIN PASSWORD '{password}'"),
+    );
+    own.set_username("first_server").ok().context("role")?;
+    let (first, second) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut config = Config::default();
+    config.node.data_dir = first.path().join("data");
+    let (key, claims) = config.node.identity()?;
+    config.node.credentials()?.grant(&claims, None)?;
+    let now = std::time::UNIX_EPOCH.elapsed()?.as_secs() as i64;
+    let admin = Caller(key.bearer(&claims.address, "eip155", 1, now, 3600, None)?);
+    let key = ph_identity::AppKey::generate();
+    let reader = "0x00000000000000000000000000000000000000b2";
+    let account = ph_identity::Claims {
+        address: reader.into(),
+        app_key: key.did().into(),
+        ..claims.clone()
+    };
+    config.node.credentials()?.grant(&account, None)?;
+    let token = key.bearer(reader, "eip155", 1, now, 3600, None)?;
+    std::fs::create_dir(second.path().join("data"))?;
+    for name in ["app-key.der", "credentials.json"] {
+        let from = config.node.data_dir.join(name);
+        std::fs::copy(from, second.path().join("data").join(name))?;
+    }
+    let settings = json!({"node":{"leaseMs":5000},"server":{"leaseWaitMs":60000},
+        "authorization":{"policy":"DOCUMENT_PERMISSIONS","protectedByDefault":true,
+            "admins":[claims.address]}});
+    for folder in [&first, &second] {
+        std::fs::write(folder.path().join("settings.json"), settings.to_string())?;
+    }
+
+    let (mut child, url) = serve(first.path(), own.as_str()).await?;
+    let made = admin.ask(&url, CREATE, json!({})).await?;
+    let id = made["createEmptyDocument"]["id"].as_str().context("id")?;
+    let (id, user) = (id.to_owned(), json!({"id":id,"user":reader}));
+    let grant = "mutation($id:String!,$user:String!){grantDocumentPermission(documentId:$id,userAddress:$user,permission:READ){permission}}";
+    admin.ask(&url, grant, user.clone()).await?;
+    let client = reqwest::Client::new();
+    let read = async |url: &str| -> Result<(u16, Value)> {
+        let query = "query($id:String!){document(identifier:$id){document{id}}}";
+        let request = client.post(format!("{url}/graphql"));
+        let request = request.header("authorization", &token);
+        let request = request.json(&json!({"query":query,"variables":{"id":id}}));
+        let response = timeout(Duration::from_secs(60), request.send()).await??;
+        Ok((response.status().as_u16(), response.json().await?))
+    };
+    let allowed = |body: &Value| body["data"]["document"]["document"]["id"] == id.as_str();
+    let (_, body) = read(&url).await?;
+    ensure!(allowed(&body), "{body}");
+
+    let database = pg.url();
+    let (next, locked) = tokio::join!(serve(second.path(), &database), async {
+        sleep(Duration::from_secs(1)).await;
+        pg.sql("postgres", "ALTER ROLE first_server NOLOGIN");
+        pg.sql(
+            "postgres",
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='first_server'",
+        );
+        Instant::now()
+    });
+    let (mut other, second_url) = next?;
+    ensure!(locked.elapsed() < Duration::from_secs(30));
+    let (_, body) = read(&second_url).await?;
+    ensure!(allowed(&body), "{body}");
+    let revoke = "mutation($id:String!,$user:String!){revokeDocumentPermission(documentId:$id,userAddress:$user)}";
+    admin.ask(&second_url, revoke, user).await?;
+    let (_, body) = read(&second_url).await?;
+    ensure!(!allowed(&body), "{body}");
+
+    // A sync client tries again after this answer.
+    let (status, body) = read(&url).await?;
+    assert_eq!(status, 503, "{body}");
+    let code = &body["errors"][0]["extensions"]["code"];
+    assert_eq!(code, "STORE_UNAVAILABLE", "{body}");
+    let link = client.get(format!("{url}/d/{id}"));
+    let link = link.header("authorization", &token);
+    assert_eq!(link.send().await?.status(), 503);
+    pg.sql("postgres", "ALTER ROLE first_server LOGIN");
+    let returned = Instant::now();
+    let mut answers = 0;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Ok((_, body)) = read(&url).await {
+            answers += 1;
+            ensure!(!allowed(&body), "after {:?}: {body}", returned.elapsed());
+        }
+        ensure!(returned.elapsed() < Duration::from_secs(60), "still runs");
+    };
+    println!("{answers} answers, stopped after {:?}", returned.elapsed());
+    assert!(!status.success());
+    other.kill().await?;
+    Ok(())
+}
