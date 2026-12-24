@@ -59,6 +59,22 @@ export async function author({
   const textbox = (name) => page.getByRole("textbox", { name });
   const find = (name) => page.getByText(name, { exact: true }).first();
   const link = (name) => page.getByRole("link", { name, exact: true }).first();
+  // Over WebDriver BiDi, which drives a released Firefox, React does not see
+  // `fill` in some fields. Keys work in every browser.
+  const type = async (field, text) => {
+    await field.press("ControlOrMeta+A");
+    await field.pressSequentially(text);
+  };
+  // The page selects the name 100 ms after the field appears. A person is not
+  // faster, but the test can be.
+  const rename = async (field, text) => {
+    await field.waitFor();
+    await page.waitForFunction(() => {
+      const { selectionStart, selectionEnd, value } = document.activeElement;
+      return selectionStart === 0 && value && selectionEnd === value.length;
+    });
+    await type(field, text);
+  };
   const menu = async (name, action) => {
     const node = link(name + " lab/sprint");
     await node.hover();
@@ -90,25 +106,25 @@ export async function author({
       "PASS Connect called the package tool using its original Zod schema",
     );
   }
-  await textbox("Drive name").fill("Research");
+  await type(textbox("Drive name"), "Research");
   await button("Create new drive").click();
   await link("Research").waitFor();
   await button("Add new").click();
-  await textbox("New Folder").fill("Expedition");
+  await rename(textbox("New Folder"), "Expedition");
   await textbox("New Folder").press("Enter");
   await link("Expedition").waitFor();
   await button("Create New Document").click();
-  await textbox("Document name").fill("Seasonal field notes");
+  await type(textbox("Document name"), "Seasonal field notes");
   await find("Select document type…").click();
   await find("Sprint").click();
   await button("Create").click();
-  await textbox("New task").fill("Record first sample");
+  await type(textbox("New task"), "Record first sample");
   await button("Add task").click();
   await find("Record first sample").waitFor();
   await link("Research").click();
   await find("Expedition").click();
   await menu("Seasonal field notes", "Rename");
-  await page.getByRole("textbox").fill("Rainfall log");
+  await rename(page.getByRole("textbox"), "Rainfall log");
   await page.getByRole("textbox").press("Enter");
   const original = await link("Rainfall log lab/sprint").getAttribute("href");
   await menu("Rainfall log", "Duplicate");
@@ -158,7 +174,7 @@ export async function author({
   await find("1 of 1 complete").waitFor();
   await link("Research").click();
   await button("Create New Document").click();
-  await textbox("Document name").fill("Offline samples");
+  await type(textbox("Document name"), "Offline samples");
   await find("Select document type…").click();
   await find("Files").click();
   await button("Create").click();

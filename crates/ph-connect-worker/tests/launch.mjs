@@ -27,6 +27,13 @@ export async function launch(
     executablePath: installed,
     headless: true,
   };
+  // Playwright brings a Firefox of its own. A released one has no support for
+  // that protocol, so Playwright drives it over WebDriver BiDi.
+  if (name === "firefox" && process.env.FIREFOX_PATH)
+    Object.assign(options, {
+      executablePath: process.env.FIREFOX_PATH,
+      channel: "moz-firefox",
+    });
   // Page routes alone do not intercept the service worker's requests.
   // Reject external connections here, including ENS lookups for test wallets.
   const sink = loopbackOnly
