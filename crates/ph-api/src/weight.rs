@@ -17,7 +17,10 @@ use async_graphql_value::{Name, Value as Input};
 use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// Fields, fragments and spreads in one request after expansion.
@@ -243,9 +246,27 @@ fn quoted(text: &[u8], quote: &[u8]) -> usize {
 
 /// Parsing and validation never wait, so a slow document would hold a runtime
 /// thread. Hand the other tasks of that thread over first.
+///
+/// Each hand-over needs one more thread, and the runtime keeps it for as long as
+/// there is work. So a burst of requests must not start a thread for each of
+/// them. More of them than processors would not end earlier either.
 pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
-    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+    static AWAY: AtomicUsize = AtomicUsize::new(0);
+    struct Away;
+    impl Drop for Away {
+        fn drop(&mut self) {
+            AWAY.fetch_sub(1, SeqCst);
+        }
+    }
+    let Ok(runtime) = Handle::try_current() else {
+        return work();
+    };
+    let before = AWAY.fetch_add(1, SeqCst);
+    let _away = Away;
+    if runtime.runtime_flavor() == RuntimeFlavor::MultiThread
+        && before < runtime.metrics().num_workers()
+    {
         tokio::task::block_in_place(work)
     } else {
         work()
@@ -608,4 +629,30 @@ fn shallow(depth: usize, pos: Pos) -> ServerResult<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_burst_of_requests_does_not_start_a_thread_for_each() {
+        let threads = Arc::new(AtomicUsize::new(0));
+        let started = threads.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .on_thread_start(move || {
+                started.fetch_add(1, SeqCst);
+            })
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let work = || aside(|| std::thread::sleep(Duration::from_millis(5)));
+            let all = (0..100).map(|_| tokio::spawn(async move { work() }));
+            futures::future::try_join_all(all).await.unwrap();
+        });
+        // Two workers and one more for each, or a few while they change places.
+        assert!(threads.load(SeqCst) < 20, "{threads:?}");
+    }
 }
