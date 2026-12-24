@@ -332,7 +332,17 @@ An app keeps its documents and keys in another folder, one for each user:
 
 Two apps with the same product name use the same folder on Windows and have the same package name on Debian, so the second one replaces the first one. Give each app its own product name and identifier.
 
-Without `--tauri`, an app of `ph-rs run HOST build` has a program with the name of its identifier, in lower case and with `-` for each dot: `org.example.Notes` has `org-example-notes`. The program, its folder in `/usr/lib` and its menu entry have this name, so several apps can be on one computer. An app of `ph-rs bundle PROJECT` keeps the `binary` of its `Cargo.toml`. Give each project its own `binary` before you install two of them, because Debian refuses a second package with the same program, and `wix` replaces the first app.
+Without `--tauri`, an app of `ph-rs run HOST build` has a program with the name of its identifier, in lower case and with `-` for each dot: `org.example.Notes` has `org-example-notes`. The program, its folder in `/usr/lib` and its menu entry have this name, so several apps can be on one computer. An app of `ph-rs bundle PROJECT` has the `binary` of its `Cargo.toml`. In a new project of `ph-rs init` this is `<project>-desktop`, or `<project>` with `--template tracker`.
+
+#### Give an existing project its own program name
+
+A project of an earlier `ph-rs init` has the program `desktop`. It works as before, but Debian refuses a second package with the same program, and with `wix` the second app replaces the first one. Before you install two such apps on one computer, change one of them:
+
+1. In `Cargo.toml`, set `binary` in `[package.metadata.powerhouse.desktop]` to a name of its own, such as `team-notes-desktop`.
+2. Set `name` of the `[[bin]]` with the path `src/bin/desktop.rs` to the same name. Do not move the file.
+3. Run `ph-rs run desktop`. The command stays the same. If a script calls Cargo with `--bin desktop`, change that name too.
+
+Do not change `identifier`, because it names the folder with the documents. If the app is installed already with `nsis` or `wix`, remove it before you install the version with the new name. The documents stay. A `deb` or `pacman` package with the same product name replaces the earlier one.
 
 #### Upgrade an app that has the program `ph-window`
 

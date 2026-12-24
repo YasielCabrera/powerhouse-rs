@@ -276,6 +276,14 @@ mod tests {
         for &(path, _) in COMMON.iter().chain(TEMPLATES) {
             assert!(!fs::read_to_string(output.join(path))?.contains("@PROJECT@"));
         }
+        // The program in an installer has a name of its own.
+        let text = fs::read_to_string(output.join("Cargo.toml"))?;
+        let cargo: toml_edit::DocumentMut = text.parse()?;
+        let desktop = &cargo["package"]["metadata"]["powerhouse"]["desktop"];
+        assert_eq!(desktop["binary"].as_str(), Some("team-notes-desktop"));
+        let programs = cargo["bin"].as_array_of_tables().unwrap();
+        let mut names = programs.iter().filter_map(|bin| bin["name"].as_str());
+        assert!(names.any(|name| name == "team-notes-desktop"));
         let app = dir.path().join("team-tracker");
         let response = create(&app, sdk, Template::Tracker)?;
         assert_eq!(response["model"], "team-tracker/project-board");
