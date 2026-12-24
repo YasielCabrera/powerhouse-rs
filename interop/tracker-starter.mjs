@@ -103,7 +103,8 @@ try {
   closed = once(proc, "exit");
   const lines = createInterface({ input: proc.stdout });
   const [cmd] = await Promise.race([
-    once(lines, "line", { signal: AbortSignal.timeout(16000) }),
+    // Cargo first waits for other builds.
+    once(lines, "line", { signal: AbortSignal.timeout(300000) }),
     closed.then(() => {
       throw new Error("Generated service did not start");
     }),
@@ -157,6 +158,10 @@ try {
   const stop = ["stop", "switchboard", "--project", project];
   execFileSync(exe("ph-rs"), stop, { stdio: "ignore" });
   assert.deepEqual(await closed, [0, null]);
+} catch (error) {
+  // An error of the cleanup would hide this one.
+  console.error(error);
+  throw error;
 } finally {
   if (proc?.pid && proc.exitCode === null) {
     spawnSync(exe("ph-rs"), ["stop", "switchboard", "--project", project]);

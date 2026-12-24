@@ -395,7 +395,8 @@ try {
   const refused = spawnSync(exe("ph-rs"), ["run", ...app], {
     encoding: "utf8",
     env: { ...env, PORT: "0" },
-    timeout: 12000,
+    // Cargo first waits for other builds.
+    timeout: 300000,
   });
   assert(refused.status > 0, "the generated server ignored its .env");
   assert.match(refused.stderr, /ADMINS/);
@@ -406,6 +407,10 @@ try {
   console.log(
     "PASS generated app · native Switchboard · custom and generated GraphQL · TypeScript consumer of Rust Wasm",
   );
+} catch (error) {
+  // An error of the cleanup would hide this one.
+  console.error(error);
+  throw error;
 } finally {
   if (server?.pid && server.exitCode === null) {
     spawnSync(exe("ph-rs"), ["stop", ...app], { stdio: "inherit" });

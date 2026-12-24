@@ -33,14 +33,17 @@ async function until(check: () => unknown, label: string, ms = 20_000) {
     await delay(50);
   }
 }
-async function freePort() {
+async function freePort(): Promise<number> {
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
   const address = socket.address();
   assert(address && typeof address === "object");
   socket.close();
   await once(socket, "close");
-  return address.port;
+  // Windows can give a port that `fetch` never connects to, such as 6000.
+  const url = `http://127.0.0.1:${address.port}`;
+  const refused = await fetch(url).catch((error) => error.cause?.message);
+  return refused === "bad port" ? freePort() : address.port;
 }
 function track<T extends { close: () => Promise<void> }>(peer: T): T {
   const close = peer.close;
