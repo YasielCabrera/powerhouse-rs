@@ -32,10 +32,10 @@ object_store = "0.14.3"
 hmac = "0.12"
 percent-encoding = "2"
 url = "2"
+ph-identity = {path="../ph-identity"}
 [features]
 s3 = ["object_store/aws"]
 [dev-dependencies]
-ph-identity = {path="../ph-identity"}
 tempfile.workspace = true
 ph-examples = {path="../ph-examples"}
 tokio = { workspace = true, features = ["test-util"] }

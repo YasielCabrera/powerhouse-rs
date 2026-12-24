@@ -57,7 +57,7 @@ pub fn save(file: &Path, registry: &Url, token: &str) -> Result<()> {
     let folder = file.parent().context("missing folder")?;
     std::fs::create_dir_all(folder)?;
     // A temporary file has the right permissions from the start.
-    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
+    let mut temporary = ph_identity::private::temporary_in(folder)?;
     temporary.write_all(next.as_bytes())?;
     temporary.as_file().sync_all()?;
     temporary.persist(file)?;
@@ -208,6 +208,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&file)?.permissions().mode() & 0o077, 0);
         }
+        assert_eq!(ph_identity::private::exposed(&file, "the token"), None);
         Ok(())
     }
 

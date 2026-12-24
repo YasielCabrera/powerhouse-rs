@@ -1058,7 +1058,7 @@ async fn run(
         },
         Command::Document(Document::Export { id, path }) => {
             let data = c.export(&key(&id)).await?.encode()?;
-            backup::write(&path, &data)?;
+            backup::write_private(&path, &data)?;
             json!({"path":path,"bytes":data.len()})
         }
         Command::Document(Document::Import { path }) => {

@@ -24,8 +24,8 @@ pub use management::{
 };
 pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachments::{self as attachments, TransferMode};
-use ph_identity::IssuedCredentials;
 pub use ph_identity::{AppKey, Claims, Credentials};
+use ph_identity::{IssuedCredentials, private};
 pub use ph_packages::{ModelLimits, PackageLimits};
 pub use ph_reactor::keyframes::Settings as KeyframeSettings;
 pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
@@ -290,20 +290,18 @@ impl Config {
     pub fn directory(&self) -> Result<()> {
         self.refuse_foreign_folder()?;
         if !self.memory && !self.data_dir.exists() {
-            let mut dir = std::fs::DirBuilder::new();
-            dir.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                dir.mode(0o700);
-            }
-            dir.create(&self.data_dir)?;
+            private::create_folder(&self.data_dir)?;
             match std::fs::File::create_new(self.data_dir.join(".gitignore")) {
                 Ok(mut file) => file.write_all(b"*\n")?,
                 // Another process created the directory at the same time.
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
+        }
+        // The folder of a volume or of a user can belong to somebody else, so
+        // its permissions stay.
+        if cfg!(windows) && !self.memory {
+            private::warn_exposed(&self.data_dir, "the documents");
         }
         Ok(())
     }

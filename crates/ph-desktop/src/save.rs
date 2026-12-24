@@ -4,6 +4,7 @@
 //! in place. A failure leaves the earlier file and no part of the new one.
 use anyhow::{Context, Result, ensure};
 use futures::{Stream, TryStreamExt};
+use ph_identity::private;
 use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
@@ -39,10 +40,12 @@ impl Replacement {
             // The process mask still applies.
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        let temp = builder
-            .tempfile_in(folder)
-            .with_context(|| format!("cannot write to {}", folder.display()))?
-            .into_temp_path();
+        let temp = match access {
+            Access::Private => private::temporary(&builder, folder),
+            Access::Usual => builder.tempfile_in(folder),
+        }
+        .with_context(|| format!("cannot write to {}", folder.display()))?
+        .into_temp_path();
         Ok(Self {
             temp,
             target,
@@ -136,6 +139,25 @@ mod tests {
                 .is_err()
         );
         assert!(folder.is_dir());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_private_file_is_private_in_a_shared_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shared = std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX"])
+            .output()?;
+        assert!(shared.status.success(), "{shared:?}");
+        let path = dir.path().join("Notes.sprint.phd");
+        let open = || private::exposed(&path, "it").is_some();
+        super::stream(&path, Access::Usual, stream::iter([Ok("new")])).await?;
+        assert!(open());
+        super::stream(&path, Access::Private, stream::iter([Ok("secret")])).await?;
+        assert!(!open());
+        assert_eq!(std::fs::read_to_string(&path)?, "secret");
         Ok(())
     }
 

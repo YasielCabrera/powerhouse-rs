@@ -4,6 +4,7 @@
 //! tokens, keys or document content. Output of package code never reaches it.
 //! An error of a part that can quote a document loses its details.
 use chrono::{SecondsFormat, Utc};
+use ph_identity::private;
 use std::{
     fmt::{self, Write as _},
     fs::{self, File},
@@ -39,15 +40,8 @@ fn name(number: usize) -> String {
 impl Output {
     fn open(profile: &Path) -> std::io::Result<Self> {
         let folder = profile.join("logs");
-        fs::create_dir_all(&folder)?;
-        let mut options = File::options();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(folder.join(name(0)))?;
+        private::create_folder(&folder)?;
+        let file = private::append(&folder.join(name(0)))?;
         let size = file.metadata()?.len();
         Ok(Self { folder, file, size })
     }

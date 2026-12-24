@@ -146,7 +146,7 @@ fn private_files_refuse_unsafe_modes_and_links() {
 
 #[cfg(windows)]
 #[test]
-fn private_files_admit_only_the_current_user() {
+fn private_files_admit_only_the_current_user_and_administrators() {
     let icacls = |path: &std::path::Path, args: &[&str]| {
         let run = std::process::Command::new("icacls")
             .arg(path)
@@ -166,8 +166,9 @@ fn private_files_admit_only_the_current_user() {
     let only_user = |path: &std::path::Path| {
         let list = icacls(path, &[]).to_lowercase();
         let entries: Vec<_> = list.matches(":(").collect();
-        assert_eq!(entries.len(), 1, "{list}");
+        assert_eq!(entries.len(), 3, "{list}");
         assert!(list.contains(&format!("{user}:(f)")), "{list}");
+        assert!(ph_identity::private::exposed(path, "it").is_none());
     };
     only_user(&path);
     only_user(&dir.path().join("app.p8.lock"));

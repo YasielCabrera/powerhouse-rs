@@ -2,7 +2,7 @@
 
 Start with a private profile on one machine. A Switchboard owns a Reactor, its signing key and its writer lease. A desktop app owns a second profile. They communicate over the Reactor GraphQL protocol. Running both processes against one data directory will fail the writer check.
 
-A data directory holds the signing key. When the runtime creates one, it adds a `.gitignore` file, so that Git ignores everything in it. It never changes an existing directory. If a data directory of an older project is in a Git repository, add it to the `.gitignore` of that repository.
+A data directory holds the signing key. When the runtime creates one, it adds a `.gitignore` file, so that Git ignores everything in it. It never changes an existing directory. Only your account can open a new one, and on Windows also `SYSTEM` and `Administrators`. See [data folders on Windows](#data-folders-on-windows). If a data directory of an older project is in a Git repository, add it to the `.gitignore` of that repository.
 
 ## Serve the local example
 
@@ -400,7 +400,7 @@ A server always enforces signatures. The TypeScript setting `signatureVerificati
 
 ### Key files on Windows
 
-A server creates its keys and credentials, and the `.lock` file beside each of them, so that only the current user can open them. It does not start with a file that another account can open, except `SYSTEM` and `Administrators`. A file that an earlier version, a TypeScript host or a copy created has the access list of its folder. Outside your user folder, that list often includes other accounts. The error names the file. In PowerShell, remove the other accounts, and repeat the commands if the next start names another file:
+A server creates its keys and credentials, and the `.lock` file beside each of them, so that only the current user, `SYSTEM` and `Administrators` can open them. It does not start with a file that another account can open, except `SYSTEM` and `Administrators`. A file that an earlier version, a TypeScript host or a copy created has the access list of its folder. Outside your user folder, that list often includes other accounts. The error names the file. In PowerShell, remove the other accounts, and repeat the commands if the next start names another file:
 
 ```powershell
 icacls FILE /reset
@@ -408,6 +408,26 @@ icacls FILE /inheritance:r /grant:r "${env:USERNAME}:F"
 ```
 
 If other people used the computer, someone could already have read the key. Replace such a key.
+
+### Data folders on Windows
+
+What the server, the tools and the desktop apps create is private from its first moment: only the account that creates it, `SYSTEM` and `Administrators` can open it. This applies to:
+
+- the data directory with everything in it, a folder for attachments and a `--hypercore` folder
+- the snapshot of `ph-rs backup`, the temporary files of an import, and the file of `ph-rs document export`
+- the settings and tokens that the inspector keeps, and an `.npmrc` that `ph-rs` changes
+- the documents, the log and the browser profile of a desktop app, and a document that it saves
+
+A folder that you create yourself has the access list of the folder above it, and it keeps that list. If a group with every account can read such a folder, for example `Users`, the server logs a warning and starts. The warning names the command that makes the folder private, for example:
+
+```powershell
+icacls "D:\Data\team" /inheritance:r /remove:g "*S-1-5-32-545" /grant:r "OFFICE\ada:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+
+It gives access to the account that ran the server. Files with an access list of their own, such as the keys, keep it. A folder that you share with single accounts or with a group of your own gives no warning.
+
+- **A Windows service with an account of its own** opens what it created. Let the service create its data directory, and run commands such as `ph-rs doctor` with the same account. To give an existing data directory to another account, stop the server. As an administrator run `icacls FOLDER /setowner ACCOUNT /T`, the command above with the new account, and the two commands for [key files](#key-files-on-windows) with the new account.
+- **A drive without file permissions**, such as FAT, exFAT or some network drives, cannot protect a file. The server or tool logs one warning for the drive and continues, also with keys on such a drive. Use an NTFS drive for them.
 
 ### Change the access settings
 
@@ -521,7 +541,7 @@ A project that `ph-rs init` generates has its own server. It reads the same envi
 * `node.memory` is disposable. `node.hypercore` selects a private append-only Hypercore directory and requires Node. Historical blocks are retained, so erasure is disabled. Choose only one database. A server refuses the [store of a TypeScript server](#move-the-documents-of-a-typescript-server).
 * `node.packages` lists approved manifests. `node.catalog` contains packages that an administrator can install and remove in the running server. [`ph-rs package add`](packages.md#add-a-published-package-to-a-server) adds a published package to one of them. The server also reads both lists from `ph-packages/catalog.json` in its project folder, if that file exists. It reads the catalog again when an administrator calls `reloadPackages`. A server does not offer the `lab/*` example models. Use `node.examples` or `--examples` for a demo, or to open a store that already has example documents. Local `ph-rs` commands and the desktop app without `--services` include them, and `--no-examples` leaves them out. `node.systemModels` enables the code-first Reactor drive and group. `node.documentDrive` adds the drive model of [TypeScript clients](#drives-from-typescript). Install matching definitions on each peer before admitting writes.
 * `PH_USER_DATA_DIR`, `PH_SWITCHBOARD_HOST`, `PH_SWITCHBOARD_PORT` (or `PORT`) and `PH_SWITCHBOARD_PUBLIC_URL` select deployment settings. `PH_ALLOW_PUBLIC_OPEN=true` lets an `OPEN` server listen on a network address. The [deployment guide](deployment.md) runs the server in a container. Use a TLS-terminating ingress for shared deployments. Verify subscriptions through it. See [addresses, browsers and proxies](#addresses-browsers-and-proxies).
-* The service stores files under `node.dataDir/attachments` by default. On Linux and macOS the server creates this folder with access for its own user only. It leaves a folder that exists as it is, and logs a warning if every user of the machine can read it. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. An upload needs an account that can create or change a document. Under `ADMIN_ONLY` only administrators can upload, and others get status 403. TypeScript asks only for a verified account. Only typed attachment references grant access. Limit object size and link lifetime independently. The server removes the rest of an upload that broke off, for example because the server was killed, when nobody has written to it for longer than a reservation lasts.
+* The service stores files under `node.dataDir/attachments` by default. The server creates this folder with access for its own user only, and on Windows also for `SYSTEM` and `Administrators`. It leaves a folder that exists as it is, and logs a warning if every user of the machine can read it. Set `attachments.directory` for a dedicated volume or `attachments.bucket` for S3 using the [object store environment settings](https://docs.rs/object_store/0.14.3/object_store/aws/struct.AmazonS3Builder.html#method.from_env). For stable signed download links configure `server.publicUrl` and inject `PH_ATTACHMENT_URL_SIGNING_SECRET` with at least 32 characters. Loopback otherwise uses an ephemeral key. An upload needs an account that can create or change a document. Under `ADMIN_ONLY` only administrators can upload, and others get status 403. TypeScript asks only for a verified account. Only typed attachment references grant access. Limit object size and link lifetime independently. The server removes the rest of an upload that broke off, for example because the server was killed, when nobody has written to it for longer than a reservation lasts.
 * The operations console requires an administrator outside local open mode. [Metrics, traces and error reports](#metrics-traces-and-error-reports) can go to other services. Run `ph-rs --switchboard-config team.json doctor` **after stopping** the server to replay projections and inspect held work.
 
 ### Exported metrics
