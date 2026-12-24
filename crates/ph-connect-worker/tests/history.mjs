@@ -2,9 +2,12 @@
 // earlier release, with one value for each file, opens and changes to parts,
 // also when the page closes in the middle.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { launch } from "./launch.mjs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { browserName, launch } from "./launch.mjs";
 import { serveFixtures } from "./fixtures.mjs";
 import {
   asEarlierRelease,
@@ -16,16 +19,18 @@ const MIB = 1024 * 1024;
 const server = createServer(serveFixtures);
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
-const browser = await launch();
+// A private window of Chromium has much less space than a profile on the disk.
+const profile = mkdtempSync(join(tmpdir(), "ph-history-"));
+const context = await launch(browserName, profile);
+const [blank] = context.pages();
 const limit = setTimeout(() => {
   console.error("The history test did not finish in time");
   process.exit(1);
 }, 480000);
 try {
-  const context = await browser.newContext();
   const visit = async () => {
     // The worker ends with its last tab.
-    for (const page of context.pages()) await page.close();
+    for (const page of context.pages()) if (page !== blank) await page.close();
     const page = await context.newPage();
     await page.goto("http://127.0.0.1:" + server.address().port);
     await page.waitForFunction(() => typeof boot === "function");
@@ -209,7 +214,8 @@ try {
   );
 } finally {
   clearTimeout(limit);
-  await browser.close();
+  await context.close();
+  rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   server.closeAllConnections();
   server.close();
 }

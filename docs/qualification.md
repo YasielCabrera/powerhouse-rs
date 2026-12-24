@@ -119,7 +119,7 @@ node node_modules/playwright-core/cli.js install chromium firefox webkit
 npm run verify -- all --keep-going
 ```
 
-`WASM_BINDGEN` can point to a matching binary. `CHROME_PATH` selects an installed Chromium executable. `PH_BROWSER=firefox` selects one engine in the browser-only profile. The full run selects all three. Check [the pinned CLI lookup](../crates/ph-connect-worker/js/bindgen.mjs) after a dependency update.
+`WASM_BINDGEN` can point to a matching binary. `CHROME_PATH` selects an installed Chromium executable, and `FIREFOX_PATH` a released Firefox. `PH_BROWSER=firefox` selects one engine in the browser-only profile. The full run selects all three. Check [the pinned CLI lookup](../crates/ph-connect-worker/js/bindgen.mjs) after a dependency update.
 
 ### Growth with the size of a server
 
@@ -262,6 +262,44 @@ All ran with `ph-rs` 0.1.0 on macOS arm64. `@powerhousedao/renown-package` 1.14.
 | `registry.mjs` | None. It uses the internet. |
 
 [The stand-ins](../interop/live/stand-ins.mjs) check these scripts in the `interop` profile. The one for S3 needs Docker: `node interop/live/stand-ins.mjs --s3`.
+
+### Checks with released browsers
+
+The browser tests use the engines that Playwright brings, and on a computer with Chrome that one. These runs used the browsers that people install, without a window and with an empty profile:
+
+| Browser | Date | Create and edit | Edit offline, reload and restart | Attach a file | Sign in | Long history, 480 MiB of files |
+| --- | --- | --- | --- | --- | --- | --- |
+| Firefox 162.0.2, macOS arm64 | 2026-12-23 | Passed | Passed | Passed | Passed | Passed |
+| Chrome for Testing 159.0.8154.112, macOS arm64 | 2026-12-23 | Passed | Passed | Passed | Passed | Passed |
+| Safari on macOS | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
+| Safari on iOS | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
+| Edge, browsers on Android, Windows and Linux | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
+
+Chrome for Testing is the build of the stable Chrome without its updates. The sign-in used a test key instead of a wallet, and the accounts of the local server instead of the Renown service. To repeat the runs, unpack a browser into a temporary folder:
+
+```sh
+export PH_BROWSER=firefox FIREFOX_PATH=/path/to/Firefox.app/Contents/MacOS/firefox
+node crates/ph-connect/tests/site.mjs
+node crates/ph-connect/tests/site.mjs --local
+node crates/ph-connect-worker/tests/history.mjs
+```
+
+For Chrome set `PH_BROWSER=chromium` and `CHROME_PATH`.
+
+Safari needs a person. Prepare a test site [with HTTPS](deployment.md#serve-https), because an iPhone cannot open a loopback address. Build it from `examples/field-notes`, with [the settings for an account](connect.md#bind-an-account-and-trusted-peers). Then do these steps on a Mac and on an iPhone. They take about ten minutes on each. Do not use a private window.
+
+1. Write down the version: **Safari > About Safari**, or **Settings > General > About** on the iPhone.
+2. Open the site. Create the drive `Safari test`, and in it a **Sprint** with the name `Plan`. Add the task `One`.
+3. Reload the page. The task is still there.
+4. Turn off the network, on the iPhone with flight mode. Reload the page. The site opens. Add the task `Two`.
+5. Quit Safari, on the iPhone with a swipe in the app switcher. Open it and the site again, still without a network. Both tasks are there.
+6. Turn on the network. Create a **Files** document and add a photo to it. Reload the page and download the photo. It opens.
+7. Sign in with a wallet. The page returns with your account. `Safari test` is not in the list, because an account has a store of its own.
+8. Create the drive `Signed in` with a Sprint and one task. Reload the page. You are still signed in, and the task is there.
+9. Sign out. `Safari test` is back with both tasks.
+10. Open the site in a second tab, and change a task in one of them. The other tab shows the change.
+
+Write the version, the date and the result of each step into the table above. Safari can delete the data of a site that nobody opened for seven days of use. To check this, open the site again after more than a week. A site on the Home Screen of an iPhone keeps its data.
 
 ## Add another port
 
