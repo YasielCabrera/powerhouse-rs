@@ -49,7 +49,7 @@ pub use http::{
     Server, Waiting, authorization, failure, router, rpc_failure, serve, serve_metrics,
     serve_router, serve_with, too_slow, within_limit,
 };
-pub use limits::Limits;
+pub use limits::{Limits, SubscriptionPlace};
 pub use models::ModelGraph;
 pub use omitted::{Omission, Omitted};
 pub use ph_sdk as sdk;

@@ -27,7 +27,8 @@ pub struct Limits {
     pub max_connections: usize,
     /// How long a connection may wait for a complete request header.
     pub header_seconds: u64,
-    /// Running operations on one WebSocket.
+    /// Running operations on one WebSocket, and open subscriptions of package
+    /// subgraphs for one caller.
     pub max_subscriptions: usize,
     /// Open subscriptions of package subgraphs, for all clients together.
     pub max_package_subscriptions: usize,
@@ -93,31 +94,55 @@ impl Limits {
 #[derive(Clone, Default)]
 pub(crate) struct Callers(Arc<Mutex<HashMap<String, Arc<Semaphore>>>>);
 impl Callers {
+    fn line(&self, caller: &str, limit: usize) -> Arc<Semaphore> {
+        let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if lines.len() >= 1024 {
+            lines.retain(|_, line| Arc::strong_count(line) > 1);
+        }
+        lines
+            .entry(caller.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(limit)))
+            .clone()
+    }
     pub async fn enter(&self, caller: &str, limit: usize) -> Option<OwnedSemaphorePermit> {
-        let line = {
-            let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if lines.len() >= 1024 {
-                lines.retain(|_, line| Arc::strong_count(line) > 1);
-            }
-            lines
-                .entry(caller.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
-                .clone()
-        };
-        line.acquire_owned().await.ok()
+        self.line(caller, limit).acquire_owned().await.ok()
     }
 }
 
 /// The open subscriptions of package subgraphs.
 #[derive(Clone, Default)]
-pub(crate) struct Subscriptions(Arc<OnceLock<Arc<Semaphore>>>);
+pub(crate) struct Subscriptions {
+    all: Arc<OnceLock<Arc<Semaphore>>>,
+    callers: Callers,
+}
+/// The place of one open subscription, until it is dropped.
+pub struct SubscriptionPlace {
+    _all: OwnedSemaphorePermit,
+    _caller: Option<OwnedSemaphorePermit>,
+}
 impl Subscriptions {
-    pub fn enter(&self, limit: usize) -> Result<OwnedSemaphorePermit, crate::Refusal> {
-        let places = self.0.get_or_init(|| Arc::new(Semaphore::new(limit)));
-        places.clone().try_acquire_owned().map_err(|_| {
+    /// Without a caller, the application itself asks.
+    pub fn enter(
+        &self,
+        caller: Option<&str>,
+        limits: &Limits,
+    ) -> Result<SubscriptionPlace, crate::Refusal> {
+        let full = |who: &str, limit: usize| {
             crate::Refusal::too_many_subscriptions(format!(
-                "This server already runs {limit} subscriptions of packages."
+                "This {who} already runs {limit} subscriptions of packages."
             ))
-        })
+        };
+        let own = limits.max_subscriptions;
+        let _caller = caller
+            .map(|caller| self.callers.line(caller, own).try_acquire_owned())
+            .transpose()
+            .map_err(|_| full("caller", own))?;
+        let limit = limits.max_package_subscriptions;
+        let places = self.all.get_or_init(|| Arc::new(Semaphore::new(limit)));
+        let _all = places
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| full("server", limit))?;
+        Ok(SubscriptionPlace { _all, _caller })
     }
 }
