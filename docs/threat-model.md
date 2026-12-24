@@ -159,7 +159,7 @@ A package route decides itself whether it accepts a request.
 ### Another program or user on the same computer
 
 - A program of the same user can read the keys, the store and the profile of the app. Nothing here protects against it.
-- Another user cannot open the key files. On Windows the server [checks this at the start](operations.md#key-files-on-windows). The folder of a database that you choose yourself has the rights that you give it.
+- Another user cannot open the key files. On Windows the server [checks this at the start](operations.md#key-files-on-windows). A folder that the server creates is private too. A folder that you create yourself keeps the rights that you give it, and on Windows the server [warns](operations.md#data-folders-on-windows) if every account can read it. A drive without file permissions, such as FAT, protects nothing, and the server warns about that.
 - Another user of the computer can reach a server on `127.0.0.1`. An `OPEN` server lets this user read and change everything.
 
 ## The desktop apps

@@ -199,7 +199,7 @@ fn ask(folder: &Path, files: &[PathBuf]) -> Result<TempPath> {
         files: files.to_vec(),
     })
     .context("cannot open a file whose path is not text")?;
-    fs::create_dir_all(folder)?;
+    ph_identity::private::create_folder(folder)?;
     let mut file = tempfile::Builder::new()
         .suffix(".tmp")
         .tempfile_in(folder)?;

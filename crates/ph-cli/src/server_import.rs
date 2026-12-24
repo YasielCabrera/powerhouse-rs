@@ -118,7 +118,7 @@ impl Options {
             settings.node.check_storage().await?;
         }
         let source = self.source()?;
-        let work = tempfile::tempdir()?;
+        let work = ph_identity::private::TemporaryFolder::new()?;
 
         let mut trial = settings.node.clone();
         trial.postgres_env = None;

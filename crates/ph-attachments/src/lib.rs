@@ -3,8 +3,6 @@
 mod archive;
 pub use archive::is_unusable;
 mod claims;
-mod folder;
-pub use folder::{create_private, is_open_to_others, open_folder_warning};
 mod http;
 mod packages;
 pub use packages::{PackageAttachments, Streams};
@@ -27,6 +25,7 @@ pub use object_store;
 use object_store::{
     ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
 };
+use ph_identity::private;
 use ph_sdk::{Reactor, Subject};
 use ph_store::Commit;
 use ph_wire::{millis_iso, parse_millis, timestamp};
@@ -140,13 +139,8 @@ impl Service {
     }
     pub fn filesystem(reactor: Reactor, directory: impl AsRef<std::path::Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        if directory.is_dir() {
-            if is_open_to_others(directory) {
-                tracing::warn!("{}", open_folder_warning(directory));
-            }
-        } else {
-            create_private(directory)?;
-        }
+        private::create_folder(directory)?;
+        private::warn_exposed(directory, "the attachments");
         let objects = Arc::new(LocalFileSystem::new_with_prefix(directory)?);
         let mut service = Self::new(reactor, objects);
         service.root = Some(directory.to_owned());

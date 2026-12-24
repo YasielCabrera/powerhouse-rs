@@ -27,6 +27,8 @@ mod key;
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use key::store::LockedFile;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod private;
 mod proof;
 #[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
 mod wallet;

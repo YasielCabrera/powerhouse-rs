@@ -15,6 +15,7 @@ features=["webview","embedded"]
 dunce = "1"
 zeroize="1"
 tempfile.workspace=true
+ph-identity={path="../ph-identity"}
 anyhow.workspace = true
 ph-runtime = { path = "../ph-runtime" }
 ph-host = { path="../ph-host",optional=true }
@@ -57,7 +58,6 @@ winit = {version="0.30.13",default-features=false,features=["x11"],optional=true
 [target.'cfg(windows)'.dependencies]
 windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console"]}
 [target.'cfg(target_os = "macos")'.dependencies]
-ph-identity={path="../ph-identity",optional=true}
 getrandom={version="0.3",optional=true}
 objc2-web-kit={version="0.3",default-features=false,features=["WKWebView","WKSnapshotConfiguration","block2","objc2-app-kit","std"],optional=true}
 objc2-app-kit={version="0.3",default-features=false,features=["NSImage","NSImageRep","NSBitmapImageRep","std"],optional=true}
@@ -68,6 +68,6 @@ image={version="0.25",default-features=false,features=["png"],optional=true}
 [features]
 default = ["webview"]
 embedded=["dep:ph-switchboard"]
-webview = ["dep:base64","dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-kit","dep:block2","dep:image","dep:ph-host","dep:ph-identity","dep:getrandom"]
+webview = ["dep:base64","dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-kit","dep:block2","dep:image","dep:ph-host","dep:getrandom"]
 [dev-dependencies]
 ph-api = { path = "../ph-api" }

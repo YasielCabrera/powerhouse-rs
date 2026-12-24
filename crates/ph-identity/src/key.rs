@@ -201,11 +201,7 @@ pub(crate) mod store {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            #[cfg(windows)]
-            let mut tmp =
-                tempfile::Builder::new().make_in(parent, |path| crate::acl::open(path, true))?;
-            #[cfg(not(windows))]
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut tmp = crate::private::temporary_in(parent)?;
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             tmp.persist(self.path).map_err(|e| e.error)?;
@@ -248,9 +244,12 @@ pub(crate) mod store {
         {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                || !crate::acl::private(&file)?
-            {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(IdentityError::Permissions(path.to_owned()));
+            }
+            if !crate::acl::stores_lists(&file) {
+                crate::private::warn_unlimited(path);
+            } else if !crate::acl::private(&file)? {
                 return Err(IdentityError::Permissions(path.to_owned()));
             }
         }

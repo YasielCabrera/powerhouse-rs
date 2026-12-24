@@ -137,3 +137,65 @@ fn git_ignores_only_a_data_directory_that_the_runtime_creates() -> Result<()> {
     assert!(ignored("old").is_err());
     Ok(())
 }
+
+/// SQLite and the libraries create most files of a data directory.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_new_data_directory_is_private_in_a_shared_folder() -> Result<()> {
+    use ph_identity::private::exposed;
+    fn files(folder: &std::path::Path, all: &mut Vec<std::path::PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(folder)? {
+            let path = entry?.path();
+            all.push(path.clone());
+            if path.is_dir() {
+                files(&path, all)?;
+            }
+        }
+        Ok(())
+    }
+    let root = tempfile::tempdir()?;
+    let shared = std::process::Command::new("icacls")
+        .arg(root.path())
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX"])
+        .output()?;
+    assert!(shared.status.success(), "{shared:?}");
+    std::fs::create_dir(root.path().join("own"))?;
+    for (name, private) in [("srv/data", true), ("own", false)] {
+        let folder = root.path().join(name);
+        let runtime = Runtime::open(Config::at(&folder)).await?;
+        runtime
+            .client
+            .create_named(ph_examples::SPRINT, "Plan")
+            .await?;
+        let mut all = vec![folder.clone()];
+        files(&folder, &mut all)?;
+        let named = |name: &str| all.iter().any(|path| path.ends_with(name));
+        assert!(
+            named("app-key.der") && named("reactor.sqlite3-wal"),
+            "{all:?}"
+        );
+        for path in &all {
+            // The folder of a person keeps its permissions, and SQLite uses
+            // them. The keys in it are private in any case.
+            let open = exposed(path, "it").is_some();
+            if private || path.ends_with("app-key.der") {
+                assert!(!open, "{path:?}");
+            } else if path.ends_with("reactor.sqlite3") || path == &folder {
+                assert!(open, "{path:?}");
+            }
+        }
+        runtime.close().await?;
+        // An existing store still opens.
+        let runtime = Runtime::open(Config::at(&folder)).await?;
+        assert_eq!(
+            runtime
+                .store()
+                .scan("reactor.job", "", None, 9)
+                .await?
+                .len(),
+            1
+        );
+        runtime.close().await?;
+    }
+    Ok(())
+}

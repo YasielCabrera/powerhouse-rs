@@ -4,6 +4,7 @@
 //! Historical Hypercore blocks cannot provide physical erasure.
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
+use ph_identity::private;
 use ph_store::{
     StoreError,
     journal::{Delta, Journal, JournalStore, Loaded},
@@ -194,14 +195,10 @@ impl Journal for Bee {
 /// TypeScript operation directory require an explicit signed import.
 pub async fn open(path: impl AsRef<Path>) -> Result<JournalStore> {
     let path = path.as_ref();
-    let mut options = std::fs::DirBuilder::new();
-    options.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
+    private::create_folder(path)?;
+    if cfg!(windows) {
+        private::warn_exposed(path, "the documents");
     }
-    options.create(path)?;
     let bee = Bee(Mutex::new(Driver::spawn(path)?));
     Ok(JournalStore::open(Arc::new(bee)).await?)
 }

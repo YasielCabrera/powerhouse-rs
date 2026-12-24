@@ -6333,6 +6333,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "ph-examples",
+ "ph-identity",
  "ph-reactor",
  "ph-sdk",
  "ph-store",

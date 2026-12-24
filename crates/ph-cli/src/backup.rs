@@ -2,6 +2,7 @@
 //! keys, credentials and deployment secrets are backed up independently.
 use anyhow::{Context, Result, ensure};
 use ph_attachments::Service;
+use ph_identity::private;
 use ph_runtime::{Builder, Config, Runtime};
 use ph_store::{MemoryStore, Snapshot, Store};
 use ph_switchboard::Attachments;
@@ -29,7 +30,13 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 pub fn write(path: &Path, data: &[u8]) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(parent(path))?;
+    persist(tempfile::NamedTempFile::new_in(parent(path))?, path, data)
+}
+/// Write documents. Only this account can open the file.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    persist(private::temporary_in(parent(path))?, path, data)
+}
+fn persist(mut temp: tempfile::NamedTempFile, path: &Path, data: &[u8]) -> Result<()> {
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path)?;
@@ -79,15 +86,8 @@ fn check_file(root: &Path, header: &ph_attachments::Header) -> Result<()> {
 }
 pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Result<Value> {
     ensure!(!path.try_exists()?, "backup destination already exists");
-    let folder = tempfile::Builder::new();
-    #[cfg(unix)]
-    let folder = {
-        use std::os::unix::fs::PermissionsExt;
-        let mut folder = folder;
-        folder.permissions(fs::Permissions::from_mode(0o700));
-        folder
-    };
-    let temp = folder.tempdir_in(parent(path))?;
+    let stage = private::TemporaryFolder::new_in(parent(path))?;
+    let temp = stage.path();
     if settings.s3.is_some() {
         settings.service(runtime)?.sweep().await?;
     }
@@ -100,27 +100,26 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
         identity: runtime.key.did().into(),
         head: snapshot.head,
     };
-    write(&temp.path().join("store.json"), &store)?;
+    write(&temp.join("store.json"), &store)?;
     let files = headers(&snapshot)?;
     if !files.is_empty() {
         let source = settings.service(runtime)?;
-        let destination =
-            Service::filesystem(runtime.reactor().clone(), temp.path().join("attachments"))?;
+        let destination = Service::filesystem(runtime.reactor().clone(), temp.join("attachments"))?;
         for h in &files {
             source.copy_object_to(h, &destination).await?;
             // Windows only flushes files that are open for writing.
             fs::OpenOptions::new()
                 .write(true)
-                .open(blob(temp.path(), &h.hash))?
+                .open(blob(temp, &h.hash))?
                 .sync_all()?;
         }
     }
     write(
-        &temp.path().join("manifest.json"),
+        &temp.join("manifest.json"),
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
     ensure!(runtime.store().writable(), "lost ownership during backup");
-    fs::rename(temp.path(), path)?;
+    fs::rename(temp, path)?;
     Ok(
         json!({"backup":path,"head":snapshot.head,"sha256":manifest.store_sha256,"key":manifest.identity,"attachments":files.len(),"includesApplicationKey":false}),
     )
@@ -138,11 +137,8 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     snapshot.validate()?;
     ensure!(snapshot.head == manifest.head, "backup position mismatch");
     let files = headers(&snapshot)?;
-    if ph_attachments::is_open_to_others(path) {
-        eprintln!(
-            "warning: every user of this machine can read the backup in {}. Run chmod 700 on this folder if they should not",
-            path.display()
-        );
+    if let Some(warning) = private::exposed(path, "the backup") {
+        eprintln!("warning: {warning}");
     }
     for h in &files {
         check_file(path, h)?;
@@ -186,18 +182,27 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ph_attachments::{Options, hash};
-    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn a_backup_and_an_external_attachment_folder_are_private() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mode = |path: &Path| {
-            let mode = fs::metadata(path).unwrap().permissions().mode();
-            mode & 0o777
+        #[cfg(unix)]
+        let private = |path: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(path).unwrap().permissions().mode() & 0o777 == 0o700
+        };
+        #[cfg(windows)]
+        let private = {
+            let shared = std::process::Command::new("icacls")
+                .arg(root.path())
+                .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX"])
+                .output()?;
+            assert!(shared.status.success(), "{shared:?}");
+            |path: &Path| private::exposed(path, "it").is_none()
         };
         let volume = |name: &str| Attachments {
             directory: Some(root.path().join(name)),
@@ -206,7 +211,7 @@ mod tests {
         let settings = volume("volume");
         let runtime = Runtime::open(Config::at(root.path().join("data"))).await?;
         let files = settings.service(&runtime)?;
-        assert_eq!(mode(&root.path().join("volume")), 0o700);
+        assert!(private(&root.path().join("volume")));
         let user = runtime.reactor().subject();
         let options = Options::new("note.txt", "text/plain");
         let id = files.reserve(&user, options).await?.reservation_id;
@@ -214,13 +219,15 @@ mod tests {
         let backup = root.path().join("backup");
         assert_eq!(save(&runtime, &settings, &backup).await?["attachments"], 1);
         runtime.close().await?;
-        assert_eq!(mode(&backup), 0o700);
-        assert_eq!(mode(&backup.join("attachments")), 0o700);
+        assert!(private(&backup));
+        assert!(private(&backup.join("attachments")));
+        #[cfg(windows)]
+        assert!(private(&backup.join("store.json")));
 
         let config = Config::at(root.path().join("restored"));
         let settings = volume("restored-volume");
         restore(config.clone(), &settings, &backup).await?;
-        assert_eq!(mode(&root.path().join("restored-volume")), 0o700);
+        assert!(private(&root.path().join("restored-volume")));
         let runtime = Runtime::open(config).await?;
         let (_, file) = settings.service(&runtime)?.get(&hash(b"note")).await?;
         assert_eq!(file.bytes().await?.as_ref(), b"note");

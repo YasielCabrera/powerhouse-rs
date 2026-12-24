@@ -1,6 +1,7 @@
 //! Native RSS sampling. We deliberately do not report OS memory as a V8 heap.
 use super::*;
 use ph_extensions::{CancellationToken, Task};
+use ph_identity::private;
 use ph_wire::Fault;
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 use tokio::sync::Notify;
@@ -29,17 +30,10 @@ struct Sink {
 impl Sink {
     fn open(dir: Option<&PathBuf>) -> Result<Self> {
         let dir = dir.context("file telemetry requires a data directory")?;
-        std::fs::create_dir_all(dir)?;
+        private::create_folder(dir)?;
         let path = dir.join(format!("rss-{}.jsonl", uuid::Uuid::new_v4()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         Ok(Self {
-            file: options.open(&path)?,
+            file: private::create_file(&path)?,
             path,
             bytes: 0,
         })
