@@ -366,6 +366,34 @@ async function account() {
   console.log(
     "PASS a restored account that the site does not verify opens the guest workspace and says why",
   );
+  // The editor names the account in each edit, and the worker signs as guest.
+  await page.getByRole("heading", { name: "Create New Drive" }).click();
+  await page.getByRole("textbox", { name: "Drive name" }).fill("Guest notes");
+  await button(page, "Create new drive").click();
+  await button(page, "Create New Document").click();
+  await page.getByRole("textbox", { name: "Document name" }).fill("Plan");
+  await page.getByText("Select document type…").click();
+  await page.getByText("Sprint", { exact: true }).first().click();
+  await button(page, "Create").click();
+  await page.getByRole("textbox", { name: "New task" }).fill("Water plants");
+  await button(page, "Add task").click();
+  const task = page.getByText("Water plants", { exact: true });
+  await task.waitFor();
+  await page.reload();
+  await task.waitFor();
+  const signers = await page.evaluate(async () => {
+    const id = location.pathname.split("/plan-").at(-1);
+    const { results } = await ph.reactorClient.read.getOperations(id);
+    return results.map(({ action }) => action.context.signer);
+  });
+  assert(signers.length > 0);
+  for (const { user, signatures } of signers) {
+    assert.notEqual(user.address, wallet.address);
+    assert.equal(signatures.length, 1);
+  }
+  console.log(
+    "PASS a person whose account the site does not verify edits as a guest",
+  );
 }
 
 const scenarios = {
