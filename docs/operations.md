@@ -1108,7 +1108,19 @@ mutation { syncRequeueDeadLetter(remoteName: "office", id: "<id>") }
 | `syncClearDeadLetter` | **Drops** the operations that the dead letter counts and continues with the later ones of the document. This server never gets the dropped operations from this channel. If they create the document, its later operations cannot be applied either, and a dead letter returns with the next edit. |
 | `syncResetChannel` | Tries every waiting document again and sends all documents to the peer again. The peer skips what it has. A channel lists at most 100 dead letters. More documents can wait, and a reset lists the next ones. |
 
-When the peer refuses a document from this server, only that document stops. Its dead letter is on the sending side. The sender tries the document again by itself, soon at first and later every 10 minutes, so it continues after access is granted. A retry or a clear there sends it at once. A client also lists what a server reported about its own waiting documents. Repair those on that server.
+When the peer refuses a document from this server, only that document stops. Its dead letter is on the sending side. The sender tries the document again by itself, soon at first and later every 10 minutes, so it continues after access is granted. A retry or a clear there sends it at once. A client also lists what a server reported about its own waiting documents. Repair those on that server. Then the client continues by itself, and its dead letter goes away.
+
+#### A TypeScript server that stopped a document
+
+A TypeScript server stops a document for all clients after one failure, until a person repairs it there. It tells only the client that sent the failed operation. For every other client it receives the operations and does not confirm them.
+
+- **The other documents continue.** A client waits at most 8 seconds for a confirmation and then goes on without this document.
+- **The document gets a dead letter of the type `UNCONFIRMED`** on the client. The edits stay on the client, and new edits of the document wait behind them.
+- **Repair the document on the TypeScript server.** Every client then continues by itself with its next exchange, and the dead letter goes away.
+- **The client does not send the operations again while the server runs**, because the server still holds them in memory. When the server restarts, it loses them, and the client sends them once more.
+- **A retry or a clear of `UNCONFIRMED` drops nothing.** The client only waits for the server again.
+
+If a failure stays, the dead letter stays too, until somebody repairs it.
 
 ### Disconnect a remote drive
 

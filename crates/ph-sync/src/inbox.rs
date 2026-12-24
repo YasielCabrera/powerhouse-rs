@@ -600,6 +600,7 @@ impl SyncManager {
         self.discard(state, Some(id)).await?;
         state.quarantined.remove(id);
         state.rejected.remove(id);
+        state.unconfirmed.forget(id);
         state.dead_letters.retain(|d| &d.document_id != id);
         state.holds.remove(id);
         state.outbox.retain(|p| &p.id != id);

@@ -15,6 +15,7 @@ mod requester;
 mod responder;
 mod state;
 mod status;
+mod unconfirmed;
 mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};

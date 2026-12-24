@@ -78,6 +78,7 @@ impl SyncManager {
             ch.catch_up.remove(id);
             ch.refused.remove(id);
             ch.rejected.remove(id);
+            ch.unconfirmed.forget(id);
             if ch.quarantined.remove(id).is_some() {
                 self.discard(ch, Some(id)).await?;
             }
@@ -136,6 +137,7 @@ impl SyncManager {
                 id: id.clone(),
                 scope: DOCUMENT.into(),
                 sent: false,
+                taken: false,
             });
         }
         Ok(())
@@ -211,6 +213,7 @@ impl SyncManager {
                 || ch.holds.contains_key(id)
                 || ch.rejected.contains_key(id)
                 || ch.catch_up.contains_key(id)
+                || ch.unconfirmed.holds(id)
             {
                 pending.push(ch.storage_key());
             }
@@ -267,6 +270,7 @@ impl SyncManager {
             current.catch_up.remove(id);
             current.quarantined.remove(id);
             current.rejected.remove(id);
+            current.unconfirmed.forget(id);
             self.discard(&current, Some(id)).await?;
             self.save(&mut current, commit).await?;
         }
