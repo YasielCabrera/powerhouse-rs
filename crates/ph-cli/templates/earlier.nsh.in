@@ -1,0 +1,22 @@
+  ; An earlier version of this app had the program __EARLIER__.exe, as other
+  ; apps still can. The rest of this installer looks only for the new name.
+  ${If} ${FileExists} "$INSTDIR\__EARLIER__.exe"
+    ClearErrors
+    Delete "$INSTDIR\__EARLIER__.exe"
+    ${If} ${FileExists} "$INSTDIR\__EARLIER__.exe"
+      ; Windows keeps a program that runs. Do not end it by its name, because
+      ; it can belong to another app.
+      MessageBox MB_OK|MB_ICONEXCLAMATION "${PRODUCTNAME} is open. Close it and start this installer again. Nothing has changed." /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+  !define OWNBINARYNAME "${MAINBINARYNAME}"
+  !define /redef MAINBINARYNAME "__EARLIER__"
+  !insertmacro FILES_SAVE
+__FORGET__
+  !insertmacro FILES_RESTORE
+  !define /redef MAINBINARYNAME "${OWNBINARYNAME}"
+  !undef OWNBINARYNAME
+  ${If} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+    CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${EndIf}

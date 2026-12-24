@@ -330,7 +330,22 @@ An app keeps its documents and keys in another folder, one for each user:
 
 **A removal keeps the documents.** A later installation with the same identifier opens them again. To delete them too, delete this folder after the removal. The `nsis` uninstaller of an app from `--tauri` also has a box to delete the data of the app. It is off, and a removal with `/S` leaves it off. This is a decision of this project, and it can change.
 
-Two apps with the same product name use the same folder on Windows, and the second one replaces the first one. Give each app its own product name and identifier. Without `--tauri`, each app of `ph-rs run HOST build` has the program `ph-window`, so a Debian system can have only one of these packages at a time.
+Two apps with the same product name use the same folder on Windows and have the same package name on Debian, so the second one replaces the first one. Give each app its own product name and identifier.
+
+Without `--tauri`, an app of `ph-rs run HOST build` has a program with the name of its identifier, in lower case and with `-` for each dot: `org.example.Notes` has `org-example-notes`. The program, its folder in `/usr/lib` and its menu entry have this name, so several apps can be on one computer. An app of `ph-rs bundle PROJECT` keeps the `binary` of its `Cargo.toml`. Give each project its own `binary` before you install two of them, because Debian refuses a second package with the same program, and `wix` replaces the first app.
+
+#### Upgrade an app that has the program `ph-window`
+
+Each app of an earlier version had the program `ph-window`. The documents, the settings and the sign-in stay in all cases, because their folder has the name of the identifier.
+
+| Installer | What to do |
+| --- | --- |
+| `deb`, `pacman` | Install the new version. It replaces the old one, if the product name is the same. After a change of the product name, first remove the old package |
+| `nsis` | Close the app and install the new version. The installer removes the old program and moves the file associations and the shortcuts. When the app is open, the installer stops and says so |
+| `wix` | First remove the old version in the Windows settings. The new version does not find it, because Windows Installer took all these apps for one |
+| `app`, `dmg`, `appimage` | Replace the old file |
+
+A script that starts `ph-window` of an installed app needs the new name. `ph-window` of this repository keeps its name.
 
 An installer without a certificate shows its user a warning about an unknown publisher. [Sign it](#sign-an-installer) before you give it to other people.
 
