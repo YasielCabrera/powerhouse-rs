@@ -57,7 +57,7 @@ pub struct Platform {
     #[arg(long, env = "PH_CARGO_PACKAGER", default_value = "cargo-packager")]
     packager: PathBuf,
     #[arg(long,value_parser=["app","dmg","deb","appimage","pacman","nsis","wix"])]
-    format: Option<String>,
+    pub(crate) format: Option<String>,
     /// Product name in the installer and native window.
     #[arg(long)]
     pub name: Option<String>,
