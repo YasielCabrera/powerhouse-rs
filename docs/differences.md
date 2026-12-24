@@ -300,7 +300,7 @@ These points are open. Decide yourself if you need them before you depend on thi
 | Updates of a desktop app | Tested on macOS with a throwaway key and a feed on the same computer, never from a hosted feed. Windows and Linux never installed one |
 | Desktop apps on Windows and Linux | [Installed and used on test runners](qualification.md#installers), never by a person on a computer in use. Wayland, `pacman` and ARM are not tested, except an unpacked Debian package on ARM |
 | Live provider accounts | OAuth, workflow pieces, S3, Renown, the licence check and AI models ran against local replacements. Try each provider that you need |
-| Safari and Firefox | The tests use the WebKit and Firefox engines of Playwright. The released browsers were never tested |
+| Safari, Firefox and Edge | [Released Safari](qualification.md#checks-with-released-browsers) runs each night on macOS and in an iPhone simulator, never on a real iPhone. Released Firefox and Chrome were tested once by hand, and Edge never |
 | Long load | There is no test that runs for days or with many real users. [The benchmarks](qualification.md#growth-with-the-size-of-a-server) are short |
 | Kubernetes | [The example](deployment.md#restart-replace-and-upgrade-the-container) is not tested |
 | Published releases | Binaries, crates, an image and the [contract kit](../contracts/KIT.md#get-the-kit) are not published. The owner of the port decides about them |
