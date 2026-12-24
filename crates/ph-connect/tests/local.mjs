@@ -125,6 +125,12 @@ export async function author({
   await find("Record first sample").waitFor();
   await link("Research").click();
   await find("Expedition").click();
+  // The list has another layout in the narrow window of a phone.
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await link("Seasonal field notes lab/sprint").waitFor();
+  await page.setViewportSize(size);
   await menu("Seasonal field notes", "Rename");
   await rename(page.getByRole("textbox"), "Rainfall log");
   await page.getByRole("textbox").press("Enter");
