@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{Read, Seek},
+    path::Path,
     process::Command,
 };
 use tempfile::TempDir;
@@ -90,31 +91,43 @@ impl Cluster {
             init.arg("--auth-host=reject");
         }
         run(init.arg("--pgdata").arg(&db));
-        let socket = directory.path();
-        let path = socket.to_string_lossy().replace('\'', "''");
-        let settings = if cfg!(windows) {
+        let settings = Self::address(directory.path());
+        fs::write(db.join("postgresql.auto.conf"), settings).unwrap();
+        let cluster = Self { directory };
+        cluster.resume();
+        cluster
+    }
+    /// The settings that give a server in this folder an address of its own.
+    pub fn address(folder: &Path) -> String {
+        if cfg!(windows) {
             // Clients on Windows cannot open a Unix socket by its path.
             let port = std::net::TcpListener::bind("127.0.0.1:0")
                 .and_then(|listener| listener.local_addr())
                 .unwrap()
                 .port();
-            format!(
+            return format!(
                 "listen_addresses = '127.0.0.1'\n\
                  unix_socket_directories = ''\n\
                  port = {port}\n"
-            )
-        } else {
-            format!(
-                "listen_addresses = ''\n\
-                 unix_socket_directories = '{path}'\n\
-                 unix_socket_permissions = 0700\n\
-                 port = {PORT}\n"
-            )
-        };
-        fs::write(db.join("postgresql.auto.conf"), settings).unwrap();
-        let cluster = Self { directory };
-        cluster.resume();
-        cluster
+            );
+        }
+        let path = folder.to_string_lossy().replace('\'', "''");
+        format!(
+            "listen_addresses = ''\n\
+             unix_socket_directories = '{path}'\n\
+             unix_socket_permissions = 0700\n\
+             port = {PORT}\n"
+        )
+    }
+    /// The port of the running server.
+    pub fn port(&self) -> String {
+        let state = self.directory.path().join("db/postmaster.pid");
+        let state = fs::read_to_string(state).unwrap();
+        state.lines().nth(3).unwrap().to_owned()
+    }
+    /// Only a cluster on Windows has one.
+    pub fn password(&self) -> String {
+        fs::read_to_string(self.directory.path().join("password")).unwrap()
     }
     /// This targets only the temporary cluster created above.
     fn control(&self, args: &[&str]) {
@@ -155,10 +168,7 @@ impl Cluster {
 
     pub fn url(&self) -> String {
         if cfg!(windows) {
-            let read = |name| fs::read_to_string(self.directory.path().join(name)).unwrap();
-            let state = read("db/postmaster.pid");
-            let port = state.lines().nth(3).unwrap();
-            let password = read("password");
+            let (port, password) = (self.port(), self.password());
             return format!(
                 "postgres://ph_store_test:{password}@127.0.0.1:{port}/postgres?sslmode=disable"
             );

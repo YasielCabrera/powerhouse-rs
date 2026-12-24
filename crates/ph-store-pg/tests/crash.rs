@@ -1,6 +1,5 @@
 //! Exercise the real SQLite and Postgres transaction paths. The parent
 //! interrupts only a child executing this test binary on an isolated store.
-#![cfg(unix)]
 
 #[path = "support/standby.rs"]
 mod standby;
@@ -15,9 +14,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Pool;
 use std::{
     env, fs,
-    os::unix::process::ExitStatusExt,
     path::PathBuf,
-    process::Command,
+    process::{Command, ExitStatus},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -120,8 +118,15 @@ async fn interrupt(case: &Case) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     writer.kill()?;
-    ensure!(writer.wait()?.signal() == Some(9), "writer was not killed");
+    ensure!(killed(writer.wait()?), "writer was not killed");
     Ok(())
+}
+/// A test that fails or panics ends in another way.
+fn killed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+    #[cfg(not(unix))]
+    return status.code() == Some(1);
 }
 
 async fn exercise(cluster: Option<&Cluster>) -> Result<()> {
@@ -213,7 +218,7 @@ async fn sqlite_kill_matrix() -> Result<()> {
     exercise(None).await
 }
 #[tokio::test]
-#[ignore = "needs PostgreSQL initdb and pg_ctl on PATH, only uses an isolated private socket"]
+#[ignore = "needs PostgreSQL initdb and pg_ctl on PATH, only uses an isolated private cluster"]
 async fn postgres_kill_matrix() -> Result<()> {
     exercise(Some(&Cluster::start())).await
 }

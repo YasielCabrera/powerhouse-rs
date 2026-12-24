@@ -1,5 +1,4 @@
 //! The rows of analytics sources in PostgreSQL.
-#![cfg(unix)]
 #[path = "../../ph-analytics/tests/common/mod.rs"]
 mod common;
 mod support;
@@ -8,7 +7,7 @@ use ph_store_pg::PgStore;
 use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs initdb and pg_ctl on PATH, creates a private Unix socket cluster"]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn converts_and_shows_one_state() -> Result<()> {
     let cluster = support::Cluster::start();
     let url = cluster.url();
