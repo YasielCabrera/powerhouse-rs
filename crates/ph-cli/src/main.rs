@@ -102,6 +102,9 @@ enum Command {
         #[arg(long)]
         debug: bool,
     },
+    /// End the app of `ph-rs run` when that command was killed.
+    #[command(hide = true)]
+    GuardApp,
     /// Write the license notices of a Cargo project. The Tauri build uses it.
     #[command(hide = true)]
     Licenses {
@@ -648,6 +651,10 @@ async fn execute(options: Options) -> Result<()> {
         Command::SignApp { app, debug } => {
             let signer = bundle::Signer::from_env(*debug)?;
             return signer.context("missing certificate")?.app(app);
+        }
+        Command::GuardApp => {
+            app::guard::run();
+            return Ok(());
         }
         Command::Licenses {
             record,

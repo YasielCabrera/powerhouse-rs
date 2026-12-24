@@ -26,7 +26,7 @@ ph-rs run desktop
 
 - The words after the name go to the app, such as `ph-rs run switchboard --port 4010`. The app runs in the project folder, so a relative path starts there. `--release` makes an optimized build. `--project`, `--project-name`, `--user-data`, `--release` and `--watch` belong to `ph-rs`. After `--`, everything goes to the app.
 - Ctrl+C stops the app, and `ph-rs run` returns its exit code. `ph-rs ps` lists the running apps and `ph-rs stop NAME` stops one. An app that does not stop in 30 seconds is ended. For a second copy, `--user-data PATH` keeps its record apart. The apps of a notes project also keep their data there, unless `PH_DATA_DIR` is set. A tracker needs `--data-dir` too.
-- If `ph-rs run` itself is killed, the app continues and `ph-rs stop` reports a stale record. End the app yourself then.
+- If `ph-rs run` itself is killed, the app stops as with Ctrl+C: it finishes its writes and closes. After 30 seconds it is ended. An app that a person installed and opened has no such link. The end of the terminal is another case: on macOS and Linux it ends the app at once, so stop the app first.
 - The verb `build` only builds: `ph-rs run switchboard build`. `ph-rs run desktop build` makes an installer, like `ph-rs bundle`.
 - `ph-rs run connect` needs the [tools of a browser build](connect.md) and names the missing one. Set `PH_CONNECT_SHELL` or `PH_TS_SOURCE`.
 - `ph-rs run` without a name lists the apps. The headless example is not one of them. Start it with `cargo run`.

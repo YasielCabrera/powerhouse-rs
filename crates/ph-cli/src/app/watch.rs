@@ -1,6 +1,6 @@
 //! `ph-rs run NAME --watch`: build the app again when a file of the project
 //! changes, and replace the running one. A build that fails changes nothing.
-use super::{App, Launch, Project, code, stop};
+use super::{App, Guard, Launch, Project, code, stop};
 use crate::watch::{Changes, kept};
 use anyhow::{Context, Result};
 use ph_host::runs::Lease;
@@ -154,10 +154,13 @@ impl Launch {
         };
         let mut args = self.args.clone();
         let port = fixed(&mut args)?;
-        let start = |copy: &Copy| {
+        let mut guard = Guard::start()?;
+        let mut start = |copy: &Copy| {
             let mut command = self.command(&copy.binary, &args);
             command.envs(port.iter().map(|port| ("PORT", port)));
-            command.spawn().context("start the app")
+            let child = command.spawn().context("start the app")?;
+            guard.watch(&child)?;
+            anyhow::Ok(child)
         };
         let mut current = build().await?;
         current.clean(&self.name);
