@@ -32,7 +32,28 @@ const exec = (...args) =>
   run(ph, ["package", ...args], {
     cwd,
     timeout: standalone ? 900_000 : 60_000,
+    env,
   }).then((r) => JSON.parse(r.stdout));
+const env = { ...process.env };
+// Only the npmrc of this user says where the npm cache is.
+if (standalone) {
+  const windows = process.platform === "win32";
+  const cache = await run(
+    windows ? "npm.cmd" : "npm",
+    ["config", "get", "cache"],
+    {
+      shell: windows,
+    },
+  );
+  for (const name of Object.keys(env))
+    if (/^npm_config_(cache|userconfig)$/i.test(name)) delete env[name];
+  env.NPM_CONFIG_USERCONFIG = join(source, "user.npmrc");
+  await writeFile(
+    env.NPM_CONFIG_USERCONFIG,
+    "cache=" + cache.stdout.trim().replaceAll("\\", "/") + "\n",
+  );
+  env.HOME = env.LOCALAPPDATA = join(source, "home");
+}
 const manifest = "bundle/powerhouse.json";
 try {
   await mkdir(root, { recursive: true });

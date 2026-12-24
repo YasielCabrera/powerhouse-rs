@@ -29,6 +29,30 @@ pub const PLAIN_WRITES: Option<(&str, &str)> = if cfg!(windows) {
     None
 };
 
+/// The folder of the npm cache of the user. Any npmrc can name it, also one for
+/// all users, and a program with fewer variables does not find that file.
+pub async fn cache(folder: &Path) -> Option<PathBuf> {
+    let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
+    // npm refuses this command for a workspace, and the folder can be in one.
+    npm.args(["config", "get", "cache", "--workspaces=false"])
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_lowercase();
+        if key
+            .strip_prefix("npm_config_")
+            .is_some_and(selects_workspace)
+        {
+            npm.env_remove(name);
+        }
+    }
+    let output = npm.output().await.ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let path = PathBuf::from(text.trim());
+    (output.status.success() && path.is_absolute()).then_some(path)
+}
+
 fn selects_workspace(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('_', "-");
     WORKSPACES.contains(&key.as_str())
@@ -221,4 +245,18 @@ fn an_error_of_npm_has_no_token_and_no_path_of_a_log() {
     let failure = Failure::read(output, Some("s3cret"));
     assert!(failure.needs_login());
     assert_eq!(failure.text, "Unable[31m to use *** here");
+}
+
+#[tokio::test]
+async fn the_cache_is_found_from_a_workspace() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let member = dir.path().join("member");
+    fs::create_dir(&member)?;
+    let root = r#"{"name":"root","workspaces":["member"]}"#;
+    fs::write(dir.path().join("package.json"), root)?;
+    fs::write(member.join("package.json"), r#"{"name":"member"}"#)?;
+    let found = cache(&member).await;
+    assert!(found.is_some());
+    assert_eq!(found, cache(dir.path()).await);
+    Ok(())
 }

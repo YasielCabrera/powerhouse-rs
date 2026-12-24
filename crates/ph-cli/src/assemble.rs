@@ -235,6 +235,10 @@ impl Options {
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),
                 "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development,
                 "takeModules":self.npm_cache.is_some()});
+        let npm_cache = match &self.npm_cache {
+            None if self.standalone => crate::npm::cache(dir).await,
+            chosen => chosen.clone(),
+        };
         let mut child = Command::new("node")
             .env_clear()
             .envs(
@@ -255,7 +259,7 @@ impl Options {
                 .filter_map(|key| std::env::var_os(key).map(|value| (*key, value))),
             )
             .envs(crate::npm::PLAIN_WRITES)
-            .envs(self.npm_cache.iter().map(|path| ("npm_config_cache", path)))
+            .envs(npm_cache.iter().map(|path| ("npm_config_cache", path)))
             .args(self.development.then_some("--enable-source-maps"))
             .args([
                 "--experimental-import-meta-resolve",
