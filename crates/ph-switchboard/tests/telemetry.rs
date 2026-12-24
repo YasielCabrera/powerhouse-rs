@@ -229,6 +229,12 @@ async fn workflow_runs_are_measured() -> Result<()> {
     config
         .workflows
         .push(flow("pause", &[&step], serde_json::json!([first]))?);
+    let mut asks = flow("asks", &[&check], serde_json::json!([first]))?;
+    if let Some(trigger) = &mut asks.definition.trigger {
+        trigger.config =
+            serde_json::json!({"inputs":[{"name":"name","type":"text","required":true}]});
+    }
+    config.workflows.push(asks);
     config.apply_environment(|name| {
         Some(match name {
             "PH_OTEL_ENDPOINT" => endpoint.clone(),
@@ -271,6 +277,14 @@ async fn workflow_runs_are_measured() -> Result<()> {
         );
         let answer = call(query).await?;
         ensure!(answer["fire"]["status"] == status, "{flow}: {answer}");
+    }
+    // No run starts for a workflow that is not here, and not with an input that
+    // is missing.
+    for (flow, reason) in [("nowhere", "not available"), ("asks", "is required")] {
+        let query =
+            format!(r#"mutation{{workflowRuntime{{fire(workflowId:"{flow}"){{status}}}}}}"#);
+        let refused = format!("{:#}", call(query).await.unwrap_err());
+        ensure!(refused.contains(reason), "{refused}");
     }
     // Every point of a metric, with its labels as `key=value`.
     let points = || -> Result<Vec<(String, String, u64)>> {
@@ -336,6 +350,9 @@ async fn workflow_runs_are_measured() -> Result<()> {
         expected.push(("workflow.runs".into(), labels.clone(), 1));
         expected.push(("workflow.run.duration".into(), labels, 1));
     }
+    let labels = "run.status=REFUSED trigger.kind=manual".to_owned();
+    expected.push(("workflow.runs".into(), labels.clone(), 2));
+    expected.push(("workflow.run.duration".into(), labels, 2));
     for (status, count) in [("SUCCEEDED", 2), ("FAILED", 1)] {
         let labels = format!("piece.name={core} step.status={status}");
         expected.push(("workflow.step.duration".into(), labels, count));

@@ -217,11 +217,15 @@ impl Engine {
     /// then no run starts with a payload that does not fit. A rerun keeps its
     /// payload and does not come here.
     pub async fn fire_manually(&self, id: &str, delivery: &str, mut given: Value) -> Result<Run> {
-        let flow = self.workflow(id)?;
         let manual = |t: &&Trigger| t.piece_name == crate::CORE && t.trigger_name == "manual";
-        if let Some(trigger) = flow.definition.trigger.as_ref().filter(manual) {
-            given = payload(&trigger.config, given)?;
-        }
+        let check = async {
+            let flow = self.workflow(id)?;
+            if let Some(trigger) = flow.definition.trigger.as_ref().filter(manual) {
+                given = payload(&trigger.config, given)?;
+            }
+            Ok(given)
+        };
+        let given = self.count_refusal("manual", check).await?;
         self.fire(id, delivery, given).await
     }
 }

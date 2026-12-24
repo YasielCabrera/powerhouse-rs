@@ -81,6 +81,26 @@ impl Engine {
             });
         }
     }
+    /// Count a firing that starts no run because of who asks, or because of
+    /// the workflow. An error of the store says nothing about either.
+    pub(crate) async fn count_refusal<T>(
+        &self,
+        trigger: &str,
+        check: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        let result = check.await;
+        if let Err(error) = &result
+            && !error.is::<ph_store::StoreError>()
+        {
+            self.observe(Observation::WorkflowRun {
+                status: "REFUSED",
+                trigger,
+                duration: started.elapsed(),
+            });
+        }
+        result
+    }
     pub async fn counts(&self) -> Result<RunCounts> {
         let (_, pool) = self.stored_pool().await?;
         Ok(pool.counts())

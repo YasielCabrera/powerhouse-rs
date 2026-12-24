@@ -192,6 +192,30 @@ impl RuntimeGraph {
             _ => bail!("unknown secret field"),
         }
     }
+    /// Refuse a workflow that the caller cannot see.
+    async fn reach(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<()> {
+        // Options also have an answer for a workflow that is not here yet.
+        let options = field == "blockOptions" && self.edits_document(a);
+        if let Some(id) = a["workflowId"].as_str().filter(|_| !options) {
+            let mut here = self.engine.is_known(id) && self.reads(ctx, id).await?;
+            if matches!(field, "testStep" | "testTrigger" | "webhookEndpoint")
+                && let Some(drive) = a["driveId"].as_str().filter(|_| !here)
+            {
+                here = self.arrives(ctx, id, drive).await?;
+            }
+            ensure!(here, "workflow not available");
+            // As in TypeScript, who can read a document needs no drive for it.
+            if let Some(drive) = a["driveId"].as_str()
+                && !self.engine.is_document(id)
+            {
+                ensure!(
+                    self.engine.drives(id).await?.contains(drive),
+                    "workflow not registered in drive"
+                );
+            }
+        }
+        Ok(())
+    }
     async fn answer(&self, ctx: &RequestContext, field: &str, a: &Value) -> Result<Value> {
         match field {
             "workflowRuntime" => return Ok(json!({})),
@@ -225,36 +249,25 @@ impl RuntimeGraph {
         if matches!(field, "runs" | "runsPage" | "run" | "waitingRuns") {
             return self.runs(ctx, field, a).await;
         }
-        // Options also have an answer for a workflow that is not here yet.
-        let options = field == "blockOptions" && self.edits_document(a);
-        if let Some(id) = a["workflowId"].as_str().filter(|_| !options) {
-            let mut here = self.engine.is_known(id) && self.reads(ctx, id).await?;
-            if matches!(field, "testStep" | "testTrigger" | "webhookEndpoint")
-                && let Some(drive) = a["driveId"].as_str().filter(|_| !here)
-            {
-                here = self.arrives(ctx, id, drive).await?;
-            }
-            ensure!(here, "workflow not available");
-            // As in TypeScript, who can read a document needs no drive for it.
-            if let Some(drive) = a["driveId"].as_str()
-                && !self.engine.is_document(id)
-            {
-                ensure!(
-                    self.engine.drives(id).await?.contains(drive),
-                    "workflow not registered in drive"
-                );
-            }
+        let reach = Box::pin(self.reach(ctx, field, a));
+        if field == "fire" {
+            let check = Box::pin(async {
+                reach.await?;
+                self.starts(ctx, text(a, "workflowId")?).await
+            });
+            self.engine.count_refusal("manual", check).await?;
+        } else {
+            reach.await?;
         }
         let workflow = || text(a, "workflowId");
         Ok(match field {
             "host" => json!({"label":self.hostname,"id":format!("switchboard@{}",self.hostname)}),
             "reactorAccessDenial" => self.access_denial(workflow()?).await?,
             "fire" => {
-                let id = workflow()?;
-                self.starts(ctx, id).await?;
                 let delivery = Uuid::new_v4().to_string();
                 let payload = a["payload"].clone();
-                let result = self.engine.fire_manually(id, &delivery, payload).await?;
+                let run = self.engine.fire_manually(workflow()?, &delivery, payload);
+                let result = run.await?;
                 self.result(ctx, &result.id).await?
             }
             "rerun" => {
