@@ -3,7 +3,7 @@
 use crate::{Commands, egui, workspace::Snapshot};
 use anyhow::{Context, Result, ensure};
 use ph_runtime::Packages;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 pub(crate) struct Source {
     id: String,
     label: String,
@@ -131,11 +131,17 @@ pub(crate) struct Editors {
         any(target_os = "macos", target_os = "windows", target_os = "linux")
     ))]
     current: Option<native::Child>,
+    #[cfg_attr(not(all(windows, feature = "webview")), expect(dead_code))]
+    folder: PathBuf,
 }
 impl Editors {
-    pub fn new(sources: Sources) -> Self {
+    /// WebView2 writes to FOLDER, an absolute path. Its own choice is a folder
+    /// next to the program, where a user of an app for all users cannot write.
+    /// Otherwise, that folder also stays there after a removal of the app.
+    pub fn new(sources: Sources, folder: PathBuf) -> Self {
         Self {
             sources,
+            folder,
             rect: None,
             #[cfg(all(
                 feature = "webview",
@@ -219,6 +225,7 @@ impl Editors {
 mod native {
     use super::*;
     use crate::Command;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use ph_sdk::{Action, DocumentKey};
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -247,6 +254,14 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
         Error { message: String },
         Dispatch { id: u32, actions: Vec<Value> },
         Query { id: u32, query: crate::EditorQuery },
+    }
+    /// The address of the page above, and no other. WebView2 loads a text as an
+    /// address with the whole text in it.
+    fn starts(url: &str) -> bool {
+        let text = url.strip_prefix("data:text/html;charset=utf-8;base64,");
+        url.is_empty()
+            || url == "about:blank"
+            || text.is_some_and(|text| STANDARD.decode(text).is_ok_and(|t| t == BOOT.as_bytes()))
     }
     fn action(value: Value) -> Result<Action> {
         let kind = value["type"].as_str().context("missing action type")?;
@@ -284,15 +299,22 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
             key: DocumentKey,
             epoch: u64,
             rect: Rect,
+            #[cfg(windows)] folder: PathBuf,
         ) -> Result<Self> {
             #[cfg(target_os = "linux")]
             super::init_gtk()?;
             let (tx, inbox) = mpsc::sync_channel(64);
             let ctx = ctx.clone();
-            let view = WebViewBuilder::new()
+            #[cfg(windows)]
+            let mut context = wry::WebContext::new(Some(folder));
+            #[cfg(windows)]
+            let builder = WebViewBuilder::new_with_web_context(&mut context);
+            #[cfg(not(windows))]
+            let builder = WebViewBuilder::new();
+            let view = builder
                 .with_incognito(true)
                 .with_devtools(false)
-                .with_navigation_handler(|url| url == "about:blank" || url.is_empty())
+                .with_navigation_handler(|url| starts(&url))
                 .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                 .with_ipc_handler(move |request| {
                     let body = request.into_body();
@@ -329,7 +351,10 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
                 match serde_json::from_str(&input)? {
                     Message::Boot if !self.booted => {
                         self.booted = true;
-                        self.view.evaluate_script(source)?;
+                        let source = serde_json::to_string(source)?;
+                        self.run(&format!(
+                            "let s=document.createElement('script');s.textContent={source};document.head.append(s)"
+                        ))?;
                     }
                     Message::Ready if self.booted => {
                         self.ready = true;
@@ -394,9 +419,7 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
                         .as_ref()
                         .context("editor permission disappeared")?;
                     let encoded = serde_json::to_string(&packet.to_string())?;
-                    self.view.evaluate_script(&format!(
-                        "window.powerhouse.render(JSON.parse({encoded}))"
-                    ))?;
+                    self.run(&format!("window.powerhouse.render(JSON.parse({encoded}))"))?;
                     self.sent = Some(view);
                 }
             } else {
@@ -411,11 +434,16 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
             Ok(())
         }
         fn reply(&self, id: u32, result: Value) -> Result<()> {
-            self.view.evaluate_script(&format!(
+            self.run(&format!(
                 "window.powerhouse.reply({id},JSON.parse({}))",
                 serde_json::to_string(&result.to_string())?
-            ))?;
-            Ok(())
+            ))
+        }
+        /// Run CODE with the rules of the page. WebView2 permits `eval` during
+        /// a direct call. Zod sees that, and its later `eval` is refused.
+        fn run(&self, code: &str) -> Result<()> {
+            let code = format!("setTimeout(()=>{{{code}}})");
+            Ok(self.view.evaluate_script(&code)?)
         }
     }
     impl Editors {
@@ -479,9 +507,15 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
                 };
                 let child = match self.current.as_mut() {
                     Some(c) => c,
-                    None => self
-                        .current
-                        .insert(Child::open(frame, ctx, key, epoch, bounds)?),
+                    None => self.current.insert(Child::open(
+                        frame,
+                        ctx,
+                        key,
+                        epoch,
+                        bounds,
+                        #[cfg(windows)]
+                        self.folder.clone(),
+                    )?),
                 };
                 if child.rect != bounds {
                     child.view.set_bounds(bounds)?;
@@ -508,6 +542,25 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn editor_opens_its_own_page_only() {
+            let page = |text| {
+                format!(
+                    "data:text/html;charset=utf-8;base64,{}",
+                    STANDARD.encode(text)
+                )
+            };
+            assert!(starts("about:blank") && starts(&page(BOOT)));
+            let other = page("<script>location='https://example.org'</script>");
+            for url in [
+                "https://example.org",
+                "data:text/html,",
+                "file:///C:/",
+                &other,
+            ] {
+                assert!(!starts(url), "{url}");
+            }
+        }
         #[test]
         fn editor_cannot_send_ownership_or_signer() {
             assert!(action(json!({"scope":"auth","type":"GRANT","input":{}})).is_err());
