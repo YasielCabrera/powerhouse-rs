@@ -125,16 +125,19 @@ jobs:
           echo "$SHA256 *mesa.7z" | sha256sum --check
           7z x -y mesa.7z > /dev/null
           ./systemwidedeploy.cmd 1
-      - name: cargo-packager
+      - &packager
+        name: cargo-packager
         id: packager
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/verification/packaging
           key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
-      - if: steps.packager.outputs.cache-hit != 'true'
+      - &build-packager
+        if: steps.packager.outputs.cache-hit != 'true'
         run: cargo install cargo-packager --version 0.11.8 --locked --root target/verification/packaging
       # Save it before the checks, so that a failure does not build it again.
-      - if: steps.packager.outputs.cache-hit != 'true'
+      - &save-packager
+        if: steps.packager.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/verification/packaging
@@ -165,7 +168,8 @@ jobs:
       - *display
       - *bindgen-version
       - *bindgen
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &connect
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: connect
           path: target
@@ -182,3 +186,38 @@ jobs:
           PH_TS_SOURCE: ${{ github.workspace }}/target/apps/reference
         shell: bash
         run: node scripts/verify-tauri.mjs --install --format "$FORMAT"
+
+  # Apps around ph-window. Several of them must fit on one computer.
+  window:
+    name: ${{ matrix.system }} ${{ matrix.format }} with two window apps
+    needs: connect
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Windows x64, runner: windows-2025, format: nsis }
+          - { system: Windows x64, runner: windows-2025, format: wix }
+          - { system: Linux x64, runner: ubuntu-26.04, format: deb }
+          - { system: Linux x64, runner: ubuntu-26.04, format: appimage }
+    steps:
+      - *checkout
+      - *setup
+      - *linux
+      - *display
+      - *opengl
+      - *packager
+      - *build-packager
+      - *save-packager
+      - *bindgen-version
+      - *bindgen
+      - *connect
+      - run: cargo build --locked -p ph-cli
+      - name: Build, install, use, update and remove
+        env:
+          FORMAT: ${{ matrix.format }}
+          PH_CONNECT_SHELL: ${{ github.workspace }}/target/apps/connect-shell.zip
+          PH_TS_SOURCE: ${{ github.workspace }}/target/apps/reference
+        shell: bash
+        run: node scripts/verify-window-apps.mjs --install --format "$FORMAT"

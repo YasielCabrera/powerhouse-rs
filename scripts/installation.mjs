@@ -161,6 +161,13 @@ export const associations = {
       assert.equal(registry.read(command(name)), `"${program}" "%1"`);
     }
   },
+  /** Open the files of the installed app with another program of it. */
+  point(apps, program) {
+    for (const name of Object.values(apps)) {
+      registry.write(command(name), "", `"${program}" "%1"`);
+      registry.write(classes + name + "\\DefaultIcon", "", `"${program}",0`);
+    }
+  },
   /** No app had the extensions before, so nothing stays. */
   gone(apps) {
     for (const [ext, name] of Object.entries(apps))
@@ -303,6 +310,27 @@ export async function install(file, options) {
       await gone(folder);
     },
   };
+}
+
+const shortcut = (script, env) =>
+  run(
+    system("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    [
+      "-NoProfile",
+      "-Command",
+      "$link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PH_LINK); " +
+        script,
+    ],
+    { env: { ...process.env, ...env } },
+  ).trim();
+/** The program that a shortcut starts. With PROGRAM, it starts that one. */
+export function target(link, program) {
+  if (program)
+    shortcut("$link.TargetPath = $env:PH_PROGRAM; $link.Save()", {
+      PH_LINK: link,
+      PH_PROGRAM: program,
+    });
+  return shortcut("$link.TargetPath", { PH_LINK: link });
 }
 
 /** Shortcuts of the current user and of all users with the name of the app. */
