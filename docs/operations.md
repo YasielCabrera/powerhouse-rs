@@ -778,7 +778,57 @@ The command converts the old records, deletes expired receipts and gives the fre
 
 The same is true for the rows of analytics sources, if analytics is on. The server moves them before it accepts requests. It writes "preparing the stored analytics rows for this version" to the log. Connect does it in the browser before the first use.
 
-**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` `` or an unsupported schema version. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**The permissions of each document have a record of their own now.** The first start of this version divides the one record of the earlier version, and the log says so. It keeps every permission and takes less than a second for some thousand documents. The start works for a server with document permissions and for all others.
+
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` `` or an unsupported schema version. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+
+### Tested load
+
+A [load test](qualification.md#load-test) drives a release build of the server with clients over HTTP and WebSocket. These are the results for this repository in December 2026 on a machine with an Intel Core 7 150U (12 threads), 7.4 GB of memory, an NVMe SSD with ext4 and Linux 7.0 x64. The clients and PostgreSQL 18 ran on the same machine. All runs passed: no request failed, no accepted edit was lost, and each replica had the same documents as the server.
+
+| Sizes | 200 documents, 10 drives, 8 clients | 10,000 documents, 200 drives, 100 clients |
+| --- | --- | --- |
+| Edits per second, on the server and in replicas | 8 and 4 | 5 and 5 |
+| Events to subscribers per second | 70 | 500 |
+| Length | 3 runs of 1 minute for each store | 3 runs of 5 minutes and one of 45 for each store |
+
+The times are p50 / p95 in milliseconds, with the lowest and the highest of the three runs.
+
+| Request | Small, SQLite | Small, PostgreSQL | Large, SQLite | Large, PostgreSQL |
+| --- | --- | --- | --- | --- |
+| Edit | 22 / 38–987 | 24–25 / 36–41 | 57–64 / 1,328–1,556 | 81–99 / 202–215 |
+| Event at a subscriber | 20 / 51–1,090 | 21–22 / 39–50 | 57–65 / 4,027–4,812 | 72–90 / 198–215 |
+| Read a document | 6–8 / 10–237 | 7–8 / 11 | 9–10 / 252–352 | 8–9 / 42–48 |
+| List a drive | 13–15 / 17–382 | 13–14 / 17–18 | 26–37 / 447–590 | 23–24 / 75–86 |
+| Exchange of a replica | 71–78 / 110–3,505 | 72–75 / 107–112 | 27–32 / 3,369–4,908 | 30–33 / 153–191 |
+| Processors of the server | 0.8 | 0.7 | 3.1–3.2 | 3.0–3.1 |
+
+In 45 minutes, the server with SQLite went from 203 to 255 MB of memory and still gained 25 MB per hour in the second half. With PostgreSQL it stayed at 206 MB, with 5 MB per hour, and PostgreSQL itself at 176 MB. The store grew by about 240 MB per hour with SQLite, and the uploaded files by 110 MB. On PostgreSQL, one exchange without news read 5 rows of the small store and one list of 50 documents 157 rows of the large one.
+
+**The disk limits the slow requests with SQLite.** The rates are fixed, and the processors were never all busy. But this disk sometimes needs 15 to 40 ms for a flush instead of 0.6 ms, for some seconds every one or two minutes. Each slow period of the large SQLite runs began with that, and the requests waited until the server caught up 10 to 15 seconds later. The same runs with the store in memory had no slow period, with 42–45 / 92–121 ms for an edit. SQLite writes one commit after the other. PostgreSQL shares a flush between commits, so it hardly notices. For many clients, use PostgreSQL or a disk with steady flushes.
+
+**Compared with the TypeScript server.** The npm packages `6.3.0-dev.30` ran only with a small load: 200 documents, 10 drives, 8 clients, 4 edits, 8 reads and 4 lists per second, three times for 50 seconds. Both servers kept their data in memory and allowed everything to everyone. TypeScript used its built-in PGlite and Rust SQLite. The TypeScript test server had no subscriptions and did not check tokens, but the Rust server did both.
+
+| Request, p50 / p95 in ms | TypeScript | Rust |
+| --- | --- | --- |
+| Create | 456 / 578–614 | 47–53 / 77–95 |
+| Edit | 35 / 45–58 | 17–18 / 22 |
+| Read | 13–14 / 29–38 | 8 / 11 |
+| List | 31–33 / 48–53 | 15 / 18 |
+| Exchange of a replica | 43–46 / 71–83 | 39–42 / 54–55 |
+| Memory | 815–824 MB, with the test program | 131–141 MB |
+
+**What grows with the server**
+
+- **Clients.** Each change goes to every subscriber, so five changes per second and 100 subscribers are 500 messages per second. This is a large part of the work above.
+- **Channels.** The server keeps the channel of each client that ever synchronized, as in TypeScript, because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents. `/metrics`, `syncHolds`, `/operations` and the inspector read all of them: 0.2 seconds for 10,000 channels.
+- **New documents, links and permissions.** Each one makes every channel look through its own drive once at the next exchange. Ordinary edits do not.
+- **A replica that opens** gets the whole history of its drive. 100 clients that open 50 documents each at the same moment wait 4 to 5 seconds.
+- **Memory** follows the number of connections and of requests at the same time, and the documents in use. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
+
+The server writes the time of the last exchange of an idle client once per minute. After a restart, the inspector and `disclose` can show a time that is up to one minute old.
+
+**What was not tested:** a run of 24 hours, more than 100 clients at once, documents with a large state, packages with their own code, S3, a slow network, several servers behind a balancer, and other systems than Linux x64.
 
 ### Give variables to a package
 
