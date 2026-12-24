@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
+    inputs:
+      only:
+        description: Run only this check. Empty runs all of them.
+        type: choice
+        options: ["", safari]
 
 permissions:
   contents: read
@@ -22,6 +27,7 @@ jobs:
   # describes them.
   linux:
     name: ${{ matrix.name }}
+    if: ${{ !inputs.only }}
     runs-on: ubuntu-26.04
     # Normally 3 to 10 minutes, and 20 to 40 for a browser. A cold build cache
     # adds up to 20, and a step that hangs 30.
@@ -116,6 +122,7 @@ jobs:
 
   macos:
     name: core on macOS arm64
+    if: ${{ !inputs.only }}
     runs-on: macos-26
     # Normally 10 minutes.
     timeout-minutes: 45
@@ -138,6 +145,7 @@ jobs:
   # times of a hosted runner say nothing.
   load:
     name: short load test
+    if: ${{ !inputs.only }}
     runs-on: ubuntu-26.04
     # Two minutes, and up to 20 for the release build.
     timeout-minutes: 60
@@ -160,6 +168,7 @@ jobs:
   # the public repository, which every commit of a workflow is.
   install:
     name: install from Git
+    if: ${{ !inputs.only }}
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
@@ -174,6 +183,7 @@ jobs:
   # It fails when somebody reports a weakness, without a change here.
   dependencies:
     name: advisories of dependencies
+    if: ${{ !inputs.only }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -195,6 +205,7 @@ jobs:
   # The runner has the architecture of the image, so nothing is emulated.
   container:
     name: container for ${{ matrix.architecture }}
+    if: ${{ !inputs.only }}
     runs-on: ${{ matrix.runner }}
     # Normally 4 to 7 minutes.
     timeout-minutes: 45
@@ -224,3 +235,69 @@ jobs:
           git -C "$PH_TS_SOURCE" checkout --quiet FETCH_HEAD
           npm ci --ignore-scripts --no-audit --no-fund
           node interop/balancer.mjs
+
+  # Released Safari is only on macOS. Those runners are few, so another one
+  # builds the site.
+  site:
+    name: site for Safari
+    if: ${{ !inputs.only || inputs.only == 'safari' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - uses: ./.github/actions/reference
+      - name: wasm-bindgen version
+        id: bindgen
+        run: |
+          version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - run: cargo build --quiet --locked -p ph-cli
+      - run: node crates/ph-connect/tests/safari.mjs --build target/safari.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: target/safari.zip
+
+  safari:
+    name: released Safari
+    needs: site
+    if: ${{ !inputs.only || inputs.only == 'safari' }}
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - run: cargo build --quiet --locked -p ph-cli -p ph-switchboard
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: target
+      - name: Safari through its driver
+        timeout-minutes: 20
+        run: node crates/ph-connect/tests/safari.mjs --site target/safari.zip
+      - name: Safari with a profile that stays
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: node crates/ph-connect/tests/safari.mjs --site target/safari.zip --window
+      - name: Safari of an iPhone simulator
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: node crates/ph-connect/tests/safari.mjs --site target/safari.zip --iphone
+      - name: Keep the pictures of a failure
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: safari
+          path: target/safari-*.png

@@ -179,7 +179,7 @@ The test is not part of the checks of a pull request. The nightly workflow runs 
 
 ### Hosted checks
 
-The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, `npm run docs`, the [license and source check of the dependencies](../CONTRIBUTING.md#check-the-dependencies), the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects`, `desktop` and the short [load test](#load-test) on Linux x64, and `core` on macOS arm64. After `projects` it builds and starts the [image of a generated project](../scripts/project-image.mjs). Another job checks the dependencies for known advisories. A job without a checkout of the SDK follows the [install guide](install.md) in a new container: [the script](../scripts/install.mjs) installs the programs from Git, creates a project and runs its tests. It also builds the [container image](deployment.md) for amd64 and arm64 and runs [its check](../scripts/container.mjs) and [two servers behind the TypeScript balancer](../interop/balancer.mjs). A [separate workflow](../.github/workflows/container.yml) does the same for amd64 on a pull request that changes the image. The nightly workflow builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.
+The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, `npm run docs`, the [license and source check of the dependencies](../CONTRIBUTING.md#check-the-dependencies), the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects`, `desktop` and the short [load test](#load-test) on Linux x64, and `core` on macOS arm64. Another job there does [the steps of a person in released Safari](#checks-with-released-browsers). After `projects` it builds and starts the [image of a generated project](../scripts/project-image.mjs). Another job checks the dependencies for known advisories. A job without a checkout of the SDK follows the [install guide](install.md) in a new container: [the script](../scripts/install.mjs) installs the programs from Git, creates a project and runs its tests. It also builds the [container image](deployment.md) for amd64 and arm64 and runs [its check](../scripts/container.mjs) and [two servers behind the TypeScript balancer](../interop/balancer.mjs). A [separate workflow](../.github/workflows/container.yml) does the same for amd64 on a pull request that changes the image. The nightly workflow builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.
 
 ### Installers
 
@@ -292,14 +292,15 @@ All ran with `ph-rs` 0.1.0 on macOS arm64. `@powerhousedao/renown-package` 1.14.
 
 ### Checks with released browsers
 
-The browser tests use the engines that Playwright brings, and on a computer with Chrome that one. These runs used the browsers that people install, without a window and with an empty profile:
+The browser tests use the engines that Playwright brings, and on a computer with Chrome that one. These runs used the browsers that people install. Firefox and Chrome ran without a window and with an empty profile:
 
 | Browser | Date | Create and edit | Edit offline, reload and restart | Attach a file | Sign in | Long history, 480 MiB of files |
 | --- | --- | --- | --- | --- | --- | --- |
 | Firefox 162.0.2, macOS arm64 | 2026-12-23 | Passed | Passed | Passed | Passed | Passed |
 | Chrome for Testing 159.0.8154.112, macOS arm64 | 2026-12-23 | Passed | Passed | Passed | Passed | Passed |
-| Safari on macOS | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
-| Safari on iOS | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
+| Safari 27.2, macOS 26.7.3 arm64 | 2026-12-24 | Passed | Passed | Passed | Passed | **Not run** |
+| Safari 26.5, iPhone 17 Pro simulator with iOS 26.5 | 2026-12-24 | Passed | Passed | Passed | Passed | **Not run** |
+| Safari on a real iPhone | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
 | Edge, browsers on Android, Windows and Linux | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
 
 Chrome for Testing is the build of the stable Chrome without its updates. The sign-in used a test key instead of a wallet, and the accounts of the local server instead of the Renown service. To repeat the runs, unpack a browser into a temporary folder:
@@ -313,20 +314,38 @@ node crates/ph-connect-worker/tests/history.mjs
 
 For Chrome set `PH_BROWSER=chromium` and `CHROME_PATH`.
 
-Safari needs a person. Prepare a test site [with HTTPS](deployment.md#serve-https), because an iPhone cannot open a loopback address. Build it from `examples/field-notes`, with [the settings for an account](connect.md#bind-an-account-and-trusted-peers). Then do these steps on a Mac and on an iPhone. They take about ten minutes on each. Do not use a private window.
+The runs of Safari are a job of the [nightly workflow](../.github/workflows/nightly.yml), on a new Mac each time. It does not run for a pull request, because these computers are few and slow. A maintainer can start only this job by hand:
 
-1. Write down the version: **Safari > About Safari**, or **Settings > General > About** on the iPhone.
-2. Open the site. Create the drive `Safari test`, and in it a **Sprint** with the name `Plan`. Add the task `One`.
-3. Reload the page. The task is still there.
-4. Turn off the network, on the iPhone with flight mode. Reload the page. The site opens. Add the task `Two`.
-5. Quit Safari, on the iPhone with a swipe in the app switcher. Open it and the site again, still without a network. Both tasks are there.
-6. Turn on the network. Create a **Files** document and add a photo to it. Reload the page and download the photo. It opens.
-7. Sign in with a wallet. The page returns with your account. `Safari test` is not in the list, because an account has a store of its own.
-8. Create the drive `Signed in` with a Sprint and one task. Reload the page. You are still signed in, and the task is there.
-9. Sign out. `Safari test` is back with both tasks.
-10. Open the site in a second tab, and change a task in one of them. The other tab shows the change.
+```sh
+gh workflow run nightly.yml --ref <branch> -f only=safari
+```
 
-Write the version, the date and the result of each step into the table above. Safari can delete the data of a site that nobody opened for seven days of use. To check this, open the site again after more than a week. A site on the Home Screen of an iPhone keeps its data.
+[The script](../crates/ph-connect/tests/safari.mjs) uses the packaged site of `examples/field-notes`. The driver of Safari starts each session with an empty profile. So the script does the steps two times: once with the driver, which clicks and types, and once in a normal window with the profile that stays. In that window the page asks the script for each action. These parts differ from what a person does:
+
+- The server stops, and the computer keeps its network.
+- A signal ends Safari between two steps.
+- The page puts the file into the field, because Safari does not let a page read a file that its driver selected. The script compares the bytes that the site gives to Safari as a download. It does not look at the saved file.
+- A test key signs in instead of a wallet.
+- The script for the long history needs Playwright, so it did not run in Safari. [Its results in WebKit](#long-histories-in-a-browser) are the nearest ones.
+- Only the Safari of the system is tested. Safari Technology Preview is not, because few people install it.
+
+The iPhone runs in the simulator of Xcode, with the newest iOS that the runner has. The script creates a new one and removes it at the end. It does the steps only in a normal window, because the driver does not work there: the simulator is so slow that a tap of the driver becomes a long press, which selects text. These points are different from a Mac:
+
+- The first page of a new simulator takes minutes, and its first service worker took 57 seconds. While the site did its own first start, that worker did not start in five minutes. So the script first opens an empty page with a service worker.
+- The script waits until the site stored its files before it leaves the page. [A page that is left too early](connect.md#name-icons-and-installed-app) can lose them until Safari quits.
+- When the site does not start in time, the script presses **Retry**, at most three times, and prints that.
+- A simulator has the memory and the processor of the Mac. It has no flight mode, no camera and no limits of a real phone.
+
+A person must still check the rest. Prepare a test site [with HTTPS](deployment.md#serve-https), because an iPhone cannot open a loopback address. Build it from `examples/field-notes`, with [the settings for an account](connect.md#bind-an-account-and-trusted-peers). Use a real iPhone, and a Mac for the steps 3, 4 and 5. Do not use a private window.
+
+1. Write down the version: **Settings > General > About**, or **Safari > About Safari** on a Mac.
+2. Open the site. Create the drive `Safari test`, and in it a **Sprint** with the task `One`. Leave the page open for a minute, because it stores its files for offline use. Turn on flight mode. Add the task `Two`. Close Safari with a swipe in the app switcher, and open the site again. Both tasks are there. Turn off flight mode.
+3. Create a **Files** document. Add a photo from the photo library, and on the Mac a file from the Finder. Reload the page, download the file and open it.
+4. Sign in with a real wallet. The page returns with your account.
+5. Do not open the site for more than a week, but use Safari. Then open it again. Safari can delete the data of a site that nobody opened for seven days of use.
+6. Add the site to the Home Screen of the iPhone. Open it there and repeat step 2. A site on the Home Screen keeps its data.
+
+Write the version, the date and the result of each step into the table above.
 
 ## Add another port
 
