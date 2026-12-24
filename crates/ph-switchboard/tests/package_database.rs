@@ -92,13 +92,13 @@ async fn kept(server: &Server) -> Result<()> {
 #[tokio::test]
 async fn tables_survive_a_crash_and_a_restart_without_settings() -> Result<()> {
     let mut probe = probe()?;
-    probe.settings["node"]["leaseMs"] = json!(1000);
+    probe.settings["node"]["leaseMs"] = json!(4000);
     let server = probe.start()?;
     use_both(&server).await?;
     ensure!(std::fs::read_dir(probe.path("data/package-databases"))?.count() == 2);
     // Nobody closes the databases. The lease of the server must expire.
     server.kill()?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
     let server = probe.start()?;
     kept(&server).await?;
     server.stop()?;
