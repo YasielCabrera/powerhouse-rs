@@ -579,7 +579,9 @@ async function installer() {
   const packager = join(target, "packaging/bin/cargo-packager");
   if (!env.PH_CARGO_PACKAGER && existsSync(packager))
     env.PH_CARGO_PACKAGER = packager;
-  const build = ph(
+  // Compile the worker of the site too. This check runs alone, and files of
+  // other sources in target/browser give a page that never becomes ready.
+  const steps = [
     "run",
     host,
     "build",
@@ -588,9 +590,11 @@ async function installer() {
     app,
     "--debug",
     "--locked",
-    "--no-build",
     "-o",
     join(root, "bundle"),
+  ];
+  const build = JSON.parse(
+    invoke(bin("ph-rs"), steps, { timeout: 30 * 60 * 1000 }),
   );
   assert.deepEqual(Object.keys(build.application.resources).sort(), [
     "connect.zip",
