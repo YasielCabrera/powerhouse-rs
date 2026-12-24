@@ -33,6 +33,29 @@ fn native_and_ts_have_the_same_definition_and_behavior() {
     assert_eq!(state["tasks"][0]["done"], true);
 }
 
+/// The state of a document can be the largest part of a call.
+#[test]
+fn a_call_has_the_state_once() {
+    let state = |title: &str| {
+        json!({"global":{"name":"Launch","goal":"","tasks":[{"id":"a","title":title,"done":false}]},
+            "local":{},"document":{"version":1},"auth":{}})
+    };
+    let state = state(&"x".repeat(600 * 1024));
+    let context = json!({"header":{"id":"doc","name":"Plan"},"state":state,"initialState":{}});
+    let action = json!({"id":"op","scope":"global","type":"RENAME_SPRINT","input":{"name":"Next"}});
+    // The answer has the state too, so a call with two copies is the largest.
+    let options = NodeOptions {
+        max_frame_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let hosted = options.load("../../interop/sprint.ts", "Sprint").unwrap();
+    let native = ph_sprint_example::model().unwrap();
+    let expected = native.reduce(&state["global"], &action, &context).unwrap();
+    assert_eq!(expected.state["name"], "Next");
+    let actual = hosted[0].reduce(&state["global"], &action, &context);
+    assert_eq!(actual.unwrap(), expected);
+}
+
 #[test]
 fn named_and_factory_exports_materialize_and_preserve_domain_errors() {
     for selected in ["", "create", "token", "documentModels"] {

@@ -220,6 +220,28 @@ fn host_models<E: Engine + 'static>(host: Host<E>) -> Result<Vec<Model>> {
         .collect())
 }
 
+/// The context without the state that the request has already. `runtime.mjs`
+/// puts `state` in its place, also in packages that contain an older copy. It
+/// reads the `document` scope from the context, so that one stays.
+fn without_state(context: &Value, scope: &Value) -> Value {
+    let (Value::Object(fields), Some(scope)) = (context, scope.as_str()) else {
+        return context.clone();
+    };
+    let mut rest = serde_json::Map::new();
+    for (name, value) in fields {
+        let value = match value {
+            Value::Object(scopes) if name == "state" && scope != "document" => scopes
+                .iter()
+                .filter(|(name, _)| *name != scope)
+                .map(|(name, state)| (name.clone(), state.clone()))
+                .collect(),
+            other => other.clone(),
+        };
+        rest.insert(name.clone(), value);
+    }
+    Value::Object(rest)
+}
+
 /// Bind a synchronous code-first host, including the browser worker.
 pub fn bind(
     descriptions: Value,
@@ -243,7 +265,7 @@ pub fn bind(
             move |state, action, context| {
                 let response = execution(json!({
                     "method": "reduce", "index": index, "state": state, "action": action,
-                    "context": context
+                    "context": without_state(context, &action["scope"])
                 }))?;
                 serde_json::from_value::<Transition>(response)
                     .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))
