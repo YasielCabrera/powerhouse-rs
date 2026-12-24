@@ -399,12 +399,20 @@ try {
   await page.getByText("Greet them?").waitFor();
   await button("Approve").click();
   await text("Succeeded1").or(button("Succeeded1")).first().waitFor();
+  // The list of approvals and the list of runs load separately.
+  await button("Approve").waitFor({ state: "detached" });
   await button("Run now").click();
   await button("Approve").waitFor();
   await page
+    .getByRole("row", { name: /^Waiting/ })
     .getByRole("button", { name: /^Show steps of the run/ })
-    .first()
     .click();
+  // The approval of an open run loads after its steps and moves the button
+  // below it. A click at that moment starts on the button and ends beside it.
+  await page
+    .getByRole("table")
+    .getByRole("region", { name: /^Approval for/ })
+    .waitFor();
   await button("Cancel run").click();
   await text("Cancelled").waitFor();
 
