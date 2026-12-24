@@ -508,11 +508,9 @@ impl Launch {
         let mut lease = self.claim()?;
         let binary = self.project.compile(program, self.release)?;
         let mut guard = Guard::start()?;
-        let mut child = self
-            .command(&binary, &self.args)
-            .spawn()
+        let mut child = guard
+            .spawn(self.command(&binary, &self.args))
             .with_context(|| format!("start {}", binary.display()))?;
-        guard.watch(&child)?;
         lease.publish_app(self.verb, None)?;
         tokio::select! {
             status = child.wait() => return Ok(status?),
