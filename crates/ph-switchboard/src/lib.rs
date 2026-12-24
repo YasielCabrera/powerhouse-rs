@@ -1037,6 +1037,7 @@ impl Installation {
                 workers: workers.monitor(),
                 runtime,
                 managed: managed.clone(),
+                attachments: cache.clone(),
                 workflows: workflow_engine.clone(),
                 token: metrics::Token::read(&config.server)?,
                 counts: self.metrics,

@@ -14,6 +14,7 @@ ph-attachment-core = { path = "../ph-attachment-core" }
 ph-store = { path = "../ph-store" }
 ph-sync = { path = "../ph-sync" }
 ph-sdk = { path = "../ph-sdk" }
+ph-wire = { path = "../ph-wire" }
 
 [dev-dependencies]
 ph-api = { path = "../ph-api" }

@@ -61,7 +61,7 @@ impl Replica {
         if map.len() >= 4096 && !map.contains_key(&channel.id) {
             map.pop_first();
         }
-        map.insert(channel.id.clone(), report);
+        map.insert(channel.id.clone(), report.clone());
         Ok(report)
     }
 }
@@ -119,12 +119,38 @@ impl Drop for Active<'_> {
     }
 }
 impl Service {
+    /// The transfers of these channels whose last attempt failed, the latest
+    /// one first. Only for an administrator, because a file name can be private.
+    pub async fn failed_transfers(&self, channels: &[Channel]) -> Result<Vec<serde_json::Value>> {
+        let mut failed: Vec<_> = {
+            let reports = self.replication.lock().unwrap_or_else(|e| e.into_inner());
+            channels
+                .iter()
+                .filter(|channel| channel.role == ph_sync::Role::Request)
+                .filter_map(|channel| Some((&channel.name, reports.get(&channel.id)?)))
+                .flat_map(|(name, report)| report.failures.iter().map(move |f| (name, f.clone())))
+                .collect()
+        };
+        failed.sort_by_key(|(_, transfer)| std::cmp::Reverse(transfer.failed_at));
+        let mut rows = vec![];
+        for (name, transfer) in failed {
+            let header = self.stat(&transfer.hash).await.ok();
+            rows.push(json!({"id":transfer.id,"remoteName":name,
+                "documentId":transfer.document_id,"hash":transfer.hash,
+                "fileName":header.map(|h| h.file_name),
+                "direction":if transfer.upload {"upload"} else {"download"},
+                "reason":transfer.reason,"attempts":transfer.attempts,
+                "failedAtUtcMs":transfer.failed_at,"nextAttemptUtcMs":transfer.next_attempt_at}));
+        }
+        Ok(rows)
+    }
     /// Aggregate only. No filenames, digests or credentials reach the inspector.
     pub async fn inspection(
         &self,
         kind: &str,
         replicator: bool,
         running: bool,
+        failures: &[serde_json::Value],
     ) -> Result<serde_json::Value> {
         let mut after = None;
         let mut count = 0_u64;
@@ -157,7 +183,6 @@ impl Service {
         }
         let stats = self.replication.lock().unwrap_or_else(|e| e.into_inner());
         let pending = stats.values().map(|r| r.pending).sum::<usize>();
-        let failures = stats.values().map(|r| r.failed).sum::<usize>();
         let seen = stats
             .values()
             .map(|r| r.cached + r.downloaded + r.uploaded + r.pending + r.failed)
@@ -166,8 +191,8 @@ impl Service {
             json!({"present":true,"storeKind":kind,"hasReplicator":replicator,
             "replicatorRunning":running,"backlogScanned":!stats.is_empty(),"refsSeen":seen,"held":count,"bytesHeld":bytes,
             "fetching":self.fetching.load(Ordering::Relaxed),"queued":pending,"pendingFetches":pending,
-            "waiting":pending,"notFound":missed,"failed":failures,
-            "lastError":(failures>0).then_some("transfer failed")}),
+            "waiting":pending,"notFound":missed,"failed":failures.len(),
+            "lastError":failures.first().map(|f| &f["reason"])}),
         )
     }
 }

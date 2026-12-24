@@ -1045,9 +1045,22 @@ query { inspection { remotes { remoteName connection { stalenessMs snapshot } } 
 
 These states are for channels that this server opened. A channel that a client opened here is `connected` after its first request. The counts start again with the process.
 
-The inspector does not show a failed transfer of an attachment. Look at the task of the peer in `/operations`.
-
 The server replaces passwords, tokens, the query of a URL and the values that a parser or a reducer refused with `…`. It recognizes them by their usual forms. A package that puts a secret into the text of its own error can still expose it. A reason has at most about 500 characters.
+
+#### Failed file transfers
+
+A failed upload or download of an attached file does not stop the operations of the document. The operator console of the server lists these files under **Channels**. `/operations` has the first 100 in `transfers` and their number in `failedTransfers`. An administrator can also ask over GraphQL:
+
+```graphql
+query { inspection { failedTransfers { results { remoteName documentId hash fileName direction reason failedAtUtcMs nextAttemptUtcMs } } } }
+```
+
+- **The server tries again by itself**, at the time in `nextAttemptUtcMs`. The wait doubles with each failure, up to about 4 minutes. There is no request to start an attempt earlier.
+- **The row goes away** when the file arrives, or when the document does not use it any more. After a restart, the list is empty until the first exchange with the peer.
+- **A file that the peer does not have yet is not a failure at first.** It gets a row after 5 attempts, because the author can still be uploading it.
+- **The file has its hash, and its name if this server knows it.** The name of a file arrives with its content, so a failed download has only the hash. The answer never has the content, an address or a token.
+
+TypeScript has no such list.
 
 ### View a server in Reactor Monitor
 

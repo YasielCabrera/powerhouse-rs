@@ -12,6 +12,24 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 const RECEIPTS: &str = "attachments.replication";
+/// A file can arrive at the peer after the operation that names it. It counts
+/// as a failure when it is still missing after this number of attempts.
+const MISSING_ATTEMPTS: u64 = 5;
+
+/// A transfer whose last attempt failed. It has neither content nor credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedTransfer {
+    pub id: String,
+    pub document_id: String,
+    pub hash: String,
+    pub upload: bool,
+    /// The causes of the error, without values of the request.
+    pub reason: String,
+    pub attempts: u64,
+    /// Times in milliseconds since 1970, by the clock of the store.
+    pub failed_at: u64,
+    pub next_attempt_at: u64,
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransferMode {
@@ -22,7 +40,7 @@ pub enum TransferMode {
     #[default]
     Auto,
 }
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferReport {
     pub downloaded: usize,
@@ -30,6 +48,9 @@ pub struct TransferReport {
     pub pending: usize,
     pub failed: usize,
     pub cached: usize,
+    /// The transfers that wait for another attempt after a failure.
+    #[serde(skip)]
+    pub failures: Vec<FailedTransfer>,
 }
 
 /// One side-effect of an already authorized document operation. Missing
@@ -95,6 +116,7 @@ pub async fn reconcile(
 ) -> Result<TransferReport> {
     let budget = budget.clamp(1, 1024);
     let mut report = TransferReport::default();
+    let store = reactor.store().as_ref();
     if mode == TransferMode::Off {
         return Ok(report);
     }
@@ -178,7 +200,6 @@ pub async fn reconcile(
                 report.cached += 1;
                 continue;
             }
-            let store = reactor.store();
             let now = store.now_ms().await?;
             let slot = hash(&serde_json::to_vec(&(
                 peer.0,
@@ -190,23 +211,37 @@ pub async fn reconcile(
             ))?);
             let record = store.get(RECEIPTS, &slot).await?;
             let last = record.value.unwrap_or_default();
+            // The last failure stays in the report until an attempt succeeds.
+            let known = last["reason"].as_str().map(|reason| FailedTransfer {
+                id: slot.clone(),
+                document_id: id.into(),
+                hash: digest.clone(),
+                upload: cached,
+                reason: reason.into(),
+                attempts: last["attempts"].as_u64().unwrap_or(0),
+                failed_at: last["failedAt"].as_u64().unwrap_or(0),
+                next_attempt_at: last["next"].as_u64().unwrap_or(0),
+            });
             if last["next"].as_u64().is_some_and(|n| n > now) {
                 if last["sent"] == true {
                     report.cached += 1;
                     completed.insert(digest);
                 } else {
                     report.pending += 1;
+                    report.failures.extend(known);
                 }
                 continue;
             }
             if requests >= budget {
                 report.pending += 1;
+                report.failures.extend(known);
                 continue;
             }
             requests += 1;
             let result = transport.exchange(id, &digest, cached).await;
             let mut attempts = 0;
             let mut sent = false;
+            let mut failure = None;
             let next = match result {
                 Ok(Outcome::Downloaded) => {
                     report.downloaded += 1;
@@ -231,28 +266,46 @@ pub async fn reconcile(
                 Ok(Outcome::Uploaded) => {
                     sent = true;
                     report.uploaded += 1;
-                    completed.insert(digest);
+                    completed.insert(digest.clone());
                     Duration::from_secs(24 * 60 * 60)
                 }
                 Err(e) => {
-                    attempts = last["attempts"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                        .min(8);
-                    if matches!(
+                    attempts = last["attempts"].as_u64().unwrap_or(0).saturating_add(1);
+                    let missing = matches!(
                         e.downcast_ref::<Error>(),
                         Some(Error::Missing | Error::AlreadyExists(_))
-                    ) {
+                    );
+                    if missing {
                         report.pending += 1;
                     } else {
                         report.failed += 1;
                     }
-                    Duration::from_secs(1 << attempts)
+                    if !missing || attempts >= MISSING_ATTEMPTS {
+                        failure = Some(ph_wire::reason(&e));
+                    }
+                    Duration::from_secs(1 << attempts.min(8))
                 }
             };
             let mut batch = Commit::default();
-            batch.guard(RECEIPTS,&slot,record.revision).put(RECEIPTS,&slot,json!({"sent":sent,"attempts":attempts,"next":now.saturating_add(next.as_millis() as u64)}));
+            let next = now.saturating_add(next.as_millis() as u64);
+            let mut receipt = json!({"sent":sent,"attempts":attempts,"next":next});
+            if let Some(reason) = failure {
+                receipt["reason"] = json!(reason);
+                receipt["failedAt"] = json!(now);
+                report.failures.push(FailedTransfer {
+                    id: slot.clone(),
+                    document_id: id.into(),
+                    hash: digest,
+                    upload: cached,
+                    reason,
+                    attempts,
+                    failed_at: now,
+                    next_attempt_at: next,
+                });
+            }
+            batch
+                .guard(RECEIPTS, &slot, record.revision)
+                .put(RECEIPTS, &slot, receipt);
             if let Err(e) = store.commit(batch).await
                 && !e.is_conflict()
             {

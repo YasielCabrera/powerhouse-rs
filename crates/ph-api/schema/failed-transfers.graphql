@@ -1,0 +1,41 @@
+
+"""
+A transfer of an attached file whose last attempt failed. The server tries it
+again by itself.
+"""
+type InspectionFailedTransfer {
+  id: String!
+  """
+  The name of the connection, as in remotes.
+  """
+  remoteName: String!
+  documentId: String!
+  """
+  The SHA-256 of the file, as in its reference.
+  """
+  hash: String!
+  """
+  Null if this server does not know the file, for example before a download.
+  """
+  fileName: String
+  """
+  upload or download.
+  """
+  direction: String!
+  reason: String!
+  attempts: Int!
+  failedAtUtcMs: Float!
+  nextAttemptUtcMs: Float!
+}
+
+type InspectionFailedTransferPage {
+  results: [InspectionFailedTransfer!]!
+  nextCursor: String
+}
+
+extend type ReactorInspection {
+  """
+  Needs one of the host's admins.
+  """
+  failedTransfers(cursor: String, limit: Int): InspectionFailedTransferPage!
+}
