@@ -9,6 +9,30 @@ const earlierWorker = async (namespace) => {
   return held.some(({ name }) => name === "ph-connect:pglite:" + namespace);
 };
 
+// The wait for a worker below shows one that does not start. A slow connection
+// can need longer than that for the files, so get them first. The browser then
+// has them. A worker whose download stands still would also hold up the next
+// attempt, so do not start one then. It reports other errors itself.
+const download = async (url) => {
+  const stop = new AbortController();
+  let timer;
+  const arrived = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stop.abort(), 15000);
+  };
+  arrived();
+  try {
+    const { body } = await fetch(url, { signal: stop.signal });
+    const reader = body.getReader();
+    while (!(await reader.read()).done) arrived();
+  } catch {
+    if (stop.signal.aborted)
+      throw new Error("The connection to the site is too slow or stopped");
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 // Await this from the application entry before importing Connect. Key storage
 // uses a dedicated worker so Safari never clones a CryptoKey in a SharedWorker.
 export async function prepareConnect({ namespace, version }) {
@@ -17,6 +41,10 @@ export async function prepareConnect({ namespace, version }) {
   if (!(await localWorkspace(namespace))) return;
   const url = new URL("./reactor.worker.js", import.meta.url);
   if (version) url.searchParams.set("v", version);
+  const keys = new URL("./key-worker.js", import.meta.url);
+  const own = globalThis.__phProfileWorker;
+  const wasm = new URL("./ph_connect_worker_bg.wasm", import.meta.url);
+  const files = [url, wasm, ...(own ? [] : [keys])];
   const key = "ph-reactor-gen:" + namespace;
   let generation;
   try {
@@ -26,14 +54,14 @@ export async function prepareConnect({ namespace, version }) {
     const name =
       "ph-reactor:" + namespace + (generation ? "#" + generation : "");
     try {
+      // An earlier worker has its files. It sends its own events to each page.
+      // A page that listens early knows soon that it is not the right one.
+      if (attempt === 1 && !(await earlierWorker(namespace)))
+        await Promise.all(files.map(download));
       return await attachProfile({
         namespace,
         owner: new SharedWorker(url, { name, type: "module" }),
-        worker:
-          globalThis.__phProfileWorker?.() ??
-          new Worker(new URL("./key-worker.js", import.meta.url), {
-            type: "module",
-          }),
+        worker: own?.() ?? new Worker(keys, { type: "module" }),
       });
     } catch (error) {
       // That worker retired. Connect reads the name of the next one.

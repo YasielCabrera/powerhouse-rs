@@ -1,11 +1,12 @@
 // What a visitor of a packaged site sees when the worker cannot go on: another
-// owner of the profile, a slow page, a new release, and an account that
+// owner of the profile, a slow connection or page, a new release, and an account that
 // the site does not verify. Then Settings and the inspector on a site without
 // an admin setting.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
+import { createServer, request as forward } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -190,6 +191,55 @@ async function heldProfile() {
   console.log(
     "PASS a held profile shows the waiting banner without reloads and opens after the release",
   );
+}
+
+async function slowConnection() {
+  // Each file of the workers needs longer than a worker has to answer.
+  let delay = 11000;
+  const proxy = createServer((request, response) => {
+    const to = new URL(request.url, origin);
+    const { method, headers } = request;
+    const passed = forward(to, { method, headers }, async (answer) => {
+      if (
+        /worker(\.js|_bg\.wasm)$/.test(to.pathname) &&
+        answer.statusCode === 200
+      ) {
+        if (delay === Infinity) return;
+        await wait(delay);
+      }
+      response.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(response);
+    });
+    passed.on("error", () => response.destroy());
+    // The server cannot stop while an answer waits here for its reader.
+    response.on("close", () => passed.destroy());
+    request.pipe(passed);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const address = `http://127.0.0.1:${proxy.address().port}/`;
+  const failed = (page) => page.getByText("The local workspace did not start.");
+  await browse("slow");
+  const page = await tab();
+  await page.goto(address);
+  await page
+    .getByRole("heading", { name: "Create New Drive" })
+    .or(failed(page))
+    .waitFor({ timeout: 60000 });
+  await home(page);
+  console.log("PASS a site opened over a connection that is slow");
+  delay = Infinity;
+  await browse("stalled");
+  const stalled = await tab();
+  await stalled.goto(address);
+  await failed(stalled).waitFor({ timeout: 60000 });
+  delay = 0;
+  await button(stalled, "Retry").click();
+  await home(stalled);
+  await context.close();
+  proxy.closeAllConnections();
+  proxy.close();
+  console.log("PASS a download that stops shows a message with Retry");
 }
 
 async function busyPage() {
@@ -426,6 +476,7 @@ async function account() {
 
 const scenarios = {
   held: heldProfile,
+  slow: slowConnection,
   busy: busyPage,
   releases: () => releases("block"),
   cached: () => releases("allow"),
