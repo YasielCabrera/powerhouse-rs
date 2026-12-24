@@ -173,14 +173,19 @@ The [installers workflow](../.github/workflows/installers.yml) builds real insta
 3. It restarts the app. The document has the same state, history and signing key.
 4. It removes the app with its own uninstaller. An AppImage and a Mac app have none, so the script deletes them. The program, its shortcuts and its [file associations](desktop.md#open-documents-from-the-file-manager) are gone. The documents of the user are still there.
 
+[verify-window-apps.mjs](../scripts/verify-window-apps.mjs) installs two apps of `ph-rs run HOST build` without `--tauri` at the same time, for `nsis`, `wix`, `deb` and `appimage`. It uses both, removes one and uses the other one again. For `nsis` it also makes the app look like one of an earlier version with the program `ph-window` and installs over it. While that program runs, the installer must stop with an exit code that is not 0 and change nothing. After the update the earlier program is gone, the file associations and the shortcuts start the new one, and the documents are there.
+
 The apps are debug builds without a certificate. A run of the scripts on your own computer installs apps, also for all users, so they need `--install`. Use a disposable computer:
 
 ```sh
 node scripts/verify-bundles.mjs --install --format nsis
 node scripts/verify-tauri.mjs --install --format nsis
+node scripts/verify-window-apps.mjs --install --format nsis
 ```
 
-On 2026-12-23 [all of these passed](https://github.com/YasielCabrera/powerhouse-rs/actions/runs/51486674490), each as an app without the Powerhouse shell and as one with `--tauri`:
+The last two need [`PH_CONNECT_SHELL`](connect.md) and `PH_TS_SOURCE`.
+
+On 2026-12-23 [the first two scripts passed](https://github.com/YasielCabrera/powerhouse-rs/actions/runs/51486674490), each as an app without the Powerhouse shell and as one with `--tauri`:
 
 | System | Installers | Version of the runner |
 | --- | --- | --- |
@@ -189,6 +194,8 @@ On 2026-12-23 [all of these passed](https://github.com/YasielCabrera/powerhouse-
 | macOS 26.7.3 on Intel | `app` | `macos-26` 20261215.0952.1 |
 
 The tools were cargo-packager 0.11.8, `@tauri-apps/cli` 2.13.1 and version 0.1.2 of the shell. Windows had the OpenGL of Mesa 26.3.2, because the runner has no graphics card. The Intel Mac also ran the update check.
+
+On 2026-12-24 [the script for two apps passed](https://github.com/YasielCabrera/powerhouse-rs/actions/runs/51585300768) with `nsis` and `wix` on Windows Server 2025 x64, and with `deb` and `appimage` on Ubuntu 26.04 x64.
 
 These parts were not run:
 
