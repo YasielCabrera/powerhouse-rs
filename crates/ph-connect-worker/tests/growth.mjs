@@ -1,12 +1,12 @@
-// A long session in one document. The browser refuses a stored value above
-// about 127 MiB, and every database file is one value, so the files must not
-// grow with each replaced copy of a record. This takes several minutes.
+// A long session in one document. The worker has every database file in its
+// memory, so the files must not grow with each replaced copy of a record. This
+// takes several minutes.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { launch } from "./launch.mjs";
 import { serveFixtures } from "./fixtures.mjs";
-import { largestValue } from "./storage.mjs";
+import { largest } from "./storage.mjs";
 
 const EDITS = Number(process.env.PH_GROWTH_EDITS ?? 5000);
 const STEP = 250;
@@ -49,22 +49,22 @@ try {
       (await client.createEmpty("lab/sprint", { name: "Plan" })).header.id,
   );
   const started = Date.now();
-  let largest = 0;
+  let size = 0;
   for (let done = 0; done < EDITS; done += STEP) {
     await edit(page, id, done, Math.min(done + STEP, EDITS));
-    largest = Math.max(largest, await largestValue(page, "growth"));
+    size = Math.max(size, (await largest(page, "growth")).file);
     if (process.env.PH_DEBUG_BROWSER)
-      console.log(done + STEP, Date.now() - started, "ms", largest);
+      console.log(done + STEP, Date.now() - started, "ms", size);
   }
   page = await open();
   assert.equal(await tasks(page, id), EDITS);
   await edit(page, id, EDITS, EDITS + 1);
   page = await open();
   assert.equal(await tasks(page, id), EDITS + 1);
-  largest = Math.max(largest, await largestValue(page, "growth"));
-  assert.ok(largest < 64 * MIB, `A stored value has ${largest} bytes`);
+  size = Math.max(size, (await largest(page, "growth")).file);
+  assert.ok(size < 64 * MIB, `A database file has ${size} bytes`);
   console.log(
-    `PASS ${EDITS} edits, a restart and another edit, largest stored value ${(largest / MIB).toFixed(1)} MiB`,
+    `PASS ${EDITS} edits, a restart and another edit, largest database file ${(size / MIB).toFixed(1)} MiB`,
   );
 } finally {
   await browser.close();

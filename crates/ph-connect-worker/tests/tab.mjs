@@ -20,8 +20,9 @@ globalThis.boot = async (
   version = 4,
   packages = "sprint",
   appBuildId,
+  more = "",
 ) => {
-  const url = `./owner.mjs?namespace=${namespace}&packages=${packages}`;
+  const url = `./owner.mjs?namespace=${namespace}&packages=${packages}${more}`;
   const reloads = [];
   const bootErrors = [];
   // As in Connect, a reload can name the worker that all tabs open next.
@@ -82,6 +83,32 @@ const until = async (ready) => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 };
+const hexOf = (digest) =>
+  Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+// Attaches a file to a document of files, and reads it later.
+const fileName = "large.bin";
+globalThis.attach = async (id, size) => {
+  const parts = Array.from({ length: size / 65536 }, () =>
+    crypto.getRandomValues(new Uint8Array(65536)),
+  );
+  const type = { mimeType: "application/octet-stream", fileName };
+  const upload = await localAttachmentService(session.router).reserve(type);
+  const file = await upload.send(new Blob(parts));
+  const add = Album.actions.addFile({ file: file.ref });
+  await (
+    await client.write.execute(id, "main", [add])
+  ).readable;
+  return file;
+};
+globalThis.digest = async (documentId, ref) => {
+  const files = localAttachmentService(session.router);
+  const { body } = await files.get(ref, { documentId });
+  const bytes = await new Response(body).arrayBuffer();
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return hexOf(hash);
+};
 // Two workers of one page share a drive over a port. There is no server.
 globalThis.shareFiles = async (namespace) => {
   const open = async (name) => {
@@ -134,10 +161,7 @@ globalThis.shareFiles = async (namespace) => {
       "SHA-256",
       await new Response(body).arrayBuffer(),
     );
-    const hex = Array.from(new Uint8Array(digest), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    );
-    return { header, hash: hex.join("") };
+    return { header, hash: hexOf(digest) };
   });
   // The next file arrives before anybody opens it.
   const held = async () =>

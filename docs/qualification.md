@@ -145,6 +145,18 @@ Without arguments, every case runs with the sizes of this table. The times are f
 
 The query for one day also needs the balance of everything before that day. It reads one sum for each earlier day and set of paths, 12,500 here, and not the 100,000 rows.
 
+### Long histories in a browser
+
+One document in one browser profile got edits of 2 MB until the browser refused a write or the time was over. The profile was closed and opened again after every 60 edits. The browsers are the ones that the [browser tests](#reproduce-the-checks) use, on one Apple Silicon Mac.
+
+| Browser | Small edits | Edits of 2 MB, first | Edits of 2 MB, last | Opening at 1.1 GiB | Result |
+| --- | --- | --- | --- | --- | --- |
+| Chrome 159 | 38 to 57 ms each | 0.44 s each | 0.48 to 0.90 s each | 4 to 5 s | 360 edits, 1.6 GiB. Then the test profile had no more space (`QuotaExceededError`). |
+| Firefox 162 | 65 to 110 ms each | 0.72 s each | 0.90 s each | 9 to 14 s | 420 edits, 1.8 GiB, no failure |
+| WebKit 27.2 | 128 to 161 ms each | 0.51 s each | 0.59 s each | 6 to 10 s | 600 edits, 2.6 GiB, no failure |
+
+Before the files had parts, Chrome accepted no more edits when the history reached about 120 MiB, and an edit took longer as the file grew: from 124 ms at 26 MiB to 239 ms at 70 MiB. 4,000 small edits open in 0.7 to 1.3 seconds. A profile of 300,000 small edits was not measured. [The test](../crates/ph-connect-worker/tests/history.mjs) covers the change of an existing profile, a page that closes in the middle of it, and 480 MiB of attachments.
+
 ### Hosted checks
 
 The [CI workflow](../.github/workflows/ci.yml) runs `npm run check`, `npm run docs`, the [license and source check of the dependencies](../CONTRIBUTING.md#check-the-dependencies), the `rust` and `hosts` profiles and the platform builds for each pull request. The [nightly workflow](../.github/workflows/nightly.yml) runs `interop`, `source`, `postgres`, `versions`, `browser`, `projects` and `desktop` on Linux x64, and `core` on macOS arm64. After `projects` it builds and starts the [image of a generated project](../scripts/project-image.mjs). Another job checks the dependencies for known advisories. A job without a checkout of the SDK follows the [install guide](install.md) in a new container: [the script](../scripts/install.mjs) installs the programs from Git, creates a project and runs its tests. It also builds the [container image](deployment.md) for amd64 and arm64 and runs [its check](../scripts/container.mjs) and [two servers behind the TypeScript balancer](../interop/balancer.mjs). A [separate workflow](../.github/workflows/container.yml) does the same for amd64 on a pull request that changes the image. The nightly workflow builds the reference at the commit in [catalog.json](../contracts/catalog.json) and keeps `target/verification` from each job as an artifact. Combinations of profiles, such as `browser desktop`, add steps that the nightly jobs do not run. The [contribution guide](../CONTRIBUTING.md#checks-on-a-pull-request) lists the local command for each check.

@@ -6,6 +6,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
+const load = async (session) => {
+  const saved = await session.load();
+  saved.data.records = await session.page("records", []);
+  saved.data.events = await session.page("events", []);
+  return saved;
+};
 test("PGlite commits are atomic, fenced and durable on reopen", async () => {
   const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
   const directory = join(temp, "db");
@@ -32,7 +38,7 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
       session.commit("1", { ...delta, records: [["ns", "key", "wrong"]] }),
       /duplicate key/,
     );
-    const saved = await session.load();
+    const saved = await load(session);
     assert.deepEqual(saved.data, delta);
     const binary = {
       method: "store",
@@ -57,7 +63,7 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
     );
     await session.close();
     session = await openJournal({ directory, lock: false });
-    assert.deepEqual(await session.load(), saved);
+    assert.deepEqual(await load(session), saved);
     assert.deepEqual(await session.binary({ method: "info" }), {
       held: 1,
       bytesHeld: 3,
@@ -77,7 +83,7 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
       records: [],
       purged: ["d"],
     });
-    const after = await replacement.load();
+    const after = await load(replacement);
     assert.deepEqual(after.data.events, []);
     assert.deepEqual(after.data.purged, ["d"]);
     replacement.detach();
@@ -180,6 +186,54 @@ test("replaced copies of a record do not make its file grow", async () => {
     );
     // 50 MiB were written. Between two cleanups, 16 MiB of them can stay.
     assert.ok(rows[0].size < 20 * 1024 * 1024, `${rows[0].size} bytes`);
+  } finally {
+    await session.close();
+  }
+});
+test("records and history come in pages of a limited size", async () => {
+  const session = await openJournal({ directory: "memory://", lock: false });
+  try {
+    const large = "x".repeat(9 * 1024 * 1024);
+    const body = (i) => (i < 4 ? large + i : "small");
+    const events = Array.from({ length: 5005 }, (_, i) => [
+      String(i + 1),
+      "d",
+      body(i),
+    ]);
+    const records = events.map(([, , body], i) => [
+      "ns" + (i % 2),
+      String(i).padStart(5, "0"),
+      body,
+    ]);
+    await session.commit("0", {
+      head: String(events.length),
+      records,
+      events,
+      purged: [],
+      validUntil: null,
+    });
+    const read = async (table, position) => {
+      const pages = [];
+      for (
+        let page;
+        (page = await session.page(
+          table,
+          pages.length ? position(pages.at(-1).at(-1)) : [],
+        )).length;
+      )
+        pages.push(page);
+      return [pages.map((page) => page.length), pages.flat()];
+    };
+    assert.deepEqual(await read("events", ([ordinal]) => [ordinal]), [
+      [2, 2, 5000, 1],
+      events,
+    ]);
+    records.sort(([a, x], [b, y]) => (a + x < b + y ? -1 : 1));
+    // The large ones are the first two of each namespace.
+    assert.deepEqual(
+      await read("records", ([namespace, key]) => [namespace, key]),
+      [[2, 2503, 2500], records],
+    );
   } finally {
     await session.close();
   }

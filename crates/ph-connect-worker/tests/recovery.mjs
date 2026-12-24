@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { browserName, launch } from "./launch.mjs";
+import { launch } from "./launch.mjs";
 import { serveFixtures } from "./fixtures.mjs";
-import { largestValue } from "./storage.mjs";
+import { largest } from "./storage.mjs";
 
 const MIB = 1024 * 1024;
 const server = createServer(serveFixtures);
@@ -200,42 +200,45 @@ try {
         }),
       input,
     );
-  // The second part makes the file grow, with spare memory above the limit.
-  for (const copies of [113, 8])
+  // Chromium refuses a stored value of 127 MiB, and this file is larger.
+  for (const copies of [113, 16])
     assert.equal(await fill(full, { copies, size: MIB }), undefined);
-  await setGoal(full, kept, "Before the limit");
-  assert((await largestValue(full, "limit")) > 120 * MIB);
-  const failure = await fill(full, { copies: 8, size: 1024 * 1024 });
-  if (browserName === "chromium") {
-    assert.match(failure, /StorageWriteFailed.*too large/);
-    await reloaded(full, "storage session poisoned");
-    await assert.rejects(goal(full, kept), /WorkerRetiredError/);
-  }
+  await setGoal(full, kept, "Past the limit of a value");
+  assert((await largest(full, "limit")).value <= 16 * MIB);
   await full.close();
   const repaired = await tab();
   await boot(repaired, "limit");
-  assert.equal(await goal(repaired, kept), "Before the limit");
-  await setGoal(repaired, kept, "After the limit");
-  assert.equal(await goal(repaired, kept), "After the limit");
-  assert((await largestValue(repaired, "limit")) < 8 * MIB);
-  console.log("PASS a profile at the size limit opens again and is small");
+  assert.equal(await goal(repaired, kept), "Past the limit of a value");
+  await setGoal(repaired, kept, "After the cleanup");
+  assert.equal(await goal(repaired, kept), "After the cleanup");
+  assert((await largest(repaired, "limit")).file < 8 * MIB);
+  console.log("PASS a file above the limit of a value works and is cleaned");
 
-  if (browserName === "chromium") {
-    const pair = [await tab(), await tab()];
-    for (const page of pair) await boot(page, "stuck");
-    // The worker can close the port before it answers.
-    void fill(pair[0], { copies: 130, size: 1024 * 1024 }).catch(() => {});
-    for (const page of pair) await reloaded(page, "storage session poisoned");
-    // Both tabs stay, as Connect does after the last reload that it allows.
-    await pair[0].evaluate(() => session.admin("clearStorage"));
-    for (const page of pair) await reloaded(page, "storage cleared");
-    // The other tab still holds the old worker.
-    await reload(pair[0]);
-    await boot(pair[0], "stuck");
-    await create(pair[0]);
-    for (const page of pair) await page.close();
-    console.log("PASS clear storage releases a full store for a new worker");
-  }
+  const pair = [await tab(), await tab()];
+  for (const page of pair) await boot(page, "stuck");
+  const safe = await create(pair[0]);
+  await setGoal(pair[0], safe, "Before the failure");
+  const failure = await fill(pair[0], { copies: 40, size: MIB, space: 20 });
+  assert.match(failure, /StorageWriteFailed: QuotaExceededError/);
+  for (const page of pair) await reloaded(page, "storage session poisoned");
+  await assert.rejects(goal(pair[0], safe), /WorkerRetiredError/);
+  // The last complete copy opens again.
+  for (const page of pair) await reload(page);
+  for (const page of pair) await boot(page, "stuck");
+  assert.equal(await goal(pair[0], safe), "Before the failure");
+  void fill(pair[0], { copies: 40, size: MIB, space: 20 }).catch(() => {});
+  for (const page of pair) await reloaded(page, "storage session poisoned");
+  // Both tabs stay, as Connect does after the last reload that it allows.
+  await pair[0].evaluate(() => session.admin("clearStorage"));
+  for (const page of pair) await reloaded(page, "storage cleared");
+  // The other tab still holds the old worker.
+  await reload(pair[0]);
+  await boot(pair[0], "stuck");
+  await create(pair[0]);
+  for (const page of pair) await page.close();
+  console.log(
+    "PASS a full store keeps its last copy, and clear storage releases it",
+  );
 
   assert.equal(
     await fill(repaired, { copies: 1, size: 1, broken: true }),

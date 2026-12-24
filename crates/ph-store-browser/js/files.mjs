@@ -1,16 +1,19 @@
-// PGlite keeps each database file as one IndexedDB value, and Chromium
-// refuses a value above about 127 MiB.
+// PGlite keeps each database file in memory, and in IndexedDB as one value.
+// Chromium refuses a value above about 127 MiB, and every flush writes the
+// whole file again. So a large file is stored here as many small values, and a
+// flush writes only the ones that changed.
 import { IdbFs } from "@electric-sql/pglite";
 
 const MIB = 1024 * 1024;
-export const fileLimit = 120 * MIB;
-// Chromium 161 can crash when it refuses a value, as it does when no earlier
-// request of the transaction has an answer. Such a file never reaches it. The
-// value also has a few bytes around the contents.
-const largestValue = () =>
-  /Chrome\//.test(globalThis.navigator?.userAgent)
-    ? 127 * MIB - 4096
-    : Infinity;
+/** A smaller file stays one value, as in earlier releases. */
+export const splitAbove = 16 * MIB;
+export const partSize = MIB;
+// An earlier release opens version 21 of the IndexedDB database. It cannot read
+// parts, so the first file in parts gives the database the next version.
+const withParts = 22;
+const partKey = (path, index) => path + "\n" + String(index).padStart(6, "0");
+const partsOf = (path, from = 0) =>
+  IDBKeyRange.bound(partKey(path, from), path + "\n~");
 
 // PGlite 0.3.15 looks for its connection under another name and leaves it open.
 // Until the worker ends, nobody could then delete or replace the database.
@@ -24,36 +27,183 @@ export class BrowserFiles extends IdbFs {
 // Writes all changed files in one IndexedDB transaction, or none of them.
 export class ProfileFiles extends BrowserFiles {
   #open = false;
+  // The files that the browser has in parts, by their path. Each one has its
+  // node in the memory, and the parts that changed since the last flush.
+  #split = new Map();
+  #hasLargeFile = false;
   constructor(name, onFault = () => {}) {
     super(name);
     this.onFault = onFault;
   }
   async initialSyncFs() {
-    const store = this.pg.Module.FS.filesystems.IDBFS;
-    const write = store.storeRemoteEntry;
-    // Without this abort, a refused file leaves the other files of the same
-    // flush on the disk, and they can belong to a later checkpoint.
-    store.storeRemoteEntry = (files, path, entry, done) => {
+    const { FS } = this.pg.Module;
+    await this.#connect();
+    this.#track(FS.filesystems.MEMFS.ops_table.file);
+    this.#storeParts(FS);
+    await super.initialSyncFs();
+  }
+  get #connections() {
+    return this.pg.Module.FS.filesystems.IDBFS.dbs;
+  }
+  // PGlite opens only the first version. It also creates a new profile.
+  async #connect() {
+    const name = "/pglite/" + this.dataDir;
+    const request = indexedDB.open(name);
+    let isNew = false;
+    request.onupgradeneeded = () => {
+      isNew = true;
+      request.transaction.abort();
+    };
+    const db = await answer(request).catch((error) => {
+      if (!isNew) throw error;
+    });
+    if (!db) return;
+    if (db.version > withParts) {
+      db.close();
+      throw new Error("StorageSchemaMismatch: a later release wrote the files");
+    }
+    this.#connections[name] = db;
+  }
+  async #allowParts() {
+    const name = "/pglite/" + this.dataDir;
+    if (this.#connections[name].version === withParts) return;
+    this.#connections[name].close();
+    const request = indexedDB.open(name, withParts);
+    this.#connections[name] = await answer(request);
+  }
+  // PGlite writes, extends and truncates a file only through these functions.
+  #track({ node: nodes, stream: streams }) {
+    const changed = (node, from, to) => {
+      if (node.usedBytes > splitAbove) this.#hasLargeFile = true;
+      for (const file of this.#split.values())
+        if (file.node === node)
+          for (let i = Math.floor(from / partSize); i * partSize < to; i++)
+            file.changed.add(i);
+    };
+    const { setattr } = nodes;
+    nodes.setattr = (node, attr) => {
+      const before = node.usedBytes;
+      setattr(node, attr);
+      changed(node, Math.min(before, node.usedBytes), node.usedBytes);
+    };
+    const { write, allocate, msync } = streams;
+    streams.write = (stream, buffer, offset, length, position, canOwn) => {
+      const from = Math.min(position, stream.node.usedBytes);
+      const size = write(stream, buffer, offset, length, position, canOwn);
+      changed(stream.node, from, position + size);
+      return size;
+    };
+    streams.allocate = (stream, offset, length) => {
+      const from = stream.node.usedBytes;
+      allocate(stream, offset, length);
+      changed(stream.node, from, stream.node.usedBytes);
+    };
+    streams.msync = (stream, buffer, offset, length, flags) => {
+      const result = msync(stream, buffer, offset, length, flags);
+      changed(stream.node, offset, offset + length);
+      return result;
+    };
+  }
+  #storeParts(FS) {
+    const { IDBFS } = FS.filesystems;
+    const { loadLocalEntry, loadRemoteEntry } = IDBFS;
+    const { storeLocalEntry, storeRemoteEntry, removeRemoteEntry } = IDBFS;
+    const nodeOf = (path) => FS.lookupPath(path).node;
+
+    IDBFS.loadLocalEntry = (path, done) => {
+      let node;
+      try {
+        node = nodeOf(path);
+      } catch (error) {
+        return done(error);
+      }
+      const { contents } = node;
+      loadLocalEntry(path, done);
+      // It drops the spare memory of a file, and then the next write has to
+      // copy the whole file.
+      if (FS.isFile(node.mode)) node.contents = contents;
+    };
+    IDBFS.storeRemoteEntry = (files, path, entry, done) => {
       const written = (error) => {
         done(error);
+        // Without this abort, a refused file leaves the other files of the
+        // same flush on the disk, and they can belong to a later checkpoint.
         if (error)
           try {
             files.transaction.abort();
           } catch {}
       };
-      let { contents } = entry;
+      const { contents, ...rest } = entry;
       const size = contents?.byteLength ?? 0;
-      if (size > largestValue())
-        return written(
-          Error(`the database file ${path} is too large: ${size} bytes`),
-        );
-      // A growing file has spare memory behind its contents, and the browser
-      // would store that too.
-      if (contents?.buffer.byteLength > largestValue())
-        contents = contents.slice();
-      write(files, path, { ...entry, contents }, written);
+      let file = this.#split.get(path);
+      if (file && file.node !== nodeOf(path)) {
+        files.delete(partsOf(path));
+        this.#split.delete(path);
+        file = undefined;
+      }
+      if (!file && size <= splitAbove) {
+        // The browser would store the spare memory of the file as well.
+        if (contents && contents.buffer.byteLength > size)
+          entry = { ...rest, contents: contents.slice() };
+        return storeRemoteEntry(files, path, entry, written);
+      }
+      const count = Math.ceil(size / partSize);
+      const all = () => Array.from({ length: count }, (_, index) => index);
+      try {
+        for (const index of file?.changed ?? all()) {
+          if (index >= count) continue;
+          const from = index * partSize;
+          const part = contents.slice(from, from + partSize);
+          const request = files.put(part, partKey(path, index));
+          request.onerror = (event) => {
+            event.preventDefault();
+            written(request.error);
+          };
+        }
+      } catch (error) {
+        return written(error);
+      }
+      // A file can also become smaller.
+      files.delete(partsOf(path, count));
+      this.#split.set(path, { node: nodeOf(path), changed: new Set() });
+      storeRemoteEntry(files, path, { ...rest, size }, written);
     };
-    await super.initialSyncFs();
+    IDBFS.removeRemoteEntry = (files, path, done) => {
+      if (this.#split.delete(path)) files.delete(partsOf(path));
+      removeRemoteEntry(files, path, done);
+    };
+    IDBFS.loadRemoteEntry = (files, path, done) =>
+      loadRemoteEntry(files, path, (error, entry) => {
+        if (error || entry.size === undefined) return done(error, entry);
+        const { size, ...rest } = entry;
+        const failed = (cause) =>
+          done(Error(`the database file ${path} is not complete`, { cause }));
+        const request = files.getAll(partsOf(path));
+        request.onerror = (event) => {
+          event.preventDefault();
+          failed(request.error);
+        };
+        request.onsuccess = () => {
+          try {
+            const contents = new Uint8Array(size);
+            let end = 0;
+            for (const part of request.result) {
+              contents.set(part, end);
+              end += part.byteLength;
+            }
+            if (end !== size) throw Error(`${end} of ${size} bytes`);
+            done(null, { ...rest, contents, inParts: true });
+          } catch (error) {
+            failed(error);
+          }
+        };
+      });
+    IDBFS.storeLocalEntry = (path, { inParts, ...entry }, done) =>
+      storeLocalEntry(path, entry, (error) => {
+        if (inParts && !error)
+          this.#split.set(path, { node: nodeOf(path), changed: new Set() });
+        done(error);
+      });
   }
   // PGlite also writes while it opens. A file that is too large must become
   // smaller first, so nothing is written until the caller is ready.
@@ -66,6 +216,7 @@ export class ProfileFiles extends BrowserFiles {
     // that reads the disk again can continue.
     if (this.fault) throw this.fault;
     try {
+      if (this.#hasLargeFile) await this.#allowParts();
       await super.syncToFs();
     } catch (cause) {
       const reason = [cause?.name, cause?.message].filter(Boolean).join(": ");
@@ -95,10 +246,17 @@ export async function reclaim(db) {
 }
 export async function vacuum(db) {
   await db.exec("VACUUM " + cleaned);
-  // Releases the write-ahead log, which is also kept in memory.
+  // The write-ahead log has a copy of everything that was written. PGlite keeps
+  // it in memory and in the browser, and never makes a checkpoint by itself.
   await db.exec("CHECKPOINT");
 }
 
+function answer(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
 const databaseName = (directory) => "/pglite/" + directory.slice(6);
 export async function removeDatabase(directory) {
   if (!directory.startsWith("idb://")) return;

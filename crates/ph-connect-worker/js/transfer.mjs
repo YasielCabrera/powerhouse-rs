@@ -6,7 +6,7 @@ export function attachmentLimits({
   maxAttachmentBytes = 32 * MiB,
   attachmentStallMs = 30000,
 } = {}) {
-  // The browser store keeps all attachments in one file with a fixed limit.
+  // The worker holds several copies of a file while it stores one.
   if (
     !Number.isSafeInteger(maxAttachmentBytes) ||
     maxAttachmentBytes < 1 ||
