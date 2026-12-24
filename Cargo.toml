@@ -29,6 +29,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 hmac = "0.12"
 zeroize = "1"
+mimalloc = "0.1.52"
 p256 = { version = "0.13", features = ["ecdsa"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "query"] }
 serde = { version = "1", features = ["derive"] }
