@@ -284,6 +284,28 @@ fn debian(work: &Path, settings: &Desktop, with_node: bool) -> Result<Value> {
     Ok(json!({"section":"utils","depends":depends}))
 }
 
+/// cargo-packager copies the start program of an AppImage without the right for
+/// other users to start it, and appimagetool refuses that. The copy keeps the
+/// rights of a file that is there already.
+///
+/// linuxdeploy changes each program below `usr/lib`, where the resources are.
+/// Node must stay the approved file, so it has another folder.
+fn appimage(work: &Path, binary: &str, with_node: bool) -> Result<Value> {
+    let start = work.join("AppRun");
+    fs::write(&start, "")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&start, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut files = json!({start.display().to_string():"AppRun"});
+    if with_node {
+        let node = ph_packages::archive::NODE_FILE;
+        files[work.join(node).display().to_string()] = json!(format!("usr/share/{binary}/{node}"));
+    }
+    Ok(json!({"files":files}))
+}
+
 impl Options {
     fn window_assets(
         &self,
@@ -409,7 +431,10 @@ impl Options {
                 signer.program(&runtime, true)?;
             }
             app.node_sha256 = Some(ph_packages::archive::file_digest(&runtime)?);
-            resources.extend([json!(filename), json!("node-LICENSE")]);
+            resources.push(json!("node-LICENSE"));
+            if format != "appimage" {
+                resources.push(json!(filename));
+            }
         }
         for path in settings
             .packages
@@ -480,6 +505,9 @@ impl Options {
             if pkg["authors"].as_array().is_none_or(Vec::is_empty) {
                 config["authors"] = json!([app.product_name]);
             }
+        }
+        if format == "appimage" {
+            config["appimage"] = appimage(&work, &settings.binary, app.node_sha256.is_some())?;
         }
         files::declare(
             &settings.file_associations,

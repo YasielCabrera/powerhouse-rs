@@ -4,7 +4,7 @@ use crate::Config;
 use anyhow::{Context, Result, bail};
 use cargo_packager_resource_resolver::{PackageFormat, resources_dir};
 use ph_packages::archive::Application;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Pass `option_env!("PH_DESKTOP_BUNDLE")` in the **application** crate so
 /// Cargo rebuilds the binary when its name, identifier or package pins change.
@@ -36,7 +36,9 @@ pub fn launch(
     if !bundle.packages.is_empty() || bundle.node_sha256.is_some() {
         let resources = resource_directory(&bundle)?;
         if let Some(digest) = &bundle.node_sha256 {
-            let path = resources.join(ph_packages::archive::NODE_FILE);
+            let path = node_directory(&bundle.format, &resources)
+                .context("missing installation prefix")?
+                .join(ph_packages::archive::NODE_FILE);
             anyhow::ensure!(
                 ph_packages::archive::file_digest(&path)? == *digest,
                 "bundled Node runtime changed"
@@ -51,6 +53,16 @@ pub fn launch(
         }
     }
     Ok((config, bundle.product_name))
+}
+
+/// The tool for an AppImage changes each program below `usr/lib`, which breaks
+/// the digest of Node. It leaves `usr/share` alone.
+fn node_directory(format: &str, resources: &Path) -> Option<PathBuf> {
+    if format != "appimage" {
+        return Some(resources.into());
+    }
+    let prefix = resources.parent()?.parent()?;
+    Some(prefix.join("share").join(resources.file_name()?))
 }
 
 /// Resolve a packaged resource without using the current working directory.
@@ -87,6 +99,16 @@ pub fn resource_directory(bundle: &Application) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn node_has_its_own_place_in_an_appimage() {
+        let resources = Path::new("mount/usr/lib/notes");
+        for (format, place) in [("deb", "lib"), ("appimage", "share")] {
+            assert_eq!(
+                node_directory(format, resources),
+                Some(Path::new("mount/usr").join(place).join("notes"))
+            );
+        }
+    }
     #[test]
     fn build_identity_is_independent_of_the_current_directory() -> Result<()> {
         let profile = r#"{"identifier":"org.example.notes","productName":"Notebook","format":"app","packages":[]}"#;
