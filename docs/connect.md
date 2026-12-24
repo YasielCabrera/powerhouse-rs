@@ -251,6 +251,8 @@ The build applies these settings as TypeScript does, with the same file names.
 
 An installed site opens `.phd` and `.phdm` files. A site works offline unless `connect.app.offline` is `false`, also when the key is missing.
 
+The first visit stores the files of the site for offline use. This starts when the page had nothing to do for a second, at the latest after ten seconds. TypeScript starts it at once. The reason is a fault in WebKit, the engine of Safari. When a person leaves or reloads the page in the moment in which the service worker starts, the worker can stay unfinished until the browser quits. No site can repair this, because WebKit then also stops each later attempt. The site still works with a connection, and the first visit after a restart of the browser stores the files. The fault was seen in the WebKit builds for tests on macOS and Linux, and not in 73 attempts with released Safari 27.2.
+
 ### Serve a site below a base path
 
 Set `connect.app.basePath`, for example to `/connect`, when the address of the site has a path. All files and pages are then below `/connect/`. The path is fixed when the site is built. In TypeScript, a container can also set it at the start with `PH_CONNECT_BASE_PATH`.
