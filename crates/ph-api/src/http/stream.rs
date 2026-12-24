@@ -125,7 +125,9 @@ fn run(
     client: Option<Arc<Client>>,
 ) -> BoxStream<'static, Payload> {
     let signed = identity.claims().is_some();
-    let ctx = api.host.request(identity);
+    let caller = client.as_ref().map(|client| client.caller(&identity));
+    let mut ctx = api.host.request(identity);
+    ctx.caller = caller;
     let shutdown = api.host.shutdown.clone();
     async_stream::stream!{
         if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");return;}

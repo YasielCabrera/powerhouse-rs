@@ -77,9 +77,11 @@ async fn a_subscription_over_a_limit_gets_an_error() -> Result<()> {
     let mut probe = probe()?;
     probe.settings["server"]["limits"] =
         json!({"maxPackageSubscriptions": 3, "maxSubscriptions": 2});
+    probe.settings["server"]["trustForwardedHeaders"] = json!(true);
     let server = probe.start()?;
     let mut first = Socket::open(server.url(), &[]).await?;
-    let mut second = Socket::open(server.url(), &[]).await?;
+    let from = |address| [("x-forwarded-for", address)];
+    let mut second = Socket::open(server.url(), &from("192.0.2.2")).await?;
     for id in ["a", "b"] {
         first.start(id, &query("ticks", id)).await?;
         event(&first.next(id).await?)?;
@@ -88,6 +90,20 @@ async fn a_subscription_over_a_limit_gets_an_error() -> Result<()> {
     first.start("c", &query("ticks", "c")).await?;
     let refused = first.next("c").await?.to_string();
     ensure!(refused.contains("TOO_MANY_SUBSCRIPTIONS"), "{refused}");
+
+    // One caller has it too, over all its connections.
+    let mut more = Socket::open(server.url(), &[]).await?;
+    more.start("c", &query("ticks", "c")).await?;
+    let refused = more.next("c").await?;
+    let error = &refused["payload"]["errors"][0];
+    let message = "This caller already runs 2 subscriptions of packages.";
+    ensure!(error["message"] == message, "{refused}");
+    ensure!(error["extensions"]["code"] == "TOO_MANY_SUBSCRIPTIONS");
+    let streamed = socket::events(server.url(), &[], &query("ticks", "c")).await?;
+    ensure!(
+        json!(streamed).to_string().contains(message),
+        "{streamed:?}"
+    );
 
     second.start("d", &query("ticks", "d")).await?;
     event(&second.next("d").await?)?;

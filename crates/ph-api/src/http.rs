@@ -107,8 +107,8 @@ pub async fn within_limit(headers: &HeaderMap, body: Body, limit: usize) -> Opti
 pub fn too_slow(limit: Duration) -> String {
     format!("The request did not finish in {} seconds.", limit.as_secs())
 }
-/// Who asks, for the limit on running queries: the signed-in user, or else
-/// the address of the client.
+/// Who asks, for the limits of one caller: the signed-in user, or else the
+/// address of the client.
 struct Client(Option<String>);
 impl FromRequestParts<Api> for Client {
     type Rejection = Infallible;
@@ -133,15 +133,18 @@ impl FromRequestParts<Api> for Client {
     }
 }
 impl Client {
+    fn caller(&self, identity: &crate::Identity) -> String {
+        let user = identity.subject().address;
+        let caller = user.or_else(|| self.0.clone()).unwrap_or_default();
+        caller.to_ascii_lowercase()
+    }
     async fn enter(
         &self,
         host: &crate::Host,
         identity: &crate::Identity,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let user = identity.subject().address;
-        let caller = user.or_else(|| self.0.clone()).unwrap_or_default();
         let limit = host.limits.max_running_queries;
-        host.callers.enter(&caller, limit).await
+        host.callers.enter(&self.caller(identity), limit).await
     }
 }
 /// A load balancer waits only a short time for `/ready`.

@@ -394,7 +394,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.limits.maxMessageBytes` | number | `52428800` | The largest WebSocket message. |
 | `server.limits.maxConnections` | number | `1024` | Open connections, including WebSocket and event streams. |
 | `server.limits.headerSeconds` | number | `60` | How long a connection may wait for a complete request header. |
-| `server.limits.maxSubscriptions` | number | `256` | Running operations on one WebSocket. |
+| `server.limits.maxSubscriptions` | number | `256` | Running operations on one WebSocket, and open subscriptions of package subgraphs for one caller. |
 | `server.limits.maxPackageSubscriptions` | number | `1024` | Open subscriptions of package subgraphs, for all clients together. |
 | `server.limits.maxRunningQueries` | number | `64` | Running queries and mutations of one caller. Others wait in line. |
 | `server.limits.maxQueryCost` | number | `1000000` | Estimated work in one operation. |

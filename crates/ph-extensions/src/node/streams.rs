@@ -13,7 +13,7 @@ use std::{
     },
     task::Poll,
 };
-use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::StreamMap;
 
 #[derive(Default)]
@@ -182,7 +182,7 @@ impl super::Node {
         &self,
         mut request: Value,
         ctx: RequestContext,
-        place: OwnedSemaphorePermit,
+        place: ph_api::SubscriptionPlace,
     ) -> Result<Events> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         request["method"] = json!("subscribe");

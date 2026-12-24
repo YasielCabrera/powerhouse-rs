@@ -450,6 +450,7 @@ impl Host {
             host: self.clone(),
             origin: None,
             headers: Default::default(),
+            caller: None,
             indexes: None,
             models: self.reactor.registry(),
             identity,
@@ -638,6 +639,8 @@ impl Host {
 pub struct RequestContext {
     pub(crate) origin: Option<String>,
     pub(crate) headers: crate::Headers,
+    /// Who opened a network stream, for the limits of one caller.
+    pub(crate) caller: Option<String>,
     indexes: Option<(crate::WeakApi, std::collections::BTreeSet<String>)>,
     models: Arc<ph_sdk::Registry>,
     pub(crate) host: Host,
@@ -776,9 +779,9 @@ impl RequestContext {
     }
     /// A place for one subscription of a package. Hold it until the package
     /// has released the subscription.
-    pub fn package_subscription(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let limit = self.host.limits.max_package_subscriptions;
-        Ok(self.host.subscriptions.enter(limit)?)
+    pub fn package_subscription(&self) -> Result<crate::SubscriptionPlace> {
+        let caller = self.caller.as_deref().or(self.subject.address.as_deref());
+        Ok(self.host.subscriptions.enter(caller, &self.host.limits)?)
     }
     /// Whether the account may still ask, and whether this server can answer.
     pub fn valid(&self) -> Result<()> {
