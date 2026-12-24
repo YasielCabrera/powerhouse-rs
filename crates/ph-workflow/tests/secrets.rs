@@ -488,7 +488,11 @@ async fn a_step_sends_a_secret_variable_in_a_header() -> Result<()> {
     let sent = s.sent();
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|input| input["headers"]["x-key"] == KEY));
-    assert_eq!(run.error.as_deref(), Some("401 for \"[redacted:secret]\""));
+    let error = run.error.as_deref().context("error")?;
+    assert!(
+        error.ends_with("failed: 401 for \"[redacted:secret]\""),
+        "{error}"
+    );
     s.assert_hidden(&run).await?;
 
     // The entry of another workflow stays closed.

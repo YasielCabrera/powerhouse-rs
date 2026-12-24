@@ -1,9 +1,16 @@
 //! A running engine for tests: routes, scheduler and a way to wait for it.
 use anyhow::{Context, Result};
+use ph_api::{Api, ApiBuilder, Host, Identity};
 use ph_extensions::{CancellationToken, Task};
+use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_sdk::Reactor;
+use ph_secrets::{MasterKey, Vault};
 use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 pub fn flow(id: &str, trigger: Value, steps: Vec<Value>) -> Result<Workflow> {
     let mut previous = "start".to_owned();
@@ -24,6 +31,32 @@ pub fn flow(id: &str, trigger: Value, steps: Vec<Value>) -> Result<Workflow> {
         json!({"id":id,"definition":{"trigger":trigger,"steps":steps,"edges":edges}}),
     )?)
 }
+const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
+/// The two GraphQL APIs for an administrator.
+pub async fn api(engine: &Engine, store: &Arc<dyn Store>) -> Result<(Api, Identity)> {
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let permissions = Authorization::new(policy, [ADMIN.into()], true);
+    let credentials = Credentials::default();
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: ADMIN.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    credentials.grant(&claims, None)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let token = key.bearer(ADMIN, "eip155", 1, now, 3600, None)?;
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let host = Host::new(reactor, permissions, credentials);
+    let admin = host.authenticate(Some(&token))?;
+    let vault = Vault::open(store.clone(), MasterKey::generate()).await?;
+    let graph = RuntimeGraph::new(engine.clone(), vault, RuntimeOptions::default());
+    let api = ApiBuilder::new(host).graph(graph)?.graph(engine.clone())?;
+    Ok((api.build()?, admin))
+}
+
 pub fn memory() -> Arc<dyn Store> {
     Arc::new(MemoryStore::default())
 }

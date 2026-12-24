@@ -664,6 +664,11 @@ impl Engine {
     ) -> Result<Run> {
         let mut job = self.complete(job).await?;
         let now = self.store.now_ms().await?;
+        if status == Status::Succeeded {
+            job.entry.stopped(now)?;
+        }
+        let loops = job.entry.open_loops();
+        let error = error.map(|error| job.known.text(&error));
         let r = &mut job.entry.run;
         // The leg of a paused run ended with its pause.
         let leg = if r.paused() { None } else { Leg::of(r) };
@@ -675,8 +680,15 @@ impl Engine {
                 continue;
             }
             let step = r.steps.change(index);
-            match step.status {
-                StepStatus::Running if status == Status::Cancelled => {
+            let overdue = r.error_name.as_deref() == Some(DEADLINE);
+            match (step.status, loops.get(&index)) {
+                // As in TypeScript, each loop says at which item it was.
+                (StepStatus::Running, Some(item)) if status == Status::Failed || overdue => {
+                    let error = error.as_deref().unwrap_or("the run failed");
+                    step.status = StepStatus::Failed;
+                    step.error = Some(format!("Item {item}: {error}"));
+                }
+                (StepStatus::Running, _) if status == Status::Cancelled => {
                     step.status = StepStatus::Skipped;
                 }
                 // The step did its part, so its record says why the wait ended.
@@ -691,7 +703,7 @@ impl Engine {
             step.ended_at = Some(now);
         }
         r.status = status;
-        r.error = error.map(|error| job.known.text(&error));
+        r.error = error;
         r.finished_at = Some(now);
         let resolution = match r.error_name.as_deref() {
             Some(EXPIRED | DEADLINE) => crate::Resolution::Expired,

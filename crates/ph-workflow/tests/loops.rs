@@ -1,19 +1,12 @@
 //! Loops, and what the store and the API have of a run with many steps.
 use anyhow::{Context, Result, ensure};
-use ph_api::{Api, ApiBuilder, Host, Identity};
-use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::Reactor;
-use ph_secrets::{MasterKey, Vault};
 use ph_store::{Commit, Store};
 use ph_store_sqlite::SqliteStore;
 use ph_workflow::*;
-use std::{
-    sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Instant};
 #[allow(dead_code)]
 mod support;
-use support::memory;
+use support::{api, memory};
 
 fn step(id: &str, action: &str, config: Value) -> Value {
     json!({"id":id,"key":id,"pieceName":CORE,"pieceVersion":"1","actionName":action,"config":config})
@@ -327,14 +320,104 @@ async fn a_limit_of_the_run_is_an_error_of_the_loop() -> Result<()> {
             .run("flow", "one", numbers(50))
             .await?;
         assert_eq!(run.status, Status::Failed);
-        assert_eq!(run.error, run.steps[0].error);
-        assert!(run.error.is_some_and(|text| text.contains(name)));
+        let error = run.steps[0].error.clone().context("error")?;
+        assert!(error.contains(name), "{error}");
+        let error = format!("Step \"outer\" failed: {error}");
+        assert_eq!(run.error, Some(error));
 
         // A shorter loop fits.
         let run = start(nested(true))?.run("flow", "two", numbers(1)).await?;
         assert_eq!(run.status, Status::Succeeded);
         let outer = run.step("outer").context("outer")?;
         assert_eq!(outer.status, StepStatus::Succeeded);
+    }
+    Ok(())
+}
+
+/// Two items with two inner items each. The step `row` is different for each
+/// test.
+fn two_loops(row: Value) -> Workflow {
+    let mut flow = nested(false);
+    let row = serde_json::from_value(row).unwrap();
+    let place = flow.definition.steps.iter_mut().find(|s| s.id == "row");
+    *place.unwrap() = row;
+    flow
+}
+#[tokio::test]
+async fn a_stop_in_a_loop_ends_the_loops_with_success() -> Result<()> {
+    for config in [json!({}), json!({"status":201,"body":{"enough":true}})] {
+        let answers = config.get("status").is_some();
+        let mut flow = two_loops(step("row", "stop", config));
+        // The first inner item goes on, and the second one ends the run.
+        let inner = "{{steps.inner.output.index}}";
+        flow.definition.steps.push(serde_json::from_value(step(
+            "last",
+            "branch",
+            json!({"left":inner,"operator":"NUMBER_IS_EQUAL_TO","right":"2"}),
+        ))?);
+        let edges = &mut flow.definition.edges;
+        edges.retain(|e| e.to != "row");
+        for edge in [edge("inner", "each", "last"), edge("last", "true", "row")] {
+            edges.push(serde_json::from_value(edge)?);
+        }
+        let engine = Builder::new(memory()).workflow(flow)?.build()?;
+        let run = engine.run("flow", "one", json!([7, 8])).await?;
+        assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+        if answers {
+            assert_eq!(run.response.as_ref().and_then(|r| r.status), Some(201));
+        }
+        for (key, item, count) in [("inner", 2, 2), ("outer", 8, 1)] {
+            let step = run.step(key).context("loop")?;
+            assert_eq!(step.status, StepStatus::Succeeded, "{key}");
+            assert_eq!((&step.error, step.port.as_deref()), (&None, Some("next")));
+            assert!(step.ended_at.is_some());
+            // As in TypeScript, `item` and `index` are the last ones of the
+            // list, and `iterations` has only what ran.
+            let output = &step.output;
+            assert_eq!(
+                (&output["item"], &output["index"]),
+                (&json!(item), &json!(2))
+            );
+            assert_eq!(output["iterations"].as_array().map(Vec::len), Some(count));
+        }
+        let outer = &run.step("outer").context("outer")?.output["iterations"][0];
+        assert_eq!(outer["steps"]["inner"]["count"], 2);
+        assert!(run.steps.iter().all(|step| !step.path.contains("outer[2]")));
+        assert!(run.step("done").is_none());
+        let mut ends = run.steps.iter().filter(|step| step.key == "end");
+        assert!(ends.all(|step| step.status == StepStatus::Skipped));
+        assert_eq!(json!(engine.get(&run.id).await?), json!(run));
+        // A rerun takes the stop step as done, and ends in the same place.
+        let again = engine.rerun(&run.id, "two").await?;
+        let again = engine.drive(&again.id).await?;
+        assert_eq!(again.status, Status::Succeeded, "{:?}", again.error);
+        for key in ["inner", "outer"] {
+            let (step, first) = (again.step(key), run.step(key));
+            let output = |step: Option<&StepRecord>| step.map(|step| step.output.clone());
+            assert_eq!(output(step), output(first));
+            assert_eq!(step.map(|step| step.status), Some(StepStatus::Succeeded));
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn the_error_of_a_loop_names_its_item() -> Result<()> {
+    let config = json!({"value":"{{steps.inner.output.item}}","rejectValues":[2]});
+    let mut row = step("row", "assert", config);
+    row["retry"] = json!({"maxAttempts":2,"backoff":"FIXED","initialDelaySeconds":0});
+    let engine = Builder::new(memory()).workflow(two_loops(row))?.build()?;
+    let run = engine.run("flow", "one", json!([7, 8])).await?;
+    assert_eq!(run.status, Status::Failed);
+    let detail = run.step("row").and_then(|step| step.error.clone());
+    let error = format!(
+        "Step \"row\" failed after 2 attempts: {}",
+        detail.context("row")?
+    );
+    assert_eq!(run.error.as_ref(), Some(&error));
+    for (key, item) in [("inner", 2), ("outer", 1)] {
+        let step = run.step(key).context("loop")?;
+        assert_eq!(step.status, StepStatus::Failed);
+        assert_eq!(step.error, Some(format!("Item {item}: {error}")), "{key}");
     }
     Ok(())
 }
@@ -369,32 +452,6 @@ async fn a_rerun_takes_the_items_that_are_done() -> Result<()> {
     assert_eq!(status("loop[3]/row"), Some(StepStatus::Failed));
     assert_eq!(second.trigger, first.trigger);
     Ok(())
-}
-
-const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
-/// The two GraphQL APIs for an administrator.
-async fn api(engine: &Engine, store: &Arc<dyn Store>) -> Result<(Api, Identity)> {
-    let policy = AuthorizationPolicy::DocumentPermissions;
-    let permissions = Authorization::new(policy, [ADMIN.into()], true);
-    let credentials = Credentials::default();
-    let key = AppKey::generate();
-    let claims = Claims {
-        address: ADMIN.into(),
-        app_key: key.did().into(),
-        chain_id: 1,
-        network_id: "eip155".into(),
-        expires_at: None,
-    };
-    credentials.grant(&claims, None)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    let token = key.bearer(ADMIN, "eip155", 1, now, 3600, None)?;
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
-    let host = Host::new(reactor, permissions, credentials);
-    let admin = host.authenticate(Some(&token))?;
-    let vault = Vault::open(store.clone(), MasterKey::generate()).await?;
-    let graph = RuntimeGraph::new(engine.clone(), vault, RuntimeOptions::default());
-    let api = ApiBuilder::new(host).graph(graph)?.graph(engine.clone())?;
-    Ok((api.build()?, admin))
 }
 
 #[tokio::test]
@@ -501,5 +558,37 @@ async fn loop_times() -> Result<()> {
             time.as_secs_f64() * 1000. / f64::from(count)
         );
     }
+    Ok(())
+}
+
+/// Prints the time of each part of a loop that waits for a person at each item.
+#[tokio::test]
+#[ignore = "a measurement for a release build"]
+async fn loop_wait_times() -> Result<()> {
+    let waits = flow(
+        vec![
+            step("loop", "loop", json!({"items":"{{trigger.payload}}"})),
+            step("ask", "approval", json!({"title":"Item"})),
+        ],
+        vec![edge("start", "next", "loop"), edge("loop", "each", "ask")],
+    );
+    let dir = tempfile::tempdir()?;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(dir.path().join("db")).await?);
+    let engine = Builder::new(store).workflow(waits)?.build()?;
+    let mut run = engine.run("flow", "one", numbers(1_000)).await?;
+    let mut started = Instant::now();
+    for item in 1..=1_000 {
+        let wait = &run.waiting.as_ref().context("no wait")?.waitpoint_id;
+        engine
+            .resume(&run.id, wait, json!({"approved":true}))
+            .await?;
+        run = engine.drive(&run.id).await?;
+        if item % 200 == 0 {
+            let time = started.elapsed().as_secs_f64() * 1000. / 200.;
+            println!("items {} to {item}: {time:.2} ms for each item", item - 199);
+            started = Instant::now();
+        }
+    }
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     Ok(())
 }
