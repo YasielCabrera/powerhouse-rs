@@ -7,7 +7,6 @@ use ph_runtime::{Config, Runtime};
 use ph_store::{MemoryStore, Store};
 use serde_json::{Value, json};
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -58,12 +57,13 @@ impl Options {
             "{} exists, so this app has a Rust database already",
             target.display()
         );
-        let work = tempfile::tempdir()?;
+        let work = ph_identity::private::TemporaryFolder::new()?;
         // On the same disk as the target, so that one rename publishes it.
         let staging = tempfile::Builder::new()
             .prefix("switchboard-import-")
             .tempdir_in(&parent)?;
-        config.data_dir = staging.path().into();
+        // A new folder is private. It keeps that under its last name.
+        config.data_dir = staging.path().join("switchboard");
         config.forget_drives()?;
         let stage = Arc::new(MemoryStore::default());
         let trial = builder(config.clone()).store(stage.clone()).open().await?;
@@ -81,7 +81,7 @@ impl Options {
         };
         database.close().await;
         result?;
-        fs::rename(staging.path(), &target)
+        ph_packages::archive::rename_folder(&config.data_dir, &target)
             .with_context(|| format!("could not create {}", target.display()))?;
         Ok(report)
     }

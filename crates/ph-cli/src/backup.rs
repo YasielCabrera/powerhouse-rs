@@ -119,7 +119,7 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
     ensure!(runtime.store().writable(), "lost ownership during backup");
-    fs::rename(temp, path)?;
+    ph_packages::archive::rename_folder(temp, path)?;
     Ok(
         json!({"backup":path,"head":snapshot.head,"sha256":manifest.store_sha256,"key":manifest.identity,"attachments":files.len(),"includesApplicationKey":false}),
     )

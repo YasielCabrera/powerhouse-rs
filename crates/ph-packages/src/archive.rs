@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -236,8 +237,25 @@ pub fn unpack(path: &Path, destination: &Path, expected_sha256: &str) -> Result<
         !destination.try_exists()?,
         "installation directory already exists"
     );
-    fs::rename(stage.path(), destination)?;
+    rename_folder(stage.path(), destination)?;
     Ok(receipt)
+}
+
+/// Give a finished folder its name. Windows refuses that while another program,
+/// such as a virus scanner, reads one of the new files, so wait for it.
+pub fn rename_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    const PATIENCE: Duration = Duration::from_secs(20);
+    // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
+    let in_use = |error: &io::Error| cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32));
+    let start = Instant::now();
+    loop {
+        match fs::rename(from, to) {
+            Err(error) if in_use(&error) && !to.exists() && start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
 }
 
 impl Receipt {
@@ -337,4 +355,24 @@ impl Receipt {
     pub fn filename(&self) -> String {
         format!("{}.ph-package", self.sha256)
     }
+}
+
+#[test]
+fn a_folder_gets_its_name_after_another_program_read_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("new"), dir.path().join("done"));
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("file"), "text").unwrap();
+    let scanner = File::open(from.join("file")).unwrap();
+    let reads = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(scanner);
+    });
+    rename_folder(&from, &to).unwrap();
+    reads.join().unwrap();
+    assert_eq!(fs::read_to_string(to.join("file")).unwrap(), "text");
+    // An earlier folder is not an obstacle that goes away.
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("file"), "other").unwrap();
+    assert!(rename_folder(&from, &to).is_err());
 }

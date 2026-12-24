@@ -396,7 +396,11 @@ impl Options {
             super::backup::write(&self.output.join(&name), approved.bytes(&name)?)?;
         }
         if self.standalone {
-            fs::rename(dir.join("node_modules"), self.output.join("node_modules"))?;
+            let (from, to) = (&dir, &self.output);
+            ph_packages::archive::rename_folder(
+                &from.join("node_modules"),
+                &to.join("node_modules"),
+            )?;
         }
         super::backup::write(&path, &bytes)?;
         ensure!(
