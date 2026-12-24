@@ -7,6 +7,7 @@ use crate::{
     journal::{Job, RUNS},
     json,
     redact::{Known, is_marked, marks, unavailable, was_marked, withhold},
+    template::UNAVAILABLE_VALUE,
 };
 use ph_secrets::{RUN_VALUES, Vault};
 use ph_store::{Commit, Store};
@@ -411,7 +412,7 @@ impl Engine {
 /// The error of a step that would read a value which is gone.
 pub(crate) fn missing(input: &Value, resume: Option<&Value>) -> Option<Failure> {
     let why = unavailable(input).or_else(|| resume.and_then(unavailable))?;
-    Some(Failure::new("ExpressionError", why))
+    Some(Failure::new(UNAVAILABLE_VALUE, why))
 }
 
 #[cfg(test)]

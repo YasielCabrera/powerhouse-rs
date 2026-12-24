@@ -12,15 +12,40 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-/// The value that a path names does not exist.
+/// Why an expression has no value.
 #[derive(Debug)]
-struct Unresolved(String);
-impl std::fmt::Display for Unresolved {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Unresolved reference {{{{{}}}}}", self.0)
+enum Mistake {
+    /// The text of the expression has an error.
+    Syntax(String),
+    /// The value that a path names does not exist.
+    Unresolved(String),
+    /// The value exists, but nobody can read it any more.
+    Unavailable(String),
+}
+impl Mistake {
+    /// The name that TypeScript gives to this error.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Syntax(_) => "ExpressionSyntaxError",
+            Self::Unresolved(_) => "UnresolvedReferenceError",
+            Self::Unavailable(_) => UNAVAILABLE_VALUE,
+        }
     }
 }
-impl std::error::Error for Unresolved {}
+impl std::fmt::Display for Mistake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unresolved(path) => write!(f, "Unresolved reference {{{{{path}}}}}"),
+            Self::Syntax(why) | Self::Unavailable(why) => f.write_str(why),
+        }
+    }
+}
+impl std::error::Error for Mistake {}
+fn is_unresolved(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(Mistake::Unresolved(_)))
+}
+/// The name of the error of a step that reads a value which is gone.
+pub(crate) const UNAVAILABLE_VALUE: &str = "UnavailableValueError";
 
 enum Part {
     Key(String),
@@ -61,10 +86,10 @@ impl<'a> Parser<'a> {
     fn fail<T>(&self, detail: &str) -> Result<T> {
         let read = &self.source[..self.source.len() - self.rest.len()];
         let at = read.encode_utf16().count();
-        bail!(
+        bail!(Mistake::Syntax(format!(
             "Invalid expression {{{{{}}}}}: {detail} at position {at}",
             self.source
-        )
+        )))
     }
     fn skip_space(&mut self) {
         self.rest = self.rest.trim_start_matches(ecma::is_space);
@@ -214,7 +239,7 @@ fn read<'a>(scope: &'a Value, path: &[Part]) -> Result<Option<Cow<'a, Value>>> {
     let mut current = Some(Cow::Borrowed(scope));
     for part in path {
         if let Some(why) = current.as_deref().and_then(withheld) {
-            bail!("{why}");
+            bail!(Mistake::Unavailable(why.into()));
         }
         current = match current {
             Some(Cow::Borrowed(value)) => member(value, part),
@@ -223,7 +248,7 @@ fn read<'a>(scope: &'a Value, path: &[Part]) -> Result<Option<Cow<'a, Value>>> {
         };
     }
     if let Some(why) = current.as_deref().and_then(unavailable) {
-        bail!("{why}");
+        bail!(Mistake::Unavailable(why.into()));
     }
     Ok(current)
 }
@@ -305,7 +330,7 @@ fn eval(scope: &Value, code: &str) -> Result<Value> {
     }
     // Only the last one has to exist.
     match missing {
-        Some(source) => bail!(Unresolved(source)),
+        Some(source) => bail!(Mistake::Unresolved(source)),
         None => Ok(found),
     }
 }
@@ -375,12 +400,10 @@ pub(crate) fn step_input(scope: &Value, step: &Step) -> std::result::Result<Valu
         config => resolve(scope, config),
     };
     input.map_err(|error| {
-        let missing = error.is::<Unresolved>();
-        let name = if missing {
-            "UnresolvedReferenceError"
-        } else {
-            "ExpressionError"
-        };
+        // TypeScript has none of the limits, so their error has its own name.
+        let name = error
+            .downcast_ref()
+            .map_or("ExpressionError", Mistake::name);
         Failure::new(name, error.to_string())
     })
 }
@@ -407,7 +430,7 @@ fn resolve_condition(scope: &Value, config: &Map<String, Value>) -> Result<Value
     let mut input = resolve(scope, &Value::Object(rest))?;
     match resolve(scope, &left) {
         Ok(value) => input["left"] = value,
-        Err(error) if error.is::<Unresolved>() => {}
+        Err(error) if is_unresolved(&error) => {}
         Err(error) => return Err(error),
     }
     Ok(input)
@@ -467,7 +490,7 @@ fn a_text_and_a_path_read_values_as_in_javascript() -> Result<()> {
         "{{text[0]}}",
     ] {
         let error = resolve(&scope, &json!(text)).unwrap_err();
-        assert!(error.is::<Unresolved>(), "{text}: {error}");
+        assert!(is_unresolved(&error), "{text}: {error}");
     }
     Ok(())
 }
