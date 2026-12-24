@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use ph_switchboard::Options;
+use ph_switchboard::{Options, runtime::LOST};
 use ph_tracker::service::{service, starter};
 use std::pin::pin;
 #[derive(Parser)]
@@ -60,9 +60,9 @@ async fn serve(args: Args) -> Result<()> {
         "Open {}/graphql and run {{ searchCards {{ total results {{ board card {{ title }} }} }} }}",
         server.url()
     );
-    tokio::select! {
-        _=server.lost().cancelled_owned()=>(),
-        result=stop=>result?,
-    }
-    server.stop().await
+    let result = tokio::select! {
+        _=server.lost().cancelled_owned()=>Err(anyhow::anyhow!(LOST)),
+        result=stop=>result
+    };
+    result.and(server.stop().await)
 }

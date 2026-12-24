@@ -44,6 +44,16 @@ port = 3000
 
 A project from an earlier version has only the table `desktop`. `ph-rs run switchboard` prints the lines to add. The server of an older notes project reads the port from `PORT` and not from `--port`. Copy the new [`switchboard.rs`](../crates/ph-cli/templates/switchboard.rs.in) to get the options.
 
+When another process takes the store of a server, `ph-switchboard` and the servers of new projects end with the exit code 1 and the reason. A server from an earlier version only closes then. It ends with 1 if closing fails, and otherwise with 0, so a supervisor that waits for an error can leave it off. To change your project, update the SDK, copy the new `switchboard.rs`, or replace the last lines of `serve` in yours:
+
+```rust
+let result = tokio::select! {
+    _ = server.lost().cancelled_owned() => Err(anyhow::anyhow!(ph_switchboard::runtime::LOST)),
+    result = stop => result,
+};
+result.and(server.stop().await)
+```
+
 A name that ends in `.json`, or a folder in `hosts/` of a TypeScript project, starts a [host](operations.md#run-a-host). The app wins when both have the same name.
 
 ### Run a second copy

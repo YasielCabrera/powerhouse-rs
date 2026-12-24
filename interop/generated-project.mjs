@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 /// Run the commands that the workflow of the project runs on GitHub.
@@ -67,5 +68,30 @@ export function forgetRepository(folder) {
     for (const name of readdirSync(cache))
       if (name.startsWith(basename(folder) + "-"))
         rmSync(join(cache, name), { recursive: true, force: true });
+  }
+}
+
+/// Become the writer of the SQLite store in `folder`. A server that was away
+/// for longer than its lease finds this when it comes back.
+export function takeStore(folder) {
+  const db = new DatabaseSync(join(folder, "reactor.sqlite3"));
+  try {
+    db.exec("PRAGMA busy_timeout = 10000; BEGIN IMMEDIATE");
+    const row = "namespace = '$ph/lease' AND entry_key = 'runtime/writer'";
+    const { revision, payload } = db
+      .prepare(`SELECT revision, payload FROM ph_store_kv WHERE ${row}`)
+      .get();
+    const lease = {
+      ...JSON.parse(payload),
+      owner: "another server",
+      fence: revision + 1,
+      expiresAtMs: Date.now() + 600000,
+    };
+    db.prepare(
+      `UPDATE ph_store_kv SET revision = ?, payload = ? WHERE ${row}`,
+    ).run(lease.fence, JSON.stringify(lease));
+    db.exec("COMMIT");
+  } finally {
+    db.close();
   }
 }
