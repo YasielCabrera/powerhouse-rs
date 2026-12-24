@@ -34,15 +34,16 @@ fn quoted(text: &str) -> String {
 
 /// Which script calls the associations.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Script {
-    Packager,
+pub(super) enum Script<'a> {
+    /// With the program of an earlier version of the app, if it had another one.
+    Packager(Option<&'a str>),
     Tauri,
 }
 
 /// The part of an NSIS script that writes and removes the associations. The
 /// registry has one namespace for the names of all apps, and each extension
 /// needs its own. An empty list still removes the ones of an earlier version.
-pub(super) fn nsis(list: &[FileAssociation], identifier: &str, script: Script) -> String {
+pub(super) fn nsis(list: &[FileAssociation], identifier: &str, script: Script<'_>) -> String {
     let (mut install, mut forget, mut write) = (vec![], vec![], vec![]);
     fn call(to: &mut Vec<String>, name: &str, args: &[&str]) {
         let args: Vec<_> = args.iter().map(|text| quoted(text)).collect();
@@ -62,13 +63,19 @@ pub(super) fn nsis(list: &[FileAssociation], identifier: &str, script: Script) -
     call(&mut uninstall, "FILES_SWEEP", &[identifier]);
     install.extend(forget);
     install.extend(uninstall.iter().cloned());
+    let replace = match script {
+        Script::Packager(Some(earlier)) => include_str!("../../templates/earlier.nsh.in")
+            .replace("__EARLIER__", earlier)
+            .replace("__FORGET__", &install.join("\n")),
+        _ => String::new(),
+    };
     install.extend(write);
     let hooks = match script {
         // cargo-packager has a place for sections before its own, and no other.
         // Its section can still stop, and then there is no app to open.
-        Script::Packager => {
+        Script::Packager(_) => {
             r#"Section "-Associations"
-  !insertmacro FILES_INSTALL
+__REPLACE__  !insertmacro FILES_INSTALL
 SectionEnd
 Function .onInstFailed
   ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -87,21 +94,24 @@ FunctionEnd"#
     let text = include_str!("../../templates/associations.nsh.in")
         .replace("__INSTALL__", &install.join("\n"))
         .replace("__UNINSTALL__", &uninstall.join("\n"))
-        .replace("__HOOKS__", hooks);
+        .replace("__HOOKS__", hooks)
+        .replace("__REPLACE__", &replace);
     format!("\u{feff}{text}")
 }
 
-/// Add the associations to the settings of cargo-packager.
+/// Add the associations to the settings of cargo-packager. `earlier` is the
+/// program that the app had before it got a name of its own.
 pub(super) fn declare(
     list: &[FileAssociation],
     identifier: &str,
+    earlier: Option<&str>,
     work: &Path,
     config: &mut Value,
 ) -> Result<()> {
     let format = config["formats"][0].as_str().unwrap_or_default().to_owned();
     if format == "nsis" {
         let file = work.join("associations.nsh");
-        fs::write(&file, nsis(list, identifier, Script::Packager))?;
+        fs::write(&file, nsis(list, identifier, Script::Packager(earlier)))?;
         let include = format!("!include \"{}\"", file.display());
         config["nsis"] = json!({"preinstallSection":include});
         return Ok(());
@@ -181,7 +191,7 @@ mod tests {
             if format == "deb" {
                 config["deb"] = json!({"section":"utils","depends":["libc6"]});
             }
-            declare(&list, "org.example.notes", dir.path(), &mut config)?;
+            declare(&list, "org.example.notes", None, dir.path(), &mut config)?;
             Ok(config)
         };
         let app = declared("app")?;
@@ -204,6 +214,25 @@ mod tests {
         ] {
             assert!(script.contains(part), "{script}");
         }
+        // Nothing of an earlier program, because this app always had its own.
+        assert!(!script.contains("/redef"), "{script}");
+        let script = nsis(
+            &list,
+            "org.example.notes",
+            Script::Packager(Some("ph-window")),
+        );
+        let section = script.split_once("Section \"-Associations\"").unwrap().1;
+        let (replace, _) = section.split_once("!insertmacro FILES_INSTALL").unwrap();
+        for part in [
+            r#"Delete "$INSTDIR\ph-window.exe""#,
+            r#"!define /redef MAINBINARYNAME "ph-window""#,
+            r#"FILES_UNASSOCIATE "phd" "Field Note""#,
+            r#"FILES_SWEEP "org.example.notes""#,
+            "FILES_RESTORE",
+        ] {
+            assert!(replace.contains(part), "{script}");
+        }
+        assert!(!replace.contains("FILES_ASSOCIATE"), "{script}");
         assert!(declared("wix").unwrap_err().to_string().contains("nsis"));
         let debian = declared("deb")?;
         assert_eq!(
@@ -246,12 +275,12 @@ mod tests {
         assert!(!super::types(&odd).contains("mime-type"));
         // A version without documents gives up the files of the one before.
         let mut none = json!({"formats":["nsis"]});
-        declare(&[], "org.example.notes", dir.path(), &mut none)?;
+        declare(&[], "org.example.notes", None, dir.path(), &mut none)?;
         let script = fs::read_to_string(dir.path().join("associations.nsh"))?;
         assert!(script.contains("FILES_SWEEP \"org") && !script.contains("FILES_ASSOCIATE \""));
         // An app without documents has the same settings as before.
         let mut plain = json!({"formats":["deb"]});
-        declare(&[], "org.example.notes", dir.path(), &mut plain)?;
+        declare(&[], "org.example.notes", None, dir.path(), &mut plain)?;
         assert_eq!(plain, json!({"formats":["deb"]}));
         Ok(())
     }

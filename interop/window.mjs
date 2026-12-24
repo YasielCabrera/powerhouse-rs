@@ -598,8 +598,12 @@ async function installer() {
     "window.json",
   ]);
   const [installed] = build.artifacts;
+  // Each app has its own program, so that two of them can be installed.
+  const programName = build.application.identifier
+    .toLowerCase()
+    .replaceAll(".", "-");
   invoke("/usr/bin/codesign", ["--verify", "--deep", "--strict", installed]);
-  const program = join(installed, "Contents/MacOS/ph-window");
+  const program = join(installed, "Contents/MacOS", programName);
   await verifyProfile(program, []);
   const settings = join(installed, "Contents/Resources/services.json");
   const service = JSON.parse(readFileSync(settings, "utf8"));

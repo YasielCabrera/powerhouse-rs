@@ -98,6 +98,16 @@ struct Desktop {
     #[serde(default)]
     file_associations: Vec<FileAssociation>,
 }
+/// The program of an app around `ph-window`. All these apps have the same
+/// executable, but Debian refuses two packages with the same files, and an MSI
+/// installer replaces the app with the same program. The names of the package
+/// files, the menu entry and the icon follow it.
+///
+/// cargo-packager cuts a name at its last dot, so the name has none.
+fn program(identifier: &str) -> String {
+    identifier.to_ascii_lowercase().replace('.', "-")
+}
+
 fn target(requested: Option<&str>) -> Result<&str> {
     let supported: &[&str] = match std::env::consts::OS {
         "macos" => &["app", "dmg"],
@@ -479,7 +489,11 @@ impl Options {
         }
         licenses.write(&work, LICENSE)?;
         resources.extend([json!(LICENSE), json!(THIRD_PARTY)]);
-        let binary = executable.file_name().context("missing binary name")?;
+        let earlier = self.connect.as_ref().map(|_| settings.binary.clone());
+        if earlier.is_some() {
+            settings.binary = program(&app.identifier);
+        }
+        let binary = format!("{}{}", settings.binary, std::env::consts::EXE_SUFFIX);
         fs::copy(&executable, work.join(binary))?;
         let path = self
             .icon
@@ -512,6 +526,7 @@ impl Options {
         files::declare(
             &settings.file_associations,
             &app.identifier,
+            earlier.as_deref(),
             &work,
             &mut config,
         )?;
@@ -567,5 +582,19 @@ impl Options {
         Ok(
             json!({"directory":output,"artifacts":artifacts,"application":app,"version":pkg["version"],"debug":self.debug,"signature":signer.as_ref().map(Signer::describe)}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::program;
+
+    #[test]
+    fn each_window_app_has_a_program_of_its_own() {
+        assert_eq!(
+            program("org.example.Field-Notes"),
+            "org-example-field-notes"
+        );
+        assert_ne!(program("org.example.notes"), program("org.example.tasks"));
     }
 }
