@@ -58,8 +58,13 @@ const reference = await load(
     from("buildDescriptor", runtime + "pieces/activepieces/descriptor.ts"),
     from("clientAuth", runtime + "reactor/piece-catalog.ts"),
     from(
-      "catalogEntry, actionsResult, triggersResult, detailResult",
+      "catalogEntry, actionsResult, triggersResult, detailResult, localSearchPiece",
       runtime + "reactor/local-catalog.ts",
+    ),
+    from("indexPieces, searchIndex", runtime + "reactor/block-search.ts"),
+    from(
+      "fromOutputSchema, fromSample, scheduleTriggerTree, webhookTriggerTree",
+      runtime + "reactor/output-tree.ts",
     ),
     from(
       "createRuntimeClient",
@@ -68,6 +73,9 @@ const reference = await load(
   ].join("\n"),
 );
 const json = (value) => JSON.parse(JSON.stringify(value));
+/** GraphQL has a null where an answer of TypeScript has no field. */
+const withoutNulls = (value) =>
+  JSON.parse(JSON.stringify(value, (_, inner) => inner ?? undefined));
 const core = json(
   reference.describeBuiltinPiece(
     reference.builtinPiece(reference.CORE_PIECE_NAME),
@@ -100,11 +108,15 @@ const rust = await load(
     "\nexport { describePiece };",
 );
 const require = createRequire(import.meta.url);
-/** A published package and the name of its piece. */
+const exports = [];
+/** A published package and its piece, whose name goes to `exports`. */
 const published = (name) => {
   const { version } = require(`@activepieces/piece-${name}/package.json`);
   const exported = require(`@activepieces/piece-${name}`);
-  const piece = Object.values(exported).find((v) => v?.actions && v?.triggers);
+  const [own, piece] = Object.entries(exported).find(
+    ([, v]) => v?.actions && v?.triggers,
+  );
+  exports.push(own);
   return { packageName: `@activepieces/piece-${name}`, version, piece };
 };
 const names = ["http", "rss", "store", "subflows", "webhook"];
@@ -317,10 +329,12 @@ try {
   const create = ["identity", "create", "--password-stdin"];
   const { account } = await ph(...own, ...create);
   await ph(...own, "identity", "grant");
-  await ph(
-    ...["package", "import", resolve("node_modules", http.packageName)],
-    ...["http", "--no-models", "--piece", "http"],
-  );
+  const installed = pieces.slice(0, names.length);
+  for (const [i, { packageName }] of installed.entries())
+    await ph(
+      ...["package", "import", resolve("node_modules", packageName)],
+      ...[names[i], "--no-models", "--piece", exports[i]],
+    );
   const token = await text(...own, "access-token", "--expiry", "600s");
   const settings = join(root, "server.json");
   const trigger = {
@@ -332,7 +346,10 @@ try {
   writeFileSync(
     settings,
     JSON.stringify({
-      node: { dataDir: "data", packages: ["http/powerhouse.json"] },
+      node: {
+        dataDir: "data",
+        packages: names.map((name) => name + "/powerhouse.json"),
+      },
       server: { port: 0 },
       authorization: { policy: "ADMIN_ONLY", admins: [account.address] },
       workflows: [{ id: "w", definition: { trigger, steps: [], edges: [] } }],
@@ -409,6 +426,68 @@ try {
         field,
       );
   }
+
+  // The search over the installed pieces, and what a block gives to later ones.
+  const descriptors = installed.map((v) =>
+    json(reference.buildDescriptor(v.piece, v)),
+  );
+  const index = reference.indexPieces(
+    descriptors.map((v) =>
+      reference.localSearchPiece(v, v.source.packageName, v.source.version),
+    ),
+  );
+  const queries = [
+    ...["http", "HTTP request", "request", "send htpp", "reqest", "feed new"],
+    ...["store", "Storage", "put", "web hook", "webhok", "catch", "flow"],
+    ...["call sub-flow", "get", "é", "", "  ", "approval", "e", "response"],
+    ...["respnose", "core", "communication", "developer tools", "nothing at"],
+  ];
+  let found = 0;
+  for (const kind of ["action", "trigger"])
+    for (const query of queries) {
+      const { pieces: hits, ...rest } = await client.searchPieces(query, {
+        kind,
+      });
+      const expected = json(reference.searchIndex(index, query, { kind }));
+      assert.deepEqual(withoutNulls(hits), withoutNulls(expected), query);
+      assert.equal(rest.status, "ready");
+      found += hits.length;
+    }
+  assert(found > 20, `only ${found} pieces found`);
+  const tree = (pieceName, pieceVersion, kind, name) =>
+    ask(
+      "blockOutputTree(block:$block)",
+      { block: { pieceName, pieceVersion, kind, name } },
+      "$block:BlockInput!",
+    );
+  let trees = 0;
+  for (const { source: origin, ...descriptor } of descriptors)
+    for (const kind of ["action", "trigger"])
+      for (const block of descriptor[kind + "s"]) {
+        const { outputSchema, sampleData } = block;
+        const fields = outputSchema?.fields?.length > 0;
+        const nodes = fields
+          ? reference.fromOutputSchema(outputSchema)
+          : reference.fromSample(sampleData);
+        const source = fields ? "schema" : nodes.length ? "sample" : "none";
+        assert.deepEqual(
+          await tree(origin.packageName, origin.version, kind, block.name),
+          json({ source, nodes }),
+          block.name,
+        );
+        trees++;
+      }
+  for (const [name, nodes] of Object.entries({
+    schedule: reference.scheduleTriggerTree(),
+    webhook: reference.webhookTriggerTree(),
+  }))
+    assert.deepEqual(
+      await tree(core.source.packageName, "1", "trigger", name),
+      json({ source: "static", nodes }),
+    );
+  console.log(
+    `PASS ${queries.length} searches and the outputs of ${trees} blocks are those of TypeScript`,
+  );
   const closed = once(server, "close");
   assert(await requestStop(server.pid));
   assert.equal((await closed)[0], 0);

@@ -116,10 +116,9 @@ async fn editor_contract_gates_secrets_samples_waitpoints_and_run_history() -> R
             json!({}),
         )
         .await?;
-    assert_eq!(
-        catalog["searchPieces"]["pieces"][0]["blocks"][0]["name"],
-        "approval"
-    );
+    // As in TypeScript, the search leaves the core blocks to the editor.
+    let nothing = json!({"status":"ready","indexedPieces":0,"pieces":[]});
+    assert_eq!(catalog["searchPieces"], nothing);
     assert_eq!(catalog["triggerStates"][0]["triggerName"], "manual");
     assert_eq!(catalog["blockResolutions"].as_array().unwrap().len(), 4);
     let core: Value =
