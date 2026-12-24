@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { rust, until } from "../../../../interop/mesh-peer.mjs";
+import { openDrive } from "../launch.mjs";
 
 const plugins = "@powerhousedao/connect/plugins/";
 export const composition = [
@@ -179,10 +180,7 @@ export async function features({ page, origin, id, warnings, temp, online }) {
   }
   // The online client of TypeScript cannot add a document to a Reactor Drive.
   if (online) return;
-  await page
-    .getByRole("link", { name: "Trip planning", exact: true })
-    .first()
-    .click();
+  await openDrive(page, "Trip planning");
   await find("Field notes").waitFor();
   const transfer = await page.evaluateHandle(
     ([name, data]) => {

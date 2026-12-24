@@ -7,7 +7,11 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
-import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
+import {
+  browserName,
+  launch,
+  openDrive,
+} from "../../ph-connect-worker/tests/launch.mjs";
 import { stopServer } from "./stop.mjs";
 
 const tmp = mkdtempSync(join(tmpdir(), "tracker-web-"));
@@ -106,10 +110,7 @@ try {
       page.on("console", (m) => console.log(m.type(), m.text().slice(0, 220)));
     page.on("pageerror", (e) => console.error(e.message));
     await page.goto(origin);
-    await page
-      .getByRole("link", { name: "Tracker sample", exact: true })
-      .first()
-      .click();
+    await openDrive(page, "Tracker sample");
     await page.getByText("Launch readiness", { exact: true }).first().click();
     const btn = (name) => page.getByRole("button", { name, exact: true });
     const card = (title) => btn("Edit " + title);
