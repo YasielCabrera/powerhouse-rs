@@ -624,13 +624,15 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
 
 #[tokio::test]
 async fn a_long_step_reports_progress_and_holds_up_nobody() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("finish");
     let (engine, server) = serve(
         builder(memory())
             .await?
             .workflow(flow(
                 "slow",
                 Value::Null,
-                vec![step("a", "progress", json!({}))],
+                vec![step("a", "progress", json!({"file":file}))],
             )?)?
             .workflow(flow(
                 "quick",
@@ -649,8 +651,11 @@ async fn a_long_step_reports_progress_and_holds_up_nobody() -> Result<()> {
     let quick = engine.fire("quick", "1", json!({})).await?;
     ended(&engine, &quick.id).await?;
     assert!(!engine.get(&slow.id).await?.status.terminal());
-    // Stopping lets the step finish, and the next start needs no repair.
-    server.stop().await?;
+    // Stopping lets the step finish, and the next start needs no repair. The
+    // step can end only after the stop began.
+    let (stopped, finished) = tokio::join!(server.stop(), async { std::fs::write(&file, "") });
+    finished?;
+    stopped?;
     let run = engine.get(&slow.id).await?;
     assert_eq!(run.steps[0].output["percent"], 100);
     assert_eq!(engine.drive(&slow.id).await?.status, Status::Succeeded);
