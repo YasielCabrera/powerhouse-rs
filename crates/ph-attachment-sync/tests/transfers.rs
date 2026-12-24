@@ -233,6 +233,7 @@ async fn an_interrupted_transfer_waits_and_then_continues() -> Result<()> {
     // The server has the reference and not yet the file. That is no failure.
     let report = pair.transfer(TransferMode::Auto).await?;
     assert_eq!((report.pending, report.failed), (1, 0));
+    assert_eq!(report.failures, []);
     store(&pair.hub, &pair.host, b"late").await?;
     pair.downloaded().await?;
     assert_eq!(bytes(&pair.local, b"late").await?, b"late");
@@ -244,6 +245,13 @@ async fn an_interrupted_transfer_waits_and_then_continues() -> Result<()> {
     let report = pair.transfer(TransferMode::Auto).await?;
     assert_eq!((report.pending, report.failed), (0, 1));
     assert!(pair.local.stat(&hash(LARGE)).await.is_err());
+    let [failure] = report.failures.as_slice() else {
+        anyhow::bail!("not one failure: {report:?}")
+    };
+    assert_eq!(failure.document_id, pair.document.document_id);
+    assert_eq!((&failure.hash, failure.upload), (&hash(LARGE), false));
+    assert!(!failure.reason.is_empty());
+    assert!(failure.next_attempt_at > failure.failed_at);
     // The next attempt has to wait. On a slow machine that time can be over,
     // but it doubles with each attempt.
     for attempt in 1.. {
@@ -252,6 +260,8 @@ async fn an_interrupted_transfer_waits_and_then_continues() -> Result<()> {
         if report.failed == 0 {
             assert_eq!((report.pending, report.downloaded), (1, 0));
             assert_eq!(pair.requests(), before);
+            // It stays while it waits for the next attempt.
+            assert_eq!(report.failures.len(), 1);
             break;
         }
         assert!(attempt < 3, "the transfer did not wait");
@@ -259,6 +269,8 @@ async fn an_interrupted_transfer_waits_and_then_continues() -> Result<()> {
     pair.cut.store(false, Ordering::SeqCst);
     pair.downloaded().await?;
     assert_eq!(bytes(&pair.local, LARGE).await?, LARGE);
+    let report = pair.transfer(TransferMode::Auto).await?;
+    assert_eq!(report.failures, []);
     pair.server.stop().await
 }
 

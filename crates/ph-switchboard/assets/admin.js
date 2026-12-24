@@ -76,6 +76,7 @@ function number(label,n,detail){
   el.append(element("span",label),element("strong",count(n)),element("small",detail));
   return el;
 }
+const time=ms=>new Date(ms).toLocaleString();
 function uptime(seconds){
   const total=Math.floor(seconds/60);
   if(!total)return seconds+"s";
@@ -111,9 +112,13 @@ function channels(){
   const filtered=data.channels.filter(c=>includes(c.name,c.id,c.collectionId,c.role,...c.blocked.map(b=>b.documentId),...c.failures.map(f=>f.documentId))&&(!$("issues").checked||issue(c)));
   const blocked=filtered.flatMap(c=>c.blocked.map(h=>[c.id,item(h.documentId,h.branch),h.reason.protocol,h.reason.version,h.reason.peerSupports.join(", ")||"None"]));
   const failed=filtered.flatMap(c=>c.failures.map(f=>[c.id,item(f.documentId,f.branch),f.kind,f.count]));
+  const transfers=data.transfers.filter(t=>includes(t.remoteName,t.documentId,t.hash,t.fileName||"",t.reason)).map(t=>[
+    t.remoteName,item(t.documentId),item(t.fileName||"Unknown name",t.hash),t.reason,item(time(t.failedAtUtcMs),quantity(t.attempts,t.direction+" attempt")),time(t.nextAttemptUtcMs)
+  ]);
   $("channels").replaceChildren(panel("Delivery progress",channelTable(filtered,false)),
     panel("Protocol holds",blocked.length?table(["Channel","Document","Protocol","Required","Peer supports"],blocked,[3,4]):empty("No holds in this view","A peer that cannot read an operation version must upgrade before delivery resumes.")),
-    panel("Rejected batches",failed.length?table(["Channel","Document","Reason","Operations"],failed,[3]):empty("No rejected batches in this view","Rejected batches appear here with a document ID and error category.")));
+    panel("Rejected batches",failed.length?table(["Channel","Document","Reason","Operations"],failed,[3]):empty("No rejected batches in this view","Rejected batches appear here with a document ID and error category.")),
+    panel("Failed file transfers",transfers.length?table(["Channel","Document","File","Reason","Failed at","Next attempt"],transfers):empty("No failed transfers in this view","A file that cannot move to or from a peer appears here. The server tries it again by itself.")));
 }
 function processors(){
   const selected=data.processors.filter(p=>includes(p.name)&&(!$("issues").checked||p.lag>0));

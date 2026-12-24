@@ -69,6 +69,7 @@ Rust reports [the codes of TypeScript](operations.md#refused-signatures), with t
 | The owner of a channel is checked on every server, also for a push, and the letter case of the address has no effect. TypeScript checks it only with permissions | `ChannelOwnerMismatchError` where TypeScript permits the request | [Use a channel for each device and user](operations.md#replace-the-server-behind-an-address) |
 | An administrator can repair a channel and disconnect a remote drive over GraphQL. TypeScript has these calls only inside its process | More control for the operator | [Repair](operations.md#repair-one-document-of-a-channel) or [disconnect](operations.md#disconnect-a-remote-drive) |
 | The inspector adds `lastError`. `receivingPages` is always false, and `reconnecting` does not occur | A monitor sees `error` instead | [Read the states](operations.md#find-out-why-a-peer-does-not-sync) |
+| The inspector has `failedTransfers`, the attached files that could not be sent or received. TypeScript has no such list | The operator sees the file and the reason | [Read the list](operations.md#failed-file-transfers) |
 | An erasure that `failed` is tried again without a request, and a drive waits for a document that failed | A drive can stay until its last document is erased | [Remove the cause](operations.md#an-erasure-that-does-not-finish) |
 
 ## Connect

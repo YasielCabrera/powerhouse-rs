@@ -7,7 +7,7 @@ use ph_sdk::system_models::DRIVE;
 use ph_switchboard::{Config, Switchboard};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -138,4 +138,125 @@ async fn the_log_has_the_reason_of_a_refusal_without_the_token() -> Result<()> {
     ensure!(!log.contains("eyJ") && !log.contains("jwt="), "{log}");
     ensure!(log.contains("FORBIDDEN: Forbidden: no access"), "{log}");
     server.kill()
+}
+
+/// The files below a folder.
+fn files(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(files(&path)?);
+        } else {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn the_inspector_shows_a_failed_transfer_until_the_file_arrives() -> Result<()> {
+    const CONTENT: &[u8] = b"the private content";
+    let folders = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let office = Switchboard::start(config(folders.0.path())).await?;
+    let host = &office.app.runtime.client;
+    let hub = host.create_named(DRIVE, "Hub").await?.key();
+    let drive = host.drive(&hub);
+    let document = drive.create(ph_examples::files::ID, "Notes", None).await?;
+    let service = office.app.attachments.as_ref().context("no attachments")?;
+    let user = host.reactor().subject();
+    let options = ph_attachments::Options::new("plan.txt", "text/plain");
+    let id = service.reserve(&user, options).await?.reservation_id;
+    service.put(&user, &id, CONTENT.into()).await?;
+    let digest = ph_attachments::hash(CONTENT);
+    let input = json!({"name":"Plan","attachment":ph_attachments::reference(&digest)?});
+    let add = ph_sdk::Action::new("ADD_FILE", input);
+    host.apply(&document.key(), add).await?;
+    // The server has the file, but its disk lost a part of it.
+    let stored = files(&folders.0.path().join("attachments"))?;
+    let stored = stored
+        .iter()
+        .find(|p| std::fs::read(p).is_ok_and(|b| b == CONTENT));
+    let stored = stored.context("no stored file")?;
+    std::fs::write(stored, "the")?;
+
+    let mut settings = config(folders.1.path());
+    settings.server.inspection_admin = true;
+    settings.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    settings.authorization.admins = vec![OPERATOR.into()];
+    let url = format!("{}/graphql/r", office.url());
+    let mut peer = Peer::new("office", &url, &hub.document_id);
+    peer.interval_ms = 50;
+    settings.peers.push(peer);
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: OPERATOR.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    settings.node.credentials()?.grant(&claims, None)?;
+    let branch = Switchboard::start(settings).await?;
+    let bearer = key.bearer(OPERATOR, "eip155", 1, now(), 3600, None)?;
+    let ask = async |token: Option<&str>| -> Result<Value> {
+        let query = "{inspection{failedTransfers{results{id remoteName documentId hash fileName
+            direction reason attempts failedAtUtcMs nextAttemptUtcMs} nextCursor}
+            attachmentInfo{failed lastError}}}";
+        let mut request = reqwest::Client::new()
+            .post(format!("{}/graphql", branch.url()))
+            .json(&json!({ "query": query }));
+        if let Some(token) = token {
+            request = request.header("authorization", token);
+        }
+        Ok(request.send().await?.json().await?)
+    };
+    let shown = async |count: usize| -> Result<Value> {
+        let mut last = Value::Null;
+        for _ in 0..1200 {
+            last = ask(Some(&bearer)).await?;
+            let found = &last["data"]["inspection"];
+            let rows = found["failedTransfers"]["results"].as_array();
+            if rows.is_some_and(|rows| rows.len() == count) {
+                return Ok(found.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("not {count} failed transfers: {last}")
+    };
+    let failed = shown(1).await?;
+    let row = &failed["failedTransfers"]["results"][0];
+    assert_eq!(row["remoteName"], "office");
+    assert_eq!(row["documentId"], document.header.id);
+    assert_eq!(row["hash"], digest);
+    assert_eq!(row["direction"], "download");
+    assert!(row["attempts"].as_u64() >= Some(1), "{row}");
+    assert!(row["nextAttemptUtcMs"].as_f64() > row["failedAtUtcMs"].as_f64());
+    let reason = row["reason"].as_str().context("no reason")?;
+    assert!(reason.contains("HTTP 500"), "{reason}");
+    assert!(!failed.to_string().contains("private content"));
+    assert_eq!(failed["attachmentInfo"]["lastError"], row["reason"]);
+    let denied = ask(None).await?;
+    assert!(denied["errors"].is_array(), "{denied}");
+    assert!(!denied.to_string().contains(&digest));
+
+    let operations: Value = reqwest::Client::new()
+        .get(format!("{}/operations", branch.url()))
+        .header("authorization", &bearer)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(operations["failedTransfers"], 1);
+    assert_eq!(operations["transfers"][0]["hash"], digest);
+
+    // The next attempt of the server succeeds, and the row goes away.
+    std::fs::write(stored, CONTENT)?;
+    let healthy = shown(0).await?;
+    assert_eq!(
+        healthy["attachmentInfo"],
+        json!({"failed":0,"lastError":null})
+    );
+    branch.stop().await?;
+    office.stop().await
 }

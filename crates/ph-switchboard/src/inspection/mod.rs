@@ -136,6 +136,13 @@ impl Inspector {
             .chain(self.managed.runners())
             .collect()
     }
+    async fn failed_transfers(&self) -> Result<Vec<Value>> {
+        let Some(cache) = &self.cache else {
+            return Ok(vec![]);
+        };
+        let channels = self.host.sync.states().await?;
+        cache.failed_transfers(&channels).await
+    }
     async fn processors(&self, field: &str) -> Result<Value> {
         let head = self.host.reactor.store().head().await?;
         let mut status = self.monitor.status();
@@ -218,10 +225,16 @@ impl Subgraph for Inspector {
                     .peers
                     .iter()
                     .any(|id| status.get(id).is_some_and(|s| s.running));
+                let failures = self.failed_transfers().await?;
                 cache
-                    .inspection(self.kind, !self.peers.is_empty(), running)
+                    .inspection(self.kind, !self.peers.is_empty(), running, &failures)
                     .await
             }
+            "failedTransfers" => report::page(
+                self.failed_transfers().await?,
+                &args["cursor"],
+                &args["limit"],
+            ),
             "processors" | "processorTiming" | "catchUpStatus" => self.processors(field).await,
             "catchUpPriority" => Ok(self.managed.priority().status()),
             "memoryTelemetry" => self.memory.read(args),

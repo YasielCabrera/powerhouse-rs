@@ -3,7 +3,8 @@
 pub const REACTOR_SDL: &str = include_str!("../schema/reactor.graphql");
 pub const INSPECTION_SDL: &str = concat!(
     "scalar JSONObject\n",
-    include_str!("../schema/inspection.graphql")
+    include_str!("../schema/inspection.graphql"),
+    include_str!("../schema/failed-transfers.graphql")
 );
 /// Repairs of a sync channel. TypeScript offers them only to its own process.
 pub const SYNC_ADMIN_SDL: &str = include_str!("../schema/sync-admin.graphql");

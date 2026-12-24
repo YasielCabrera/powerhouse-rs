@@ -145,6 +145,7 @@ impl Current {
 #[derive(Clone)]
 struct Metrics {
     managed: crate::packages::Packages,
+    attachments: Option<ph_attachments::Service>,
     api: Api,
     requests: Counter,
     errors: Counter,
@@ -169,6 +170,7 @@ pub(crate) struct Sources<'a> {
     pub workers: ph_extensions::Monitor,
     pub runtime: &'a ph_runtime::Runtime,
     pub managed: crate::packages::Packages,
+    pub attachments: Option<ph_attachments::Service>,
     pub workflows: Option<ph_workflow::Engine>,
     pub token: Option<Token>,
     /// `None` if the Reactor has an observer of its own application.
@@ -184,6 +186,7 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         workers,
         runtime,
         managed,
+        attachments,
         workflows,
         token,
         counts,
@@ -251,6 +254,7 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         "version":env!("CARGO_PKG_VERSION"),"appKey":runtime.key.did(),"manifest":api.host.sync.manifest()}));
     let metrics = Metrics {
         managed,
+        attachments,
         platform,
         workers,
         start: std::time::Instant::now(),
@@ -372,6 +376,12 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     m.head.set(head as i64);
     m.lag.set(worst as i64);
     m.holds.set(holds as i64);
+    let mut transfers = match &m.attachments {
+        Some(cache) => cache.failed_transfers(&channels).await?,
+        None => vec![],
+    };
+    let failed_transfers = transfers.len();
+    transfers.truncate(100);
     let channels:Vec<_>=channels.into_iter().map(|c|{
         let info=c.info();
         json!({"id":c.id,"name":c.name,"role":c.role,"progress":c.progress,"holds":c.holds.len(),"deadLetters":c.dead_letters.len(),
@@ -389,7 +399,8 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     let mut workers = m.workers.status();
     workers.extend(m.managed.workers());
     Ok(
-        json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,"platform":platform,
+        json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,
+        "transfers":transfers,"failedTransfers":failed_transfers,"platform":platform,
         "workers":workers,"execution":execution,"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
         "policy":m.api.host.read_permissions(|auth| auth.policy())?,"observedAt":ph_runtime::now()}),
     )

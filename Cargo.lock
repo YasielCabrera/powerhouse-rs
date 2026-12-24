@@ -5532,6 +5532,7 @@ dependencies = [
  "ph-store",
  "ph-sync",
  "ph-sync-graphql",
+ "ph-wire",
  "serde",
  "serde_json",
  "tokio",
