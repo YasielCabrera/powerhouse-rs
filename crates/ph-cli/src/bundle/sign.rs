@@ -271,7 +271,7 @@ struct Apple {
 }
 
 enum Kind {
-    Apple(Apple),
+    Apple(Box<Apple>),
     Windows(String),
 }
 
@@ -509,7 +509,7 @@ impl Signer {
                 );
             }
         }
-        let kind = Kind::Apple(apple);
+        let kind = Kind::Apple(Box::new(apple));
         Ok(Self { kind, debug })
     }
     fn notary<'a>(&self, apple: &'a Apple) -> Option<&'a Notary> {
