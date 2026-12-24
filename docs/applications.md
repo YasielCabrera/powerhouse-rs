@@ -25,7 +25,7 @@ ph-rs run desktop
 | `ph-rs run connect` | The browser app. It is built when a file of the project or the SDK changed, and served on this computer. The command prints its address |
 
 - The words after the name go to the app, such as `ph-rs run switchboard --port 4010`. The app runs in the project folder, so a relative path starts there. `--release` makes an optimized build. `--project`, `--project-name`, `--user-data`, `--release` and `--watch` belong to `ph-rs`. After `--`, everything goes to the app.
-- Ctrl+C stops the app, and `ph-rs run` returns its exit code. `ph-rs ps` lists the running apps and `ph-rs stop NAME` stops one. An app that does not stop in 30 seconds is ended. For a second copy, `--user-data PATH` keeps its record apart. The apps of a notes project also keep their data there, unless `PH_DATA_DIR` is set. A tracker needs `--data-dir` too.
+- Ctrl+C stops the app, and `ph-rs run` returns its exit code. `ph-rs ps` lists the running apps and `ph-rs stop NAME` stops one. An app that does not stop in 30 seconds is ended. For a second copy, `--user-data PATH` keeps its record apart. The apps of a project also keep [their data](#run-a-second-copy) there.
 - If `ph-rs run` itself is killed, the app stops as with Ctrl+C: it finishes its writes and closes. After 30 seconds it is ended. An app that a person installed and opened has no such link. The end of the terminal is another case: on macOS and Linux it ends the app at once, so stop the app first.
 - The verb `build` only builds: `ph-rs run switchboard build`. `ph-rs run desktop build` makes an installer, like `ph-rs bundle`.
 - `ph-rs run connect` needs the [tools of a browser build](connect.md) and names the missing one. Set `PH_CONNECT_SHELL` or `PH_TS_SOURCE`.
@@ -45,6 +45,20 @@ port = 3000
 A project from an earlier version has only the table `desktop`. `ph-rs run switchboard` prints the lines to add. The server of an older notes project reads the port from `PORT` and not from `--port`. Copy the new [`switchboard.rs`](../crates/ph-cli/templates/switchboard.rs.in) to get the options.
 
 A name that ends in `.json`, or a folder in `hosts/` of a TypeScript project, starts a [host](operations.md#run-a-host). The app wins when both have the same name.
+
+### Run a second copy
+
+`--user-data PATH` gives a copy its own folder. The record, the lock, the documents, the keys, the sign-in, the logs, the port and the data of the web view are in it, so two copies with different folders do not see each other.
+
+- `ph-rs` refuses the option when `PH_DATA_DIR` names another folder, in the environment or in the `.env` of the project, because the app would use that folder. Remove the variable, or give the app `--data-dir` after the name. `ph-rs run desktop` does not read this variable.
+- The tracker follows the option from this version of the SDK. In a tracker project from an earlier version, also give `--data-dir`.
+
+These parts are outside the folder:
+
+- **A database or a store for attachments** in the settings or the environment, such as PostgreSQL, `attachments.directory` or `attachments.bucket`. Give each copy its own.
+- **The browser of `ph-rs run connect`.** The documents are in the browser of the person, which keeps them for each address. Use another `--port` for each copy, or another profile of the browser.
+- **The web view on macOS.** WebKit keeps its data in `~/Library/WebKit`. On macOS 14 and later, each folder has a store of its own there. Earlier systems have one store for the program, with the data of each address apart, and each copy has its own port.
+- **An installed app** has no `--user-data`. Its data has the name of its identifier. With `--tauri`, the window, the settings, the sign-in, the logs, the lock for one copy and the updates also follow the identifier. For a second copy, build the app with another name and identifier.
 
 ### Follow the source
 

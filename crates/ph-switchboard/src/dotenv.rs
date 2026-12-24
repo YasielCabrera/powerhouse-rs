@@ -12,23 +12,9 @@ use std::{collections::BTreeMap, io::ErrorKind, path::Path};
 /// Changing the environment is a data race when another thread reads it. Call
 /// this from `main` before the async runtime or any other thread starts.
 pub unsafe fn load(folder: &Path) -> Result<Vec<String>> {
-    let off = std::env::var("PH_NO_DOTENV")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-    if off {
-        return Ok(vec![]);
-    }
     let path = folder.join(".env");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        // A link without a target is a mistake, such as a missing mount.
-        Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => return Ok(vec![]),
-        // A Python virtual environment often has this name.
-        Err(_) if path.is_dir() => return Ok(vec![]),
-        // The file can hold the access policy. Never start without it.
-        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
-    };
     let mut names = vec![];
-    for (name, value) in parse(&String::from_utf8_lossy(&bytes)) {
+    for (name, value) in read(folder)? {
         if std::env::var_os(&name).is_some() {
             continue;
         }
@@ -41,6 +27,28 @@ pub unsafe fn load(folder: &Path) -> Result<Vec<String>> {
         names.push(name);
     }
     Ok(names)
+}
+
+/// What `folder/.env` sets, without a change to this process.
+pub fn read(folder: &Path) -> Result<BTreeMap<String, String>> {
+    let off = std::env::var("PH_NO_DOTENV")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    if off {
+        return Ok(BTreeMap::new());
+    }
+    let path = folder.join(".env");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        // A link without a target is a mistake, such as a missing mount.
+        Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(BTreeMap::new());
+        }
+        // A Python virtual environment often has this name.
+        Err(_) if path.is_dir() => return Ok(BTreeMap::new()),
+        // The file can hold the access policy. Never start without it.
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+    };
+    Ok(parse(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Read one variable. An empty value counts as not set.

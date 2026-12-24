@@ -300,6 +300,32 @@ fn an_app_ends_cleanly_when_its_starter_is_killed() -> Result<()> {
 }
 
 #[test]
+fn a_folder_for_the_data_and_another_one_in_the_environment_are_refused() -> Result<()> {
+    let project = Project::new(APPS)?;
+    let line = "run switchboard --user-data mine --code 0";
+    fs::write(project.root().join(".env"), "PH_DATA_DIR=shared\n")?;
+    let text = project.refused(line)?;
+    for part in ["PH_DATA_DIR in .env", "shared", "mine", "--data-dir"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for allowed in [
+        "run switchboard --code 0",
+        "run switchboard --user-data mine --code 0 --data-dir mine",
+        "run switchboard --user-data shared --code 0",
+    ] {
+        let output = project.run(".", allowed)?;
+        assert_eq!(output.status.code(), Some(0), "{allowed}: {output:?}");
+    }
+    let output = project
+        .command(".", line)
+        .env("PH_DATA_DIR", "other")
+        .output()?;
+    let text = String::from_utf8(output.stderr)?;
+    assert!(text.contains("PH_DATA_DIR in the environment"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn a_change_starts_a_watched_app_again_and_an_error_does_not_stop_it() -> Result<()> {
     let project = Project::new(APPS)?;
     let source = project.root().join("src/main.rs");
