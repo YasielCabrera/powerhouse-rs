@@ -223,6 +223,8 @@ builder.withUpgradeManifests(upgradeManifests);
 const edit = BoardV2.actions.renameBoard({ title: "Release" });
 ```
 
+**A new build replaces the old package only when it is complete.** It keeps the files that you added to the folder, such as a README or an `.npmrc`. After a failure, the old package is still there. If it cannot go back to its folder, the error names the place where it is. When a build was killed at that moment, the next one puts the old package back.
+
 **The package has models only.** It has no editors, subgraphs or processors. Its `powerhouse.manifest.json` has the name, the version, the models, and a description and a publisher if they are known. `ph-rs build` takes them from `description`, the first of `authors` and `homepage` in `Cargo.toml`. It writes `repository` to `package.json`. `export-npm` has `--description`, `--publisher`, `--publisher-url` and `--repository`. Without a description or a publisher, the first model supplies them.
 
 **From a registry, the hosts of TypeScript fetch fixed paths** of a package, and the package has them:
