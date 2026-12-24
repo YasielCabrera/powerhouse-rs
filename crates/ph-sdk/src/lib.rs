@@ -4,7 +4,7 @@ pub mod access;
 pub use access::{Grant, Principal, Roster, Sharing};
 mod archive;
 mod binding;
-pub use binding::{BoundDocument, BoundState, Command, DocumentModel, Field};
+pub use binding::{BoundDocument, BoundState, Command, DocumentModel, Field, with_typename};
 mod job_info;
 pub use job_info::{graphql_job, job_info};
 mod registry;

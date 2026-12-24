@@ -106,9 +106,27 @@ async fn main() -> anyhow::Result<()> {
     };
     assert_eq!((circle.id.as_str(), circle.radius), ("c1", 2.5));
     assert_eq!(group.first, drawing::types::Shape::Circle(circle.clone()));
+    // A value without `__typename` has the type that its fields show.
+    let plain = sketch
+        .send(drawing::Command::AddPlain(drawing::input::AddPlainInput {
+            id: "g2".into(),
+            radius: Field::Value(4.0),
+        }))
+        .await?;
+    let Some(drawing::types::Shape::Group(group)) = plain.global.shapes.last() else {
+        anyhow::bail!("unexpected shapes {:?}", plain.global.shapes)
+    };
+    let drawing::types::Shape::Circle(circle) = &group.first else {
+        anyhow::bail!("unexpected shape {:?}", group.first)
+    };
+    assert_eq!((circle.id.as_str(), circle.radius), ("g2-circle", 4.0));
+    let unclear = drawing::Command::AddUnclear(drawing::input::AddUnclearInput { id: "p".into() });
+    let error = sketch.send(unclear).await.err().map(|e| format!("{e:#}"));
+    let error = error.unwrap_or_default();
+    assert!(error.contains("Circle, Group, Point"), "{error}");
     reopened.close().await?;
     println!(
-        "PASS  Typed Rust client against a TypeScript family and a Wasm model, pinned version, domain failure, upgrade, local state, omitted default, null, interface values and restart"
+        "PASS  Typed Rust client against a TypeScript family and a Wasm model, pinned version, domain failure, upgrade, local state, omitted default, null, interface values with and without a type, and restart"
     );
     Ok(())
 }

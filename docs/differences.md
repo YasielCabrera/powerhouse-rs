@@ -187,6 +187,7 @@ This table has the differences that you can notice first. [Workflows that differ
 | `ph-rs` has its own key, and does not look for the one of the TypeScript tools | Grants to the earlier key do not apply | [Import the key](operations.md#sign-in-with-a-renown-service) |
 | A host file can have settings that a Rust server cannot follow | A harmless one gives a notice. Another one is an error that names what to use | [See each setting](operations.md#settings-of-a-host-file) |
 | `ph-rs run HOST` has no `dev`, `preview`, `migrate` and `reset` | The error names what to use | [See the verbs](operations.md#verbs-of-a-host) |
+| A generated Rust binding refuses a value of an interface or union without `__typename` when it can have several types. TypeScript takes the first type | The read is an error that names the types | [Write `__typename`](packages.md#generate-rust-bindings) in the reducer |
 | `ph-rs mcp` needs a running server. `ph mcp` can start one | It fails without a server | [Start the server first](operations.md#connect-an-mcp-client-over-stdio) |
 
 ## Server

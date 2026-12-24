@@ -57,7 +57,8 @@ pub const HEADER: &str =
 pub fn generate(model: &Model) -> Result<String> {
     let spec = model.specification();
     let types = Types::new(spec)?;
-    let definitions = types.definitions()?;
+    let name = field(&model.definition()["model"], "graphQLName")?;
+    let definitions = types.definitions(name)?;
     let global = types.state(&spec["state"]["global"])?;
     let local = types.state(&spec["state"]["local"])?;
     let mut commands = Names::default();
@@ -181,8 +182,12 @@ mod tests {
         let model = ModelBuilder::new("lab/drawing", "Drawing", 1, empty).build()?;
         let source: String = generate(&model)?.split_whitespace().collect();
         assert!(source.contains(
-            r#"#[serde(tag="__typename")]pubenumShape{#[serde(rename="Circle")]Circle(::std::boxed::Box<Circle>),}"#
+            r#"#[serde(tag="__typename",remote="Self")]pubenumShape{#[serde(rename="Circle")]Circle(::std::boxed::Box<Circle>),}"#
         ), "{source}");
+        assert!(
+            source.contains(r#"&[("Circle",&["id","radius"])]"#),
+            "{source}"
+        );
         assert!(source.contains("pubshapes:::std::vec::Vec<super::types::Shape>"));
         // Nothing implements this one, so its fields are all there is.
         assert!(source.contains("pubstructLabel{"));
