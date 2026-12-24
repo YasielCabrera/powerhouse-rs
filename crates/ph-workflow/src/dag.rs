@@ -131,6 +131,15 @@ impl StepRecord {
         self.error = Some(failure.message);
         self.error_name = Some(failure.name);
     }
+    /// The error of the run that ends with this step.
+    fn failure(&self) -> String {
+        let after = match self.attempts {
+            0 | 1 => String::new(),
+            n => format!(" after {n} attempts"),
+        };
+        let error = self.error.as_deref().unwrap_or("no reason given");
+        format!("Step \"{}\" failed{after}: {error}", self.key)
+    }
     fn item(&self, index: usize) -> &Value {
         &self.input["items"][index - 1]
     }
@@ -324,7 +333,11 @@ impl Journal {
         frame.done.insert(step.step_id.clone());
         let taken = frame.decide(d, &self.scope, &step.step_id, step.port.as_deref())?;
         if step.status == StepStatus::Failed && !taken {
-            anyhow::bail!("{}", step.error.as_deref().unwrap_or("step failed"))
+            // As in TypeScript, the test of one step only has its own error.
+            match (&self.run.test_step, &step.error) {
+                (Some(_), Some(error)) => anyhow::bail!("{error}"),
+                _ => anyhow::bail!("{}", step.failure()),
+            }
         }
         Ok(())
     }
@@ -368,6 +381,30 @@ impl Journal {
     fn keep_iteration(&mut self, index: usize, count: usize) {
         let last = iteration(&self.run.steps, index, count);
         self.latest.extend(last);
+    }
+    /// The record of each loop around the current step, and the number of the
+    /// item that it is at.
+    pub fn open_loops(&self) -> BTreeMap<usize, usize> {
+        let owners = self.frames.iter().filter_map(|f| f.owner.as_ref());
+        owners.map(|it| (it.record, it.index)).collect()
+    }
+    /// A step ended the run with success, so the loops around it did their
+    /// part, too. They take no further item, and nothing after them runs.
+    pub fn stopped(&mut self, now: u64) -> Result<()> {
+        while let Some(it) = self.frames.pop_if(|f| f.owner.is_some()) {
+            let mut it = it.owner.context("missing loop state")?;
+            it.end(&self.scope, &self.run.steps[it.record]);
+            let step = self.run.steps.change(it.record);
+            step.output = loop_output(step, it.past.iterations, it.past.truncated);
+            step.status = StepStatus::Succeeded;
+            step.port = Some("next".into());
+            step.ended_at = Some(now);
+            self.scope["steps"][&step.key] = json!({"output":step.output});
+            if self.frames.len() == 1 {
+                self.keep_iteration(it.record, it.index);
+            }
+        }
+        Ok(())
     }
     /// The run ends in the middle of its loops.
     pub fn interrupted(&mut self) {
