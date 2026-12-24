@@ -313,6 +313,7 @@ test("a restored channel syncs at open and on reconnect without a timer tick", a
 
 test("only saved remotes get restore negotiation, until the first successful exchange", async () => {
   const flags = [];
+  const events = [];
   const host = {
     journal: {
       settings: async () =>
@@ -327,7 +328,10 @@ test("only saved remotes get restore negotiation, until the first successful exc
     },
     options: { autoSync: false },
     authorize: ReactorHost.prototype.authorize,
-    broadcast() {},
+    broadcast({ eventType, event }) {
+      if (eventType === 20005)
+        events.push({ ...event, snapshot: event.snapshot.state });
+    },
     async call(id, method, args) {
       if (method === "sync.details" || method === "sync.register") return {};
       assert.equal(method, "sync.exchange");
@@ -342,6 +346,15 @@ test("only saved remotes get restore negotiation, until the first successful exc
   await network.op("triggerPull", ["office"]);
   await network.op("triggerPull", ["office"]);
   assert.deepEqual(flags, [true, true, false]);
+  const connected = {
+    remoteName: "office",
+    remoteId: "old",
+    previous: "connected",
+    current: "connected",
+    snapshot: "connected",
+  };
+  assert.equal(events.length, 3);
+  assert.deepEqual(events.at(-1), connected);
   await network.stop();
 });
 
