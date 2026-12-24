@@ -913,10 +913,14 @@ impl Installation {
         if config.server.inspection {
             builder.mount(Arc::new(inspection.clone()))?;
         }
+        let connections = Arc::new(std::sync::OnceLock::new());
         if config.server.inspection_admin {
             tasks.push(Arc::new(inspection.memory.clone()));
             tasks.push(Arc::new(inspection.keyframes.clone()));
-            builder.mount(Arc::new(inspection::SyncAdmin(host.clone())))?;
+            builder.mount(Arc::new(inspection::SyncAdmin {
+                host: host.clone(),
+                remotes: connections.clone(),
+            }))?;
             builder.mount(Arc::new(inspection::Admin(inspection)))?;
         }
         // The order of the packages in the settings decides a conflict. The
@@ -992,7 +996,9 @@ impl Installation {
                 configured,
             )
             .await?;
-            Some(Arc::new(remotes))
+            let remotes = Arc::new(remotes);
+            let _ = connections.set(remotes.clone());
+            Some(remotes)
         } else {
             None
         };

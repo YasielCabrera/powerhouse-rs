@@ -1,9 +1,10 @@
 //! Two servers share a drive with a document that one of them cannot open, and
 //! an operator repairs it over GraphQL.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_identity::AuthorizationPolicy;
-use ph_runtime::{AppKey, Claims, Peer, now};
-use ph_sdk::{Action, Client, DocumentKey, GLOBAL, system_models::DRIVE};
+use ph_runtime::{AppKey, Claims, Peer, Runtime, now};
+use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, system_models::DRIVE};
+use ph_store::Commit;
 use ph_switchboard::{Config, Switchboard};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -208,4 +209,181 @@ async fn an_operator_repairs_a_document_while_the_drive_keeps_syncing() -> Resul
     .await?;
     b.stop().await?;
     a.stop().await
+}
+
+/// A server on the heap, because it is large and a test has a small stack.
+fn start(config: &Config) -> impl Future<Output = Result<Box<Switchboard>>> {
+    let config = Box::new(config.clone());
+    Box::pin(async move { Ok(Box::new(Switchboard::start(*config).await?)) })
+}
+fn stop(server: Box<Switchboard>) -> impl Future<Output = Result<()>> {
+    Box::pin(async move { server.stop().await })
+}
+
+/// Follow a drive with the MCP tool, end that, and follow it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_ends_the_connection_of_a_remote_drive() -> Result<()> {
+    let folders = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let a = start(&config(folders.0.path(), true)).await?;
+    let office = &a.app.runtime.client;
+    let hub = office.create_named(DRIVE, "Hub").await?.key();
+    let own = office.create_named(DRIVE, "In the settings").await?.key();
+    let mut settings = Box::new(config(folders.1.path(), true));
+    settings.server.inspection_admin = true;
+    settings.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    settings.authorization.admins = vec![OPERATOR.into()];
+    settings.peers.push(Peer::new(
+        "office",
+        &format!("{}/graphql/r", a.url()),
+        &own.document_id,
+    ));
+    let key = AppKey::generate();
+    settings.node.credentials()?.grant(
+        &Claims {
+            address: OPERATOR.into(),
+            app_key: key.did().into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            expires_at: None,
+        },
+        None,
+    )?;
+    let bearer = key.bearer(OPERATOR, "eip155", 1, now(), 3600, None)?;
+    let operator = |server: &Switchboard| Operator {
+        url: server.url(),
+        bearer: Some(bearer.clone()),
+    };
+    let link = format!("{}/d/{}", a.url(), hub.document_id);
+    let connect = async |server: &Switchboard| -> Result<Value> {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"addRemoteDrive","arguments":{"url":link}}});
+        let answer: Value = reqwest::Client::new()
+            .post(format!("{}/mcp", server.url()))
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", &bearer)
+            .json(&body)
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(answer["result"]["structuredContent"].clone())
+    };
+    let disconnect = async |caller: Operator, drive: &str| {
+        let query = format!(r#"mutation{{syncDisconnectRemoteDrive(driveId:"{drive}")}}"#);
+        caller.send(&query).await
+    };
+    let followed = async |server: &Switchboard| -> Result<usize> {
+        let found = operator(server)
+            .send("{inspection{remotes{remoteName}}}")
+            .await?;
+        let remotes = found["data"]["inspection"]["remotes"].as_array();
+        let names = remotes.into_iter().flatten().map(|r| &r["remoteName"]);
+        let names = names.filter_map(Value::as_str);
+        Ok(names.filter(|n| n.starts_with("remote-drive-")).count())
+    };
+
+    let b = start(&settings).await?;
+    let connected = connect(&b).await?;
+    ensure!(
+        connected["driveId"] == hub.document_id.as_str(),
+        "{connected}"
+    );
+    wait_for("the first copy", async || {
+        named(&b.app.runtime.client, &hub, "Hub").await
+    })
+    .await?;
+    assert_eq!(followed(&b).await?, 1);
+
+    let id = &hub.document_id;
+    let visitor = Operator {
+        url: b.url(),
+        bearer: None,
+    };
+    let refused = disconnect(visitor, id).await?;
+    assert_eq!(refused["errors"][0]["extensions"]["code"], "FORBIDDEN");
+    let unknown = disconnect(operator(&b), "unknown").await?;
+    let code = &unknown["errors"][0]["extensions"]["code"];
+    assert_eq!(code, "NOT_FOUND", "{unknown}");
+    let configured = disconnect(operator(&b), &own.document_id).await?;
+    let message = configured["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("`peers`"), "{configured}");
+    let ended = disconnect(operator(&b), id).await?;
+    assert_eq!(ended["data"]["syncDisconnectRemoteDrive"], true, "{ended}");
+    assert_eq!(followed(&b).await?, 0);
+    let again = disconnect(operator(&b), id).await?;
+    assert!(again["errors"].is_array(), "{again}");
+
+    // The drive of the settings still syncs, so an edit had time to come.
+    let idle = async |server: &Switchboard, name: &str| {
+        office.rename(&own, name).await?;
+        wait_for("the drive of the settings", async || {
+            named(&server.app.runtime.client, &own, name).await
+        })
+        .await
+    };
+    office.rename(&hub, "Renamed in the office").await?;
+    let branch = &b.app.runtime.client;
+    branch.create_named(DRIVE, "Another").await?;
+    let file = branch.drive(&hub).create(DRIVE, "Made at B", None).await?;
+    idle(&b, "One").await?;
+    assert!(named(branch, &hub, "Hub").await?);
+    stop(b).await?;
+
+    let b = start(&settings).await?;
+    assert_eq!(followed(&b).await?, 0);
+    idle(&b, "Two").await?;
+    assert!(named(&b.app.runtime.client, &hub, "Hub").await?);
+    assert!(office.read().get(&file.key()).await?.is_none());
+
+    // Both sides get what they missed.
+    let connected = connect(&b).await?;
+    ensure!(connected["driveId"] == id.as_str(), "{connected}");
+    let both = async |server: &Switchboard| {
+        wait_for("the later edits", async || {
+            let here = &server.app.runtime.client;
+            Ok(named(here, &hub, "Renamed in the office").await?
+                && named(office, &file.key(), "Made at B").await?)
+        })
+        .await
+    };
+    both(&b).await?;
+    stop(b).await?;
+    // The new channel continues after a restart.
+    let b = start(&settings).await?;
+    assert_eq!(followed(&b).await?, 1);
+    office.rename(&hub, "Later").await?;
+    wait_for("an edit after the restart", async || {
+        named(&b.app.runtime.client, &hub, "Later").await
+    })
+    .await?;
+    stop(b).await?;
+
+    // A server that ends in the middle of a disconnection has the first step.
+    let runtime = Box::pin(Runtime::open(settings.node.clone())).await?;
+    let connections = "server.remote-drives";
+    let ended = "server.remote-drives.ended";
+    let record = runtime.store().get(connections, id).await?;
+    let before = runtime.store().get(ended, id).await?;
+    let mut half = Commit::default();
+    half.guard(connections, id, record.revision)
+        .delete(connections, id)
+        .guard(ended, id, before.revision)
+        .put(ended, id, record.value.context("no connection")?);
+    runtime.store().commit(half).await?;
+    runtime.close().await?;
+    let b = start(&settings).await?;
+    assert_eq!(followed(&b).await?, 0);
+
+    // A link does not send the deletion of the local copy to the office.
+    b.app
+        .runtime
+        .client
+        .delete(&hub, Propagation::Orphan)
+        .await?;
+    let refused = connect(&b).await?;
+    assert_eq!(refused["error"]["code"], "CONFLICT", "{refused}");
+    idle(&b, "Three").await?;
+    assert!(office.read().get(&hub).await?.is_some());
+    stop(b).await?;
+    stop(a).await
 }

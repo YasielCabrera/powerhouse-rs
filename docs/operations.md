@@ -1032,6 +1032,20 @@ mutation { syncRequeueDeadLetter(remoteName: "office", id: "<id>") }
 
 When the peer refuses a document from this server, only that document stops. Its dead letter is on the sending side. The sender tries the document again by itself, soon at first and later every 10 minutes, so it continues after access is granted. A retry or a clear there sends it at once. A client also lists what a server reported about its own waiting documents. Repair those on that server.
 
+### Disconnect a remote drive
+
+An administrator ends a connection of [`addRemoteDrive`](#mcp-tools) over GraphQL. This needs `server.inspectionAdmin`, administrators and a policy other than `OPEN`, like the repair of a channel. The TypeScript server has no such request.
+
+```graphql
+mutation { syncDisconnectRemoteDrive(driveId: "<drive ID>") }
+```
+
+- The exchange stops in both directions, also after a restart. The drive and its documents stay on both servers.
+- An edit that this server has not sent yet is not sent. Look at the [state of the remote](#find-out-why-a-peer-does-not-sync) first.
+- To connect the drive again, call `addRemoteDrive` with the same link. Both servers then exchange what changed in the meantime. A link to another server gets `CONFLICT`, because this server already has the drive.
+- After you delete the drive on this server, the link gets `CONFLICT` too. The connection would send the deletion to the other server.
+- A drive in `peers` or in `node.drives` follows the settings, and the request fails with `BAD_USER_INPUT`. Remove it there and start the server again. A drive without a connection gives `NOT_FOUND`.
+
 ### Replace the server behind an address
 
 Clients keep their channel when a server restarts with other features, gets an older copy of its data, or is replaced by another server with the same drive. They need no new registration by hand, and they send again what the server has not confirmed. **A client does not send again what the earlier server had confirmed.** After you restore an older copy, connect a Rust peer that has the later edits under a **new** channel ID. It then sends its whole history. A reset of its old channel is not enough, because a channel never returns the edits that it received from that server.
@@ -1251,9 +1265,9 @@ These tools change data. Without `allowWrites`, a server does not list them, and
 
 - `addDrive` creates a `powerhouse/reactor-drive`. `deleteDrive` deletes a drive of either type and keeps its documents.
 - `addRemoteDrive` connects a drive of another server by its link, such as `https://example.org/d/team`. The [rules for the address of a peer](#enroll-a-client-and-synchronize-a-private-drive) apply: HTTPS, or plain HTTP on the same computer. The server follows no redirect, and the sync address must have the origin of the link.
-- The connection starts at once and uses no token. For a private drive, use `peers` in the settings. The store keeps the connection, so it continues after a restart, also when MCP is off then. A second call for the same drive changes nothing. **No tool or setting ends the connection yet**, so check the link first.
+- The connection starts at once and uses no token. For a private drive, use `peers` in the settings. The store keeps the connection, so it continues after a restart, also when MCP is off then. A second call for the same drive changes nothing. To end it, [disconnect the drive](#disconnect-a-remote-drive).
 - A link to a drive that this server already has gets `CONFLICT`. Sync goes both ways, so the link could make the server send its own drive to somebody else. Use `peers` to connect such a drive.
-- Deleting a drive does not end its connection, as in TypeScript. The deletion then goes to the other server like every other change.
+- Deleting a drive does not end its connection, as in TypeScript. The deletion then goes to the other server like every other change. To keep the drive there, [disconnect it](#disconnect-a-remote-drive) first.
 
 A failed call reports a code of TypeScript in `_meta.error`, and this port repeats it in `structuredContent.error`:
 
