@@ -422,7 +422,10 @@ impl Engine {
         self.limits.admits(&given.payload, "workflow input")?;
         let (flow, publisher) = match &test {
             Some(test) => (test.flow.clone(), test.person.clone()),
-            None => self.ready(id).await?,
+            None => {
+                let kind = trigger_kind(delivery, previous.is_some());
+                self.count_refusal(kind, Box::pin(self.ready(id))).await?
+            }
         };
         let flow = flow.as_ref();
         let claim = digest(&(id, delivery))?;
