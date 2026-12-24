@@ -271,6 +271,42 @@ export async function writeServerStore({ folder, database, count = 0 }) {
     await change(id, goal("Goal " + i));
   }
 
+  // Two remotes with everything that TypeScript keeps, and one of a drive that
+  // does not move. The tokens must not reach the result of the import.
+  const remotes = [
+    {
+      name: "partner",
+      drive: ids.team,
+      parameters: {
+        url: "https://robot:hidden-password@partner.example/graphql?key=hidden-key",
+        pollIntervalMs: 9000,
+        retryBaseDelayMs: 300,
+        requestTimeoutMs: 1000,
+        headers: { authorization: "Bearer hidden-token" },
+      },
+      documents: [ids.child],
+      scopes: ["global", "document"],
+    },
+    {
+      name: "neighbor",
+      drive: ids.team,
+      parameters: { url: "http://neighbor.example/graphql", pollIntervalMs: 1 },
+    },
+    {
+      name: "branch",
+      drive: ids.earlier,
+      parameters: { url: "https://partner.example/graphql" },
+    },
+  ];
+  for (const { name, drive, parameters, documents, scopes } of remotes)
+    await sql`INSERT INTO reactor.sync_remotes (name, collection_id, channel_type,
+        channel_id, remote_name, channel_parameters, filter_document_ids,
+        filter_scopes, filter_branch)
+      VALUES (${name}, ${"drive.main." + drive}, 'gql', ${"channel-" + name}, ${name},
+        ${JSON.stringify(parameters)}::jsonb,
+        ${documents ? JSON.stringify(documents) : null}::jsonb,
+        ${scopes ? JSON.stringify(scopes) : null}::jsonb, 'main')`.execute(db);
+
   const unsupported = new Set([
     ...[ids.memo, ids.design, ids.earlier, ids.office, ids.erased],
     ...[ids.broken, ids.dependent],

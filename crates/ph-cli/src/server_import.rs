@@ -2,13 +2,13 @@
 //! A trial finds each document that cannot move before the first write. A second
 //! run adds only what is missing, so a stopped run can continue.
 use crate::typescript_store::{
-    Contents, Document, Permissions, Record, about_store, builder, rebuild,
+    Contents, Document, Permissions, Record, Remote, about_store, builder, rebuild,
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use ph_api::edit_stored_permissions;
 use ph_attachments::Header;
-use ph_runtime::Runtime;
+use ph_runtime::{Peer, Runtime};
 use ph_sdk::DocumentKey;
 use ph_switchboard::Config;
 use serde_json::{Value, json};
@@ -179,6 +179,36 @@ impl Options {
     }
 }
 
+/// A connection of the old server, with an entry for `peers` in the settings of
+/// this server. The operator adds it, because the exchange goes both ways and
+/// the other server does not know the key of this server yet.
+fn connection(remote: Remote, refused: &Refused) -> Value {
+    let mut lost = remote.lost;
+    let mut result = json!({"name":remote.name,"drive":remote.drive});
+    let (Some(url), Some(drive)) = (remote.url, remote.drive) else {
+        result["reason"] = "The store has no valid address or drive for it.".into();
+        result["notKept"] = json!(lost);
+        return result;
+    };
+    if refused.contains_key(&drive) {
+        result["reason"] = "Its drive did not move.".into();
+    } else {
+        // A new channel, because the other server counts for the old one what
+        // the old store had.
+        let mut peer = Peer::new(&format!("typescript-{}", remote.id), &url, &drive);
+        peer.branch = remote.branch.unwrap_or(peer.branch);
+        peer.documents = remote.documents;
+        peer.scopes = remote.scopes;
+        peer.interval_ms = remote.interval_ms.unwrap_or(peer.interval_ms);
+        if let Err(error) = peer.check_address() {
+            lost.push(format!("url: {}", error.root_cause()));
+        }
+        result["peer"] = json!(peer);
+    }
+    result["notKept"] = json!(lost);
+    result
+}
+
 #[derive(Default)]
 struct Report {
     documents: usize,
@@ -191,6 +221,7 @@ struct Report {
     copied: usize,
     missing: Vec<Value>,
     permissions: usize,
+    remotes: Vec<Value>,
     manual: Vec<String>,
 }
 
@@ -210,6 +241,7 @@ impl Report {
             "skipped": self.skipped,
             "attachments": {"copied": self.copied, "missing": self.missing},
             "permissions": self.permissions,
+            "remotes": self.remotes,
             "manual": self.manual,
         })
     }
@@ -295,6 +327,9 @@ impl Report {
                         files.remove(&header.hash);
                         self.copied += 1;
                     }
+                }
+                Record::Remote(remote) => {
+                    self.remotes.push(connection(remote, refused));
                 }
                 Record::Manual(text) => self.manual.push(text),
                 _ => {}
@@ -415,6 +450,9 @@ impl Report {
                 }
                 Record::Attachment(header) => {
                     self.copy(&header, &mut files, source, &service).await?;
+                }
+                Record::Remote(remote) => {
+                    self.remotes.push(connection(remote, refused));
                 }
                 Record::Manual(text) => self.manual.push(text),
                 Record::Document(_) | Record::Permissions(_) => {}

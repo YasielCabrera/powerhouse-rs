@@ -626,7 +626,13 @@ The import compares the state hash of every operation with the original. It does
 - The peers of a drive receive the markers of its erased documents. They accept them only if they trust the key of the old server for erasures.
 - Only attachments that a moved document names are copied. `attachments.missing` lists those without a file, or with a file that has other contents.
 - Owners, protection and grants move for the documents that have none here, before the documents themselves. The policy, the administrators and the default protection come from the settings of this server.
-- Positions of processors, connections to other servers and the tables of packages do not move. `manual` lists them.
+- Positions of processors, connections to other servers and the tables of packages do not move. `manual` lists them, and `remotes` has each connection.
+
+To connect to another server again, copy the `peer` of its connection in `remotes` to [`peers`](#enroll-a-client-and-synchronize-a-private-drive) in the settings of this server. It has the address, the drive, the branch, the document and scope filters and the poll interval of the old connection. The import does not connect by itself, because the exchange goes both ways and the other server does not know the key of this server yet.
+
+- `notKept` names what this server has no setting for, such as `retryBaseDelayMs`, `requestTimeoutMs` or `headers`. It has only names, because a value can be a token. It also says when an address needs `allowInsecureHttp`, or lost its user, password or query.
+- If the old server signed in to the other server, set `authenticated` and give the identity of this server access there. The store does not say if it did.
+- A connection without `peer` has a `reason`, for example that its drive did not move.
 
 Keep the old store until you have checked the result.
 
