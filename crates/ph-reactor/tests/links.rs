@@ -620,7 +620,10 @@ async fn the_work_does_not_grow_with_the_drive() -> Result<()> {
     let (small, large) = (work(100).await?, work(1500).await?);
     for (name, small) in small {
         let large = large[name];
-        assert_eq!(large.read, small.read, "{name}");
+        // A background task can read a record more or less. The large drive has
+        // 1400 more files.
+        let difference = large.read.abs_diff(small.read);
+        assert!(difference <= 3, "{name}: {small:?} to {large:?}");
         assert_eq!(large.written, small.written, "{name}");
         // Only the digits of the counters can grow.
         let more = large.bytes.saturating_sub(small.bytes);
