@@ -87,7 +87,9 @@ async function graphql(query) {
   return body.data;
 }
 
-let document, kept;
+let document, kept, started;
+const hasEnded = ({ exitCode, signalCode }) =>
+  exitCode !== null || signalCode !== null;
 /** The document with its history, as the running service returns it. */
 const stored = async () => {
   const { document: found } = await graphql(
@@ -162,7 +164,9 @@ async function refused(state, version, reason) {
   offered = "nothing";
   assert(downloads[state] > 0);
   assert.equal(installedVersion(), from.version);
-  assert(await ready());
+  // The check of an update can keep a slow computer busy for seconds.
+  await until("the older app was not ready", ready);
+  assert(!hasEnded(started), "the older app started again");
   assert.deepEqual(await stored(), kept);
   console.log(
     `PASS refused an update (${state}) and kept the older app running`,
@@ -174,7 +178,7 @@ try {
   feed.listen(feedPort, "127.0.0.1");
   await once(feed, "listening");
   mkdirSync(join(root, "local"), { recursive: true });
-  spawn(join(app, "Contents/MacOS", from.shell.binary), [], {
+  started = spawn(join(app, "Contents/MacOS", from.shell.binary), [], {
     cwd: root,
     env: {
       PATH: "/usr/bin:/bin",
