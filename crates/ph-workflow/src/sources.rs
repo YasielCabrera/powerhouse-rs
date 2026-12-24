@@ -539,10 +539,13 @@ impl Engine {
             && source.batch.is_some()
             && self.flow(flow).is_some()
         {
-            if parked {
+            if !parked {
+                self.fire_batch(flow, source, lease).await?;
+            }
+            // They wait in this row, so it stays.
+            if source.batch.is_some() && self.piece_trigger(flow).is_none() {
                 return Ok(());
             }
-            self.fire_batch(flow, source, lease).await?;
         }
         let Some((t, block)) = self.piece_trigger(flow) else {
             if let Some(source) = row {
@@ -576,11 +579,15 @@ impl Engine {
         if source.renew_at.is_some_and(|at| at <= now) {
             Box::pin(self.renew_source(flow, t, block, &mut source, lease)).await?;
         }
-        if parked {
+        if parked || source.batch.is_some() {
             return Ok(());
         }
         Box::pin(self.deliver_inbox(flow, t, &mut source, lease)).await?;
-        if source.next.is_some_and(|at| at <= now) && !self.saturated(flow).await? {
+        if source.next.is_some_and(|at| at <= now)
+            && source.batch.is_none()
+            && !self.saturated(flow).await?
+            && !self.parked().await?.contains(flow)
+        {
             Box::pin(self.poll(flow, t, &mut source, lease)).await?;
         }
         Ok(())
@@ -642,7 +649,8 @@ impl Engine {
         // The address survives an edit, so a provider that only knows the URL
         // keeps working.
         let before = previous.as_ref().filter(|_| republish).map(|p| p.created);
-        let known = previous.and_then(|p| p.token);
+        // Items that wait for a parked workflow are still owed their runs.
+        let (known, batch) = previous.map_or((None, None), |p| (p.token, p.batch));
         let token = match (webhook, known) {
             (false, _) => None,
             (true, Some(token)) => Some(token),
@@ -668,7 +676,7 @@ impl Engine {
             renew_at: None,
             renew_error: None,
             renew_failures: 0,
-            batch: None,
+            batch,
             release: true,
         };
         let result = if let Some(reason) = block.unsupported() {
@@ -899,6 +907,9 @@ impl Engine {
         self.store.commit(commit).await?;
         Ok(())
     }
+    /// Start a run for each item. While the workflow is parked, the batch stays
+    /// in `source`, and the next pass goes on with it. Only a call from another
+    /// workflow gets its refusal at once, because somebody waits for it.
     async fn fire_batch(
         &self,
         flow: &str,
@@ -929,9 +940,13 @@ impl Engine {
                 None => partial = true,
             }
         }
+        let called = self.piece_trigger(flow).is_some_and(|(t, _)| callable(&t));
         let mut runs = vec![];
         for (index, mut item) in batch.items.into_iter().enumerate() {
             self.renew(lease).await?;
+            if !called && self.parked().await?.contains(flow) {
+                return Ok(runs);
+            }
             let now = self.store.now_ms().await?;
             if let Some(key) = item
                 .as_object_mut()
@@ -953,25 +968,25 @@ impl Engine {
                 self.store.commit(commit).await?;
             }
             let size = serde_json::to_vec(&item)?.len();
-            if size > self.limits.input_bytes {
-                tracing::warn!(
-                    workflow = flow,
-                    size,
-                    "skipped a trigger item that is too large"
-                );
-                source.error = Some(format!("skipped an item of {size} bytes"));
-                continue;
-            }
             let id = format!("piece/{}/{index}", batch.id);
-            let copy = batch.known.value(&item);
-            let given = Given {
-                partial: partial && is_marked(&item),
-                ..Given::new(item, batch.known.clone())
+            let fits = size <= self.limits.input_bytes;
+            let copy = fits.then(|| batch.known.value(&item));
+            let given = if fits {
+                Given {
+                    partial: partial && is_marked(&item),
+                    ..Given::new(item, batch.known.clone())
+                }
+            } else {
+                // Its sender has its answer, so the history shows the loss.
+                tracing::warn!(workflow = flow, size, "a trigger item is too large");
+                Given::too_large(size)
             };
             let run = self
                 .admit(flow, &id, given, None, None, batch.parent.clone())
                 .await?;
-            self.previews.deliver(flow, copy);
+            if let Some(copy) = copy {
+                self.previews.deliver(flow, copy);
+            }
             runs.push(run.id);
         }
         source.batch = None;
@@ -1076,7 +1091,11 @@ impl Engine {
             .scan(INBOX, &format!("{flow}/"), None, 32)
             .await?;
         for row in rows {
-            if self.saturated(flow).await? {
+            // A run of an earlier delivery can have parked the workflow.
+            if source.batch.is_some()
+                || self.saturated(flow).await?
+                || self.parked().await?.contains(flow)
+            {
                 return Ok(());
             }
             let mut delivery: Delivery = serde_json::from_value(row.value)?;

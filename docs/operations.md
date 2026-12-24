@@ -1672,6 +1672,12 @@ A JSON body that cannot be parsed arrives as text. The headers and the query cou
 
 An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run or the workflow is parked. The run is then `CANCELLED` with the reason. A synchronous webhook answers 409 with this run, or 429 for a full queue. A delivery to a parked workflow does not use up its ID, so the sender can repeat it after `unparkWorkflow`. If 1,024 runs of all workflows together wait, the answer is 503 and the sender can repeat the delivery.
 
+**The webhook of a piece** works in another way. The server stores a delivery, answers 200 and then runs the trigger of the piece, which makes zero, one or more items from it. Each item starts a run.
+
+- An item that is larger than `inputBytes` starts no steps. It leaves a `FAILED` run with the error name `TriggerItemTooLarge` and the size, and `onFailure` applies to it. The item itself is lost, so this run has no rerun. Raise `workflowLimits.inputBytes`, and let the service send the event again. The same applies to an item that a trigger finds when it polls. TypeScript has no such limit.
+- While the workflow is parked, its deliveries wait, and so do the items that a trigger already found. After `unparkWorkflow`, or when you publish a new version, each one starts its run in the order of arrival, with the trigger of the version that is then in use. If you disable or remove the workflow, or its new version has no trigger of a piece, the server deletes the deliveries that wait.
+- If 1,024 deliveries of the workflow wait, the answer is 503. TypeScript removes the webhook when it parks the workflow, so its sender gets 404 and the event is lost.
+
 ### Upgrade a server with workflow runs
 
 Earlier versions stored a run with all its steps in one row. This version stores each step in a row of its own, and converts a run when it next changes. Runs that ended stay as they are and can be read. A run that waits or is in the middle of its steps goes on after the upgrade, and from then on follows the rules above. A condition or a missing value can therefore have another result than before the upgrade.
@@ -1761,7 +1767,7 @@ A failed step uses the first retry that is set: its own `retry`, then `policy.de
 | --- | --- |
 | `IGNORE` | Nothing. This is the default. |
 | `NOTIFY` | The server log has an error with the workflow, the run and the reason. There is no other notification. |
-| `PARK` | The log has the same error, and the trigger starts no more runs. Runs that it already queued, and later deliveries of a core webhook, end as `CANCELLED` with `WorkflowParked`. |
+| `PARK` | The log has the same error, and the trigger starts no more runs. Runs that it already queued, and later deliveries of a core webhook, end as `CANCELLED` with `WorkflowParked`. Deliveries to the webhook of a piece [wait](#deliveries-that-start-a-workflow). |
 
 You can still start a parked workflow by hand or rerun a run, for example to test a fix. A restart does not end the parked state. A changed definition does. To let the trigger continue without a change, for example after an outage of another service, an administrator calls `unparkWorkflow` at `/graphql/workflows`:
 
