@@ -181,3 +181,32 @@ async fn the_status_of_some_documents_reads_the_same_in_a_large_drive() -> Resul
     assert_eq!(work[0], work[1]);
     Ok(())
 }
+
+/// The store returns the channels in pages, and a selection crosses them.
+#[tokio::test]
+async fn a_selection_of_channels_covers_every_page() -> Result<()> {
+    let (host, server) = app()?;
+    let (drive, _) = drive(&host).await?;
+    let template = host.reactor().store().clone();
+    let (_, client) = app()?;
+    let remote = Remote::drive(NAME, &drive.document_id);
+    let peer = server.clone().peer(Subject::default());
+    client.sync(&remote, &peer, TIME).await?;
+    let stored = template.scan("sync.channel", "", None, 2).await?.remove(0);
+    let mut batch = ph_store::Commit::default();
+    for n in 0..1100 {
+        let id = format!("copy-{n:04}");
+        let mut value = stored.value.clone();
+        value["id"] = json!(id);
+        batch.put("sync.channel", format!("serve:{id}"), value);
+    }
+    template.commit(batch).await?;
+    assert_eq!(server.states().await?.len(), 1101);
+    let hundreds = server.states_where(|ch| ch.id.ends_with("00")).await?;
+    let ids: Vec<_> = hundreds.iter().map(|ch| ch.id.as_str()).collect();
+    assert_eq!(ids.len(), 11);
+    assert_eq!((ids[0], ids[10]), ("copy-0000", "copy-1000"));
+    // Nothing waits for these clients.
+    assert_eq!(server.recover_channels().await?, 0);
+    Ok(())
+}

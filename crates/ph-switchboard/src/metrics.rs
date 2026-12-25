@@ -339,9 +339,11 @@ async fn authorized(m: &Metrics, headers: &HeaderMap) -> bool {
         .claims()
         .is_some_and(|c| config.admins().contains(&c.address.to_ascii_lowercase()))
 }
-async fn collect(m: &Metrics) -> Result<serde_json::Value> {
+/// Set the gauges. Returns the head of the store and what each processor did.
+/// A collector asks for them all the time, so this does not hold the channels
+/// of all clients in memory.
+async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
     let head = m.api.host.reactor.store().head().await?;
-    let channels = m.api.host.sync.states().await?;
     let mut processors = vec![];
     let mut worst = 0;
     for runner in m.processors.iter().chain(m.managed.runners().iter()) {
@@ -372,10 +374,18 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
         current.runs_waiting.set(runs.waiting as i64);
         current.runs_suspended.set(runs.suspended as i64);
     }
-    let holds = channels.iter().map(|c| c.holds.len()).sum::<usize>();
+    let held = m.api.host.sync.states_where(|c| !c.holds.is_empty());
+    let holds = held.await?.iter().map(|c| c.holds.len()).sum::<usize>();
     m.head.set(head as i64);
     m.lag.set(worst as i64);
     m.holds.set(holds as i64);
+    Ok((head, processors))
+}
+/// Everything that the console shows.
+async fn collect(m: &Metrics) -> Result<serde_json::Value> {
+    let (head, processors) = measure(m).await?;
+    let execution = m.api.host.reactor.worker_stats();
+    let channels = m.api.host.sync.states().await?;
     let mut transfers = match &m.attachments {
         Some(cache) => cache.failed_transfers(&channels).await?,
         None => vec![],
@@ -436,7 +446,7 @@ async fn scrape_route(State(m): State<Metrics>, headers: HeaderMap) -> Response 
     values(&m).await
 }
 async fn values(m: &Metrics) -> Response {
-    if collect(m).await.is_err() {
+    if measure(m).await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let mut text = String::new();
