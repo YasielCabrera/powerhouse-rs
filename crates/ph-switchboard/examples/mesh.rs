@@ -136,6 +136,11 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
             let d = c.apply(&key()?, action).await?;
             Ok(d.state[GLOBAL].clone())
         }
+        "upgrade" => {
+            let version = req["version"].as_u64().context("missing version")?;
+            let doc = c.upgrade(&key()?, u32::try_from(version)?).await?;
+            Ok(json!(doc.version()))
+        }
         "undo" => Ok(c.undo(&key()?, GLOBAL).await?.state[GLOBAL].clone()),
         "redo" => Ok(c.redo(&key()?, GLOBAL).await?.state[GLOBAL].clone()),
         "get" => {
@@ -176,7 +181,7 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 .map(|r| {
                     let op = &r.operation;
                     json!({"id":op.id,"scope":op.action.scope,"type":op.action.kind,
-                        "error":op.error,"hash":op.hash})
+                        "error":op.error,"hash":op.hash,"denied":op.denied_reason})
                 })
                 .collect())
         }

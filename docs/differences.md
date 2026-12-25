@@ -70,6 +70,8 @@ These results differ:
 - A migration sees the present state of the other scope. In TypeScript it sees the first state of the other scope. Do not read the `local` state in a migration of `global`, or the other way round.
 - A second first upgrade, from version 0, stops the sync of the document. TypeScript replaces the first state with it. No client creates such an operation.
 
+[A live test](../interop/upgrade-order.mjs) compares both.
+
 ### Signatures that differ
 
 Rust reports [the codes of TypeScript](operations.md#refused-signatures), with these exceptions:
