@@ -35,7 +35,15 @@ export function growth(samples) {
 }
 
 /** The reasons why a run with these results fails. */
-export function failures({ run, check, restarted, memory, server }) {
+export function failures({
+  run,
+  check,
+  restarted,
+  memory,
+  server,
+  expected,
+  restartInRunSeconds,
+}) {
   const found = [];
   for (const [text, count] of Object.entries(run?.messages ?? {}))
     found.push(`${count} times ${text}`);
@@ -47,6 +55,19 @@ export function failures({ run, check, restarted, memory, server }) {
     found.push(
       `${check.different.length} documents differ between a client and the server, such as ${check.different[0]}`,
     );
+  if (check?.unheard.length)
+    found.push(
+      `${check.unheard.length} subscribers missed changes, such as ${check.unheard[0]}`,
+    );
+  // A run that never came to these cases says nothing about them.
+  if (expected?.renewal && !run?.requests.renew?.count)
+    found.push("no client renewed its token");
+  if (expected?.renewal && !run?.ends["credential-revoked"])
+    found.push("the server ended no subscription with an old token");
+  if (expected?.slow && !run?.ends.SUBSCRIPTION_LAGGED)
+    found.push("no subscriber fell behind");
+  if (expected?.restart && restartInRunSeconds === undefined)
+    found.push("the server did not start again during the run");
   if (check?.missingEdits.length)
     found.push(
       `the server lost ${check.missingEdits.length} of ${check.checkedEdits} accepted edits, such as ${check.missingEdits[0]}`,
@@ -62,7 +83,7 @@ export function failures({ run, check, restarted, memory, server }) {
     found.push(
       `the server logged ${server.errorLines.length} errors, such as ${server.errorLines[0]}`,
     );
-  for (const name of ["server", "postgres"])
+  for (const name of ["server", "postgres", "clients"])
     if (memory?.[name]?.grows)
       found.push(
         `the memory of the ${name} grows: ${memory[name].thirdQuarterMb} MB, then ${memory[name].lastQuarterMb} MB, ${memory[name].mbPerHour} MB per hour`,

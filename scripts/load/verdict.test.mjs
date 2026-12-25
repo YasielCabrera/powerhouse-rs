@@ -26,12 +26,25 @@ test("each kind of damage fails the run", () => {
   const good = () => ({
     run: {
       messages: {},
-      requests: { edit: { count: 9 }, event: { count: 9 } },
+      requests: {
+        edit: { count: 9 },
+        event: { count: 9 },
+        renew: { count: 2 },
+      },
+      ends: { "credential-revoked": 1, SUBSCRIPTION_LAGGED: 1 },
     },
-    check: { replicas: 1, different: [], missingEdits: [], checkedEdits: 9 },
+    check: {
+      replicas: 1,
+      different: [],
+      unheard: [],
+      missingEdits: [],
+      checkedEdits: 9,
+    },
+    expected: { renewal: true, slow: true, restart: true },
+    restartInRunSeconds: 0.2,
     restarted: { missingEdits: [] },
     server: { errors: 0, errorLines: [] },
-    memory: { server: { grows: false } },
+    memory: { server: { grows: false }, clients: { grows: false } },
   });
   assert.deepEqual(failures(good()), []);
   const broken = [
@@ -46,7 +59,12 @@ test("each kind of damage fails the run", () => {
     (result) => result.server.errorLines.push("ERROR"),
     (result) => (result.memory.server.grows = true),
     (result) => (result.memory.postgres = { grows: true }),
-    (result) => delete result.run,
+    (result) => (result.memory.clients.grows = true),
+    (result) => result.check.unheard.push("subscriber 1: 2 documents"),
+    (result) => delete result.run.requests.renew,
+    (result) => delete result.run.ends["credential-revoked"],
+    (result) => delete result.run.ends.SUBSCRIPTION_LAGGED,
+    (result) => delete result.restartInRunSeconds,
     (result) => delete result.check,
   ];
   for (const damage of broken) {
@@ -54,6 +72,17 @@ test("each kind of damage fails the run", () => {
     damage(result);
     assert.equal(failures(result).length, 1, String(damage));
   }
+});
+
+test("a run without a load fails, and one that expects less does not", () => {
+  assert.ok(failures({}).includes("the load did not run"));
+  const found = failures({
+    run: { messages: {}, requests: {}, ends: {} },
+    check: { replicas: 1, different: [], unheard: [], missingEdits: [] },
+    restarted: { missingEdits: [] },
+    expected: { renewal: false, slow: false, restart: false },
+  });
+  assert.deepEqual(found, []);
 });
 
 test("a long series keeps its last sample", () => {
