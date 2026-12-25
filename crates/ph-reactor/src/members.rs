@@ -4,7 +4,8 @@
 //! each, and only a replay reads them. All of this changes in the commit that
 //! also changes the head of the group, whose revision guards it.
 use crate::{
-    Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State, conflict,
+    Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State, SubjectBindings,
+    conflict,
     execution::{Head, reference_key},
     is_outage, over_limit,
     protocol::SETTINGS,
@@ -488,7 +489,7 @@ impl Reactor {
         let head: Head = serde_json::from_value(head)?;
         if self.outdated(&head, since).await? {
             // The signatures were checked before the operations were stored.
-            Box::pin(self.rederive(&head.document.key(), false)).await?;
+            Box::pin(self.rederive(&head.document.key(), false, &SubjectBindings::new())).await?;
         }
         Ok(())
     }

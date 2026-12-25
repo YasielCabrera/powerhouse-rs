@@ -2,8 +2,8 @@
 //! the results of the documents stay the same. Every commit leaves a complete
 //! store, so the work can stop at any point and start again later.
 use crate::{
-    BATCH, DocumentKey, HEAD, INPUT, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor, conflict,
-    execution::Head, jobs::BatchIndex, over_limit,
+    BATCH, DocumentKey, HEAD, INPUT, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
+    SubjectBindings, conflict, execution::Head, jobs::BatchIndex, over_limit,
 };
 use anyhow::Result;
 use ph_store::{Commit, StoreError};
@@ -63,7 +63,8 @@ impl Reactor {
             };
             let slot = key.storage_key();
             let mut batch = Commit::default();
-            self.move_accounts(&head, &mut batch).await?;
+            self.move_accounts(&head, &SubjectBindings::new(), &mut batch)
+                .await?;
             head.bindings.clear();
             batch
                 .guard(HEAD, &slot, revision)

@@ -166,7 +166,8 @@ impl Reactor {
             ..Default::default()
         })
     }
-    /// Accounts that an earlier version stored outside the log.
+    /// Accounts outside the log: from an earlier version, or learned after the
+    /// operation was stored.
     pub(crate) async fn earlier_accounts(
         &self,
         key: &DocumentKey,
@@ -179,14 +180,21 @@ impl Reactor {
         accounts.extend(head.map(|h| h.bindings.clone()).unwrap_or_default());
         Ok(accounts)
     }
-    /// Move them out of a head in the commit that replaces this head.
-    pub(crate) async fn move_accounts(&self, head: &Head, batch: &mut Commit) -> Result<()> {
-        if !head.bindings.is_empty() {
+    /// Move them out of a head in the commit that replaces this head. `found`
+    /// has the accounts of stored operations that had none.
+    pub(crate) async fn move_accounts(
+        &self,
+        head: &Head,
+        found: &SubjectBindings,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        if !head.bindings.is_empty() || !found.is_empty() {
             let slot = head.document.key().storage_key();
             let revision = self.store().get(ACCOUNTS, &slot).await?.revision;
-            let accounts = self
+            let mut accounts = self
                 .earlier_accounts(&head.document.key(), Some(head))
                 .await?;
+            accounts.extend(found.clone());
             batch
                 .guard(ACCOUNTS, &slot, revision)
                 .put(ACCOUNTS, &slot, json!(accounts));
@@ -747,6 +755,8 @@ impl Reactor {
         let (delta, mut projection, mut head, appended) = self
             .evaluate_input(input, previous.as_ref(), &actions, batch)
             .await?;
+        self.note_unnamed(input, previous.as_ref(), &head, &delta, batch)
+            .await?;
         let mut touched = BTreeMap::new();
         for row in &delta.rows {
             touched.entry(row.action.scope.clone()).or_insert(row.index);
@@ -861,7 +871,8 @@ impl Reactor {
                 head.index_references(batch, false);
             }
             if let Some(previous) = &previous {
-                self.move_accounts(previous, batch).await?;
+                self.move_accounts(previous, &SubjectBindings::new(), batch)
+                    .await?;
             }
             Self::index_access(previous.as_ref(), &head, batch);
             batch.put(HEAD, key.storage_key(), json!(head));

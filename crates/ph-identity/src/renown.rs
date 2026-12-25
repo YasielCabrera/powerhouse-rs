@@ -180,18 +180,28 @@ pub fn verify_issued_response(
     claims: &Claims,
     body: &Value,
 ) -> Result<Claims> {
+    issued_credential(source, claims, body).map(|(found, _)| found)
+}
+
+/// Like [`verify_issued_response`], with the credential that proves it. A host
+/// can keep it, and needs no answer for the same signer again.
+pub fn issued_credential(
+    source: RenownSource,
+    claims: &Claims,
+    body: &Value,
+) -> Result<(Claims, Value)> {
     renown_account(claims)?;
-    let found = match source {
-        RenownSource::Rest => verify_issued_credential(rest_credential(body)?)?,
+    let check = |credential: Value| Ok((verify_issued_credential(&credential)?, credential));
+    let (found, credential) = match source {
+        RenownSource::Rest => check(rest_credential(body)?.clone())?,
         RenownSource::Switchboard => rows(body)?
             .iter()
             .filter(|row| matches_row(claims, row))
-            .filter_map(|row| reshape(row).ok())
-            .find_map(|vc| verify_issued_credential(&vc).ok())
+            .find_map(|row| reshape(row).and_then(check).ok())
             .ok_or(IdentityError::NotAdmitted)?,
     };
     found
         .same_binding(claims)
-        .then_some(found)
+        .then_some((found, credential))
         .ok_or(IdentityError::NotAdmitted)
 }

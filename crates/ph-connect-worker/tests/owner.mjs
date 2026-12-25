@@ -3,6 +3,7 @@ import init, {
 } from "../../../target/browser/ph_connect_worker.js";
 import { ReactorHost } from "../js/host.mjs";
 import { ProfilePorts } from "../js/profile.mjs";
+import { renownWallet, signerCredentials } from "../js/renown.mjs";
 import { Sprint } from "../../../interop/sprint.ts";
 import { Reducers } from "../../../interop/reducers.ts";
 import { Sprint as EditedSprint } from "./edited-sprint.ts";
@@ -16,6 +17,9 @@ const ready = init();
 const { searchParams } = new URL(location.href);
 const namespace = searchParams.get("namespace") ?? "test";
 const approval = Promise.withResolvers();
+// As in a site with `rustRenown`.
+const team = namespace.startsWith("team-");
+const authority = new URL("/graphql/renown", location.href).href;
 const host = new ReactorHost({
   WorkerReactor,
   profiles: "onconnect" in self ? new ProfilePorts() : undefined,
@@ -78,12 +82,25 @@ const host = new ReactorHost({
           },
         },
       }
-    : {
-        verifyIdentity: (user) =>
-          user.address === "0x123" &&
-          user.chainId === 1 &&
-          user.networkId === "eip155",
-      }),
+    : team
+      ? {
+          wallet: {
+            ...renownWallet({
+              authority,
+              peers: [{ url: "${origin}/graphql/r" }],
+            }),
+            partitioned: false,
+          },
+          signerCredentials: searchParams.has("unasked")
+            ? undefined
+            : signerCredentials({ switchboardUrl: authority }),
+        }
+      : {
+          verifyIdentity: (user) =>
+            user.address === "0x123" &&
+            user.chainId === 1 &&
+            user.networkId === "eip155",
+        }),
   autoSync: false,
   approve: async ({ args }) => {
     if (args[2]?.[0]?.input?.goal === "Slow approval") await approval.promise;

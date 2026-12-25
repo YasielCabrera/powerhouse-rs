@@ -232,6 +232,7 @@ These choices can still change:
 | `connect.composition` | Remove the entry for Vetra Studio. The build accepts every other entry. |
 | `connect.packages.liveReload` | Remove it. [The packages of a site are fixed](#the-packages-of-a-site-are-fixed). |
 | `connect.instance.reactorClient` | Use `worker`, `router` or `remote`. See [Select a deployment](#select-a-deployment). |
+| `connect.renown.url` with an empty text | Set it, or `connect.renown.switchboardUrl`. A site that enforces permissions needs one of them to [learn who signed an edit](#learn-who-signed-an-edit). |
 | `connect.reactor` | See [the legacy signature policy](#a-site-with-the-legacy-signature-policy). |
 
 A build also stops when a setting names a file that does not exist or has the wrong type. TypeScript prints a warning and continues without the image.
@@ -382,6 +383,23 @@ A worker with a Renown session can use the same application signing key for the 
 ```
 
 An offline window of zero requires an online check. A nonzero value allows an already verified, unexpired session to be reused for the specified duration. It delays discovery of a revocation while offline. The worker partitions guest and signed-in stores. It closes an invalid session and requires fresh admission before resuming transfers. The signing worker owns the private signing operations. The [Renown adapter](../crates/ph-connect-worker/js/renown.mjs) and [browser test](../crates/ph-connect/tests/files.mjs) show cross-tab login, logout and online revalidation. For a local server see [identity settings](operations.md#choose-the-trust-boundary).
+
+## Learn who signed an edit
+
+A grant for an address or a group names a person, but an edit has the signature of an application key. The worker must know that the key belongs to the person. It asks the Renown service of the site for the credential of the key, and checks the signature of the wallet itself. So the service can hold back a proof, but it cannot invent one. The worker also accepts a credential that is expired or revoked now: an edit from before the revocation stays valid, as in TypeScript and on a server. For the same reason it accepts an edit that a revoked key signed later, if a server delivers it. Whether that server takes such an edit from the key is its own decision.
+
+The worker uses `connect.renown.switchboardUrl`, or the service at `connect.renown.url`. Without these settings that is `https://www.renown.id`, as in TypeScript. This works with and without `rustRenown`, and also for a visitor who did not sign in.
+
+- **What the service gets:** the address, the chain and the application key of the people who signed an edit in a document with permissions. The worker sends nothing about a document without permissions, and the profile of the browser keeps each proof, so it does not ask about that key again.
+- **The service does not answer:** the edit waits in the browser and has no effect yet if only a grant for a person permits it. The rest of the drive syncs as usual, in both directions. The worker asks again after 15 seconds, then less often, up to every 2 minutes.
+- **The service does not know the key:** the edit has no effect yet if only a grant for a person permits it. The worker asks again after one minute, then less often, up to every 15 minutes, and at each start. In both cases, as soon as there is a proof, it decides again and the edit appears. The history can still show the earlier refusal.
+- **A profile of an earlier version** refused all these edits. The worker finds the documents at the first start and decides again.
+
+The build stops if a site enforces permissions and has no service. If a deployment removes the address later, the site starts, writes the reason to the console of the worker, and edits of unknown people in documents with permissions have no effect until there is a service.
+
+A REST service at `connect.renown.url` does not list expired and revoked credentials. Set `connect.renown.switchboardUrl` if people replace their keys.
+
+## Connect a local peer
 
 In a host that brokers an actual `MessagePort`, return `allowLocalPeer(spec)` in the worker setup. Check the authenticated user, peer ID, channel, collection and filter against the application's own permissions. Without that callback, local peers are refused. A restart can recover the session's channel state. A new browser session needs a new port. See the [port broker](../crates/ph-connect-worker/js/ports.mjs) and [test owner](../crates/ph-connect-worker/tests/owner.mjs). This is a trusted in-process integration, separate from a GraphQL URL.
 

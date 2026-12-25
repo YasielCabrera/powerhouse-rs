@@ -6,7 +6,7 @@ import {
   RenownCryptoBuilder,
   resolveSwitchboardEndpoint,
 } from "@renown/sdk";
-import { renownWallet } from "./renown.mjs";
+import { renownWallet, signerCredentials } from "./renown.mjs";
 
 export async function desktopProfile({ connectPort, signIn }, options) {
   const origin = new URL(`http://127.0.0.1:${connectPort}/`).origin;
@@ -54,6 +54,9 @@ export async function desktopProfile({ connectPort, signIn }, options) {
       });
   if (!authority)
     throw Error("Cannot resolve Renown authority for this desktop");
+  options.signerCredentials ??= signerCredentials({
+    switchboardUrl: authority,
+  });
   options.wallet = renownWallet({
     authority,
     peers: [{ url: origin + "/graphql/r" }],

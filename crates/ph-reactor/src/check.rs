@@ -441,8 +441,11 @@ impl Reactor {
         }
         // One changed reducer can change every hash. The head reported it.
         if !saved.reducer_changed(&document, &replayed) {
-            let grouped = !next.groups.is_empty();
-            self.compare_hashes(key, &replayed, &saved, grouped, check)
+            // A changed group decides again about earlier operations, and so
+            // does the account of a signer that the host learned later.
+            let decides_again =
+                !next.groups.is_empty() || !self.earlier_accounts(key, None).await?.is_empty();
+            self.compare_hashes(key, &replayed, &saved, decides_again, check)
                 .await?;
         }
         Ok(Some((replayed.document.without_links(), replayed.links)))
@@ -488,7 +491,7 @@ impl Reactor {
         key: &DocumentKey,
         replayed: &Projection,
         saved: &SavedRows,
-        grouped: bool,
+        decides_again: bool,
         check: &mut Check,
     ) -> Result<()> {
         let rows = saved.differing(&replayed.rows);
@@ -526,13 +529,13 @@ impl Reactor {
             open.retain(|row| row.among(&then).is_some());
         }
         uncertain.append(&mut open);
-        // Later changes of a group decide again about earlier operations, and
-        // this version did so once about the upgraded documents.
+        // This version decided once again about the upgraded documents.
         let decided = match upgrades.len() {
             0 | 1 => 0,
             _ => self.decided_through().await?,
         };
-        let expected = |row: &Differing| row.other_decision && (grouped || row.ordinal <= decided);
+        let expected =
+            |row: &Differing| row.other_decision && (decides_again || row.ordinal <= decided);
         wrong.retain(|row| !expected(row));
         uncertain.retain(|row| !expected(row));
 

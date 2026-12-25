@@ -49,6 +49,8 @@ mod refusal;
 pub use readonly::ReadOnlyModel;
 pub use refusal::is_outage;
 mod telemetry;
+mod unnamed;
+pub use unnamed::Unnamed;
 mod upgrades;
 pub use telemetry::{Failure, Observation, Observer, notify};
 mod view;
@@ -58,6 +60,7 @@ pub use batch::{Batch, LoadPlan, Plan};
 pub use execution::{Dispatch, event_row, is_replay};
 pub use inspection::{QueueEntry, QueueState, Validation, managed_only_by};
 pub use jobs::{BatchMeta, Job, JobStatus, Outcome, ResultSet, WriteHandle};
+use ph_history::SubjectBindings;
 pub use ph_history::{
     Created, Creation, Document, DriveLayout, Edge, Evidence, Header, History, ModelUnavailable,
     Projection, ReplayOptions, Targets, detach_file,
@@ -80,7 +83,8 @@ use tokio::sync::broadcast;
 pub use view::{Filter, OperationFilter, ReplicationBasis, View, may_send};
 
 const HEAD: &str = "reactor.head";
-/// Verified accounts from the time before the log carried them. Written once.
+/// Verified accounts that are not in the log: from the time before it carried
+/// them, and those that the host learned later.
 const ACCOUNTS: &str = "reactor.accounts";
 const VIEW: &str = "reactor.view";
 const QUEUE: &str = "reactor.queue";

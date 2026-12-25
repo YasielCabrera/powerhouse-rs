@@ -7,8 +7,8 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashDocumentStateForScope } from "document-model";
 
-export async function until(fn, label) {
-  const deadline = Date.now() + 16000;
+export async function until(fn, label, ms = 16000) {
+  const deadline = Date.now() + ms;
   for (;;) {
     try {
       return await fn();

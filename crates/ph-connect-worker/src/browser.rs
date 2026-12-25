@@ -3,7 +3,7 @@
 use super::*;
 use js_sys::Function;
 use p256::{ecdsa::SigningKey, pkcs8::DecodePrivateKey};
-use ph_identity::{AppKey, IssuedCredentials, verify_credential};
+use ph_identity::{AppKey, Claims, IssuedCredentials, verify_credential};
 use ph_model::ModelError;
 use ph_sdk::{CancellationToken, Event, Reactor, Registry};
 use ph_signing::{Identity, User};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 mod files;
+mod signers;
 
 #[wasm_bindgen]
 extern "C" {
@@ -123,6 +124,12 @@ impl Session {
     }
 }
 
+/// The address of a key without an account.
+fn guest_address(did: &str) -> String {
+    let digest = Sha256::digest(did.as_bytes());
+    format!("0x{}", hex::encode(&digest[..20]))
+}
+
 #[wasm_bindgen]
 pub struct WorkerReactor {
     service: Service,
@@ -149,13 +156,11 @@ impl WorkerReactor {
         protocol: &ph_sdk::Protocol,
         previous: ph_sdk::ModelSet,
         max_rewind: Option<u32>,
+        credentials: Option<u32>,
     ) -> Result<Self> {
         let key = decode_key(der)?;
         let user = serde_json::from_str::<Option<User>>(user)?.unwrap_or_else(|| User {
-            address: format!(
-                "0x{}",
-                hex::encode(&Sha256::digest(key.did().as_bytes())[..20])
-            ),
+            address: guest_address(key.did()),
             network_id: "eip155".into(),
             chain_id: 1,
         });
@@ -172,28 +177,45 @@ impl WorkerReactor {
             ensure!(limit > 0, "maxRewind must be positive");
             config.max_rewind = limit as usize;
         }
+        // Without enforcement no decision needs the account of a signer.
+        let credentials = credentials.filter(|_| config.replay.auth_enforcement);
         let mut builder = Reactor::builder(registry.clone()).config(config);
         let mut expires = None;
+        let mut signers = None;
+        let stop = CancellationToken::new();
+        let mut names = None;
+        let store = Arc::new(BrowserStore::open(Arc::new(PGlite(handle))).await?);
         if let Some(proof) = proof {
             let session: Session = serde_json::from_str(&proof)?;
             let (trust, end) = session.validate(&key, &user)?;
             expires = Some(end);
-            builder = builder.trust(Arc::new(
-                move |action: &ph_sdk::Action| -> Result<Option<String>> {
-                    match trust.authorize_action(&json!(action)) {
-                        Ok(claims) => Ok(Some(claims.address)),
-                        Err(e) if session.strict => Err(e.into()),
-                        Err(_) => Ok(None),
-                    }
-                },
-            ));
+            signers = Some((trust, session.strict));
         }
-        let store = Arc::new(BrowserStore::open(Arc::new(PGlite(handle))).await?);
+        if signers.is_some() || credentials.is_some() {
+            let (issued, strict) = signers.unwrap_or_default();
+            let trust = Arc::new(signers::Signers {
+                own: Claims {
+                    address: user.address.clone(),
+                    chain_id: user.chain_id as u64,
+                    network_id: user.network_id.clone(),
+                    app_key: key.did().to_owned(),
+                    expires_at: None,
+                },
+                issued,
+                strict,
+                service: credentials,
+                store: store.clone(),
+                stop: stop.clone(),
+                asked: Default::default(),
+                found: Default::default(),
+            });
+            builder = builder.trust(trust.clone());
+            names = credentials.map(|_| trust);
+        }
         let reactor = builder
             .store(store)
             .identity(Identity::from_key(key.signing_key(), "Connect", user))
             .build()?;
-        let stop = CancellationToken::new();
         let revoked = stop.clone();
         let reactor = reactor.with_author(reactor.identity().clone(), move || {
             ensure!(!revoked.is_cancelled(), "SessionClosedError");
@@ -209,8 +231,13 @@ impl WorkerReactor {
         reactor.recover().await?;
         let service = Service::new(Client::new(reactor));
         service.sync.recover().await?;
+        let cleanup = clean_up(service.client.reactor().clone(), stop.clone());
+        if let Some(names) = names {
+            let reactor = service.client.reactor().clone();
+            signers::name_later(reactor, names, cleanup.clone());
+        }
         Ok(Self {
-            cleanup: clean_up(service.client.reactor().clone(), stop.clone()),
+            cleanup,
             service,
             key,
             stop,
@@ -268,6 +295,7 @@ impl WorkerReactor {
         max_attachment_bytes: Option<f64>,
         max_rewind: Option<u32>,
         guests_only: Option<bool>,
+        credentials: Option<u32>,
     ) -> std::result::Result<WorkerReactor, JsValue> {
         let mut key = key;
         let result = async {
@@ -291,6 +319,7 @@ impl WorkerReactor {
                 &protocol,
                 running.into_iter().map(|m| (m.id, m.version)).collect(),
                 max_rewind,
+                credentials,
             )
             .await
             .map(|mut open| {

@@ -4,6 +4,7 @@ import {
   profileDirectory,
 } from "../../ph-store-browser/js/pglite.mjs";
 import { bindModels } from "./models.mjs";
+import { bindCredentials } from "./credentials.mjs";
 import { appKey } from "./identity.mjs";
 import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
@@ -103,6 +104,7 @@ export class ReactorHost {
       this.processorClient(spec),
     );
     this.wallet = walletPolicy(options);
+    this.credentials = bindCredentials(options.signerCredentials);
     if (
       this.wallet?.partitioned &&
       (options.storage?.db ||
@@ -406,6 +408,7 @@ export class ReactorHost {
         this.fileLimits.maxBytes,
         this.options.maxRewind,
         this.guestsOnly(user),
+        this.credentials,
       );
       // A locked wallet can answer the hello handshake before it owns a
       // session. Only touch its stale broker channels once the credentials
@@ -471,6 +474,7 @@ export class ReactorHost {
             this.fileLimits.maxBytes,
             this.options.maxRewind,
             this.guestsOnly(this.user),
+            this.credentials,
           );
         } catch (cause) {
           // Without a Reactor this worker must not keep the profile.

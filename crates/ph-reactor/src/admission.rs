@@ -16,6 +16,13 @@ use web_time::Instant;
 #[async_trait::async_trait]
 pub trait SignerTrust: Send + Sync {
     async fn authorize(&self, action: &Action) -> Result<Option<String>>;
+    /// Whether the host calls [`Reactor::name_signers`] for the documents in
+    /// [`Reactor::unnamed`]. Then the reactor asks only about documents with a
+    /// permission policy, and lists those with a signer that has no account. An
+    /// answer that is missing now counts as no account until the next question.
+    fn asks_again(&self) -> bool {
+        false
+    }
 }
 #[async_trait::async_trait]
 impl<F> SignerTrust for F
@@ -251,6 +258,12 @@ impl Reactor {
                 let reason = "has a key that may not sign as its account";
                 let refused = unauthorized(key, action, reason);
                 return Err(self.refuse_signature(key, action, peer, refused));
+            }
+            if trust.asks_again() {
+                // The operation is stored without an account, and the host asks
+                // again. One signer must not hold up the rest of a drive.
+                tracing::debug!(document = key.document_id, "{error:#}");
+                return Ok(None);
             }
             checks.lost += started.elapsed();
             if checks.lost >= self.config().trust_retry {
@@ -503,6 +516,7 @@ impl Reactor {
             Value::Null
         };
         let mut checks = Checks::default();
+        let named = local || self.needs_names(key, &actions).await?;
         let mut auth_stamp = stored["lastAuth"].as_i64().unwrap_or_default();
         for action in &mut actions {
             action.validate()?;
@@ -579,8 +593,10 @@ impl Reactor {
                     "account does not match action signer"
                 );
                 caller.address.clone()
-            } else {
+            } else if named || redirected {
                 self.authorize(key, action, peer, &mut checks).await?
+            } else {
+                None
             };
             if let Some(verified) = address {
                 bindings.insert(action.operation_id(key), verified);
