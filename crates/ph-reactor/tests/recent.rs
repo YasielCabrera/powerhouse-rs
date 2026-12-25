@@ -87,6 +87,22 @@ async fn pages_have_each_operation_once_also_after_a_late_edit_and_an_undo() -> 
         assert_eq!(found.iter().map(id).collect::<BTreeSet<_>>(), wanted);
         let order = |rows: &[Operation]| rows.iter().map(id).collect::<Vec<_>>();
         assert_eq!(order(&found), order(&whole), "{limit}");
+        // One scope for itself has the same operations.
+        for scope in [GLOBAL, "document", "auth"] {
+            let mut own = vec![];
+            let mut below = None;
+            loop {
+                let page = view.scope_operations(&key, scope, below, limit).await?;
+                assert!(page.items.len() <= limit);
+                own.extend(page.items);
+                below = page.below;
+                if below.is_none() {
+                    break;
+                }
+            }
+            let whole = whole.iter().filter(|op| op.action.scope == scope);
+            assert_eq!(order(&own), whole.map(id).collect::<Vec<_>>());
+        }
     }
     let global: Vec<_> = whole
         .iter()
@@ -116,5 +132,22 @@ async fn the_newest_page_of_a_long_history_reads_only_its_own_rows() -> Result<(
         reads.push(store.take().read);
     }
     assert!(reads[1] <= reads[0] + 5, "{reads:?}");
+    // A page deep in the history costs the same as the newest one.
+    let view = r.local();
+    let mut deep = vec![];
+    for below in [None, Some(1000), Some(200)] {
+        store.take();
+        let page = view.scope_operations(&key, GLOBAL, below, 100).await?;
+        assert_eq!(page.items[0].index, below.unwrap_or(2100) - 1);
+        assert_eq!(page.below, Some(below.unwrap_or(2100) - 100));
+        deep.push(store.take().read);
+    }
+    assert!(deep.iter().all(|read| *read <= deep[0]), "{deep:?}");
+    let none = view.scope_operations(&key, "local", None, 100).await?;
+    assert!(none.items.is_empty() && none.below.is_none());
+    let after = view.document_after(&key, GLOBAL, 100).await?.unwrap();
+    assert_eq!(after.state["global"]["goal"], "0");
+    assert_eq!(after.revisions[GLOBAL], 101);
+    assert!(view.document_after(&key, GLOBAL, 5000).await?.is_none());
     Ok(())
 }

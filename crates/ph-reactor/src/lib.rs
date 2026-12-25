@@ -34,7 +34,7 @@ mod paging;
 mod parents;
 pub use parents::ParentIndex;
 mod protocol;
-pub use paging::{Older, OperationPage, Recent};
+pub use paging::{Older, OperationPage, Recent, ScopePage};
 pub use protocol::{FeatureFlags, Protocol};
 mod purge;
 mod readonly;
