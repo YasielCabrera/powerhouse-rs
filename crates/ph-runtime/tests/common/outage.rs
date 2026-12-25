@@ -14,8 +14,8 @@ pub const WRITER: &str = "runtime/writer";
 /// A database that this process can lose. Another process reads and writes
 /// `inner` directly.
 #[derive(Default)]
-pub struct Outage {
-    pub inner: MemoryStore,
+pub struct Outage<S = MemoryStore> {
+    pub inner: S,
     /// While true, no request reaches the database.
     pub down: AtomicBool,
     /// While true, only a new start can reach the database again.
@@ -27,12 +27,28 @@ pub struct Outage {
     pub delay: AtomicU64,
     /// How many commits this process sent.
     pub commits: AtomicUsize,
+    /// How many records it read by key.
+    pub reads: AtomicUsize,
 }
 
 #[allow(dead_code, reason = "each test file uses its own part")]
 impl Outage {
     pub fn new() -> Arc<Self> {
         Arc::default()
+    }
+}
+#[allow(dead_code, reason = "each test file uses its own part")]
+impl<S: Store> Outage<S> {
+    pub fn over(inner: S) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            down: Default::default(),
+            broken: Default::default(),
+            silent: Default::default(),
+            delay: Default::default(),
+            commits: Default::default(),
+            reads: Default::default(),
+        })
     }
     /// Lose the answer of the next commit to this namespace.
     pub fn lose(&self, namespace: &'static str) {
@@ -41,7 +57,7 @@ impl Outage {
     pub fn is_silent(&self, namespace: Option<&str>) -> bool {
         *self.silent.lock().unwrap() == namespace
     }
-    fn connect(&self) -> Result<&MemoryStore> {
+    fn connect(&self) -> Result<&S> {
         if self.down.load(SeqCst) {
             return Err(StoreError::Backend("connection refused".into()));
         }
@@ -64,11 +80,12 @@ impl Outage {
 }
 
 #[async_trait]
-impl Store for Outage {
+impl<S: Store> Store for Outage<S> {
     async fn healthy(&self) -> bool {
         !self.broken.load(SeqCst)
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
+        self.reads.fetch_add(1, SeqCst);
         self.connect()?.get(namespace, key).await
     }
     async fn scan(

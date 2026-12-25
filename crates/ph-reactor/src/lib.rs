@@ -480,8 +480,13 @@ async fn wait(ms: u32) {
 
 // Subscribe before the first durable read. A lagged receiver or an event
 // from another process always falls back to the same authoritative lookup.
-async fn wake_on(events: &mut broadcast::Receiver<Event>, matches: impl Fn(Event) -> bool) {
-    let fallback = wait(8);
+// A worker of this process tells about its jobs, so the reader then waits longer.
+async fn wake_on(
+    events: &mut broadcast::Receiver<Event>,
+    here: bool,
+    matches: impl Fn(Event) -> bool,
+) {
+    let fallback = wait(if here { 250 } else { 8 });
     tokio::pin!(fallback);
     loop {
         tokio::select! { biased;

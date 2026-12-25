@@ -1,8 +1,8 @@
 use crate::execution::Head;
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
-    Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, is_outage, over_limit,
-    receipts::Logged, refusal, states::Kept, wait,
+    Operation, PROJECT, QUEUE, Reactor, State, Subject, admission::Input, conflict, is_outage,
+    over_limit, receipts::Logged, refusal, states::Kept, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
@@ -329,8 +329,14 @@ impl WriteHandle {
                         .late(format!("job {} is not finished", self.id))
                 )
             );
-            crate::wake_on(&mut events,|e|matches!(e, Event::Job{id,status,..}
-                if id==self.id&&(status==JobStatus::Failed||status==JobStatus::ReadReady||(!readable&&status.written())))).await;
+            let here = self.reactor.0.scheduler.follows(&self.key);
+            crate::wake_on(&mut events, here, |event| {
+                matches!(event, Event::Job { id, status, .. }
+                    if id == self.id
+                        && (matches!(status, JobStatus::Failed | JobStatus::ReadReady)
+                            || (!readable && status.written())))
+            })
+            .await;
         }
     }
     async fn wait(&self, readable: bool) -> Result<Job> {
@@ -379,6 +385,14 @@ async fn pause(time: Duration) {
 }
 
 impl Reactor {
+    /// The store does not say that a job runs. With grouped writes it does, and
+    /// nothing is reported before its write.
+    pub(crate) fn note_running(&self, job: &mut Job) {
+        let hidden = self.0.ahead.is_none() && job.status == JobStatus::Pending;
+        if hidden && self.0.scheduler.runs(&job.id) {
+            job.status = JobStatus::Running;
+        }
+    }
     pub async fn job(&self, id: &str) -> Result<Option<Job>> {
         self.receipt(id, None).await
     }
@@ -390,6 +404,7 @@ impl Reactor {
         if !self.complete(&mut job).await? {
             return Ok(None);
         }
+        self.note_running(&mut job);
         if job.meta.batch_job_ids.is_empty() {
             if let Some(meta) = known.filter(|m| m.batch_id == job.meta.batch_id) {
                 job.meta.batch_job_ids = meta.batch_job_ids.clone();
@@ -628,7 +643,7 @@ impl Reactor {
                 if self.queue_paused() {
                     return Ok((count, None));
                 }
-                self.advance(key, turn).await
+                self.advance(key, turn, conflicts == 0).await
             };
             match result {
                 Ok(Turn::Idle) => return Ok((count, None)),
@@ -649,10 +664,13 @@ impl Reactor {
         }
     }
 
+    /// `join` is false after a conflict. The publication then gets a commit of
+    /// its own, so that another change of a drive cannot refuse the write.
     async fn advance(
         &self,
         key: &DocumentKey,
         turn: tokio::sync::SemaphorePermit<'_>,
+        join: bool,
     ) -> Result<Turn> {
         let slot = key.storage_key();
         let (_, queue) = self.record::<Queue>(QUEUE, &slot).await?;
@@ -711,14 +729,18 @@ impl Reactor {
         if let Some(delay) = job.pause() {
             return Ok(Turn::Later(delay));
         }
+        let running = self.0.scheduler.run(&id);
         if job.status == JobStatus::Pending {
             job.status = JobStatus::Running;
             job.retry_at = None;
-            let mut begin = Commit::default();
-            begin
-                .guard(JOB, &id, job_revision)
-                .put(JOB, &id, json!(job));
-            job_revision = self.store().commit(begin).await?.revisions[0];
+            // Here every report comes from a write, and the writes are shared.
+            if self.2 == State::Ahead {
+                let mut begin = Commit::default();
+                begin
+                    .guard(JOB, &id, job_revision)
+                    .put(JOB, &id, json!(job));
+                job_revision = self.store().commit(begin).await?.revisions[0];
+            }
             job.notify(self);
         }
         let started = Instant::now();
@@ -727,9 +749,27 @@ impl Reactor {
         let mut made = Vec::new();
         let followed = self.0.states.followed();
         let decided = self.execute_input(&input, &mut job, &mut batch, &mut made);
+        let mut published = None;
         match decided.await {
             Ok(()) => {
-                batch.put(PROJECT, &id, json!(input.key));
+                let began = Instant::now();
+                let views = match join {
+                    true => self.publication(&made).await,
+                    false => Ok(None),
+                };
+                match views {
+                    Ok(Some((change, views))) => {
+                        batch.guards.extend(views.guards);
+                        batch.changes.extend(views.changes);
+                        job.status = JobStatus::ReadReady;
+                        published = Some((change, began.elapsed()));
+                    }
+                    Err(err) if is_outage(&err) || conflict(&err) => return Err(err),
+                    // The second commit reports what it cannot publish.
+                    _ => {
+                        batch.put(PROJECT, &id, json!(input.key));
+                    }
+                }
             }
             Err(err) if is_outage(&err) => return Err(err),
             Err(err) => {
@@ -767,6 +807,7 @@ impl Reactor {
             Err(err) if refusal::is_refused(&err) && job.status != JobStatus::Failed => {
                 self.fail_job(&mut job, err);
                 made.clear();
+                published = None;
                 self.store_finished(&finished, &job, Commit::default())
                     .await?
             }
@@ -789,7 +830,16 @@ impl Reactor {
             operations: job.result.as_ref().map_or(0, |r| r.appended),
             failed: job.status == JobStatus::Failed,
         });
-        drop(worker);
+        drop((worker, running));
+        if let Some((change, duration)) = published {
+            self.emit(Event::Job {
+                id: id.clone(),
+                key: job.key(),
+                status: JobStatus::WriteReady,
+            });
+            self.announce(&job, duration, vec![change]);
+            return Ok(Turn::Done);
+        }
         job.notify(self);
         if job.status.written() && self.projections_enabled() {
             self.publish_committed(&id, turn).await?;

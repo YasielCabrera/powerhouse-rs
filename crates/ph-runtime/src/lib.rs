@@ -12,6 +12,7 @@ pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credenti
 mod network;
 mod owner;
 pub use owner::{StoreInUse, Writer};
+mod records;
 mod registry;
 mod rotation;
 mod shutdown;
@@ -163,6 +164,10 @@ pub struct Config {
     /// edits of large documents. With 0 the server builds every state from the
     /// store.
     pub state_cache_mb: u32,
+    /// Megabytes of memory for the records of the store that this server read
+    /// or wrote last. Only the server that has the writer lease keeps them.
+    /// With 0 the server reads every record from the store.
+    pub record_cache_mb: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -206,6 +211,7 @@ impl Default for Config {
             job_retention_days: 7,
             channel_cache_minutes: 10,
             state_cache_mb: 32,
+            record_cache_mb: 32,
         }
     }
 }
@@ -630,11 +636,17 @@ impl Builder {
                 historical.record(&json)?;
             }
         }
+        // A store in memory has its records there already.
+        let megabytes = match &self.backend {
+            None if cfg.memory => 0,
+            _ => cfg.record_cache_mb,
+        };
+        let records = (megabytes as usize).saturating_mul(1024 * 1024);
         let (backend, name) = match self.backend {
             Some(store) => (store, "the store".into()),
             None => (cfg.database().await?, cfg.store_name()),
         };
-        let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, self.wait).await?;
+        let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, records, self.wait).await?;
         let session = CancellationToken::new();
         let startup = async {
             if let Some(installed) = self.installed {

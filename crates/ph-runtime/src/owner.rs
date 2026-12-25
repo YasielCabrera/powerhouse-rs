@@ -4,6 +4,7 @@
 //! The database checks the lease inside each commit. This side only decides
 //! when to renew it, when to stop asking for commits, and whether the store is
 //! still the same after an outage.
+use crate::records::Records;
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
@@ -16,7 +17,7 @@ use std::{
         Arc, Mutex, PoisonError, RwLock as State,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::{Notify, RwLock, watch},
@@ -27,6 +28,8 @@ use tokio::{
 const NAME: &str = "runtime/writer";
 /// The pause between two attempts to get a lease.
 const RETRY: Duration = Duration::from_millis(500);
+/// A record that nobody used for this time leaves the memory.
+const UNUSED: Duration = Duration::from_secs(30);
 
 /// Another process writes to the store. That is usually a running server.
 #[derive(thiserror::Error, Debug)]
@@ -69,26 +72,52 @@ struct Term {
     /// Commits share this lock. A renewal takes it alone, because it replaces
     /// the fence that a commit carries.
     lease: RwLock<Lease>,
-    until: Mutex<Instant>,
+    until: Mutex<End>,
     over: CancellationToken,
+    /// Another writer can follow this term, so its records end with it.
+    records: Option<Records>,
+}
+/// The end of a lease. The first clock stands still while a computer sleeps,
+/// and an operator can change the second one.
+#[derive(Clone, Copy)]
+struct End(Instant, SystemTime);
+impl End {
+    /// A little before the end in the database. That one has whole
+    /// milliseconds, and its clock can run faster than the ones here.
+    fn after(ttl: Duration) -> Self {
+        let time = ttl - ttl / 100 - Duration::from_millis(1);
+        Self(Instant::now() + time, SystemTime::now() + time)
+    }
+    fn passed(self) -> bool {
+        Instant::now() >= self.0 || SystemTime::now() >= self.1
+    }
 }
 impl Term {
-    fn new(lease: Lease, until: Instant) -> Arc<Self> {
+    fn new(lease: Lease, until: End, records: usize) -> Arc<Self> {
         Arc::new(Self {
             lease: RwLock::new(lease),
             until: Mutex::new(until),
             over: CancellationToken::new(),
+            records: Records::new(records),
         })
+    }
+    fn end(&self) -> End {
+        *self.until.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Never later than the end that the database knows.
     fn until(&self) -> Instant {
-        *self.until.lock().unwrap_or_else(PoisonError::into_inner)
+        self.end().0
     }
-    fn extend(&self, until: Instant) {
+    fn extend(&self, until: End) {
         *self.until.lock().unwrap_or_else(PoisonError::into_inner) = until;
     }
     fn valid(&self) -> bool {
         !self.over.is_cancelled() && Instant::now() < self.until()
+    }
+    /// The records in memory, while nobody else can change those in the store.
+    fn records(&self) -> Option<&Records> {
+        let records = self.records.as_ref()?;
+        (!self.over.is_cancelled() && !self.end().passed()).then_some(records)
     }
 }
 
@@ -99,6 +128,8 @@ struct GuardedStore {
     refused: Notify,
     /// A commit failed, and it can still have reached the store.
     uncertain: AtomicBool,
+    /// The bytes of memory for the records of one term.
+    records: usize,
 }
 impl GuardedStore {
     fn term(&self) -> Option<Arc<Term>> {
@@ -179,7 +210,7 @@ impl Keeper {
         };
         let mut first = true;
         loop {
-            let asked = Instant::now();
+            let (asked, end) = (Instant::now(), End::after(self.ttl));
             let limit = until.min(asked + self.ttl / 2);
             let attempt = async {
                 if first {
@@ -193,7 +224,7 @@ impl Keeper {
                 Ok(Ok(Some(next))) => {
                     self.fence = next.fence;
                     *lease = next;
-                    term.extend(asked + self.ttl);
+                    term.extend(end);
                     return Renewal::Kept { retried: !first };
                 }
                 Ok(Ok(None)) => return Renewal::Taken,
@@ -212,11 +243,11 @@ impl Keeper {
     async fn recover(&mut self) -> Writer {
         let mut warned = Instant::now();
         loop {
-            let asked = Instant::now();
+            let (asked, end) = (Instant::now(), End::after(self.ttl));
             let reason = match timeout_at(asked + self.ttl / 2, self.retake()).await {
                 Ok(Ok(Some(next))) => {
                     self.fence = next.fence;
-                    let term = Term::new(next, asked + self.ttl);
+                    let term = Term::new(next, end, self.store.records);
                     // The database refuses what the earlier term still sends.
                     if let Some(before) = self.store.replace(Some(term)) {
                         before.over.cancel();
@@ -259,6 +290,9 @@ impl Keeper {
             };
             let state = match self.renew(&term).await {
                 Renewal::Kept { retried } => {
+                    if let Some(records) = &term.records {
+                        records.forget_unused(UNUSED);
+                    }
                     // A short outage can end before the next renewal.
                     let uncertain = self.store.uncertain.swap(false, Relaxed);
                     if retried || uncertain {
@@ -314,11 +348,13 @@ pub(crate) struct Owner {
     renewal: Option<JoinHandle<()>>,
 }
 impl Owner {
-    /// `name` describes the store to an operator.
+    /// `name` describes the store to an operator. `records` is the memory for
+    /// its records, in bytes.
     pub(crate) async fn acquire(
         backend: Arc<dyn Store>,
         name: String,
         ttl_ms: u64,
+        records: usize,
         mut wait: Wait,
     ) -> anyhow::Result<Self> {
         ensure!(
@@ -329,10 +365,10 @@ impl Owner {
         let owner = label();
         let start = Instant::now();
         let mut seen = None;
-        let (lease, asked) = loop {
-            let asked = Instant::now();
+        let (lease, end) = loop {
+            let end = End::after(ttl);
             match backend.acquire_lease(NAME, &owner, ttl_ms).await {
-                Ok(lease) => break (lease, asked),
+                Ok(lease) => break (lease, end),
                 Err(StoreError::Conflict(_)) => {}
                 Err(error) => return Err(error).context("could not acquire the writer lease"),
             }
@@ -373,6 +409,7 @@ impl Owner {
             term: State::new(None),
             refused: Notify::new(),
             uncertain: AtomicBool::new(false),
+            records,
         });
         let cancel = CancellationToken::new();
         let (regained, receiver) = watch::channel(0);
@@ -387,7 +424,7 @@ impl Owner {
             regained,
             state,
         };
-        store.replace(Some(Term::new(lease, asked + ttl)));
+        store.replace(Some(Term::new(lease, end, records)));
         let renewal = tokio::spawn(keeper.run());
         Ok(Self {
             store,
@@ -486,10 +523,22 @@ impl Store for GuardedStore {
         self.backend.reclaim(budget).await
     }
     async fn get(&self, ns: &str, key: &str) -> Result<Record> {
-        self.backend.get(ns, key).await
+        let read = self.backend.get(ns, key);
+        match self.term().as_deref().and_then(Term::records) {
+            Some(records) => records.get(ns, key, read).await,
+            None => read.await,
+        }
     }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
-        self.backend.lookup(ns, keys).await
+        let term = self.term();
+        let Some(records) = term.as_deref().and_then(Term::records) else {
+            return self.backend.lookup(ns, keys).await;
+        };
+        let read = |keys: Vec<String>| async move {
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            self.backend.lookup(ns, &keys).await
+        };
+        records.lookup(ns, keys, read).await
     }
     async fn scan(
         &self,
@@ -534,7 +583,11 @@ impl Store for GuardedStore {
         self.backend.head().await
     }
     async fn is_purged(&self, id: &str) -> Result<bool> {
-        self.backend.is_purged(id).await
+        let read = self.backend.is_purged(id);
+        match self.term().as_deref().and_then(Term::records) {
+            Some(records) => records.is_purged(id, read).await,
+            None => read.await,
+        }
     }
     async fn now_ms(&self) -> Result<u64> {
         self.backend.now_ms().await
@@ -554,7 +607,15 @@ impl Store for GuardedStore {
             let lease = timeout_at(term.until(), term.lease.read()).await;
             let lease = lease.map_err(|_| lost())?;
             batch.fence(&lease);
-            self.backend.commit(batch).await
+            // Without a definite answer the records stay out of the memory.
+            let writing = term.records.as_ref().map(|records| records.write(&batch));
+            let result = self.backend.commit(batch).await;
+            match (&result, writing) {
+                (Ok(receipt), Some(writing)) => writing.done(receipt),
+                (Err(StoreError::Backend(_)), _) | (_, None) => {}
+                (Err(_), Some(writing)) => writing.refused(),
+            }
+            result
         };
         let result = tokio::select! {
             biased;

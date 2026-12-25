@@ -116,9 +116,10 @@ impl Reactor {
                     state.total_pending += 1;
                     continue;
                 }
-                let Some(job) = self.record::<crate::Job>(crate::JOB, &id).await?.1 else {
+                let Some(mut job) = self.record::<crate::Job>(crate::JOB, &id).await?.1 else {
                     continue;
                 };
+                self.note_running(&mut job);
                 let (total, jobs) = match job.status {
                     status if status.finished() => continue,
                     JobStatus::Running => (&mut state.total_executing, &mut state.executing_jobs),
