@@ -1,16 +1,17 @@
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
-    Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, over_limit, wait,
+    Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, is_outage, over_limit,
+    refusal, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
 use ph_signing::SignatureError;
-use ph_store::{Commit, StoreError};
+use ph_store::{Commit, Entry, StoreError};
 use ph_wire::Fault;
 use ph_wire::timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -158,6 +159,7 @@ impl Job {
         self.error = Some(self.history(message));
         self.completed_at = Some(timestamp());
         self.result = None;
+        self.consistency_token = ConsistencyToken::default();
     }
     /// The last error, after those of the earlier attempts, as in TypeScript.
     fn history(&self, last: String) -> String {
@@ -260,6 +262,19 @@ enum Turn {
     Done,
     /// The first job failed and runs again after this time.
     Later(Duration),
+}
+
+/// A job that ended and is still the first of its queues.
+struct Finished<'a> {
+    id: &'a str,
+    /// The stored job that this result replaces.
+    revision: u64,
+    /// The queue of the worker.
+    key: &'a DocumentKey,
+    queues: &'a BTreeMap<String, DocumentKey>,
+}
+fn raced(id: &str) -> StoreError {
+    StoreError::Conflict(format!("job {id} completed concurrently"))
 }
 
 /// A transportable job id can be reattached on a later process. The caller
@@ -414,7 +429,7 @@ impl Reactor {
             .map(|(i, id)| Job::pending(id.clone(), &i.key, stored.clone()))
             .collect();
         let mut grouped = BTreeMap::<String, Vec<String>>::new();
-        let mut affected = std::collections::BTreeSet::new();
+        let mut affected = BTreeSet::new();
         for (job, input) in jobs.iter().zip(&inputs) {
             // One position in every affected FIFO, reserved in the same
             // commit. Overlapping writers therefore agree on lock order.
@@ -564,7 +579,7 @@ impl Reactor {
         let Some(id) = queue.jobs.pop_front() else {
             return Ok(Turn::Idle);
         };
-        let raced = || StoreError::Conflict(format!("job {id} completed concurrently"));
+        let raced = || raced(&id);
         let (_, input) = self.record::<Input>(INPUT, &id).await?;
         let input = input.ok_or_else(raced)?;
         // A prerequisite wakes this job at commit and holds its own gate
@@ -630,7 +645,7 @@ impl Reactor {
             Ok(()) => {
                 batch.put(PROJECT, &id, json!(input.key));
             }
-            Err(err) if err.downcast_ref::<StoreError>().is_some() => return Err(err),
+            Err(err) if is_outage(&err) => return Err(err),
             Err(err) => {
                 // No partial operations, aliases or derived state survive an
                 // unsuccessful decision. Only the job and FIFO move forward.
@@ -651,40 +666,24 @@ impl Reactor {
                         .postpone(&id, job, job_revision, started, worker.0)
                         .await;
                 }
-                job.fail(&err);
+                self.fail_job(&mut job, err);
             }
         }
-        batch
-            .guard(JOB, &id, job_revision)
-            .delete(INPUT, &id)
-            .put(JOB, &id, json!(job));
-        let mut wake = std::collections::BTreeSet::new();
-        {
-            // A new append during reduction changes the queue revision,
-            // never the identity of its front item. Re-read that item under
-            // the short queue locks, preserving every new tail. If another
-            // host consumed it, the durable job and head guards still win.
-            let _queues = self
-                .0
-                .scheduler
-                .queues(queues.keys().map(String::as_str))
-                .await;
-            for (name, target) in &queues {
-                let (revision, waiting) = self.record::<Queue>(QUEUE, name).await?;
-                let mut waiting = waiting.ok_or_else(raced)?;
-                ensure!(waiting.jobs.pop_front().as_ref() == Some(&id), raced());
-                batch.guard(QUEUE, name, revision);
-                if waiting.jobs.is_empty() {
-                    batch.delete(QUEUE, name);
-                } else {
-                    batch.put(QUEUE, name, json!(waiting));
-                    if target != key {
-                        wake.insert(target.clone());
-                    }
-                }
+        let finished = Finished {
+            id: &id,
+            revision: job_revision,
+            key,
+            queues: &queues,
+        };
+        let mut wake = match self.store_finished(&finished, &job, batch).await {
+            // The result does not fit in the store. The failure always does.
+            Err(err) if refusal::is_refused(&err) && job.status != JobStatus::Failed => {
+                self.fail_job(&mut job, err);
+                self.store_finished(&finished, &job, Commit::default())
+                    .await?
             }
-            self.commit_heads(batch).await?;
-        }
+            stored => stored?,
+        };
         wake.extend(input.successors.iter().filter(|next| *next != key).cloned());
         for target in wake {
             self.start(target);
@@ -702,6 +701,66 @@ impl Reactor {
             self.publish_committed(&id, turn).await?;
         }
         Ok(Turn::Done)
+    }
+
+    /// End a job without a result. The caller drops everything else of it.
+    fn fail_job(&self, job: &mut Job, error: anyhow::Error) {
+        if refusal::is_refused(&error) {
+            tracing::error!(
+                job = job.id,
+                document = job.document_id,
+                "the store refuses a write, so its job failed: {}",
+                ph_wire::reason(&error)
+            );
+        }
+        job.fail(&refusal::failure(error));
+    }
+
+    /// Store a job that ended, and take it out of its queues. The result has
+    /// the other queues whose next job can run now.
+    async fn store_finished(
+        &self,
+        finished: &Finished<'_>,
+        job: &Job,
+        mut batch: Commit,
+    ) -> Result<BTreeSet<DocumentKey>> {
+        let Finished {
+            id,
+            revision,
+            key,
+            queues,
+        } = finished;
+        batch
+            .guard(JOB, *id, *revision)
+            .delete(INPUT, *id)
+            .put(JOB, *id, json!(job));
+        let raced = || raced(id);
+        let mut wake = BTreeSet::new();
+        // A new append during reduction changes the queue revision,
+        // never the identity of its front item. Re-read that item under
+        // the short queue locks, preserving every new tail. If another
+        // host consumed it, the durable job and head guards still win.
+        let _queues = self
+            .0
+            .scheduler
+            .queues(queues.keys().map(String::as_str))
+            .await;
+        for (name, target) in *queues {
+            let (revision, waiting) = self.record::<Queue>(QUEUE, name).await?;
+            let mut waiting = waiting.ok_or_else(raced)?;
+            ensure!(waiting.jobs.pop_front().as_deref() == Some(*id), raced());
+            batch.guard(QUEUE, name, revision);
+            if waiting.jobs.is_empty() {
+                batch.delete(QUEUE, name);
+            } else {
+                batch.put(QUEUE, name, json!(waiting));
+                if target != *key {
+                    wake.insert(target.clone());
+                }
+            }
+        }
+        self.commit_heads(batch).await?;
+        Ok(wake)
     }
 
     /// Store the count of the attempts, so that it survives a restart. The job
@@ -753,8 +812,10 @@ impl Reactor {
         self.pause_queue();
         Ok(count)
     }
+    /// A document whose job cannot run keeps its queue, and the others go on.
     async fn run_unfinished(&self) -> Result<(usize, Vec<DocumentKey>)> {
         let mut waiting = vec![];
+        let mut blocked = BTreeSet::new();
         self.verify_profile().await?;
         let mut count = 0;
         loop {
@@ -769,15 +830,20 @@ impl Reactor {
             waiting.clear();
             let mut before = Vec::with_capacity(entries.len());
             for entry in entries {
-                before.push((entry.key, entry.revision));
-                let q: Queue = serde_json::from_value(entry.value)?;
-                if let Some(first) = q.jobs.front()
-                    && let Some(job) = self.record::<Job>(JOB, first).await?.1
-                {
-                    // Nothing else must wait for a retry of this document.
-                    let (ended, delay) = self.run_ready(&job.key()).await?;
-                    progress += ended;
-                    waiting.extend(delay.map(|_| job.key()));
+                before.push((entry.key.clone(), entry.revision));
+                if blocked.contains(&entry.key) {
+                    continue;
+                }
+                match self.run_first(&entry).await {
+                    Ok((ended, later)) => {
+                        progress += ended;
+                        waiting.extend(later);
+                    }
+                    Err(error) if refusal::is_passing(&error) => return Err(error),
+                    Err(error) => {
+                        report_blocked(&entry, &ph_wire::reason(&error));
+                        blocked.insert(entry.key);
+                    }
                 }
             }
             if progress == 0 && !waiting.is_empty() {
@@ -787,19 +853,43 @@ impl Reactor {
                 // A competing host or a newly woken successor may have
                 // won every turn while we were reading the queue heads.
                 let after = self.entries(QUEUE).await?;
-                if after.is_empty() {
+                let place = |e: &Entry| (e.key.clone(), e.revision);
+                if after.iter().map(place).eq(before) {
+                    for entry in after.iter().filter(|e| !blocked.contains(&e.key)) {
+                        report_blocked(entry, "it waits for another job that cannot be finished");
+                    }
                     break;
                 }
-                ensure!(
-                    after.into_iter().map(|e| (e.key, e.revision)).ne(before),
-                    "blocked job dependencies"
-                );
             }
             count += progress;
         }
         if self.projections_enabled() {
-            self.project_pending().await?;
+            self.project_unfinished().await?;
         }
         Ok((count, waiting))
     }
+    /// Run the queue of one document. The result names the document if its next
+    /// job waits for a retry.
+    async fn run_first(&self, entry: &Entry) -> Result<(usize, Option<DocumentKey>)> {
+        let queue = Queue::deserialize(&entry.value)?;
+        let Some(first) = queue.jobs.front() else {
+            return Ok((0, None));
+        };
+        let Some(job) = self.record::<Job>(JOB, first).await?.1 else {
+            return Ok((0, None));
+        };
+        // Nothing else must wait for a retry of this document.
+        let (ended, delay) = self.run_ready(&job.key()).await?;
+        Ok((ended, delay.map(|_| job.key())))
+    }
+}
+
+/// Tell the operator which document takes no more writes, and why.
+fn report_blocked(queue: &Entry, reason: &str) {
+    let document = DocumentKey::from_storage_key(&queue.key).map(|key| key.document_id);
+    tracing::error!(
+        document = document.as_deref().unwrap_or(&queue.key),
+        job = queue.value["jobs"][0].as_str(),
+        "an accepted write cannot be finished, and the later ones of its document wait: {reason}"
+    );
 }

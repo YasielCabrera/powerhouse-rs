@@ -467,6 +467,9 @@ impl Reactor {
                 most
             )
         );
+        if !matches!(admission, Admission::Peer { .. }) {
+            actions.iter().try_for_each(crate::refusal::check_new)?;
+        }
         let (size, most) = (
             serde_json::to_vec(&actions)?.len(),
             self.config().max_job_bytes,

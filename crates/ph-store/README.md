@@ -63,9 +63,13 @@ Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.
 
 `export` materializes a consistent snapshot in memory. It includes tombstones and purge fences. Authenticate external snapshots before import. `restore` validates the version, identifiers and ordering, accepts an empty destination and revokes imported leases. A restore preserves database ordinals. A peer still tracks its own delivery positions.
 
+## Errors
+
+`StoreError::is_temporary` divides the errors. `Backend`, `Conflict`, `LeaseLost` and `Schema` can go away, so a caller can wait and try again. `Invalid` and `Purged` come again for the same request, so a caller must give it up.
+
 ## Portable limits
 
-Pages contain 1 to 10,000 rows. Counters fit a signed 64-bit database integer. JSON values support up to 120 nested containers. Identifiers must be nonempty UTF-8 strings without NUL. Namespaces and scopes allow 256 bytes each, branches 512 bytes, document and operation IDs 768 bytes each, and keys, lease owners and source peers 2,048 bytes each.
+Pages contain 1 to 10,000 rows. Counters fit a signed 64-bit database integer. JSON values support up to 120 nested containers. `fits(&value, around)` tells whether a record can hold a value inside of `around` other containers. Identifiers must be nonempty UTF-8 strings without NUL. Namespaces and scopes allow 256 bytes each, branches 512 bytes, document and operation IDs 768 bytes each, and keys, lease owners and source peers 2,048 bytes each.
 
 ## Verification
 

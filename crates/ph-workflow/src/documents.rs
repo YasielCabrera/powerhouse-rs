@@ -9,7 +9,6 @@ use ph_sdk::{
     reactor::{event_row, is_replay},
     system_models::{connection, workflow},
 };
-use ph_store::StoreError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -618,7 +617,7 @@ impl Engine {
             for id in changed {
                 let entry = match self.read_document(reactor, &id).await {
                     Ok(entry) => entry,
-                    Err(error) if error.is::<StoreError>() => return Err(error),
+                    Err(error) if ph_sdk::reactor::is_outage(&error) => return Err(error),
                     // One broken document must not stop the others.
                     Err(error) => Entry {
                         problem: Some(format!("its document cannot be read: {error}")),

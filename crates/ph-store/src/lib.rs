@@ -42,6 +42,21 @@ impl StoreError {
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Conflict(_))
     }
+    /// Whether the same request can succeed later: after an outage, a
+    /// conflict, a lost lease or an update of this software. The store refuses
+    /// the others each time, so nobody should wait for them.
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            Self::Conflict(_) | Self::LeaseLost(_) | Self::Schema(_) | Self::Backend(_) => true,
+            Self::Invalid(_) | Self::Purged(_) => false,
+        }
+    }
+}
+
+/// Whether a record can hold this value with `around` levels of other lists and
+/// objects outside of it.
+pub fn fits(value: &Value, around: u8) -> bool {
+    validation::json(value, MAX_JSON_DEPTH.saturating_sub(around)).is_ok()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

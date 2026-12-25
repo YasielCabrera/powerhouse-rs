@@ -238,7 +238,7 @@ impl Manager {
                     Some(Err(error)) => Err(error),
                 };
             }
-            Err(error) if error.is::<StoreError>() => return Err(error),
+            Err(error) if ph_sdk::reactor::is_outage(&error) => return Err(error),
             Err(error) => error,
         };
         if ends_sign_in(&error)

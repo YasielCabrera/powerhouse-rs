@@ -500,6 +500,49 @@ async fn a_wait_with_an_invalid_expiration_fails_its_step() -> Result<()> {
     Ok(())
 }
 
+/// An output with this many levels, or a response of the workflow with them.
+struct Nested(usize, bool);
+#[async_trait]
+impl Action for Nested {
+    fn effect(&self) -> Effect {
+        Effect::Idempotent
+    }
+    async fn execute(&self, _: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        let value = (0..self.0).fold(json!("deep"), |value, _| json!([value]));
+        Ok(match self.1 {
+            false => Outcome::next(value),
+            true => Outcome::Respond {
+                value: json!({}),
+                stop: true,
+                response: ph_workflow::RunResponse {
+                    body: value,
+                    ..Default::default()
+                },
+            },
+        })
+    }
+}
+#[tokio::test]
+async fn an_output_that_the_store_cannot_keep_fails_its_step() -> Result<()> {
+    for (levels, response, status) in [
+        (100, false, Status::Succeeded),
+        (101, false, Status::Failed),
+        (100, true, Status::Succeeded),
+        (118, true, Status::Failed),
+    ] {
+        let workflow = flow(vec![step("deep", "work", json!({}))], vec![], json!({}));
+        let engine = Builder::new(memory())
+            .action("example", "1", "work", Nested(levels, response))?
+            .workflow(workflow)?
+            .build()?;
+        let run = engine.run("flow", "first", json!({})).await?;
+        assert_eq!(run.status, status, "{levels}: {:?}", run.error);
+        let name = run.steps[0].error_name.as_deref();
+        assert_eq!(name, (levels > 100).then_some("OutputLimit"));
+    }
+    Ok(())
+}
+
 const DEFINITIONS: &str = "workflow.definitions";
 async fn definitions(store: &Arc<dyn Store>) -> Result<Vec<String>> {
     let rows = store.scan(DEFINITIONS, "", None, 100).await?;

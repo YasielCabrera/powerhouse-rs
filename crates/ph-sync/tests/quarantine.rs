@@ -678,3 +678,162 @@ async fn an_untrusted_signer_stops_only_its_document() -> Result<()> {
     assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
     Ok(())
 }
+
+/// A connection that replaces the edits of a server with ones that a store
+/// cannot keep. Its host signed them, so only the store refuses them.
+struct Unstorable {
+    peer: LocalPeer,
+    host: Client,
+}
+fn deep(levels: usize) -> serde_json::Value {
+    (0..levels).fold(json!("deep"), |value, _| json!([value]))
+}
+impl Unstorable {
+    fn change(&self, page: &mut [ph_sync::Envelope]) -> Result<()> {
+        let rows = page.iter_mut().flat_map(|e| e.operations.iter_mut());
+        for row in rows.flatten() {
+            let action = &mut row.operation.action;
+            let Some(id) = action.input["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(levels) = id.strip_prefix("deep ") {
+                action.input["extra"] = deep(levels.parse()?);
+            } else if id == "group" {
+                // The scope selects the stream, so the row gets a new id.
+                let grant = json!({
+                    "id":"g", "description":"", "effect":"allow",
+                    "principal":{"group":"a\0b"}, "capability":{"can":"read"}
+                });
+                action.kind = "SET_GRANT".into();
+                action.scope = ph_sdk::AUTH.into();
+                action.input = json!({ "grant": grant });
+                row.context.scope = ph_sdk::AUTH.into();
+            } else {
+                continue;
+            }
+            let key = row.context.key();
+            action.context = None;
+            let identity = self.host.reactor().identity();
+            identity.sign_for(&key.document_id, &key.branch, action, "")?;
+            row.operation.id = row.operation.action.operation_id(&key);
+        }
+        Ok(())
+    }
+}
+#[async_trait::async_trait]
+impl ph_sync::Transport for Unstorable {
+    async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
+        self.peer.touch(input).await
+    }
+    async fn push(&self, page: Vec<ph_sync::Envelope>, revision: Option<String>) -> Result<bool> {
+        self.peer.push(page, revision).await
+    }
+    async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {
+        let mut page = self.peer.poll(input).await?;
+        self.change(&mut page.envelopes)?;
+        Ok(page)
+    }
+}
+
+#[tokio::test]
+async fn an_operation_that_the_store_refuses_stops_only_its_document() -> Result<()> {
+    // The input has one level more. The last ones fit in no record of a
+    // received page, of a waiting job or of a finished job.
+    for (edit, stored) in [
+        ("group", false),
+        ("deep 113", true),
+        ("deep 115", false),
+        ("deep 117", false),
+        ("deep 119", false),
+    ] {
+        let (host, server) = app()?;
+        let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let refused = add(&host, &hub, ph_examples::SPRINT, "Refused").await?;
+        let intact = add(&host, &hub, ph_examples::SPRINT, "Intact").await?;
+        let (client, sync) = app()?;
+        let remote = Remote::drive(NAME, &hub.document_id);
+        sync.sync(&remote, &peer(&server), TIME).await?;
+
+        host.apply(&refused, task(edit)).await?;
+        host.apply(&refused, task("follows")).await?;
+        host.apply(&intact, task("other")).await?;
+        let network = Unstorable {
+            peer: peer(&server),
+            host: host.clone(),
+        };
+        sync.sync(&remote, &network, TIME).await?;
+        assert_eq!(tasks(&client.read().require(&intact).await?), ["other"]);
+        let letters = sync.load(Role::Request, NAME).await?.dead_letters;
+        if stored {
+            assert!(letters.is_empty(), "{edit}: {letters:?}");
+            continue;
+        }
+        assert_eq!(letters.len(), 1, "{edit}: {letters:?}");
+        assert_eq!(letters[0].document_id, refused.document_id);
+        assert_eq!(letters[0].error_type, "SYNC_OPERATION_FAILED");
+        assert!(!letters[0].error.contains('\0'));
+        assert!(tasks(&client.read().require(&refused).await?).is_empty());
+
+        // A restart and later edits keep the others in sync as well.
+        host.apply(&refused, task("later")).await?;
+        host.apply(&intact, task("next")).await?;
+        sync.sync(&remote, &network, TIME).await?;
+        let restarted = SyncManager::new(client.reactor().clone());
+        restarted.recover().await?;
+        assert_eq!(tasks(&client.read().require(&intact).await?).len(), 2);
+        assert_eq!(errors(&restarted, Role::Request).await?.len(), 1);
+        // The document itself takes local edits.
+        client.apply(&refused, task("local")).await?;
+        assert_eq!(tasks(&client.read().require(&refused).await?), ["local"]);
+
+        // An operator drops the operations that cannot be stored.
+        let letters = restarted.load(Role::Request, NAME).await?.dead_letters;
+        let clear = Repair::ClearDiagnostic(&letters[0].job_id);
+        restarted.repair(Role::Request, NAME, clear).await?;
+        assert_eq!(errors(&restarted, Role::Request).await?, [""; 0], "{edit}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_that_waited_for_a_refused_operation_continues() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let refused = add(&host, &hub, ph_examples::SPRINT, "Refused").await?;
+    let intact = add(&host, &hub, ph_examples::SPRINT, "Intact").await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    host.apply(&refused, task("group")).await?;
+    host.apply(&intact, task("other")).await?;
+    let mut rows = vec![];
+    for key in [&refused, &intact] {
+        let all = host.read().operations(key, &Default::default()).await?;
+        rows.extend(all.last().cloned());
+    }
+    let mut page = [ph_sync::Envelope::operations(
+        NAME,
+        "a".into(),
+        vec![],
+        rows,
+    )];
+    let network = Unstorable {
+        peer: peer(&server),
+        host: host.clone(),
+    };
+    network.change(&mut page)?;
+    // An earlier version stored the page and could not go on.
+    let store = client.reactor().store();
+    let mut batch = ph_store::Commit::default();
+    batch.put("sync.inbox", Role::Request.key(NAME), json!(page));
+    store.commit(batch).await?;
+
+    let restarted = SyncManager::new(client.reactor().clone());
+    restarted.recover().await?;
+    assert_eq!(tasks(&client.read().require(&intact).await?), ["other"]);
+    let letters = restarted.load(Role::Request, NAME).await?.dead_letters;
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    assert_eq!(letters[0].document_id, refused.document_id);
+    assert!(store.scan("sync.inbox", "", None, 1).await?.is_empty());
+    Ok(())
+}

@@ -3,12 +3,13 @@
 use crate::{
     DocumentKey, Evidence, HEAD, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
     admission::{Input, check_signature},
+    is_outage,
     jobs::Queue,
     readonly::is_unavailable,
 };
 use anyhow::{Context, Result, bail};
 use ph_history::Replay;
-use ph_store::{Commit, Store, StoreError};
+use ph_store::{Commit, Store};
 use ph_wire::Fault;
 use ph_wire::{GLOBAL, LOCAL};
 use serde::Serialize;
@@ -158,7 +159,7 @@ impl Reactor {
             let mut dependencies = Commit::default();
             report.keyframe_issues = self.keyframe_issues(&key).await?;
             match self.log(&key, Some(&head)).await {
-                Err(e) if e.downcast_ref::<StoreError>().is_some() => return Err(e),
+                Err(e) if is_outage(&e) => return Err(e),
                 Err(_) => report
                     .stream_order_issues
                     .push(json!({"reason":"invalid-stream-order-or-row"})),
@@ -194,7 +195,7 @@ impl Reactor {
                                     .push(json!({"reason":"read-projection-differs-from-replay"}));
                             }
                         }
-                        Err(e) if e.downcast_ref::<StoreError>().is_some() => return Err(e),
+                        Err(e) if is_outage(&e) => return Err(e),
                         Err(_) => report
                             .stream_order_issues
                             .push(json!({"reason":"replay-failed"})),

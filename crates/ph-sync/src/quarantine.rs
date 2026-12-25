@@ -1,12 +1,14 @@
 //! Received rows that this reactor cannot apply yet. Each document waits on
 //! its own, so the other documents of the channel continue. The rows stay in
 //! the order in which they arrived. Those of the dead letter come first.
-use crate::{Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager};
+use crate::{
+    Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager,
+    received::{pack, unpack},
+};
 use anyhow::{Context, Result};
-use ph_store::{Commit, Entry, StoreError};
+use ph_store::{Commit, Entry};
 use ph_wire::{Fault, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::BTreeSet;
 
 const QUARANTINE: &str = "sync.quarantine";
@@ -141,7 +143,7 @@ fn cause(letter: &DeadLetter) -> Option<Cause> {
 }
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
-    error.is::<StoreError>()
+    ph_reactor::is_outage(error)
         || [
             Fault::REACTOR_BUSY,
             Fault::JOB_TIMEOUT,
@@ -276,7 +278,7 @@ impl SyncManager {
             next: 1,
             retry: repairable(&letter.error_type),
         };
-        batch.put(QUARANTINE, ch.quarantine_key(&id, 0), json!(failure.rows));
+        batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
         ch.quarantined.insert(id, entry);
         ch.report(letter);
         Ok(())
@@ -299,7 +301,7 @@ impl SyncManager {
                 break;
             }
             for part in parts {
-                let known: Vec<Row> = serde_json::from_value(part.value)?;
+                let known: Vec<Row> = unpack(part.value)?;
                 let ids: BTreeSet<_> = known.iter().map(|r| r.operation.id.as_str()).collect();
                 rows.retain(|r| !ids.contains(r.operation.id.as_str()));
                 first.get_or_insert_with(|| part.key.clone());
@@ -335,7 +337,7 @@ impl SyncManager {
         entry.next += u64::from(key.is_none());
         let key = key.unwrap_or_else(|| ch.quarantine_key(id, part));
         let mut batch = Commit::default();
-        batch.put(QUARANTINE, key, json!(rows));
+        batch.put(QUARANTINE, key, pack(&rows)?);
         self.save(ch, batch).await
     }
     /// Apply the waiting rows of a document in their order. Without a result
@@ -361,7 +363,7 @@ impl SyncManager {
             };
             after = Some(last.key.clone());
             for part in parts {
-                let rows: Vec<Row> = serde_json::from_value(part.value)?;
+                let rows: Vec<Row> = unpack(part.value)?;
                 let count = rows.len();
                 let failure = self.apply(ch, rows, false, receipt).await?;
                 let mut batch = Commit::default();
@@ -373,7 +375,7 @@ impl SyncManager {
                     }
                     Some(failure) => {
                         if failure.rows.len() < count {
-                            batch.put(QUARANTINE, &part.key, json!(failure.rows));
+                            batch.put(QUARANTINE, &part.key, pack(&failure.rows)?);
                         }
                         let letter = letter(&failure.rows, &failure.error)?;
                         stop = !repairable(&letter.error_type);

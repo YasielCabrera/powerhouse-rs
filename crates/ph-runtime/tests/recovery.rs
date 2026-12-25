@@ -199,3 +199,45 @@ async fn a_new_data_directory_is_private_in_a_shared_folder() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_write_that_the_store_refuses_does_not_stop_the_start() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::at(dir.path());
+    let runtime = Runtime::open(cfg.clone()).await?;
+    let reactor = runtime.reactor();
+    let key = runtime
+        .client
+        .create_named(ph_examples::SPRINT, "Release")
+        .await?
+        .key();
+    let goal = |text: &str| vec![Action::new("SET_GOAL", json!({ "goal": text }))];
+    let refused = reactor.accept(&key, goal("lost"), Admission::Local).await?;
+    let next = reactor.accept(&key, goal("next"), Admission::Local).await?;
+    // An earlier version accepted an input with more levels than its result
+    // can have, and stopped each time that it ran the job.
+    let deep = (0..115).fold(json!("deep"), |value, _| json!([value]));
+    let mut action = Action::new("SET_GOAL", json!({"goal":"lost","extra":deep}));
+    reactor
+        .identity()
+        .sign_for(&key.document_id, &key.branch, &mut action, "")?;
+    let store = runtime.store();
+    let mut input = store
+        .get("reactor.input", &refused.id)
+        .await?
+        .value
+        .unwrap();
+    input["actions"] = json!([action]);
+    let mut batch = Commit::default();
+    batch.put("reactor.input", &refused.id, input);
+    store.commit(batch).await?;
+    runtime.close().await?;
+
+    let runtime = Runtime::open(cfg).await?;
+    let job = runtime.reactor().job(&refused.id).await?.unwrap();
+    assert_eq!(job.error_name.as_deref(), Some("WriteRefusedError"));
+    let next = runtime.reactor().handle(&next.id).await?;
+    assert_eq!(next.document().await?.state["global"]["goal"], "next");
+    runtime.close().await?;
+    Ok(())
+}

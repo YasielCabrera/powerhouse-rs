@@ -45,6 +45,7 @@ faults! {
     UNAUTHENTICATED = "UNAUTHENTICATED",
     UPGRADE_PRECONDITION_FAILED = "UpgradePreconditionFailedError",
     WORKFLOW_SYNCING = "WORKFLOW_SYNCING",
+    WRITE_REFUSED = "WriteRefusedError",
 }
 
 impl Fault {

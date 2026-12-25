@@ -3,8 +3,7 @@
 //! in its own transaction. No network import can mint a host receipt.
 use super::*;
 use opentelemetry::context::FutureExt;
-use ph_reactor::{Batch, CREATED, Plan};
-use ph_store::StoreError;
+use ph_reactor::{Batch, CREATED, Plan, is_outage};
 use ph_wire::DOCUMENT;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
@@ -232,7 +231,7 @@ impl RequestContext {
                     return Ok(handle);
                 }
                 let done = host.finish_creation(&handle).await;
-                if done.as_ref().is_err_and(|error| error.is::<StoreError>()) {
+                if done.as_ref().is_err_and(is_outage) {
                     // Nobody can see the document before this is done, so
                     // continue after an outage of the store.
                     let handle = handle.clone();
@@ -250,7 +249,7 @@ impl RequestContext {
                                 failed => failed,
                             };
                             match done {
-                                Err(error) if error.is::<StoreError>() => {}
+                                Err(error) if is_outage(&error) => {}
                                 Err(error) => {
                                     tracing::error!(document = %handle.key.document_id, "the document stays hidden: {error:#}");
                                     return;
@@ -331,7 +330,7 @@ impl Host {
                 let Err(error) = self.apply_creation(&row.key).await else {
                     continue;
                 };
-                if error.downcast_ref::<StoreError>().is_some() {
+                if is_outage(&error) {
                     return Err(error);
                 }
                 tracing::error!(document = %row.key, "the document stays hidden, because its owner could not be recorded: {error:#}");

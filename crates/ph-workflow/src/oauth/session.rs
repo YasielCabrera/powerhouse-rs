@@ -297,7 +297,7 @@ impl Manager {
                 None => Status::Ok,
                 Some(_) => Status::Error,
             };
-            row.error = error.map(|error| match error.is::<ph_store::StoreError>() {
+            row.error = error.map(|error| match ph_sdk::reactor::is_outage(&error) {
                 true => "The server could not store the sign-in; try again".into(),
                 false => error.to_string(),
             });
