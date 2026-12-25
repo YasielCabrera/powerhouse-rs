@@ -1,7 +1,7 @@
 //! The strip at the left with the drives, the account and the settings. In a
 //! narrow window it is a bar below the page. The sizes are those of
 //! `sidebar/` in the design system of Connect.
-use super::*;
+use super::{pictures::Mark, *};
 use crate::theme::{DARK, TOOLTIP};
 
 /// Connect calls this width `sm`.
@@ -124,18 +124,20 @@ impl Shell {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let data = self.data.clone();
         for drive in self.data.drives.clone().iter() {
-            let glyph = drive_icon(&data, &drive.key);
+            let place = Rect::from_min_size(ui.cursor().min, size);
+            let mark = self.mark(ui, drive, place);
             let active = data.prefs.drive.as_ref() == Some(&drive.key)
                 || data.prefs.selected.as_ref() == Some(&drive.key);
             // The settings are a place of their own.
             let active = active && self.page() != Page::Settings;
-            let response = item(ui, size, glyph, &drive.title, active);
+            let response = item(ui, size, &mark, &drive.title, active);
             if response.clicked() {
                 self.select(drive);
             }
             context_menu(&response, |ui| self.document_menu(ui, drive));
         }
-        if item(ui, size, icon::PLUS_SQUARE, "Create New Drive", false).clicked() {
+        let plus = Mark::Glyph(icon::PLUS_SQUARE);
+        if item(ui, size, &plus, "Create New Drive", false).clicked() {
             self.open(Dialog::Drive);
         }
     }
@@ -184,7 +186,7 @@ impl Shell {
     }
 }
 /// One icon of the strip. The person sees its name when the pointer is there.
-fn item(ui: &mut Ui, size: Vec2, glyph: &str, name: &str, active: bool) -> Response {
+fn item(ui: &mut Ui, size: Vec2, mark: &Mark, name: &str, active: bool) -> Response {
     let t = Tokens::of(ui);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, name));
@@ -193,7 +195,7 @@ fn item(ui: &mut Ui, size: Vec2, glyph: &str, name: &str, active: bool) -> Respo
     }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let mark = |height: f32, color: Color32| {
+        let line = |height: f32, color: Color32| {
             let rect = Rect::from_center_size(rect.left_center(), vec2(8., height));
             let corners = CornerRadius {
                 ne: 4,
@@ -206,16 +208,16 @@ fn item(ui: &mut Ui, size: Vec2, glyph: &str, name: &str, active: bool) -> Respo
         let color = if active {
             painter.rect_filled(rect, 0., t.accent);
             if wide {
-                mark(40., t.info);
+                line(40., t.info);
             }
             t.accent_foreground
         } else {
             if wide && response.hovered() {
-                mark(24., t.secondary);
+                line(24., t.secondary);
             }
             t.foreground
         };
-        icon_at(ui, rect.center(), glyph, 32., color);
+        mark.draw(ui, rect.center(), color, |color| color);
         focus(ui, &response, rect.shrink(3.), 6.);
     }
     let mut tip = Tooltip::for_enabled(&response);

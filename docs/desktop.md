@@ -132,7 +132,7 @@ Known differences from Connect:
 - The page of a drive is always the general one. An app of a package for a drive is a web page, and the window does not open it.
 - A name in the path of a drive gets shorter when the window is too narrow for all of them. In Connect the path covers the page below it.
 - A dialog makes the strip at the left darker too, and its first field has the focus.
-- A drive always has the icon that Connect shows for a drive without a picture, also if its state has the address of a picture. The window does not load such pictures yet.
+- The own picture of a drive has to be a PNG or JPEG file. Connect also shows SVG, WebP and GIF. The native app would need a large library for them, so such a drive has the icon of a drive without a picture.
 - The account button opens the account panel at once. Connect first shows a small window with one button.
 - In a narrow window the list of the settings is above their content. Connect keeps both side by side, and the content does not fit.
 - Letters are drawn by egui and not by the browser, so a text can be up to half a pixel apart, and a little lighter on macOS. The background of the start screen can be one of 255 steps of color apart.
@@ -142,6 +142,8 @@ Known differences from Connect:
 ## Find your way in the window
 
 The native window has the strip and the start screen of Connect. The strip at the left has the drives, **Create New Drive**, and below them **Home**, the account and **Settings**. In a window narrower than 640 pixels the strip is a bar at the bottom. The start screen has a tile for each drive and one for a new drive. The drives have the order in which they were created here. A drive that also is on a server has another icon.
+
+A drive can have its own picture: the `icon` in its state. The window loads it in a task when it shows the drive. It can be an `https:` address, or a `data:` address in base64. The request has no token, cookie or referrer. A file can have 2 MiB and 2,048 pixels in each direction. A drive without a picture, and one whose picture is not there yet or has an error, has the icon of Connect for such a drive. After an error the window tries again after five minutes. The offline mode loads no picture from the network.
 
 After a restart the window shows the drive, the folder or the document that it showed before.
 

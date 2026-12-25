@@ -5,6 +5,7 @@ use crate::egui::accesskit::{self, Role as Kind};
 use crate::{Config, Workspace, session::Start, uploads::Stage};
 use anyhow::{Context as _, Result};
 use ph_runtime::Runtime;
+use serde_json::json;
 
 struct Window {
     runtime: tokio::runtime::Runtime,
@@ -666,8 +667,25 @@ fn a_document_shows_whether_the_server_has_it() -> Result<()> {
     host.block_on(server.stop())?;
     let plan = window.shell.data.visible[0].key.clone();
     let client = window.shell.session.client.clone();
-    let action = ph_sdk::Action::new("SET_GOAL", serde_json::json!({"goal": "Offline"}));
+    let action = ph_sdk::Action::new("SET_GOAL", json!({"goal": "Offline"}));
     window.runtime.block_on(client.apply(&plan, action))?;
     tile(&mut window, "Plan lab/sprint, syncing")?;
+    window.close()
+}
+
+#[test]
+fn a_drive_shows_its_own_picture() -> Result<()> {
+    let mut window = Window::open(WIDE, async |ws| {
+        let client = &ws.runtime.client;
+        let drive = client
+            .create_named(ph_sdk::system_models::DRIVE, "Studio")
+            .await?;
+        let icon = json!({"icon": pictures::tests::address()});
+        let action = ph_sdk::Action::new("SET_DRIVE_ICON", icon);
+        client.apply(&drive.key(), action).await?;
+        Ok(())
+    })?;
+    // One texture is on the start screen and in the strip.
+    window.until("the picture", |shell| shell.pictures.ready() == 1)?;
     window.close()
 }
