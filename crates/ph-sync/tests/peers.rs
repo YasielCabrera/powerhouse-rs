@@ -1,11 +1,18 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use ph_sdk::{Action, Client, GLOBAL, Reactor, Subject};
+use ph_reactor::MemoryStore;
+use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Subject};
 use ph_sync::{
     Envelope, Filter, Manifest, Page, Poll, Remote, Role, SyncManager, Touch, Touched, Transport,
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
+
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
 
 const TIME: Duration = Duration::from_secs(5);
 fn app() -> Result<(Client, SyncManager)> {
@@ -946,4 +953,91 @@ async fn the_next_poll_continues_an_interrupted_push() -> Result<()> {
     let doc = host.read().require(&key).await?;
     assert_eq!(doc.state, client.read().require(&key).await?.state);
     Ok(())
+}
+
+/// A server where somebody edits before each poll.
+struct Busy<'a, T> {
+    peer: T,
+    host: &'a Client,
+    key: DocumentKey,
+}
+#[async_trait]
+impl<T: Transport> Transport for Busy<'_, T> {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.peer.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        let edit = Action::new("SET_GOAL", json!({"goal":"again"}));
+        self.host.apply(&self.key, edit).await?;
+        self.peer.poll(input).await
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, rev: Option<String>) -> Result<bool> {
+        self.peer.push(envelopes, rev).await
+    }
+}
+#[tokio::test]
+async fn an_exchange_ends_although_the_server_always_has_news() -> Result<()> {
+    let (host, server) = app()?;
+    let (client, replica) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let file = host.drive(&drive.key());
+    let key = file
+        .create(ph_examples::SPRINT, "Sprint", None)
+        .await?
+        .key();
+    let remote = Remote::drive("busy", &drive.header.id);
+    let peer = Busy {
+        peer: server.peer(user()),
+        host: &host,
+        key: key.clone(),
+    };
+    replica.sync(&remote, &peer, TIME).await?;
+    let own = Action::new("ADD_TASK", json!({"id":"own","title":"Task"}));
+    client.apply(&key, own).await?;
+    let done = replica.sync(&remote, &peer, TIME).await?;
+    assert_eq!((done.pushed, done.pending), (1, 0));
+    assert!(done.received > 0);
+
+    // What came last arrives with the next exchange.
+    replica.sync(&remote, &peer.peer, TIME).await?;
+    let [here, there] = [&client, &host].map(|side| side.read());
+    let (here, there) = (here.require(&key).await?, there.require(&key).await?);
+    assert_eq!(here.state, there.state);
+    Ok(())
+}
+
+#[tokio::test]
+async fn edits_of_another_drive_do_not_keep_an_exchange_open() -> Result<()> {
+    let store = watched::Watched::new(Arc::new(MemoryStore::default()));
+    let builder = Reactor::builder(ph_examples::registry()?);
+    let reactor = builder.store(store.clone()).build()?;
+    let (host, server) = (Client::new(reactor.clone()), SyncManager::new(reactor));
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    let other = host.create_named(ph_examples::SPRINT, "Other").await?.key();
+    let remote = Remote::drive("quiet", &drive.header.id);
+    let peer = server.peer(user());
+    let (_, replica) = app()?;
+    replica.sync(&remote, &peer, TIME).await?;
+
+    // Now a poll takes long enough for some edits of the other document.
+    store.slow.store(true, SeqCst);
+    let edits = async {
+        loop {
+            let edit = Action::new("SET_GOAL", json!({"goal":"again"}));
+            if let Err(error) = host.apply(&other, edit).await {
+                break error;
+            }
+        }
+    };
+    let exchanges = async {
+        for _ in 0..10 {
+            let done = replica.sync(&remote, &peer, TIME).await?;
+            assert_eq!((done.polls, done.received), (1, 0));
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        error = edits => Err(error),
+        done = exchanges => done,
+    }
 }

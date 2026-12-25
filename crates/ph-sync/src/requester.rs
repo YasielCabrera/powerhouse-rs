@@ -120,6 +120,9 @@ fn is_refusal(error: &anyhow::Error) -> bool {
 /// How long a peer can take to apply what it received, before the channel looks
 /// for a document that the peer holds back.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// How many times an exchange looks for news after it took everything that the
+/// peer had. Without a limit it would not end while others edit all the time.
+const ROUNDS: usize = 10;
 
 async fn delay(ms: u32) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -267,7 +270,9 @@ impl SyncManager {
         Ok(highest)
     }
 
-    /// Run a bounded bidirectional exchange. A successful push is not an
+    /// Run a bounded bidirectional exchange. If others edit all the time, it
+    /// ends with what the peer had after some rounds, and the next exchange
+    /// takes the rest. A successful push is not an
     /// acknowledgement. Reconnects retransmit the same signed payloads after
     /// reconciling the remote's durable ack from touchChannel.
     pub async fn sync(
@@ -319,7 +324,7 @@ impl SyncManager {
         let mut held: Option<String> = None;
         let mut result = Exchange::default();
         let mut awaiting = 0;
-        let mut idle = 0;
+        let (mut idle, mut rounds) = (0, 0);
         // The last time that the peer took or confirmed something.
         let mut progress = Instant::now();
         let patience = PATIENCE.min(timeout / 3);
@@ -476,7 +481,8 @@ impl SyncManager {
                     }
                 }
             }
-            if count > 0 || more {
+            rounds += 1;
+            if more || count > 0 && rounds < ROUNDS {
                 continue;
             }
             ch.settle_offers();

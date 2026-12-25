@@ -837,6 +837,7 @@ In 45 minutes, the server with SQLite went from 203 to 255 MB of memory and stil
 - **Clients.** Each change goes to every subscriber, so five changes per second and 100 subscribers are 500 messages per second. This is a large part of the work above.
 - **Channels.** The server keeps the channel of each client that ever synchronized, as in TypeScript, because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents. `/metrics`, `syncHolds`, `/operations` and the inspector read all of them: 0.2 seconds for 10,000 channels. `/metrics` and `syncHolds` read one page after the other, so a collector does not make the memory of the server follow the number of channels. The inspector, the console and an erasure hold all channels until they answer.
 - **New documents, links and permissions.** Each one makes every channel look through its own drive once at the next exchange. Ordinary edits do not.
+- **Edits of others during an exchange.** An exchange ends after it took everything that the server had ten times, although there is more by then. The next exchange takes the rest.
 - **A replica that opens** gets the whole history of its drive. 100 clients that open 50 documents each at the same moment wait 4 to 5 seconds.
 - **Memory** follows the number of connections and of requests at the same time, and the documents in use. See the next section.
 

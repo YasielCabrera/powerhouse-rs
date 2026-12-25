@@ -34,7 +34,8 @@ pub struct Watched {
     /// The namespace and key of a row that another task changes just before the
     /// next commit that guards it.
     pub rival: Mutex<Option<(String, String)>>,
-    /// While true, the read of a record takes a moment, as from a disk.
+    /// While true, the read of a record or of a part of the log takes a
+    /// moment, as from a disk.
     pub slow: AtomicBool,
     /// How many milliseconds the clock of the store is late.
     pub late: AtomicU64,
@@ -149,6 +150,9 @@ impl Store for Watched {
         through: u64,
         limit: u32,
     ) -> Result<Vec<Event>> {
+        if self.slow.load(SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let rows = self.inner.collection(ids, branch, after, through, limit);
         Ok(self.rows(rows.await?))
     }
