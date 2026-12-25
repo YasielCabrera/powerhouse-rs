@@ -4,7 +4,28 @@
   "machine": {"processor": "Intel(R) Core(TM) 7 150U", "threads": 12, "memoryGb": 7.4, "system": "linux 7.0.0-38-generic x64", "disk": "NVMe SSD, ext4"},
   "runs": {
     "short": {
-      "options": {"profile": "short", "upload-kb": 64, "sync-seconds": 2, "seed": 1, "max-memory-mb": 2048, "max-store-gb": 20, "min-free-gb": 5, "clients": 8, "drives": 10, "documents": 200, "minutes": 1, "session": 20, "edits": 8, "local-edits": 4, "reads": 8, "lists": 4, "history": 2, "workflows": 1, "uploads": 1, "creates": 0.5},
+      "options": {
+        "profile": "short",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-memory-mb": 2048,
+        "max-store-gb": 20,
+        "min-free-gb": 5,
+        "clients": 8,
+        "drives": 10,
+        "documents": 200,
+        "minutes": 1,
+        "session": 20,
+        "edits": 8,
+        "local-edits": 4,
+        "reads": 8,
+        "lists": 4,
+        "history": 2,
+        "workflows": 1,
+        "uploads": 1,
+        "creates": 0.5
+      },
       "sqlite": [
         {
           "store": "SQLite",
@@ -30,10 +51,7 @@
             "workflow": {"count": 60, "max": 2875.6, "p50": 47.7, "p95": 2454.3, "p99": 2875.6, "perSecond": 0.96},
             "workflowList": {"count": 60, "max": 1752.77, "p50": 34.06, "p95": 1525.89, "p99": 1752.77, "perSecond": 0.96}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 6.08, "p50": 5.3, "p95": 6.08, "p99": 6.08},
-            "list": {"count": 20, "max": 9.78, "p50": 8.69, "p95": 9.4, "p99": 9.78}
-          },
+          "quiet": {"poll": {"count": 20, "max": 6.08, "p50": 5.3, "p95": 6.08, "p99": 6.08}, "list": {"count": 20, "max": 9.78, "p50": 8.69, "p95": 9.4, "p99": 9.78}},
           "serverProcessors": 0.77,
           "memory": {
             "server": {"peakMb": 99.6, "thirdQuarterMb": 97.8, "lastQuarterMb": 98.8, "mbPerHour": 302.4, "grows": false},
@@ -67,10 +85,7 @@
             "workflow": {"count": 61, "max": 62.94, "p50": 48.65, "p95": 61.7, "p99": 62.94, "perSecond": 1.02},
             "workflowList": {"count": 60, "max": 44.95, "p50": 29.07, "p95": 41.52, "p99": 44.95, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 8.52, "p50": 5.62, "p95": 6.45, "p99": 8.52},
-            "list": {"count": 20, "max": 8.86, "p50": 8.03, "p95": 8.69, "p99": 8.86}
-          },
+          "quiet": {"poll": {"count": 20, "max": 8.52, "p50": 5.62, "p95": 6.45, "p99": 8.52}, "list": {"count": 20, "max": 8.86, "p50": 8.03, "p95": 8.69, "p99": 8.86}},
           "serverProcessors": 0.76,
           "memory": {
             "server": {"peakMb": 116.8, "thirdQuarterMb": 112.3, "lastQuarterMb": 110.2, "mbPerHour": -397, "grows": false},
@@ -104,10 +119,7 @@
             "workflow": {"count": 61, "max": 89.89, "p50": 49.62, "p95": 64.19, "p99": 89.89, "perSecond": 1.02},
             "workflowList": {"count": 60, "max": 53.71, "p50": 30.85, "p95": 43.2, "p99": 53.71, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 5.85, "p50": 5.19, "p95": 5.85, "p99": 5.85},
-            "list": {"count": 20, "max": 8.86, "p50": 7.56, "p95": 8.03, "p99": 8.86}
-          },
+          "quiet": {"poll": {"count": 20, "max": 5.85, "p50": 5.19, "p95": 5.85, "p99": 5.85}, "list": {"count": 20, "max": 8.86, "p50": 7.56, "p95": 8.03, "p99": 8.86}},
           "serverProcessors": 0.76,
           "memory": {
             "server": {"peakMb": 137.2, "thirdQuarterMb": 131.7, "lastQuarterMb": 133, "mbPerHour": 185.1, "grows": false},
@@ -143,11 +155,7 @@
             "workflow": {"count": 60, "max": 99.24, "p50": 52.66, "p95": 65.48, "p99": 99.24, "perSecond": 1},
             "workflowList": {"count": 60, "max": 53.71, "p50": 39.13, "p95": 51.63, "p99": 53.71, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 11.24, "p50": 6.58, "p95": 7.87, "p99": 11.24, "rows": 5.3},
-            "rowsPerSecondOfServer": 8.8,
-            "list": {"count": 20, "max": 10.38, "p50": 9.59, "p95": 10.38, "p99": 10.38, "rows": 73.1}
-          },
+          "quiet": {"poll": {"count": 20, "max": 11.24, "p50": 6.58, "p95": 7.87, "p99": 11.24, "rows": 5.3}, "rowsPerSecondOfServer": 8.8, "list": {"count": 20, "max": 10.38, "p50": 9.59, "p95": 10.38, "p99": 10.38, "rows": 73.1}},
           "serverProcessors": 0.65,
           "memory": {
             "server": {"peakMb": 109.9, "thirdQuarterMb": 103.5, "lastQuarterMb": 104, "mbPerHour": 427.9, "grows": false},
@@ -182,11 +190,7 @@
             "workflow": {"count": 61, "max": 103.25, "p50": 53.71, "p95": 69.49, "p99": 103.25, "perSecond": 1.02},
             "workflowList": {"count": 60, "max": 58.14, "p50": 38.36, "p95": 53.71, "p99": 58.14, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 10.18, "p50": 6.72, "p95": 9.98, "p99": 10.18, "rows": 5.2},
-            "rowsPerSecondOfServer": 8.5,
-            "list": {"count": 20, "max": 12.91, "p50": 9.4, "p95": 11.24, "p99": 12.91, "rows": 73.1}
-          },
+          "quiet": {"poll": {"count": 20, "max": 10.18, "p50": 6.72, "p95": 9.98, "p99": 10.18, "rows": 5.2}, "rowsPerSecondOfServer": 8.5, "list": {"count": 20, "max": 12.91, "p50": 9.4, "p95": 11.24, "p99": 12.91, "rows": 73.1}},
           "serverProcessors": 0.66,
           "memory": {
             "server": {"peakMb": 108.6, "thirdQuarterMb": 104, "lastQuarterMb": 105.6, "mbPerHour": 277.7, "grows": false},
@@ -221,11 +225,7 @@
             "workflow": {"count": 61, "max": 97.3, "p50": 52.66, "p95": 62.94, "p99": 97.3, "perSecond": 1.02},
             "workflowList": {"count": 60, "max": 57, "p50": 38.36, "p95": 52.66, "p99": 57, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 10.18, "p50": 6.72, "p95": 8.19, "p99": 10.18, "rows": 5.5},
-            "rowsPerSecondOfServer": 8.5,
-            "list": {"count": 20, "max": 13.43, "p50": 9.22, "p95": 11.24, "p99": 13.43, "rows": 73.1}
-          },
+          "quiet": {"poll": {"count": 20, "max": 10.18, "p50": 6.72, "p95": 8.19, "p99": 10.18, "rows": 5.5}, "rowsPerSecondOfServer": 8.5, "list": {"count": 20, "max": 13.43, "p50": 9.22, "p95": 11.24, "p99": 13.43, "rows": 73.1}},
           "serverProcessors": 0.65,
           "memory": {
             "server": {"peakMb": 113.1, "thirdQuarterMb": 109.6, "lastQuarterMb": 110.3, "mbPerHour": 390.9, "grows": false},
@@ -239,7 +239,28 @@
       ]
     },
     "long, 5 minutes": {
-      "options": {"profile": "long", "upload-kb": 64, "sync-seconds": 2, "seed": 1, "max-memory-mb": 2048, "max-store-gb": 20, "min-free-gb": 5, "clients": 100, "drives": 200, "documents": 10000, "minutes": 5, "session": 600, "edits": 5, "local-edits": 5, "reads": 10, "lists": 5, "history": 2, "workflows": 1, "uploads": 0.5, "creates": 0.05},
+      "options": {
+        "profile": "long",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-memory-mb": 2048,
+        "max-store-gb": 20,
+        "min-free-gb": 5,
+        "clients": 100,
+        "drives": 200,
+        "documents": 10000,
+        "minutes": 5,
+        "session": 600,
+        "edits": 5,
+        "local-edits": 5,
+        "reads": 10,
+        "lists": 5,
+        "history": 2,
+        "workflows": 1,
+        "uploads": 0.5,
+        "creates": 0.05
+      },
       "sqlite": [
         {
           "store": "SQLite",
@@ -265,10 +286,7 @@
             "workflow": {"count": 300, "max": 5865.91, "p50": 65.48, "p95": 2222.93, "p99": 4908.33, "perSecond": 1},
             "workflowList": {"count": 299, "max": 6476.44, "p50": 78.25, "p95": 4534.54, "p99": 6102.89, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 7.13, "p50": 6.58, "p95": 7.13, "p99": 7.13},
-            "list": {"count": 20, "max": 17.72, "p50": 14.83, "p95": 17.37, "p99": 17.72}
-          },
+          "quiet": {"poll": {"count": 20, "max": 7.13, "p50": 6.58, "p95": 7.13, "p99": 7.13}, "list": {"count": 20, "max": 17.72, "p50": 14.83, "p95": 17.37, "p99": 17.72}},
           "serverProcessors": 3.2,
           "memory": {
             "server": {"peakMb": 246.5, "thirdQuarterMb": 228.5, "lastQuarterMb": 230.4, "mbPerHour": 71.1, "grows": false},
@@ -302,10 +320,7 @@
             "workflow": {"count": 300, "max": 6224.95, "p50": 65.48, "p95": 2013.38, "p99": 4625.23, "perSecond": 1},
             "workflowList": {"count": 299, "max": 6102.89, "p50": 65.48, "p95": 3112.65, "p99": 5983.23, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 8.03, "p50": 6.33, "p95": 7.27, "p99": 8.03},
-            "list": {"count": 20, "max": 27.94, "p50": 14.83, "p95": 17.72, "p99": 27.94}
-          },
+          "quiet": {"poll": {"count": 20, "max": 8.03, "p50": 6.33, "p95": 7.27, "p99": 8.03}, "list": {"count": 20, "max": 27.94, "p50": 14.83, "p95": 17.72, "p99": 27.94}},
           "serverProcessors": 3.1,
           "memory": {
             "server": {"peakMb": 230, "thirdQuarterMb": 208.2, "lastQuarterMb": 213.3, "mbPerHour": 195.9, "grows": false},
@@ -339,10 +354,7 @@
             "workflow": {"count": 300, "max": 4717.73, "p50": 60.49, "p95": 1495.97, "p99": 3947.59, "perSecond": 0.99},
             "workflowList": {"count": 299, "max": 5983.23, "p50": 73.74, "p95": 3947.59, "p99": 5527.58, "perSecond": 0.98}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 7.41, "p50": 6.2, "p95": 7.27, "p99": 7.41},
-            "list": {"count": 20, "max": 16.37, "p50": 14.83, "p95": 16.05, "p99": 16.37}
-          },
+          "quiet": {"poll": {"count": 20, "max": 7.41, "p50": 6.2, "p95": 7.27, "p99": 7.41}, "list": {"count": 20, "max": 16.37, "p50": 14.83, "p95": 16.05, "p99": 16.37}},
           "serverProcessors": 3.13,
           "memory": {
             "server": {"peakMb": 265.1, "thirdQuarterMb": 250.1, "lastQuarterMb": 248.2, "mbPerHour": 49.6, "grows": false},
@@ -378,11 +390,7 @@
             "workflow": {"count": 300, "max": 3051.61, "p50": 202.44, "p95": 513.47, "p99": 1466.64, "perSecond": 1},
             "workflowList": {"count": 299, "max": 718.98, "p50": 88.12, "p95": 187.03, "p99": 447.01, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 17.03, "p50": 8.03, "p95": 10.18, "p99": 17.03, "rows": 44.8},
-            "rowsPerSecondOfServer": 8.6,
-            "list": {"count": 20, "max": 16.37, "p50": 13.7, "p95": 15.43, "p99": 16.37, "rows": 157.2}
-          },
+          "quiet": {"poll": {"count": 20, "max": 17.03, "p50": 8.03, "p95": 10.18, "p99": 17.03, "rows": 44.8}, "rowsPerSecondOfServer": 8.6, "list": {"count": 20, "max": 16.37, "p50": 13.7, "p95": 15.43, "p99": 16.37, "rows": 157.2}},
           "serverProcessors": 3.07,
           "memory": {
             "server": {"peakMb": 265.6, "thirdQuarterMb": 217.6, "lastQuarterMb": 217, "mbPerHour": 8.3, "grows": false},
@@ -417,11 +425,7 @@
             "workflow": {"count": 300, "max": 2709.75, "p50": 190.77, "p95": 455.95, "p99": 1382.05, "perSecond": 1},
             "workflowList": {"count": 299, "max": 513.47, "p50": 84.7, "p95": 206.49, "p99": 483.85, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 12.16, "p50": 8.35, "p95": 10.18, "p99": 12.16, "rows": 87.3},
-            "rowsPerSecondOfServer": 9.6,
-            "list": {"count": 20, "max": 16.37, "p50": 13.97, "p95": 15.74, "p99": 16.37, "rows": 159.7}
-          },
+          "quiet": {"poll": {"count": 20, "max": 12.16, "p50": 8.35, "p95": 10.18, "p99": 12.16, "rows": 87.3}, "rowsPerSecondOfServer": 9.6, "list": {"count": 20, "max": 16.37, "p50": 13.97, "p95": 15.74, "p99": 16.37, "rows": 159.7}},
           "serverProcessors": 3.01,
           "memory": {
             "server": {"peakMb": 209.5, "thirdQuarterMb": 177.8, "lastQuarterMb": 179.6, "mbPerHour": 88.8, "grows": false},
@@ -456,11 +460,7 @@
             "workflow": {"count": 300, "max": 2553.45, "p50": 179.76, "p95": 447.01, "p99": 1409.69, "perSecond": 1},
             "workflowList": {"count": 299, "max": 566.91, "p50": 81.41, "p95": 176.24, "p99": 483.85, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 10.8, "p50": 7.87, "p95": 10.59, "p99": 10.8, "rows": 50.6},
-            "rowsPerSecondOfServer": 9.2,
-            "list": {"count": 20, "max": 18.44, "p50": 14.25, "p95": 15.74, "p99": 18.44, "rows": 157}
-          },
+          "quiet": {"poll": {"count": 20, "max": 10.8, "p50": 7.87, "p95": 10.59, "p99": 10.8, "rows": 50.6}, "rowsPerSecondOfServer": 9.2, "list": {"count": 20, "max": 18.44, "p50": 14.25, "p95": 15.74, "p99": 18.44, "rows": 157}},
           "serverProcessors": 3.02,
           "memory": {
             "server": {"peakMb": 221.5, "thirdQuarterMb": 182.1, "lastQuarterMb": 185.1, "mbPerHour": 124.4, "grows": false},
@@ -474,7 +474,28 @@
       ]
     },
     "long, 5 minutes, store in memory": {
-      "options": {"profile": "long", "upload-kb": 64, "sync-seconds": 2, "seed": 1, "max-memory-mb": 2048, "max-store-gb": 20, "min-free-gb": 1, "clients": 100, "drives": 200, "documents": 10000, "minutes": 5, "session": 600, "edits": 5, "local-edits": 5, "reads": 10, "lists": 5, "history": 2, "workflows": 1, "uploads": 0.5, "creates": 0.05},
+      "options": {
+        "profile": "long",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-memory-mb": 2048,
+        "max-store-gb": 20,
+        "min-free-gb": 1,
+        "clients": 100,
+        "drives": 200,
+        "documents": 10000,
+        "minutes": 5,
+        "session": 600,
+        "edits": 5,
+        "local-edits": 5,
+        "reads": 10,
+        "lists": 5,
+        "history": 2,
+        "workflows": 1,
+        "uploads": 0.5,
+        "creates": 0.05
+      },
       "sqlite": [
         {
           "store": "SQLite",
@@ -500,10 +521,7 @@
             "workflow": {"count": 300, "max": 1006.75, "p50": 28.5, "p95": 206.49, "p99": 345.55, "perSecond": 1},
             "workflowList": {"count": 299, "max": 503.4, "p50": 50.62, "p95": 223.52, "p99": 381.51, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 30.85, "p50": 6.45, "p95": 17.72, "p99": 30.85},
-            "list": {"count": 20, "max": 18.08, "p50": 14.83, "p95": 17.72, "p99": 18.08}
-          },
+          "quiet": {"poll": {"count": 20, "max": 30.85, "p50": 6.45, "p95": 17.72, "p99": 30.85}, "list": {"count": 20, "max": 18.08, "p50": 14.83, "p95": 17.72, "p99": 18.08}},
           "serverProcessors": 2.99,
           "memory": {
             "server": {"peakMb": 219, "thirdQuarterMb": 201.6, "lastQuarterMb": 202.6, "mbPerHour": 121.1, "grows": false},
@@ -537,10 +555,7 @@
             "workflow": {"count": 300, "max": 1068.37, "p50": 29.07, "p95": 130.95, "p99": 359.51, "perSecond": 1},
             "workflowList": {"count": 299, "max": 493.53, "p50": 52.66, "p95": 138.96, "p99": 345.55, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 5.4, "p50": 4.61, "p95": 5.3, "p99": 5.4},
-            "list": {"count": 20, "max": 17.37, "p50": 14.54, "p95": 17.03, "p99": 17.37}
-          },
+          "quiet": {"poll": {"count": 20, "max": 5.4, "p50": 4.61, "p95": 5.3, "p99": 5.4}, "list": {"count": 20, "max": 17.37, "p50": 14.54, "p95": 17.03, "p99": 17.37}},
           "serverProcessors": 2.99,
           "memory": {
             "server": {"peakMb": 222.1, "thirdQuarterMb": 197.4, "lastQuarterMb": 198.6, "mbPerHour": 93.1, "grows": false},
@@ -574,10 +589,7 @@
             "workflow": {"count": 300, "max": 911.84, "p50": 28.5, "p95": 136.24, "p99": 300.82, "perSecond": 1},
             "workflowList": {"count": 299, "max": 429.65, "p50": 53.71, "p95": 166.07, "p99": 366.7, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 21.18, "p50": 6.08, "p95": 6.99, "p99": 21.18},
-            "list": {"count": 20, "max": 17.37, "p50": 15.43, "p95": 17.37, "p99": 17.37}
-          },
+          "quiet": {"poll": {"count": 20, "max": 21.18, "p50": 6.08, "p95": 6.99, "p99": 21.18}, "list": {"count": 20, "max": 17.37, "p50": 15.43, "p95": 17.37, "p99": 17.37}},
           "serverProcessors": 3.06,
           "memory": {
             "server": {"peakMb": 234.1, "thirdQuarterMb": 203, "lastQuarterMb": 203.8, "mbPerHour": 62.3, "grows": false},
@@ -590,7 +602,28 @@
       ]
     },
     "long, 45 minutes": {
-      "options": {"profile": "long", "upload-kb": 64, "sync-seconds": 2, "seed": 1, "max-memory-mb": 2048, "max-store-gb": 20, "min-free-gb": 5, "clients": 100, "drives": 200, "documents": 10000, "minutes": 45, "session": 600, "edits": 5, "local-edits": 5, "reads": 10, "lists": 5, "history": 2, "workflows": 1, "uploads": 0.5, "creates": 0.05},
+      "options": {
+        "profile": "long",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-memory-mb": 2048,
+        "max-store-gb": 20,
+        "min-free-gb": 5,
+        "clients": 100,
+        "drives": 200,
+        "documents": 10000,
+        "minutes": 45,
+        "session": 600,
+        "edits": 5,
+        "local-edits": 5,
+        "reads": 10,
+        "lists": 5,
+        "history": 2,
+        "workflows": 1,
+        "uploads": 0.5,
+        "creates": 0.05
+      },
       "sqlite": [
         {
           "store": "SQLite",
@@ -616,10 +649,7 @@
             "workflow": {"count": 2700, "max": 7588.18, "p50": 66.79, "p95": 2933.12, "p99": 5106.63, "perSecond": 1},
             "workflowList": {"count": 2699, "max": 6738.08, "p50": 72.29, "p95": 3575.45, "p99": 5638.13, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 7.13, "p50": 6.08, "p95": 6.85, "p99": 7.13},
-            "list": {"count": 20, "max": 17.03, "p50": 14.54, "p95": 17.03, "p99": 17.03}
-          },
+          "quiet": {"poll": {"count": 20, "max": 7.13, "p50": 6.08, "p95": 6.85, "p99": 7.13}, "list": {"count": 20, "max": 17.03, "p50": 14.54, "p95": 17.03, "p99": 17.03}},
           "serverProcessors": 3.25,
           "memory": {
             "server": {"peakMb": 261.1, "thirdQuarterMb": 252, "lastQuarterMb": 255.4, "mbPerHour": 24.9, "grows": false},
@@ -672,11 +702,7 @@
             "workflow": {"count": 2700, "max": 2819.22, "p50": 93.52, "p95": 283.47, "p99": 421.22, "perSecond": 1},
             "workflowList": {"count": 2699, "max": 544.9, "p50": 81.41, "p95": 183.36, "p99": 267.12, "perSecond": 1}
           },
-          "quiet": {
-            "poll": {"count": 20, "max": 24.81, "p50": 8.19, "p95": 10.38, "p99": 24.81, "rows": 17.4},
-            "rowsPerSecondOfServer": 9.8,
-            "list": {"count": 20, "max": 29.65, "p50": 14.25, "p95": 22.92, "p99": 29.65, "rows": 156.9}
-          },
+          "quiet": {"poll": {"count": 20, "max": 24.81, "p50": 8.19, "p95": 10.38, "p99": 24.81, "rows": 17.4}, "rowsPerSecondOfServer": 9.8, "list": {"count": 20, "max": 29.65, "p50": 14.25, "p95": 22.92, "p99": 29.65, "rows": 156.9}},
           "serverProcessors": 2.92,
           "memory": {
             "server": {"peakMb": 210.1, "thirdQuarterMb": 204.9, "lastQuarterMb": 205.7, "mbPerHour": 5.3, "grows": false},
@@ -702,6 +728,364 @@
             {"at": 2205, "serverMb": 207.3, "postgresMb": 176, "clientsMb": 949.3, "storeMb": 968.1},
             {"at": 2385, "serverMb": 207.4, "postgresMb": 175.5, "clientsMb": 944.5, "storeMb": 977.1},
             {"at": 2565, "serverMb": 206.2, "postgresMb": 178.2, "clientsMb": 956.4, "storeMb": 984.5}
+          ]
+        }
+      ]
+    },
+    "soak": {
+      "note": "2026-12-25, main at e0923486 with the change that adds this run. The store was on a disk in memory. Nothing else ran.",
+      "options": {
+        "profile": "soak",
+        "store": "sqlite",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-store-gb": 20,
+        "min-free-gb": 0.3,
+        "clients": 20,
+        "drives": 20,
+        "documents": 400,
+        "minutes": 15,
+        "session": 60,
+        "edits": 30,
+        "local-edits": 10,
+        "reads": 20,
+        "lists": 10,
+        "history": 5,
+        "workflows": 2,
+        "uploads": 1,
+        "creates": 0.1,
+        "replicas": 10,
+        "slow": 1,
+        "token-seconds": 60,
+        "restart-at": 3,
+        "max-memory-mb": 700,
+        "max-client-memory-mb": 700
+      },
+      "sqlite": [
+        {
+          "store": "SQLite",
+          "fillSeconds": 3.9,
+          "restartSeconds": 0.35,
+          "restartInRunSeconds": 0.2,
+          "passed": true,
+          "errors": 0,
+          "ends": {"SUBSCRIPTION_LAGGED": 66, "credential-revoked": 30, "shutdown": 20},
+          "sessions": 154,
+          "acceptedEdits": 35602,
+          "comparedDocuments": 118,
+          "comparedSubscribers": 21,
+          "requests": {
+            "close": {"count": 144, "max": 312.98, "p50": 72.29, "p95": 179.76, "p99": 256.75, "perSecond": 0.16},
+            "create": {"count": 88, "max": 251.71, "p50": 55.88, "p95": 141.74, "p99": 251.71, "perSecond": 0.1},
+            "edit": {"count": 27003, "max": 144.58, "p50": 23.85, "p95": 57, "p99": 76.72, "perSecond": 29.92},
+            "event": {"count": 579971, "max": 3174.9, "p50": 22.47, "p95": 555.8, "p99": 1156.43, "perSecond": 642.67},
+            "history": {"count": 4501, "max": 54.79, "p50": 11.02, "p95": 23.85, "p99": 32.1, "perSecond": 4.99},
+            "list": {"count": 9004, "max": 89.89, "p50": 12.91, "p95": 27.4, "p99": 36.87, "perSecond": 9.98},
+            "localEdit": {"count": 8599, "max": 62.94, "p50": 10.18, "p95": 18.08, "p99": 22.92, "perSecond": 9.53},
+            "open": {"count": 154, "max": 6102.89, "p50": 2359, "p95": 5527.58, "p99": 5983.23, "perSecond": 0.17},
+            "read": {"count": 18002, "max": 43.2, "p50": 5.96, "p95": 15.74, "p99": 21.18, "perSecond": 19.95},
+            "renew": {"count": 358, "max": 1466.64, "p50": 1179.56, "p95": 1328.38, "p99": 1382.05, "perSecond": 0.4},
+            "resume": {"count": 115, "max": 1619.29, "p50": 1354.95, "p95": 1619.29, "p99": 1619.29, "perSecond": 0.13},
+            "sync": {"count": 4299, "max": 483.85, "p50": 156.5, "p95": 289.14, "p99": 374.03, "perSecond": 4.76},
+            "upload": {"count": 900, "max": 73.74, "p50": 10.18, "p95": 30.25, "p99": 39.91, "perSecond": 1},
+            "workflow": {"count": 1802, "max": 319.23, "p50": 31.47, "p95": 111.76, "p99": 202.44, "perSecond": 2},
+            "workflowList": {"count": 1800, "max": 338.77, "p50": 47.7, "p95": 138.96, "p99": 210.62, "perSecond": 1.99}
+          },
+          "memory": {
+            "server": {"peakMb": 191.7, "thirdQuarterMb": 175.6, "lastQuarterMb": 183.7, "mbPerHour": 108.5, "grows": false},
+            "clients": {"peakMb": 205, "thirdQuarterMb": 188.6, "lastQuarterMb": 191.7, "mbPerHour": 77.9, "grows": false}
+          },
+          "memoryOverTime": [
+            {"at": 0, "serverMb": 131.8, "clientsMb": 12.9, "storeMb": 13},
+            {"at": 60, "serverMb": 178.8, "clientsMb": 152.3, "storeMb": 19.9},
+            {"at": 120, "serverMb": 165.2, "clientsMb": 169.6, "storeMb": 26.9},
+            {"at": 180, "serverMb": 167.6, "clientsMb": 162.6, "storeMb": 34.2},
+            {"at": 240, "serverMb": 170.2, "clientsMb": 158.2, "storeMb": 41.6},
+            {"at": 300, "serverMb": 171.4, "clientsMb": 171.8, "storeMb": 49},
+            {"at": 360, "serverMb": 168.9, "clientsMb": 181.5, "storeMb": 56.5},
+            {"at": 420, "serverMb": 169.9, "clientsMb": 177.6, "storeMb": 63.9},
+            {"at": 480, "serverMb": 171.4, "clientsMb": 185.4, "storeMb": 71.3},
+            {"at": 540, "serverMb": 174.7, "clientsMb": 191.6, "storeMb": 78.8},
+            {"at": 600, "serverMb": 175.2, "clientsMb": 191.6, "storeMb": 86.3},
+            {"at": 660, "serverMb": 180.2, "clientsMb": 191.7, "storeMb": 93.6},
+            {"at": 720, "serverMb": 178.8, "clientsMb": 187.1, "storeMb": 100.8},
+            {"at": 780, "serverMb": 182.1, "clientsMb": 187.6, "storeMb": 108.5},
+            {"at": 840, "serverMb": 185.2, "clientsMb": 195.7, "storeMb": 115.6},
+            {"at": 900, "serverMb": 191.7, "clientsMb": 197, "storeMb": 123.4}
+          ]
+        },
+        {
+          "store": "SQLite",
+          "fillSeconds": 3.9,
+          "restartSeconds": 0.37,
+          "restartInRunSeconds": 0.19,
+          "passed": true,
+          "errors": 0,
+          "ends": {"SUBSCRIPTION_LAGGED": 67, "credential-revoked": 30, "shutdown": 20},
+          "sessions": 154,
+          "acceptedEdits": 35606,
+          "comparedDocuments": 118,
+          "comparedSubscribers": 21,
+          "requests": {
+            "close": {"count": 144, "max": 256.75, "p50": 64.19, "p95": 166.07, "p99": 202.44, "perSecond": 0.16},
+            "create": {"count": 88, "max": 256.75, "p50": 55.88, "p95": 141.74, "p99": 256.75, "perSecond": 0.1},
+            "edit": {"count": 27003, "max": 153.43, "p50": 22.92, "p95": 54.79, "p99": 78.25, "perSecond": 29.9},
+            "event": {"count": 581109, "max": 2933.12, "p50": 21.18, "p95": 566.91, "p99": 1156.43, "perSecond": 643.54},
+            "history": {"count": 4501, "max": 78.25, "p50": 10.38, "p95": 22.03, "p99": 29.65, "perSecond": 4.98},
+            "list": {"count": 9004, "max": 72.29, "p50": 12.41, "p95": 28.5, "p99": 39.13, "perSecond": 9.97},
+            "localEdit": {"count": 8603, "max": 57, "p50": 10.18, "p95": 18.08, "p99": 22.92, "perSecond": 9.53},
+            "open": {"count": 154, "max": 6224.95, "p50": 2406.18, "p95": 5312.93, "p99": 5983.23, "perSecond": 0.17},
+            "read": {"count": 18002, "max": 65.48, "p50": 5.62, "p95": 15.43, "p99": 21.18, "perSecond": 19.94},
+            "renew": {"count": 360, "max": 1409.69, "p50": 1179.56, "p95": 1328.38, "p99": 1382.05, "perSecond": 0.4},
+            "resume": {"count": 117, "max": 1651.67, "p50": 1328.38, "p95": 1651.67, "p99": 1651.67, "perSecond": 0.13},
+            "sync": {"count": 4298, "max": 651.2, "p50": 150.42, "p95": 277.91, "p99": 352.46, "perSecond": 4.76},
+            "upload": {"count": 900, "max": 61.7, "p50": 11.02, "p95": 29.65, "p99": 44.06, "perSecond": 1},
+            "workflow": {"count": 1802, "max": 300.82, "p50": 37.61, "p95": 109.57, "p99": 198.47, "perSecond": 2},
+            "workflowList": {"count": 1800, "max": 306.84, "p50": 48.65, "p95": 130.95, "p99": 183.36, "perSecond": 1.99}
+          },
+          "memory": {
+            "server": {"peakMb": 188.2, "thirdQuarterMb": 169.2, "lastQuarterMb": 180.8, "mbPerHour": 149.8, "grows": false},
+            "clients": {"peakMb": 208.8, "thirdQuarterMb": 192.9, "lastQuarterMb": 193.6, "mbPerHour": 47.2, "grows": false}
+          },
+          "memoryOverTime": [
+            {"at": 0, "serverMb": 116.1, "clientsMb": 12.9, "storeMb": 12.7},
+            {"at": 60, "serverMb": 148.5, "clientsMb": 164.7, "storeMb": 19.8},
+            {"at": 120, "serverMb": 152.4, "clientsMb": 169.9, "storeMb": 26.8},
+            {"at": 180, "serverMb": 157.6, "clientsMb": 171.4, "storeMb": 34.1},
+            {"at": 240, "serverMb": 160.3, "clientsMb": 170.8, "storeMb": 41.4},
+            {"at": 300, "serverMb": 159.9, "clientsMb": 178.6, "storeMb": 48.8},
+            {"at": 360, "serverMb": 156.3, "clientsMb": 190.4, "storeMb": 56.3},
+            {"at": 420, "serverMb": 159.9, "clientsMb": 183.7, "storeMb": 63.7},
+            {"at": 480, "serverMb": 175.6, "clientsMb": 186.4, "storeMb": 71.1},
+            {"at": 540, "serverMb": 169.2, "clientsMb": 192.2, "storeMb": 78.6},
+            {"at": 600, "serverMb": 162.9, "clientsMb": 198.2, "storeMb": 86.2},
+            {"at": 660, "serverMb": 174.3, "clientsMb": 197.5, "storeMb": 93.5},
+            {"at": 720, "serverMb": 183, "clientsMb": 187, "storeMb": 100.7},
+            {"at": 780, "serverMb": 180.3, "clientsMb": 195, "storeMb": 108.5},
+            {"at": 840, "serverMb": 180.8, "clientsMb": 192.7, "storeMb": 115.4},
+            {"at": 900, "serverMb": 185.5, "clientsMb": 199.3, "storeMb": 123.3}
+          ]
+        },
+        {
+          "store": "SQLite",
+          "fillSeconds": 4,
+          "restartSeconds": 0.32,
+          "restartInRunSeconds": 0.18,
+          "passed": true,
+          "errors": 0,
+          "ends": {"SUBSCRIPTION_LAGGED": 66, "credential-revoked": 30, "shutdown": 20},
+          "sessions": 154,
+          "acceptedEdits": 35603,
+          "comparedDocuments": 118,
+          "comparedSubscribers": 21,
+          "requests": {
+            "close": {"count": 144, "max": 227.99, "p50": 66.79, "p95": 183.36, "p99": 227.99, "perSecond": 0.16},
+            "create": {"count": 88, "max": 179.76, "p50": 54.79, "p95": 150.42, "p99": 179.76, "perSecond": 0.1},
+            "edit": {"count": 27002, "max": 144.58, "p50": 23.85, "p95": 54.79, "p99": 75.21, "perSecond": 29.89},
+            "event": {"count": 580530, "max": 3174.9, "p50": 22.03, "p95": 555.8, "p99": 1156.43, "perSecond": 642.69},
+            "history": {"count": 4501, "max": 44.95, "p50": 10.38, "p95": 22.92, "p99": 30.85, "perSecond": 4.98},
+            "list": {"count": 9003, "max": 57, "p50": 12.91, "p95": 29.07, "p99": 39.13, "perSecond": 9.97},
+            "localEdit": {"count": 8601, "max": 66.79, "p50": 9.98, "p95": 18.08, "p99": 22.47, "perSecond": 9.52},
+            "open": {"count": 154, "max": 5983.23, "p50": 2406.18, "p95": 5312.93, "p99": 5865.91, "perSecond": 0.17},
+            "read": {"count": 18002, "max": 40.71, "p50": 5.62, "p95": 14.83, "p99": 20.36, "perSecond": 19.93},
+            "renew": {"count": 360, "max": 1409.69, "p50": 1133.76, "p95": 1276.8, "p99": 1328.38, "perSecond": 0.4},
+            "resume": {"count": 117, "max": 1556.41, "p50": 1328.38, "p95": 1556.41, "p99": 1556.41, "perSecond": 0.13},
+            "sync": {"count": 4298, "max": 534.21, "p50": 150.42, "p95": 267.12, "p99": 338.77, "perSecond": 4.76},
+            "upload": {"count": 900, "max": 95.39, "p50": 11.24, "p95": 32.74, "p99": 47.7, "perSecond": 1},
+            "workflow": {"count": 1802, "max": 219.13, "p50": 45.85, "p95": 107.42, "p99": 190.77, "perSecond": 1.99},
+            "workflowList": {"count": 1800, "max": 294.92, "p50": 46.76, "p95": 128.38, "p99": 179.76, "perSecond": 1.99}
+          },
+          "memory": {
+            "server": {"peakMb": 204.7, "thirdQuarterMb": 187.6, "lastQuarterMb": 194.1, "mbPerHour": 87.3, "grows": false},
+            "clients": {"peakMb": 206.6, "thirdQuarterMb": 188.2, "lastQuarterMb": 199.3, "mbPerHour": 162.8, "grows": false}
+          },
+          "memoryOverTime": [
+            {"at": 0, "serverMb": 114.3, "clientsMb": 12.9, "storeMb": 12.7},
+            {"at": 60, "serverMb": 148.7, "clientsMb": 167, "storeMb": 19.7},
+            {"at": 120, "serverMb": 148.2, "clientsMb": 167.1, "storeMb": 26.8},
+            {"at": 180, "serverMb": 153.6, "clientsMb": 167.6, "storeMb": 34.1},
+            {"at": 240, "serverMb": 174.2, "clientsMb": 163.7, "storeMb": 41.4},
+            {"at": 300, "serverMb": 163.9, "clientsMb": 168, "storeMb": 48.8},
+            {"at": 360, "serverMb": 179.1, "clientsMb": 166.5, "storeMb": 56.2},
+            {"at": 420, "serverMb": 184.3, "clientsMb": 181.4, "storeMb": 63.6},
+            {"at": 480, "serverMb": 187.6, "clientsMb": 183, "storeMb": 71},
+            {"at": 540, "serverMb": 180.1, "clientsMb": 189.3, "storeMb": 78.4},
+            {"at": 600, "serverMb": 186.1, "clientsMb": 189.4, "storeMb": 85.9},
+            {"at": 660, "serverMb": 187.4, "clientsMb": 195.2, "storeMb": 93.2},
+            {"at": 720, "serverMb": 196.8, "clientsMb": 188.4, "storeMb": 100.3},
+            {"at": 780, "serverMb": 194.4, "clientsMb": 193.1, "storeMb": 108.6},
+            {"at": 840, "serverMb": 194.2, "clientsMb": 206.6, "storeMb": 115.5},
+            {"at": 900, "serverMb": 204.7, "clientsMb": 201.3, "storeMb": 123.4}
+          ]
+        }
+      ]
+    },
+    "day, 12 minutes": {
+      "note": "2026-12-25, main at e0923486 with the change that adds this run. The store was on a disk in memory. The end of the run of 45 minutes ran on the same machine.",
+      "options": {
+        "profile": "day",
+        "store": "sqlite",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-store-gb": 20,
+        "min-free-gb": 0.3,
+        "clients": 100,
+        "drives": 200,
+        "documents": 10000,
+        "minutes": 12,
+        "session": 600,
+        "edits": 5,
+        "local-edits": 5,
+        "reads": 10,
+        "lists": 5,
+        "history": 2,
+        "workflows": 1,
+        "uploads": 0.5,
+        "creates": 0.05,
+        "replicas": 25,
+        "slow": 1,
+        "token-seconds": 3600,
+        "restart-at": 4,
+        "max-memory-mb": 750,
+        "max-client-memory-mb": 750
+      },
+      "sqlite": [
+        {
+          "store": "SQLite",
+          "fillSeconds": 140.6,
+          "restartSeconds": 0.56,
+          "restartInRunSeconds": 1.43,
+          "passed": true,
+          "errors": 0,
+          "ends": {"SUBSCRIPTION_LAGGED": 16, "shutdown": 100},
+          "sessions": 54,
+          "acceptedEdits": 7188,
+          "comparedDocuments": 504,
+          "comparedSubscribers": 101,
+          "requests": {
+            "close": {"count": 29, "max": 246.78, "p50": 22.03, "p95": 172.78, "p99": 246.78, "perSecond": 0.04},
+            "create": {"count": 29, "max": 412.96, "p50": 107.42, "p95": 366.7, "p99": 412.96, "perSecond": 0.04},
+            "edit": {"count": 3610, "max": 638.43, "p50": 48.65, "p95": 107.42, "p99": 156.5, "perSecond": 5.01},
+            "event": {"count": 361699, "max": 5208.76, "p50": 46.76, "p95": 109.57, "p99": 381.51, "perSecond": 501.52},
+            "history": {"count": 1446, "max": 136.24, "p50": 7.71, "p95": 37.61, "p99": 52.66, "perSecond": 2},
+            "list": {"count": 3607, "max": 283.47, "p50": 23.85, "p95": 70.88, "p99": 103.25, "perSecond": 5},
+            "localEdit": {"count": 3578, "max": 70.88, "p50": 12.91, "p95": 26.86, "p99": 36.87, "perSecond": 4.96},
+            "open": {"count": 54, "max": 2553.45, "p50": 1437.88, "p95": 2553.45, "p99": 2553.45, "perSecond": 0.07},
+            "read": {"count": 7208, "max": 138.96, "p50": 7.87, "p95": 39.13, "p99": 57, "perSecond": 9.99},
+            "resume": {"count": 117, "max": 6738.08, "p50": 6738.08, "p95": 6738.08, "p99": 6738.08, "perSecond": 0.16},
+            "sync": {"count": 8952, "max": 948.68, "p50": 61.7, "p95": 166.07, "p99": 251.71, "perSecond": 12.41},
+            "upload": {"count": 354, "max": 88.12, "p50": 11.24, "p95": 44.06, "p99": 65.48, "perSecond": 0.49},
+            "workflow": {"count": 721, "max": 483.85, "p50": 40.71, "p95": 194.58, "p99": 241.94, "perSecond": 1},
+            "workflowList": {"count": 719, "max": 930.08, "p50": 61.7, "p95": 198.47, "p99": 319.23, "perSecond": 1}
+          },
+          "memory": {
+            "server": {"peakMb": 239.7, "thirdQuarterMb": 226.1, "lastQuarterMb": 220.7, "mbPerHour": 7.9, "grows": false},
+            "clients": {"peakMb": 374.4, "thirdQuarterMb": 354.8, "lastQuarterMb": 362, "mbPerHour": 102, "grows": false}
+          },
+          "memoryOverTime": [
+            {"at": 0, "serverMb": 93.2, "clientsMb": 20.1, "storeMb": 209.1},
+            {"at": 48, "serverMb": 203.3, "clientsMb": 262.6, "storeMb": 210.6},
+            {"at": 96, "serverMb": 208.2, "clientsMb": 284.8, "storeMb": 212},
+            {"at": 144, "serverMb": 209.4, "clientsMb": 294.9, "storeMb": 213.4},
+            {"at": 192, "serverMb": 214.9, "clientsMb": 304.3, "storeMb": 214.8},
+            {"at": 240, "serverMb": 209.7, "clientsMb": 293, "storeMb": 216.1},
+            {"at": 288, "serverMb": 202.8, "clientsMb": 306.2, "storeMb": 217.5},
+            {"at": 336, "serverMb": 227.5, "clientsMb": 313.5, "storeMb": 218.9},
+            {"at": 384, "serverMb": 230.1, "clientsMb": 352.5, "storeMb": 220.2},
+            {"at": 432, "serverMb": 239.7, "clientsMb": 347.5, "storeMb": 221.5},
+            {"at": 480, "serverMb": 217.2, "clientsMb": 352.4, "storeMb": 222.8},
+            {"at": 528, "serverMb": 233, "clientsMb": 364.5, "storeMb": 224.2},
+            {"at": 576, "serverMb": 207.5, "clientsMb": 364.8, "storeMb": 225.5},
+            {"at": 624, "serverMb": 226.4, "clientsMb": 357.8, "storeMb": 226.9},
+            {"at": 672, "serverMb": 228.8, "clientsMb": 373.8, "storeMb": 228.3},
+            {"at": 720, "serverMb": 231.9, "clientsMb": 360.5, "storeMb": 229.7}
+          ]
+        }
+      ]
+    },
+    "soak, 45 minutes": {
+      "note": "2026-12-25, main at e0923486 with the change that adds this run. The store was on a disk in memory. Builds, tests and the 12 minutes of the day profile ran on the same machine.",
+      "options": {
+        "profile": "soak",
+        "store": "sqlite",
+        "upload-kb": 64,
+        "sync-seconds": 2,
+        "seed": 1,
+        "max-store-gb": 20,
+        "min-free-gb": 0.3,
+        "clients": 20,
+        "drives": 20,
+        "documents": 400,
+        "minutes": 45,
+        "session": 60,
+        "edits": 30,
+        "local-edits": 10,
+        "reads": 20,
+        "lists": 10,
+        "history": 5,
+        "workflows": 2,
+        "uploads": 1,
+        "creates": 0.1,
+        "replicas": 10,
+        "slow": 1,
+        "token-seconds": 60,
+        "restart-at": 3,
+        "max-memory-mb": 700,
+        "max-client-memory-mb": 700
+      },
+      "sqlite": [
+        {
+          "store": "SQLite",
+          "fillSeconds": 3.7,
+          "restartSeconds": 1.41,
+          "restartInRunSeconds": 0.39,
+          "passed": true,
+          "errors": 0,
+          "ends": {"SUBSCRIPTION_LAGGED": 407, "connection lost": 1, "credential-revoked": 82, "shutdown": 20},
+          "sessions": 396,
+          "acceptedEdits": 104041,
+          "comparedDocuments": 200,
+          "comparedSubscribers": 21,
+          "requests": {
+            "close": {"count": 386, "max": 3870.18, "p50": 83.04, "p95": 589.81, "p99": 2454.3, "perSecond": 0.14},
+            "create": {"count": 268, "max": 6224.95, "p50": 68.12, "p95": 1525.89, "p99": 2267.39, "perSecond": 0.1},
+            "edit": {"count": 80983, "max": 5312.93, "p50": 22.47, "p95": 555.8, "p99": 3303.16, "perSecond": 29.82},
+            "event": {"count": 1692004, "max": 10837.78, "p50": 21.18, "p95": 1718.4, "p99": 3870.18, "perSecond": 623.03},
+            "history": {"count": 13503, "max": 1227.22, "p50": 14.54, "p95": 84.7, "p99": 206.49, "perSecond": 4.97},
+            "list": {"count": 27002, "max": 1328.38, "p50": 13.43, "p95": 147.47, "p99": 300.82, "perSecond": 9.94},
+            "localEdit": {"count": 23058, "max": 793.81, "p50": 9.22, "p95": 27.4, "p99": 59.31, "perSecond": 8.49},
+            "open": {"count": 396, "max": 33508.14, "p50": 8716.43, "p95": 25394.98, "p99": 32206.98, "perSecond": 0.15},
+            "read": {"count": 53992, "max": 1251.76, "p50": 5.62, "p95": 86.4, "p99": 187.03, "perSecond": 19.88},
+            "renew": {"count": 1066, "max": 5419.19, "p50": 1133.76, "p95": 2053.65, "p99": 2933.12, "perSecond": 0.39},
+            "resume": {"count": 509, "max": 5208.76, "p50": 1525.89, "p95": 2933.12, "p99": 3794.3, "perSecond": 0.19},
+            "sync": {"count": 11393, "max": 40045.33, "p50": 156.5, "p95": 3174.9, "p99": 12205.11, "perSecond": 4.2},
+            "upload": {"count": 2701, "max": 967.65, "p50": 11.46, "p95": 176.24, "p99": 345.55, "perSecond": 0.99},
+            "workflow": {"count": 5400, "max": 3436.61, "p50": 43.2, "p95": 793.81, "p99": 1354.95, "perSecond": 1.99},
+            "workflowList": {"count": 5404, "max": 3947.59, "p50": 50.62, "p95": 1111.53, "p99": 1787.82, "perSecond": 1.99}
+          },
+          "memory": {
+            "server": {"peakMb": 356.7, "thirdQuarterMb": 296.6, "lastQuarterMb": 305.6, "mbPerHour": -7.7, "grows": false},
+            "clients": {"peakMb": 253, "thirdQuarterMb": 221.8, "lastQuarterMb": 222, "mbPerHour": -1.8, "grows": false}
+          },
+          "memoryOverTime": [
+            {"at": 0, "serverMb": 136.8, "clientsMb": 12.9, "storeMb": 12.7},
+            {"at": 180, "serverMb": 199, "clientsMb": 162, "storeMb": 35.1},
+            {"at": 360, "serverMb": 221.9, "clientsMb": 184.4, "storeMb": 61},
+            {"at": 540, "serverMb": 218.3, "clientsMb": 190.5, "storeMb": 83.8},
+            {"at": 720, "serverMb": 216.9, "clientsMb": 186.1, "storeMb": 106.1},
+            {"at": 900, "serverMb": 239.5, "clientsMb": 195.8, "storeMb": 128.5},
+            {"at": 1080, "serverMb": 263.7, "clientsMb": 224.4, "storeMb": 150.3},
+            {"at": 1260, "serverMb": 286.3, "clientsMb": 201.3, "storeMb": 172.7},
+            {"at": 1440, "serverMb": 269.5, "clientsMb": 221.8, "storeMb": 194.2},
+            {"at": 1620, "serverMb": 257, "clientsMb": 212.5, "storeMb": 216.1},
+            {"at": 1800, "serverMb": 272.7, "clientsMb": 225.9, "storeMb": 237.8},
+            {"at": 1980, "serverMb": 290.3, "clientsMb": 229.5, "storeMb": 259.3},
+            {"at": 2160, "serverMb": 325.9, "clientsMb": 223.9, "storeMb": 281.7},
+            {"at": 2340, "serverMb": 331, "clientsMb": 226, "storeMb": 303.4},
+            {"at": 2520, "serverMb": 295.8, "clientsMb": 215.4, "storeMb": 323.9},
+            {"at": 2700, "serverMb": 274.5, "clientsMb": 229.1, "storeMb": 345}
           ]
         }
       ]
@@ -786,5 +1170,48 @@
         }
       }
     ]
+  },
+  "memory": {
+    "note": "2026-12-25. Before and after the receipts, the memory store and the channels changed. The first number is before the edits. Nothing else ran.",
+    "options": {
+      "profile": "short",
+      "store": "sqlite",
+      "upload-kb": 64,
+      "sync-seconds": 2,
+      "seed": 1,
+      "max-store-gb": 20,
+      "min-free-gb": 0.3,
+      "clients": 8,
+      "drives": 8,
+      "documents": 160,
+      "minutes": 1,
+      "session": 100000,
+      "edits": 60,
+      "local-edits": 20,
+      "reads": 8,
+      "lists": 4,
+      "history": 2,
+      "workflows": 1,
+      "uploads": 0,
+      "creates": 0,
+      "replicas": 8,
+      "slow": 0,
+      "token-seconds": 3600,
+      "restart-at": 0,
+      "max-memory-mb": 2048,
+      "max-client-memory-mb": 1024
+    },
+    "before": [
+      {"acceptedEdits": 4791, "passed": true, "serverMb": [44.4, 92.4], "clientsMb": [2.9, 354.4]},
+      {"acceptedEdits": 4796, "passed": true, "serverMb": [41.3, 80.1], "clientsMb": [2.8, 348.6]},
+      {"acceptedEdits": 4786, "passed": true, "serverMb": [43.1, 78.9], "clientsMb": [6.1, 352.2]}
+    ],
+    "after": [
+      {"acceptedEdits": 4793, "passed": true, "serverMb": [41.7, 81.5], "clientsMb": [3, 93.3]},
+      {"acceptedEdits": 4785, "passed": true, "serverMb": [47.4, 89.1], "clientsMb": [3, 95]},
+      {"acceptedEdits": 4786, "passed": true, "serverMb": [41.4, 85.7], "clientsMb": [7.6, 93.3]}
+    ],
+    "replicaBytesPerEdit": {"before": 18356, "after": 2518},
+    "serverMbAfter18ReadsOfMetrics": {"channels": [10, 8400, 25000], "before": [42, 93, 180], "after": [47, 63, 55]}
   }
 }

@@ -819,6 +819,23 @@ The times are p50 / p95 in milliseconds, with the lowest and the highest of the 
 
 In 45 minutes, the server with SQLite went from 203 to 255 MB of memory and still gained 25 MB per hour in the second half. With PostgreSQL it stayed at 206 MB, with 5 MB per hour, and PostgreSQL itself at 176 MB. The store grew by about 240 MB per hour with SQLite, and the uploaded files by 110 MB. On PostgreSQL, one exchange without news read 5 rows of the small store and one list of 50 documents 157 rows of the large one.
 
+The times above are from an earlier version of the test. Its replicas were in memory, and the clients without a replica stayed in one drive. The next runs are from the present test, with SQLite for the server and the replicas and each store on a disk in memory:
+
+| | Soak | Soak | Day profile |
+| --- | --- | --- | --- |
+| Sizes | 400 documents, 20 drives, 20 clients | The same | 10,000 documents, 200 drives, 100 clients |
+| Edits per second, on the server and in replicas | 30 and 10 | 30 and 10 | 5 and 5 |
+| Length | 3 runs of 15 minutes | 45 minutes | 12 minutes |
+| Also on the machine | Nothing | Builds, tests and the day profile | The run of 45 minutes |
+| Highest memory of the server | 188–205 MB | 357 MB | 240 MB |
+| Highest memory of all clients | 205–209 MB | 253 MB | 374 MB |
+| Edit, p50 / p95 in ms | 23–24 / 55–57 | 22 / 556 | 49 / 107 |
+| Subscriptions that the server ended and the clients opened again | 116–117 | 510 | 116 |
+
+No request failed, and no subscriber missed a change. In the second half of the 45 minutes, the memory of the server and of the clients did not grow, after 110,000 operations. A drive then had more history than after 24 hours of the day profile. A replica needs longer to open a longer history: half of them opened within 2.4 seconds in the runs of 15 minutes, and within 9 seconds in the run of 45. The slowest one there took 34 seconds.
+
+**Clients need less memory than before.** For the same 4,790 edits in one minute, all clients of the short profile needed 349 to 354 MB in the earlier version of the test, and 93 to 95 MB now, with their replicas in SQLite files. The server had 79 to 92 MB before and 82 to 89 MB now. An edit in a replica in memory needed 18 KB and needs 2.5 KB now. A server with 25,000 channels had 180 MB after 18 requests of `/metrics`, and has 55 MB now.
+
 **The disk limits the slow requests with SQLite.** The rates are fixed, and the processors were never all busy. But this disk sometimes needs 15 to 40 ms for a flush instead of 0.6 ms, for some seconds every one or two minutes. Each slow period of the large SQLite runs began with that, and the requests waited until the server caught up 10 to 15 seconds later. The same runs with the store in memory had no slow period, with 42–45 / 92–121 ms for an edit. SQLite writes one commit after the other. PostgreSQL shares a flush between commits, so it hardly notices. For many clients, use PostgreSQL or a disk with steady flushes.
 
 **Compared with the TypeScript server.** The npm packages `6.3.0-dev.30` ran only with a small load: 200 documents, 10 drives, 8 clients, 4 edits, 8 reads and 4 lists per second, three times for 50 seconds. Both servers kept their data in memory and allowed everything to everyone. TypeScript used its built-in PGlite and Rust SQLite. The TypeScript test server had no subscriptions and did not check tokens, but the Rust server did both.
@@ -843,7 +860,7 @@ In 45 minutes, the server with SQLite went from 203 to 255 MB of memory and stil
 
 The server writes the time of the last exchange of an idle client once per minute. After a restart, the inspector and `disclose` can show a time that is up to one minute old.
 
-**What was not tested:** a run of 24 hours, more than 100 clients at once, documents with a large state, packages with their own code, S3, a slow network, several servers behind a balancer, and other systems than Linux x64.
+**What was not tested:** a run of 24 hours with this version, more than 100 clients at once, documents with a large state, packages with their own code, S3, a slow network, several servers behind a balancer, and other systems than Linux x64.
 
 ### What holds memory
 
@@ -864,7 +881,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 
 **Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, it refuses further accounts until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
 
-The process has more memory than it uses. In a test with 8 clients it used 21 to 26 MB of 110 to 134 MB. The allocator keeps the rest for the next requests, so the number of the system goes up to the highest load and stays there. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
+The process has more memory than it uses. In a test with 8 clients it used 21 to 26 MB of 110 to 134 MB. In 20 minutes of the soak it used 23 to 44 MB, and the process went from 96 to 245 MB. The allocator keeps the rest for the next requests, so the number of the system goes up to the highest load and stays there. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
 
 **A replica in memory keeps the whole history of its drives**, because a history that is not in a store cannot be read again. An edit needs about 2.5 KB there. For an app that runs for a long time, use [a store on the disk](applications.md#use-an-embedded-or-remote-reactor). The replica then needs memory for the documents in use, and not for the history.
 
