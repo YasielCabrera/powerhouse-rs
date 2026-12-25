@@ -120,6 +120,8 @@ fn style(theme: Theme, mut style: Style) -> Style {
     spacing.icon_width = 16.;
     spacing.icon_width_inner = 10.;
     spacing.menu_margin = Margin::same(8);
+    // Connect cuts a list at its edge.
+    spacing.scroll.fade.strength = 0.;
     let v = &mut style.visuals;
     v.panel_fill = t.background;
     v.window_fill = t.popover;

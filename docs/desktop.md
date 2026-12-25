@@ -68,7 +68,7 @@ For a custom application use `Desktop::run_window` on the main thread. Its start
 
 A window of `ph-desktop` has the colors, the font, the icons and the controls of Connect at the pinned version, but it draws them with [egui](https://docs.rs/egui) and not with a web engine. For Connect itself in a window use [`ph-window`](#open-connect-in-a-desktop-window). Its built site with the default configuration is the reference for the look.
 
-The person selects the light theme, the dark theme or the theme of the system at the bottom of the sidebar. These are the three themes of Connect, and the theme of the system is the default. The profile keeps the choice. Your own window can show the same switch with `theme::theme_switch`, and it applies the choice with `Look::apply`. `Command::Look` saves it, and `data.prefs.look` has the saved one.
+The person selects the light theme, the dark theme or the theme of the system in the settings, below the list at the left. These are the three themes of Connect, and the theme of the system is the default. The profile keeps the choice. Your own window can show the same switch with `theme::theme_switch`, and it applies the choice with `Look::apply`. `Command::Look` saves it, and `data.prefs.look` has the saved one.
 
 Widgets of egui get the colors of the theme without more work. For your own drawing, read the colors in each frame, because the theme can change:
 
@@ -120,7 +120,36 @@ target/debug/ph-rs connect build examples/field-notes -o target/field-site.zip
 PH_TS_SOURCE=../powerhouse-reference node interop/look.mjs --site target/field-site.zip --output target/look
 ```
 
-Known differences from Connect: the layout of the screens is still the earlier one of this app, with a wide sidebar and a list instead of the tiles of the start screen. Letters are drawn by egui and not by the browser, so a text can be up to half a pixel apart, and a little lighter on macOS. The page of a React editor stays light in the dark theme. The message in the corner has Inter instead of the default font of the browser.
+Known differences from Connect:
+
+- The page of a drive, the page of a document, the content of the dialogs and the content of the settings still have the earlier layout of this app.
+- A drive always has the icon that Connect shows for a drive without a picture, also if its state has the address of a picture. The window does not load such pictures yet.
+- The account button opens the account panel at once. Connect first shows a small window with one button.
+- In a narrow window the list of the settings is above their content. Connect keeps both side by side, and the content does not fit.
+- Letters are drawn by egui and not by the browser, so a text can be up to half a pixel apart, and a little lighter on macOS. The background of the start screen can be one of 255 steps of color apart.
+- The page of a React editor stays light in the dark theme.
+- The message in the corner has Inter instead of the default font of the browser.
+
+## Find your way in the window
+
+The native window has the strip and the start screen of Connect. The strip at the left has the drives, **Create New Drive**, and below them **Home**, the account and **Settings**. In a window narrower than 640 pixels the strip is a bar at the bottom. The start screen has a tile for each drive and one for a new drive. The drives have the order in which they were created here. A drive that also is on a server has another icon.
+
+After a restart the window shows the drive, the folder or the document that it showed before.
+
+Some functions of this app have no place in Connect, or have it on a page that this app does not have yet:
+
+| Function | Where it is |
+| --- | --- |
+| All documents, also the ones outside of a drive, and the search in them | **Settings**, **All documents** |
+| A new document outside of a drive | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive |
+| Import a document archive | The arrow above a drive or document, or **Settings**, **All documents**. You can also drop the file on the window |
+| The state of the exchange with the servers, and **Sync now** | **Settings**, **Sync**. With a server also the icon above a drive or document |
+| Offline mode | **Settings**, **Sync**, **Sync settings** |
+| Connect to a drive of a server | **Connect a drive** on the page of a drive, or **Settings**, **Sync**, **Sync settings** |
+| Theme | **Settings**, below the list |
+| Rename or delete a document or drive, or duplicate a document | The menu of its row or of its icon in the strip, with a right click or the button with three dots |
+
+Every icon, tile and row can be reached with Tab and used with Enter or Space, and has a name for a screen reader. Escape closes the settings.
 
 ## Share documents and files
 
@@ -448,15 +477,15 @@ These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macO
 
 | Number | Before | Now |
 | --- | --- | --- |
-| Size of the program | 30.4 MB | 29.6 MB |
-| Start until the first frame, with an existing profile | 395 ms (227 to 644) | 209 ms (194 to 336) |
-| Memory after the start | 155.0 MB (154.7 to 155.3) | 134.2 MB (133.8 to 134.5) |
+| Size of the program | 30.4 MB | 30.3 MB |
+| Start until the first frame, with an existing profile | 395 ms (227 to 644) | 187 ms (177 to 187) |
+| Memory after the start | 155.0 MB (154.7 to 155.3) | 122.2 MB (122.1 to 122.3) |
 | Processor during a minute without input | 0.05 % of a core | 0.04 % of a core |
 | Frames during that minute | 0 | 0 |
-| Start with a drive of 10,000 documents | 4.2 s (3.6 to 6.1) | 1.6 s (1.4 to 2.6) |
-| Memory with this drive | 334 MB (328 to 334) | 242 MB (234 to 244) |
-| Memory at the end of a scroll through it | 530 MB (476 to 535) | 441 MB (433 to 443) |
-| Frame during this scroll | 51.8 ms | 0.3 ms |
+| Start with a drive of 10,000 documents | 4.2 s (3.6 to 6.1) | 2.4 s (2.0 to 3.8) |
+| Memory with this drive | 334 MB (328 to 334) | 231 MB (229 to 245) |
+| Memory at the end of a scroll through it | 530 MB (476 to 535) | 445 MB (442 to 447) |
+| Frame during this scroll | 51.8 ms | 0.2 ms |
 | Slowest 5% of these frames | 55.8 ms | 0.4 ms |
 
 - **Memory** is what the process alone uses, and on macOS the number of the Activity Monitor. About 72 MB of it are the buffers of the window on a display with two pixels per point. The additional memory of a scroll belongs to the graphics driver, and macOS takes it back when the window is quiet.
@@ -466,9 +495,9 @@ The same computer ran the Connect site of `examples/field-notes` in [`ph-window`
 
 | Number | `ph-desktop` | Connect in `ph-window` |
 | --- | --- | --- |
-| Size of the program | 29.6 MB | 60.8 MB, and 19.6 MB for the site |
+| Size of the program | 30.3 MB | 60.8 MB, and 19.6 MB for the site |
 | Second start until it is ready | 0.2 s | 4.3 s (4.1 to 6.3) |
-| Memory after the start | 134 MB | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
+| Memory after the start | 122 MB | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
 | Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1) |
 
 The app stays small for these reasons. Keep them in mind when you write an editor or a window:
@@ -479,7 +508,7 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **The web view of a React editor** exists only while its document is open. An app without such an editor never starts a web engine.
 - **The fonts of the computer** are read only for a writing system that Inter does not have.
 
-The same command on Ubuntu 24.04 (arm64, three runs in a container on this computer, without a graphics card and with a display of one pixel per point) gives 31 MB for the program, 55 MB of memory after the start, 168 MB with the large drive and 1.0 ms for a frame of the scroll. The command is written for Windows too, but nobody has run it there yet.
+Before the window got the start screen of Connect, the same command on Ubuntu 24.04 (arm64, three runs in a container on this computer, without a graphics card and with a display of one pixel per point) gave 31 MB for the program, 55 MB of memory after the start, 168 MB with the large drive and 1.0 ms for a frame of the scroll. The command is written for Windows too, but nobody has run it there yet.
 
 The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the value that was measured first and 25 % more for the memory, or 10 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. [The limits](../scripts/load/desktop.mjs) also have values for macOS arm64. Change a limit only together with the reason for the growth.
 

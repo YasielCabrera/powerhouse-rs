@@ -59,9 +59,15 @@ fn shades(rect: Rect, radius: f32, shadows: &[Shadow]) -> Vec<egui::Shape> {
 /// egui can blur the edges of a box, but not a box that is as small as the
 /// blur. This is the exact result of the browsers for a box without corners.
 fn blurred(rect: Rect, shadow: &Shadow) -> Mesh {
-    const STEPS: u32 = 20;
-    let sigma = shadow.blur / 2.;
+    const STEPS: f32 = 20.;
     let outer = rect.expand(shadow.blur * 1.5);
+    grid(outer, outer.size() / STEPS, |at| {
+        let depth = covered(at, rect, shadow.blur / 2.);
+        shadow.color.gamma_multiply(depth)
+    })
+}
+/// How much of a blurred box is at this place, from 0 to 1.
+pub(crate) fn covered(at: Pos2, rect: Rect, sigma: f32) -> f32 {
     let erf = |x: f32| {
         // Abramowitz and Stegun, 7.1.27.
         let v = x.abs();
@@ -72,16 +78,28 @@ fn blurred(rect: Rect, shadow: &Shadow) -> Mesh {
         let side = |edge: f32| erf((edge - at) / (sigma * std::f32::consts::SQRT_2));
         (side(range.max) - side(range.min)) / 2.
     };
+    part(at.x, rect.x_range()) * part(at.y, rect.y_range())
+}
+/// A box with a color for each corner of its cells. The graphics card draws
+/// the colors between them.
+pub(crate) fn grid(rect: Rect, cell: Vec2, color: impl Fn(Pos2) -> Color32) -> Mesh {
+    let count = |length: f32, cell: f32| (length / cell - 0.01).ceil().max(1.) as u32;
+    let columns = count(rect.width(), cell.x);
+    let rows = count(rect.height(), cell.y);
+    let way = |i: u32, count: u32, range: Rangef| egui::lerp(range, i as f32 / count as f32);
     let mut mesh = Mesh::default();
-    for row in 0..=STEPS {
-        for column in 0..=STEPS {
-            let way = |i: u32, range: Rangef| egui::lerp(range, i as f32 / STEPS as f32);
-            let at = pos2(way(column, outer.x_range()), way(row, outer.y_range()));
-            let depth = part(at.x, rect.x_range()) * part(at.y, rect.y_range());
-            mesh.colored_vertex(at, shadow.color.gamma_multiply(depth));
+    mesh.reserve_vertices(((rows + 1) * (columns + 1)) as usize);
+    mesh.reserve_triangles((2 * rows * columns) as usize);
+    for row in 0..=rows {
+        for column in 0..=columns {
+            let at = pos2(
+                way(column, columns, rect.x_range()),
+                way(row, rows, rect.y_range()),
+            );
+            mesh.colored_vertex(at, color(at));
             if row > 0 && column > 0 {
-                let last = row * (STEPS + 1) + column;
-                let above = last - STEPS - 1;
+                let last = row * (columns + 1) + column;
+                let above = last - columns - 1;
                 mesh.add_triangle(above - 1, above, last - 1);
                 mesh.add_triangle(above, last - 1, last);
             }
@@ -165,7 +183,10 @@ fn gray(color: Color32) -> Color32 {
 /// The colors of a control in its present state, and the painter for them. A
 /// disabled control keeps its text above its own color, as in a browser, so
 /// the painter does not fade both of them.
-fn state(ui: &Ui, response: &Response) -> (Painter, impl Fn(Color32) -> Color32 + Copy + use<>) {
+pub(crate) fn state(
+    ui: &Ui,
+    response: &Response,
+) -> (Painter, impl Fn(Color32) -> Color32 + Copy + use<>) {
     let t = Tokens::of(ui);
     let enabled = ui.is_enabled();
     let factor = if response.is_pointer_button_down_on() {
@@ -190,7 +211,7 @@ fn state(ui: &Ui, response: &Response) -> (Painter, impl Fn(Color32) -> Color32 
 fn faded(t: &Tokens, color: Color32) -> Color32 {
     t.background.lerp_to_gamma(color, t.disabled)
 }
-fn focus(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
+pub(crate) fn focus(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
     if response.has_focus() {
         let line = Stroke::new(2., Tokens::of(ui).ring);
         ui.painter()
@@ -396,6 +417,9 @@ pub fn destructive(ui: &mut Ui, value: impl AsRef<str>) -> Response {
 }
 /// A button with only an icon. `hint` is its name and its tooltip.
 pub fn tool(ui: &mut Ui, glyph: &str, name: &str) -> Response {
+    icon_button(ui, glyph, name, Tokens::of(ui).muted_foreground)
+}
+pub(crate) fn icon_button(ui: &mut Ui, glyph: &str, name: &str, color: Color32) -> Response {
     let t = Tokens::of(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(28., 28.), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), name));
@@ -403,7 +427,7 @@ pub fn tool(ui: &mut Ui, glyph: &str, name: &str) -> Response {
         if response.hovered() && ui.is_enabled() {
             ui.painter().rect_filled(rect, 6., t.accent);
         }
-        let color = state(ui, &response).1(t.muted_foreground);
+        let color = state(ui, &response).1(color);
         icon_at(ui, rect.center(), glyph, 16., color);
         focus(ui, &response, rect, 6.);
     }
@@ -751,7 +775,7 @@ pub fn tip_body(ui: &mut Ui, t: &Tokens, value: &str) {
 }
 /// A box above the rest of the window. It knows its size only after its
 /// content, so the shadows get their place first.
-fn raised<R>(
+pub(crate) fn raised<R>(
     ui: &mut Ui,
     fill: Color32,
     border: Option<Color32>,

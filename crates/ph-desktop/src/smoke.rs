@@ -321,6 +321,9 @@ pub struct Still {
     frames: usize,
     start: Instant,
     done: bool,
+    pointer: Option<Pos2>,
+    /// Since when the pointer rests.
+    rests: Instant,
 }
 impl Still {
     pub fn new(file: PathBuf) -> Self {
@@ -329,17 +332,34 @@ impl Still {
             frames: 0,
             start: Instant::now(),
             done: false,
+            pointer: None,
+            rests: Instant::now(),
         }
     }
+    pub fn pointer(mut self, at: Option<Pos2>) -> Self {
+        self.pointer = at;
+        self
+    }
     pub fn inject(&self, input: &mut RawInput) {
-        drive_test_input(input, &mut vec![]);
+        // egui wants to see it move and then rest.
+        let moves = self.pointer.filter(|_| self.frames < 5);
+        let at = moves.map(|at| at + vec2(self.frames as f32 / 5., 0.));
+        drive_test_input(
+            input,
+            &mut at.map(Event::PointerMoved).into_iter().collect(),
+        );
     }
     /// Call this at the end of each frame.
     pub fn step(&mut self, ctx: &Context) {
         self.frames += 1;
+        if self.frames <= 5 {
+            self.rests = Instant::now();
+        }
         // The first frames measure texts, open what the screen shows and let
         // it appear.
-        let ready = self.frames > 20 && self.start.elapsed() > Duration::from_millis(600);
+        let ready = self.frames > 20
+            && self.start.elapsed() > Duration::from_millis(600)
+            && (self.pointer.is_none() || self.rests.elapsed() > Duration::from_millis(1500));
         if ready && !self.done {
             self.done = true;
             let (file, window) = (self.file.clone(), ctx.clone());

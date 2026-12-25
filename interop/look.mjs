@@ -47,19 +47,39 @@ execFileSync(
   ["build", "--quiet", "--locked", "-p", "ph-desktop", "--example", "look"],
   { cwd: root, stdio: "inherit" },
 );
-const drives = ["Product studio", "Research"];
-/** Each screen has the size of its window and, for Connect, how to open it. */
+const drives = [
+  "Product studio",
+  "Research",
+  "A drive with a very long name",
+  ...Array.from({ length: 11 }, (_, i) => `Drive ${i + 4}`),
+];
+const [wide, narrow] = [
+  [1200, 780],
+  [480, 700],
+];
+/** Each screen has the size of its window. The ones of the whole window also
+ * have the number of drives, and can have the page and the place of the
+ * pointer. The workspace of Connect gets its drives one after the other, so
+ * these are in the order of that number. */
 const screens = {
-  controls: { size: [1100, 880], open: gallery },
-  dialog: { size: [900, 560], open: gallery },
-  icons: { size: [1200, 560], open: gallery },
-  start: {
-    size: [1200, 780],
-    open: start,
-    native: drives.flatMap((name) => ["--drive", name]),
-  },
+  controls: { size: [1100, 880] },
+  dialog: { size: [900, 560] },
+  icons: { size: [1200, 560] },
+  "start-no-drives": { size: wide, drives: 0 },
+  "start-no-drives-narrow": { size: narrow, drives: 0 },
+  start: { size: wide, drives: 3 },
+  "start-narrow": { size: narrow, drives: 3 },
+  "start-tooltip": { size: wide, drives: 3, pointer: [29, 96] },
+  "start-tile": { size: wide, drives: 3, pointer: [541, 128] },
+  "start-login": { size: wide, drives: 3, pointer: [29, 701] },
+  "drive-rail": { size: wide, drives: 3, page: "Research" },
+  settings: { size: wide, drives: 3, page: "settings" },
+  "start-many-drives": { size: wide, drives: drives.length },
+  "start-many-drives-narrow": { size: narrow, drives: drives.length },
 };
-const chosen = options.screen ?? Object.keys(screens);
+const chosen = Object.keys(screens).filter(
+  (name) => options.screen?.includes(name) ?? true,
+);
 
 /** The names of the components, in the order of the native icons. */
 const shapes = join(
@@ -128,7 +148,7 @@ async function bundle() {
   return outputFiles.find((file) => file.path.endsWith(".js")).text;
 }
 let script;
-async function gallery(page, origin, name) {
+async function gallery(page, origin, _screen, name) {
   script ??= await bundle();
   const html = await (await fetch(origin)).text();
   const styles = html.match(/<link[^>]+stylesheet[^>]*>/g).join("");
@@ -145,17 +165,25 @@ async function gallery(page, origin, name) {
   await page.goto(`${origin}/look#${name}`);
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
-async function start(page, origin) {
+/** The whole window, in the same browser profile as the screens before it. */
+async function start(page, origin, { drives: count, page: place, pointer }) {
   await page.goto(origin);
-  for (const name of drives) {
-    await page.getByRole("heading", { name: "Create New Drive" }).click();
+  const tile = (name) => page.getByRole("heading", { name, exact: true });
+  await tile("Create New Drive").waitFor();
+  for (const name of drives.slice(await page.locator("a h3").count(), count)) {
+    await tile("Create New Drive").click();
     const field = page.getByRole("textbox", { name: "Drive name" });
     await field.pressSequentially(name);
     await page.getByRole("button", { name: "Create new drive" }).click();
     await page.waitForURL((url) => url.pathname !== "/");
     await page.goto(origin);
-    await page.getByRole("heading", { name, exact: true }).first().waitFor();
+    await tile(name).waitFor();
   }
+  if (place === "settings")
+    await page.getByRole("link", { name: "Settings" }).click();
+  else if (place) await tile(place).click();
+  await page.evaluate(() => document.activeElement?.blur());
+  return pointer;
 }
 
 let server, browser;
@@ -182,42 +210,52 @@ try {
   const [line] = await once(lines, "line", { signal });
   const origin = JSON.parse(line).url.replace(/\/$/, "");
   browser = await launch("chromium", undefined, { loopbackOnly: true });
-  for (const name of chosen) {
-    const { size, open, native = [] } = screens[name];
-    const [width, height] = size;
-    for (const theme of ["light", "dark"]) {
+  for (const theme of ["light", "dark"]) {
+    let context, page;
+    for (const name of chosen) {
+      const screen = screens[name];
+      const [width, height] = screen.size;
       const file = (side) => join(output, `${name}-${theme}-${side}.png`);
-      const app = [name, "--size", ...size.map(String), ...native];
+      const app = [screen.drives === undefined ? name : "window"];
+      app.push("--size", ...screen.size.map(String));
+      for (const drive of drives.slice(0, screen.drives ?? 0))
+        app.push("--drive", drive);
+      if (screen.page) app.push("--page", screen.page);
+      if (screen.pointer) app.push("--pointer", ...screen.pointer.map(String));
       if (theme === "dark") app.push("--dark");
       execFileSync(
         exe("target/debug/examples/look"),
         [...app, "--output", file("native")],
         { env, stdio: ["ignore", "ignore", "inherit"], timeout: 60000 },
       );
-      const picture = readFileSync(file("native"));
-      const scale = picture.readUInt32BE(16) / width;
-      const context = await browser.newContext({
-        viewport: { width, height },
-        deviceScaleFactor: scale,
-        colorScheme: theme,
-        serviceWorkers: "block",
-      });
-      await context.addInitScript(
-        (theme) => localStorage.setItem("ph:theme", theme),
-        theme,
-      );
-      const page = await context.newPage();
-      page.on("pageerror", (error) => console.error(error));
-      await open(page, origin, name);
+      if (!context) {
+        const picture = readFileSync(file("native"));
+        context = await browser.newContext({
+          deviceScaleFactor: picture.readUInt32BE(16) / width,
+          colorScheme: theme,
+          serviceWorkers: "block",
+        });
+        await context.addInitScript(
+          (theme) => localStorage.setItem("ph:theme", theme),
+          theme,
+        );
+        page = await context.newPage();
+        page.on("pageerror", (error) => console.error(error));
+      }
+      await page.setViewportSize({ width, height });
+      // The corner of the settings page, where nothing reacts.
+      await page.mouse.move(width - 1, height - 1);
+      const open = screen.drives === undefined ? gallery : start;
+      const pointer = await open(page, origin, screen, name);
       await page.evaluate(() => document.fonts.ready);
-      await page.mouse.move(0, height - 1);
+      if (pointer) await page.mouse.move(...pointer);
       // Let the animations of the last step end.
-      await page.waitForTimeout(700);
+      await page.waitForTimeout(pointer ? 1500 : 700);
       await page.screenshot({ path: file("connect") });
-      await pair(context, file, size, `${name}, ${theme}`);
-      await context.close();
+      await pair(context, file, screen.size, `${name}, ${theme}`);
       console.log(`${name} ${theme}: ${file("pair")}`);
     }
+    await context?.close();
   }
 } finally {
   await browser?.close();

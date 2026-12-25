@@ -12,15 +12,20 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Options {
-    /// controls, dialog, icons or start.
+    /// controls, dialog, icons or window.
     screen: String,
     #[arg(long)]
     dark: bool,
     #[arg(long, num_args = 2, default_values_t = [1200., 780.])]
     size: Vec<f32>,
-    /// A drive on the start screen.
+    /// A drive of the workspace.
     #[arg(long)]
     drive: Vec<String>,
+    /// The page of the window: settings, or the name of a drive.
+    #[arg(long)]
+    page: Option<String>,
+    #[arg(long, num_args = 2)]
+    pointer: Vec<f32>,
     #[arg(long)]
     output: PathBuf,
 }
@@ -32,12 +37,14 @@ fn main() -> Result<()> {
         Look::Light
     };
     let desktop = Desktop::new(Config::in_memory()).window_size(options.size[0], options.size[1]);
-    if options.screen == "start" {
+    if options.screen == "window" {
         return desktop
             .picture(Picture {
                 file: options.output,
                 look,
                 drives: options.drive,
+                page: options.page,
+                pointer: options.pointer.first_chunk::<2>().map(|at| (*at).into()),
             })
             .run();
     }
