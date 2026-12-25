@@ -1,7 +1,8 @@
 //! Administrative snapshots. Do not pass action bodies, identity bindings,
 //! derived state or raw storage errors through these reports.
 use crate::{
-    DocumentKey, Evidence, HEAD, History, INPUT, JobStatus, Operation, QUEUE, Reactor, VIEW,
+    Document, DocumentKey, Evidence, HEAD, History, INPUT, JobStatus, Operation, QUEUE, Reactor,
+    ReplayOptions, VIEW,
     admission::{Input, check_signature},
     is_outage,
     jobs::Queue,
@@ -215,6 +216,37 @@ impl Reactor {
         bail!("document changed during validation")
     }
 
+    /// The document that these operations give, without a change of the store.
+    /// It has no evidence for the access rules, so it follows the decisions
+    /// that the rows have.
+    pub async fn replay_rows(
+        &self,
+        key: &DocumentKey,
+        rows: impl IntoIterator<Item = Operation>,
+    ) -> Result<Document> {
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        rows.sort_by_key(|row| row.index);
+        for row in rows.iter_mut().filter(|row| row.denied_reason.is_some()) {
+            row.action.kind = "NOOP".into();
+        }
+        let history = History::from_rows(rows)?;
+        let (key, registry) = (key.clone(), self.registry());
+        let options = ReplayOptions {
+            auth_enforcement: false,
+            auth_groups: false,
+            auth_conditions: false,
+            ..self.config().replay
+        };
+        self.compute(move || {
+            let replay = Replay {
+                registry: &registry,
+                options,
+            };
+            let result = replay.derive(&key, &history, &Evidence::default())?;
+            Ok(result.document)
+        })
+        .await
+    }
     /// Refuse a file whose document would have another state here. The last
     /// row of a scope carries the hash of the state after every row.
     pub async fn check_hashes(

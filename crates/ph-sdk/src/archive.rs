@@ -1,4 +1,6 @@
-use crate::{Admission, Client, Document, DocumentKey, OperationFilter, Outcome, WriteHandle};
+use crate::{
+    Admission, Client, Creation, Document, DocumentKey, OperationFilter, Outcome, WriteHandle,
+};
 use anyhow::{Context, Result, ensure};
 use ph_wire::{Operation, expand_signatures, normalize_signatures};
 use serde_json::{Value, json};
@@ -184,6 +186,32 @@ impl Client {
                 },
             )
             .await
+    }
+    /// Add the content of an archive as a new document with an ID of its own,
+    /// for example because this store has the document already. The operations
+    /// give the content, but the new document does not get them, as with
+    /// [`Client::duplicate`].
+    pub async fn import_copy(&self, archive: Archive, name: &str) -> Result<Document> {
+        let key = archive.key()?;
+        let header = &archive.header;
+        let document_type = header["documentType"].as_str();
+        let document_type = document_type.context("missing document type")?;
+        let rows = || archive.operations.values().flatten().cloned();
+        self.reactor().check_hashes(&key, rows()).await?;
+        // The current-state file is a cache, as in `import`.
+        let state = self.reactor().replay_rows(&key, rows()).await?.state;
+        let options = Creation {
+            name: name.into(),
+            branch: key.branch.clone(),
+            meta: header
+                .get("meta")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
+            ..Default::default()
+        };
+        let (key, actions) = self.prepare_state(&key.document_id, document_type, state, options)?;
+        self.execute(&key, actions).await?.document().await
     }
     /// Store the document of an archive. An action that its reducer or an access
     /// rule refused is a normal part of a history, so it is no failure here.

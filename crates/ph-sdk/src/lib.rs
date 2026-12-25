@@ -217,27 +217,47 @@ impl Client {
         name: &str,
     ) -> Result<(DocumentKey, Vec<Action>)> {
         let doc = self.read().require(key).await?;
+        let options = Creation {
+            name: name.into(),
+            branch: doc.header.branch,
+            meta: Some(doc.header.meta),
+            ..Default::default()
+        };
+        self.prepare_state(
+            &doc.header.id,
+            &doc.header.document_type,
+            doc.state,
+            options,
+        )
+    }
+    /// A new document with the state of the one with this ID.
+    fn prepare_state(
+        &self,
+        id: &str,
+        document_type: &str,
+        state: Value,
+        options: Creation,
+    ) -> Result<(DocumentKey, Vec<Action>)> {
+        let version = state[DOCUMENT]["version"].as_u64().unwrap_or(0) as u32;
         let registry = self.reactor.registry();
         let current = registry
-            .get(&doc.header.document_type, doc.version())
+            .get(document_type, version)
             .context(Fault::MODEL_UNAVAILABLE)?;
         ensure!(
             [GLOBAL, LOCAL, AUTH, DOCUMENT]
                 .iter()
-                .all(|scope| doc.state.get(*scope).is_some()),
+                .all(|scope| state.get(*scope).is_some()),
             "cannot duplicate a partial view"
         );
+        let policy = state[AUTH].clone();
         let options = Creation {
-            name: name.into(),
-            branch: doc.header.branch.clone(),
-            meta: Some(doc.header.meta.clone()),
-            initial_state: Some(doc.state.clone()),
-            ..Default::default()
+            initial_state: Some(state),
+            ..options
         };
         let prepared = options.prepare(current, self.reactor.identity())?;
         ph_policy::verify_duplicated_policy(
-            &doc.header.id,
-            &doc.state[AUTH],
+            id,
+            &policy,
             &prepared.actions[1].input["initialState"][AUTH],
         )?;
         Ok((prepared.key, prepared.actions))
