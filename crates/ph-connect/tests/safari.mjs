@@ -231,8 +231,8 @@ try {
     await add("One");
     route = await tab.url();
     // WebKit can lose the offline copy when the person leaves the page while
-    // it starts. That moment is long in a simulator.
-    for (let turn = 0; simulator; turn++) {
+    // it starts. That moment is long on a slow computer.
+    for (let turn = 0; ; turn++) {
       const stored = () => !!navigator.serviceWorker.controller;
       if (await tab.evaluate(stored)) break;
       if (turn % 6 === 0)
