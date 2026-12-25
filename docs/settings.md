@@ -98,6 +98,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_KEYFRAMES` | `node.keyframes` | The keyframe settings as JSON |
 | `PH_JOB_RETENTION_DAYS` | `node.jobRetentionDays` | Days to keep the receipt of a job |
 | `PH_CHANNEL_CACHE_MINUTES` | `node.channelCacheMinutes` | Minutes to keep the documents of a client in memory after its last exchange |
+| `PH_STATE_CACHE_MB` | `node.stateCacheMb` | Megabytes of memory for the document states that wait for the processors of packages |
 | `REACTOR_DOCUMENT_DECISIONS` | `node.protocol.featureFlags.documentDecisions` | A replay rule. All peers need the same one |
 | `REACTOR_AUTH_ENFORCEMENT` | `node.protocol.featureFlags.authEnforcement` | The same |
 | `REACTOR_AUTH_GROUPS` | `node.protocol.featureFlags.authGroups` | The same |
@@ -362,6 +363,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.modelLimits.packages.NAME.maxMessageBytes` | number |  | As `maxMessageBytes` above, for this package. |
 | `node.jobRetentionDays` | number | `7` | Days to keep the receipt of a finished job. 0 keeps every receipt. |
 | `node.channelCacheMinutes` | number | `10` | Minutes to remember the documents of a client after its last exchange. Its next exchange after that reads the whole drive once. A smaller number needs less memory when many clients come and go. Only a server uses it. |
+| `node.stateCacheMb` | number | `32` | Megabytes of memory for the document states that wait for the processors of packages. A larger number helps when a processor is slower than the edits of large documents. With 0 the server builds every state from the store. |
 
 ### `server`
 

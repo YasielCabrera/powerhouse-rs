@@ -248,6 +248,7 @@ impl Reactor {
                 Err(e) if conflict(&e) => continue,
                 Err(err) => return Err(err),
                 Ok((record, applied_deletion)) => {
+                    self.0.states.forget(id);
                     self.erased_held(id).await?;
                     self.emit(Event::Purged {
                         id: id.to_owned(),

@@ -377,6 +377,12 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
             .parse()
             .context("PH_CHANNEL_CACHE_MINUTES must be a number of minutes, or 0")?;
     }
+    if let Some(size) = read("PH_STATE_CACHE_MB") {
+        config.node.state_cache_mb = size
+            .trim()
+            .parse()
+            .context("PH_STATE_CACHE_MB must be a number of megabytes, or 0")?;
+    }
     if let Some(raw) = read("PH_KEYFRAMES") {
         config.node.keyframes =
             serde_json::from_str(&raw).context("PH_KEYFRAMES must hold keyframe settings")?;

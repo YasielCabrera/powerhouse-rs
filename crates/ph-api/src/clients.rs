@@ -25,6 +25,15 @@ impl RequestContext {
         }
         Ok(doc)
     }
+    /// The state after an operation, for the processor that gets it.
+    pub async fn processor_state(
+        &self,
+        key: &DocumentKey,
+        ordinal: Option<u64>,
+    ) -> Result<Option<ph_sdk::Document>> {
+        self.valid()?;
+        self.view.processor_state(key, ordinal).await
+    }
     /// An uncommitted, signed-identity draft. Generating a draft neither
     /// reserves a slug nor grants permission to commit the document.
     pub fn draft(&self, model: &str, version: Option<u32>, options: Creation) -> Result<Value> {

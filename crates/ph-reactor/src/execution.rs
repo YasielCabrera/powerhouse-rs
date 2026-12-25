@@ -145,7 +145,7 @@ impl Reactor {
     pub(crate) async fn log(&self, key: &DocumentKey, head: Option<&Head>) -> Result<Log> {
         self.log_through(key, head, u64::MAX).await
     }
-    async fn log_through(
+    pub(crate) async fn log_through(
         &self,
         key: &DocumentKey,
         head: Option<&Head>,
@@ -532,13 +532,16 @@ impl Reactor {
         Ok((delta, projection, head, false))
     }
 
+    /// Decide about a job. `made` gets the new head of each document, and the
+    /// place of its last operation in `batch.appends`.
     pub(crate) async fn execute_input(
         &self,
         input: &Input,
         job: &mut Job,
         batch: &mut Commit,
+        made: &mut Vec<(usize, Head)>,
     ) -> Result<()> {
-        self.execute_streams(input, job, batch).await?;
+        self.execute_streams(input, job, batch, made).await?;
         if let Some(creation) = &input.creation {
             // A receipt always describes a successful new creation. Even an
             // exact duplicate cannot confer ownership a second time.
@@ -561,13 +564,14 @@ impl Reactor {
         input: &Input,
         job: &mut Job,
         batch: &mut Commit,
+        made: &mut Vec<(usize, Head)>,
     ) -> Result<()> {
         if input
             .actions
             .iter()
             .all(|a| a.write_key(&input.key) == input.key)
         {
-            return self.execute_stream(input, job, batch).await;
+            return self.execute_stream(input, job, batch, made).await;
         }
         ensure!(
             input.source_peer.is_none() && input.model_version.is_none(),
@@ -611,7 +615,8 @@ impl Reactor {
         let mut token = ConsistencyToken::default();
         for part in parts {
             let mut segment = job.clone();
-            self.execute_stream(&part, &mut segment, batch).await?;
+            self.execute_stream(&part, &mut segment, batch, made)
+                .await?;
             let current = segment.result.context("missing stream result")?;
             for op in &current.operations {
                 if op.action.scope == DOCUMENT {
@@ -684,7 +689,13 @@ impl Reactor {
         Ok(Some(result))
     }
 
-    async fn execute_stream(&self, input: &Input, job: &mut Job, batch: &mut Commit) -> Result<()> {
+    async fn execute_stream(
+        &self,
+        input: &Input,
+        job: &mut Job,
+        batch: &mut Commit,
+        made: &mut Vec<(usize, Head)>,
+    ) -> Result<()> {
         let key = &input.key;
         ensure!(
             !self.store().is_purged(&key.document_id).await?,
@@ -885,6 +896,7 @@ impl Reactor {
                     batch.put(DISPATCH, format!("{id}:{index:08}"), json!(dispatch));
                 }
             }
+            made.push((batch.appends.len() - 1, head));
         }
         let mut result = ResultSet {
             appended: delta.rows.len(),

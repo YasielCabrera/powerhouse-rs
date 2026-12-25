@@ -26,6 +26,7 @@ pub use drives::{DrivePages, Page, Place};
 mod inspection;
 mod jobs;
 mod scheduler;
+mod states;
 mod structure;
 pub use scheduler::WorkerStats;
 pub mod keyframes;
@@ -129,6 +130,9 @@ pub struct Config {
     /// Publish committed snapshots on a separate serial work queue.
     pub projection_worker: bool,
     pub read_timeout: Duration,
+    /// The most bytes of the states that wait in memory for processors. Zero
+    /// keeps none, and then each operation costs a keyframe and a replay.
+    pub state_cache: usize,
     pub withhold_uninitialized: bool,
     /// How long `prune_receipts` keeps the receipt of a finished job. `None`
     /// keeps every receipt.
@@ -150,6 +154,11 @@ impl Default for Config {
             executors: scheduler::default_limit(),
             projection_worker: false,
             read_timeout: Duration::from_secs(30),
+            state_cache: if cfg!(target_arch = "wasm32") {
+                8 * 1024 * 1024
+            } else {
+                32 * 1024 * 1024
+            },
             withhold_uninitialized: false,
             job_retention: Some(Duration::from_secs(7 * 24 * 60 * 60)),
         }
@@ -235,6 +244,7 @@ struct Inner {
     refresh_retries: AtomicBool,
     structure: tokio::sync::Mutex<structure::Structure>,
     reads: reads::Reads,
+    states: states::States,
     parents: std::sync::OnceLock<ParentIndex>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
@@ -284,6 +294,7 @@ impl Builder {
                 unsettled: Default::default(),
                 structure: Default::default(),
                 reads: Default::default(),
+                states: states::States::new(self.config.state_cache),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),

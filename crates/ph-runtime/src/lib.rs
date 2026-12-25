@@ -158,6 +158,11 @@ pub struct Config {
     /// number needs less memory when many clients come and go. Only a server
     /// uses it.
     pub channel_cache_minutes: u32,
+    /// Megabytes of memory for the document states that wait for the processors
+    /// of packages. A larger number helps when a processor is slower than the
+    /// edits of large documents. With 0 the server builds every state from the
+    /// store.
+    pub state_cache_mb: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -200,6 +205,7 @@ impl Default for Config {
             model_limits: Default::default(),
             job_retention_days: 7,
             channel_cache_minutes: 10,
+            state_cache_mb: 32,
         }
     }
 }
@@ -655,6 +661,7 @@ impl Builder {
                 settings.max_rewind = limit;
             }
             cfg.limits.apply(&mut settings);
+            settings.state_cache = (cfg.state_cache_mb as usize).saturating_mul(1024 * 1024);
             settings.job_retention = (cfg.job_retention_days > 0)
                 .then(|| Duration::from_secs(u64::from(cfg.job_retention_days) * 24 * 60 * 60));
             settings.withhold_uninitialized |= cfg.withhold_uninitialized;

@@ -164,6 +164,21 @@ impl Reactor {
     }
 }
 
+fn every_scope() -> BTreeSet<String> {
+    [GLOBAL, LOCAL, DOCUMENT, AUTH, ph_wire::HEADER]
+        .map(str::to_owned)
+        .into()
+}
+fn retain_scopes(doc: &mut Document, allowed: &BTreeSet<String>) {
+    for bag in [&mut doc.state, &mut doc.initial_state] {
+        if let Some(obj) = bag.as_object_mut() {
+            obj.retain(|scope, _| allowed.contains(scope));
+        }
+    }
+    doc.revisions.retain(|scope, _| allowed.contains(scope));
+    doc.hashes.retain(|scope, _| allowed.contains(scope));
+}
+
 impl View {
     /// Read every document and scope, whatever its policy says. This is for
     /// code that the host itself trusts with the whole store. Never use it to
@@ -281,8 +296,7 @@ impl View {
     }
     async fn access_head(&self, key: &DocumentKey, head: &Head) -> Result<BTreeSet<String>> {
         if self.unrestricted {
-            let all = [GLOBAL, LOCAL, "document", AUTH, ph_wire::HEADER];
-            return Ok(all.map(str::to_owned).into());
+            return Ok(every_scope());
         }
         let mut scopes = BTreeSet::new();
         let state = &head.document.state;
@@ -558,19 +572,38 @@ impl View {
                 None => return Ok(None),
             },
         };
-        for bag in [&mut doc.state, &mut doc.initial_state] {
-            if let Some(obj) = bag.as_object_mut() {
-                obj.retain(|scope, _| allowed.contains(scope));
-            }
-        }
-        doc.revisions.retain(|scope, _| allowed.contains(scope));
-        doc.hashes.retain(|scope, _| allowed.contains(scope));
+        retain_scopes(&mut doc, &allowed);
         if allowed.contains("document") {
             doc.retain_children(|id| self.permitted(id));
         } else {
             doc.relationships.clear();
             doc.folders = Default::default();
         }
+        Ok(Some(doc))
+    }
+    /// The same for the state of an operation that a processor gets. It leaves
+    /// out the links, so its cost depends on neither them nor the history.
+    pub async fn processor_state(
+        &self,
+        key: &DocumentKey,
+        ordinal: Option<u64>,
+    ) -> Result<Option<Document>> {
+        let Some(ordinal) = ordinal else {
+            let doc = self.processor_document(key, None).await?;
+            return Ok(doc.map(|doc| doc.without_links()));
+        };
+        if !self.unrestricted {
+            let doc = self.processor_document(key, Some(ordinal)).await?;
+            return Ok(doc.map(|doc| doc.without_links()));
+        }
+        if !self.permitted(&key.document_id)
+            || self.reactor.store().is_purged(&key.document_id).await?
+        {
+            return Ok(None);
+        }
+        let kept = self.reactor.state_through(key, ordinal).await?;
+        let mut doc = kept.document.clone();
+        retain_scopes(&mut doc, &every_scope());
         Ok(Some(doc))
     }
     /// The document as it was after this operation of a scope. It has the

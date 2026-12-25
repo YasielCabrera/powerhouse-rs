@@ -293,6 +293,7 @@ impl Reactor {
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
+                    self.0.states.forget(&key.document_id);
                     self.changes(previous.as_ref().map(|(old, _)| old), &head.document, edges);
                     if regrouped {
                         self.refresh_later().await;
