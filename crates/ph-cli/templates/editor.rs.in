@@ -1,11 +1,14 @@
 use crate::models::note::TYPE;
-use ph_desktop::{Editor, EditorContext, egui};
+use ph_desktop::{Editor, EditorContext, Ticket, egui};
 use ph_model::json;
 
 #[derive(Default)]
 struct NoteEditor {
     draft: Option<String>,
     original: String,
+    /// The text on its way to the document. The draft stays until it is there,
+    /// so nobody loses a text that the model refuses.
+    saving: Option<(String, Ticket)>,
     pending: Option<std::sync::mpsc::Receiver<String>>,
     summary: Option<String>,
 }
@@ -19,6 +22,15 @@ impl Editor for NoteEditor {
         let mut pinned = ctx.state()["pinned"].as_bool().unwrap_or_default();
         if ui.checkbox(&mut pinned, "Pin note").changed() {
             ctx.dispatch_input("SET_PINNED", json!({"pinned": pinned}));
+        }
+        if let Some((sent, ticket)) = &mut self.saving
+            && let Some(answer) = ticket.answer()
+        {
+            if answer.is_ok() {
+                self.original = std::mem::take(sent);
+                self.draft.take_if(|draft| *draft == self.original);
+            }
+            self.saving = None;
         }
         if self.draft.is_none() {
             self.original = text.to_owned();
@@ -36,11 +48,12 @@ impl Editor for NoteEditor {
             ui.label("Notes can contain up to 8192 characters.");
         }
         let label = if conflict { "Replace incoming edit" } else { "Save note" };
-        let save = ui.add_enabled(changed && valid, egui::Button::new(label)).clicked();
-        if save {
-            ctx.dispatch_input("SET_TEXT", json!({"text": draft}));
+        let ready = changed && valid && self.saving.is_none();
+        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+            let ticket = ctx.dispatch_input("SET_TEXT", json!({"text": draft}));
+            self.saving = Some((draft.clone(), ticket));
         }
-        if save || !changed || ui.button("Discard draft").clicked() {
+        if !changed || ui.button("Discard draft").clicked() {
             self.draft = None;
         }
         ui.separator();

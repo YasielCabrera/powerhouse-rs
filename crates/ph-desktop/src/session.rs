@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, mpsc},
 };
 use tokio::{
-    sync::{broadcast, mpsc as channel, watch},
+    sync::{broadcast, mpsc as channel, oneshot, watch},
     task::JoinHandle,
 };
 #[derive(Clone)]
@@ -28,10 +28,60 @@ pub struct ModelInfo {
     pub specification: Value,
 }
 #[derive(Clone)]
-pub struct Commands(channel::UnboundedSender<Command>);
+pub struct Commands(channel::UnboundedSender<Request>);
 impl Commands {
     pub fn send(&self, cmd: Command) -> bool {
-        self.0.send(cmd).is_ok()
+        self.0.send(Request { cmd, answer: None }).is_ok()
+    }
+    /// Send a command and get its end. The window also shows an error of it, as
+    /// for `send`.
+    pub fn track(&self, cmd: Command) -> Ticket {
+        self.post(cmd, false)
+    }
+    /// The same for a dialog that shows an error itself.
+    pub fn ask(&self, cmd: Command) -> Ticket {
+        self.post(cmd, true)
+    }
+    fn post(&self, cmd: Command, quiet: bool) -> Ticket {
+        let (sender, receiver) = oneshot::channel();
+        let answer = Some(Answer { sender, quiet });
+        let _ = self.0.send(Request { cmd, answer });
+        Ticket(receiver)
+    }
+}
+struct Request {
+    cmd: Command,
+    answer: Option<Answer>,
+}
+/// Who waits for the end of a command.
+pub(crate) struct Answer {
+    sender: oneshot::Sender<std::result::Result<(), Refused>>,
+    /// Only the sender of the command shows its error.
+    quiet: bool,
+}
+/// Why a command did not work.
+pub(crate) type Refused = Arc<anyhow::Error>;
+/// The end of a command that a window sent.
+pub struct Ticket(oneshot::Receiver<std::result::Result<(), Refused>>);
+impl Ticket {
+    #[cfg(test)]
+    pub(crate) fn of(answer: oneshot::Receiver<std::result::Result<(), Refused>>) -> Self {
+        Self(answer)
+    }
+    /// None while the app works on the command. The answer comes only once. The
+    /// window draws a frame when it is there.
+    pub fn answer(&mut self) -> Option<std::result::Result<(), String>> {
+        let result = self.result()?;
+        Some(result.map_err(|error| format!("{error:#}")))
+    }
+    pub(crate) fn result(&mut self) -> Option<std::result::Result<(), Refused>> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err(Arc::new(anyhow::anyhow!("The command was cancelled"))))
+            }
+        }
     }
 }
 /// A slow command that runs beside the others. `Command::Cancel` ends it.
@@ -76,6 +126,18 @@ impl ReturnPath {
         let _ = self.target.send(msg);
         self.context.request_repaint();
     }
+    /// Show an error, unless the one who sent the command does it.
+    fn fail(&self, answer: Option<&Answer>, error: &anyhow::Error) {
+        if answer.is_none_or(|answer| !answer.quiet) {
+            self.send(Update::Error(format!("{error:#}")));
+        }
+    }
+    fn answer(&self, answer: Option<Answer>, result: std::result::Result<(), Refused>) {
+        if let Some(answer) = answer {
+            let _ = answer.sender.send(result);
+            self.context.request_repaint();
+        }
+    }
 }
 /// Window-side handles. Drain updates each frame. Schedule slow reads
 /// on the background executor instead of blocking the native event loop.
@@ -92,6 +154,15 @@ pub struct Session {
     pub models: BTreeMap<String, ModelInfo>,
     pub did: String,
     pub initial: Arc<Snapshot>,
+}
+impl Session {
+    /// A session without a window, for the tests of an editor. It uses the
+    /// current Tokio runtime and ends when it is dropped.
+    pub async fn headless(ws: Workspace, context: egui::Context) -> Result<Self> {
+        let start = Start::read(&ws).await?;
+        let executor = tokio::runtime::Handle::current();
+        Ok(launch(&executor, ws, start, context).0)
+    }
 }
 pub(crate) fn models(w: &Workspace) -> BTreeMap<String, ModelInfo> {
     w.runtime
@@ -137,7 +208,7 @@ impl Start {
     }
 }
 pub(crate) fn launch(
-    rt: &tokio::runtime::Runtime,
+    executor: &tokio::runtime::Handle,
     mut ws: Workspace,
     start: Start,
     context: egui::Context,
@@ -151,7 +222,7 @@ pub(crate) fn launch(
         graphql: ws.graphql(),
         client: ws.runtime.client.clone(),
         sync: current,
-        executor: rt.handle().clone(),
+        executor: executor.clone(),
         packages: ws.runtime.manager.packages(),
         commands: Commands(sender),
         updates,
@@ -159,7 +230,7 @@ pub(crate) fn launch(
         did: ws.runtime.key.did().into(),
         initial: Arc::new(start.initial),
     };
-    let job = rt.spawn(actor(
+    let job = executor.spawn(actor(
         ws,
         start.catalog,
         start.events,
@@ -177,7 +248,7 @@ async fn actor(
     mut ws: Workspace,
     mut catalog: Catalog,
     mut events: broadcast::Receiver<Event>,
-    mut commands: channel::UnboundedReceiver<Command>,
+    mut commands: channel::UnboundedReceiver<Request>,
     ui: ReturnPath,
 ) -> Result<()> {
     let lost: CancellationToken = ws.runtime.lost();
@@ -195,6 +266,9 @@ async fn actor(
         } else if uploads.idle() {
             catalog.end_questions();
         }
+        // It comes after the snapshot, so that a window never shows the state
+        // from before a command that worked.
+        let mut answer = None;
         // Nothing here waits for a server, a dialog or a large file. All of
         // that runs in `servers`, `jobs` and `uploads`.
         tokio::select! {
@@ -202,8 +276,8 @@ async fn actor(
                 ui.send(Update::Closed);
                 break;
             }
-            command = commands.recv() => {
-                let Some(command) = command else { break };
+            request = commands.recv() => {
+                let Some(Request { cmd: command, answer: asked }) = request else { break };
                 let edited = !matches!(
                     command,
                     Command::Refresh
@@ -224,16 +298,19 @@ async fn actor(
                         if servers.wake() {
                             ui.send(Update::Syncing);
                         }
+                        ui.answer(asked, Ok(()));
                         continue;
                     }
                     Command::Cancel(id) => {
                         jobs.cancel(*id);
                         ui.send(Update::Jobs(jobs.list()));
+                        ui.answer(asked, Ok(()));
                         continue;
                     }
                     Command::Upload(change) => {
                         uploads.apply(change.clone(), &ws.prefs);
                         ui.send(Update::Uploads(uploads.list()));
+                        ui.answer(asked, Ok(()));
                         continue;
                     }
                     Command::Refresh => catalog.forget(),
@@ -247,7 +324,7 @@ async fn actor(
                 }
                 let result = match ws.begin(command) {
                     Ok(Step::Later(work)) => {
-                        jobs.start(work);
+                        jobs.start(work, asked);
                         ui.send(Update::Jobs(jobs.list()));
                         continue;
                     }
@@ -255,19 +332,21 @@ async fn actor(
                     Err(error) => Err(error),
                 };
                 if answered {
+                    ui.answer(asked, result.map_err(Arc::new));
                     continue;
                 }
                 if let (Ok(()), Some(folder)) = (&result, removed) {
                     let message = if folder { "Folder deleted" } else { "File deleted" };
                     ui.send(Update::Told(Notice::Deleted, message.into()));
                 }
-                match result {
+                match &result {
                     Ok(()) if edited => ui.send(Update::Saved),
                     Ok(()) => (),
-                    Err(error) => ui.send(Update::Error(format!("{error:#}"))),
+                    Err(error) => ui.fail(asked.as_ref(), error),
                 }
+                answer = Some((asked, result));
             }
-            Some((quiet, result)) = jobs.next() => {
+            Some((quiet, asked, result)) = jobs.next() => {
                 if quiet {
                     ui.send(Update::Jobs(jobs.list()));
                     continue;
@@ -293,10 +372,11 @@ async fn actor(
                     ui.send(Update::Account(ws.runtime.client.clone()));
                 }
                 ui.send(Update::Jobs(jobs.list()));
-                match result {
+                match &result {
                     Ok(()) => ui.send(Update::Saved),
-                    Err(error) => ui.send(Update::Error(format!("{error:#}"))),
+                    Err(error) => ui.fail(asked.as_ref(), error),
                 }
+                answer = Some((asked, result));
             }
             question = uploads.next() => {
                 let Some(question) = question else {
@@ -366,6 +446,9 @@ async fn actor(
                 ui.send(Update::Snapshot(Arc::new(snapshot)));
             }
             Err(error) => ui.send(Update::Error(error.to_string())),
+        }
+        if let Some((asked, result)) = answer {
+            ui.answer(asked, result.map_err(Arc::new));
         }
         // The window has the names of the new servers now. The others have an
         // exchange too, so that each of them reports its end.

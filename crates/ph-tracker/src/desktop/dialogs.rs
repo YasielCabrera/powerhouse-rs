@@ -5,6 +5,10 @@ pub(super) struct Dialog {
     mode: Mode,
     focus: bool,
     confirm: bool,
+    /// The change on its way. The dialog closes when it worked.
+    sent: Option<ph_desktop::Ticket>,
+    /// Why the last change did not work.
+    problem: Option<String>,
 }
 enum Mode {
     Project(String, bool),
@@ -16,6 +20,8 @@ impl Dialog {
             mode,
             focus: true,
             confirm: false,
+            sent: None,
+            problem: None,
         }
     }
     pub(super) fn create() -> Self {
@@ -87,6 +93,16 @@ impl Window {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
+        let answer = dialog.sent.as_mut().and_then(ph_desktop::Ticket::answer);
+        if let Some(answer) = answer {
+            dialog.sent = None;
+            if answer.is_ok() {
+                return;
+            }
+            dialog.confirm = false;
+            dialog.problem = answer.err();
+        }
+        let waits = dialog.sent.is_some();
         let mut close = false;
         let modal = theme::modal(ctx, Id::unique("editor"), 464., |ui| {
             let t = Tokens::of(ui);
@@ -142,11 +158,13 @@ impl Window {
                             .margin(8),
                     );
                     if let Some(prev) = old {
-                        stale = self
-                            .board()
-                            .as_ref()
-                            .and_then(|b| b.cards.iter().find(|c| c.id == draft.id))
-                            != Some(prev);
+                        // The answer comes after the board with the change.
+                        stale = !waits
+                            && self
+                                .board()
+                                .as_ref()
+                                .and_then(|b| b.cards.iter().find(|c| c.id == draft.id))
+                                != Some(prev);
                         if stale {
                             ui.label(text("This card changed elsewhere. Reopen it to edit the latest version.",14.,t.destructive));
                         }
@@ -154,6 +172,7 @@ impl Window {
                     (focus, !stale && !draft.title.trim().is_empty())
                 }
             };
+            let enabled = enabled && !waits;
             if dialog.focus {
                 focus.request_focus();
                 dialog.focus = false;
@@ -161,6 +180,9 @@ impl Window {
             self.targets.title = Some(focus.rect.center());
             self.targets.focused = focus.has_focus();
             let mut save = enabled && focus.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if let Some(problem) = &dialog.problem {
+                ui.label(text(problem, 14., t.destructive));
+            }
             ui.add_space(7.);
             ui.horizontal(|ui| {
                 if let Mode::Card { old: Some(old), .. } = &dialog.mode
@@ -171,10 +193,10 @@ impl Window {
                     } else {
                         "Remove"
                     };
-                    if quiet(ui, caption, t.destructive).clicked() {
+                    if quiet(ui, caption, t.destructive).clicked() && !waits {
                         if dialog.confirm {
-                            self.actions(vec![Action::new("REMOVE_CARD", json!({"id":old.id}))]);
-                            close = true;
+                            let remove = Action::new("REMOVE_CARD", json!({"id":old.id}));
+                            dialog.sent = self.actions(vec![remove]);
                         } else {
                             dialog.confirm = true;
                         }
@@ -194,34 +216,122 @@ impl Window {
                 });
             });
             if save && !close {
-                match &mut dialog.mode {
-                    Mode::Project(name, true) => {
-                        self.reset_filters();
-                        self.send(Command::New {
-                            model: TYPE.into(),
-                            name: name.trim().into(),
-                        });
-                    }
-                    Mode::Project(name, false) => {
-                        if let Some(key) = self.key() {
-                            self.send(Command::Rename(key, name.trim().into()));
-                        }
-                    }
+                let commands = &self.session.commands;
+                dialog.sent = match &mut dialog.mode {
+                    Mode::Project(name, true) => Some(commands.ask(Command::New {
+                        model: TYPE.into(),
+                        name: name.trim().into(),
+                    })),
+                    Mode::Project(name, false) => self
+                        .key()
+                        .map(|key| commands.ask(Command::Rename(key, name.trim().into()))),
                     Mode::Card { old, draft } => {
                         draft.title = draft.title.trim().into();
                         draft.area = draft.area.trim().into();
                         draft.owner = draft.owner.trim().into();
-                        if old.is_none() {
-                            self.reset_filters();
-                        }
-                        self.actions(change(draft, old.as_ref()));
+                        self.actions(change(draft, old.as_ref()))
                     }
+                };
+                if matches!(
+                    dialog.mode,
+                    Mode::Project(_, true) | Mode::Card { old: None, .. }
+                ) {
+                    self.reset_filters();
                 }
-                close = true;
+                // A card without a change needs no answer.
+                close = dialog.sent.is_none();
             }
         });
         if !close && !modal.should_close() {
             self.dialog = Some(dialog);
         }
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+    use anyhow::{Context as _, Result};
+    use std::time::{Duration, Instant};
+
+    /// Draw a frame, with a click if there is a place for it.
+    fn frame(window: &mut Window, ctx: &Context, click: Option<Pos2>) {
+        let button = |pressed| {
+            click.map(|pos| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+        };
+        for button in [button(true), button(false)] {
+            let moved = click.map(Event::PointerMoved);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                events: moved.into_iter().chain(button).collect(),
+                ..Default::default()
+            };
+            window.poll();
+            let mut output = ctx.run_ui(input, |ui| window.modal(ui.ctx()));
+            output.textures_delta.clear();
+        }
+    }
+    fn until(window: &mut Window, ctx: &Context, is: impl Fn(&Window) -> bool) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !is(window) {
+            anyhow::ensure!(Instant::now() < end, "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+            frame(window, ctx, None);
+        }
+        Ok(())
+    }
+    fn draft(window: &mut Window) -> Option<&mut Card> {
+        match &mut window.dialog.as_mut()?.mode {
+            Mode::Card { draft, .. } => Some(draft),
+            Mode::Project(..) => None,
+        }
+    }
+
+    #[test]
+    fn a_dialog_keeps_its_values_after_a_refused_edit() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let ctx = Context::default();
+        theme::configure(&ctx);
+        let session = runtime.block_on(async {
+            let config = Config::in_memory();
+            let builder = ph_desktop::runtime::Builder::new(config).model(crate::model()?)?;
+            let mut ws = Workspace::open(builder.open().await?).await?;
+            let (model, name) = (TYPE.into(), "Launch".into());
+            ws.apply(Command::New { model, name }).await?;
+            seed(&mut ws).await?;
+            Session::headless(ws, ctx.clone()).await
+        })?;
+        let mut window = Window::new(session, None);
+        let cards = window.board().context("no board")?.cards;
+        // The board has a card with this ID, so the model refuses the new one.
+        window.dialog = Some(Dialog::new_card(Stage::Planned));
+        let card = draft(&mut window).context("no draft")?;
+        card.title = "Write the guide".into();
+        card.id.clone_from(&cards[0].id);
+        for _ in 0..3 {
+            frame(&mut window, &ctx, None);
+        }
+        let save = window.targets.save.context("no button")?;
+        frame(&mut window, &ctx, Some(save));
+        until(&mut window, &ctx, |window| {
+            let dialog = window.dialog.as_ref();
+            dialog.is_none_or(|dialog| dialog.problem.is_some())
+        })?;
+        let card = draft(&mut window).context("the dialog closed")?;
+        assert_eq!(card.title, "Write the guide");
+        card.id = Uuid::new_v4().to_string();
+        frame(&mut window, &ctx, None);
+        let save = window.targets.save.context("no button")?;
+        frame(&mut window, &ctx, Some(save));
+        until(&mut window, &ctx, |window| window.dialog.is_none())?;
+        let titles = window.board().context("no board")?.cards;
+        assert!(titles.iter().any(|card| card.title == "Write the guide"));
+        assert_eq!(titles.len(), cards.len() + 1);
+        Ok(())
     }
 }

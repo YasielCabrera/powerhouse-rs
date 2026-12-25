@@ -167,20 +167,8 @@ pub fn run(opts: Options) -> Result<()> {
     app.run_window(
         async |ws| prepare(ws, &opts).await,
         move |_, session| {
-            let data = session.initial.clone();
-            Ok(Box::new(Window {
-                session,
-                data,
-                search: String::new(),
-                owner: None,
-                priority: None,
-                dialog: None,
-                notice: None,
-                channels: Channels::default(),
-                syncing: false,
-                journey: capture.map(|file| journey::Test::new(file, exercise, tx)),
-                targets: Default::default(),
-            }))
+            let journey = capture.map(|file| journey::Test::new(file, exercise, tx));
+            Ok(Box::new(Window::new(session, journey)))
         },
     )?;
     if testing {
@@ -219,6 +207,21 @@ impl Channels {
     }
 }
 impl Window {
+    fn new(session: Session, journey: Option<journey::Test>) -> Self {
+        Self {
+            data: session.initial.clone(),
+            session,
+            search: String::new(),
+            owner: None,
+            priority: None,
+            dialog: None,
+            notice: None,
+            channels: Channels::default(),
+            syncing: false,
+            journey,
+            targets: Default::default(),
+        }
+    }
     fn send(&self, command: Command) {
         self.session.commands.send(command);
     }
@@ -232,12 +235,10 @@ impl Window {
     fn key(&self) -> Option<DocumentKey> {
         self.data.selected.as_ref().map(|d| d.key())
     }
-    fn actions(&self, ops: Vec<Action>) {
-        if !ops.is_empty()
-            && let Some(key) = self.key()
-        {
-            self.send(Command::Execute(key, ops))
-        }
+    /// Send these edits, if there are any. The dialog shows their error.
+    fn actions(&self, ops: Vec<Action>) -> Option<ph_desktop::Ticket> {
+        let key = self.key().filter(|_| !ops.is_empty())?;
+        Some(self.session.commands.ask(Command::Execute(key, ops)))
     }
     fn poll(&mut self) {
         for update in self.session.updates.try_iter() {
