@@ -146,7 +146,9 @@ impl SyncManager {
         Ok(())
     }
 
-    pub(crate) async fn derive_pending(&self, ch: &mut Channel) -> Result<()> {
+    /// Queue what the store has now. Returns the end of the log that this
+    /// covers, or would cover if the queue had room.
+    pub(crate) async fn derive_pending(&self, ch: &mut Channel) -> Result<u64> {
         // Never use the permissions from this walk to emit edits that were
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;
@@ -200,7 +202,7 @@ impl SyncManager {
                 ch.catch_up.insert(id.clone(), after);
             }
             if ch.outbox.len() >= self.max_buffered {
-                return Ok(());
+                return Ok(head);
             }
         }
         let visible = ch.visible.clone();
@@ -222,11 +224,11 @@ impl SyncManager {
                 ch.progress.scanned = head;
             }
         }
-        Ok(())
+        Ok(head)
     }
 
     pub(crate) async fn outgoing(&self, ch: &mut Channel) -> Result<(Vec<Envelope>, bool)> {
-        self.derive_pending(ch).await?;
+        let head = self.derive_pending(ch).await?;
         let mut result = Vec::<Row>::new();
         let mut retired = BTreeSet::new();
         let mut bytes = 0;
@@ -299,9 +301,10 @@ impl SyncManager {
         }
         ch.outbox.retain(|p| !retired.contains(&p.source));
         let waiting = ch.outbox.iter().filter(|p| !p.taken).count();
-        let has_more = waiting > result.len()
-            || !ch.catch_up.is_empty()
-            || ch.progress.scanned < self.reactor.store().head().await?;
+        // Not the end of the log now. Somebody can edit another drive of a busy
+        // server at any time, and then no client would ever be up to date.
+        let has_more =
+            waiting > result.len() || !ch.catch_up.is_empty() || ch.progress.scanned < head;
         // A transport envelope contains one document, branch and scope.
         // Consecutive chunks of that document can depend on the earlier key.
         let mut envelopes = Vec::<Envelope>::new();
