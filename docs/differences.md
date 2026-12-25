@@ -217,7 +217,6 @@ This table has the differences that you can notice first. [Workflows that differ
 | A schema has only the shared types that it names, and cannot add a resolver to them | A subgraph that does so is refused | [Use `extend type`](packages.md#types-that-packages-share) |
 | If two schemas conflict, only the first package is served, and the log names both. TypeScript keeps both endpoints, but the combined schema can fail | The second subgraph is missing | [Change the order or a name](operations.md#packages-that-fail-at-startup) |
 | `schema.entity(...)` for GraphQL federation is refused | The import stops, or the subgraph is left out | [Use a query field](packages.md#graphql-federation) |
-| A processor gets the operations of its drive, of the documents in it and of purges. TypeScript gives it every operation that matches | A processor does not see other drives | [Create it for each drive](packages.md#write-a-processor) |
 | A write of a processor is checked as the write of an anonymous caller. TypeScript does not check it | A write to a protected document fails | [See `dispatch`](packages.md#write-a-processor) |
 | The list of processors also has those of a drive whose factory failed | They show the error of the factory | Correct the factory, and [retry the processor](operations.md#inspect-retry-and-replay-processors) |
 | An operation without an installed model has no `resultingState`, and there is no `document-indexer` | Code must handle both | [See processors](packages.md#write-a-processor) |

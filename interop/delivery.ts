@@ -6,7 +6,7 @@ import {
   type ProcessorRecord,
 } from "@powerhousedao/shared/processors";
 import type { PHDocumentHeader } from "document-model";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { Sprint } from "./sprint.ts";
 
 export async function processorFactory(host: IReactorProcessorHostModuleBase) {
@@ -16,6 +16,12 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
   emit({ event: "host", ...host.host });
   return async function (drive: PHDocumentHeader): Promise<ProcessorRecord[]> {
     emit({ event: "open", drive: drive.id, name: drive.name });
+    // A switch names the drive that it is for, or is empty for all.
+    const fails = (name: string) => {
+      const file = path + "." + name;
+      if (!existsSync(file)) return false;
+      return [drive.name, ""].includes(readFileSync(file, "utf8"));
+    };
     if (existsSync(path + ".refuse") && drive.name !== "Two")
       throw new Error("no processors for this drive");
     const record = (
@@ -41,9 +47,9 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
             const { type, input } = operation.action;
             const goal = (input as { goal?: string }).goal;
             const removed = deletedDocumentId({ operation, context });
-            if (goal === "poison" && existsSync(path + ".poison"))
+            if (goal === "poison" && fails("poison"))
               throw new Error("poisoned by " + id);
-            if (removed && existsSync(path + ".keep"))
+            if (removed && fails("keep"))
               throw new Error("could not erase " + removed);
             emit({
               event: type,
@@ -66,6 +72,7 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
               const done = await host.read.waitForJob(job.id);
               emit({ event: "settled", id, status: done.status });
             }
+            if (drive.name === "Two") continue;
             // Finishes after the handler has already returned.
             if (goal === "unawaited") void host.read.get(context.documentId);
             if (goal?.startsWith("large "))

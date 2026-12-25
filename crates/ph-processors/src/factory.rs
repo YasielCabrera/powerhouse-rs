@@ -1,14 +1,13 @@
 //! What a TypeScript processor factory needs from its host. A factory makes
-//! one set of processors per drive. Rust keeps their membership, filters,
-//! positions and failures, and asks the guest only to run a handler.
+//! one set of processors per drive, and each of them gets the operations of the
+//! whole server that its filter selects. Rust keeps their filters, positions
+//! and failures, and asks the guest only to run a handler.
 use crate::{Result, Value, async_trait, json};
 use anyhow::ensure;
 use ph_drive::DRIVE;
-use ph_sdk::{Document, DocumentKey, Filter, OperationFilter, reactor::Row};
 use std::{collections::BTreeSet, time::Duration};
 
-/// Documents and handlers of one factory. Package code is trusted, so the
-/// reads are not limited to what some user may see. A handler that throws is an answer,
+/// The handlers of one factory. A handler that throws is an answer,
 /// `{"error": message}`. An `Err` means that the host cannot run it now: the
 /// record is not parked, and the delivery is tried again.
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]
@@ -30,9 +29,6 @@ pub trait FactoryHost: Send + Sync {
     async fn ready(&self) -> Result<()> {
         Ok(())
     }
-    async fn find(&self, filter: &Filter) -> Result<Vec<Document>>;
-    async fn get(&self, key: &DocumentKey) -> Result<Option<Document>>;
-    async fn operations(&self, key: &DocumentKey, filter: &OperationFilter) -> Result<Vec<Row>>;
     async fn request(&self, payload: Value, limit: Duration) -> Result<Value>;
 }
 

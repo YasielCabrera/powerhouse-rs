@@ -123,7 +123,11 @@ try {
     return { id, drive };
   });
   await pause();
-  assert.deepEqual(await rows(), []);
+  const expected = ["one", "two", "mirror"].flatMap((goal) =>
+    ["reader", "writer"].map((source) => ({ source, drive, item: id, goal })),
+  );
+  // A processor gets every document of the server, also one in no drive.
+  assert.deepEqual(await rows(), expected.slice(0, 4));
   await page.evaluate(
     async ({ id, drive }) => {
       const folder = await client.write.drives.addFolder(drive, "Folder");
@@ -142,9 +146,6 @@ try {
     () => live.some((items) => items.length === 6),
     null,
     { timeout: 8000 },
-  );
-  const expected = ["one", "two", "mirror"].flatMap((goal) =>
-    ["reader", "writer"].map((source) => ({ source, drive, item: id, goal })),
   );
   assert.deepEqual(await rows(), expected);
   assert.deepEqual(
@@ -165,7 +166,7 @@ try {
   );
   assert.equal((await inspect("processors.timing")).processors.length, 2);
   console.log(
-    "PASS typed processor factories · late link · historical state · read-only and dispatch scopes · live Kysely projection",
+    "PASS typed processor factories · documents outside a drive · historical state · read-only and dispatch scopes · live Kysely projection",
   );
   await leave("restart");
   await open();

@@ -1,29 +1,17 @@
 //! What is stored for one processor factory in one drive. A row changes only
 //! in the commit that also changes the factory's checkpoint, so the fence
 //! and the revision of that checkpoint protect it.
-use crate::{Result, Value, json};
+use crate::{Commit, Value, earlier, json};
 use ph_sdk::{
     DocumentKey,
     reactor::{Operation, PurgeRecord, Row},
 };
-use ph_store::Store;
 use ph_wire::Coordinates;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const DRIVES: &str = "processor.drive";
-
-/// The last operation of each document that a drive's processors received.
-/// A file that is linked again gets only what it missed.
-pub(crate) type Positions = BTreeMap<String, u64>;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct Cursor {
-    pub ordinal: u64,
-    pub positions: Positions,
-}
+pub(crate) const DRIVES: &str = "processor.drives";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,45 +20,52 @@ pub(crate) struct Failure {
     pub at_ms: u64,
 }
 
+/// One processor of a drive. It gets every operation of the server that its
+/// filter selects, so one position tells everything that it has received.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Record {
     pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// None follows the factory's checkpoint. A parked, replaying or
     /// interrupted record has its own place, before or after it.
-    pub cursor: Option<Cursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
     pub floor: u64,
     pub run_from: u64,
     /// Purged documents this record has not erased yet, by marker ordinal.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub owed: BTreeMap<u64, String>,
+    /// Up to here an earlier version delivered, and only the documents of the
+    /// drive. See `earlier`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
 }
 impl Record {
     pub fn ordinal(&self, checkpoint: u64) -> u64 {
-        self.cursor.as_ref().map_or(checkpoint, |c| c.ordinal)
+        self.cursor.unwrap_or(checkpoint)
     }
     /// Go back to an earlier position, apart from the factory's checkpoint.
-    pub fn rewind(&mut self, from: u64, base: Positions, markers: &[PurgeRecord]) {
-        let own = self.cursor.take().map(|c| c.positions);
-        let mut positions = own.unwrap_or(base);
-        forget_progress(&mut positions);
+    pub fn rewind(&mut self, from: u64, markers: &[PurgeRecord]) {
         self.replay(from, markers);
-        self.cursor = Some(Cursor {
-            ordinal: from,
-            positions,
-        });
+        self.cursor = Some(from);
     }
     /// Earlier purges cannot be read from the feed, so owe them again.
     pub fn replay(&mut self, from: u64, markers: &[PurgeRecord]) {
         self.error = None;
         self.run_from = from.max(self.floor);
+        // Everything after `from` comes with the feed now.
+        let before = self.before.map(|at| at.min(from));
+        self.before = before.filter(|at| *at > self.floor);
         for marker in markers.iter().filter(|m| m.ordinal > from) {
             self.owed
                 .insert(marker.ordinal, marker.document_id().to_owned());
         }
     }
-    pub fn park(&mut self, message: String, now: u64, cursor: Cursor) {
+    pub fn park(&mut self, message: String, now: u64, cursor: u64) {
         self.error = Some(Failure {
             message,
             at_ms: now,
@@ -85,31 +80,51 @@ pub(crate) struct Drive {
     pub id: String,
     pub branch: String,
     pub document_type: String,
-    pub positions: Positions,
+    /// The first operation of the drive.
+    pub created: u64,
     /// Where new records start, until the factory first returned some.
-    pub joined: Option<Cursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined: Option<u64>,
+    /// The `before` of these records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
     /// The factory itself threw for this drive.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
     /// The deletion or purge of the drive. The row stays until every record
     /// received it as its last delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub removal: Option<u64>,
     /// Purges for the records of a factory that has not returned any yet.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub owed: BTreeMap<u64, String>,
     pub records: BTreeMap<String, Record>,
+    /// The row of an earlier version is still there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
 }
 impl Drive {
-    pub fn new(key: &DocumentKey, document_type: &str, joined: Cursor) -> Self {
+    /// A drive that this factory has not seen. Its processors get the whole
+    /// history of the server, with the purges that are part of it.
+    pub fn new(key: &DocumentKey, document_type: &str, created: u64) -> Self {
         Self {
             id: key.document_id.clone(),
             branch: key.branch.clone(),
             document_type: document_type.to_owned(),
-            positions: joined.positions.clone(),
-            joined: Some(joined),
+            created,
+            joined: Some(0),
             ..Default::default()
         }
     }
     pub fn key(&self) -> DocumentKey {
         DocumentKey::new(&self.id, &self.branch)
+    }
+    pub fn earlier_key(&self) -> String {
+        self.key().storage_key()
+    }
+    /// Whether a record still needs the row of an earlier version.
+    pub fn needs_earlier(&self) -> bool {
+        self.before.is_some() || self.records.values().any(|r| r.before.is_some())
     }
     /// The id that TypeScript gives the same record.
     pub fn processor_id(&self, factory: &str, slot: &str) -> String {
@@ -119,44 +134,27 @@ impl Drive {
             format!("{factory}:{}@{}:{slot}", self.id, self.branch)
         }
     }
-    /// A purged document's id may stay only where its erasure is owed.
-    pub fn forget(&mut self, document: &str) {
-        self.positions.remove(document);
-        let own = self.records.values_mut().filter_map(|r| r.cursor.as_mut());
-        for cursor in own.chain(self.joined.as_mut()) {
-            cursor.positions.remove(document);
+    /// Owe a purge to every record. The id of the document may stay only there.
+    pub fn owe(&mut self, marker: &PurgeRecord) {
+        let id = marker.document_id();
+        for record in self.records.values_mut() {
+            record.owed.insert(marker.ordinal, id.to_owned());
         }
-    }
-    /// What must outlast a clear: purges that a record has not confirmed.
-    pub fn rebuilt(self) -> Option<Self> {
-        let mut owed = self.owed;
-        owed.extend(self.records.into_values().flat_map(|r| r.owed));
-        (!owed.is_empty()).then(|| Self {
-            id: self.id,
-            branch: self.branch,
-            document_type: self.document_type,
-            joined: Some(Cursor::default()),
-            owed,
-            ..Default::default()
-        })
+        if self.records.is_empty() {
+            self.owed.insert(marker.ordinal, id.to_owned());
+        }
     }
     /// Replay from an earlier position. A record that is even further behind
     /// keeps its place.
     pub fn rewind(&mut self, from: u64, markers: &[PurgeRecord]) {
         for record in self.records.values_mut() {
-            let own = record.cursor.take();
-            for id in own.iter().flat_map(|c| c.positions.keys()) {
-                self.positions.entry(id.clone()).or_default();
-            }
-            let behind = own.filter(|c| c.ordinal < from);
-            let start = behind.as_ref().map_or(from, |c| c.ordinal);
-            record.replay(start, markers);
+            let behind = record.cursor.filter(|at| *at < from);
+            record.replay(behind.unwrap_or(from), markers);
             record.cursor = behind;
         }
-        forget_progress(&mut self.positions);
         if let Some(joined) = &mut self.joined {
-            joined.ordinal = joined.ordinal.min(from);
-            forget_progress(&mut joined.positions);
+            *joined = from.min(*joined);
+            self.before = self.before.map(|at| at.min(from)).filter(|at| *at > 0);
             for marker in markers.iter().filter(|m| m.ordinal > from) {
                 self.owed
                     .insert(marker.ordinal, marker.document_id().to_owned());
@@ -174,33 +172,20 @@ impl Drive {
     }
 }
 
-/// Deliver every operation again, but keep which documents were delivered.
-/// The deletion of one that has left the drive meanwhile is still owed.
-pub(crate) fn forget_progress(positions: &mut Positions) {
-    positions.values_mut().for_each(|at| *at = 0);
-}
-
+/// By the id of the drive.
 pub(crate) type Drives = BTreeMap<String, Drive>;
+
+/// Store a drive, and drop the row of an earlier version that it no longer needs.
+pub(crate) fn put_drive(batch: &mut Commit, prefix: &str, key: &str, drive: &mut Drive) {
+    if drive.earlier && !drive.needs_earlier() {
+        batch.delete(earlier::DRIVES, format!("{prefix}{}", drive.earlier_key()));
+        drive.earlier = false;
+    }
+    batch.put(DRIVES, format!("{prefix}{key}"), json!(drive));
+}
 
 pub(crate) fn prefix(factory: &str) -> String {
     format!("{}/", hex::encode(Sha256::digest(factory)))
-}
-pub(crate) async fn load(store: &dyn Store, factory: &str) -> Result<Drives> {
-    let prefix = prefix(factory);
-    let mut drives = Drives::new();
-    let mut after = None;
-    loop {
-        let page = store.scan(DRIVES, &prefix, after.as_deref(), 256).await?;
-        let done = page.len() < 256;
-        for entry in page {
-            let key = entry.key[prefix.len()..].to_owned();
-            drives.insert(key, serde_json::from_value(entry.value)?);
-            after = Some(entry.key);
-        }
-        if done {
-            return Ok(drives);
-        }
-    }
 }
 
 /// One of the processors that a factory returned for a drive.
@@ -266,13 +251,4 @@ pub(crate) fn erased_header(drive: &Drive) -> Value {
 }
 pub(crate) fn applied(operation: &Operation) -> bool {
     operation.error.is_none() && operation.denied_reason.is_none()
-}
-/// Count a delivered row in the positions of its drive.
-pub(crate) fn advance(positions: &mut Positions, row: &Row) {
-    let id = &row.context.document_id;
-    if row.operation.action.kind == "DELETE_DOCUMENT" {
-        positions.remove(id);
-    } else {
-        positions.insert(id.clone(), row.context.ordinal);
-    }
 }

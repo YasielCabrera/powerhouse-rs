@@ -1,0 +1,121 @@
+//! A factory with one processor for each drive, which writes down what it gets.
+#![allow(dead_code, reason = "each test file uses its own part")]
+use ph_processors::{
+    Commit, Delivery, DriveFactory, FactoryHost, Processor, Result, Runner, Value, async_trait,
+    json,
+};
+use ph_sdk::{Action, Client, DOCUMENT, DocumentKey, Reactor, Relationship};
+use ph_store::Store;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub const FILE: &str = ph_examples::SPRINT;
+
+pub type Log = Arc<Mutex<Vec<Value>>>;
+
+pub struct Every {
+    name: &'static str,
+    driver: DriveFactory,
+    log: Log,
+    /// What the factory returns for each drive.
+    record: Value,
+}
+#[async_trait]
+impl Processor for Every {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn initial(&self) -> Value {
+        self.driver.initial()
+    }
+    async fn process(&self, _: &Delivery, _: &mut Value, _: &mut Commit) -> Result<()> {
+        unreachable!("a factory delivers per drive")
+    }
+    fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
+        Ok(Some(Box::new(Guest(self))))
+    }
+}
+struct Guest<'a>(&'a Every);
+#[async_trait]
+impl FactoryHost for Guest<'_> {
+    fn factory(&self) -> &DriveFactory {
+        &self.0.driver
+    }
+    fn describe(&self) -> Result<Value> {
+        Ok(json!({}))
+    }
+    async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
+        if payload["method"] == "openDrive" {
+            return Ok(json!({"records":[self.0.record]}));
+        }
+        let calls = self.0.log.lock().unwrap().len() as u64;
+        anyhow::ensure!(self.0.record["stopAt"] != calls, "the host stopped");
+        let rows = payload["rows"].as_array().into_iter().flatten();
+        let rows: Vec<_> = rows
+            .map(|row| {
+                let kind = &row["operation"]["action"]["type"];
+                json!([
+                    row["context"]["documentId"],
+                    kind,
+                    row["operation"]["index"]
+                ])
+            })
+            .collect();
+        self.0.log.lock().unwrap().push(json!({
+            "method":payload["method"],"drive":payload["drive"]["id"],
+            "purged":payload["purged"],"rows":rows,
+        }));
+        Ok(json!({}))
+    }
+}
+pub fn runner(name: &'static str, reactor: &Reactor, log: &Log) -> Result<Runner> {
+    runner_with(name, reactor, log, json!({}))
+}
+/// `record` has the options of the processor, such as its filter. With
+/// `stopAt`, the host is gone after so many calls.
+pub fn runner_with(
+    name: &'static str,
+    reactor: &Reactor,
+    log: &Log,
+    mut record: Value,
+) -> Result<Runner> {
+    record["slot"] = json!("0");
+    record["clearable"] = json!(true);
+    let every = Every {
+        name,
+        driver: DriveFactory::new(&Value::Null)?,
+        log: log.clone(),
+        record,
+    };
+    Runner::new(reactor.clone(), every)
+}
+pub fn client(store: Arc<dyn Store>) -> Result<Client> {
+    let mut registry = ph_examples::registry()?;
+    ph_sdk::system_models::register(&mut registry)?;
+    registry.register(ph_sdk::system_models::document_drive::model()?)?;
+    let reactor = Reactor::builder(registry).store(store).build()?;
+    Ok(Client::new(reactor))
+}
+pub fn link(kind: &str, from: &DocumentKey, to: &DocumentKey) -> Action {
+    let edge = Relationship::new(from, &to.document_id, ph_drive::CHILD);
+    edge.action(&format!("{kind}_RELATIONSHIP"))
+}
+pub async fn delete(client: &Client, key: &DocumentKey) -> Result<()> {
+    let input = json!({"documentId":key.document_id});
+    let action = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", input);
+    let job = client.reactor().execute(key, vec![action]).await?;
+    job.ensure_applied()?;
+    Ok(())
+}
+pub fn goal(goal: impl ToString) -> Action {
+    Action::new("SET_GOAL", json!({"goal":goal.to_string()}))
+}
+/// What the processor of a drive got: document, action type and index.
+pub fn received(log: &Log, drive: &DocumentKey) -> Vec<Value> {
+    let log = log.lock().unwrap();
+    let own = log.iter().filter(|call| call["drive"] == drive.document_id);
+    own.flat_map(|call| call["rows"].as_array().unwrap().clone())
+        .collect()
+}

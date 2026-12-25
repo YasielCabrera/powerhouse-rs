@@ -328,6 +328,7 @@ if (profiles.has("interop")) {
     "serve-peer.ts",
     "replaced.ts",
     "attachments.ts",
+    "processor-reach.mjs",
     "platform.mjs",
     "document-drive.mjs",
     "drive-cases.mjs",

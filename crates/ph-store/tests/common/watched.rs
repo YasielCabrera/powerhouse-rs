@@ -209,7 +209,11 @@ impl Store for Watched {
         Ok(self.rows(self.inner.events_at(ordinals).await?))
     }
     async fn head(&self) -> Result<u64> {
-        self.inner.head().await
+        let head = self.inner.head().await?;
+        if self.slow.load(SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(head)
     }
     async fn is_purged(&self, document_id: &str) -> Result<bool> {
         self.inner.is_purged(document_id).await

@@ -3,7 +3,6 @@ use crate::{Node, RequestContext, Result, Value, async_trait, json};
 use anyhow::{Context, ensure};
 use ph_api::Host;
 use ph_processors::{DriveFactory, FactoryHost, HandlerFailed};
-use ph_sdk::{Document, DocumentKey, Filter, OperationFilter, reactor::Row};
 use std::time::Duration;
 
 pub(crate) struct Factory {
@@ -30,15 +29,6 @@ impl FactoryHost for Native<'_> {
     }
     fn batch_bytes(&self) -> usize {
         self.worker.max_frame_bytes() / 2
-    }
-    async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
-        self.ctx.find(filter).await
-    }
-    async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        self.ctx.get(key).await
-    }
-    async fn operations(&self, key: &DocumentKey, filter: &OperationFilter) -> Result<Vec<Row>> {
-        self.ctx.operations(key, filter).await
     }
     async fn ready(&self) -> Result<()> {
         self.worker.start().await

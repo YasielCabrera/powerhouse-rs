@@ -796,6 +796,13 @@ The first start also converts the rows of analytics sources, if analytics is on.
 
 **The permissions of each document have a record of their own now.** The first start of this version divides the one record of the earlier version, and the log says so. It keeps every permission and takes less than a second for some thousand documents. The start works for a server with document permissions and for all others.
 
+**The processors of packages receive the operations of the whole server now.** In earlier versions, a processor received only the operations of its drive and of the documents in it. The first start converts the stored positions in small commits, and it continues where it stopped after a crash. Then:
+
+- Each processor goes on at its position, and no operation that it had is delivered again. From there it also receives the operations of other drives and of documents in no drive.
+- Older operations of a document that a processor never received arrive once, in order, before the next new operation or link of this document. Documents that nobody changes stay out. To deliver everything at once, [replay the processor](#inspect-retry-and-replay-processors). The first edit of an old document therefore delivers its whole history to the processors of every drive that did not have it. This is a burst of work on a server with many drives and long histories, once for each document.
+- A package that counted on seeing one drive only must [select the documents itself](packages.md#write-a-processor).
+- Processors exist once for each drive, and not for each branch of a drive. The positions of other branches are dropped, and the log names them.
+
 **An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 4` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Tested load
@@ -1983,6 +1990,8 @@ mutation { unparkWorkflow(id: "WORKFLOW") }
 ## Inspect, retry and replay processors
 
 A processor that throws stops at the failed batch and stays stopped after a restart. Only the deletion of a drive is tried again by each new start. The log has the error, and `/operations` counts the stopped processors in `errored`. Fix the cause, then retry. The failed batch and all later operations are delivered in order.
+
+The list has one entry for each drive and processor. An idle processor writes nothing to the store. Its times and counts have a part for the last minute and a part since the start of the server, and they end with its drive.
 
 With the server stopped, use its own settings file:
 

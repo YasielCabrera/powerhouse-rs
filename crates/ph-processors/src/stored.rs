@@ -5,7 +5,7 @@ use crate::{
     processor::{CHECKPOINTS, Checkpoint},
 };
 use anyhow::bail;
-use ph_sdk::{Document, DocumentKey, Filter, OperationFilter, Reactor, reactor::Row};
+use ph_sdk::Reactor;
 use std::time::Duration;
 
 struct Stored {
@@ -71,15 +71,6 @@ impl FactoryHost for Idle<'_> {
         self.0
     }
     fn describe(&self) -> Result<Value> {
-        bail!(STOPPED)
-    }
-    async fn find(&self, _: &Filter) -> Result<Vec<Document>> {
-        bail!(STOPPED)
-    }
-    async fn get(&self, _: &DocumentKey) -> Result<Option<Document>> {
-        bail!(STOPPED)
-    }
-    async fn operations(&self, _: &DocumentKey, _: &OperationFilter) -> Result<Vec<Row>> {
         bail!(STOPPED)
     }
     async fn request(&self, _: Value, _: Duration) -> Result<Value> {
