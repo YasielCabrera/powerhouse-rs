@@ -5,15 +5,38 @@ use crate::{
     view::{Selection, may_send, pause},
 };
 use anyhow::{Context, Result, ensure};
+use ph_history::merged_order;
 use ph_store::Stream;
 use ph_wire::Fault;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug)]
 pub struct OperationPage {
     pub items: Vec<Operation>,
     pub next_cursor: Option<String>,
     pub has_previous: bool,
+}
+
+/// Operations from the newest one back.
+#[derive(Clone, Debug, Default)]
+pub struct Recent {
+    pub items: Vec<Operation>,
+    /// Where the next page starts. None after the oldest operation.
+    pub older: Option<Older>,
+}
+/// A place in the history of one document. For each scope, the operations
+/// below this index are not read yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Older(BTreeMap<String, u64>);
+
+/// One scope while a page is read from its end.
+struct Backwards {
+    stream: Stream,
+    /// The rows below this index are not read.
+    unread: u64,
+    /// The rows from this index on are superseded by a later one.
+    live: u64,
+    found: VecDeque<Operation>,
 }
 
 fn offset(value: &str) -> Result<u32> {
@@ -140,6 +163,76 @@ impl View {
             items,
             next_cursor,
             has_previous: !matches!(cursor, "" | "0"),
+        })
+    }
+
+    /// The newest operations first, without the ones that a later operation
+    /// replaced. A page reads about as many rows as it returns, also in a long
+    /// history. The rows have the results of the time when they were stored.
+    pub async fn recent_operations(
+        &self,
+        key: &DocumentKey,
+        older: Option<&Older>,
+        limit: usize,
+    ) -> Result<Recent> {
+        ensure!((1..=1000).contains(&limit), "invalid page size");
+        let key = self.reactor.resolve(key).await?;
+        let visible = self.access(&key).await?;
+        let Some(head) = self.reactor.head(&key).await?.1 else {
+            return Ok(Recent::default());
+        };
+        let mut scopes = vec![];
+        for (scope, length) in &head.document.revisions {
+            let end = match older {
+                Some(Older(places)) => places.get(scope).copied().unwrap_or_default(),
+                None => u64::from(*length),
+            };
+            if visible.contains(scope) && end > 0 {
+                scopes.push(Backwards {
+                    stream: Stream::new(&key.document_id, &key.branch, scope),
+                    unread: end,
+                    live: end,
+                    found: VecDeque::new(),
+                });
+            }
+        }
+        let mut items: Vec<Operation> = vec![];
+        while items.len() < limit {
+            for scope in &mut scopes {
+                while scope.found.is_empty() && scope.unread > 0 {
+                    let size = scope.unread.min((limit - items.len()).max(16) as u64);
+                    let from = scope.unread - size;
+                    let store = self.reactor.store();
+                    let rows = store.stream(&scope.stream, from, size as u32).await?;
+                    for event in rows.iter().rev() {
+                        let op = event_row(event)?.operation;
+                        if event.index >= scope.live {
+                            continue;
+                        }
+                        scope.live = event.index.saturating_sub(op.skip.into());
+                        if may_send(&visible, &op) {
+                            scope.found.push_back(op);
+                        }
+                    }
+                    scope.unread = from.min(scope.live);
+                }
+            }
+            let newest = scopes
+                .iter_mut()
+                .filter(|scope| !scope.found.is_empty())
+                .max_by(|a, b| merged_order(&a.found[0], &b.found[0]));
+            let Some(scope) = newest else { break };
+            items.extend(scope.found.pop_front());
+        }
+        let places = scopes.into_iter().map(|scope| {
+            // The first operation that this page has read but not returned.
+            let next = scope.found.front().map(|op| u64::from(op.index) + 1);
+            (scope.stream.scope, next.unwrap_or(scope.unread))
+        });
+        let places: BTreeMap<_, _> = places.filter(|(_, end)| *end > 0).collect();
+        Ok(Recent {
+            items,
+            older: (!places.is_empty()).then_some(Older(places)),
         })
     }
 }
