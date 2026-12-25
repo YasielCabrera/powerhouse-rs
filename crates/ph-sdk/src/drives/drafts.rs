@@ -8,7 +8,9 @@ impl Client {
     /// parent happens to be a drive. Drive placements use Drive::add_draft.
     pub async fn create_under(&self, draft: &Value, parent: &DocumentKey) -> Result<WriteSet> {
         let (child, genesis) = self.prepare_document(draft)?;
-        let parent = self.read().require(parent).await?.key();
+        let found = self.read().get_bare(parent).await?;
+        let found = found.with_context(|| Fault::not_found(&parent.document_id))?;
+        let parent = found.key();
         let edge = Relationship::new(&parent, &child.document_id, "child");
         self.drive(&parent)
             .linked(child, genesis, vec![edge.action("ADD_RELATIONSHIP")])
@@ -20,9 +22,8 @@ impl Drive {
     /// Create a previously minted draft and link it at a checked location.
     /// The file job is primary. All parent jobs contribute to its receipt.
     pub async fn add_draft(&self, draft: &Value, folder: Option<&str>) -> Result<WriteSet> {
-        let layout = self.records().await?;
-        self.parent(&layout, folder).await?;
         let (child, genesis) = self.client.prepare_document(draft)?;
+        let layout = self.layout(&[&child.document_id], folder).await?;
         let header = &draft["header"];
         let changes = layout.attach(
             &child.document_id,
@@ -39,7 +40,9 @@ impl Drive {
         genesis: Vec<Action>,
         changes: Vec<Action>,
     ) -> Result<WriteSet> {
-        let parent = self.client.read().require(&self.key).await?.key();
+        let parent = self.client.read().get_bare(&self.key).await?;
+        let parent = parent.with_context(|| Fault::not_found(&self.key.document_id))?;
+        let parent = parent.key();
         ensure!(
             parent != child && parent.branch == child.branch,
             "invalid parent"

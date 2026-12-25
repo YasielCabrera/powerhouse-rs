@@ -36,10 +36,10 @@ pub use ph_model::{self as model, DomainError, ModelBuilder, ModelType};
 pub use ph_reactor::Propagation;
 pub use ph_reactor::{
     self as reactor, Action, ActionCandidate, ActionEvaluations, Admission, Batch, Change,
-    ConsistencyToken, Creation, Document, DocumentKey, Edge, Evaluation, Event, FeatureFlags,
-    Filter, Job, JobStatus, LoadPlan, Operation, OperationFilter, Outcome, Plan, Protocol, Reactor,
-    Registry, ReplayOptions, Subject, UndoRedoAvailability, View, WriteHandle,
-    WriteTargetDescription,
+    ConsistencyToken, Creation, Document, DocumentKey, DrivePages, Edge, Evaluation, Event,
+    FeatureFlags, Filter, Job, JobStatus, LoadPlan, Operation, OperationFilter, Outcome, Page,
+    Place, Plan, Protocol, Reactor, Registry, ReplayOptions, Subject, UndoRedoAvailability, View,
+    Window, WriteHandle, WriteTargetDescription,
 };
 pub use ph_system_models as system_models;
 pub use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, HEADER, LOCAL, state_hash};

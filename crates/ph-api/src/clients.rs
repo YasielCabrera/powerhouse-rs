@@ -1,7 +1,7 @@
 //! Shared, subject-bound services for subgraphs and package adapters.
 use crate::RequestContext;
-use anyhow::{Result, ensure};
-use ph_sdk::{Client, Creation, DocumentKey, WriteHandle};
+use anyhow::{Context, Result, ensure};
+use ph_sdk::{Client, Creation, DocumentKey, DrivePages, WriteHandle};
 use ph_wire::Fault;
 use serde_json::Value;
 
@@ -134,25 +134,19 @@ impl RequestContext {
         self.view.is_served(key, scopes).await
     }
     /// A document as a client sees it. A deleted one is missing, also when the
-    /// Reactor can still show its state at the deletion.
+    /// Reactor can still show its state at the deletion. It comes without its
+    /// relationships, because no answer has them in the document.
     pub async fn read_document(
         &self,
         key: &DocumentKey,
         scopes: Option<&[String]>,
     ) -> Result<ph_sdk::Document> {
-        use anyhow::Context;
         self.valid()?;
-        let mut doc = self
-            .view
-            .get_scopes(key, scopes, false)
-            .await?
-            .with_context(|| Fault::not_found(&key.document_id))?;
-        ensure!(
-            self.can_read(&doc.header.id),
-            Fault::not_found(&key.document_id)
-        );
-        doc.retain_children(self.reader());
-        Ok(doc)
+        let found = self.host.reactor.resolve(key).await?;
+        let ids = std::slice::from_ref(&found.document_id);
+        let doc = self.view.documents(ids, &found.branch, scopes).await?.pop();
+        doc.filter(|doc| self.can_read(&doc.header.id))
+            .with_context(|| Fault::not_found(&key.document_id))
     }
     pub async fn get_many(
         &self,
@@ -187,9 +181,20 @@ impl RequestContext {
         self.view.evaluate(&doc.key(), scope, kind, input).await
     }
 
+    /// The nodes of a drive that the caller may see. A command on a few nodes
+    /// and a page read only these. `None` if the drive is hidden or missing.
+    pub async fn drive_pages(&self, key: &DocumentKey) -> Result<Option<DrivePages<'_>>> {
+        let key = self.host.reactor.resolve(key).await?;
+        self.leased()?;
+        if !self.can_read(&key.document_id) {
+            return Ok(None);
+        }
+        self.view.drive_pages(&key, self.reader()).await
+    }
     pub async fn drive_listing(&self, key: &DocumentKey) -> Result<ph_drive::Listing> {
-        let drive = self.require_bare(key).await?;
-        let listing = ph_sdk::listing_for(&self.view, &drive.key(), self.reader()).await?;
+        let pages = self.drive_pages(key).await?;
+        let pages = pages.with_context(|| Fault::not_found(&key.document_id))?;
+        let listing = pages.listing().await?;
         self.valid()?;
         Ok(listing)
     }
