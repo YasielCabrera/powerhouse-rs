@@ -2,6 +2,7 @@
 //! document and the tree of the open drive. It reads a document again only
 //! after a change and changes only its entries in the lists. A drive with very
 //! many documents then costs little memory, and an edit in it stays quick.
+use crate::uploads::Question;
 use crate::workspace::{Folder, Item, is_drive};
 use anyhow::{Context, Result};
 use ph_drive::{Child, Kind, Listing, Live, Node, Row};
@@ -67,9 +68,8 @@ pub(crate) struct Catalog {
     /// The drives as Connect lists them.
     pub drives: Arc<Vec<Arc<Item>>>,
     place: Option<Place>,
-    /// The entries that changed since `place` was read. True if a name, the
-    /// deletion or the type changed.
-    moved: BTreeMap<String, bool>,
+    /// The place of the last question, if it is not the open one.
+    asked: Option<Place>,
 }
 
 fn named_groups(doc: &Document) -> Option<Vec<String>> {
@@ -185,7 +185,9 @@ impl Catalog {
         patch(&mut self.drives, old, new.cloned(), by_age);
         let new = self.entries.get(id).map(|entry| &entry.child);
         let other = before.as_ref().map(|entry| &entry.child) != new;
-        *self.moved.entry(id.into()).or_default() |= other;
+        for place in self.place.iter_mut().chain(&mut self.asked) {
+            *place.moved.entry(id.into()).or_default() |= other;
+        }
         Ok(())
     }
     /// The next `refresh` reads everything.
@@ -266,7 +268,19 @@ impl Catalog {
         key: &DocumentKey,
         folder: Option<&str>,
     ) -> Result<Option<(Document, &Place)>> {
-        let place = self.place.take().filter(|place| place.key == *key);
+        let place = self.place.take();
+        let entered = self.visit(view, key, folder, place).await?;
+        Ok(entered.map(|(document, place)| (document, &*self.place.insert(place))))
+    }
+    /// Read what changed in a place, or read another one.
+    async fn visit(
+        &self,
+        view: &View,
+        key: &DocumentKey,
+        folder: Option<&str>,
+        place: Option<Place>,
+    ) -> Result<Option<(Document, Place)>> {
+        let place = place.filter(|place| place.key == *key);
         let seen = place.as_ref().map(|place| place.position);
         let Some(followed) = view.follow(key, seen).await? else {
             return Ok(None);
@@ -291,11 +305,38 @@ impl Catalog {
                 Place::read(all, self)?
             }
         };
-        self.moved.clear();
         let folder = folder.filter(|id| place.tree.folder(id).is_some());
         place.open(folder, self);
-        let place = self.place.insert(place);
         Ok(Some((document, place)))
+    }
+    /// Whether a folder shows this document, or another one with this name and
+    /// this model.
+    pub async fn has(&mut self, view: &View, question: &Question) -> Result<bool> {
+        let folder = question.folder.as_deref();
+        let open = |place: &Place| place.key == question.drive && place.folder == question.folder;
+        // The window needs the open place again after this answer.
+        let open = self.place.as_ref().is_some_and(open);
+        let place = (if open {
+            &mut self.place
+        } else {
+            &mut self.asked
+        })
+        .take();
+        let entered = self.visit(view, &question.drive, folder, place).await?;
+        let (_, place) = entered.context("The drive was deleted, so the import stopped")?;
+        let found = place.visible.iter().any(|item| {
+            let same = item.title == question.name && item.model == question.model;
+            same || item.key.document_id == question.id
+        });
+        *(if open {
+            &mut self.place
+        } else {
+            &mut self.asked
+        }) = Some(place);
+        Ok(found)
+    }
+    pub fn end_questions(&mut self) {
+        self.asked = None;
     }
     /// Whether the open drive has a folder with this ID.
     pub fn has_folder(&self, id: &str) -> bool {
@@ -392,6 +433,9 @@ pub(crate) struct Place {
     pub visible: Arc<Vec<Arc<Item>>>,
     /// `inside` and `visible` belong to `folder`.
     ready: bool,
+    /// The entries that changed since this was read. True if a name, the
+    /// deletion or the type changed.
+    moved: BTreeMap<String, bool>,
 }
 impl Place {
     fn read(all: Followed, catalog: &Catalog) -> Result<Self> {
@@ -442,22 +486,24 @@ impl Place {
             inside: Arc::default(),
             visible: Arc::default(),
             ready: false,
+            moved: BTreeMap::new(),
         })
     }
     /// Take the changes. `None` asks to read the drive again.
     fn follow(mut self, followed: &Followed, catalog: &Catalog) -> Option<Self> {
         self.position = followed.position;
+        let moved = std::mem::take(&mut self.moved);
         let touched = match &mut self.tree {
             Tree::Live(live) => {
                 let rows = followed.links.iter().filter_map(|link| link.row.clone());
                 let rows: Vec<Row> = rows.collect();
-                let changed = catalog.moved.keys().map(String::as_str);
+                let changed = moved.keys().map(String::as_str);
                 live.follow(changed, &rows, |id| catalog.child(id))?
             }
             Tree::Listed {
                 linked, revisions, ..
             } => {
-                let moved = catalog.moved.iter().filter(|(id, _)| linked.contains(*id));
+                let moved = moved.iter().filter(|(id, _)| linked.contains(*id));
                 let same = followed.links.is_empty()
                     && *revisions == followed.document.revisions
                     && moved.clone().all(|(_, other)| !other);
@@ -711,6 +757,50 @@ mod tests {
             assert!(*small < 60, "{name}: {small}");
         }
         Ok(())
+    }
+
+    /// The files of an import into one drive, while the person works in
+    /// another one.
+    #[tokio::test]
+    async fn a_question_about_another_drive_keeps_the_open_one() -> Result<()> {
+        let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+        let runtime = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+        let mut ws = Workspace::open(runtime.open().await?).await?;
+        crate::measure::fill(&mut ws, 200).await?;
+        let mut events = ws.runtime.reactor().subscribe();
+        let client = ws.runtime.client.clone();
+        let other = client.create_named(ph_drive::DRIVE, "Other").await?.key();
+        let mut catalog = ws.catalog().await?;
+        let last = ws.show(&mut catalog).await?;
+        let ask = |name: &str| Question {
+            drive: other.clone(),
+            folder: None,
+            id: "new".into(),
+            name: name.into(),
+            model: ph_examples::SPRINT.into(),
+            answer: tokio::sync::oneshot::channel().0,
+        };
+        for n in 0..4 {
+            let name = format!("File {n}");
+            // The open drive changes too, and its lists must follow.
+            client
+                .rename(&last.visible[n].key, &format!("Name {n}"))
+                .await?;
+            let space = client.drive(&other);
+            space.create(ph_examples::SPRINT, &name, None).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            catalog.receive(&mut events);
+            store.take();
+            let view = client.read();
+            catalog.refresh(&view).await?;
+            assert!(catalog.has(&view, &ask(&name)).await?);
+            assert!(!catalog.has(&view, &ask("Missing")).await?);
+            let data = ws.show(&mut catalog).await?;
+            let read = store.take().read;
+            assert!(read < 100, "{read}");
+            assert_eq!(lists(&data), lists(&ws.snapshot().await?));
+        }
+        ws.close().await
     }
 
     /// A member can read a group while a live document names it.

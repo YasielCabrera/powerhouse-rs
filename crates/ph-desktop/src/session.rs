@@ -2,6 +2,7 @@ use crate::catalog::Catalog;
 use crate::egui;
 use crate::network::Servers;
 use crate::theme::Notice;
+use crate::uploads::{Upload, Uploads};
 use crate::work::{Finished, Jobs, Step};
 use crate::workspace::{Command, Snapshot, Workspace};
 use anyhow::Result;
@@ -46,6 +47,9 @@ pub enum Update {
     Error(String),
     /// Something that the person asked for is ready.
     Told(Notice, String),
+    /// The files that go to a drive, in the order in which they start. A file
+    /// stays there until the person takes it off.
+    Uploads(Vec<Arc<Upload>>),
     /// All slow commands that run now. The oldest one is the first.
     Jobs(Vec<Job>),
     /// An exchange with each server starts. Each one sends its own end.
@@ -168,12 +172,18 @@ async fn actor(
     let lost: CancellationToken = ws.runtime.lost();
     let mut servers = Servers::default();
     let mut jobs = Jobs::default();
+    let mut uploads = Uploads::default();
     if servers.follow(&ws).await {
         ui.send(Update::Syncing);
     }
     loop {
+        if uploads.start(&ws.runtime.client, &ws.imports) {
+            ui.send(Update::Uploads(uploads.list()));
+        } else if uploads.idle() {
+            catalog.end_questions();
+        }
         // Nothing here waits for a server, a dialog or a large file. All of
-        // that runs in `servers` and `jobs`.
+        // that runs in `servers`, `jobs` and `uploads`.
         tokio::select! {
             () = lost.cancelled() => {
                 ui.send(Update::Closed);
@@ -201,6 +211,11 @@ async fn actor(
                     Command::Cancel(id) => {
                         jobs.cancel(*id);
                         ui.send(Update::Jobs(jobs.list()));
+                        continue;
+                    }
+                    Command::Upload(change) => {
+                        uploads.apply(change.clone(), &ws.prefs);
+                        ui.send(Update::Uploads(uploads.list()));
                         continue;
                     }
                     Command::Refresh => catalog.forget(),
@@ -244,6 +259,8 @@ async fn actor(
                     // They work for the account that ends here.
                     servers.stop_all().await;
                     jobs.cancel_all();
+                    uploads.clear();
+                    ui.send(Update::Uploads(vec![]));
                     catalog.forget();
                 }
                 if let Ok(Finished::Told(message)) = &result {
@@ -261,6 +278,20 @@ async fn actor(
                     Ok(()) => ui.send(Update::Saved),
                     Err(error) => ui.send(Update::Error(format!("{error:#}"))),
                 }
+            }
+            question = uploads.next() => {
+                let Some(question) = question else {
+                    ui.send(Update::Uploads(uploads.list()));
+                    continue;
+                };
+                catalog.receive(&mut events);
+                let view = ws.runtime.client.read();
+                let answer = async {
+                    catalog.refresh(&view).await?;
+                    catalog.has(&view, &question).await
+                };
+                let answer = answer.await;
+                let _ = question.answer.send(answer);
             }
             event = events.recv() => {
                 if matches!(event, Ok(Event::Job { .. })) {

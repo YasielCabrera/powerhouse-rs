@@ -2,7 +2,7 @@
 //! which names for assistive technology.
 use super::*;
 use crate::egui::accesskit::{self, Role as Kind};
-use crate::{Config, Workspace, session::Start};
+use crate::{Config, Workspace, session::Start, uploads::Stage};
 use anyhow::{Context as _, Result};
 use ph_runtime::Runtime;
 
@@ -527,5 +527,59 @@ fn a_page_with_10_000_items_adds_only_the_ones_in_the_window() -> Result<()> {
         count(&last, "Document")
     );
     assert!(names(&last).contains(&"Document 09999 lab/sprint"));
+    window.close()
+}
+
+#[test]
+fn the_list_of_uploads_asks_and_draws_only_what_it_shows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Plan.sprint.phd");
+    let mut window = Window::open(WIDE, async |ws: &mut Workspace| {
+        a_drive(ws).await?;
+        let client = &ws.runtime.client;
+        let found = client.read().find(&Default::default()).await?;
+        let plan = found.iter().find(|doc| doc.header.name == "Plan").unwrap();
+        std::fs::write(&path, client.export(&plan.key()).await?.encode()?)?;
+        Ok(())
+    })?;
+    window.shell.dropped(vec![path]);
+    let ends = |shell: &Shell| {
+        shell
+            .uploads
+            .first()
+            .is_some_and(|file| file.stage == Stage::Exists)
+    };
+    window.until("the question", ends)?;
+    window.click("Find resolution")?;
+    window.click("Create Copy")?;
+    let copied = ["Budget", "Plan", "Plan (2)"];
+    window.until("the copy", |shell| {
+        shown(shell).1 == copied && !shell.uploads.is_empty()
+    })?;
+    window.until("the end", |shell| {
+        matches!(shell.uploads[0].stage, Stage::Done(_))
+    })?;
+    window.click("Collapse")?;
+    let widgets = window.frame(vec![]);
+    assert!(!names(&widgets).contains(&"Open Document"));
+    window.click("Expand")?;
+
+    let one = window.shell.uploads[0].clone();
+    let many = (0..10_000).map(|id| {
+        let mut upload = (*one).clone();
+        upload.id = id;
+        upload.name = format!("{id}.phd");
+        Arc::new(upload)
+    });
+    window.shell.uploads = many.collect();
+    let widgets = window.frame(vec![]);
+    let files = names(&widgets)
+        .into_iter()
+        .filter(|name| name.ends_with(".phd"));
+    assert!((4..=8).contains(&files.count()));
+    // The list belongs to its drive.
+    window.choose("Home")?;
+    let widgets = window.until("the start screen", |shell| shell.page() == Page::Home)?;
+    assert!(!names(&widgets).contains(&"Open Document"));
     window.close()
 }

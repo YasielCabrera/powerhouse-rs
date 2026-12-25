@@ -12,6 +12,7 @@ mod downloads;
 mod editor;
 mod editor_bridge;
 mod editor_files;
+pub mod uploads;
 #[doc(hidden)]
 pub use editor_bridge::EditorQuery;
 mod history;

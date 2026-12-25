@@ -108,6 +108,8 @@ pub enum Command {
     Attach(DocumentKey, PathBuf),
     SaveAttachment(DocumentKey, String, PathBuf),
     Import(PathBuf),
+    /// Change the files that go to a drive. `Update::Uploads` has their list.
+    Upload(crate::uploads::Change),
     Export(DocumentKey, PathBuf),
     /// Ask where to save this document, and write it there.
     Download(DocumentKey),
@@ -228,8 +230,7 @@ pub struct Workspace {
     pub(crate) transfers: crate::editor_files::Transfers,
     pub prefs: Preferences,
     pub(crate) save_dialog: crate::work::SaveDialog,
-    /// Ends when the import that started last ends.
-    pub(crate) last_import: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) imports: crate::work::Turns,
     /// How often the person went to another place.
     pub(crate) moves: u64,
     revision: u64,
@@ -260,7 +261,7 @@ impl Workspace {
             transfers: Default::default(),
             prefs,
             save_dialog: crate::work::save_dialog(),
-            last_import: None,
+            imports: Default::default(),
             moves: 0,
             revision: record.revision,
             include_history: true,
@@ -651,6 +652,7 @@ impl Workspace {
             | Command::Export(..)
             | Command::Download(_)
             | Command::DownloadFolder { .. } => unreachable!("`begin` gives these a task"),
+            Command::Upload(_) => anyhow::bail!("Only a session has a list of uploads"),
         }
         let place = |prefs: &Preferences| {
             let Preferences {

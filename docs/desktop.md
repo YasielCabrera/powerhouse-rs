@@ -103,6 +103,7 @@ An app that used an earlier version of the SDK needs these changes:
 | `Update::Synced` and `SyncError` after each exchange | They come only when something changed. Keep the last one of each channel |
 | `Snapshot::operations` with the whole history | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
 | `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end |
+| A `match` on `Update` without `Uploads` and `Told` | `Uploads` has the files that go to a drive. Send `Command::Upload` to change them. `Told` has a short message for the person |
 | A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
 
 The colors, the font and the icons are generated from the TypeScript source, and the `source` profile fails when they no longer agree with it:
@@ -145,7 +146,7 @@ Some functions of this app have no place in Connect, or have it on a page that t
 | --- | --- |
 | All documents, also the ones outside of a drive, and the search in them | **Settings**, **All documents** |
 | A new document outside of a drive, and a new one with restricted access | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive |
-| Import a document archive | The arrow above a document, or **Settings**, **All documents**. You can also drop the file on the window |
+| Import a document archive | The arrow above a document, or **Settings**, **All documents**. While a drive is open, you can also [drop files](#drop-files-on-a-drive) on the window |
 | The state of the exchange with the servers, and **Sync now** | **Settings**, **Sync**. With a server also the icon above a document |
 | Offline mode | **Settings**, **Sync**, **Sync settings** |
 | Connect to a drive of a server | **Settings**, **Sync**, **Sync settings** |
@@ -176,7 +177,21 @@ The keyboard does the same. Connect has none of these keys:
 | Delete, or Command and Backspace | Delete it, after the question |
 | Copy or cut, then paste | Duplicate it in the open folder, or move it there |
 
-Two things are not as in Connect at the pinned version. A folder cannot go into a folder that it contains, which makes both unreachable in Connect. The question before a deletion also has the number of documents.
+#### Drop files on a drive
+
+While a drive is open, drop `.phd`, `.phdm` or `.zip` files on the window. They go to the open folder, one after the other, so that only one of them is in memory. A list in the corner shows the progress of each file, and stays until you close it.
+
+- **A document that is there already:** the folder has the same document, or one with the same name and type. The file waits. Select **Find resolution** and then **Create Copy**.
+- **An ID that is in use:** if the document is in another place, or was deleted here, the file becomes a new document with another ID. This one and each copy have the content of the file, without its history. In Connect such a document also gets the history.
+- **An archive with folders,** such as the one from **Download as zip**: the app makes the folders again, and uses the ones that are there already. Such an archive can be larger than 64 MiB, but each document in it cannot, and it has at most 50,000 files.
+- **The name:** the document gets the name of its file up to the first dot, as in Connect.
+- **Cancel:** the cross of a file takes it off the list, and the cross of the list takes off all of them. A file that waits is not imported then. If the app is already storing the document, it ends this first. The document is then in the list of all documents, outside of the drive.
+
+Without an open drive, a dropped document opens and stays outside of all drives.
+
+#### What is different from Connect on purpose
+
+A folder cannot go into a folder that it contains, which makes both unreachable in Connect. The question before a deletion also has the number of documents. The question about a document that is there already offers only a copy. Connect also speaks of a replacement, but has no button for it. A file that waits for its turn says **Waiting…**, where Connect says **Pending resolution** in red. A file of another type is on the list with the reason. Connect drops it without a message. The list is empty after a restart.
 
 ## Share documents and files
 
@@ -194,7 +209,7 @@ Create a private document or use the sharing panel to manage scope permissions a
 
 An export suggests the name that Connect uses: `Name.<extension of the model>.phd`, for example `Rainfall log.sprint.phd`. Connect can import the file. A character that a file system refuses becomes `_`. When you select an existing file, the new one takes its place at once, and a failed save leaves the earlier file as it was. The same is true for a saved attachment.
 
-The import dialog shows `.phd`, `.phdm` and `.zip` files, and the `.phdoc` files of earlier versions of this workspace. You can also drop these files on the window.
+The import dialog shows `.phd`, `.phdm` and `.zip` files, and the `.phdoc` files of earlier versions of this workspace. You can also [drop these files on a drive](#drop-files-on-a-drive).
 
 ## Load an existing TypeScript package
 

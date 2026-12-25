@@ -446,7 +446,7 @@ ${layered
         const alpha = Math.round(a * 255);
         return `Shadow{offset:vec2(${x.toFixed(1)},${y.toFixed(1)}),blur:${blur.toFixed(1)},spread:${(spread ?? 0).toFixed(1)},color:Color32::from_rgba_unmultiplied_const(${r},${g},${b},${alpha})}`;
       });
-  const shadows = ["modal", "modal-dark", "sidebar", "tooltip"];
+  const shadows = ["modal", "modal-dark", "sidebar", "tooltip", "charcoal"];
   rust(
     "src/theme/tokens.rs",
     `//! The design tokens of Connect, from \`packages/design-system/theme.css\`.

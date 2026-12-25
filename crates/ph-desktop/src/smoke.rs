@@ -329,6 +329,8 @@ pub struct Still {
     held: Vec<PathBuf>,
     /// The last step.
     rests: Instant,
+    /// The next step is not before this time.
+    waits: Instant,
 }
 /// Something that a person does before a picture.
 #[derive(Clone, Debug)]
@@ -338,6 +340,8 @@ pub enum Step {
     Button(bool),
     Key(Key),
     Type(String),
+    /// Let the window work for this time.
+    Wait(Duration),
     /// Hold files above the window.
     Hold(Vec<PathBuf>),
     Drop(Vec<PathBuf>),
@@ -363,6 +367,7 @@ impl std::str::FromStr for Step {
                 let (x, y) = rest.split_once(' ').context("two numbers")?;
                 Self::Move(pos2(x.parse()?, y.parse()?))
             }
+            "wait" => Self::Wait(Duration::from_millis(rest.parse()?)),
             "down" => Self::Button(true),
             "up" => Self::Button(false),
             "key" => Self::Key(Key::from_name(rest).context("unknown key")?),
@@ -385,6 +390,7 @@ impl Still {
             pointer: Pos2::ZERO,
             held: vec![],
             rests: Instant::now(),
+            waits: Instant::now(),
         }
     }
     pub fn steps(mut self, steps: Vec<Step>) -> Self {
@@ -394,7 +400,8 @@ impl Still {
     }
     pub fn inject(&mut self, input: &mut RawInput) {
         // The window has time to show the result of each step.
-        let next = self.frames > 10 && self.frames.is_multiple_of(6);
+        let next =
+            self.frames > 10 && self.frames.is_multiple_of(6) && Instant::now() >= self.waits;
         let mut events = vec![];
         let mut dropped = vec![];
         let step = if next { self.steps.pop_front() } else { None };
@@ -422,6 +429,7 @@ impl Still {
                 }));
             }
             Some(Step::Type(text)) => events.push(Event::Text(text)),
+            Some(Step::Wait(time)) => self.waits = Instant::now() + time,
             Some(Step::Hold(files)) => self.held = files,
             Some(Step::Drop(files)) => {
                 self.held.clear();

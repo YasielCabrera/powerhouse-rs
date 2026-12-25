@@ -12,6 +12,7 @@ use crate::{
     session::{Job, Session, Update},
     smoke::{Smoke, Still},
     theme::*,
+    uploads::Upload,
     workspace::{
         ARCHIVES, Command, Item, Preferences, Snapshot, archive_name, is_archive, is_drive,
     },
@@ -32,6 +33,7 @@ mod drive;
 mod home;
 mod rail;
 mod settings;
+mod uploads;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use assets::icon;
 use assets::{Asset, Assets};
@@ -85,6 +87,8 @@ pub(crate) struct Shell {
     syncing: BTreeSet<String>,
     /// The slow commands, and since when each of them runs.
     jobs: Vec<(Job, Instant)>,
+    uploads: Vec<Arc<Upload>>,
+    list: uploads::List,
     smoke: Option<Smoke>,
     measure: Option<Measure>,
     still: Option<Still>,
@@ -123,6 +127,8 @@ impl Shell {
             sync: Default::default(),
             syncing: Default::default(),
             jobs: vec![],
+            uploads: vec![],
+            list: Default::default(),
             smoke,
             measure,
             still,
@@ -151,6 +157,7 @@ impl Shell {
                     self.errors = None;
                     self.saved = Some(Instant::now());
                 }
+                Update::Uploads(uploads) => self.uploads = uploads,
                 Update::Told(notice, message) => {
                     self.told.push((notice, message, Instant::now()));
                 }
@@ -381,6 +388,7 @@ impl Shell {
     }
     /// What is in front of the page.
     fn above(&mut self, ctx: &Context) {
+        self.uploads(ctx);
         self.notices(ctx);
         if let Some(dialog) = &mut self.dialog
             && dialog.show(
@@ -453,7 +461,7 @@ impl eframe::App for Shell {
             let files = i.raw.dropped_files.iter();
             files.map(|f| f.path().to_owned()).collect()
         });
-        self.import_dropped(dropped);
+        self.dropped(dropped);
         self.window(ui);
         self.above(&ctx);
         if let Err(error) = self.web.present(
