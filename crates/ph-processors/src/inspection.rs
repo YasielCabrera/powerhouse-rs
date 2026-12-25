@@ -30,7 +30,7 @@ pub async fn inspect_processors(
                 let mut timing = if record.drive_id.is_empty() {
                     r.timing(record.ordinal, head)
                 } else {
-                    r.record_timing(&record.processor_id)
+                    r.known_timing(&record.processor_id)
                         .snapshot(&record.processor_id, record.ordinal, head)
                 };
                 timing["name"] = json!(record.name);

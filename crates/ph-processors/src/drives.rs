@@ -503,6 +503,8 @@ impl<'a> Pass<'a> {
                 if made.iter().any(|d| d.slot == slot) {
                     drive.records.insert(slot, record);
                 } else {
+                    let id = drive.processor_id(self.runner.name(), &slot);
+                    self.runner.forget_timing(&id);
                     changed = true;
                 }
             }
@@ -961,6 +963,8 @@ impl<'a> Pass<'a> {
                     None => {
                         let drive = self.drives.get_mut(&key).expect("deleted drive");
                         drive.records.remove(&slot);
+                        let id = drive.processor_id(self.runner.name(), &slot);
+                        self.runner.forget_timing(&id);
                     }
                 }
                 self.dirty.insert(key.clone());
