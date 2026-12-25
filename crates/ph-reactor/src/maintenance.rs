@@ -1,5 +1,5 @@
 use crate::{
-    Change, Document, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, JOB, Job, JobStatus, MAX_TRIES,
+    Change, Document, DocumentKey, Event, GROUP_DIRTY, HEAD, JOB, Job, JobStatus, MAX_TRIES,
     PROJECT, Reactor, VIEW,
     admission::check_signature,
     check::{SavedRows, rebuilt_through},
@@ -279,7 +279,8 @@ impl Reactor {
             if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
                 && key.branch == "main"
             {
-                batch.put(GROUP, &key.document_id, json!(p.membership));
+                self.write_members(&key.document_id, &p.membership, false, &mut batch)
+                    .await?;
             }
             match self.commit_heads(batch).await {
                 Err(e) if e.is_conflict() => continue,

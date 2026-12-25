@@ -1,5 +1,6 @@
 use crate::{
-    Document, History, Link, Retractions, Targets, is_header, merged_order, model_at, targets,
+    Document, History, Link, MemberChange, Membership, Retractions, Targets, is_header,
+    merged_order, model_at, targets,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_drive::document_drive;
@@ -7,8 +8,7 @@ use ph_model::{ModelError, Registry};
 use ph_policy::{Conditions, Groups, Request, Subject, apply_auth, evaluate};
 use ph_wire::Fault;
 use ph_wire::{
-    AUTH, Action, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, compare_operations,
-    parse_millis, state_hash,
+    AUTH, Action, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, parse_millis, state_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,16 +18,10 @@ use std::collections::{BTreeMap, HashSet};
 /// signature is insufficient evidence of the right to act for that account.
 pub type SubjectBindings = BTreeMap<String, String>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MemberChange {
-    pub operation: Operation,
-    pub state: Value,
-}
-
 #[derive(Default, Debug, Clone)]
 pub struct Evidence {
     pub bindings: SubjectBindings,
-    pub groups: BTreeMap<String, Vec<MemberChange>>,
+    pub groups: BTreeMap<String, Membership>,
 }
 
 impl Evidence {
@@ -37,24 +31,17 @@ impl Evidence {
             key: op.action.signer_key().map(str::to_owned),
         }
     }
+    /// The groups of the signer at this operation. A decision asks about no
+    /// other member, so the lists have none.
     pub fn groups_at(&self, op: &Operation) -> Groups {
-        self.groups
-            .iter()
-            .filter_map(|(id, history)| {
-                history
-                    .iter()
-                    .rev()
-                    .find(|item| {
-                        if op.action.scope == AUTH
-                            && item.operation.timestamp_utc_ms == op.timestamp_utc_ms
-                        {
-                            false
-                        } else {
-                            compare_operations(&item.operation, op).is_lt()
-                        }
-                    })
-                    .map(|item| (id.clone(), item.state.clone()))
-            })
+        let Some(address) = self.bindings.get(&op.id) else {
+            return Groups::new();
+        };
+        let lower = address.to_lowercase();
+        let groups = self.groups.iter();
+        groups
+            .filter(|(_, members)| members.has(&lower, op))
+            .map(|(id, _)| (id.clone(), json!({"members":[address]})))
             .collect()
     }
 }
@@ -118,6 +105,7 @@ pub struct Projection {
     pub targets: BTreeMap<String, Targets>,
     pub applied: HashSet<String>,
     pub dispatches: BTreeMap<String, Vec<Value>>,
+    /// The changes of the members that these rows of a group made.
     pub membership: Vec<MemberChange>,
     /// The changes of the links that these rows made, in their order.
     pub links: Vec<Link>,
@@ -180,6 +168,12 @@ impl<'a> Replay<'a> {
         evidence: &Evidence,
     ) -> Result<Projection> {
         let key = document.key();
+        let group = document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
+        // Members of the first state count from the first operation on.
+        let mut members = match document.revision(GLOBAL) {
+            0 => Value::Null,
+            _ => document.state[GLOBAL]["members"].clone(),
+        };
         let mut p = Projection {
             document,
             rows: Vec::with_capacity(rows.len()),
@@ -329,12 +323,11 @@ impl<'a> Replay<'a> {
                 p.dispatches.insert(op.id.clone(), dispatched);
             }
             let scope = &op.action.scope;
-            if scope == GLOBAL && p.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
-            {
-                p.membership.push(MemberChange {
-                    operation: op.clone(),
-                    state: p.document.state[GLOBAL].clone(),
-                });
+            if scope == GLOBAL && group && p.document.state[GLOBAL]["members"] != members {
+                let next = &p.document.state[GLOBAL]["members"];
+                p.membership
+                    .extend(MemberChange::between(&op, &members, next));
+                members.clone_from(next);
             }
             p.document
                 .header

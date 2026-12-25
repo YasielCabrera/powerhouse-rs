@@ -1,9 +1,8 @@
 //! Permanent erasure is a privileged operation. A signed main/document
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
-    ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, GROUP, GROUP_DIRTY, HEAD, HELD, INPUT, JOB,
-    Job, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature,
-    conflict,
+    ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job, MAX_TRIES,
+    Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature, conflict,
     execution::{DISPATCH, Dispatch, Head},
     links::is_child,
     over_limit,
@@ -378,7 +377,7 @@ impl Reactor {
                 batch.guard(SLUG, &slug, rev).delete(SLUG, &slug);
             }
             if doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
-                batch.delete(GROUP, id).put(GROUP_DIRTY, id, json!("purge"));
+                self.purge_members(id, &mut batch).await?;
             }
         }
         for (key, link) in self.all_incoming().await? {

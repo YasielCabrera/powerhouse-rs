@@ -391,6 +391,17 @@ impl Reactor {
         if document != replayed.document {
             check.add(key, "the head differs from the replay");
         }
+        if document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE && key.branch == "main" {
+            let members = self.member_changes(&key.document_id).await;
+            match self.readable(members).await? {
+                Ok(members) if members == replayed.membership => (),
+                Ok(_) => check.add(key, "the members differ from the replay"),
+                Err(error) => check.add(
+                    key,
+                    format!("the members cannot be read: {}", cause(&error)),
+                ),
+            }
+        }
         if view {
             match self
                 .readable(self.linked_view(&key.storage_key()).await)

@@ -28,6 +28,7 @@ pub use scheduler::WorkerStats;
 pub mod keyframes;
 mod links;
 mod maintenance;
+mod members;
 mod paging;
 mod parents;
 pub use parents::ParentIndex;
@@ -79,8 +80,10 @@ const JOB: &str = "reactor.job";
 const BATCH: &str = "reactor.batch";
 const INPUT: &str = "reactor.input";
 const PROJECT: &str = "reactor.project";
+/// The complete member list after each change, as an earlier version kept it.
 const GROUP: &str = "reactor.group";
 const REFERENCES: &str = "reactor.auth-references";
+/// Groups whose documents were not checked after the last change.
 const GROUP_DIRTY: &str = "reactor.group-dirty";
 const SLUG: &str = "reactor.slug";
 /// The marker and erasure commit together. Extension projections consume the
