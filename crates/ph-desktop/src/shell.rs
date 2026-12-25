@@ -33,6 +33,7 @@ mod drive;
 mod home;
 mod rail;
 mod settings;
+mod status;
 mod uploads;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use assets::icon;
@@ -68,6 +69,7 @@ pub(crate) struct Shell {
     data: Arc<Snapshot>,
     history: History,
     explorer: drive::Explorer,
+    statuses: status::Statuses,
     gradient: home::Gradient,
     assets: Assets,
     /// The open entry of the settings. The session does not remember it.
@@ -112,6 +114,7 @@ impl Shell {
             session,
             data,
             explorer: Default::default(),
+            statuses: Default::default(),
             gradient: Default::default(),
             assets: Default::default(),
             settings: None,
@@ -148,6 +151,7 @@ impl Shell {
                     self.actions = Default::default();
                     self.sync.clear();
                     self.syncing.clear();
+                    self.statuses = Default::default();
                 }
                 Update::Closed => {
                     self.errors = Some(
@@ -191,6 +195,7 @@ impl Shell {
                     let folder = data.prefs.folder != self.data.prefs.folder;
                     self.explorer.settle(moved || folder);
                     self.history.follow(&data);
+                    self.statuses.change();
                     self.data = data;
                 }
                 Update::Jobs(jobs) => {
@@ -206,6 +211,7 @@ impl Shell {
                     self.syncing = peers.map(|peer| peer.id.clone()).collect();
                 }
                 Update::Synced { channel, report } => {
+                    self.statuses.change();
                     self.syncing.remove(&channel);
                     self.sync.insert(
                         channel,
@@ -220,6 +226,7 @@ impl Shell {
                     );
                 }
                 Update::SyncError { channel, error } => {
+                    self.statuses.change();
                     self.syncing.remove(&channel);
                     self.sync.insert(channel, Err(error));
                 }

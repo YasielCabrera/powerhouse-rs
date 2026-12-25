@@ -1,6 +1,7 @@
 //! What a user sees about each document that this side replicates.
 use crate::{Channel, Envelope, INBOX, Role, SyncManager, inbox::Part};
 use anyhow::Result;
+use ph_reactor::DocumentKey;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,11 +29,32 @@ impl SyncManager {
     /// exchange has seen the edit yet. A document that a peer cannot receive
     /// is outgoing too. This only reads, so it can run during an exchange.
     pub async fn statuses(&self, ids: &[String]) -> Result<BTreeMap<String, SyncStatus>> {
+        self.read_statuses(ids, None).await
+    }
+    /// The same for these documents alone, which the caller knows to be in the
+    /// collection of the channels. The work does not grow with the collection.
+    /// So a document that left it, or that the peer cannot get anymore, keeps
+    /// its status until the next exchange.
+    pub async fn statuses_of(
+        &self,
+        ids: &[String],
+        documents: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, SyncStatus>> {
+        let mut all = self.read_statuses(ids, Some(documents)).await?;
+        all.retain(|id, _| documents.contains(id));
+        Ok(all)
+    }
+    async fn read_statuses(
+        &self,
+        ids: &[String],
+        documents: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, SyncStatus>> {
         let mut known = BTreeSet::new();
         let mut mail = Mail::default();
         for id in ids {
             if let (_, Some(channel)) = self.maybe(Role::Request, id).await? {
-                self.collect(channel, &mut known, &mut mail).await?;
+                self.collect(channel, documents, &mut known, &mut mail)
+                    .await?;
             }
         }
         let Mail {
@@ -59,6 +81,7 @@ impl SyncManager {
     async fn collect(
         &self,
         mut ch: Channel,
+        documents: Option<&BTreeSet<String>>,
         known: &mut BTreeSet<String>,
         mail: &mut Mail,
     ) -> Result<()> {
@@ -68,8 +91,10 @@ impl SyncManager {
         if ch.staged > 0 {
             self.staged(&ch, &mut mail.incoming).await?;
         }
-        // Nothing saves this copy, so the channel stays as it is.
-        self.derive_pending(&mut ch).await?;
+        if documents.is_none() {
+            // Nothing saves this copy, so the channel stays as it is.
+            self.derive_pending(&mut ch).await?;
+        }
         let letters = ch.dead_letters.iter().map(|d| &d.document_id);
         // Only a limited number of dead letters is kept.
         mail.failed
@@ -77,7 +102,18 @@ impl SyncManager {
         let queued = ch.outbox.iter().map(|p| &p.id);
         let queued = queued.chain(ch.unconfirmed.documents());
         mail.outgoing.extend(queued.chain(ch.holds.keys()).cloned());
-        for id in ch.visible.keys() {
+        let (mut ids, visible) = (vec![], ch.visible.clone());
+        match documents {
+            None => ids.extend(visible.keys()),
+            Some(documents) => {
+                let (old, new) = documents.iter().partition(|id| visible.contains_key(*id));
+                ids = old;
+                let new = self.unseen(&ch, new).await?;
+                known.extend(new.iter().cloned());
+                mail.outgoing.extend(new);
+            }
+        }
+        for id in ids {
             known.insert(id.clone());
             if !mail.outgoing.contains(id) && self.unsent(&ch, id).await? {
                 mail.outgoing.insert(id.clone());
@@ -85,7 +121,21 @@ impl SyncManager {
         }
         Ok(())
     }
-    /// Whether a document has operations that did not fit in the queue.
+    /// The documents that the next exchange adds to the channel.
+    async fn unseen(&self, ch: &Channel, ids: Vec<&String>) -> Result<Vec<String>> {
+        let selected = &ch.filter.document_id;
+        let ids = ids.into_iter().filter(|id| {
+            (selected.is_empty() || selected.contains(id)) && !ch.rejected.contains_key(*id)
+        });
+        let keys: Vec<_> = ids
+            .map(|id| DocumentKey::new(id, &ch.filter.branch))
+            .collect();
+        let view = self.reactor.view(ch.owner.clone());
+        let found = view.replication_bases(&keys).await?;
+        let found = found.into_iter().filter(|(_, basis)| basis.transferable);
+        Ok(found.map(|(key, _)| key.document_id).collect())
+    }
+    /// Whether a document has operations that this process did not queue yet.
     async fn unsent(&self, ch: &Channel, id: &str) -> Result<bool> {
         const PAGE: u32 = 64;
         let scanned = ch.progress.scanned;
@@ -161,6 +211,10 @@ mod tests {
         assert_eq!(status(0), SyncStatus::Outgoing);
         assert_eq!(status(1), SyncStatus::Outgoing);
         assert_eq!(status(2), SyncStatus::Synced);
+        let two = [0, 2].map(|n| sprints[n].document_id.clone()).into();
+        let some = sync.statuses_of(&["laptop".into()], &two).await?;
+        assert_eq!(some.len(), 2);
+        assert!(some.iter().all(|(id, status)| all[id] == *status));
         Ok(())
     }
 

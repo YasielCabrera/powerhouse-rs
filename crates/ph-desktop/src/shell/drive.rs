@@ -116,6 +116,7 @@ impl Shell {
     pub(super) fn drive(&mut self, ui: &mut Ui) {
         let data = self.data.clone();
         let place = (&data.prefs.drive, &data.prefs.folder);
+        self.statuses.open(&data);
         ScrollArea::vertical()
             .id_salt(("drive", place))
             .auto_shrink([false, false])
@@ -123,6 +124,7 @@ impl Shell {
                 scroll_with_item(ui);
                 self.sections(ui, &data);
             });
+        self.statuses.ask(ui.ctx(), &self.session);
         self.carry(ui);
         self.keep_hidden_name(ui, &data);
         self.keys(ui, &data);
@@ -315,10 +317,18 @@ impl Shell {
             Sense::click_and_drag()
         };
         let response = ui.interact(rect, id, sense);
-        let (dots, label) = match tile {
+        let (dots, mut label) = match tile {
             Tile::Folder(_) => (rect.right() - 20., name.clone()),
             Tile::File(item) => (rect.right() - 14., format!("{name} {}", item.model)),
         };
+        let status = match tile {
+            Tile::File(item) if !editing => self.statuses.of(&item.key.document_id),
+            _ => None,
+        };
+        let status = status.map(|status| status::look(t, status));
+        if let Some((.., text)) = status {
+            label += &format!(", {text}");
+        }
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
         let dots = Rect::from_center_size(pos2(dots, rect.center().y), vec2(24., 24.));
         let more = (!editing).then(|| {
@@ -386,6 +396,12 @@ impl Shell {
                     layers(&painter, center, icon::DEFAULT_FILE, 40., |part| {
                         color(part.unwrap_or(paper))
                     });
+                    if let Some((shape, ink, _)) = status {
+                        let center = rect.left_top() + vec2(34., 40.);
+                        painter.circle_filled(center, 6., color(t.background));
+                        let font = FontId::proportional(16.);
+                        painter.text(center, Align2::CENTER_CENTER, shape, font, color(ink));
+                    }
                     if !editing {
                         let line = |size, value| Line {
                             width: if menu { 184. } else { 200. },

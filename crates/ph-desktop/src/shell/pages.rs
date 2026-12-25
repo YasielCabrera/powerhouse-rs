@@ -617,3 +617,57 @@ fn the_list_of_uploads_asks_and_draws_only_what_it_shows() -> Result<()> {
     assert!(!names(&widgets).contains(&"Open Document"));
     window.close()
 }
+
+#[test]
+fn a_document_shows_whether_the_server_has_it() -> Result<()> {
+    use ph_api::{Api, Host, serve};
+    let host = tokio::runtime::Runtime::new()?;
+    let (drive, server) = host.block_on(async {
+        let reactor = ph_sdk::Reactor::memory(ph_examples::registry()?)?;
+        let client = ph_sdk::Client::new(reactor.clone());
+        let drive = client.create_named(ph_examples::DRIVE, "Live").await?;
+        let space = client.drive(&drive.key());
+        space.create(ph_examples::SPRINT, "Plan", None).await?;
+        let server = serve(Api::new(Host::open(reactor))?, "127.0.0.1:0".parse()?).await?;
+        anyhow::Ok((drive.key(), server))
+    })?;
+    let url = format!("http://{}/graphql/r", server.address);
+    let mut window = Window::open(vec2(1200., 800.), async |ws| {
+        ws.prefs.peers = vec![ph_runtime::Peer {
+            interval_ms: 100,
+            ..ph_runtime::Peer::new("live", &url, &drive.document_id)
+        }];
+        let client = &ws.runtime.client;
+        let local = client.create_named(ph_examples::DRIVE, "Local").await?;
+        ws.prefs.drive = Some(local.key());
+        let space = client.drive(&local.key());
+        space.create(ph_examples::SPRINT, "Mine", None).await?;
+        Ok(())
+    })?;
+    let tile = |window: &mut Window, name: &str| {
+        for _ in 0..1000 {
+            let widgets = window.frame(vec![]);
+            if widgets.iter().any(|widget| widget.name == name) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let widgets = window.frame(vec![]);
+        anyhow::bail!("no {name}: {:?}", names(&widgets))
+    };
+    // No server has this one.
+    tile(&mut window, "Mine lab/sprint")?;
+    let key = drive.clone();
+    window.until("the drive of the server", |shell| {
+        shell.data.drives.iter().any(|item| item.key == key)
+    })?;
+    window.shell.go(Some(drive), None);
+    tile(&mut window, "Plan lab/sprint, in sync")?;
+    host.block_on(server.stop())?;
+    let plan = window.shell.data.visible[0].key.clone();
+    let client = window.shell.session.client.clone();
+    let action = ph_sdk::Action::new("SET_GOAL", serde_json::json!({"goal": "Offline"}));
+    window.runtime.block_on(client.apply(&plan, action))?;
+    tile(&mut window, "Plan lab/sprint, syncing")?;
+    window.close()
+}
