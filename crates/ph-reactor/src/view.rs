@@ -1,8 +1,8 @@
 use crate::execution::Head;
 use crate::links::{Linked, Published};
 use crate::{
-    ConsistencyToken, Document, DocumentKey, Edge, Job, MAX_TRIES, Reactor, Row, Subject, Targets,
-    VIEW, event_row, over_limit,
+    ConsistencyToken, Document, DocumentKey, Edge, Followed, Job, LinkPosition, MAX_TRIES, Reactor,
+    Row, Subject, Targets, VIEW, event_row, over_limit,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::grouped_targets;
@@ -435,6 +435,25 @@ impl View {
         let key = self.reactor.resolve(key).await?;
         Ok(self.read(&key, None, deleted).await?.map(|(doc, _)| doc))
     }
+    /// A document and the links that its caller has not read. Without a
+    /// position these are all links. A caller that keeps what it learned from
+    /// them does the same work after a change in a small and in a large drive.
+    pub async fn follow(
+        &self,
+        key: &DocumentKey,
+        seen: Option<LinkPosition>,
+    ) -> Result<Option<Followed>> {
+        let key = self.reactor.resolve(key).await?;
+        for _ in 0..MAX_TRIES {
+            let Some((doc, at)) = self.read(&key, None, false).await? else {
+                return Ok(None);
+            };
+            if let Some(followed) = self.reactor.follow(doc, at, seen).await? {
+                return Ok(Some(followed));
+            }
+        }
+        Err(over_limit())
+    }
     /// The visible part of a document, and which links its caller may add.
     async fn read(
         &self,
@@ -527,29 +546,16 @@ impl View {
     /// because all documents together can need much memory.
     pub async fn each(&self, filter: &Filter, mut each: impl FnMut(Document)) -> Result<()> {
         let branch = filter.branch.as_deref().unwrap_or("main");
-        let mut result = Vec::new();
-        let store = self.reactor.store();
         // Limit the temporary view and policy data per batch. An explicit
         // parent uses its exact edges and never scans unrelated branches.
         if let Some(parent) = &filter.parent_id {
             let Some(doc) = self.get(&DocumentKey::new(parent, branch)).await? else {
                 return Ok(());
             };
-            let keys = doc
-                .relationships
-                .into_iter()
-                .map(|e| DocumentKey::new(e.target_id, branch).storage_key())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            for chunk in keys.chunks(64) {
-                let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
-                self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
-                    .await?;
-                result.drain(..).for_each(&mut each);
-                pause().await;
-            }
+            let ids = doc.relationships.iter().map(|e| e.target_id.as_str());
+            self.each_of(ids, filter, each).await?;
         } else {
+            let (mut result, store) = (Vec::new(), self.reactor.store());
             let mut after = None;
             let kind = filter.document_type.as_deref();
             loop {
@@ -564,6 +570,29 @@ impl View {
                 }
                 pause().await;
             }
+        }
+        Ok(())
+    }
+    /// Like `each`, for the documents with these IDs. The filter can only
+    /// leave some of them out.
+    pub async fn each_of(
+        &self,
+        ids: impl IntoIterator<Item = &str>,
+        filter: &Filter,
+        mut each: impl FnMut(Document),
+    ) -> Result<()> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let keys = ids
+            .into_iter()
+            .map(|id| DocumentKey::new(id, branch).storage_key());
+        let keys: Vec<_> = keys.collect::<BTreeSet<_>>().into_iter().collect();
+        let mut result = Vec::new();
+        for chunk in keys.chunks(64) {
+            let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
+            let page = self.reactor.store().lookup(VIEW, &refs).await?;
+            self.project_page(page, filter, &mut result).await?;
+            result.drain(..).for_each(&mut each);
+            pause().await;
         }
         Ok(())
     }

@@ -14,15 +14,19 @@ impl Drive {
         parent: Option<&str>,
         name: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
-        self.parent(parent).await?;
-        let source = self.listing().await?;
+        let layout = self.records().await?;
+        self.parent(&layout, parent).await?;
+        let source = match name {
+            // The name of the source can have a number of this drive.
+            Some(_) => self.below(&layout, id).await?,
+            None => self.listing().await?,
+        };
         let items = source.descendants(id);
         ensure!(!items.is_empty(), "NodeNotFoundError");
         ensure!(
             !items.iter().any(|n| Some(n.id.as_str()) == parent),
             "FolderCycleError"
         );
-        let layout = self.records().await?;
         let mut copied = BTreeMap::<String, String>::new();
         let mut files = vec![];
         let mut changes = vec![];
@@ -79,6 +83,15 @@ impl Drive {
         Ok((root, WriteSet { primary, related }))
     }
 
+    /// The nodes that a command on this node needs. A file has nothing below it,
+    /// so the others stay unread.
+    async fn below(&self, layout: &DriveLayout, id: &str) -> Result<Listing> {
+        if layout.folders().get(id).is_some() {
+            return self.listing().await;
+        }
+        Ok([self.alone(layout, id).await?].into_iter().collect())
+    }
+
     /// Detach only when `delete_files` is false. A file deletion is visible
     /// to peers before its link disappears from their collection.
     pub async fn remove(&self, id: &str, delete_files: bool) -> Result<usize> {
@@ -92,7 +105,8 @@ impl Drive {
     ) -> Result<(usize, WriteSet)> {
         let view = self.client.read();
         let doc = view.require(&self.key).await?;
-        let listing = self.listing().await?;
+        let layout = DriveLayout::read(&doc)?;
+        let listing = self.below(&layout, id).await?;
         let nodes = listing.descendants(id);
         ensure!(!nodes.is_empty(), "NodeNotFoundError");
         let receipt = if delete_files {
@@ -106,7 +120,6 @@ impl Drive {
                 .clone();
             WriteSet::for_batch(self.client.delete_batch(plans).await?, &primary)?
         } else {
-            let layout = DriveLayout::read(&doc)?;
             let mut changes = vec![];
             for node in nodes.iter().rev() {
                 match node.kind {

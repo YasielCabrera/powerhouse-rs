@@ -567,6 +567,39 @@ async fn a_view_that_falls_behind_keeps_its_links() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_reader_that_follows_the_links_has_all_of_them() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut clock = Clock::new()?;
+    let drive = create(&r, DRIVE, "drive", "main").await?;
+    let late = clock.link("ADD", &drive, "late", CHILD)?;
+    let mut seen = r.local().follow(&drive, None).await?.context("missing")?;
+    let mut links = seen.links;
+    for (id, action) in [("a", "ADD"), ("b", "ADD"), ("a", "REMOVE"), ("late", "")] {
+        let action = match action {
+            "" => late.clone(),
+            kind => clock.link(kind, &drive, id, CHILD)?,
+        };
+        send(&r, &drive, action).await?;
+        let view = r.local();
+        seen = view
+            .follow(&drive, Some(seen.position))
+            .await?
+            .context("missing")?;
+        // The late row goes before the others, so the reader starts again.
+        assert_eq!(seen.continued, id != "late");
+        if !seen.continued {
+            links.clear();
+        }
+        links.extend(seen.links);
+        let mut document = seen.document;
+        assert!(!document.has_links());
+        document.set_links(links.clone());
+        assert_eq!(document, view.require(&drive).await?);
+    }
+    Ok(())
+}
+
 /// What each of these costs in a drive with this many files.
 async fn work(files: usize) -> Result<BTreeMap<&'static str, Work>> {
     let store = Watched::new(Arc::new(MemoryStore::default()));
@@ -612,6 +645,15 @@ async fn work(files: usize) -> Result<BTreeMap<&'static str, Work>> {
     let page = view.operation_page(&drive, &filter, &from, Some(10));
     assert_eq!(page.await?.items.len(), 10);
     work.insert("last page", store.take());
+    let seen = view.follow(&drive, None).await?.context("missing drive")?;
+    assert_eq!(seen.links.len(), files + 2);
+    let add = clock.link("ADD", &drive, &file.document_id, CHILD)?;
+    send(&r, &drive, add).await?;
+    store.take();
+    let next = view.follow(&drive, Some(seen.position)).await?;
+    let next = next.context("missing drive")?;
+    assert!(next.continued && next.links.len() == 1);
+    work.insert("follow", store.take());
     Ok(work)
 }
 

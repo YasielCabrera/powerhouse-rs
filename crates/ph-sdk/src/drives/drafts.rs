@@ -20,10 +20,11 @@ impl Drive {
     /// Create a previously minted draft and link it at a checked location.
     /// The file job is primary. All parent jobs contribute to its receipt.
     pub async fn add_draft(&self, draft: &Value, folder: Option<&str>) -> Result<WriteSet> {
-        self.parent(folder).await?;
+        let layout = self.records().await?;
+        self.parent(&layout, folder).await?;
         let (child, genesis) = self.client.prepare_document(draft)?;
         let header = &draft["header"];
-        let changes = self.records().await?.attach(
+        let changes = layout.attach(
             &child.document_id,
             header["name"].as_str().unwrap_or_default(),
             header["documentType"].as_str().context("missing model")?,
