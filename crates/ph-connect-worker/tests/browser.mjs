@@ -60,7 +60,8 @@ try {
       let size = 0;
       for await (const block of req) {
         size += block.length;
-        await delay(1);
+        // Firefox needs more than a second to report enough steps.
+        await delay(4);
       }
       return res.end(JSON.stringify(size));
     }
