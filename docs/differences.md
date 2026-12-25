@@ -153,6 +153,10 @@ The other rows are about an app without `--tauri`:
 | A start error is a dialog, and the log leaves out details that can quote a document | The log has less than the one of the shell | [See the log](desktop.md#start-log-and-error-message) |
 | The native window checks each signature in the revision history. Connect shows each one as verified | An operation with a bad signature is red | [Read its details](desktop.md#read-the-revision-history) |
 | The native window shows the actions and the state of a document only after a switch in the settings. In Connect each editor decides | Other people see a page without these tabs | [Turn them on](desktop.md#see-the-actions-and-the-state) |
+| The native window installs only packages that its operator approved, and names the source and the version first. Connect also installs from a registry | Other packages come with `--package` | [Install a package](desktop.md#install-a-package) |
+| The native window asks before it deletes a drive in the settings, and does not add a drive again that was deleted on the same computer | Clear the storage to add it again | [Read why](desktop.md#create-add-and-delete-a-drive) |
+| The native window says how many documents exist only on this computer before it clears its storage | The question has one more line | [Clear the storage](desktop.md#clear-the-storage) |
+| The native window has no Inspector, no debug settings, no cookie page and no disclaimer | Use Connect to look into a local database. The question about a download with errors is missing too, because Connect asks it only for documents of the type `powerhouse/document-model` | [See the pages](desktop.md#change-the-settings) |
 | The app opens only `.phd` and `.phdm` files of up to 64 MiB | A larger file is refused with a reason | [Synchronize the document](desktop.md#share-documents-and-files) instead |
 
 The published shell cannot export a file or open one from the Finder on macOS, in its TypeScript apps too. See [the ways around it](desktop.md#limits-of-the-published-shell).

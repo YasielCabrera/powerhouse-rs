@@ -2,26 +2,58 @@
 //! `settings-page.tsx` in Connect. It also has what Connect has no place for.
 use super::*;
 
-/// One entry of the list at the left.
+/// One entry of the list at the left. The pages of Connect come first, in its
+/// order.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Settings {
     #[default]
-    Documents,
     Packages,
+    Editors,
+    Danger,
+    About,
+    Documents,
     Sync,
     Developer,
 }
 impl Settings {
-    const ALL: [Self; 4] = [Self::Documents, Self::Packages, Self::Sync, Self::Developer];
+    const ALL: [Self; 7] = [
+        Self::Packages,
+        Self::Editors,
+        Self::Danger,
+        Self::About,
+        Self::Documents,
+        Self::Sync,
+        Self::Developer,
+    ];
 
     fn entry(self) -> (&'static str, &'static str) {
         match self {
+            Self::Packages => (icon::LUCIDE_PACKAGE, "Package Manager"),
+            Self::Editors => (icon::LUCIDE_PEN_LINE, "Default Editors"),
+            Self::Danger => (icon::LUCIDE_TRIANGLE_ALERT, "Danger Zone"),
+            Self::About => (icon::LUCIDE_CIRCLE_QUESTION_MARK, "About"),
             Self::Documents => (icon::FILES_EARMARK, "All documents"),
-            Self::Packages => (icon::PACKAGE_MANAGER, "Package Manager"),
             Self::Sync => (icon::SYNCING, "Sync"),
             Self::Developer => (icon::BRACES, "Developer"),
         }
     }
+}
+/// The title of a part of a page.
+pub(super) fn heading(ui: &mut Ui, value: &str) {
+    write(
+        ui,
+        value,
+        Line::new(16., 600., Tokens::of(ui).foreground),
+        24.,
+    );
+}
+pub(super) fn sentence(ui: &mut Ui, value: &str) {
+    write(
+        ui,
+        value,
+        Line::new(14., 400., Tokens::of(ui).foreground),
+        20.,
+    );
 }
 const HEADER: f32 = 61.;
 const LINK: Vec2 = vec2(192., 36.);
@@ -92,18 +124,30 @@ impl Shell {
         ui.painter().rect_stroke(main, 8., line, StrokeKind::Inside);
         let content = UiBuilder::new().max_rect(main.shrink2(vec2(13., 13.)));
         ui.scope_builder(content, |ui| {
-            let title = tab.entry().1;
-            ui.label(weighted(title, 16., 600., t.foreground).line_height(Some(24.)));
-            ui.add_space(8.);
-            ScrollArea::vertical()
-                .id_salt(tab as u8)
-                .auto_shrink([false, false])
-                .show(ui, |ui| match tab {
-                    Settings::Documents => self.all_documents(ui),
-                    Settings::Packages => self.packages(ui),
-                    Settings::Sync => self.sync_status(ui),
-                    Settings::Developer => self.developer(ui),
-                });
+            let page = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let page = ScrollArea::vertical().id_salt(tab as u8);
+                page.auto_shrink([false, false]).show(ui, add);
+            };
+            // These have no title of their own.
+            let titled = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+                heading(ui, tab.entry().1);
+                ui.add_space(8.);
+                let page = ScrollArea::vertical().id_salt(tab as u8);
+                page.auto_shrink([false, false]).show(ui, add);
+            };
+            match tab {
+                Settings::Packages => {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    self.packages(ui);
+                }
+                Settings::Editors => page(ui, &mut |ui| self.default_editors(ui)),
+                Settings::Danger => page(ui, &mut |ui| self.danger_zone(ui)),
+                Settings::About => page(ui, &mut |ui| self.about(ui)),
+                Settings::Documents => titled(ui, &mut |ui| self.all_documents(ui)),
+                Settings::Sync => titled(ui, &mut |ui| self.sync_status(ui)),
+                Settings::Developer => titled(ui, &mut |ui| self.developer(ui)),
+            }
         });
     }
     fn sync_status(&mut self, ui: &mut Ui) {
@@ -126,70 +170,6 @@ impl Shell {
                 self.send(Command::Sync);
             }
         });
-    }
-    /// The packages that the app loaded at its start.
-    fn packages(&mut self, ui: &mut Ui) {
-        let t = Tokens::of(ui);
-        muted(
-            ui,
-            "A package brings document types and their editors. The app loads the packages of its configuration at each start.",
-        );
-        ui.add_space(8.);
-        for package in self.session.packages.iter() {
-            group(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.;
-                let name = weighted(&package.name, 14., 600., t.foreground);
-                ui.add(Label::new(name).wrap());
-                let of = |kind: &str| {
-                    let items = package.extensions.iter().filter(|item| item.kind == kind);
-                    items.count()
-                };
-                let count = |n: usize, one: &str| match n {
-                    1 => format!("1 {one}"),
-                    n => format!("{n} {one}s"),
-                };
-                let models = count(package.models().count(), "document type");
-                muted(ui, format!("{models} · {}", count(of("editor"), "editor")));
-            });
-        }
-        if self.session.packages.is_empty() {
-            muted(
-                ui,
-                "The app has only the document types that are a part of it.",
-            );
-        }
-        self.editor_choices(ui);
-        ui.add_space(8.);
-        muted(
-            ui,
-            "To add a package, start the app with --package and the path of its powerhouse.json, or add the package to the configuration of the project. Then open the app again.",
-        );
-    }
-    /// Which editor shows the documents of a type.
-    fn editor_choices(&mut self, ui: &mut Ui) {
-        let t = Tokens::of(ui);
-        let mut change = None;
-        for id in self.web.types() {
-            let (mut chosen, mut items) = self.web.choices(id, &self.data.prefs);
-            if self.factories.contains_key(id) {
-                items.insert(0, (None, "Native editor".into()));
-            }
-            // An app can lose the native editor that the person chose before.
-            if items.len() < 2 && chosen.is_some() {
-                continue;
-            }
-            let name = self.session.models.get(id).map_or(id, |model| &model.name);
-            ui.add_space(8.);
-            let title = weighted(format!("Open {name} with"), 14., 500., t.foreground);
-            ui.label(title.line_height(Some(20.)));
-            if select(ui, ("editor", id), &mut chosen, &items).changed() {
-                change = Some(Command::UseEditor(id.clone(), chosen));
-            }
-        }
-        if let Some(command) = change {
-            self.send(command);
-        }
     }
     fn developer(&mut self, ui: &mut Ui) {
         let t = Tokens::of(ui);
@@ -216,10 +196,14 @@ fn link(ui: &mut Ui, rect: Rect, item: Settings, active: bool) -> Response {
         ui.painter().rect_filled(rect, 6., t.accent);
     }
     let icon = rect.left_center() + vec2(20., 0.);
-    icon_at(ui, icon, glyph, 16., t.foreground);
-    let galley = Line::new(16., 400., t.foreground).galley(ui, name);
+    let color = match item {
+        Settings::Danger => t.destructive,
+        _ => t.foreground,
+    };
+    icon_at(ui, icon, glyph, 16., color);
+    let galley = Line::new(16., 400., color).galley(ui, name);
     let at = rect.left_center() + vec2(36., -galley.rect.center().y);
-    ui.painter().galley(at, galley, t.foreground);
+    ui.painter().galley(at, galley, color);
     focus(ui, &response, rect, 6.);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }

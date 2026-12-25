@@ -2,12 +2,21 @@ use crate::{
     Commands, ModelInfo,
     egui::*,
     icons as icon,
+    online::{self, Online},
+    session::Ticket,
     theme::*,
+    uploads::NewerVersion,
     workspace::{Command, Snapshot, is_drive, peer_id},
 };
 use ph_runtime::Peer;
-use ph_sdk::DocumentKey;
-use std::collections::BTreeMap;
+use ph_sdk::{Client, DocumentKey};
+use std::{collections::BTreeMap, path::PathBuf};
+
+mod confirm;
+mod drive;
+mod files;
+mod parts;
+use parts::Confirmation;
 
 pub(crate) enum Dialog {
     Drive,
@@ -30,9 +39,68 @@ pub(crate) enum Dialog {
     Network,
     Account,
     Sharing(DocumentKey),
+    /// The name and the other settings of a drive.
+    DriveSettings(DocumentKey, String),
+    DeleteDrive(DocumentKey),
+    /// The server does not permit a drive to this account.
+    NoAccess,
+    /// The system opened these with the app.
+    Files(Vec<PathBuf>),
+    Newer(NewerVersion),
+    ClearStorage,
+    /// Install this package, or replace it by the approved files.
+    Install(Box<crate::packages::Entry>),
+}
+/// What the window has for a dialog.
+pub(crate) struct Around<'a> {
+    pub data: &'a Snapshot,
+    pub models: &'a BTreeMap<String, ModelInfo>,
+    pub commands: &'a Commands,
+    /// The end of the last exchange with each server.
+    pub sync: &'a BTreeMap<String, Result<String, String>>,
+    pub client: &'a Client,
+    pub executor: &'a tokio::runtime::Handle,
+    pub online: Online,
+    /// The settings are open, and a deletion does not leave them.
+    pub settings: bool,
+    pub servers: &'a mut online::Servers,
+}
+/// What the window does after a frame of a dialog.
+pub(crate) enum Next {
+    Stay,
+    Close,
+    /// Close it. The files that the system opened need no dialog any more.
+    Taken,
+    Open(Dialog),
+    /// Close it, and open the drive with this ID when it arrives.
+    Enter(String),
+    /// Show the packages in the settings.
+    Packages,
+    /// Delete the local data and start again.
+    Clear,
+}
+/// A dialog that keeps a state of its own.
+trait Card {
+    fn show(&mut self, ctx: &Context, around: &mut Around) -> Next;
+}
+fn card(kind: &Dialog) -> Option<Box<dyn Card>> {
+    Some(match kind {
+        Dialog::Drive => Box::new(drive::AddDrive::default()),
+        Dialog::DriveSettings(key, name) => {
+            Box::new(drive::DriveSettings::new(key.clone(), name.clone()))
+        }
+        Dialog::DeleteDrive(key) => Box::new(drive::DeleteDrive::new(key.clone())),
+        Dialog::NoAccess => Box::new(drive::NoAccess),
+        Dialog::Files(paths) => Box::new(files::OpenFiles::new(paths.clone())),
+        Dialog::Newer(version) => Box::new(confirm::Newer(version.clone())),
+        Dialog::Install(entry) => Box::new(confirm::Install::new(entry)),
+        Dialog::ClearStorage => Box::new(confirm::ClearStorage::default()),
+        _ => return None,
+    })
 }
 pub(crate) struct DialogState {
     kind: Dialog,
+    card: Option<Box<dyn Card>>,
     name: String,
     /// Empty until the person selects one.
     model: String,
@@ -54,6 +122,7 @@ impl DialogState {
             _ => String::new(),
         };
         Self {
+            card: card(&kind),
             kind,
             name,
             model: String::new(),
@@ -68,14 +137,29 @@ impl DialogState {
             protected: false,
         }
     }
-    pub(crate) fn show(
-        &mut self,
-        ctx: &Context,
-        data: &Snapshot,
-        models: &BTreeMap<String, ModelInfo>,
-        commands: &Commands,
-        sync: &BTreeMap<String, Result<String, String>>,
-    ) -> bool {
+    /// Whether it is about the files that the system opened.
+    pub(crate) fn has_files(&self) -> bool {
+        matches!(self.kind, Dialog::Files(_))
+    }
+    pub(crate) fn show(&mut self, ctx: &Context, around: &mut Around) -> Next {
+        if let Some(card) = &mut self.card {
+            return card.show(ctx, around);
+        }
+        if self.draw(ctx, around) {
+            Next::Close
+        } else {
+            Next::Stay
+        }
+    }
+    /// The dialogs with one form. True if this one ends.
+    fn draw(&mut self, ctx: &Context, around: &Around) -> bool {
+        let Around {
+            data,
+            models,
+            commands,
+            sync,
+            ..
+        } = around;
         match &self.kind {
             Dialog::New { protect } => return self.create(ctx, models, commands, *protect),
             Dialog::Remove {
@@ -90,15 +174,14 @@ impl DialogState {
         let width = if wide { 526. } else { 448. };
         let modal = modal(ctx, Id::unique("workspace-dialog"), width, |ui| {
             let (title, submit) = match self.kind {
-                Dialog::Drive => ("New drive", "Create drive"),
                 Dialog::Rename(..) => ("Rename", "Rename"),
                 Dialog::Move(_) => ("Move to folder", "Move"),
                 Dialog::Duplicate(..) => ("Duplicate document", "Duplicate"),
                 Dialog::Delete(..) => ("Delete document?", "Delete"),
-                Dialog::New { .. } | Dialog::Remove { .. } => ("", ""),
                 Dialog::Network => ("Sync settings", "Connect"),
                 Dialog::Account => ("Account", ""),
                 Dialog::Sharing(_) => ("Manage access", ""),
+                _ => ("", ""),
             };
             ui.horizontal(|ui| {
                 modal_title(ui, title);
@@ -231,10 +314,6 @@ impl DialogState {
                 valid &= !self.name.trim().is_empty();
             }
         }
-        if matches!(self.kind, Dialog::Drive) {
-            ui.add_space(4.);
-            self.protect(ui);
-        }
         (valid, enter)
     }
     fn protect(&mut self, ui: &mut Ui) {
@@ -309,17 +388,6 @@ impl DialogState {
     fn command(&self) -> Option<Command> {
         let name = self.name.trim().to_string();
         Some(match &self.kind {
-            Dialog::Account | Dialog::Sharing(_) | Dialog::New { .. } | Dialog::Remove { .. } => {
-                return None;
-            }
-            Dialog::Drive if self.protected => Command::NewProtected {
-                model: ph_drive::DRIVE.into(),
-                name,
-            },
-            Dialog::Drive => Command::New {
-                model: ph_drive::DRIVE.into(),
-                name,
-            },
             Dialog::Rename(key, _) => Command::Rename(key.clone(), name),
             Dialog::Duplicate(key, _) => Command::Duplicate(key.clone(), name),
             Dialog::Delete(key, _) => Command::Delete(key.clone()),
@@ -340,6 +408,7 @@ impl DialogState {
                 peer.audience = (!audience.is_empty()).then(|| audience.into());
                 Command::Connect(peer)
             }
+            _ => return None,
         })
     }
 }
@@ -366,26 +435,21 @@ fn remove(
             ("folder", format!("{question} {count}"))
         }
     };
-    let shown = modal(ctx, Id::unique("workspace-dialog"), 400., |ui| {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let color = Tokens::of(ui).foreground;
-        let title = weighted(format!("Delete “{name}” {kind}?"), 24., 700., color);
-        ui.add(Label::new(title.line_height(Some(32.))).wrap());
-        ui.add_space(8. + 24. + 16.);
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(328.);
-            ui.label(text(question, 16., color).line_height(Some(24.)));
-        });
-        ui.add_space(16. + 32.);
-        modal_buttons(ui, "Cancel", "Delete", true)
-    });
-    if shown.inner == Some(true) {
+    let question = Confirmation {
+        title: &format!("Delete “{name}” {kind}?"),
+        body: &question,
+        cancel: "Cancel",
+        confirm: "Delete",
+        nested: false,
+    };
+    let answer = question.show(ctx, |_| (true, false));
+    if answer == Some(true) {
         commands.send(Command::RemoveNode {
             id: id.into(),
             delete: true,
         });
     }
-    shown.inner.is_some() || shown.should_close()
+    answer.is_some()
 }
 fn peer_status(
     ui: &mut Ui,

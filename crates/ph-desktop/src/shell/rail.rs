@@ -21,10 +21,9 @@ pub(super) fn peers<'a>(
     data: &'a Snapshot,
     drive: &DocumentKey,
 ) -> impl Iterator<Item = &'a ph_runtime::Peer> {
-    let peers = data.prefs.peers.iter();
-    peers.filter(|peer| peer.drive == drive.document_id && peer.branch == drive.branch)
+    data.prefs.of_drive(drive)
 }
-pub(super) fn drive_icon(data: &Snapshot, drive: &DocumentKey) -> &'static str {
+pub(crate) fn drive_icon(data: &Snapshot, drive: &DocumentKey) -> &'static str {
     if peers(data, drive).next().is_some() {
         icon::SERVER
     } else {

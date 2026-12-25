@@ -3,7 +3,7 @@
 //! An installed app has no terminal. [`run`] writes a log file in the profile
 //! and shows a start error in a dialog of the system. [`Instance`] keeps one
 //! window for each profile.
-use crate::Config;
+use crate::{Config, workspace::Preferences};
 use anyhow::{Context, Result};
 use std::{
     ffi::OsString,
@@ -65,6 +65,25 @@ pub(crate) fn describe(title: &str, profile: &Config) {
     let mut program = PROGRAM.lock().unwrap_or_else(PoisonError::into_inner);
     program.title = Some(title.into());
     program.profile = Some(profile.clone());
+}
+
+/// What a person keeps when they delete the local data, until the window is
+/// closed.
+static CLEAR: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+/// Delete the local data when the window is closed, and start again.
+pub(crate) fn clear_after_close(prefs: &Preferences) {
+    let kept = prefs.without_data();
+    let mut clear = CLEAR.lock().unwrap_or_else(PoisonError::into_inner);
+    *clear = Some(serde_json::json!(kept));
+    reload_after_close();
+}
+/// Do what `clear_after_close` promised. No other program has this profile.
+pub(crate) async fn clear(profile: &Config) -> Result<()> {
+    let kept = CLEAR.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some(kept) = kept else { return Ok(()) };
+    let record = (crate::workspace::UI, "active", kept);
+    let cleared = profile.clear_storage(vec![record]).await;
+    cleared.context("The local data is still there")
 }
 
 /// Whether the program starts again after its end.
@@ -199,5 +218,39 @@ mod tests {
         let given = ["--data-dir", "data", "Plan.phd", "--demo"].map(OsString::from);
         let left = arguments(given.into_iter(), &["Plan.phd".into()]);
         assert_eq!(left, ["--data-dir", "data", "--demo"]);
+    }
+
+    #[tokio::test]
+    async fn a_cleared_profile_keeps_only_what_the_person_chose() -> Result<()> {
+        use crate::{Workspace, runtime::Runtime, theme::Look, workspace::Command};
+        let dir = tempfile::tempdir()?;
+        let config = Config::at(dir.path());
+        let mut ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
+        let sprint = Command::New {
+            model: ph_examples::SPRINT.into(),
+            name: "Plan".into(),
+        };
+        ws.apply(sprint).await?;
+        ws.apply(Command::Look(Look::Dark)).await?;
+        let mut prefs = ws.prefs.clone();
+        prefs.editors.insert("lab/sprint".into(), "board".into());
+        let peer = ph_runtime::Peer::new("team", "https://example.com/graphql/r", "drive");
+        prefs.peers.push(peer);
+        ws.close().await?;
+        // Nobody asked for it yet.
+        clear(&config).await?;
+        let ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
+        assert_eq!(ws.snapshot().await?.documents.len(), 1);
+        ws.close().await?;
+
+        clear_after_close(&prefs);
+        clear(&config).await?;
+        assert!(RELOAD.swap(false, SeqCst), "the app does not start again");
+        let ws = Workspace::open(Runtime::open(config).await?).await?;
+        assert!(ws.snapshot().await?.documents.is_empty());
+        assert_eq!(ws.prefs.look, Look::Dark);
+        assert_eq!(ws.prefs.editors, prefs.editors);
+        assert!(ws.prefs.peers.is_empty() && ws.prefs.selected.is_none());
+        ws.close().await
     }
 }

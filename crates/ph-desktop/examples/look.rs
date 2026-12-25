@@ -6,6 +6,7 @@ use ph_desktop::{
     Config, Desktop, Picture, Pretend, Step, Still, eframe,
     egui::*,
     icons,
+    runtime::Approved,
     theme::{self, Field, Look, Notice, Size, Tokens, Tone},
 };
 use std::path::PathBuf;
@@ -40,6 +41,21 @@ struct Options {
     broken: Option<String>,
     #[arg(long)]
     lost: bool,
+    /// Open this dialog, for example `drive-settings`.
+    #[arg(long)]
+    dialog: Option<String>,
+    /// The manifest of a package that the app loads at the start.
+    #[arg(long)]
+    package: Vec<PathBuf>,
+    /// The manifest of a package that a person can install.
+    #[arg(long)]
+    offer: Vec<PathBuf>,
+    /// The profile is in a new folder and not in memory.
+    #[arg(long)]
+    stored: bool,
+    /// A document that the system opens with the app.
+    #[arg(long)]
+    open: Vec<PathBuf>,
     /// What the person does, for example `move 200 120`, `down` and `up`.
     #[arg(long)]
     step: Vec<Step>,
@@ -53,7 +69,18 @@ fn main() -> Result<()> {
     } else {
         Look::Light
     };
-    let desktop = Desktop::new(Config::in_memory()).window_size(options.size[0], options.size[1]);
+    let folder = options.stored.then(tempfile::tempdir).transpose()?;
+    let folder = folder.as_ref().map(|folder| folder.path());
+    let mut config = folder.map_or_else(Config::in_memory, Config::at);
+    config.packages = options.package;
+    let offers = options.offer.into_iter().map(|manifest| Approved {
+        registry_url: "https://registry.example.com".into(),
+        ..Approved::local(manifest)
+    });
+    config.catalog = offers.collect();
+    let desktop = Desktop::new(config)
+        .window_size(options.size[0], options.size[1])
+        .open(options.open);
     if options.screen == "window" {
         return desktop
             .picture(Picture {
@@ -80,6 +107,7 @@ fn main() -> Result<()> {
                     developer: options.developer,
                     broken: options.broken,
                     lost: options.lost,
+                    dialog: options.dialog,
                 },
             })
             .run();

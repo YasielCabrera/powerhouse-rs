@@ -6,12 +6,15 @@ use crate::{
     workspace::{ARCHIVES, Preferences, file_name, is_drive},
 };
 use anyhow::{Context, Result, bail, ensure};
-use ph_sdk::{Archive, CancellationToken, Client, DocumentKey, DriveLayout, MAX_ARCHIVE_BYTES};
+use ph_sdk::{
+    Archive, CancellationToken, Client, DocumentKey, DriveLayout, MAX_ARCHIVE_BYTES, Registry,
+};
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::File,
     io::{Read, Seek},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -52,6 +55,12 @@ pub enum Stage {
 pub enum Change {
     /// Import these files into the open folder, one after the other.
     Add(Vec<PathBuf>),
+    /// Import these files into the drive itself, each with this name. A drive
+    /// that has a document already gets a copy.
+    Into {
+        drive: DocumentKey,
+        files: Vec<(PathBuf, String)>,
+    },
     /// Import this file as a copy, because the folder has its document already.
     Copy(u64),
     /// Take a file off the list. If it waits, the app does not import it.
@@ -77,6 +86,8 @@ struct Entry {
     folder: Option<String>,
     /// Import it although the folder has it already.
     copy: bool,
+    /// The name of the document, if it is not the one of the file.
+    title: Option<String>,
 }
 /// Whether a folder has a document already. The catalog of the window knows it.
 pub(crate) struct Question {
@@ -110,6 +121,8 @@ pub(crate) struct Uploads {
     entries: Vec<Entry>,
     last: u64,
     running: Option<Running>,
+    /// Why the last file failed, if its document needs a newer package.
+    newer: Option<NewerVersion>,
 }
 impl Drop for Uploads {
     fn drop(&mut self) {
@@ -126,6 +139,14 @@ impl Uploads {
                     self.add(drive, prefs.folder.as_deref(), paths);
                 }
             }
+            Change::Into { drive, files } => {
+                for (path, title) in files {
+                    let mut entry = file(&drive, None, path);
+                    entry.copy = true;
+                    entry.title = Some(title);
+                    self.insert(self.entries.len(), entry);
+                }
+            }
             Change::Copy(id) => self.copy(id),
             Change::Cancel(id) => self.remove(|upload| upload.id == id),
             Change::Clear(drive) => self.remove(|upload| upload.drive == drive),
@@ -133,16 +154,12 @@ impl Uploads {
     }
     fn add(&mut self, drive: &DocumentKey, folder: Option<&str>, paths: Vec<PathBuf>) {
         for path in paths {
-            let size = std::fs::metadata(&path).map_or(0, |about| about.len());
-            let entry = entry(
-                drive,
-                folder,
-                work::file_name(&path),
-                size,
-                Source::File(path),
-            );
-            self.insert(self.entries.len(), entry);
+            self.insert(self.entries.len(), file(drive, folder, path));
         }
+    }
+    /// The answer comes only once.
+    pub fn newer(&mut self) -> Option<NewerVersion> {
+        self.newer.take()
     }
     fn insert(&mut self, at: usize, mut entry: Entry) {
         self.last += 1;
@@ -258,11 +275,19 @@ impl Uploads {
             Ok(End::Cancelled) => return None,
             Ok(End::Done(key)) => Stage::Done(key),
             Ok(End::Exists) => Stage::Exists,
-            Err(error) => Stage::Failed(format!("{error:#}")),
+            Err(error) => {
+                self.newer = error.downcast_ref().cloned();
+                Stage::Failed(format!("{error:#}"))
+            }
         };
         self.change(id, |upload| upload.stage = stage);
         None
     }
+}
+fn file(drive: &DocumentKey, folder: Option<&str>, path: PathBuf) -> Entry {
+    let size = std::fs::metadata(&path).map_or(0, |about| about.len());
+    let name = work::file_name(&path);
+    entry(drive, folder, name, size, Source::File(path))
 }
 fn entry(
     drive: &DocumentKey,
@@ -283,7 +308,96 @@ fn entry(
         source,
         folder: folder.map(str::to_owned),
         copy: false,
+        title: None,
     }
+}
+
+/// The document needs a version of its model that no package brings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewerVersion {
+    pub model: String,
+    pub required: u32,
+    pub installed: Vec<u32>,
+}
+impl fmt::Display for NewerVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            model, required, ..
+        } = self;
+        let versions: Vec<_> = self.installed.iter().map(u32::to_string).collect();
+        let s = if versions.len() > 1 { "s" } else { "" };
+        write!(
+            f,
+            "This document was created with version {required} of \"{model}\", but this Connect instance only has version{s} {} installed. Update the package that provides \"{model}\" to open this document.",
+            versions.join(", ")
+        )
+    }
+}
+impl std::error::Error for NewerVersion {}
+/// Refuse a document that a newer version of an installed model wrote.
+pub(crate) fn check_version(archive: &Archive, registry: &Registry) -> Result<(), NewerVersion> {
+    let model = archive.header["documentType"].as_str().unwrap_or_default();
+    let rows = archive.operations.get("document").into_iter().flatten();
+    let upgrades = rows.filter(|row| row.action.kind == "UPGRADE_DOCUMENT" && row.error.is_none());
+    let versions = upgrades.filter_map(|row| row.action.input["toVersion"].as_u64());
+    let required = versions.max().and_then(|version| version.try_into().ok());
+    let installed = registry.registered().filter(|known| known.id() == model);
+    let installed: Vec<_> = installed.map(|known| known.version()).collect();
+    match required {
+        Some(required) if !installed.is_empty() && !installed.contains(&required) => {
+            Err(NewerVersion {
+                model: model.into(),
+                required,
+                installed,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+/// What a file has, before a person imports it.
+#[derive(Clone, Debug)]
+pub(crate) enum Seen {
+    Invalid,
+    /// An archive with folders.
+    Folders,
+    Newer(NewerVersion),
+    Document {
+        id: String,
+        model: String,
+        name: String,
+    },
+}
+/// This waits for the disk.
+pub(crate) fn look(path: &Path, registry: &Registry) -> Seen {
+    let source = Source::File(path.to_owned());
+    let archive = match read(&source, &CancellationToken::new()) {
+        Err(_) => return Seen::Invalid,
+        Ok(Content::Parts(..)) => return Seen::Folders,
+        Ok(Content::Document(archive)) => archive,
+    };
+    if let Err(newer) = check_version(&archive, registry) {
+        return Seen::Newer(newer);
+    }
+    let text = |name: &str| archive.header[name].as_str().unwrap_or_default().to_owned();
+    Seen::Document {
+        id: text("id"),
+        model: text("documentType"),
+        name: text("name"),
+    }
+}
+
+/// The size as Connect writes it.
+pub(crate) fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut units = ["Bytes", "KB", "MB", "GB"].into_iter();
+    let mut unit = units.next().unwrap_or_default();
+    while value >= 1024.
+        && let Some(next) = units.next()
+    {
+        value /= 1024.;
+        unit = next;
+    }
+    format!("{} {unit}", (value * 100.).round() / 100.)
 }
 
 /// What a file has inside.
@@ -393,6 +507,7 @@ impl Import {
         let model = archive.header["documentType"].as_str();
         let model = model.context("missing document type")?.to_owned();
         let _ = self.report.send(News::Model(model.clone()));
+        check_version(&archive, &self.client.reactor().registry())?;
         self.progress(20);
         let id = archive.key()?.document_id;
         if !self.entry.copy && self.exists(&archive, &id, &model).await? {
@@ -401,7 +516,8 @@ impl Import {
         if self.token.is_cancelled() {
             return Ok(End::Cancelled);
         }
-        let name = title(&archive, &self.entry.upload.name);
+        let given = self.entry.title.clone();
+        let name = given.unwrap_or_else(|| title(&archive, &self.entry.upload.name));
         let client = &self.client;
         let mut document = if client.is_document_id_taken(&id).await? {
             client.import_copy(*archive, &name).await?

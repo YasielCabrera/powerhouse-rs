@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, future::BoxFuture};
 use ph_attachments::{Options, Service, parse_ref};
-use ph_runtime::Peer;
+use ph_runtime::{PackageChange, Peer};
 use ph_sdk::{Action, CancellationToken, Client, Document, DocumentKey, Subject};
 use serde_json::{Value, json};
 use std::{
@@ -39,12 +39,22 @@ pub(crate) struct Work {
     pub quiet: bool,
     pub task: BoxFuture<'static, Result<Finished>>,
 }
+/// The dialog that asked for a task closed and so cancelled it.
+#[derive(Debug)]
+pub(crate) struct Left;
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The dialog closed")
+    }
+}
 /// What is left for the task that applies edits.
 pub(crate) enum Finished {
     Nothing,
     /// It is ready, with a message for the person.
     Told(String),
     Connected(Box<Peer>),
+    /// The same, or none for a drive that has a server already.
+    Added(Option<Box<Peer>>),
     Uploaded {
         key: DocumentKey,
         name: String,
@@ -55,6 +65,8 @@ pub(crate) enum Finished {
         place: Place,
     },
     Account(Option<Value>),
+    /// The change, and what to tell the person when it is done.
+    Package(Box<(PackageChange, String)>),
 }
 /// Only the import that has the lock runs, because each one is in memory. A
 /// cancelled import keeps it until its document is stored.
@@ -103,6 +115,12 @@ impl Drop for Answer {
 pub(crate) fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
+}
+/// The name of a server in a message.
+pub(crate) fn host(url: &str) -> String {
+    let url = url::Url::parse(url).ok();
+    let host = url.and_then(|url| url.host_str().map(str::to_owned));
+    host.unwrap_or("a server".into())
 }
 /// The bytes go from one disk to the other in small parts.
 async fn save_file(files: &Service, hash: &str, path: &Path) -> Result<()> {
@@ -198,6 +216,7 @@ async fn import(
         let found = client.read().get(drive).await?;
         found.context("The drive was deleted, so the import stopped")?;
     }
+    crate::uploads::check_version(&archive, &client.reactor().registry())?;
     ensure!(!token.is_cancelled(), "cancelled");
     let document = client.import_archive(archive).await?.document;
     Ok(Finished::Imported {
@@ -224,17 +243,38 @@ impl Workspace {
         let (name, task): (String, BoxFuture<'static, _>) = match command {
             Command::Connect(peer) => {
                 network = true;
-                let name = url::Url::parse(&peer.url).ok();
-                let name = name.and_then(|url| url.host_str().map(str::to_owned));
-                let name = format!("Connecting to {}", name.unwrap_or("a server".into()));
+                let name = format!("Connecting to {}", host(&peer.url));
                 let peer = peer.resolve_link(&self.runtime);
                 let task = async move { Ok(Finished::Connected(Box::new(peer.await?))) };
+                (name, Box::pin(task))
+            }
+            Command::AddDrive(peer) => {
+                network = true;
+                let name = format!("Connecting to {}", host(&peer.url));
+                let drive = DocumentKey::new(&peer.drive, &peer.branch);
+                let known = self.prefs.of_drive(&drive).next().is_some();
+                let ask = (!known)
+                    .then(|| peer.transport(&self.runtime))
+                    .transpose()?;
+                let hello = peer.remote().touch(&self.sync);
+                let task = async move {
+                    let Some(server) = ask else {
+                        return Ok(Finished::Added(None));
+                    };
+                    crate::workspace::never_deleted(&client, &peer).await?;
+                    ph_sync::Transport::touch(&server, hello).await?;
+                    Ok(Finished::Added(Some(Box::new(peer))))
+                };
                 (name, Box::pin(task))
             }
             Command::Account(change) => {
                 let task = change.prepare(&self.runtime)?;
                 let task = async move { Ok(Finished::Account(task.await?)) };
                 ("Changing the account".into(), Box::pin(task))
+            }
+            Command::Package(change) => {
+                let name = change.job();
+                (name, change.prepare(self))
             }
             Command::Attach(key, path) => {
                 let owner = self.runtime.reactor().subject();
@@ -352,15 +392,24 @@ impl Workspace {
     pub(crate) async fn finish(&mut self, finished: Finished) -> Result<()> {
         let mut prefs = self.prefs.clone();
         match finished {
-            Finished::Nothing | Finished::Told(_) => return Ok(()),
+            Finished::Nothing | Finished::Told(_) | Finished::Added(None) => return Ok(()),
             Finished::Account(proof) => return self.change_account(proof).await,
-            Finished::Connected(peer) => {
+            Finished::Package(change) => {
+                let reactor = self.runtime.reactor().clone();
+                change.0.commit(&reactor, || Ok(()), || ()).await?;
+                self.runtime.packages = self.runtime.manager.packages();
+                self.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
+                #[cfg(feature = "embedded")]
+                {
+                    self.host.stop().await?;
+                    self.mount_services().await?;
+                }
+                return Ok(());
+            }
+            Finished::Connected(peer) | Finished::Added(Some(peer)) => {
                 let peer = *peer;
                 ensure!(!prefs.configured(&peer.id), "host peer id already in use");
-                let transport = peer.transport(&self.runtime)?;
-                self.sync
-                    .register(&peer.remote(), ph_sync::Transport::source(&transport))
-                    .await?;
+                self.register(&peer).await?;
                 prefs.peers.retain(|p| p.id != peer.id);
                 prefs.peers.push(peer);
                 prefs.offline = false;
@@ -396,9 +445,9 @@ impl Workspace {
     }
 }
 
-/// The tasks that run now.
 /// The name of the job that asks where to save a document and writes it.
 pub(crate) const DOWNLOADING: &str = "Downloading a document";
+/// The tasks that run now.
 #[derive(Default)]
 pub(crate) struct Jobs {
     tasks: JoinSet<Result<Finished>>,
@@ -416,7 +465,16 @@ struct Running {
 }
 impl Jobs {
     pub fn start(&mut self, work: Work, answer: Option<Answered>) {
-        let task = self.tasks.spawn(work.task);
+        let left = answer.as_ref().and_then(Answered::left);
+        let task = self.tasks.spawn(async move {
+            let Some(left) = left else {
+                return work.task.await;
+            };
+            tokio::select! {
+                result = work.task => result,
+                () = left.cancelled() => Err(anyhow::Error::msg(Left)),
+            }
+        });
         self.last += 1;
         let running = Running {
             id: self.last,

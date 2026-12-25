@@ -49,6 +49,13 @@ pub(crate) const BUTTON: &[Shadow] = &[Shadow {
     spread: -4.,
     color: Color32::from_black_alpha(26),
 }];
+/// The shadow of a card in front of a dark page, `shadow-2xl`.
+const DEEP: &[Shadow] = &[Shadow {
+    offset: vec2(0., 25.),
+    blur: 50.,
+    spread: -12.,
+    color: Color32::from_black_alpha(64),
+}];
 /// The shadow of messages.
 const RAISED: &[Shadow] = &[Shadow {
     offset: vec2(0., 4.),
@@ -468,6 +475,56 @@ pub(crate) fn outlined_button(ui: &mut Ui, value: &str, color: Color32) -> Respo
     };
     press(ui, &shape, Line::new(14., 400., color), value)
 }
+/// A button on a card with an edge, for example of the message about a drive
+/// without permission.
+pub(crate) fn outlined_action(ui: &mut Ui, value: &str) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: vec2(25., 11.),
+        min: Vec2::ZERO,
+        radius: 8.,
+        fill: t.background,
+        border: Some(t.border),
+        fades: true,
+    };
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let response = press(ui, &shape, Line::new(14., 600., t.foreground), value);
+    let shadow = shades(response.rect, shape.radius, SMALL);
+    ui.painter().set(slot, egui::Shape::Vec(shadow));
+    response
+}
+/// A small button with an edge in the color of the theme.
+pub(crate) fn edge_button(ui: &mut Ui, value: &str, color: Color32) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: vec2(13., 5.),
+        min: Vec2::ZERO,
+        radius: 6.,
+        fill: Color32::TRANSPARENT,
+        border: Some(t.border),
+        fades: true,
+    };
+    let line = Line {
+        icon: 16.,
+        ..Line::new(14., 500., color)
+    };
+    press(ui, &shape, line, value)
+}
+/// One paragraph.
+pub(crate) fn write(ui: &mut Ui, value: impl Into<String>, line: Line, height: f32) {
+    let value = super::weighted(value, line.size, line.weight, line.color);
+    ui.add(Label::new(value.line_height(Some(height))).wrap());
+}
+/// A line of the kind "Version: 1.0".
+pub(crate) fn fact(ui: &mut Ui, size: f32, weight: f32, name: &str, value: &str) {
+    let color = Tokens::of(ui).foreground;
+    let height = Some(size + if size > 12. { 6. } else { 4. });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.label(super::weighted(name, size, weight, color).line_height(height));
+        ui.label(super::text(value, size, color).line_height(height));
+    });
+}
 /// The buttons in the list of missing models.
 pub(crate) fn round_button(ui: &mut Ui, value: &str, dark: bool) -> Response {
     let t = Tokens::of(ui);
@@ -511,6 +568,71 @@ pub(crate) fn low_buttons(ui: &mut Ui, cancel: &str, confirm: &str) -> Option<bo
         });
     });
     answer
+}
+/// The button of a form that is as wide as the form. A low one has less space
+/// around its text.
+pub(crate) fn wide_button(ui: &mut Ui, tone: Tone, low: bool, value: &str) -> Response {
+    let t = Tokens::of(ui);
+    let (fill, color) = match tone {
+        Tone::Light => (t.secondary, t.foreground),
+        Tone::Dark => (t.primary, t.primary_foreground),
+        Tone::Red => (t.destructive, t.destructive_foreground),
+        Tone::Blue => (t.info, t.info_foreground),
+    };
+    let (padding, radius, line) = if low {
+        (vec2(8., 8.), 6., Line::new(16., 500., color))
+    } else {
+        let line = Line {
+            spacing: 0.4,
+            ..Line::new(16., 600., color)
+        };
+        (vec2(24., 12.), 12., line)
+    };
+    let shape = Shape {
+        padding,
+        min: vec2(ui.available_width(), 0.),
+        radius,
+        fill,
+        border: None,
+        fades: matches!(tone, Tone::Light | Tone::Dark),
+    };
+    press(ui, &shape, line, value)
+}
+/// A part of a form that the person opens with a click on its title.
+pub(crate) fn disclosure(ui: &mut Ui, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
+    let color = Tokens::of(ui).muted_foreground;
+    disclosure_in(ui, title, Line::new(16., 600., color), open, add);
+}
+pub(crate) fn disclosure_in(
+    ui: &mut Ui,
+    title: &str,
+    line: Line,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let size = vec2(ui.available_width(), 24.);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *open = !*open;
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, *open, title));
+    let color = line.color;
+    let galley = line.galley(ui, title);
+    let middle = rect.top() + (line.size + 8.) / 2.;
+    let at = pos2(rect.left(), middle - galley.rect.center().y);
+    ui.painter().galley(at, galley, color);
+    let glyph = if *open {
+        icon::CHEVRON_DOWN
+    } else {
+        icon::CHEVRON_RIGHT
+    };
+    let arrow = pos2(rect.right() - 8., rect.top() + 8.);
+    icon_at(ui, arrow, glyph, 16., color);
+    focus(ui, &response, rect, 4.);
+    response.on_hover_cursor(CursorIcon::PointingHand);
+    if *open {
+        add(ui);
+    }
 }
 /// The main action of a screen.
 pub fn primary(ui: &mut Ui, value: impl AsRef<str>) -> Response {
@@ -702,9 +824,14 @@ impl<'a> Field<'a> {
         ui.painter().rect(rect, 6., fill, edge, StrokeKind::Inside);
         let mut inner = rect.shrink2(pad + vec2(1., 1.));
         if let Some(glyph) = self.icon {
-            let at = pos2(inner.left() + line / 2., inner.center().y);
-            icon_at(ui, at, glyph, line, t.foreground.gamma_multiply(fade));
-            inner.min.x += line + 8.;
+            let low = size < 16.;
+            let (left, icon, color, text) = match low {
+                true => (rect.left() + 9., 14., t.muted_foreground, rect.left() + 29.),
+                false => (inner.left(), line, t.foreground, inner.left() + line + 8.),
+            };
+            let at = pos2(left + icon / 2., inner.center().y);
+            icon_at(ui, at, glyph, icon, color.gamma_multiply(fade));
+            inner.min.x = text;
         }
         let mut layouter = |ui: &Ui, value: &dyn TextBuffer, _: f32| {
             let mut format = Line::new(size, weight, t.foreground).format(size);
@@ -727,8 +854,10 @@ impl<'a> Field<'a> {
         let place = UiBuilder::new().max_rect(inner);
         let mut place = ui.new_child(place);
         place.spacing_mut().interact_size.y = line;
+        // The field draws its hint in this color, not in the one of the text.
+        place.visuals_mut().weak_text_color = Some(hint);
         let response = place.add(edit);
-        if response.has_focus() {
+        if response.has_focus() && self.error.is_none() {
             let line = Stroke::new(1., t.ring);
             ui.painter().rect_stroke(rect, 6., line, StrokeKind::Inside);
         }
@@ -801,40 +930,214 @@ pub(crate) fn select_or<T: PartialEq + Clone>(
     items: &[(T, String)],
     nothing: &str,
 ) -> Response {
+    let choice = |(value, name): &(T, String)| Choice::new(value.clone(), name);
+    let items: Vec<_> = items.iter().map(choice).collect();
+    choose(ui, salt, value, &items, nothing)
+}
+/// The lower list of a page. It opens in front of what is below it.
+pub(crate) fn select_small<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    value: &mut T,
+    items: &[(T, String)],
+) -> bool {
+    let t = Tokens::of(ui);
+    let chosen = items.iter().find(|(item, _)| item == value);
+    let name = chosen.map_or("", |(_, name)| name);
+    let line = Line {
+        width: ui.available_width() - 58.,
+        ..Line::new(14., 400., t.foreground)
+    };
+    let galley = line.galley(ui, name);
+    let size = vec2((galley.size().x + 50.).max(144.), 36.);
+    let id = ui.make_persistent_id(salt);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    let spoken = format!("{label}: {name}");
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, &spoken));
+    let edge = Stroke::new(1., t.border);
+    ui.painter()
+        .rect(rect, 6., t.background, edge, StrokeKind::Inside);
+    let at = pos2(rect.left() + 13., rect.center().y - galley.rect.center().y);
+    ui.painter().galley(at, galley, t.foreground);
+    let arrow = pos2(rect.right() - 21., rect.center().y);
+    icon_at(ui, arrow, icon::CHEVRON_DOWN, 16., t.foreground);
+    focus(ui, &response, rect, 6.);
+    let mut changed = false;
+    menu(&response.on_hover_cursor(CursorIcon::PointingHand), |ui| {
+        for (item, name) in items {
+            if menu_item(ui, None, name).clicked() && item != value {
+                *value = item.clone();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+/// The list of a dialog, as the combobox of Connect.
+pub(crate) fn combobox<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    value: &mut T,
+    items: &[Choice<T>],
+) {
+    let t = Tokens::of(ui);
+    let id = ui.make_persistent_id(salt);
+    let size = vec2(ui.available_width(), 38.);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    let edge = Stroke::new(1., t.secondary);
+    ui.painter()
+        .rect(rect, 6., t.background, edge, StrokeKind::Inside);
+    let row = |ui: &Ui, rect: Rect, item: &Choice<T>, right: f32| {
+        let mut left = rect.left() + 11.;
+        if let Some((glyph, size)) = item.icon {
+            let center = pos2(left + size / 2., rect.center().y);
+            icon_at(ui, center, glyph, size, t.foreground);
+            left += size + 8.;
+        }
+        let line = Line {
+            width: rect.right() - right - left,
+            ..Line::new(12., 500., t.foreground)
+        };
+        let galley = line.galley(ui, &item.name);
+        let at = pos2(left, rect.center().y - galley.rect.center().y);
+        ui.painter().galley(at, galley, t.foreground);
+    };
+    let chosen = items.iter().find(|item| item.value == *value);
+    let name = chosen.map_or("", |item| &item.name);
+    let spoken = format!("{label}: {name}");
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), &spoken));
+    if let Some(item) = chosen {
+        row(ui, rect, item, 40.);
+    }
+    let line = rect.shrink2(vec2(33., 9.));
+    ui.painter().vline(line.right(), line.y_range(), edge);
+    let arrow = pos2(rect.right() - 17., rect.center().y);
+    icon_at(ui, arrow, icon::CHEVRON_DOWN, 16., t.foreground);
+    focus(ui, &response, rect, 6.);
+    let list = |ui: &mut Ui| {
+        ScrollArea::vertical().max_height(200.).show(ui, |ui| {
+            for item in items {
+                let size = vec2(rect.width() - 2., 36.);
+                let (place, response) = ui.allocate_exact_size(size, Sense::click());
+                let name = &item.name;
+                response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, name));
+                if response.hovered() || response.has_focus() || item.value == *value {
+                    ui.painter().rect_filled(place, 4., t.accent);
+                }
+                row(ui, place, item, 12.);
+                if response.clicked() {
+                    *value = item.value.clone();
+                }
+            }
+        });
+    };
+    menu(&response.on_hover_cursor(CursorIcon::PointingHand), list);
+}
+/// An entry of a list with more than a name.
+pub(crate) struct Choice<T> {
+    pub value: T,
+    pub name: String,
+    /// A second line.
+    pub about: String,
+    /// An icon with its size.
+    pub icon: Option<(&'static str, f32)>,
+    pub enabled: bool,
+}
+impl<T> Choice<T> {
+    pub fn new(value: T, name: impl Into<String>) -> Self {
+        Self {
+            value,
+            name: name.into(),
+            about: String::new(),
+            icon: None,
+            enabled: true,
+        }
+    }
+    fn height(&self) -> f32 {
+        if self.about.is_empty() { 48. } else { 64. }
+    }
+}
+pub(crate) fn choose<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut T,
+    items: &[Choice<T>],
+    nothing: &str,
+) -> Response {
     let t = Tokens::of(ui);
     let id = ui.make_persistent_id(salt);
     let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
-    let chosen = items.iter().position(|(item, _)| item == value);
+    let chosen = items.iter().position(|item| item.value == *value);
     let others: Vec<usize> = (0..items.len()).filter(|i| Some(*i) != chosen).collect();
     // The list scrolls when it is too long for the window.
     let shown = if open { others.len().min(5) } else { 0 };
+    let first = chosen.map_or(48., |i| items[i].height());
+    let shown: f32 = others[..shown].iter().map(|i| items[*i].height()).sum();
     let width = ui.available_width();
-    let size = vec2(width, 48. * (1 + shown) as f32 + 2.);
+    let size = vec2(width, first + shown + 2.);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let edge = Stroke::new(1., t.border);
     ui.painter()
         .rect(rect, 6., t.background, edge, StrokeKind::Inside);
     let inner = rect.shrink(1.);
-    let row = |ui: &mut Ui, rect: Rect, salt: usize, name: &str| {
-        let response = ui.interact(rect, id.with(salt), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), name));
-        if response.hovered() && salt != usize::MAX {
+    let row = |ui: &mut Ui, rect: Rect, salt: usize, item: Option<&Choice<T>>| {
+        let name = item.map_or(nothing, |item| &item.name);
+        let first = salt == usize::MAX;
+        let enabled = first || item.is_some_and(|item| item.enabled);
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, id.with(salt), sense);
+        let active = enabled && ui.is_enabled();
+        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, active, name));
+        if response.hovered() && !first && enabled {
             ui.painter().rect_filled(rect, 6., t.muted);
         }
+        let color = if enabled || first {
+            t.foreground
+        } else {
+            t.muted_foreground
+        };
+        let mut left = rect.left() + 12.;
+        if let Some((glyph, size)) = item.and_then(|item| item.icon) {
+            let center = pos2(left + size / 2., rect.center().y);
+            icon_at(ui, center, glyph, size, color);
+            left += size + 8.;
+        }
         let line = Line {
-            width: rect.width() - 52.,
+            width: rect.right() - 40. - left,
             icon: 24.,
-            ..Line::new(16., 400., t.foreground)
+            ..Line::new(16., 400., color)
         };
         let galley = line.galley(ui, name);
-        let at = rect.left_center() + vec2(12., -galley.rect.center().y);
-        ui.painter().galley(at, galley, t.foreground);
+        let about = item.map_or("", |item| &item.about);
+        let middle = rect.center().y - if about.is_empty() { 0. } else { 8. };
+        let at = pos2(left, middle - galley.rect.center().y);
+        ui.painter().galley(at, galley, color);
+        if !about.is_empty() {
+            let line = Line {
+                width: line.width,
+                ..Line::new(12., 400., t.foreground)
+            };
+            let galley = line.galley(ui, about);
+            let at = pos2(left, rect.center().y + 12. - galley.rect.center().y);
+            ui.painter().galley(at, galley, t.foreground);
+        }
         focus(ui, &response, rect, 6.);
-        response.on_hover_cursor(CursorIcon::PointingHand)
+        if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            response.on_hover_cursor(CursorIcon::NotAllowed)
+        }
     };
-    let top = Rect::from_min_size(inner.min, vec2(inner.width(), 48.));
-    let name = chosen.map_or(nothing, |i| &items[i].1);
-    let mut response = row(ui, top, usize::MAX, name);
+    let top = Rect::from_min_size(inner.min, vec2(inner.width(), first));
+    let mut response = row(ui, top, usize::MAX, chosen.map(|i| &items[i]));
     let arrow = pos2(top.right() - 24., top.center().y);
     let glyph = if open {
         icon::CHEVRON_DOWN
@@ -851,10 +1154,11 @@ pub(crate) fn select_or<T: PartialEq + Clone>(
             ui.spacing_mut().item_spacing.y = 0.;
             ScrollArea::vertical().id_salt(id).show(ui, |ui| {
                 for i in &others {
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-                    if row(ui, rect, *i, &items[*i].1).clicked() {
-                        *value = items[*i].0.clone();
+                    let item = &items[*i];
+                    let size = vec2(ui.available_width(), item.height());
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    if row(ui, rect, *i, Some(item)).clicked() {
+                        *value = item.value.clone();
                         response.mark_changed();
                         open = false;
                     }
@@ -1087,6 +1391,71 @@ fn entry(ui: &mut Ui, glyph: Option<&str>, name: &str, color: Color32) -> Respon
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// The box of a dialog in front of the window.
+#[derive(Clone, Copy)]
+pub(crate) struct Sheet {
+    /// With the margin.
+    pub width: f32,
+    pub margin: i8,
+    pub radius: f32,
+    /// How much of the window is above it. In the middle without this.
+    pub above: Option<f32>,
+    pub behind: Option<Color32>,
+    /// It lies above a dark backdrop and has a line around it.
+    pub lifted: bool,
+}
+impl Sheet {
+    pub fn new(width: f32) -> Self {
+        Self {
+            width,
+            margin: 24,
+            radius: 24.,
+            above: None,
+            behind: None,
+            lifted: false,
+        }
+    }
+    /// The space that the content can have before it has to scroll.
+    pub fn room(&self, ctx: &Context) -> f32 {
+        let height = ctx.content_rect().height();
+        let above = self.above.map_or(16., |part| part * height);
+        (height - above - 16. - 2. * f32::from(self.margin)).max(120.)
+    }
+    pub fn show<R>(
+        self,
+        ctx: &Context,
+        id: Id,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> ModalResponse<R> {
+        let t = Tokens::in_mode(ctx.theme() == Theme::Dark);
+        let window = ctx.content_rect().size();
+        let width = self.width.min((window.x - 32.).max(200.));
+        let mut area = Modal::default_area(id);
+        if let Some(part) = self.above {
+            area = area.anchor(Align2::CENTER_TOP, vec2(0., part * window.y));
+        }
+        let behind = t.background.gamma_multiply(0.5);
+        let (shadow, edge) = match (self.lifted, ctx.theme()) {
+            (false, _) => (t.modal, None),
+            (true, Theme::Dark) => (DEEP, Some(Color32::from_white_alpha(26))),
+            (true, Theme::Light) => (DEEP, Some(Color32::from_black_alpha(13))),
+        };
+        Modal::new(id)
+            .area(area)
+            .frame(Frame::NONE)
+            .backdrop_color(self.behind.unwrap_or(behind))
+            .show(ctx, |ui| {
+                raised(ui, t.background, edge, self.radius, shadow, |ui| {
+                    let frame = Frame::new().inner_margin(self.margin);
+                    let inner = frame.show(ui, |ui| {
+                        ui.set_width(width - 2. * f32::from(self.margin));
+                        add(ui)
+                    });
+                    inner.inner
+                })
+            })
+    }
+}
 /// A dialog in front of the window. `width` includes its margin.
 pub fn modal<R>(
     ctx: &Context,
@@ -1094,24 +1463,7 @@ pub fn modal<R>(
     width: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> ModalResponse<R> {
-    let t = Tokens::in_mode(ctx.theme() == Theme::Dark);
-    let width = width.min((ctx.content_rect().width() - 32.).max(200.));
-    Modal::new(id)
-        .frame(Frame::NONE)
-        .backdrop_color(t.background.gamma_multiply(0.5))
-        .show(ctx, |ui| modal_body(ui, width, add))
-}
-#[doc(hidden)]
-pub fn modal_body<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let t = Tokens::of(ui);
-    raised(ui, t.background, None, 24., t.modal, |ui| {
-        let frame = Frame::new().inner_margin(24);
-        let inner = frame.show(ui, |ui| {
-            ui.set_width(width - 48.);
-            add(ui)
-        });
-        inner.inner
-    })
+    Sheet::new(width).show(ctx, id, add)
 }
 /// The title of a dialog.
 pub fn modal_title(ui: &mut Ui, value: &str) {

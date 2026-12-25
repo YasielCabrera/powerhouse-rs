@@ -62,7 +62,9 @@ impl Remote {
         self.since = Some(millis);
         self
     }
-    fn touch(&self, manager: &SyncManager) -> Touch {
+    /// What a channel sends first. A peer refuses it to an account without
+    /// access.
+    pub fn touch(&self, manager: &SyncManager) -> Touch {
         Touch {
             id: self.id.clone(),
             name: self.name.clone(),

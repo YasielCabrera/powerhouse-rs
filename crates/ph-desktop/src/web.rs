@@ -36,25 +36,30 @@ type Sources = BTreeMap<String, Vec<Source>>;
 #[cfg(all(feature = "webview", target_os = "linux"))]
 pub(crate) fn linux_options(
     mut native: eframe::NativeOptions,
-    packages: &Packages,
+    manager: &ph_runtime::PackageManager,
 ) -> Result<eframe::NativeOptions> {
-    if packages
-        .iter()
-        .flat_map(|p| &p.extensions)
-        .any(|item| item.kind == "editor")
-    {
+    let edits = |package: &ph_packages::VerifiedPackage| {
+        let mut parts = package.extensions.iter();
+        parts.any(|item| item.kind == "editor")
+    };
+    // The person can install these while the window is open.
+    let offered = manager.available().into_iter();
+    let mut offered = offered.filter_map(|item| manager.approved(&item.package.name));
+    let runs = manager.packages().iter().any(|package| edits(package));
+    if runs || x11() && offered.any(|package| edits(&package)) {
         native = linux_webview(native)?;
     }
     Ok(native)
 }
 
 #[cfg(all(feature = "webview", target_os = "linux"))]
+fn x11() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+}
+#[cfg(all(feature = "webview", target_os = "linux"))]
 pub(crate) fn linux_webview(mut native: eframe::NativeOptions) -> Result<eframe::NativeOptions> {
     use winit::platform::x11::EventLoopBuilderExtX11;
-    ensure!(
-        std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()),
-        "WebKit editors require an X11 or XWayland display"
-    );
+    ensure!(x11(), "WebKit editors require an X11 or XWayland display");
     native.event_loop_builder = Some(Box::new(|builder| {
         builder.with_x11();
     }));
@@ -89,6 +94,18 @@ pub(crate) fn pump_gtk(ctx: &egui::Context) {
         gtk::main_iteration_do(false);
     }
     ctx.request_repaint_after(Duration::from_millis(16));
+}
+/// The version of the web view, if this build uses one and it is there.
+pub(crate) fn version() -> Option<&'static str> {
+    #[cfg(feature = "webview")]
+    {
+        static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        VERSION
+            .get_or_init(|| wry::webview_version().ok())
+            .as_deref()
+    }
+    #[cfg(not(feature = "webview"))]
+    None
 }
 pub(crate) fn approved(packages: &Packages) -> Result<Sources> {
     let mut sources = Sources::new();
@@ -175,6 +192,12 @@ impl Editors {
             ))]
             current: None,
         }
+    }
+    /// Use the editors of other packages from now on. An open one stays when its
+    /// script is the same.
+    pub fn replace(&mut self, sources: Sources) {
+        self.sources = sources;
+        self.failed = None;
     }
     pub fn handles(&self, id: &str) -> bool {
         self.sources.contains_key(id)

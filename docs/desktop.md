@@ -150,25 +150,41 @@ A drive can have its own picture: the `icon` in its state. The window loads it i
 
 After a restart the window shows the drive, the folder or the document that it showed before.
 
-Some functions of this app have no place in Connect, or have it on a page that this app does not have yet:
+Some functions of this app have no place in Connect:
 
-| Function                                                                              | Where it is                                                                                                                     |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| All documents, also the ones outside of a drive, and the search in them               | **Settings**, **All documents**                                                                                                 |
-| A new document outside of a drive, and a new one with restricted access               | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive  |
-| Revision history, or **Manage access**, of a document that has an editor of a package | The menu of its row in **Settings**, **All documents**. An editor of a package fills the page, and not each one has the toolbar |
-| Which editor opens a type, if there are two or more                                   | **Settings**, **Package Manager**                                                                                               |
-| The actions and the state of a document                                               | **Settings**, **Developer**. [They are off at first](#see-the-actions-and-the-state)                                            |
-| Import a document archive                                                             | **Settings**, **All documents**. While a drive is open, you can also [drop files](#drop-files-on-a-drive) on the window         |
-| The state of the exchange with the servers, and **Sync now**                          | **Settings**, **Sync**. If an exchange fails, also a message above the document                                                 |
-| Offline mode                                                                          | **Settings**, **Sync**, **Sync settings**                                                                                       |
-| Connect to a drive of a server                                                        | **Settings**, **Sync**, **Sync settings**                                                                                       |
-| Who can read and change a drive                                                       | **Manage access** in the menu of its icon in the strip                                                                          |
-| Move a document without a drag, or copy its ID                                        | The menu of its row in **Settings**, **All documents**                                                                          |
-| Theme                                                                                 | **Settings**, below the list                                                                                                    |
-| Rename or delete a document or drive, or duplicate or download a document             | The menu of its row or of its icon in the strip, with a right click or the button with three dots                               |
+| Function                                                                                        | Where it is                                                                                                                     |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| All documents, also the ones outside of a drive, and the search in them                         | **Settings**, **All documents**                                                                                                 |
+| A new document outside of a drive, and a new one with restricted access                         | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive  |
+| Revision history, or **Manage access**, of a document that has an editor of a package           | The menu of its row in **Settings**, **All documents**. An editor of a package fills the page, and not each one has the toolbar |
+| The actions and the state of a document                                                         | **Settings**, **Developer**. [They are off at first](#see-the-actions-and-the-state)                                            |
+| Import a document archive                                                                       | **Settings**, **All documents**. You can also [drop files](#drop-files-on-a-drive) on the window                                |
+| The state of the exchange with the servers, and **Sync now**                                    | **Settings**, **Sync**. If an exchange fails, also a message above the document                                                 |
+| Offline mode                                                                                    | **Settings**, **Sync**, **Sync settings**                                                                                       |
+| Connect with an address of `/graphql/r` and the ID of a drive, or with a collection of your own | **Settings**, **Sync**, **Sync settings**                                                                                       |
+| Who can read and change a drive                                                                 | **Manage access** in the menu of its icon in the strip                                                                          |
+| Move a document without a drag, or copy its ID                                                  | The menu of its row in **Settings**, **All documents**                                                                          |
+| Theme                                                                                           | **Settings**, below the list                                                                                                    |
+| Rename or delete a document or drive, or duplicate or download a document                       | The menu of its row or of its icon in the strip, with a right click or the button with three dots                               |
 
 Every icon, tile and row can be reached with Tab and used with Enter or Space, and has a name for a screen reader. Escape closes the settings.
+
+### Create, add and delete a drive
+
+**Create New Drive** has the two tabs of Connect.
+
+- **Create Drive** needs a name. The new drive is only on this computer.
+- **Add Drive** takes the link of a drive, such as `https://example.com/d/my-drive`. The window asks the server half a second after your last key, and shows the errors of Connect below the field: for a wrong address, a server that does not answer, and a drive that is not there. You can close the dialog while it waits. Then select **Add drive** and **Confirm**. If the server does not permit the drive to you, a message asks you to log in. If you are signed in, it says that this account has no access. In offline mode the last step says that a new drive ends this mode for all servers.
+
+To change the name of a drive, see where its data is or delete it, open the menu of its icon in the strip, or of its row in **Settings**, **All documents**, and select **Edit drive settings**. **Settings**, **Danger Zone** also deletes drives. Before each deletion you type the name of the drive. You then stay where you are, unless this drive was open.
+
+These rules differ from the ones of Connect:
+
+- A link needs `https`. A link with `http` works only for a server on the same computer. The app refuses a link with a user, a password or a query, because it would store them.
+- This app always keeps a copy of a drive, so **Make available offline** is on and does not change.
+- **Sharing settings** shows who can open the drive. To change it, use **Manage access**.
+- If you delete a drive that also is on a server, the server keeps it for its other people. You cannot add this drive again on the same computer, unless you [clear the storage](#clear-the-storage). The deletion is a signed operation in the history of the drive, and a new exchange would send it to the server.
+- **Delete** in the danger zone of the settings asks first. Connect deletes the drive at once.
 
 ### Work in a drive
 
@@ -203,6 +219,8 @@ While a drive is open, drop `.phd`, `.phdm`, `.zip` or `.phdoc` files on the win
 - **Cancel:** the cross of a file takes it off the list, and the cross of the list takes off all of them. A file that waits is not imported then. If the app is already storing the document, it ends this first. The document is then in the list of all documents, outside of the drive.
 
 Without an open drive, a dropped document opens and stays outside of all drives.
+
+A document of a newer version of its type than the installed one stays outside. A message names both versions and leads to the packages. The same happens for each other way to import a document.
 
 #### What is different from Connect on purpose
 
@@ -268,9 +286,34 @@ The switch is off at first, and only for the person who turns it on. The timelin
 - The question before an update does not have the text that a package can give for each version. The models here do not carry it.
 - The names in the state are in the order of the alphabet.
 
+### Change the settings
+
+**Settings** in the strip has the pages of Connect in the same order, then **All documents**, **Sync** and **Developer**, which only this app has.
+
+| Page                | What it has                                                                                                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Package Manager** | The packages that run, with their version, publisher, document types and editors, and the ones that you can install                                                       |
+| **Default Editors** | A choice for each document type that has two or more editors. The app remembers it. Connect has one choice, and only for the editor of document models                    |
+| **Danger Zone**     | [Clear the storage](#clear-the-storage), or delete a drive                                                                                                                |
+| **About**           | The version of the app, of the web view of the system and of each package, and the version of each server. A build with the variable `PH_GIT_HASH` also shows this commit |
+
+#### Install a package
+
+The app installs only what its operator approved: the packages under `catalog` in the file of `--config`, or in `Config::catalog` of an app of your own. It downloads no other package. Each other package comes with the option `--package`, or from the configuration of the project.
+
+The dialog names the package, its version and its source, because a package runs with the rights of the app and can read and change your documents. You can cancel the installation while it runs. A new model or editor works at once, without a restart. You can uninstall only a package that you installed here. For the others the page says why not.
+
+#### Clear the storage
+
+**Clear Storage** removes all documents, drives and files of this profile. The app then starts again with an empty store. The question has the text of Connect, and says how many drives and documents exist only on this computer. Without a server they are gone. It also counts the documents with changes that no server has yet.
+
+As in Connect, the keys of the account stay, and you stay signed in. The installed packages and your choices for the look and the editors stay too. The connections to servers go, so add your drives again.
+
+The app can clear only a store in the folder of its profile. For a profile in memory and for a PostgreSQL or Hypercore store the page says so.
+
 ## Share documents and files
 
-In Powerhouse, create a drive and add a document to it. In the connection dialog paste the drive link, or supply the `/graphql/r` endpoint and the drive ID. Use offline mode before moving between networks. A saved connection resumes on the next launch. A document outside the selected collection stays local. For authentication and credential enrollment follow the [private drive example](operations.md#enroll-a-client-and-synchronize-a-private-drive).
+In Powerhouse, create a drive and add a document to it. Paste the link of the drive in [**Add Drive**](#create-add-and-delete-a-drive), or give the `/graphql/r` endpoint and the ID of the drive in **Settings**, **Sync**, **Sync settings**. Use offline mode before moving between networks. A saved connection resumes on the next launch. A document outside the selected collection stays local. For authentication and credential enrollment follow the [private drive example](operations.md#enroll-a-client-and-synchronize-a-private-drive).
 
 The window exchanges documents with each server on its own, so a server that does not answer delays neither the others nor your edits. It asks each server every 3 seconds. A large file moves beside the edits. A saved peer with another `intervalMs` than the default of 2000 has its own interval. After errors of a server the wait for this server doubles, up to one minute. **Sync now**, a change of the connection settings, or a change of the network of the computer ends the wait.
 
@@ -286,7 +329,7 @@ Create a private document or use the sharing panel to manage scope permissions a
 
 An export suggests the name that Connect uses: `Name.<extension of the model>.phd`, for example `Rainfall log.sprint.phd`. Connect can import the file. A character that a file system refuses becomes `_`. When you select an existing file, the new one takes its place at once, and a failed save leaves the earlier file as it was. The same is true for a saved attachment.
 
-The import dialog takes one document from a `.phd`, `.phdm` or `.zip` file, or from a `.phdoc` file of an earlier version of this workspace. A file that you drop on the window without an open drive, and a file that the system opens with the app, work the same way. Another ending is refused with a message that names these four. To import an archive with folders, [drop it on an open drive](#drop-files-on-a-drive).
+The import dialog takes one document from a `.phd`, `.phdm` or `.zip` file, or from a `.phdoc` file of an earlier version of this workspace. A file that you drop on the window without an open drive works the same way. For a file that the system opens, [the app asks for a drive](#open-documents-from-the-file-manager). Another ending is refused with a message that names these four. To import an archive with folders, [drop it on an open drive](#drop-files-on-a-drive).
 
 ## Load an existing TypeScript package
 
@@ -303,7 +346,7 @@ ph-desktop --data-dir target/journal-data --demo \
   --package target/journal/powerhouse.json
 ```
 
-Open **Desktop beta**, edit the sprint goal and add a task. Open **Release files**, add a file and download it. Reopen the same directory with the same package. To switch to the native editor, open **Settings**, **Package Manager** and select it under **Open Sprint with**. The selection is remembered per model. An editor switch invalidates calls still queued for the previous editor.
+Open **Desktop beta**, edit the sprint goal and add a task. Open **Release files**, add a file and download it. Reopen the same directory with the same package. To switch to the native editor, open **Settings**, **Default Editors** and select it for **Sprint**. The selection is remembered per model. An editor switch invalidates calls still queued for the previous editor.
 
 - Node hosts the trusted server-side TypeScript model. [Wry](https://docs.rs/wry/0.58.2/wry/) embeds the client in the OS webview. Build `ph-desktop` with `--no-default-features` for native widgets alone. In that build import the model and register a native editor.
 - The bridge uses the Powerhouse React providers. It supports the selected document, typed action creators, dispatch callbacks and rejection details, history pages, evaluation and undo information. Use explicit `readDrive: true` in an editor recipe to expose readable siblings in the active drive. A sibling is never a write target.
@@ -516,7 +559,7 @@ The `nsis` installer makes the app the default one for these files, for the curr
 
 The apps and their installers register no type of link, so an address such as `phd://` does not open them.
 
-A document that opens the app waits until the window is ready. When the app is already open, its window gets the document. In the native workspace and the tracker, the document goes into the current drive. Connect shows its dialog to choose a drive. A site of your own must take the documents with `window.launchQueue.setConsumer`, as Connect does. macOS sends a document as an event. If a second copy of the app gets that event while the first one is open, the document does not reach the window. The path can also be an argument of the program, for example `ph-desktop "Rainfall log.sprint.phd"`. An app of your own passes its arguments to `Desktop::open`.
+A document that opens the app waits until the window is ready. When the app is already open, its window gets the document. `ph-desktop` and each app with `Desktop::run` show the dialog of Connect: it has the names of the files, a reason for each one that is not a document, and a choice of the drive. A document that the drive has already gets another name and **Rename and import**. Without a drive, the dialog offers to create one. In the tracker and in an app with a window of its own, `Desktop::run_window`, the document goes into the current drive without a question. A site of your own must take the documents with `window.launchQueue.setConsumer`, as Connect does. macOS sends a document as an event. If a second copy of the app gets that event while the first one is open, the document does not reach the window. The path can also be an argument of the program, for example `ph-desktop "Rainfall log.sprint.phd"`. An app of your own passes its arguments to `Desktop::open`.
 
 The app refuses each other type of file, a folder and a file of more than 64 MiB, and shows the reason in the window.
 
@@ -596,7 +639,7 @@ These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macO
 
 | Number                                                | Before                    | Now                       |
 | ----------------------------------------------------- | ------------------------- | ------------------------- |
-| Size of the program                                   | 30.4 MB                   | 32.1 MB                   |
+| Size of the program                                   | 30.4 MB                   | 33.1 MB                   |
 | Start until the first frame, with an existing profile | 395 ms (227 to 644)       | 188 ms (168 to 297)       |
 | Memory after the start                                | 155.0 MB (154.7 to 155.3) | 122.1 MB (122.1 to 122.4) |
 | Processor during a minute without input               | 0.05 % of a core          | 0.04 % of a core          |
@@ -617,7 +660,7 @@ The same computer ran the Connect site of `examples/field-notes` in [`ph-window`
 
 | Number                                  | `ph-desktop`     | Connect in `ph-window`                                                                    |
 | --------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
-| Size of the program                     | 32.1 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
+| Size of the program                     | 33.1 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
 | Second start until it is ready          | 0.2 s            | 4.3 s (4.1 to 6.3)                                                                        |
 | Memory after the start                  | 122 MB           | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
 | Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1)                                                              |

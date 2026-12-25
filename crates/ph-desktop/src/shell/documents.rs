@@ -93,6 +93,11 @@ impl Shell {
         let (key, title) = (|| item.key.clone(), || item.title.clone());
         let drive = is_drive(&item.model);
         if drive && menu_item(ui, Some(icon::SETTINGS), "Edit drive settings").clicked() {
+            self.open(Dialog::DriveSettings(key(), title()));
+        }
+        // Its operations and its state, as for each other document.
+        let developer = self.data.prefs.developer;
+        if drive && developer && menu_item(ui, Some(icon::BRACES), "Open as a document").clicked() {
             self.settings = None;
             self.send(Command::Select(key()));
         }
@@ -131,7 +136,11 @@ impl Shell {
             ui.ctx().copy_text(item.key.document_id.clone());
         }
         if menu_danger(ui, Some(icon::TRASH), "Delete…").clicked() {
-            self.open(Dialog::Delete(key(), title()));
+            self.open(if drive {
+                Dialog::DeleteDrive(key())
+            } else {
+                Dialog::Delete(key(), title())
+            });
         }
     }
 }

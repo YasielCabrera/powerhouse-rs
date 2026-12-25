@@ -233,18 +233,34 @@ for (const file of readdirSync(folder).toSorted()) {
   );
   icons.push(["CHECKBOX", icon(svg)]);
 }
+// Neither is the arrow of a link to another site.
+{
+  const place = "src/connect/components/modal/settings-modal-v2";
+  const file = join(design, place, "danger-zone.tsx");
+  const [, d] = readFileSync(file, "utf8").match(/ d="([^"]+)"/);
+  const svg = h(
+    "svg",
+    { viewBox: "0 0 12 12", fill: "currentColor" },
+    h("path", { d }),
+  );
+  icons.push(["EXTERNAL_LINK", icon(svg)]);
+}
 // Connect uses these from Lucide.
 const lucide = installed("packages/design-system", "lucide-react");
 for (const name of [
   "bot",
   "box",
+  "circle-question-mark",
   "loader-circle",
   "mail",
   "monitor",
   "moon",
+  "package",
+  "pen-line",
   "settings",
   "smartphone",
   "sun",
+  "triangle-alert",
   "wallet",
 ]) {
   const text = readFileSync(join(lucide, `dist/esm/icons/${name}.mjs`), "utf8");

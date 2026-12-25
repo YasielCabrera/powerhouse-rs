@@ -64,7 +64,7 @@ impl Statuses {
         self.old = false;
         let (answer, question) = oneshot::channel();
         self.question = Some(question);
-        let sync = session.sync.borrow().clone();
+        let sync = session.online.borrow().sync.clone();
         let (channels, ctx) = (self.channels.clone(), ctx.clone());
         session.executor.spawn(async move {
             // The strip and the settings show an error of the storage.
