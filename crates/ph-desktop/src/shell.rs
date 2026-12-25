@@ -3,6 +3,7 @@ use crate::{
     dialogs::{Dialog, DialogState},
     editor::{Actions, Editor, EditorContext},
     egui::*,
+    history::History,
     icons as icon,
     measure::Measure,
     session::{Job, Session, Update},
@@ -33,6 +34,7 @@ pub(crate) enum Tab {
 pub(crate) struct Shell {
     session: Session,
     data: Arc<Snapshot>,
+    history: History,
     title: String,
     tab: Tab,
     sidebar: bool,
@@ -65,9 +67,12 @@ impl Shell {
         still: Option<Still>,
     ) -> Self {
         let data = session.initial.clone();
+        let mut history = History::default();
+        history.follow(&data);
         Self {
             session,
             data,
+            history,
             title,
             tab: Tab::Editor,
             sidebar: true,
@@ -124,6 +129,7 @@ impl Shell {
                     let peer = |id: &String| data.prefs.peers.iter().any(|p| &p.id == id);
                     self.sync.retain(|id, _| peer(id));
                     self.syncing.retain(|id| peer(id) && !data.prefs.offline);
+                    self.history.follow(&data);
                     self.data = data;
                 }
                 Update::Jobs(jobs) => {
@@ -655,7 +661,7 @@ impl Shell {
                         .selectable(true),
                 );
             }
-            Tab::History => activity(ui, &self.data),
+            Tab::History => self.history.show(ui, &self.session, &self.data),
         });
     }
     fn export(&self, doc: &Document) {
@@ -780,81 +786,6 @@ fn state_fields(ui: &mut Ui, state: &Value) {
         }
     }
 }
-fn activity(ui: &mut Ui, data: &Snapshot) {
-    let t = Tokens::of(ui);
-    ui.horizontal(|ui| {
-        ui.label(weighted("Activity", 16., 600., t.foreground));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            pill(ui, &data.operations.len().to_string());
-        });
-    });
-    ui.add_space(9.);
-    for op in &data.operations {
-        let kind = op.action.kind.replace('_', " ").to_lowercase();
-        let mut chars = kind.chars();
-        let title = chars
-            .next()
-            .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
-            .unwrap_or_default();
-        let color = if op.error.is_some() || op.denied_reason.is_some() {
-            t.destructive
-        } else if op.action.scope == "document" {
-            t.muted_foreground
-        } else {
-            t.foreground
-        };
-        ui.horizontal_top(|ui| {
-            ui.label(text(
-                if op.error.is_some() {
-                    icon::ERROR
-                } else {
-                    icon::RING
-                },
-                16.,
-                color,
-            ));
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.;
-                let title =
-                    ui.add(Label::new(text(title, 14., t.foreground)).sense(Sense::click()));
-                if title.clicked() {
-                    ui.ctx()
-                        .copy_text(serde_json::to_string_pretty(op).unwrap_or_default());
-                }
-                title.on_hover_text("Copy signed operation");
-                if let Some(s) = op
-                    .action
-                    .input
-                    .get("title")
-                    .or_else(|| op.action.input.get("label"))
-                    .and_then(Value::as_str)
-                {
-                    ui.add(Label::new(text(s, 12., t.muted_foreground)).truncate());
-                }
-                if let Some(reason) = op.error.as_ref().or(op.denied_reason.as_ref()) {
-                    ui.label(text(reason, 12., t.destructive));
-                }
-                ui.label(text(
-                    format!("{}  ·  {}", op.action.scope, date(&op.timestamp_utc_ms)),
-                    12.,
-                    t.muted_foreground,
-                ));
-            });
-        });
-        ui.add_space(3.);
-    }
-    divider(ui);
-    if let Some(d) = &data.selected {
-        label(ui, "Document ID");
-        let copy = format!("{} {}", terse(&d.header.id), icon::COPY);
-        if quiet(ui, copy, t.foreground)
-            .on_hover_text(&d.header.id)
-            .clicked()
-        {
-            ui.ctx().copy_text(d.header.id.clone());
-        }
-    }
-}
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let t = Tokens::of(ui);
@@ -901,11 +832,7 @@ impl eframe::App for Shell {
                         .fill(t.background)
                         .inner_margin(Margin::symmetric(21, 27)),
                 )
-                .show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("log")
-                        .show(ui, |ui| activity(ui, &self.data));
-                });
+                .show(ui, |ui| self.history.show(ui, &self.session, &self.data));
         }
         CentralPanel::default()
             .frame(

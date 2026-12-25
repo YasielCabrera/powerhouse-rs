@@ -101,6 +101,7 @@ An app that used an earlier version of the SDK needs these changes:
 | `egui_extras` image loaders | Install them in your own window. The SDK has no SVG images anymore |
 | `FontDefinitions::default()` with the fonts of egui | It is empty. Use `Context::add_font` to add a font to the ones of the theme |
 | `Update::Synced` and `SyncError` after each exchange | They come only when something changed. Keep the last one of each channel |
+| `Snapshot::operations` with the whole history | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
 | `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end |
 | A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
 

@@ -14,8 +14,8 @@ use ph_drive::{Kind, Node};
 use ph_runtime::SyncReport;
 use ph_runtime::{Peer, Runtime};
 use ph_sdk::{
-    Action, Document, DocumentKey, DriveLayout, Filter, GLOBAL, OperationFilter, Propagation,
-    reactor::Operation,
+    Action, Document, DocumentKey, DriveLayout, Filter, GLOBAL, Propagation,
+    reactor::{Older, Operation, Recent},
 };
 use ph_store::Commit;
 use ph_sync::SyncManager;
@@ -165,7 +165,11 @@ pub struct Snapshot {
     pub visible: Vec<Item>,
     pub folders: Vec<Node>,
     pub selected: Option<Document>,
+    /// The newest operations of `selected`, with the newest one first. The
+    /// view of the client reads the others with `recent_operations`.
     pub operations: Vec<Operation>,
+    /// Where the operations before these start. None if there are no others.
+    pub older: Option<Older>,
     pub(crate) editor_context: Option<serde_json::Value>,
     pub undo: bool,
     pub redo: bool,
@@ -219,8 +223,8 @@ impl Workspace {
             include_history: true,
         })
     }
-    /// Applications without a history drawer can skip enumerating the
-    /// entire log on each repaint. Undo targets still come from the head.
+    /// An app that does not show a history can leave the operations out of its
+    /// snapshots. Undo targets still come from the head.
     pub fn include_history(&mut self, enabled: bool) {
         self.include_history = enabled;
     }
@@ -374,23 +378,17 @@ impl Workspace {
         )
         .await?;
         let mut operations = vec![];
+        let mut older = None;
         let mut undo = false;
         let mut redo = false;
         if let Some(doc) = &selected {
             if self.include_history {
-                operations = view
-                    .operations(
-                        &doc.key(),
-                        &OperationFilter {
-                            effective: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|row| row.operation)
-                    .collect();
-                operations.reverse();
+                Recent {
+                    items: operations,
+                    older,
+                } = view
+                    .recent_operations(&doc.key(), None, crate::history::PAGE)
+                    .await?;
             }
             if doc.state.get(GLOBAL).is_some() {
                 let targets = view.targets(&doc.key(), GLOBAL).await?;
@@ -414,6 +412,7 @@ impl Workspace {
             folders,
             selected,
             operations,
+            older,
             editor_context,
             undo,
             redo,

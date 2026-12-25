@@ -73,4 +73,5 @@ default = ["webview"]
 embedded=["dep:ph-switchboard"]
 webview = ["dep:base64","dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-kit","dep:block2","dep:image","dep:ph-host","dep:getrandom"]
 [dev-dependencies]
+async-trait.workspace = true
 ph-api = { path = "../ph-api" }

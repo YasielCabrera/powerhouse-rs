@@ -13,6 +13,7 @@ mod editor_bridge;
 mod editor_files;
 #[doc(hidden)]
 pub use editor_bridge::EditorQuery;
+mod history;
 pub mod icons;
 mod launch;
 mod measure;
