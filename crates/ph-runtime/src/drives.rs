@@ -146,9 +146,11 @@ impl Config {
 }
 
 impl Runtime {
-    /// Discover a link once and persist the canonical endpoint and ID. A
-    /// later offline start reuses the same sync channel. A changed URL gets
-    /// a new channel and cannot inherit another drive's cursor. The work does
+    /// Discover a link once and persist the canonical endpoint, the ID and the
+    /// channel. A later offline start reuses the same sync channel. A changed
+    /// URL gets a new channel and cannot inherit another drive's cursor. The
+    /// same declaration in another store gets another channel too, because the
+    /// source remembers for each channel what it already sent. The work does
     /// not borrow the runtime, so it can run in its own task.
     ///
     /// A server that does not answer does not stop the search for the others.
@@ -177,9 +179,8 @@ impl Runtime {
                 };
                 let key = ph_wire::digest(&json!([drive.slug, remote.url, drive.id]));
                 declared.push(key.map(|key| {
-                    let id = format!("host-drive-{key}");
-                    let found = resolve(&id);
-                    (key, id, remote.clone(), found)
+                    let found = resolve(&format!("host-drive-{}", uuid::Uuid::new_v4()));
+                    (key, remote.clone(), found)
                 }));
             }
         }
@@ -187,12 +188,17 @@ impl Runtime {
             let mut peers = Vec::new();
             let mut silent = None;
             for entry in declared {
-                let (key, id, remote, found) = entry?;
+                let (key, remote, found) = entry?;
                 let stored = store.get(NS, &key).await?;
                 let peer = match stored.value {
                     Some(v) => {
                         let target = v["url"].as_str().context("missing stored endpoint")?;
                         let document = v["drive"].as_str().context("missing stored drive id")?;
+                        // An earlier version named it after the declaration.
+                        let id = match v["channel"].as_str() {
+                            Some(id) => id.to_owned(),
+                            None => format!("host-drive-{key}"),
+                        };
                         ensure!(
                             url::Url::parse(target)?.origin()
                                 == url::Url::parse(&remote.url)?.origin(),
@@ -216,7 +222,7 @@ impl Runtime {
                         batch.guard(NS, &key, stored.revision).put(
                             NS,
                             &key,
-                            json!({"url":peer.url,"drive":peer.drive}),
+                            json!({"url":peer.url,"drive":peer.drive,"channel":peer.id}),
                         );
                         store.commit(batch).await?;
                         peer
