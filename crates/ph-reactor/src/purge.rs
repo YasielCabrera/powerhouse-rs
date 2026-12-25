@@ -4,6 +4,7 @@ use crate::{
     ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job, MAX_TRIES,
     Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature, conflict,
     execution::{DISPATCH, Dispatch, Head},
+    index::Index,
     links::is_child,
     over_limit,
 };
@@ -337,6 +338,7 @@ impl Reactor {
         let mut referenced = BTreeSet::new();
         let mut live = BTreeSet::new();
         let mut historical = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut index = Index::new(self);
         for entry in self.entries(HEAD).await? {
             let head: Head = serde_json::from_value(entry.value)?;
             let doc = &head.document;
@@ -362,6 +364,7 @@ impl Reactor {
             head.index_references(&mut batch, true);
             self.purge_keyframes(&doc.key(), &mut batch).await?;
             self.purge_links(doc, &mut batch).await?;
+            index.purge(doc, &mut batch).await?;
             count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
             let q = self.store().get(QUEUE, &entry.key).await?;
             ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
@@ -380,6 +383,7 @@ impl Reactor {
                 self.purge_members(id, &mut batch).await?;
             }
         }
+        index.finish(&mut batch).await?;
         for (key, link) in self.all_incoming().await? {
             let source = &link.source.document_id;
             if source == id {

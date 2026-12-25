@@ -9,7 +9,7 @@ mod placement;
 pub use checkpoint::Checkpoint;
 pub use links::{EdgeChange, Link};
 pub use members::{GroupMark, MemberChange, Membership};
-pub use placement::{DriveLayout, detach_file};
+pub use placement::{DriveLayout, declared_node, detach_file, edges};
 mod replay;
 mod retraction;
 pub use document::{Created, Creation, Document, Edge, Header, ModelUnavailable, model_at};

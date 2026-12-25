@@ -146,7 +146,9 @@ impl View {
     }
 
     pub async fn is_served(&self, key: &DocumentKey, scopes: Option<&[String]>) -> Result<bool> {
-        Ok(self.get_by_id_or_slug(key, scopes).await?.is_some())
+        let deleted = self.reactor.config().replay.document_decisions;
+        let key = self.reactor.resolve(key).await?;
+        Ok(self.read(&key, scopes, deleted).await?.is_some())
     }
 
     /// Return one document per input ID in input order. A slug, missing

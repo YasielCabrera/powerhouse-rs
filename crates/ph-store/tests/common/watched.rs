@@ -6,6 +6,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
+use tokio::sync::Notify;
 
 /// A store that counts the work of its callers. It can also stop like a
 /// process that crashes, and it lets other tasks run between two calls.
@@ -13,6 +14,11 @@ pub struct Watched {
     inner: Arc<dyn Store>,
     /// Every record and event that a read returned.
     read: AtomicUsize,
+    /// The keys of the documents whose state a read returned.
+    documents: Mutex<Vec<String>>,
+    /// The keys of the heads that a read returned. They have the state too.
+    heads: Mutex<Vec<String>>,
+    pub pause: Mutex<Option<Pause>>,
     /// Every record and event that a commit changed, and the size of its text.
     written: AtomicUsize,
     bytes: AtomicUsize,
@@ -20,6 +26,8 @@ pub struct Watched {
     pub commits: AtomicUsize,
     /// While true, no commit that changes a read view goes through.
     pub held: AtomicBool,
+    /// Tells that such a commit waits.
+    pub waiting: Notify,
     /// While true, a commit that adds events succeeds but does not answer.
     pub silent: AtomicBool,
     /// The next commit that adds events breaks the read of a head after it.
@@ -40,6 +48,15 @@ pub struct Watched {
     pub late: AtomicU64,
 }
 
+/// The next scan of this namespace tells `read` that it has its rows, and gives
+/// them back after `resume`.
+#[derive(Clone)]
+pub struct Pause {
+    pub namespace: &'static str,
+    pub read: Arc<Notify>,
+    pub resume: Arc<Notify>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
     pub read: usize,
@@ -53,10 +70,14 @@ impl Watched {
         Arc::new(Self {
             inner,
             read: AtomicUsize::new(0),
+            documents: Mutex::default(),
+            heads: Mutex::default(),
+            pause: Mutex::default(),
             written: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             commits: AtomicUsize::new(usize::MAX),
             held: AtomicBool::new(false),
+            waiting: Notify::new(),
             silent: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
@@ -75,6 +96,26 @@ impl Watched {
             written: self.written.swap(0, SeqCst),
             bytes: self.bytes.swap(0, SeqCst),
         }
+    }
+    /// The documents whose state was read since the last call.
+    pub fn take_documents(&self) -> Vec<String> {
+        std::mem::take(&mut self.documents.lock().unwrap())
+    }
+    /// The documents whose head was read since the last call.
+    pub fn take_heads(&self) -> Vec<String> {
+        std::mem::take(&mut self.heads.lock().unwrap())
+    }
+    fn note(&self, namespace: &str, key: &str) {
+        let read = match namespace {
+            "reactor.view" => &self.documents,
+            "reactor.head" => &self.heads,
+            _ => return,
+        };
+        read.lock().unwrap().push(key.into());
+    }
+    fn entries(&self, namespace: &str, rows: Vec<Entry>) -> Vec<Entry> {
+        rows.iter().for_each(|row| self.note(namespace, &row.key));
+        self.rows(rows)
     }
     fn rows<T>(&self, rows: Vec<T>) -> Vec<T> {
         self.read.fetch_add(rows.len(), SeqCst);
@@ -98,13 +139,14 @@ impl Store for Watched {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.read.fetch_add(1, SeqCst);
+        self.note(namespace, key);
         if namespace == "reactor.head" && self.broken.swap(false, SeqCst) {
             return Err(StoreError::Backend("the connection broke".into()));
         }
         self.inner.get(namespace, key).await
     }
     async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
-        Ok(self.rows(self.inner.lookup(namespace, keys).await?))
+        Ok(self.entries(namespace, self.inner.lookup(namespace, keys).await?))
     }
     async fn scan(
         &self,
@@ -116,15 +158,22 @@ impl Store for Watched {
         tokio::task::yield_now().await;
         let limit = limit.min(self.page.load(SeqCst));
         let rows = self.inner.scan(namespace, prefix, after, limit).await?;
-        Ok(self.rows(rows))
+        let paused = |pause: &mut Pause| pause.namespace == namespace;
+        let pause = self.pause.lock().unwrap().take_if(paused);
+        if let Some(pause) = pause {
+            pause.read.notify_one();
+            pause.resume.notified().await;
+        }
+        Ok(self.entries(namespace, rows))
     }
     async fn visit(
         &self,
         ranges: &[ph_store::Keys<'_>],
         each: ph_store::Visitor<'_>,
     ) -> Result<()> {
-        let mut counted = |index, entry| {
+        let mut counted = |index: usize, entry: Entry| {
             self.read.fetch_add(1, SeqCst);
+            self.note(ranges[index].namespace, &entry.key);
             each(index, entry);
         };
         self.inner.visit(ranges, &mut counted).await
@@ -165,6 +214,7 @@ impl Store for Watched {
         tokio::task::yield_now().await;
         let view = |change: &(String, _, _)| change.0 == "reactor.view";
         while self.held.load(SeqCst) && batch.changes.iter().any(view) {
+            self.waiting.notify_one();
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let rival = self.rival.lock().unwrap().take_if(|(namespace, key)| {

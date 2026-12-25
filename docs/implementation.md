@@ -57,6 +57,11 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.view` | The state that readers get, also without the relationships and folders | Yes, by `rebuild` |
 | `reactor.link` | One record for each relationship or folder of the document | Yes, by `rebuild` |
 | `reactor.link-incoming`, `reactor.type` | Indexes: the relationships by their target, and the documents by their type | Yes, by `rebuild`. A relationship that ended keeps a small mark, which a purge reads |
+| `reactor.access` | The rules that decide who may read the document. A list asks it instead of the document | Yes, by `rebuild` |
+| `reactor.card` | The name, the earlier names, the type and the deletion of the document, and the drives that list it | Yes, by `rebuild` |
+| `reactor.recent` | An index: the documents of a type, the last changed one first | Yes, by `rebuild` |
+| `reactor.drive`, `reactor.drive-node` | How far the nodes of a drive are prepared, and one record for each file and folder | Yes, by `rebuild` |
+| `reactor.drive-order`, `reactor.drive-name` | Indexes: the nodes of a drive and of each folder in the order of a page, and the nodes that ever had an equal name | Yes, by `rebuild` |
 | `reactor.group-members` | The revision of the members of a group. A change of the name does not raise it | Yes, by `rebuild` |
 | `reactor.group-change` | One record for each change of the members: its time and who came or left | Yes, by `rebuild` |
 | `reactor.auth-references`, `reactor.auth-references-apart` | Indexes: the documents that name a group. The second one has the documents on other branches, and groups | Yes, by `rebuild` |
@@ -81,6 +86,15 @@ A checkpoint remembers the revision of each group that it used. It is still good
 **The author of a group edit does not wait for the documents that name the group.** The commit of the edit also writes `reactor.group-dirty`. The events of the edit go out, and then a background task checks the documents. It reads the log only of a document with an operation that is not older than the change. After a failure it tries again, with pauses of up to one minute, and the next start of the process also goes on with it. `refresh_groups()` does this work and waits for it, and `ph-rs` calls it at the end of each command except `doctor`. [Change a group](operations.md#change-a-group) tells what users see until it is done.
 
 **The records beside the log must not grow with the children of a drive.** A new child adds one `reactor.link` record and its index entries, in the commit that changes the head. The head tells how many entries belong to it, and a read adds them to the document. `get_bare` in the view skips them. Use it when the relationships are not needed, and `edges` or `sources` for those of one document. The first start after an upgrade [converts an older store](operations.md#storage-growth-and-cleanup). A [benchmark](qualification.md#growth-with-the-size-of-a-server) measures this kind of growth.
+
+**A page of a drive or of a search must not read the rest.** [`DrivePages`](../crates/ph-reactor/src/drives.rs) gives one node, some nodes, a page of a folder or everything below a folder. [`find_page` and `edge_page`](../crates/ph-reactor/src/pages.rs) give a part of a search and of the relationships of a document. They read the indexes above, and no document of a file. The commit that changes the name or the place of a node also changes its entries. So the server keeps no tree of a drive in memory, and its memory does not grow with the drives or the readers. Four rules hold:
+
+- **A file that the reader may not open leaves no trace:** no gap, no cursor, no count, and no number in another name. A page looks up the permission record of each of its files and reads on until it is full. Two kinds of documents need their head as well: one with a permission that depends on its content (`doc.` in a condition), and a group that the reader can only see as a member.
+- The number of an equal name depends on who reads. A page reads the nodes that ever had this name in this folder and counts the ones that the reader may see.
+- Some drives have rows that change several nodes at once, such as a `MOVE_NODE` of an earlier format in a `powerhouse/reactor-drive`, or more than 1,024 rows for one node. A page of such a drive reads the records of all its nodes, still without the documents.
+- The offset of a search costs reads, because a cursor of a search is a number, as in TypeScript. The cursor of a drive is a place, and a late page costs the same as the first one.
+
+`listing()` and `find()` still give everything. Use them only for a job that needs all nodes or documents.
 
 **The rows of an analytics source must not make a new row or a query slower.** Each row is a record of its own. [The module of the rows](../crates/ph-analytics/src/rows.rs) lists all records:
 

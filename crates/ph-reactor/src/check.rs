@@ -306,6 +306,9 @@ impl Reactor {
         for (document, index) in self.differing_links(&links, &unread).await? {
             check.add(&document, format!("{index} differs from the replay"));
         }
+        for (document, index) in Box::pin(self.differing_pages(&unread)).await? {
+            check.add(&document, format!("{index} differs from the document"));
+        }
         for key in logs.values() {
             check.add(key, "the head is missing");
         }

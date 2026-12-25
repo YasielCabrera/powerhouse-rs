@@ -129,9 +129,16 @@ async fn observe(r: &Reactor, keys: &BTreeMap<String, DocumentKey>) -> Result<Va
             let ids = docs.into_iter().map(|d| d.header.id);
             ids.collect::<Vec<_>>()
         };
+        let listing = layout.listing(&files)?;
+        let listing: Vec<_> = listing.list(None, None).into_iter().cloned().collect();
+        if let Some(pages) = view.drive_pages(key, |_| true).await? {
+            let pages = pages.listing().await?;
+            let pages: Vec<_> = pages.list(None, None).into_iter().cloned().collect();
+            assert_eq!(pages, listing, "{name}");
+        }
         seen[name] = json!({
             "document":doc,"past":past,"deletions":deletions,
-            "listing":layout.listing(&files)?.list(None, None).into_iter().collect::<Vec<_>>(),
+            "listing":listing,
             "outgoing":view.edges(key, false, None).await?,
             "incoming":view.edges(key, true, None).await?,
             "incomingChild":view.edges(key, true, Some("child")).await?,
@@ -236,6 +243,8 @@ async fn write_fixture() -> Result<()> {
 }
 
 const EARLIER: &str = include_str!("fixtures/inline-links.json");
+/// The version before the entries for the pages of a drive wrote this one.
+const WITHOUT_PAGES: &str = include_str!("fixtures/records-3.json");
 /// The records of the links, which an earlier version does not have.
 const APART: [&str; 4] = [
     "reactor.link",
@@ -243,9 +252,26 @@ const APART: [&str; 4] = [
     "reactor.link-incoming",
     "reactor.type",
 ];
+/// All records that a conversion adds.
+const ADDED: [&str; 11] = [
+    "reactor.link",
+    "reactor.link-replaced",
+    "reactor.link-incoming",
+    "reactor.type",
+    "reactor.access",
+    "reactor.card",
+    "reactor.recent",
+    "reactor.drive",
+    "reactor.drive-node",
+    "reactor.drive-name",
+    "reactor.drive-order",
+];
 
 fn earlier() -> Result<(Earlier, Arc<Watched>)> {
-    let fixture: Earlier = serde_json::from_str(EARLIER)?;
+    read(EARLIER)
+}
+fn read(fixture: &str) -> Result<(Earlier, Arc<Watched>)> {
+    let fixture: Earlier = serde_json::from_str(fixture)?;
     let store = MemoryStore::resume(fixture.store.clone())?;
     Ok((fixture, Watched::new(Arc::new(store))))
 }
@@ -295,24 +321,28 @@ impl Journal for Tape {
 
 #[tokio::test]
 async fn an_earlier_store_reads_the_same() -> Result<()> {
+    tokio::try_join!(every_store(EARLIER), every_store(WITHOUT_PAGES))?;
+    Ok(())
+}
+async fn every_store(fixture: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sqlite = SqliteStore::open(dir.path().join("store.db")).await?;
-    let earlier: Earlier = serde_json::from_str(EARLIER)?;
+    let earlier: Earlier = serde_json::from_str(fixture)?;
     sqlite.restore(earlier.store.clone()).await?;
-    reads_the_same(Arc::new(sqlite)).await?;
+    reads_the_same(fixture, Arc::new(sqlite)).await?;
 
     let tape = MemoryStore::resume(earlier.store.clone())?;
     let tape = Arc::new(Tape(Mutex::new((0, tape))));
     let browser = JournalStore::open(tape.clone()).await?;
-    reads_the_same(Arc::new(browser)).await?;
+    reads_the_same(fixture, Arc::new(browser)).await?;
     // The conversion reached the storage of the browser.
     let r = open(Arc::new(JournalStore::open(tape).await?))?;
     assert_eq!(observe(&r, &earlier.keys).await?, earlier.seen);
 
-    reads_the_same(Arc::new(MemoryStore::resume(earlier.store)?)).await
+    reads_the_same(fixture, Arc::new(MemoryStore::resume(earlier.store)?)).await
 }
-async fn reads_the_same(store: Arc<dyn Store>) -> Result<()> {
-    let fixture: Earlier = serde_json::from_str(EARLIER)?;
+async fn reads_the_same(fixture: &str, store: Arc<dyn Store>) -> Result<()> {
+    let fixture: Earlier = serde_json::from_str(fixture)?;
     let store = Watched::new(store);
     let r = open(store.clone())?;
     assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
@@ -339,12 +369,16 @@ async fn reads_the_same(store: Arc<dyn Store>) -> Result<()> {
 
 #[tokio::test]
 async fn a_conversion_can_stop_anywhere_and_run_again() -> Result<()> {
-    let (_, whole) = earlier()?;
+    tokio::try_join!(stop_anywhere(EARLIER), stop_anywhere(WITHOUT_PAGES))?;
+    Ok(())
+}
+async fn stop_anywhere(earlier: &str) -> Result<()> {
+    let (_, whole) = read(earlier)?;
     open(whole.clone())?.verify_profile().await?;
-    let whole = records(&whole.export().await?, &APART);
+    let whole = records(&whole.export().await?, &ADDED);
     let mut stops = 0;
     loop {
-        let (fixture, store) = earlier()?;
+        let (fixture, store) = read(earlier)?;
         store.page.store(3, SeqCst);
         store.commits.store(stops, SeqCst);
         let finished = open(store.clone())?.verify_profile().await.is_ok();
@@ -352,7 +386,7 @@ async fn a_conversion_can_stop_anywhere_and_run_again() -> Result<()> {
         store.commits.store(usize::MAX, SeqCst);
         let r = open(store.clone())?;
         assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen, "{stops}");
-        assert_eq!(records(&store.export().await?, &APART), whole, "{stops}");
+        assert_eq!(records(&store.export().await?, &ADDED), whole, "{stops}");
         if finished {
             break;
         }
@@ -363,10 +397,59 @@ async fn a_conversion_can_stop_anywhere_and_run_again() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_damaged_document_does_not_stop_the_conversion() -> Result<()> {
+    let fixture: Earlier = serde_json::from_str(WITHOUT_PAGES)?;
+    let link = fixture.store.records.iter();
+    let mut link = link.filter(|r| r.namespace == "reactor.link" && r.value.is_some());
+    let link = link.next().context("no link")?.key.clone();
+    for namespace in ["reactor.link", "reactor.view"] {
+        let mut image = fixture.store.clone();
+        let (slot, _) = link.rsplit_once(':').context("no position")?;
+        for record in &mut image.records {
+            if record.namespace != namespace {
+                continue;
+            }
+            if record.key == link {
+                record.value = None;
+            } else if record.key == slot {
+                record.value = Some(json!("damaged"));
+            }
+        }
+        let r = open(Arc::new(MemoryStore::resume(image)?))?;
+        for key in fixture.keys.values() {
+            let read = r.local().get(key).await;
+            assert_eq!(
+                read.is_err(),
+                key.storage_key() == slot,
+                "{namespace} {key:?}"
+            );
+        }
+        let check = r.check().await?;
+        assert!(!check.problems.is_empty(), "{namespace}");
+        for problem in check.problems {
+            assert_eq!(
+                problem.document.storage_key(),
+                slot,
+                "{namespace} {problem}"
+            );
+        }
+        if namespace == "reactor.link" {
+            r.rebuild_all().await?;
+            r.check().await?.passed()?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_processes_can_convert_the_same_store() -> Result<()> {
-    let (_, whole) = earlier()?;
+    tokio::try_join!(two_processes(EARLIER), two_processes(WITHOUT_PAGES))?;
+    Ok(())
+}
+async fn two_processes(earlier: &str) -> Result<()> {
+    let (_, whole) = read(earlier)?;
     open(whole.clone())?.verify_profile().await?;
-    let (fixture, store) = earlier()?;
+    let (fixture, store) = read(earlier)?;
     store.page.store(2, SeqCst);
     let (first, second) = (open(store.clone())?, open(store.clone())?);
     let (a, b) = tokio::join!(first.verify_profile(), second.verify_profile());
@@ -374,8 +457,8 @@ async fn two_processes_can_convert_the_same_store() -> Result<()> {
     b?;
     store.page.store(u32::MAX, SeqCst);
     assert_eq!(
-        records(&store.export().await?, &APART),
-        records(&whole.export().await?, &APART)
+        records(&store.export().await?, &ADDED),
+        records(&whole.export().await?, &ADDED)
     );
     for r in [first, second] {
         assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);

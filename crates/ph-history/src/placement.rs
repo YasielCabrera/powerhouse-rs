@@ -64,8 +64,43 @@ impl Document {
     }
 }
 
+/// One node of a document-drive. Its state declares the record, and `added` is
+/// when the drive got it. A file needs a relationship and its document.
+pub fn declared_node(
+    drive: &str,
+    id: &str,
+    record: Option<&Node>,
+    edge: Option<&Edge>,
+    child: Option<&Child>,
+    added: Option<i64>,
+) -> Result<Option<Node>> {
+    if let Some(record) = record.filter(|node| node.kind == Kind::Folder) {
+        let created = added.unwrap_or(record.created);
+        let folder = record.clone();
+        return Ok(Some(Node { created, ..folder }));
+    }
+    let (Some(edge), Some(child)) = (edge, child.filter(|child| child.deleted.is_none())) else {
+        return Ok(None);
+    };
+    let mut node = record.cloned().unwrap_or_else(|| Node {
+        id: id.into(),
+        name: child.latest().into(),
+        kind: Kind::File,
+        drive_id: drive.into(),
+        parent_folder: edge.metadata["parentFolderId"].as_str().map(str::to_owned),
+        document_type: None,
+        created: 0,
+    });
+    node.document_type = Some(child.document_type.clone());
+    node.created = match added {
+        Some(at) => at,
+        None => parse_millis(&edge.created_at)?,
+    };
+    Ok(Some(node))
+}
+
 /// The relationships that place a file in a drive of this model.
-fn edges(model: &str) -> &'static [&'static str] {
+pub fn edges(model: &str) -> &'static [&'static str] {
     if model == drive::DRIVE {
         &[CHILD]
     } else {
@@ -153,6 +188,19 @@ impl DriveLayout {
     pub fn folders(&self) -> &Listing {
         &self.folders
     }
+    /// What the state of a document-drive declares about its nodes.
+    pub fn into_records(self) -> BTreeMap<String, Node> {
+        self.records
+    }
+    /// A layout that knows only these nodes of a drive. It plans commands about
+    /// them without the others. A new parent needs its own parents here too.
+    pub fn with_nodes(mut self, nodes: impl IntoIterator<Item = Node>) -> Self {
+        if !self.structured() {
+            let folders = nodes.into_iter().filter(|node| node.kind == Kind::Folder);
+            self.folders = folders.collect();
+        }
+        self
+    }
 
     /// The documents that `listing` uses. The caller passes the ones that
     /// the reader may see, deleted documents included, and can pass more.
@@ -184,37 +232,19 @@ impl DriveLayout {
                 .listing(drive, edges(&self.model), self.linked(children)));
         }
         let created = self.tree.created();
-        let mut nodes: Vec<_> = self
-            .records
-            .values()
-            .filter(|node| node.kind == Kind::Folder)
-            .cloned()
-            .collect();
-        for (id, edge) in &self.links {
-            let Some(child) = children.get(id).filter(|child| child.deleted.is_none()) else {
-                continue;
-            };
-            let record = self.records.get(id);
-            if record.is_some_and(|node| node.kind == Kind::Folder) {
-                continue;
-            }
-            let mut node = record.cloned().unwrap_or_else(|| Node {
-                id: id.clone(),
-                name: child.latest().into(),
-                kind: Kind::File,
-                drive_id: drive.clone(),
-                parent_folder: edge.metadata["parentFolderId"].as_str().map(str::to_owned),
-                document_type: None,
-                created: 0,
-            });
-            node.document_type = Some(child.document_type.clone());
-            node.created = parse_millis(&edge.created_at)?;
-            nodes.push(node);
-        }
-        for node in &mut nodes {
-            if let Some(at) = created.get(node.id.as_str()) {
-                node.created = *at;
-            }
+        let folders = self.records.values();
+        let folders = folders.filter(|node| node.kind == Kind::Folder);
+        let ids = folders.map(|node| &node.id).chain(self.links.keys());
+        let mut nodes = vec![];
+        for id in ids.collect::<BTreeSet<_>>() {
+            nodes.extend(declared_node(
+                drive,
+                id,
+                self.records.get(id),
+                self.links.get(id),
+                children.get(id),
+                created.get(id.as_str()).copied(),
+            )?);
         }
         Ok(nodes.into_iter().collect())
     }

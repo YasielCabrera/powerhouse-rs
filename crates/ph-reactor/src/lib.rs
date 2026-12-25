@@ -19,7 +19,10 @@ pub use client::{
     ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,
 };
 pub use deletion::{DeleteTarget, Propagation};
+mod drives;
 mod execution;
+mod index;
+pub use drives::{DrivePages, Page, Place};
 mod inspection;
 mod jobs;
 mod scheduler;
@@ -30,6 +33,8 @@ mod links;
 pub use links::{Followed, LinkPosition};
 mod maintenance;
 mod members;
+mod pages;
+pub use pages::Window;
 mod paging;
 mod parents;
 pub use parents::ParentIndex;

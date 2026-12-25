@@ -30,7 +30,9 @@ const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
+/// The version before the entries for the pages of a drive.
+const WITH_DECISIONS: u32 = 3;
 /// An upgrade also changed the order of the permissions.
 const WITH_GROUPS: u32 = 2;
 /// The version whose documents have their links apart, but whose groups repeat
@@ -45,9 +47,9 @@ pub(crate) struct Linked {
     pub generation: u32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Slot {
+pub(crate) struct Slot {
     generation: u32,
-    link: Link,
+    pub link: Link,
 }
 
 /// How far a caller has read the links of a document.
@@ -210,7 +212,12 @@ impl Reactor {
         self.slots_from(key, at, 0).await
     }
     /// Like `slots`, without the entries before this position.
-    async fn slots_from(&self, key: &str, at: Linked, first: usize) -> Result<Option<Vec<Slot>>> {
+    pub(crate) async fn slots_from(
+        &self,
+        key: &str,
+        at: Linked,
+        first: usize,
+    ) -> Result<Option<Vec<Slot>>> {
         let count = (at.count as usize).saturating_sub(first);
         if count == 0 {
             return Ok(Some(vec![]));
@@ -358,6 +365,23 @@ impl Reactor {
             .into_iter()
             .map(|row| Ok(serde_json::from_value::<Incoming>(row.value)?.edge));
         edges.filter_map(Result::transpose).collect()
+    }
+    /// The ones among these added relationships that are still there, as they
+    /// are now. A relationship that ended and started again has two entries.
+    pub(crate) async fn current_edges(
+        &self,
+        source: &DocumentKey,
+        added: Vec<Edge>,
+    ) -> Result<Vec<Edge>> {
+        let key = |edge: &Edge| incoming_key(source, &edge.target_id, &edge.relationship_type);
+        let keys: Vec<_> = added.iter().map(key).collect();
+        let names: Vec<_> = keys.iter().map(String::as_str).collect();
+        let found = self.found::<Incoming>(INCOMING, &names).await?;
+        let edges = added.into_iter().zip(&keys).filter_map(|(edge, key)| {
+            let now = found.get(key)?.1.edge.as_ref()?;
+            (now.created_at == edge.created_at).then(|| now.clone())
+        });
+        Ok(edges.collect())
     }
     /// Every relationship to a document, also from a deleted source.
     pub(crate) async fn incoming(&self, target: &DocumentKey) -> Result<Vec<Incoming>> {
@@ -704,8 +728,8 @@ impl Reactor {
     }
 
     /// Convert the records of a version that kept every link inside its
-    /// document, and then those of its groups. Each commit converts complete
-    /// documents, so another process can do the same work, and the next start
+    /// document, then those of its groups, and then add the entries for pages.
+    /// Each commit converts complete documents or one part of a drive, so another process can do the same work, and the next start
     /// continues after a stop.
     pub(crate) async fn upgrade_records(&self) -> Result<()> {
         if self.0.records_checked.load(Ordering::Acquire) {
@@ -714,17 +738,20 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
-            if matches!(version, Some(WITH_LINKS | WITH_GROUPS)) {
+            if let Some(old @ (WITH_LINKS | WITH_GROUPS | WITH_DECISIONS)) = version {
                 // First the version, so that an earlier release never reads a
                 // group whose record is gone, and never decides again.
                 let mut batch = Commit::default();
                 batch
                     .guard(SETTINGS, RECORDS, revision)
                     .put(SETTINGS, RECORDS, json!(VERSION));
-                if version == Some(WITH_LINKS) {
+                if old == WITH_LINKS {
                     self.begin_groups(&mut batch);
                 }
-                self.begin_upgrades(&mut batch).await?;
+                if old != WITH_DECISIONS {
+                    self.begin_upgrades(&mut batch).await?;
+                }
+                self.begin_pages(&mut batch);
                 match self.store().commit(batch).await {
                     Err(e) if e.is_conflict() => continue,
                     result => result?,
@@ -738,6 +765,7 @@ impl Reactor {
                 );
                 self.upgrade_groups().await?;
                 self.decide_upgrades().await?;
+                Box::pin(self.prepare_pages()).await?;
                 self.0.records_checked.store(true, Ordering::Release);
                 return Ok(());
             }
